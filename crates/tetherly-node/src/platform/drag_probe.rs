@@ -95,6 +95,183 @@ pub fn spawn_drag_probe(ui_port: u16, probe_id: u64) -> Result<(), String> {
     )
 }
 
+#[cfg(windows)]
+fn process_is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenElevation,
+            &mut elev as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(tok);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+/// Launch a helper at Medium IL using Explorer's primary token when the daemon
+/// runs as an elevated Administrator (High IL) rather than LocalSystem, so
+/// UIPI never blocks Explorer's `DoDragDrop` from delivering `DragEnter` to
+/// `drag-probe` or receiving drops from `drag-source`.
+#[cfg(windows)]
+fn try_spawn_via_shell_user_token(
+    app: &str,
+    line: &str,
+    token_env: Option<&str>,
+) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Environment::{
+        CreateEnvironmentBlock, DestroyEnvironmentBlock,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CreateProcessWithTokenW(
+            htoken: HANDLE,
+            dwlogonflags: u32,
+            lpapplicationname: *const u16,
+            lpcommandline: *mut u16,
+            dwcreationflags: u32,
+            lpenvironment: *const core::ffi::c_void,
+            lpcurrentdirectory: *const u16,
+            lpstartupinfo: *const STARTUPINFOW,
+            lpprocessinformation: *mut PROCESS_INFORMATION,
+        ) -> i32;
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.is_null() {
+            return Err("no shell window".into());
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell_hwnd, &mut pid);
+        if pid == 0 {
+            return Err("shell pid is 0".into());
+        }
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_h.is_null() {
+            return Err(format!(
+                "OpenProcess(shell): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut shell_tok: HANDLE = std::ptr::null_mut();
+        let tok_ok = OpenProcessToken(proc_h, TOKEN_DUPLICATE | TOKEN_QUERY, &mut shell_tok);
+        CloseHandle(proc_h);
+        if tok_ok == 0 {
+            return Err(format!(
+                "OpenProcessToken(shell): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut primary_tok: HANDLE = std::ptr::null_mut();
+        let dup_ok = DuplicateTokenEx(
+            shell_tok,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_tok,
+        );
+        CloseHandle(shell_tok);
+        if dup_ok == 0 {
+            return Err(format!(
+                "DuplicateTokenEx(shell): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut raw_env: *mut core::ffi::c_void = std::ptr::null_mut();
+        let have_env = CreateEnvironmentBlock(&mut raw_env, primary_tok, 0) != 0;
+        let env_block: Option<Vec<u16>> = have_env.then(|| {
+            let mut out = Vec::new();
+            let mut p = raw_env as *const u16;
+            loop {
+                let mut len = 0usize;
+                while *p.add(len) != 0 {
+                    len += 1;
+                }
+                if len == 0 {
+                    break;
+                }
+                out.extend_from_slice(std::slice::from_raw_parts(p, len));
+                out.push(0);
+                p = p.add(len + 1);
+            }
+            if let Some(t) = token_env {
+                out.extend(format!("TETHERLY_API_TOKEN={t}").encode_utf16());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        });
+        if have_env {
+            DestroyEnvironmentBlock(raw_env);
+        }
+        let app_w = wide(app);
+        let mut cmd_w = wide(line);
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let flags = CREATE_NO_WINDOW
+            | if env_block.is_some() {
+                CREATE_UNICODE_ENVIRONMENT
+            } else {
+                0
+            };
+        let env_ptr = env_block
+            .as_ref()
+            .map(|b| b.as_ptr() as *const core::ffi::c_void)
+            .unwrap_or(std::ptr::null());
+        let ok = CreateProcessWithTokenW(
+            primary_tok,
+            0,
+            app_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            flags,
+            env_ptr,
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        );
+        let err = std::io::Error::last_os_error();
+        CloseHandle(primary_tok);
+        if ok == 0 {
+            return Err(format!("CreateProcessWithTokenW: {err}"));
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        Ok(())
+    }
+}
+
 /// Launch `tetherly <args>` in the console user's session (the daemon runs
 /// as LocalSystem on session 0, which has no interactive desktop), passing
 /// the loopback API token through the environment.
@@ -105,12 +282,12 @@ pub(crate) fn spawn_helper(ui_port: u16, args: &[String]) -> Result<(), String> 
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let exe_str = exe.to_string_lossy().into_owned();
     let token = tetherly_loopback::api_token_for(ui_port);
+    let line = std::iter::once(exe_str.clone())
+        .chain(args.iter().cloned())
+        .map(|a| quote_arg(&a))
+        .collect::<Vec<_>>()
+        .join(" ");
     if crate::cred::process_runs_as_local_system() {
-        let line = std::iter::once(exe_str.clone())
-            .chain(args.iter().cloned())
-            .map(|a| quote_arg(&a))
-            .collect::<Vec<_>>()
-            .join(" ");
         let env: Vec<(&str, &str)> = token
             .iter()
             .map(|t| ("TETHERLY_API_TOKEN", t.as_str()))
@@ -123,6 +300,11 @@ pub(crate) fn spawn_helper(ui_port: u16, args: &[String]) -> Result<(), String> 
         }
         Ok(())
     } else {
+        if process_is_elevated()
+            && try_spawn_via_shell_user_token(&exe_str, &line, token.as_deref()).is_ok()
+        {
+            return Ok(());
+        }
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(args).creation_flags(CREATE_NO_WINDOW);
@@ -169,7 +351,7 @@ fn quote_arg(a: &str) -> String {
 /// so the daemon's waiter never has to time out on a healthy child.
 #[cfg(windows)]
 pub fn run_drag_probe_process(ui_port: u16, probe_id: u64) -> i32 {
-    let paths = win::probe_paths(std::time::Duration::from_millis(700));
+    let paths = win::probe_paths(std::time::Duration::from_millis(240));
     tracing::info!(probe_id, files = paths.len(), "drag probe finished");
     let body = serde_json::json!({ "probe_id": probe_id, "paths": paths });
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -279,6 +461,8 @@ mod win {
             if let Ok(data) = pdataobj.ok() {
                 let paths = paths_from_data_object(data);
                 FOUND.with(|f| *f.borrow_mut() = Some(paths));
+            } else {
+                FOUND.with(|f| *f.borrow_mut() = Some(Vec::new()));
             }
             Ok(())
         }
@@ -333,6 +517,40 @@ mod win {
         };
         unsafe {
             SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn tap_escape() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        };
+        let down = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0x1B,
+                    wScan: 1,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let up = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0x1B,
+                    wScan: 1,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [down, up];
+        unsafe {
+            SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
         }
     }
 
@@ -407,7 +625,7 @@ mod win {
         while start.elapsed() < budget {
             // The source's DoDragDrop loop re-hit-tests on mouse input; a
             // ±1 px injected wiggle makes it find the probe window.
-            let due = start.elapsed().as_millis() as u32 / 120;
+            let due = start.elapsed().as_millis() as u32 / 45;
             if nudges <= due && nudges < 6 {
                 nudge(if nudges % 2 == 0 { 1 } else { -1 });
                 nudges += 1;
@@ -423,7 +641,7 @@ mod win {
                 result = Some(found);
                 break;
             }
-            unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 20, QS_ALLINPUT) };
+            unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 15, QS_ALLINPUT) };
         }
         if nudges % 2 == 1 {
             nudge(-1);
@@ -431,6 +649,13 @@ mod win {
         unsafe {
             let _ = RevokeDragDrop(hwnd_win);
             DestroyWindow(hwnd);
+        }
+        // If DragEnter fired (`result` is `Some`) with no CF_HDROP paths (e.g.
+        // browser text/image or virtual shell item), cancel the source's OLE
+        // drag with Esc before the daemon injects LEFTUP so nothing drops onto
+        // the window underneath the center park point.
+        if result.as_ref().is_some_and(Vec::is_empty) {
+            tap_escape();
         }
         result.unwrap_or_default()
     }

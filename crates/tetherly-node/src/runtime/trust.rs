@@ -897,11 +897,17 @@ impl Node {
     }
 
     pub(super) fn already_live_on_ip(&self, addr: SocketAddr) -> bool {
-        self.shared
-            .live
-            .lock()
-            .expect("live")
-            .values()
-            .any(|p| p.addr.ip() == addr.ip() && p.addr.port() == addr.port())
+        let is_loopback = addr.ip().is_loopback();
+        self.shared.live.lock().expect("live").values().any(|p| {
+            if is_loopback {
+                // Multiple test nodes share 127.0.0.1 on distinct ports.
+                p.addr.ip() == addr.ip() && p.addr.port() == addr.port()
+            } else {
+                // On LAN / Overlay unicast IPs, inbound sessions carry an
+                // ephemeral client port (`10.144.144.11:58392`) rather than
+                // 45717; matching by IP prevents 5s redial supersession churn.
+                p.addr.ip() == addr.ip()
+            }
+        })
     }
 }

@@ -488,7 +488,14 @@ fn safe_rel(path: &Path) -> Option<PathBuf> {
                 if tetherly_core::sanitize_file_name(part).ok()?.as_str() != part {
                     return None;
                 }
-                out.push(part);
+                #[cfg(windows)]
+                {
+                    out.push(tetherly_core::normalize_windows_file_name(part));
+                }
+                #[cfg(not(windows))]
+                {
+                    out.push(part);
+                }
             }
             Component::CurDir => {}
             _ => return None,
@@ -576,6 +583,10 @@ pub(crate) fn reserve_dir(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 
 /// Move the folder `src` into `dir` under `name` (or `name (n)`).
 pub(crate) fn move_dir_into(src: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    let normalized = tetherly_core::normalize_windows_file_name(name);
+    #[cfg(windows)]
+    let name = normalized.as_str();
     std::fs::create_dir_all(dir)?;
     for n in 0u32.. {
         let candidate = if n == 0 {

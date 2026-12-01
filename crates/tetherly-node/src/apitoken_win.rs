@@ -37,7 +37,12 @@ pub(super) fn client_scheme_registered() -> bool {
 
 /// `ShellExecuteW("open", target)`: a deep link or an `http://` URL. The
 /// API contract is "greater than 32 means the shell accepted it".
+/// When called from a LocalSystem daemon, always de-escalates to the active
+/// interactive console user so browsers and client shells never run as SYSTEM.
 pub(super) fn shell_open(target: &str) -> bool {
+    if crate::cred::process_runs_as_local_system() {
+        return crate::platform::open_as_console_user(target).is_ok();
+    }
     let verb = wide("open");
     let target = wide(target);
     let h = unsafe {

@@ -654,8 +654,9 @@ async fn pair_then_noise(
             Ok(s)
         }
         Err(e) => {
-            let mut store = cfg.trust.lock().expect("trust");
-            let _ = store.remove(&remote_hello.device_id);
+            // Do not remove from `cfg.trust` here: `commit_trust` only runs in
+            // the `Ok` arm above, so removing on `Err` could erase a
+            // pre-existing trusted peer if a stale PIN raced a socket drop.
             Err(e)
         }
     }

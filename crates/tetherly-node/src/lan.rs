@@ -23,6 +23,32 @@ pub struct IfaceReport {
 static CACHED_REPORT: std::sync::Mutex<Option<(std::time::Instant, Vec<IfaceReport>)>> =
     std::sync::Mutex::new(None);
 
+/// Clear the short-lived interface report cache so `refresh_network` and
+/// dynamic listener reconciliation always inspect live OS adapters.
+pub fn invalidate_interface_cache() {
+    if let Ok(mut guard) = CACHED_REPORT.lock() {
+        *guard = None;
+    }
+}
+
+/// True when `iface` is a known local proxy fake-IP TUN or WSL virtual switch
+/// (e.g. Clash Verge `Mihomo`/`Meta`, `sing-box`, `vEthernet (WSL)`). Binding
+/// or advertising those in `lanips=` tricks peers into probing unreachable
+/// local proxy subnets (`198.18.x.x` / `172.19.x.x`).
+pub fn iface_is_virtual_proxy_tun(iface: &str) -> bool {
+    let lower = iface.trim().to_ascii_lowercase();
+    lower == "mihomo"
+        || lower == "meta"
+        || lower == "clash"
+        || lower.starts_with("mihomo ")
+        || lower.starts_with("clash ")
+        || lower.contains("sing-box")
+        || lower.contains("singbox")
+        || lower.contains("nekoray")
+        || lower.contains("hiddify")
+        || lower.starts_with("vethernet (wsl")
+}
+
 /// Every local address, classified. `127.0.0.1` is always first because
 /// [`lan_ips`] seeds it unconditionally even on a host whose OS omits it.
 /// Caches results for 5 seconds to prevent kernel syscall storms under UI polling.
@@ -63,6 +89,14 @@ pub fn interface_report() -> Vec<IfaceReport> {
 }
 
 fn report_row(iface: String, ip: IpAddr) -> IfaceReport {
+    if iface_is_virtual_proxy_tun(&iface) {
+        return IfaceReport {
+            iface,
+            ip,
+            listen: false,
+            reason: Some("proxy_tun"),
+        };
+    }
     let class = classify(ip);
     IfaceReport {
         iface,
@@ -102,7 +136,10 @@ pub fn lan_ips() -> Vec<IpAddr> {
         Ok(ifs) => {
             for iface in ifs {
                 let ip = iface.ip();
-                if should_listen(ip) && !out.contains(&ip) {
+                if !iface_is_virtual_proxy_tun(&iface.name)
+                    && should_listen(ip)
+                    && !out.contains(&ip)
+                {
                     out.push(ip);
                 }
             }
@@ -207,8 +244,9 @@ mod tests {
         assert!(report[0].listen && report[0].reason.is_none());
         for r in &report {
             // The report and the binder share one classifier: `listen` must be
-            // exactly `should_listen`, and a row either listens or says why.
-            assert_eq!(r.listen, should_listen(r.ip), "{r:?}");
+            // `should_listen && !proxy_tun`, and a row either listens or says why.
+            let expected = !iface_is_virtual_proxy_tun(&r.iface) && should_listen(r.ip);
+            assert_eq!(r.listen, expected, "{r:?}");
             assert_eq!(r.listen, r.reason.is_none(), "{r:?}");
         }
         let mut listening: Vec<IpAddr> = report.iter().filter(|r| r.listen).map(|r| r.ip).collect();
@@ -219,5 +257,18 @@ mod tests {
             ips, listening,
             "report and bind set must name the same addresses"
         );
+    }
+
+    #[test]
+    fn proxy_tun_classifier_catches_mihomo_and_keeps_real_nics() {
+        assert!(iface_is_virtual_proxy_tun("Mihomo"));
+        assert!(iface_is_virtual_proxy_tun("Meta"));
+        assert!(iface_is_virtual_proxy_tun("sing-box-tun"));
+        assert!(iface_is_virtual_proxy_tun(
+            "vEthernet (WSL (Hyper-V firewall))"
+        ));
+        assert!(!iface_is_virtual_proxy_tun("WLAN"));
+        assert!(!iface_is_virtual_proxy_tun("Ethernet"));
+        assert!(!iface_is_virtual_proxy_tun("en0"));
     }
 }

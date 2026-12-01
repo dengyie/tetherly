@@ -99,6 +99,64 @@ pub fn sanitize_file_name(name: &str) -> Result<String, CoreError> {
     Ok(base.to_string())
 }
 
+/// Normalize a sanitized basename so it is legal on Windows NTFS/Win32 APIs:
+/// replaces `:<>|?*"` and control characters (`0x00..=0x1F`) with `_`, strips
+/// trailing ASCII spaces and dots (Win32 silently trims them, breaking path
+/// identity), and prefixes reserved DOS device stems (`CON`, `PRN`, `AUX`,
+/// `NUL`, `COM1..9`, `LPT1..9`, including superscript digits `¹²³` and stems
+/// before the first `.` like `NUL.txt`) with `_`.
+pub fn normalize_windows_file_name(name: &str) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || (c as u32) <= 0x1F
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = replaced.trim_end_matches([' ', '.']);
+    let base = if trimmed.is_empty() { "_" } else { trimmed };
+    let stem = base.split('.').next().unwrap_or(base).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    let is_reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            upper.as_str(),
+            "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "COM\u{00B9}"
+                | "COM\u{00B2}"
+                | "COM\u{00B3}"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+                | "LPT\u{00B9}"
+                | "LPT\u{00B2}"
+                | "LPT\u{00B3}"
+        );
+    if is_reserved {
+        format!("_{base}")
+    } else {
+        base.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +183,23 @@ mod tests {
         assert_eq!(sanitize_file_name("/tmp/../etc/passwd").unwrap(), "passwd");
         assert!(sanitize_file_name("..").is_err());
         assert!(sanitize_file_name("").is_err());
+    }
+
+    #[test]
+    fn windows_filename_normalizer_handles_reserved_and_illegal_chars() {
+        assert_eq!(
+            normalize_windows_file_name("Screenshot 2026:12:01?.png"),
+            "Screenshot 2026_12_01_.png"
+        );
+        assert_eq!(normalize_windows_file_name("CON"), "_CON");
+        assert_eq!(normalize_windows_file_name("nul.txt"), "_nul.txt");
+        assert_eq!(normalize_windows_file_name("com9.tar.gz"), "_com9.tar.gz");
+        assert_eq!(normalize_windows_file_name("readme. . "), "readme");
+        assert_eq!(normalize_windows_file_name("..."), "_");
+        assert_eq!(
+            normalize_windows_file_name("normal-中文.pdf"),
+            "normal-中文.pdf"
+        );
     }
 
     #[test]

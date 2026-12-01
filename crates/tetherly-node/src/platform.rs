@@ -17,17 +17,39 @@ pub struct SystemClip;
 
 impl Clip for SystemClip {
     fn set_text(&self, text: &str) -> Result<(), CoreError> {
-        let mut cb = arboard::Clipboard::new().map_err(clipboard_err)?;
-        cb.set_text(text.to_string()).map_err(clipboard_err)
+        let attempts = if cfg!(windows) { 5 } else { 1 };
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 < attempts {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        Err(clipboard_err(last_err.expect("at least one attempt")))
     }
 
     fn get_text(&self) -> Result<Option<String>, CoreError> {
-        let mut cb = arboard::Clipboard::new().map_err(clipboard_err)?;
-        match cb.get_text() {
-            Ok(t) => Ok(Some(t)),
-            Err(arboard::Error::ContentNotAvailable) => Ok(None),
-            Err(e) => Err(clipboard_err(e)),
+        let attempts = if cfg!(windows) { 5 } else { 1 };
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            match arboard::Clipboard::new() {
+                Ok(mut cb) => match cb.get_text() {
+                    Ok(t) => return Ok(Some(t)),
+                    Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+                    Err(e) => last_err = Some(e),
+                },
+                Err(e) => last_err = Some(e),
+            }
+            if attempt + 1 < attempts {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
+        Err(clipboard_err(last_err.expect("at least one attempt")))
     }
 
     fn change_token(&self) -> Option<u64> {
@@ -145,12 +167,243 @@ fn opener_command_line(rundll32: &str, url: &str) -> Option<String> {
     ))
 }
 
+/// Quote a single Windows command-line argument following CommandLineToArgvW rules.
+pub fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Self-contained Session-0 → Active Interactive Session trampoline for Windows `SYSTEM` tasks.
+///
+/// When `TetherlySystemLauncher` starts `tetherly.exe run` as `NT AUTHORITY\SYSTEM`, Task Scheduler
+/// runs the process in non-interactive Session 0 (where Win32 low-level input hooks, clipboard,
+/// tray icons, and SendInput cannot see the user's `winsta0\default` desktop). Previously this
+/// required an external PowerShell launcher script (`C:\ProgramData\tetherly\launch-as-system-in-session.ps1`).
+///
+/// If this process is `LocalSystem` AND currently in Session 0:
+/// 1. Waits up to 120s for an active interactive user console session (`WTSGetActiveConsoleSessionId`
+///    + `WTSQueryUserToken`), covering early boot before logon (`AtStartup`).
+/// 2. Reads `LOCALAPPDATA` from that user's environment block so `--data-dir <LOCALAPPDATA>\tetherly`
+///    is passed automatically unless `explicit_data_dir` was already provided.
+/// 3. Duplicates the current `LocalSystem` primary token, sets `TokenSessionId` to the active console
+///    session, and launches `tetherly.exe` onto `winsta0\default` with `CREATE_NO_WINDOW`.
+/// 4. Returns `Some(0)` so the Session-0 trampoline exits cleanly without holding locks or sockets.
+///
+/// Returns `None` when not on Windows, not `LocalSystem`, or already inside the interactive session.
+#[cfg(windows)]
+pub fn maybe_relaunch_system_into_console_session(
+    effective_args: &[String],
+    explicit_data_dir: Option<&std::path::Path>,
+) -> Option<i32> {
+    if !crate::cred::process_runs_as_local_system() {
+        return None;
+    }
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
+        TOKEN_ALL_ACCESS,
+    };
+    use windows_sys::Win32::System::Environment::{
+        CreateEnvironmentBlock, DestroyEnvironmentBlock,
+    };
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+        CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+    }
+
+    unsafe {
+        let mut my_session: u32 = 0;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session) == 0 || my_session != 0 {
+            return None;
+        }
+
+        // In Session 0 as LocalSystem: wait up to 120s for an interactive console user.
+        let mut target_session: u32 = u32::MAX;
+        let mut user_token: HANDLE = std::ptr::null_mut();
+        for _ in 0..240 {
+            let s = WTSGetActiveConsoleSessionId();
+            if s != 0 && s != u32::MAX {
+                let mut tok: HANDLE = std::ptr::null_mut();
+                if WTSQueryUserToken(s, &mut tok) != 0 && !tok.is_null() {
+                    target_session = s;
+                    user_token = tok;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if user_token.is_null() || target_session == u32::MAX {
+            // Nobody logged in within 120s; exit 0 cleanly so the `AtLogOn` trigger handles logon.
+            return Some(0);
+        }
+
+        // Extract the console user's LOCALAPPDATA if --data-dir was not explicitly passed.
+        let mut inferred_data_dir: Option<std::path::PathBuf> = None;
+        if explicit_data_dir.is_none() {
+            let mut raw_env: *mut core::ffi::c_void = std::ptr::null_mut();
+            if CreateEnvironmentBlock(&mut raw_env, user_token, 0) != 0 && !raw_env.is_null() {
+                let mut p = raw_env as *const u16;
+                loop {
+                    let mut len = 0usize;
+                    while *p.add(len) != 0 {
+                        len += 1;
+                    }
+                    if len == 0 {
+                        break;
+                    }
+                    let entry = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                    if let Some((k, v)) = entry.split_once('=') {
+                        if k.eq_ignore_ascii_case("LOCALAPPDATA") && !v.trim().is_empty() {
+                            inferred_data_dir =
+                                Some(std::path::PathBuf::from(v.trim()).join("tetherly"));
+                            break;
+                        }
+                    }
+                    p = p.add(len + 1);
+                }
+                DestroyEnvironmentBlock(raw_env);
+            }
+        }
+        CloseHandle(user_token);
+
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return Some(1),
+        };
+        let exe_str = exe_path.to_string_lossy().into_owned();
+
+        let mut args_to_pass: Vec<String> = Vec::with_capacity(effective_args.len() + 3);
+        args_to_pass.push(exe_str.clone());
+        if explicit_data_dir.is_none() {
+            if let Some(dir) = &inferred_data_dir {
+                args_to_pass.push("--data-dir".into());
+                args_to_pass.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        if effective_args.len() > 1 {
+            args_to_pass.extend(effective_args[1..].iter().cloned());
+        } else {
+            args_to_pass.push("run".into());
+        }
+        let cmd_line = args_to_pass
+            .iter()
+            .map(|a| quote_win_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let mut sys_token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut sys_token) == 0 {
+            return Some(1);
+        }
+        let mut dup_token: HANDLE = std::ptr::null_mut();
+        let dup_ok = DuplicateTokenEx(
+            sys_token,
+            TOKEN_ALL_ACCESS,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut dup_token,
+        );
+        CloseHandle(sys_token);
+        if dup_ok == 0 || dup_token.is_null() {
+            return Some(1);
+        }
+
+        let sess_ok = SetTokenInformation(
+            dup_token,
+            TokenSessionId,
+            (&target_session as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if sess_ok == 0 {
+            CloseHandle(dup_token);
+            return Some(1);
+        }
+
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let exe_w = wide(&exe_str);
+        let mut cmd_w = wide(&cmd_line);
+        let mut desktop_w = wide(r"winsta0\default");
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.lpDesktop = desktop_w.as_mut_ptr();
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+        let spawned = CreateProcessAsUserW(
+            dup_token,
+            exe_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW,
+            std::ptr::null(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        );
+        CloseHandle(dup_token);
+        if spawned == 0 {
+            return Some(1);
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        Some(0)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn maybe_relaunch_system_into_console_session(
+    _effective_args: &[String],
+    _explicit_data_dir: Option<&std::path::Path>,
+) -> Option<i32> {
+    None
+}
+
 /// Windows: the daemon runs as LocalSystem on the interactive desktop (so it
 /// can inject into elevated windows). Anything it opens must not inherit
 /// that: launch the handler with the console user's token instead. Refuses
 /// rather than falling back to SYSTEM when no user token is available.
 #[cfg(windows)]
-fn open_as_console_user(url: &str) -> Result<(), CoreError> {
+pub(crate) fn open_as_console_user(url: &str) -> Result<(), CoreError> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let rundll32 = format!(r"{root}\System32\rundll32.exe");
     let line = opener_command_line(&rundll32, url)
@@ -375,15 +628,44 @@ impl Notifier for SystemNotifier {
                  $notify = new-object system.windows.forms.notifyicon; \
                  $notify.icon = [system.drawing.systemicons]::information; \
                  $notify.visible = $true; \
-                 $notify.showballoontip(5000, '{}', '{}', [system.windows.forms.tooltipicon]::Info)",
+                 $notify.showballoontip(5000, '{}', '{}', [system.windows.forms.tooltipicon]::Info); \
+                 Start-Sleep -Milliseconds 5200; \
+                 $notify.Dispose()",
                 title.replace('\'', "''"),
                 body.replace('\'', "''")
             );
+            #[cfg(windows)]
+            if crate::cred::process_runs_as_local_system() {
+                use base64::Engine as _;
+                let utf16le: Vec<u8> = ps_script
+                    .encode_utf16()
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect();
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&utf16le);
+                let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+                let ps_exe = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+                let line = format!(
+                    "\"{ps_exe}\" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {b64}"
+                );
+                let child = spawn_as_console_user(&ps_exe, &line, &[])?;
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(child.thread);
+                    windows_sys::Win32::Foundation::CloseHandle(child.process);
+                }
+                return Ok(());
+            }
             let mut c = std::process::Command::new("powershell.exe");
             c.arg("-NoProfile")
                 .arg("-NonInteractive")
+                .arg("-WindowStyle")
+                .arg("Hidden")
                 .arg("-Command")
                 .arg(ps_script);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000);
+            }
             c
         } else {
             let mut c = std::process::Command::new("notify-send");
@@ -606,31 +888,50 @@ impl tetherly_core::InputSink for SystemInputSink {
 
     fn button(&mut self, mask: u8, down: bool) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        let flags = match mask {
-            m if m & tetherly_core::BTN_LEFT != 0 => {
+        let (flags, mouse_data) = match mask {
+            m if m & tetherly_core::BTN_LEFT != 0 => (
                 if down {
                     MOUSEEVENTF_LEFTDOWN
                 } else {
                     MOUSEEVENTF_LEFTUP
-                }
-            }
-            m if m & tetherly_core::BTN_RIGHT != 0 => {
+                },
+                0u32,
+            ),
+            m if m & tetherly_core::BTN_RIGHT != 0 => (
                 if down {
                     MOUSEEVENTF_RIGHTDOWN
                 } else {
                     MOUSEEVENTF_RIGHTUP
-                }
-            }
-            m if m & tetherly_core::BTN_MIDDLE != 0 => {
+                },
+                0u32,
+            ),
+            m if m & tetherly_core::BTN_MIDDLE != 0 => (
                 if down {
                     MOUSEEVENTF_MIDDLEDOWN
                 } else {
                     MOUSEEVENTF_MIDDLEUP
-                }
-            }
+                },
+                0u32,
+            ),
+            m if m & tetherly_core::BTN_X1 != 0 => (
+                if down {
+                    MOUSEEVENTF_XDOWN
+                } else {
+                    MOUSEEVENTF_XUP
+                },
+                1u32,
+            ),
+            m if m & tetherly_core::BTN_X2 != 0 => (
+                if down {
+                    MOUSEEVENTF_XDOWN
+                } else {
+                    MOUSEEVENTF_XUP
+                },
+                2u32,
+            ),
             _ => return,
         };
-        inject_mouse(flags, 0, 0, 0);
+        inject_mouse(flags, 0, 0, mouse_data);
     }
 
     fn wheel(&mut self, dx: i16, dy: i16) {
@@ -1585,15 +1886,24 @@ pub(crate) mod system_cursor {
     #[cfg(windows)]
     static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+    #[cfg(windows)]
+    static SAVED_CURSORS: std::sync::Mutex<[usize; 14]> = std::sync::Mutex::new([0; 14]);
+
     /// Replace every system cursor with a blank one. Idempotent: a second
     /// call while hidden is a no-op so a re-arm never leaks cursor handles.
     /// Partial failures are logged and the remaining ids still processed —
     /// a half-hidden scheme is strictly better than a parked arrow.
+    ///
+    /// Saves `CopyIcon` clones of the live system cursors before replacing
+    /// them so `restore(false)` can reinstate the interactive user's custom
+    /// cursor size/colour even when the daemon runs as `LocalSystem` (where
+    /// `SPI_SETCURSORS` reloads SYSTEM's default HKCU cursor scheme).
     #[cfg(windows)]
     pub fn hide() {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CopyIcon, CreateCursor, DestroyCursor, SetSystemCursor,
+            CopyIcon, CreateCursor, DestroyCursor, LoadImageW, SetSystemCursor, IMAGE_CURSOR,
+            LR_SHARED,
         };
         if HIDDEN.swap(true, Ordering::SeqCst) {
             return;
@@ -1617,6 +1927,34 @@ pub(crate) mod system_cursor {
             HIDDEN.store(false, Ordering::SeqCst);
             tracing::warn!("system_cursor: CreateCursor failed; Windows cursor stays visible");
             return;
+        }
+        let mut saved_handles = [0usize; 14];
+        for (idx, id) in SYSTEM_CURSOR_IDS.iter().copied().enumerate() {
+            let shared = unsafe {
+                LoadImageW(
+                    std::ptr::null_mut(),
+                    id as usize as *const u16,
+                    IMAGE_CURSOR,
+                    0,
+                    0,
+                    LR_SHARED,
+                )
+            };
+            if !shared.is_null() {
+                let backup = unsafe { CopyIcon(shared) };
+                if !backup.is_null() {
+                    saved_handles[idx] = backup as usize;
+                }
+            }
+        }
+        if let Ok(mut guard) = SAVED_CURSORS.lock() {
+            for old in guard.iter_mut() {
+                if *old != 0 {
+                    unsafe { DestroyCursor(*old as *mut _) };
+                    *old = 0;
+                }
+            }
+            *guard = saved_handles;
         }
         let mut replaced = 0usize;
         for id in SYSTEM_CURSOR_IDS {
@@ -1645,17 +1983,44 @@ pub(crate) mod system_cursor {
         );
     }
 
-    /// Reload the user's cursor scheme from the registry (undoes `hide`).
-    /// `force` restores even when this process never hid the cursor —
-    /// used once at hook start so a previous crashed daemon stint can
-    /// never leave the machine cursorless. Note: from a SYSTEM-session
-    /// daemon the "user scheme" is SYSTEM's, i.e. the Windows default.
+    /// Restore the system cursors (undoes `hide`).
+    /// `force` reloads from the registry via `SPI_SETCURSORS` even when this
+    /// process never hid the cursor — used once at hook start so a previous
+    /// crashed daemon stint can never leave the machine cursorless. When
+    /// restoring from an in-process `hide()`, prefers the saved `CopyIcon`
+    /// handles so custom user cursor size/colour survive under `LocalSystem`.
     #[cfg(windows)]
     pub fn restore(force: bool) {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_SETCURSORS};
-        if !HIDDEN.swap(false, Ordering::SeqCst) && !force {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyCursor, SetSystemCursor, SystemParametersInfoW, SPI_SETCURSORS,
+        };
+        let was_hidden = HIDDEN.swap(false, Ordering::SeqCst);
+        if !was_hidden && !force {
             return;
+        }
+        let mut saved = [0usize; 14];
+        if let Ok(mut guard) = SAVED_CURSORS.lock() {
+            saved = *guard;
+            *guard = [0; 14];
+        }
+        if was_hidden && !force && saved.iter().all(|&h| h != 0) {
+            let mut restored_all = true;
+            for (idx, id) in SYSTEM_CURSOR_IDS.iter().copied().enumerate() {
+                if unsafe { SetSystemCursor(saved[idx] as *mut _, id) } == 0 {
+                    restored_all = false;
+                }
+            }
+            if restored_all {
+                tracing::info!("system_cursor: restored from saved handles");
+                return;
+            }
+        } else {
+            for h in saved {
+                if h != 0 {
+                    unsafe { DestroyCursor(h as *mut _) };
+                }
+            }
         }
         // SAFETY: SPI_SETCURSORS takes no parameter block; null + 0 is the
         // documented call shape.
@@ -1665,6 +2030,55 @@ pub(crate) mod system_cursor {
         } else {
             tracing::info!(force, "system_cursor: restored");
         }
+    }
+}
+
+/// Best-effort emergency cursor restoration for shutdown, panic, and Ctrl+C
+/// handlers so a terminating controller never strands the local desktop with
+/// blank system cursors.
+pub fn restore_system_cursor_if_hidden() {
+    #[cfg(windows)]
+    {
+        system_cursor::restore(false);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        set_mouse_cursor_associated(true);
+    }
+}
+
+/// Opt the entire process into Per-Monitor V2 DPI awareness before any window
+/// or input hook thread starts, and register a console control handler that
+/// restores system cursors on Ctrl+C / console close.
+///
+/// Without process-wide DPI awareness on Windows, `GetCursorPos`,
+/// `SetCursorPos`, and `GetSystemMetrics` run in virtualized 96-DPI coordinates
+/// (e.g. 1707x1067 on a 2560x1600 @ 150% display) while `WH_MOUSE_LL` delivers
+/// physical coordinates (`MSLLHOOKSTRUCT.pt`), corrupting `pt - cur` deltas on
+/// scaled monitors.
+pub fn init_process_dpi_awareness() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+        };
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+            system_cursor::restore(false);
+            0
+        }
+        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
     }
 }
 
@@ -2010,8 +2424,28 @@ pub fn screen_size() -> (i32, i32) {
 /// 1×1 rectangle.
 #[cfg(windows)]
 pub fn local_display_probe() -> Option<(u32, u32, Option<f32>)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
     let (w, h) = screen_size();
-    (w > 0 && h > 0).then_some((w as u32, h as u32, None))
+    if !(w > 0 && h > 0) {
+        return None;
+    }
+    let scale = unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        let dpi = if !hmon.is_null()
+            && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+            && dpi_x > 0
+        {
+            dpi_x
+        } else {
+            GetDpiForSystem()
+        };
+        (dpi > 0).then_some(dpi as f32 / 96.0)
+    };
+    Some((w as u32, h as u32, scale))
 }
 
 #[cfg(target_os = "macos")]
@@ -2073,6 +2507,26 @@ pub(crate) fn wheel_accumulate(remainder: &mut i32, raw: i32) -> i16 {
     let lines = next / WHEEL_DELTA;
     *remainder = next % WHEEL_DELTA;
     lines.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// Extract the signed 16-bit high word of `MSLLHOOKSTRUCT::mouseData` (`u32`)
+/// for `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`. Direct `(mouseData >> 16) as i32`
+/// zero-extends negative deltas (`0xFF88_0000` = `-120` becomes `+65416`),
+/// reversing downward scroll into maximum upward scroll!
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn mouse_data_high_word_signed(mouse_data: u32) -> i32 {
+    ((mouse_data >> 16) as i16) as i32
+}
+
+/// Decode `MSLLHOOKSTRUCT::mouseData` high word (`XBUTTON1=1`, `XBUTTON2=2`)
+/// for `WM_XBUTTONDOWN` / `WM_XBUTTONUP`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn xbutton_mask(mouse_data: u32) -> Option<u8> {
+    match (mouse_data >> 16) as u16 {
+        1 => Some(tetherly_core::BTN_X1),
+        2 => Some(tetherly_core::BTN_X2),
+        _ => None,
+    }
 }
 
 #[cfg(windows)]
@@ -2234,12 +2688,13 @@ impl HookControl {
 pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookControl, CoreError> {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetCursorPos, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
-        HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+        MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     const WM_HOOK_KB_ON: u32 = 0x8000 + 1; // WM_APP + 1
@@ -2261,16 +2716,20 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
         .map_err(|_| CoreError::Json("input hooks already started".into()))?;
 
     // Hook-side screen geometry for the bogus-motion filter
-    // (`hook_delta_is_bogus`), read once at hook install. A display
-    // change mid-session re-resizes the engine elsewhere; a stale filter
-    // bound only loosens/tightens by the size delta and stays correct
-    // within the ±10px bogus zone against plausible hand motions.
+    // (`hook_delta_is_bogus`), refreshed at hook install and on every
+    // remote-seat arm (`WM_HOOK_KB_ON`).
     static SCREEN_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     static SCREEN_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    // Tracks which VK codes had their KEYDOWN swallowed while MOUSE_RELAY was
+    // armed so only matching KEYUPs are swallowed (a key pressed locally
+    // before crossing still gets its local KEYUP) and any held keys are
+    // flushed as remote KEYUPs when returning home.
+    static SWALLOWED_KEYS: [std::sync::atomic::AtomicBool; 256] =
+        [const { std::sync::atomic::AtomicBool::new(false) }; 256];
     use std::sync::atomic::Ordering;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    SCREEN_W.store(unsafe { GetSystemMetrics(SM_CXSCREEN) }, Ordering::Relaxed);
-    SCREEN_H.store(unsafe { GetSystemMetrics(SM_CYSCREEN) }, Ordering::Relaxed);
+    let (init_w, init_h) = screen_size();
+    SCREEN_W.store(init_w, Ordering::Relaxed);
+    SCREEN_H.store(init_h, Ordering::Relaxed);
 
     // WM_MOUSEMOVE plus the button/wheel events the roaming engine relays:
     // everything the physical mouse generates that must not reach local
@@ -2285,6 +2744,8 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 | WM_RBUTTONUP
                 | WM_MBUTTONDOWN
                 | WM_MBUTTONUP
+                | WM_XBUTTONDOWN
+                | WM_XBUTTONUP
                 | WM_MOUSEWHEEL
                 | WM_MOUSEHWHEEL
         )
@@ -2298,54 +2759,29 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
         }
     }
 
+    unsafe fn flush_swallowed_keys() {
+        for (vk, slot) in SWALLOWED_KEYS.iter().enumerate() {
+            if slot.swap(false, Ordering::SeqCst) {
+                push(RawInput::Key {
+                    code: vk as u16,
+                    down: false,
+                });
+            }
+        }
+    }
+
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let mi = &*(lparam as *const MSLLHOOKSTRUCT);
             // Never re-capture this node's own injected input.
             if mi.flags & LLMHF_INJECTED == 0 {
                 let ev = wparam as u32;
-                // Deskflow kHOOK_RELAY_EVENTS alignment: while this node
-                // controls a remote seat, the physical mouse belongs to the
-                // REMOTE machine — the local UI must never see physical
-                // motion (local cursor frozen at the roaming center; the
-                // v0.2.9 visible center jitter and the "controlling two
-                // devices at once" symptom both came from letting physical
-                // moves through). Local seat (relay off) passes everything
-                // through untouched.
-                //
-                // Feed-then-swallow (macOS tap twin: tap_callback sends the
-                // RawInput BEFORE the armed-swallow check). Relay is armed
-                // exactly while this node is the CONTROLLER — its physical
-                // deltas are the remote seat's input stream, so the events
-                // must reach the roaming engine even though the local UI is
-                // blocked. Swallowing without feeding starves the engine:
-                // the takeover flips the seat but not a single delta streams
-                // and the remote cursor never moves (production 2026-11-13:
-                // Windows→Mac mouse dead — Win input_tx_frames=6 over 26min
-                // vs Mac tx=20822; every controller stint ended before any
-                // delta reached the peer).
-                //
-                // Delta source while frozen: the hook blocks the motion, so
-                // `pt` is the system's proposal = frozen_position +
-                // hardware_delta for EVERY event — differencing consecutive
-                // proposals is flat. The frozen actual cursor position is
-                // the stable reference: delta = pt - GetCursorPos() (the
-                // Barrier center-warp trick, without the warp — the cursor
-                // never moves). A proposal equal to the frozen position is
-                // a clamped tail or an echo, not motion. Buttons/wheel
-                // carry no position state and forward unchanged.
                 if MOUSE_RELAY.load(Ordering::SeqCst) && is_mouse_motion_event(ev) {
                     if ev == WM_MOUSEMOVE {
                         let mut cur = POINT { x: 0, y: 0 };
                         GetCursorPos(&mut cur);
                         let dx = mi.pt.x - cur.x;
                         let dy = mi.pt.y - cur.y;
-                        // v0.2.32: the relay diff is anchored at the recenter
-                        // point like the non-relay path, so a proposal that
-                        // spans the center-to-edge distance is a leaked warp
-                        // echo, not the hand (Deskflow bogusZoneSize). The
-                        // non-relay branch already filtered it; the relay
-                        // branch fed it to the engine as a violent flick.
                         let bogus = hook_delta_is_bogus(
                             dx,
                             dy,
@@ -2386,23 +2822,18 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                                 mask: tetherly_core::BTN_MIDDLE,
                                 down: false,
                             }),
+                            WM_XBUTTONDOWN => {
+                                if let Some(mask) = xbutton_mask(mi.mouseData) {
+                                    push(RawInput::Button { mask, down: true });
+                                }
+                            }
+                            WM_XBUTTONUP => {
+                                if let Some(mask) = xbutton_mask(mi.mouseData) {
+                                    push(RawInput::Button { mask, down: false });
+                                }
+                            }
                             WM_MOUSEWHEEL => {
-                                // RawInput::Wheel carries wheel LINES (one
-                                // unit = one detent), not raw WHEEL_DELTA
-                                // counts: the target-side injectors post one
-                                // line per unit (mac CGScrollEventUnit::Line,
-                                // Windows inject re-multiplies by 120).
-                                // Capturing `mouseData >> 16` verbatim and
-                                // re-scaling at inject amplified one notch by
-                                // 120x (§171-F). §176: smooth (high-res)
-                                // wheels emit sub-detent deltas that a bare
-                                // `raw / 120` per event dropped entirely —
-                                // product decision 2026-11-20 makes smooth
-                                // wheel scrolling a promise, so accumulate
-                                // across events and emit whole detents as
-                                // they complete (never invents a detent from
-                                // one sub-delta event).
-                                let raw = (mi.mouseData >> 16) as i32;
+                                let raw = mouse_data_high_word_signed(mi.mouseData);
                                 let (dx_lines, dy_lines) = hook_wheel_state::accumulate(0, raw);
                                 if dx_lines != 0 || dy_lines != 0 {
                                     push(RawInput::Wheel {
@@ -2412,7 +2843,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                                 }
                             }
                             WM_MOUSEHWHEEL => {
-                                let raw = (mi.mouseData >> 16) as i32;
+                                let raw = mouse_data_high_word_signed(mi.mouseData);
                                 let (dx_lines, dy_lines) = hook_wheel_state::accumulate(raw, 0);
                                 if dx_lines != 0 || dy_lines != 0 {
                                     push(RawInput::Wheel {
@@ -2428,40 +2859,12 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 }
                 match ev {
                     WM_MOUSEMOVE => {
-                        // Drop the echo of a programmatic SetCursorPos warp
-                        // before it can reach the roaming engine; forgetting
-                        // the delta baseline with it makes the first real
-                        // event settle with dx=dy=0 instead of reporting the
-                        // warp displacement (Windows twin of macOS Root-fix
-                        // F).
                         if hook_move_state::take_warp_echo_reset_baseline(mi.pt.x, mi.pt.y) {
                             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
                         }
-                        // MSLLHOOKSTRUCT carries no deltas (macOS CGEvent
-                        // does via MouseEventDeltaX/Y). Derive them from the
-                        // previous hook position: LL hooks observe every
-                        // physical move, so the consecutive-position
-                        // difference IS the real displacement. The roaming
-                        // engine's remote-roam arithmetic and the reverse
-                        // takeover's direction discipline (`Bottom => dy > 0`)
-                        // both consume these — hard zeros here silently dead
-                        // the Windows→Mac takeover (production regression).
-                        //
-                        // v0.2.55: measured against the ACTUAL cursor (the
-                        // relay branch's `pt - GetCursorPos()`), not the
-                        // previous proposal — at a clamped edge consecutive
-                        // proposals differ by the difference of two hand
-                        // deltas, a sawtooth that reset the reverse dwell
-                        // and hid every fast push.
                         let mut cur = POINT { x: 0, y: 0 };
                         let cur = (GetCursorPos(&mut cur) != 0).then_some((cur.x, cur.y));
                         let (mut dx, mut dy) = hook_move_state::advance(mi.pt.x, mi.pt.y, cur);
-                        // Deskflow bogus-motion filter: a delta spanning the
-                        // center-to-edge distance is the leaked displacement
-                        // of a recenter/park warp racing this hook's FIFO
-                        // (in-flight pre-warp event consumed after the echo
-                        // anchored the baseline at the warp target) — drop
-                        // the motion, keep the position chain.
                         if hook_delta_is_bogus(
                             dx,
                             dy,
@@ -2502,14 +2905,36 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                         mask: tetherly_core::BTN_MIDDLE,
                         down: false,
                     }),
-                    WM_MOUSEWHEEL => push(RawInput::Wheel {
-                        dx: 0,
-                        dy: (mi.mouseData >> 16) as i16,
-                    }),
-                    WM_MOUSEHWHEEL => push(RawInput::Wheel {
-                        dx: (mi.mouseData >> 16) as i16,
-                        dy: 0,
-                    }),
+                    WM_XBUTTONDOWN => {
+                        if let Some(mask) = xbutton_mask(mi.mouseData) {
+                            push(RawInput::Button { mask, down: true });
+                        }
+                    }
+                    WM_XBUTTONUP => {
+                        if let Some(mask) = xbutton_mask(mi.mouseData) {
+                            push(RawInput::Button { mask, down: false });
+                        }
+                    }
+                    WM_MOUSEWHEEL => {
+                        let raw = mouse_data_high_word_signed(mi.mouseData);
+                        let (dx_lines, dy_lines) = hook_wheel_state::accumulate(0, raw);
+                        if dx_lines != 0 || dy_lines != 0 {
+                            push(RawInput::Wheel {
+                                dx: dx_lines,
+                                dy: dy_lines,
+                            });
+                        }
+                    }
+                    WM_MOUSEHWHEEL => {
+                        let raw = mouse_data_high_word_signed(mi.mouseData);
+                        let (dx_lines, dy_lines) = hook_wheel_state::accumulate(raw, 0);
+                        if dx_lines != 0 || dy_lines != 0 {
+                            push(RawInput::Wheel {
+                                dx: dx_lines,
+                                dy: dy_lines,
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2522,16 +2947,70 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
             let ki = &*(lparam as *const KBDLLHOOKSTRUCT);
             if ki.flags & LLKHF_INJECTED == 0 {
                 let ev = wparam as u32;
+                let vk = ki.vkCode as u16;
+                let armed = MOUSE_RELAY.load(Ordering::SeqCst);
                 if matches!(ev, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                    push(RawInput::Key {
-                        code: ki.vkCode as u16,
-                        down: true,
-                    });
+                    let already_down =
+                        (vk as usize) < 256 && SWALLOWED_KEYS[vk as usize].load(Ordering::SeqCst);
+                    // Emergency disarm valve (parity with macOS tap_callback):
+                    // 1) Triple-tap Esc (<400ms interval, non-autorepeat)
+                    // 2) Ctrl+Alt+Esc or Ctrl+Win+Esc immediate disarm
+                    if armed && vk == 0x1B && !already_down {
+                        static LAST_ESC_MS: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        static ESC_TAP_COUNT: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        let now = now_mono_ms();
+                        let prev = LAST_ESC_MS.swap(now, Ordering::SeqCst);
+                        let has_ctrl = SWALLOWED_KEYS[0x11].load(Ordering::SeqCst)
+                            || SWALLOWED_KEYS[0xA2].load(Ordering::SeqCst)
+                            || SWALLOWED_KEYS[0xA3].load(Ordering::SeqCst)
+                            || GetAsyncKeyState(0x11) < 0;
+                        let has_alt = SWALLOWED_KEYS[0x12].load(Ordering::SeqCst)
+                            || SWALLOWED_KEYS[0xA4].load(Ordering::SeqCst)
+                            || SWALLOWED_KEYS[0xA5].load(Ordering::SeqCst)
+                            || (ki.flags & LLKHF_ALTDOWN != 0);
+                        let has_win = SWALLOWED_KEYS[0x5B].load(Ordering::SeqCst)
+                            || SWALLOWED_KEYS[0x5C].load(Ordering::SeqCst)
+                            || GetAsyncKeyState(0x5B) < 0
+                            || GetAsyncKeyState(0x5C) < 0;
+                        let is_combo = (has_ctrl && has_alt) || (has_ctrl && has_win);
+                        let is_triple_tap = if now.saturating_sub(prev) < 400 {
+                            ESC_TAP_COUNT.fetch_add(1, Ordering::SeqCst) + 1 >= 3
+                        } else {
+                            ESC_TAP_COUNT.store(1, Ordering::SeqCst);
+                            false
+                        };
+                        if is_combo || is_triple_tap {
+                            ESC_TAP_COUNT.store(0, Ordering::SeqCst);
+                            MOUSE_RELAY.store(false, Ordering::SeqCst);
+                            flush_swallowed_keys();
+                            push(RawInput::EmergencyEscape);
+                            return 1;
+                        }
+                    }
+                    if armed {
+                        if (vk as usize) < 256 {
+                            SWALLOWED_KEYS[vk as usize].store(true, Ordering::SeqCst);
+                        }
+                        push(RawInput::Key {
+                            code: vk,
+                            down: true,
+                        });
+                        return 1;
+                    }
                 } else if matches!(ev, WM_KEYUP | WM_SYSKEYUP) {
-                    push(RawInput::Key {
-                        code: ki.vkCode as u16,
-                        down: false,
-                    });
+                    let was_swallowed = (vk as usize) < 256
+                        && SWALLOWED_KEYS[vk as usize].swap(false, Ordering::SeqCst);
+                    if armed {
+                        push(RawInput::Key {
+                            code: vk,
+                            down: false,
+                        });
+                        if was_swallowed {
+                            return 1;
+                        }
+                    }
                 }
             }
         }
@@ -2572,9 +3051,12 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 }
                 match msg.message {
                     WM_HOOK_KB_ON => {
+                        let (sw, sh) = screen_size();
+                        SCREEN_W.store(sw, Ordering::Relaxed);
+                        SCREEN_H.store(sh, Ordering::Relaxed);
                         // Remote seat: arm the keyboard hook AND switch the
                         // mouse hook into relay mode (swallow physical mouse
-                        // events; Deskflow kHOOK_RELAY_EVENTS).
+                        // & keyboard events; Deskflow kHOOK_RELAY_EVENTS).
                         MOUSE_RELAY.store(true, Ordering::SeqCst);
                         if keyboard.is_null() {
                             keyboard = SetWindowsHookExW(
@@ -2586,8 +3068,10 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                         }
                     }
                     WM_HOOK_KB_OFF => {
-                        // Local seat: pass everything through again.
+                        // Local seat: pass everything through again, and flush
+                        // key-ups for any keys still held on the remote seat.
                         MOUSE_RELAY.store(false, Ordering::SeqCst);
+                        flush_swallowed_keys();
                         if !keyboard.is_null() {
                             UnhookWindowsHookEx(keyboard);
                             keyboard = std::ptr::null_mut();
@@ -2596,6 +3080,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                     _ => {}
                 }
             }
+            flush_swallowed_keys();
             if !keyboard.is_null() {
                 UnhookWindowsHookEx(keyboard);
             }
@@ -5330,5 +5815,31 @@ mod secure_input_tests {
     #[test]
     fn the_live_query_is_callable() {
         eprintln!("secure input holder: {:?}", super::secure_input_holder());
+    }
+
+    #[test]
+    fn win_mouse_wheel_high_word_preserves_negative_scroll_sign() {
+        // -120 in the high word of MSLLHOOKSTRUCT::mouseData is 0xFF88_0000.
+        // Unsigned `(mouseData >> 16) as i32` previously turned this into +65416 (+32 lines UP)!
+        let down_one_notch: u32 = ((-120i16 as u16) as u32) << 16;
+        assert_eq!(down_one_notch, 0xFF88_0000);
+        let raw = super::mouse_data_high_word_signed(down_one_notch);
+        assert_eq!(raw, -120);
+        let mut rem = 0;
+        assert_eq!(super::wheel_accumulate(&mut rem, raw), -1);
+        assert_eq!(rem, 0);
+
+        let up_half_notch: u32 = ((60i16 as u16) as u32) << 16;
+        assert_eq!(super::mouse_data_high_word_signed(up_half_notch), 60);
+        assert_eq!(super::wheel_accumulate(&mut rem, 60), 0);
+        assert_eq!(super::wheel_accumulate(&mut rem, 60), 1);
+    }
+
+    #[test]
+    fn win_xbutton_high_word_maps_to_side_buttons() {
+        assert_eq!(super::xbutton_mask(1 << 16), Some(tetherly_core::BTN_X1));
+        assert_eq!(super::xbutton_mask(2 << 16), Some(tetherly_core::BTN_X2));
+        assert_eq!(super::xbutton_mask(0), None);
+        assert_eq!(super::xbutton_mask(3 << 16), None);
     }
 }

@@ -195,6 +195,7 @@ pub fn init(data_dir: &Path, stdout_tty: bool) {
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        crate::platform::restore_system_cursor_if_hidden();
         let thread = std::thread::current();
         let location = info
             .location()

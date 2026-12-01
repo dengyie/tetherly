@@ -670,8 +670,20 @@ impl Node {
             let files = node.probe_drag_files(baseline).await;
             // The physical release never reaches this machine's OS while the
             // seat is remote: end the local drag (Esc so nothing drops at
-            // the edge) and release the button it still believes is held.
-            node.handoff_inject(!files.is_empty(), true);
+            // the edge) and release the button it still believes is held,
+            // ONLY if the carry was not already cancelled by a quick return
+            // back to the local seat while probing.
+            let still_remote_carry = node
+                .shared
+                .drag_handoff
+                .lock()
+                .expect("drag_handoff")
+                .out
+                .as_ref()
+                .is_some_and(|o| o.peer == peer);
+            if still_remote_carry {
+                node.handoff_inject(!files.is_empty(), true);
+            }
             if files.is_empty() {
                 info!(peer = %peer, "lmb held across the edge; no dragged files on the pasteboard");
             }

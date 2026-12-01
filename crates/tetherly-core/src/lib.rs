@@ -55,7 +55,7 @@ pub use action::{
     MAX_ACTION_ICON_LEN, MAX_ACTION_ID_LEN, MAX_ACTION_NAME_LEN, MAX_ACTION_OUTPUT_LEN,
     MAX_ACTION_TIMEOUT_SECS, MIN_ACTION_TIMEOUT_SECS,
 };
-pub use allowlist::{sanitize_file_name, OpenAllowlist, OpenRule};
+pub use allowlist::{normalize_windows_file_name, sanitize_file_name, OpenAllowlist, OpenRule};
 pub use ancs::{
     ancs_actions, ancs_backoff_delay, ancs_source_id, parse_ble_address, AncsCharacteristic,
     AncsEvent, AncsIngress, AncsNotification, AncsState, AncsTransport, BleAddress, Category,
@@ -122,9 +122,9 @@ pub use hello::Hello;
 pub use input::{
     input_units_cap, is_input_type, legacy_compat_frame, CursorSeat, InputClient, InputEvent,
     InputKind, InputServer, InputSink, MemorySink, ScreenEdge, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
-    INPUT_MAGIC, INPUT_SINK_TRACE_MAX, LEGACY_SCREEN_UNITS, SCREEN_UNITS, TYPE_INPUT_BUTTON,
-    TYPE_INPUT_CLIP_HINT, TYPE_INPUT_ENTER, TYPE_INPUT_KEY, TYPE_INPUT_LEAVE, TYPE_INPUT_MOVE,
-    TYPE_INPUT_MOVE_FINE, TYPE_INPUT_WHEEL,
+    BTN_X1, BTN_X2, INPUT_MAGIC, INPUT_SINK_TRACE_MAX, LEGACY_SCREEN_UNITS, SCREEN_UNITS,
+    TYPE_INPUT_BUTTON, TYPE_INPUT_CLIP_HINT, TYPE_INPUT_ENTER, TYPE_INPUT_KEY, TYPE_INPUT_LEAVE,
+    TYPE_INPUT_MOVE, TYPE_INPUT_MOVE_FINE, TYPE_INPUT_WHEEL,
 };
 pub use input_tunnel::{
     InputTunnelHeartbeatFrame, InputTunnelReleaseFrame, InputTunnelRequestFrame,

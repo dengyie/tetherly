@@ -5,6 +5,7 @@ use super::*;
 use crate::events::UiEvent;
 use crate::store::{save_topology_layout, save_topology_policy, TopologyLayout, TopologyPolicy};
 use std::collections::HashMap;
+use tetherly_core::frame::InnerFrame;
 use tetherly_core::{
     CoreError, DeviceId, DisplayEdge, DisplayRect, EdgeCrossingConfig, EdgeNeighbor,
     TopologyStateFrame, TopologySyncReqFrame, TopologyValidator,
@@ -535,6 +536,34 @@ impl Node {
         Ok(sent)
     }
 
+    /// Build a `TopologyStateFrame` to send on session attach when this node
+    /// has spatial neighbor links configured and the peer is eligible. Keeps
+    /// bare nodes (and unit tests with empty topology) wire-quiet on attach
+    /// while ensuring configured topologies sync automatically on connect.
+    pub(crate) fn initial_topology_frame_for_peer(&self, peer: &DeviceId) -> Option<InnerFrame> {
+        let policy = self.topology_policy();
+        let profile = self.peer_profile(peer);
+        if !policy.enabled || !policy.is_peer_eligible(&profile) {
+            return None;
+        }
+        self.topology_refresh_auto_display();
+        let (display, neighbors, config) = {
+            let layout = self.shared.topology_layout.lock().expect("topology_layout");
+            if layout.neighbors.is_empty() {
+                return None;
+            }
+            (layout.display, layout.neighbors.clone(), layout.config)
+        };
+        let frame = TopologyStateFrame {
+            device_id: self.shared.identity.device_id().to_string(),
+            display,
+            neighbors,
+            config,
+            timestamp_ms: self.shared.clock.unix_ms(),
+        };
+        frame.to_frame().ok()
+    }
+
     /// Ingest and process an inbound TopologyStateFrame from a connected peer.
     pub fn receive_topology_state(&self, peer: &DeviceId, mut frame: TopologyStateFrame) {
         let now_ms = self.shared.clock.unix_ms();
@@ -556,9 +585,73 @@ impl Node {
         let height = frame.display.height;
         let scale_factor = frame.display.scale_factor;
 
+        let my_id = self.shared.identity.device_id().to_string();
+        let reciprocal = if policy.auto_link_paired_peers && self.is_trusted(peer) {
+            frame
+                .neighbors
+                .iter()
+                .find(|(_, n)| n.peer_id == my_id)
+                .map(|(peer_edge, n)| {
+                    (
+                        n.peer_edge,
+                        EdgeNeighbor {
+                            peer_id: peer_str.clone(),
+                            peer_edge: *peer_edge,
+                            offset: (-n.offset).clamp(-4096, 4096),
+                        },
+                    )
+                })
+        } else {
+            None
+        };
+
         {
             let mut cache = self.shared.peer_topologies.lock().expect("peer_topologies");
             cache.insert(peer_str.clone(), frame);
+        }
+
+        if let Some((my_edge, neighbor)) = reciprocal {
+            let auto_linked = {
+                let mut layout = self.shared.topology_layout.lock().expect("topology_layout");
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    layout.neighbors.entry(my_edge)
+                {
+                    slot.insert(neighbor.clone());
+                    let _ = save_topology_layout(&self.shared.cfg.data_dir, &layout);
+                    Some(layout.neighbors.len())
+                } else {
+                    None
+                }
+            };
+            if let Some(neighbors_count) = auto_linked {
+                self.emit(UiEvent::topology_changed(
+                    policy.enabled,
+                    neighbors_count,
+                    now_ms,
+                ));
+                self.record_audit(
+                    AuditCategory::Config,
+                    AuditSeverity::Info,
+                    "topology_neighbor_auto_linked",
+                    Some(peer_str.clone()),
+                    format!(
+                        "Auto-linked reciprocal local edge {:?} -> peer {} ({}) edge {:?} offset {}",
+                        my_edge, alias, peer_str, neighbor.peer_edge, neighbor.offset
+                    ),
+                    true,
+                );
+                // Reply once with our own display & updated neighbor table so
+                // the peer learns our resolution/scale immediately too.
+                let node = self.clone_handle();
+                let target = peer.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        if let Some(reply) = node.initial_topology_frame_for_peer(&target) {
+                            let _ = node.send_to(&target, reply).await;
+                        }
+                    });
+                }
+            }
         }
 
         self.emit(UiEvent::peer_topology_updated(
@@ -669,5 +762,68 @@ mod auto_display_tests {
         let mut l = layout(false);
         assert!(!apply_display_probe(&mut l, Some((1920, 1080, Some(1.0)))));
         assert!(!apply_display_probe(&mut l, Some((1920, 1080, None))));
+    }
+
+    #[tokio::test]
+    async fn receive_topology_state_auto_links_reciprocal_edge_for_trusted_peer() {
+        use tetherly_core::{
+            DisplayEdge, EdgeCrossingConfig, EdgeNeighbor, TopologyStateFrame, TrustStore,
+        };
+        let (laptop, dir_laptop) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("topo-reciprocal-laptop");
+        let (desktop, dir_desktop) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("topo-reciprocal-desktop");
+
+        let desktop_id = desktop.identity().device_id();
+        let laptop_id = laptop.identity().device_id();
+        laptop
+            .shared
+            .trust
+            .lock()
+            .unwrap()
+            .put(tetherly_core::TrustedPeer {
+                device_id: desktop_id.clone(),
+                alias: "home-win".into(),
+                id_pk: *desktop.identity().id_pk(),
+                n_pk: *desktop.identity().n_pk(),
+                paired_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+
+        // Desktop places Laptop on its Right edge (`peer_edge = Left`, `offset = 120`).
+        let mut neighbors = std::collections::HashMap::new();
+        neighbors.insert(
+            DisplayEdge::Right,
+            EdgeNeighbor {
+                peer_id: laptop_id.to_string(),
+                peer_edge: DisplayEdge::Left,
+                offset: 120,
+            },
+        );
+        laptop.receive_topology_state(
+            desktop_id,
+            TopologyStateFrame {
+                device_id: desktop_id.to_string(),
+                display: DisplayRect::new(1920, 1080, 1.0),
+                neighbors,
+                config: EdgeCrossingConfig::default(),
+                timestamp_ms: 100,
+            },
+        );
+
+        let report = laptop.topology_layout();
+        let left = report
+            .neighbors
+            .get(&DisplayEdge::Left)
+            .expect("reciprocal Left edge must be auto-linked on laptop");
+        assert_eq!(left.peer_id, desktop_id.to_string());
+        assert_eq!(left.peer_edge, DisplayEdge::Right);
+        assert_eq!(left.offset, -120);
+
+        laptop.shutdown();
+        desktop.shutdown();
+        let _ = std::fs::remove_dir_all(dir_laptop);
+        let _ = std::fs::remove_dir_all(dir_desktop);
     }
 }

@@ -153,43 +153,20 @@ mod macos_tray {
                     }
                 };
                 let result = runtime.block_on(async {
-                    let intent = serde_json::json!({ "paths": paths });
-                    let (code, body) = tetherly_loopback::loopback_post(
-                        ui_port,
-                        "/api/file/drag/intent",
-                        &serde_json::to_vec(&intent).unwrap_or_default(),
-                    )
-                    .await?;
-                    if code != 200 {
-                        anyhow::bail!(
-                            "drag intent failed ({code}): {}",
-                            String::from_utf8_lossy(&body)
-                        );
-                    }
-                    let resp: serde_json::Value = serde_json::from_slice(&body)?;
-                    let drag_id = resp["signal"]
-                        .get("drag_id")
-                        .and_then(|v| v.as_u64())
-                        .ok_or_else(|| anyhow::anyhow!("drag intent reply missing drag_id"))?;
-                    let confirm = serde_json::json!({ "drag_id": drag_id });
-                    // The confirm handler hashes every payload file before it
-                    // answers — a 30s budget reports false failures on big
-                    // drops while the transfer actually proceeds.
-                    const DRAG_CONFIRM_CONNECT: std::time::Duration =
-                        std::time::Duration::from_secs(5);
-                    const DRAG_CONFIRM_REQUEST: std::time::Duration =
-                        std::time::Duration::from_secs(300);
+                    let payload = serde_json::json!({ "paths": paths });
+                    const SHELF_CONNECT: std::time::Duration = std::time::Duration::from_secs(5);
+                    const SHELF_REQUEST: std::time::Duration = std::time::Duration::from_secs(300);
                     let (code, body) = tetherly_loopback::loopback_post_with_deadlines(
                         ui_port,
-                        "/api/file/drag/confirm",
-                        &serde_json::to_vec(&confirm).unwrap_or_default(),
-                        DRAG_CONFIRM_CONNECT,
-                        DRAG_CONFIRM_REQUEST,
+                        "/api/v1/shelf",
+                        &serde_json::to_vec(&payload).unwrap_or_default(),
+                        SHELF_CONNECT,
+                        SHELF_REQUEST,
                     )
                     .await?;
-                    if code != 200 {
+                    if code >= 300 {
                         anyhow::bail!(
-                            "drag confirm failed ({code}): {}",
+                            "tray shelf add failed ({code}): {}",
                             String::from_utf8_lossy(&body)
                         );
                     }
@@ -360,7 +337,10 @@ mod macos_tray {
                 );
             }
             "close" => hide_panel(),
-            "quit" => std::process::exit(0),
+            "quit" => {
+                crate::platform::restore_system_cursor_if_hidden();
+                std::process::exit(0);
+            }
             "resize" => {
                 if let Some(h) = value["height"].as_f64() {
                     resize_panel(h.clamp(PANEL_MIN_H, PANEL_MAX_H));
@@ -1228,6 +1208,7 @@ mod windows_tray {
                         open_main(port);
                     }
                 } else if id == IDM_EXIT {
+                    crate::platform::restore_system_cursor_if_hidden();
                     std::process::exit(0);
                 }
                 0
@@ -1444,42 +1425,22 @@ mod windows_tray {
                         }
                     };
                     let result = runtime.block_on(async {
-                        let intent = serde_json::json!({ "paths": paths });
-                        let (code, body) = tetherly_loopback::loopback_post(
-                            ui_port,
-                            "/api/file/drag/intent",
-                            &serde_json::to_vec(&intent).unwrap_or_default(),
-                        )
-                        .await?;
-                        if code != 200 {
-                            anyhow::bail!(
-                                "drag intent failed ({code}): {}",
-                                String::from_utf8_lossy(&body)
-                            );
-                        }
-                        let resp: serde_json::Value = serde_json::from_slice(&body)?;
-                        let drag_id = resp["signal"]
-                            .get("drag_id")
-                            .and_then(|v| v.as_u64())
-                            .ok_or_else(|| anyhow::anyhow!("drag intent reply missing drag_id"))?;
-                        let confirm = serde_json::json!({ "drag_id": drag_id });
-                        // Wide budget: confirm hashes the payload before it
-                        // answers (see the macOS drop path above).
-                        const DRAG_CONFIRM_CONNECT: std::time::Duration =
+                        let payload = serde_json::json!({ "paths": paths });
+                        const SHELF_CONNECT: std::time::Duration =
                             std::time::Duration::from_secs(5);
-                        const DRAG_CONFIRM_REQUEST: std::time::Duration =
+                        const SHELF_REQUEST: std::time::Duration =
                             std::time::Duration::from_secs(300);
                         let (code, body) = tetherly_loopback::loopback_post_with_deadlines(
                             ui_port,
-                            "/api/file/drag/confirm",
-                            &serde_json::to_vec(&confirm).unwrap_or_default(),
-                            DRAG_CONFIRM_CONNECT,
-                            DRAG_CONFIRM_REQUEST,
+                            "/api/v1/shelf",
+                            &serde_json::to_vec(&payload).unwrap_or_default(),
+                            SHELF_CONNECT,
+                            SHELF_REQUEST,
                         )
                         .await?;
-                        if code != 200 {
+                        if code >= 300 {
                             anyhow::bail!(
-                                "drag confirm failed ({code}): {}",
+                                "tray shelf add failed ({code}): {}",
                                 String::from_utf8_lossy(&body)
                             );
                         }

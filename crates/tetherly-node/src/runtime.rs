@@ -451,6 +451,21 @@ pub struct NodeConfigReport {
     pub ancs_peripheral: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionDirection {
+    Inbound,
+    Outbound,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum OverlayPeerScanEntry {
+    KnownPeer(DeviceId),
+    Backoff {
+        fails: u32,
+        retry_after: std::time::Instant,
+    },
+}
+
 struct Shared {
     identity: Identity,
     cfg: NodeConfig,
@@ -471,6 +486,19 @@ struct Shared {
     input_reconnect_deadline: Mutex<Option<std::time::Instant>>,
     input_buffered_frames: Mutex<VecDeque<InnerFrame>>,
     live: Mutex<HashMap<DeviceId, LivePeer>>,
+    /// Sticky peer platform cache so `keymap = "auto"` still knows whether the
+    /// peer is Windows or macOS across transient control-session reconnects.
+    peer_platforms: Mutex<HashMap<DeviceId, String>>,
+    /// Per-peer `(direction, established_at_ms)` for deterministic glare resolution.
+    session_meta: Mutex<HashMap<DeviceId, (SessionDirection, u64)>>,
+    /// Concrete `(ip, port)` listener sockets already bound by this node, used
+    /// to dynamically bind newly appeared DHCP / EasyTier addresses without
+    /// restarting the daemon.
+    bound_listen_addrs: Mutex<std::collections::HashSet<SocketAddr>>,
+    /// Overlay mesh scan cache: remembers `overlay_ip -> DeviceId` (so LAN-promoted
+    /// peers aren't redialed every 5s) and exponential backoff for non-Tetherly
+    /// EasyTier nodes.
+    overlay_peer_cache: Mutex<HashMap<std::net::Ipv4Addr, OverlayPeerScanEntry>>,
     ping_waiters: Mutex<HashMap<DeviceId, Vec<oneshot::Sender<u64>>>>,
     pending_out: Mutex<HashMap<String, OutboundFile>>,
     active_transfers: Mutex<HashMap<String, ActiveTransfer>>,

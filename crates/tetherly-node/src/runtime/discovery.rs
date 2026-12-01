@@ -899,6 +899,8 @@ impl Node {
     }
 
     pub async fn refresh_network(&self) -> NetworkRefreshReport {
+        crate::lan::invalidate_interface_cache();
+        self.reconcile_listeners().await;
         let ifaces = crate::lan::interface_report();
         let ifaces_scanned = ifaces.len();
         let ifaces_listening = ifaces.iter().filter(|i| i.listen).count();
@@ -1508,14 +1510,52 @@ impl Node {
             warn!(peer = %sess.peer_id, "outbound dial aborted: peer is blocked");
             return Err(CoreError::PeerBlocked(sess.peer_id.to_string()).into());
         }
+        let peer_id_str = sess.peer_id.to_string();
         self.persist_trust();
-        let _ = remember_route(
-            &self.shared.cfg.data_dir,
-            sess.peer_id.as_str(),
-            &addr.to_string(),
-        );
-        self.attach(sess).await;
+        if self
+            .attach_with_direction(sess, super::SessionDirection::Outbound)
+            .await
+        {
+            let _ = remember_route(&self.shared.cfg.data_dir, &peer_id_str, &addr.to_string());
+        }
         Ok(())
+    }
+
+    /// Background overlay scan dial: never consumes/exposes an active pairing
+    /// PIN (`session_config_inner(false)`) and returns the proven `DeviceId` so
+    /// `overlay_scan_loop` can cache `overlay_ip -> DeviceId`.
+    pub(super) async fn dial_overlay_probe(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<Option<DeviceId>, tetherly_net::NetError> {
+        if self.already_live_on_ip(addr) {
+            return Ok(None);
+        }
+        let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
+        let mut cfg = self.session_config_inner(false);
+        cfg.handshake_timeout = super::RECONNECT_CONNECT_TIMEOUT;
+        let sess = match dial_session(stream, addr, &cfg).await {
+            Ok(s) => s,
+            Err(e) => {
+                self.shared.telemetry.record_handshake_failed();
+                return Err(e);
+            }
+        };
+        if self.is_blocked(sess.peer_id.as_str()) {
+            return Err(CoreError::PeerBlocked(sess.peer_id.to_string()).into());
+        }
+        let peer_id = sess.peer_id.clone();
+        if self
+            .attach_with_direction(sess, super::SessionDirection::Outbound)
+            .await
+        {
+            let _ = remember_route(
+                &self.shared.cfg.data_dir,
+                peer_id.as_str(),
+                &addr.to_string(),
+            );
+        }
+        Ok(Some(peer_id))
     }
 }
 

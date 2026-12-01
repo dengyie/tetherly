@@ -31,6 +31,8 @@ pub const INPUT_SINK_TRACE_MAX: usize = 256;
 pub const BTN_LEFT: u8 = 1;
 pub const BTN_RIGHT: u8 = 2;
 pub const BTN_MIDDLE: u8 = 4;
+pub const BTN_X1: u8 = 8;
+pub const BTN_X2: u8 = 16;
 
 pub const KEY_DOWN: u8 = 1;
 pub const KEY_UP: u8 = 0;
@@ -1513,7 +1515,7 @@ impl<S: InputSink> InputClient<S> {
     /// boundary crossings, and unexpected disconnections.
     pub fn release_all_inputs(&mut self) {
         if self.buttons_down != 0 {
-            let btns = [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE];
+            let btns = [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_X1, BTN_X2];
             for &mask in &btns {
                 if (self.buttons_down & mask) != 0 {
                     self.sink.button(mask, false);
@@ -1658,6 +1660,12 @@ impl<S: InputSink> InputClient<S> {
         self.release_all_inputs();
         self.focused = false;
         self.interior = false;
+    }
+}
+
+impl<S: InputSink> Drop for InputClient<S> {
+    fn drop(&mut self) {
+        self.release_all_inputs();
     }
 }
 
@@ -2954,5 +2962,44 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_compat_frame(key.clone()), key);
         assert_eq!(input_units_cap(), format!("inputunits={SCREEN_UNITS}"));
+    }
+
+    #[test]
+    fn input_client_drop_releases_held_keys_and_side_buttons() {
+        use std::sync::{Arc, Mutex};
+
+        struct SharedSink(Arc<Mutex<MemorySink>>);
+        impl InputSink for SharedSink {
+            fn move_abs(&mut self, x: i32, y: i32) {
+                self.0.lock().unwrap().move_abs(x, y);
+            }
+            fn button(&mut self, mask: u8, down: bool) {
+                self.0.lock().unwrap().button(mask, down);
+            }
+            fn wheel(&mut self, dx: i16, dy: i16) {
+                self.0.lock().unwrap().wheel(dx, dy);
+            }
+            fn key(&mut self, code: u16, down: bool, mods: u8) {
+                self.0.lock().unwrap().key(code, down, mods);
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(MemorySink::default()));
+        {
+            let mut client = InputClient::new(SharedSink(Arc::clone(&shared)));
+            client.apply(InputEvent::enter(1)).unwrap();
+            client.apply(InputEvent::button(2, BTN_X1, true)).unwrap();
+            client.apply(InputEvent::button(3, BTN_X2, true)).unwrap();
+            client.apply(InputEvent::key(4, 0xA2, true, 0)).unwrap(); // VK_LCONTROL
+            assert_eq!(shared.lock().unwrap().buttons, BTN_X1 | BTN_X2);
+            assert_eq!(shared.lock().unwrap().keys_down, vec![0xA2]);
+            // Drop without calling on_peer_gone (simulates task abort on reverse takeover).
+        }
+        let guard = shared.lock().unwrap();
+        assert_eq!(guard.buttons, 0, "Drop must release held mouse buttons");
+        assert!(
+            guard.keys_down.is_empty(),
+            "Drop must release held modifier keys"
+        );
     }
 }

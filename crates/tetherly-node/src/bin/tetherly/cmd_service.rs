@@ -59,7 +59,23 @@ pub(crate) const SERVICE_TASK_NAME: &str = WINDOWS_TASK_NAME;
 /// guessing (`lifecycle.rs` uses the same trick for self-restart).
 #[cfg(any(target_os = "macos", windows))]
 fn daemon_exe() -> Result<PathBuf> {
-    std::env::current_exe().map_err(|e| anyhow::anyhow!("current_exe: {e}"))
+    let exe = std::env::current_exe().map_err(|e| anyhow::anyhow!("current_exe: {e}"))?;
+    if exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("tetherly-cli"))
+    {
+        let sibling_name = if cfg!(windows) {
+            "tetherly.exe"
+        } else {
+            "tetherly"
+        };
+        let sibling = exe.with_file_name(sibling_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Ok(exe)
 }
 
 /// The hand-built production chain on home-win: a SYSTEM logon task
@@ -70,7 +86,7 @@ fn daemon_exe() -> Result<PathBuf> {
 #[cfg(any(windows, test))]
 pub(crate) const SYSTEM_LAUNCHER_TASK: &str = "TetherlySystemLauncher";
 
-/// PowerShell for `install`; prints `system-launcher` or `installed`.
+/// PowerShell for non-elevated `install`; prints `system-launcher` or `installed`.
 #[cfg(any(windows, test))]
 pub(crate) fn install_script(exe: &str) -> String {
     format!(
@@ -83,10 +99,37 @@ Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false
 }} else {{
   $a = New-ScheduledTaskAction -Execute '{exe}' -Argument 'run'
   $t = New-ScheduledTaskTrigger -AtLogOn
-  $s = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 5) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
+  $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 5) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
   Register-ScheduledTask -TaskName '{name}' -Action $a -Trigger $t -Settings $s -RunLevel Highest -Force | Out-Null
   'installed'
 }}"#,
+        exe = exe.replace('\'', "''"),
+        name = WINDOWS_TASK_NAME,
+        sys = SYSTEM_LAUNCHER_TASK,
+    )
+}
+
+/// PowerShell for elevated `install`: registers/updates the self-contained
+/// `TetherlySystemLauncher` (`NT AUTHORITY\SYSTEM`, `AtStartup` + `AtLogOn`,
+/// battery-safe for laptops) and idempotently opens scoped Windows Defender
+/// Firewall rules for LAN + EasyTier/CGNAT subnets.
+#[cfg(any(windows, test))]
+pub(crate) fn install_elevated_script(exe: &str) -> String {
+    format!(
+        r#"if (Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue) {{
+  Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false
+}}
+$a = New-ScheduledTaskAction -Execute '{exe}' -Argument 'run'
+$t1 = New-ScheduledTaskTrigger -AtStartup
+$t2 = New-ScheduledTaskTrigger -AtLogOn
+$p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName '{sys}' -Action $a -Trigger @($t1, $t2) -Principal $p -Settings $s -Force | Out-Null
+Remove-NetFirewallRule -DisplayName 'Tetherly P2P TCP' -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName 'Tetherly P2P TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort '45717-45720' -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16','100.64.0.0/10') -Profile Any | Out-Null
+Remove-NetFirewallRule -DisplayName 'Tetherly mDNS UDP' -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName 'Tetherly mDNS UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -RemoteAddress @('LocalSubnet','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16') -Profile Any | Out-Null
+'system-launcher'"#,
         exe = exe.replace('\'', "''"),
         name = WINDOWS_TASK_NAME,
         sys = SYSTEM_LAUNCHER_TASK,
@@ -105,12 +148,24 @@ mod windows_script_tests {
         assert!(sys_branch.contains("Unregister-ScheduledTask -TaskName 'TetherlyDaemon'"));
         assert!(!sys_branch.contains("Register-ScheduledTask -TaskName"));
         assert!(ps.contains("Register-ScheduledTask -TaskName 'TetherlyDaemon'"));
+        assert!(ps.contains("-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries"));
     }
 
     #[test]
     fn install_script_escapes_single_quotes() {
         let ps = install_script(r"C:\Users\o'brien\tetherly.exe");
         assert!(ps.contains("o''brien"));
+    }
+
+    #[test]
+    fn elevated_install_registers_battery_safe_system_launcher_and_firewall() {
+        let ps = install_elevated_script(r"C:\Program Files\Tetherly\tetherly.exe");
+        assert!(ps.contains("Register-ScheduledTask -TaskName 'TetherlySystemLauncher'"));
+        assert!(ps.contains("NT AUTHORITY\\SYSTEM"));
+        assert!(ps.contains("-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries"));
+        assert!(ps.contains("Tetherly P2P TCP"));
+        assert!(ps.contains("45717-45720"));
+        assert!(ps.contains("Tetherly mDNS UDP"));
     }
 }
 
@@ -410,25 +465,43 @@ mod windows_impl {
         Ok(text)
     }
 
-    /// Register the per-user logon task, unless the SYSTEM launcher chain
-    /// already autostarts the daemon (then remove any stray per-user task).
-    /// The restart interval keeps a crashed daemon coming back within
-    /// 5 minutes; the daemon's instance lock makes any overlap harmless.
+    /// Register the autostart task. When running elevated (Administrator / SYSTEM),
+    /// registers the self-contained `TetherlySystemLauncher` (`NT AUTHORITY\SYSTEM`,
+    /// `AtStartup` + `AtLogOn`, battery-safe) and scoped Windows Defender Firewall
+    /// rules; when non-elevated, defers to `TetherlySystemLauncher` if present or
+    /// installs the per-user `TetherlyDaemon` logon task.
     pub(crate) fn install(json: bool) -> Result<()> {
         let exe = daemon_exe()?;
-        let out = powershell(&install_script(&exe.display().to_string()))?;
+        let exe_str = exe.display().to_string();
+        let script = if tetherly_node::cred::is_process_elevated() {
+            install_elevated_script(&exe_str)
+        } else {
+            install_script(&exe_str)
+        };
+        let out = powershell(&script)?;
         let result = if out.contains("system-launcher") {
             "system-launcher"
         } else {
             "installed"
         };
+        let task_name = if result == "system-launcher" {
+            SYSTEM_LAUNCHER_TASK
+        } else {
+            SERVICE_TASK_NAME
+        };
         if json {
             println!(
                 "{}",
-                serde_json::json!({"platform": "windows", "result": result, "task": SERVICE_TASK_NAME})
+                serde_json::json!({
+                    "platform": "windows",
+                    "result": result,
+                    "task": task_name,
+                    "exe": exe_str,
+                })
             );
         } else if result == "system-launcher" {
             println!("autostart provided by scheduled task '{SYSTEM_LAUNCHER_TASK}' (SYSTEM); '{SERVICE_TASK_NAME}' not registered");
+            println!("runs: {} run", exe.display());
         } else {
             println!("installed: scheduled task '{SERVICE_TASK_NAME}' (logon trigger, restart on failure)");
             println!("runs: {} run", exe.display());
@@ -437,9 +510,19 @@ mod windows_impl {
     }
 
     pub(crate) fn uninstall(json: bool) -> Result<()> {
-        powershell(&format!(
-            "Unregister-ScheduledTask -TaskName '{SERVICE_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"
-        ))?;
+        let script = if tetherly_node::cred::is_process_elevated() {
+            format!(
+                "Unregister-ScheduledTask -TaskName '{SERVICE_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue; \
+                 Unregister-ScheduledTask -TaskName '{SYSTEM_LAUNCHER_TASK}' -Confirm:$false -ErrorAction SilentlyContinue; \
+                 Remove-NetFirewallRule -DisplayName 'Tetherly P2P TCP' -ErrorAction SilentlyContinue; \
+                 Remove-NetFirewallRule -DisplayName 'Tetherly mDNS UDP' -ErrorAction SilentlyContinue"
+            )
+        } else {
+            format!(
+                "Unregister-ScheduledTask -TaskName '{SERVICE_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue"
+            )
+        };
+        powershell(&script)?;
         if !json {
             println!("uninstalled: {SERVICE_TASK_NAME}");
         }

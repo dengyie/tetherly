@@ -367,22 +367,16 @@ impl ClipHub {
     /// hash/sequence. The node commits it only after every target accepts the
     /// frame into its bounded session queue.
     pub fn preview_local(&self, text: &str) -> Result<Option<ClipSet>, CoreError> {
-        if text.len() > CLIP_TEXT_MAX {
-            return Err(CoreError::ClipboardTooLarge);
-        }
-        let hash = hex_sha256(text.as_bytes());
-        if self.last_hash.as_deref() == Some(hash.as_str()) {
+        let clip = ClipSet::text(self.last_seq.saturating_add(1), text)?;
+        if self.last_hash.as_deref() == Some(clip.hash.as_str()) {
             return Ok(None);
         }
-        Ok(Some(ClipSet::text(self.last_seq.saturating_add(1), text)?))
+        Ok(Some(clip))
     }
 
     /// Preview an explicit local send, even when its hash matches the last
     /// committed frame. The state is committed separately after delivery.
     pub fn preview_force_local(&self, text: &str) -> Result<ClipSet, CoreError> {
-        if text.len() > CLIP_TEXT_MAX {
-            return Err(CoreError::ClipboardTooLarge);
-        }
         ClipSet::text(self.last_seq.saturating_add(1), text)
     }
 
@@ -394,33 +388,44 @@ impl ClipHub {
 
     /// Local user copied text. None if it is the same bytes we just wrote.
     pub fn prepare_local(&mut self, text: &str) -> Result<Option<ClipSet>, CoreError> {
-        if text.len() > CLIP_TEXT_MAX {
-            return Err(CoreError::ClipboardTooLarge);
-        }
-        let hash = hex_sha256(text.as_bytes());
-        if self.last_hash.as_deref() == Some(hash.as_str()) {
+        let clip = ClipSet::text(self.last_seq.saturating_add(1), text)?;
+        if self.last_hash.as_deref() == Some(clip.hash.as_str()) {
             return Ok(None);
         }
-        self.last_seq = self.last_seq.saturating_add(1);
-        self.last_hash = Some(hash);
-        Ok(Some(ClipSet::text(self.last_seq, text)?))
+        self.last_seq = clip.clip_seq;
+        self.last_hash = Some(clip.hash.clone());
+        Ok(Some(clip))
     }
 
     /// User or loopback client explicitly requested to broadcast `text`.
     /// Generates a new `ClipSet` and advances `last_seq` even if the hash matches.
     pub fn force_prepare_local(&mut self, text: &str) -> Result<ClipSet, CoreError> {
-        if text.len() > CLIP_TEXT_MAX {
-            return Err(CoreError::ClipboardTooLarge);
-        }
-        let hash = hex_sha256(text.as_bytes());
-        self.last_seq = self.last_seq.saturating_add(1);
-        self.last_hash = Some(hash);
-        ClipSet::text(self.last_seq, text)
+        let clip = ClipSet::text(self.last_seq.saturating_add(1), text)?;
+        self.last_seq = clip.clip_seq;
+        self.last_hash = Some(clip.hash.clone());
+        Ok(clip)
     }
 
     /// Record that we wrote `text` locally (OTP copy, insert side-effect).
     pub fn note_local_write(&mut self, text: &str) {
-        self.last_hash = Some(hex_sha256(text.as_bytes()));
+        if text.contains('\0') {
+            let stripped = text.replace('\0', "");
+            self.last_hash = Some(hex_sha256(stripped.as_bytes()));
+        } else {
+            self.last_hash = Some(hex_sha256(text.as_bytes()));
+        }
+    }
+
+    /// Snapshot `(last_hash, last_seq)` before an OS clipboard write so a
+    /// transient Windows `OpenClipboard` contention error can roll back the
+    /// dedupe state instead of poisoning `last_hash` as `Echo`.
+    pub fn state_snapshot(&self) -> (Option<String>, u64) {
+        (self.last_hash.clone(), self.last_seq)
+    }
+
+    pub fn restore_state_snapshot(&mut self, snapshot: (Option<String>, u64)) {
+        self.last_hash = snapshot.0;
+        self.last_seq = snapshot.1;
     }
 
     pub fn apply_remote(
@@ -708,5 +713,29 @@ mod tests {
             SensitiveContentGuard::inspect(op_ref),
             Some(SensitiveLeakReason::PasswordManagerPayload)
         );
+    }
+
+    #[test]
+    fn clip_set_rejects_json_escaped_expansion_and_strips_interior_nul() {
+        // 50_000 newlines are < 64 KB raw bytes, but JSON-escape to 100_000 bytes (> INNER_PAYLOAD_MAX).
+        let many_newlines = "\n".repeat(50_000);
+        assert!(matches!(
+            ClipSet::text(1, many_newlines),
+            Err(CoreError::ClipboardTooLarge)
+        ));
+
+        let with_nul = ClipSet::text(2, "win\0clip").unwrap();
+        assert_eq!(with_nul.text.as_deref(), Some("winclip"));
+        assert!(with_nul.to_frame().is_ok());
+
+        let mut hub = ClipHub::default();
+        let source = DeviceId::from_id_pk(&[9u8; 32]);
+        let snap = hub.state_snapshot();
+        let res = hub.apply_remote(&source, with_nul.clone(), 10).unwrap();
+        assert!(matches!(res, ClipApply::Apply(_)));
+        // Simulate failed OS OpenClipboard write -> rollback lets retry apply cleanly instead of Echo!
+        hub.restore_state_snapshot(snap);
+        let retry = hub.apply_remote(&source, with_nul, 2_000).unwrap();
+        assert!(matches!(retry, ClipApply::Apply(_)));
     }
 }

@@ -229,6 +229,10 @@ impl Node {
             input_reconnect_deadline: Mutex::new(None),
             input_buffered_frames: Mutex::new(VecDeque::with_capacity(64)),
             live: Mutex::new(HashMap::new()),
+            peer_platforms: Mutex::new(HashMap::new()),
+            session_meta: Mutex::new(HashMap::new()),
+            bound_listen_addrs: Mutex::new(std::collections::HashSet::new()),
+            overlay_peer_cache: Mutex::new(HashMap::new()),
             ping_waiters: Mutex::new(HashMap::new()),
             pending_out: Mutex::new(HashMap::new()),
             active_transfers: Mutex::new(HashMap::new()),
@@ -825,6 +829,24 @@ impl Node {
         self.spawn_reconnect();
         self.spawn_clipboard_auto_sync();
 
+        {
+            let mut bound = self
+                .shared
+                .bound_listen_addrs
+                .lock()
+                .expect("bound_listen_addrs");
+            for l in listeners
+                .iter()
+                .chain(file_listeners.iter())
+                .chain(input_listeners.iter())
+                .chain(screen_listeners.iter())
+            {
+                if let Ok(a) = l.local_addr() {
+                    bound.insert(a);
+                }
+            }
+        }
+
         for l in listeners {
             node_accept_loop(self.clone_handle(), l, "control", |node, s, a| async move {
                 node.accept_one(s, a).await
@@ -848,7 +870,185 @@ impl Node {
         Ok(())
     }
 
+    pub(super) fn record_bound_listener(&self, addr: SocketAddr) {
+        self.shared
+            .bound_listen_addrs
+            .lock()
+            .expect("bound_listen_addrs")
+            .insert(addr);
+    }
+
+    pub(super) fn build_local_caps_frame(&self) -> Option<InnerFrame> {
+        let file_port = self.file_port();
+        let input_port = self.input_port();
+        let screen_port = self.screen_port();
+        let mut initial_caps: Vec<String> = {
+            let local = self.shared.local_caps.lock().expect("local_caps");
+            let mut list: Vec<String> = local.iter().cloned().collect();
+            list.sort();
+            list
+        };
+        initial_caps.push(format!("fileport={file_port}"));
+        initial_caps.push(format!("inputport={input_port}"));
+        initial_caps.push(tetherly_core::input_units_cap());
+        initial_caps.push("screencodecs=zstd,h264".to_string());
+        initial_caps.push(format!("screenport={screen_port}"));
+        let my_lan_ips = crate::lan::lan_ips()
+            .into_iter()
+            .filter(|ip| !ip.is_loopback())
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !my_lan_ips.is_empty() {
+            initial_caps.push(format!("lanips={my_lan_ips}"));
+        }
+        CapsUpdate { caps: initial_caps }.to_frame().ok()
+    }
+
+    /// Reconcile concrete TCP listeners when DHCP renews a LAN IP (e.g.
+    /// `192.168.1.6 -> 192.168.1.7`) or EasyTier brings up its WinTUN interface
+    /// after the daemon already started.
+    pub(super) async fn reconcile_listeners(&self) {
+        if self.shared.cfg.loopback_only || *self.shared.shutdown.borrow() {
+            return;
+        }
+        crate::lan::invalidate_interface_cache();
+        let lan_ips = crate::lan::lan_ips();
+        let overlay_ips = crate::sidecar::overlay_bind_ips(&self.shared.cfg.overlay);
+
+        let ctl_port = self.control_port();
+        let file_port = self.file_port();
+        let input_port = self.input_port();
+        let screen_port = self.screen_port();
+
+        let missing = |ips: &[std::net::IpAddr], port: u16| -> Vec<SocketAddr> {
+            if port == 0 {
+                return Vec::new();
+            }
+            let bound = self
+                .shared
+                .bound_listen_addrs
+                .lock()
+                .expect("bound_listen_addrs");
+            ips.iter()
+                .map(|ip| SocketAddr::new(*ip, port))
+                .filter(|a| !bound.contains(a))
+                .collect()
+        };
+
+        let mut new_lan_bound = false;
+        for (port, role) in [
+            (ctl_port, "control"),
+            (file_port, "file"),
+            (input_port, "input"),
+            (screen_port, "screen"),
+        ] {
+            let lan_missing = missing(&lan_ips, port);
+            if !lan_missing.is_empty() {
+                for l in bind_many_optional(&lan_missing).await {
+                    if let Ok(a) = l.local_addr() {
+                        self.record_bound_listener(a);
+                        if !a.ip().is_loopback() && role == "control" {
+                            new_lan_bound = true;
+                        }
+                    }
+                    match role {
+                        "control" => {
+                            node_accept_loop(
+                                self.clone_handle(),
+                                l,
+                                "control",
+                                |n, s, a| async move { n.accept_one(s, a).await },
+                            );
+                        }
+                        "file" => {
+                            node_file_accept_loop(
+                                self.clone_handle(),
+                                l,
+                                "file",
+                                |n, s, a| async move { n.accept_file(s, a).await },
+                            );
+                        }
+                        "input" => {
+                            node_accept_loop(
+                                self.clone_handle(),
+                                l,
+                                "input",
+                                |n, s, a| async move { n.accept_input(s, a).await },
+                            );
+                        }
+                        _ => {
+                            node_accept_loop(
+                                self.clone_handle(),
+                                l,
+                                "screen",
+                                |n, s, a| async move { n.accept_screen(s, a).await },
+                            );
+                        }
+                    }
+                }
+            }
+
+            let ov_missing = missing(&overlay_ips, port);
+            if !ov_missing.is_empty() {
+                for l in crate::lan::bind_overlay(&ov_missing).await {
+                    if let Ok(a) = l.local_addr() {
+                        self.record_bound_listener(a);
+                    }
+                    match role {
+                        "control" => {
+                            node_accept_loop(
+                                self.clone_handle(),
+                                l,
+                                "overlay control",
+                                |n, s, a| async move { n.accept_one(s, a).await },
+                            );
+                        }
+                        "file" => {
+                            node_file_accept_loop(
+                                self.clone_handle(),
+                                l,
+                                "overlay file",
+                                |n, s, a| async move { n.accept_file(s, a).await },
+                            );
+                        }
+                        "input" => {
+                            node_accept_loop(
+                                self.clone_handle(),
+                                l,
+                                "overlay input",
+                                |n, s, a| async move { n.accept_input(s, a).await },
+                            );
+                        }
+                        _ => {
+                            node_accept_loop(
+                                self.clone_handle(),
+                                l,
+                                "overlay screen",
+                                |n, s, a| async move { n.accept_screen(s, a).await },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if new_lan_bound {
+            info!("new LAN address bound; refreshing mDNS advertisement and peer lanips");
+            if self.is_advertise_enabled() {
+                self.advertise_mdns();
+            }
+            if let Some(frame) = self.build_local_caps_frame() {
+                for p in self.live_peers() {
+                    let _ = self.send_to(&p.device_id, frame.clone()).await;
+                }
+            }
+        }
+    }
+
     pub fn shutdown(&self) {
+        self.disarm_input_capture();
+        crate::platform::restore_system_cursor_if_hidden();
         let _ = self.shared.shutdown.send(true);
         if let Some(tx) = self
             .shared
@@ -1067,24 +1267,104 @@ impl Node {
 
     pub(super) fn attach<'a>(
         &'a self,
-        mut sess: ActiveSession,
+        sess: ActiveSession,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self
+                .attach_with_direction(sess, super::SessionDirection::Outbound)
+                .await;
+        })
+    }
+
+    pub(super) fn attach_with_direction<'a>(
+        &'a self,
+        mut sess: ActiveSession,
+        direction: super::SessionDirection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let peer_id = sess.peer_id.clone();
             let name = sess.peer_hello.name.clone();
             let platform = sess.peer_hello.platform.clone();
+            let now_ms = self.shared.clock.unix_ms();
+            self.shared
+                .peer_platforms
+                .lock()
+                .expect("peer_platforms")
+                .insert(peer_id.clone(), platform.clone());
             let addr = sess.peer_addr;
+            if let std::net::IpAddr::V4(v4) = addr.ip() {
+                if tetherly_core::in_overlay(v4, &self.shared.cfg.overlay.cidrs) {
+                    self.shared
+                        .overlay_peer_cache
+                        .lock()
+                        .expect("overlay_peer_cache")
+                        .insert(v4, super::OverlayPeerScanEntry::KnownPeer(peer_id.clone()));
+                }
+            }
             let incoming = path_kind(addr, &self.shared.cfg.overlay.cidrs);
-            {
+            let carried = {
+                let sessions = self.shared.sessions.lock().await;
                 let live = self.shared.live.lock().expect("live");
                 if let Some(cur) = live.get(&peer_id) {
                     if cur.path == PathKind::Lan && incoming == PathKind::Overlay {
                         debug!(peer = %peer_id, %addr, "keep LAN; drop overlay attach");
-                        return;
+                        return false;
                     }
+                    let channel_alive = sessions.get(&peer_id).is_some_and(|tx| !tx.is_closed());
+                    if channel_alive && cur.path == incoming {
+                        let meta = self
+                            .shared
+                            .session_meta
+                            .lock()
+                            .expect("session_meta")
+                            .get(&peer_id)
+                            .copied();
+                        // Simultaneous-dial glare tie-breaker: when Inbound and
+                        // Outbound sessions cross in flight (<2s), the connection
+                        // initiated by the lexicographically smaller DeviceId wins
+                        // on BOTH peers so neither mutually kills the survivor.
+                        if let Some((cur_dir, est_ms)) = meta {
+                            if cur_dir != direction && now_ms.saturating_sub(est_ms) < 2_000 {
+                                let my_id = self.shared.identity.device_id();
+                                let incoming_wins = match direction {
+                                    super::SessionDirection::Outbound => {
+                                        my_id.as_str() < peer_id.as_str()
+                                    }
+                                    super::SessionDirection::Inbound => {
+                                        peer_id.as_str() < my_id.as_str()
+                                    }
+                                };
+                                if !incoming_wins {
+                                    debug!(
+                                        peer = %peer_id,
+                                        %addr,
+                                        ?direction,
+                                        "simultaneous dial glare lost tie-breaker; keeping existing session"
+                                    );
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    Some((
+                        cur.file_port,
+                        cur.input_port,
+                        cur.screen_port,
+                        cur.caps.clone(),
+                        cur.rtt_ms,
+                    ))
+                } else {
+                    None
                 }
-            }
+            };
+            let (prev_file, prev_input, prev_screen, prev_caps, prev_rtt) =
+                carried.unwrap_or((None, None, None, Vec::new(), None));
             let (tx, mut rx) = mpsc::channel::<InnerFrame>(SESSION_QUEUE_DEPTH);
+            self.shared
+                .session_meta
+                .lock()
+                .expect("session_meta")
+                .insert(peer_id.clone(), (direction, now_ms));
             let replaced = self
                 .register_session(
                     LivePeer {
@@ -1093,13 +1373,13 @@ impl Node {
                         platform: platform.clone(),
                         addr,
                         handshake_hash: *sess.handshake_hash(),
-                        file_port: None,
-                        input_port: None,
-                        screen_port: None,
-                        caps: Vec::new(),
+                        file_port: prev_file,
+                        input_port: prev_input,
+                        screen_port: prev_screen,
+                        caps: prev_caps,
                         path: incoming,
-                        rtt_ms: None,
-                        last_seen_ms: self.shared.clock.unix_ms(),
+                        rtt_ms: prev_rtt,
+                        last_seen_ms: now_ms,
                     },
                     tx.clone(),
                 )
@@ -1120,35 +1400,13 @@ impl Node {
                 PathKind::Lan => info!(peer = %peer_id, %addr, "path lan"),
                 PathKind::Overlay => info!(peer = %peer_id, %addr, "path overlay"),
             }
-            let file_port = self.file_port();
-            let input_port = self.input_port();
-            let screen_port = self.screen_port();
-            let mut initial_caps: Vec<String> = {
-                let local = self.shared.local_caps.lock().expect("local_caps");
-                let mut list: Vec<String> = local.iter().cloned().collect();
-                list.sort();
-                list
-            };
-            initial_caps.push(format!("fileport={file_port}"));
-            initial_caps.push(format!("inputport={input_port}"));
-            initial_caps.push(tetherly_core::input_units_cap());
-
-            initial_caps.push("screencodecs=zstd,h264".to_string());
-            initial_caps.push(format!("screenport={screen_port}"));
-            let my_lan_ips = crate::lan::lan_ips()
-                .into_iter()
-                .filter(|ip| !ip.is_loopback())
-                .map(|ip| ip.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            if !my_lan_ips.is_empty() {
-                initial_caps.push(format!("lanips={my_lan_ips}"));
-            }
-            let caps = CapsUpdate { caps: initial_caps };
-            if let Ok(frame) = caps.to_frame() {
+            if let Some(frame) = self.build_local_caps_frame() {
                 let _ = tx.try_send(frame);
             }
             if let Some(frame) = self.shelf_catalog_frame(&peer_id) {
+                let _ = tx.try_send(frame);
+            }
+            if let Some(frame) = self.initial_topology_frame_for_peer(&peer_id) {
                 let _ = tx.try_send(frame);
             }
             let node = self.clone_handle();
@@ -1268,6 +1526,7 @@ impl Node {
                     });
                 }
             });
+            true
         })
     }
 
@@ -1675,7 +1934,9 @@ impl Node {
                 }
             }
             SessionEvent::Clip(clip) => {
-                self.apply_clip(peer, clip)?;
+                if let Err(e) = self.apply_clip(peer, clip) {
+                    warn!(%peer, %e, "inbound clipboard apply failed; keeping control session alive");
+                }
             }
             SessionEvent::TextMessage(msg) => {
                 self.receive_message(peer.as_str(), msg);
@@ -1728,13 +1989,16 @@ impl Node {
                         if drag_claimed {
                             if let Some(f) = t.files.first() {
                                 // A bundled folder is published as the folder.
-                                let name = match f.bundle.as_deref() {
-                                    Some(tetherly_core::BUNDLE_DIR_TAR) => {
-                                        super::bundle::folder_name(&f.name)
-                                    }
-                                    _ => f.name.clone(),
+                                let is_dir = matches!(
+                                    f.bundle.as_deref(),
+                                    Some(tetherly_core::BUNDLE_DIR_TAR)
+                                );
+                                let name = if is_dir {
+                                    super::bundle::folder_name(&f.name)
+                                } else {
+                                    f.name.clone()
                                 };
-                                self.native_drag_bind(&tid, &name);
+                                self.native_drag_bind_typed(&tid, &name, is_dir);
                             }
                         }
                         // v0.2.89: a shelf fetch this node asked for is
@@ -2232,12 +2496,25 @@ fn cleanup_old_binaries_in(parent: &std::path::Path, stem: &str, cutoff: std::ti
             if !name_str.starts_with(stem) || !name_str.contains(".old.") {
                 continue;
             }
-            let recent = entry
+            // Retain the backup if EITHER its filesystem `mtime` OR its
+            // `.old.<ms>` creation suffix is within the retention window:
+            // on Windows `std::fs::copy` preserves the CI build `mtime`
+            // (which may already be >24h old at hot-restart time), while
+            // unit tests may use synthetic non-epoch numeric suffixes.
+            let mtime_recent = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .map(|t| t + RECENT_SLACK >= cutoff)
                 .unwrap_or(true);
-            if recent {
+            let suffix_recent = name_str
+                .rsplit_once(".old.")
+                .and_then(|(_, ts)| ts.parse::<u64>().ok())
+                .map(|ms| {
+                    let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+                    t + RECENT_SLACK >= cutoff
+                })
+                .unwrap_or(false);
+            if mtime_recent || suffix_recent {
                 continue;
             }
             let _ = std::fs::remove_file(entry.path());

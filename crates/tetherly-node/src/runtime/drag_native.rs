@@ -122,6 +122,10 @@ pub(crate) struct NativeDragView {
 /// Unique file name inside one drag directory (two dragged files may share
 /// a name when they came from different folders).
 fn unique_in(dir: &Path, taken: &[NativeFile], name: &str) -> PathBuf {
+    #[cfg(windows)]
+    let normalized = tetherly_core::normalize_windows_file_name(name);
+    #[cfg(windows)]
+    let name = normalized.as_str();
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
         _ => (name, None),
@@ -318,7 +322,26 @@ impl Node {
     }
 
     /// Offer handler: a claimed offer of the native drag gets its fixed path.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn native_drag_bind(&self, transfer_id: &str, name: &str) {
+        self.native_drag_bind_inner(transfer_id, name, None);
+    }
+
+    /// Offer handler with item kind (`is_dir`): in production (`native_drag_enabled`),
+    /// materializes a 0-byte file or empty directory placeholder at the bound
+    /// path right away so OLE `IDropTarget::DragEnter` in Chrome, VS Code, and
+    /// Electron sees an existing filesystem entry instead of `DROPEFFECT_NONE`.
+    pub(crate) fn native_drag_bind_typed(&self, transfer_id: &str, name: &str, is_dir: bool) {
+        let placeholder = self.native_drag_supported().then_some(is_dir);
+        self.native_drag_bind_inner(transfer_id, name, placeholder);
+    }
+
+    fn native_drag_bind_inner(
+        &self,
+        transfer_id: &str,
+        name: &str,
+        placeholder_is_dir: Option<bool>,
+    ) {
         let drag_id = self
             .shared
             .transfer_drag_ids
@@ -329,19 +352,36 @@ impl Node {
         let Some(drag_id) = drag_id else {
             return;
         };
-        let mut st = self.shared.native_drag.lock().expect("native_drag");
-        let Some(d) = st.cur.as_mut().filter(|d| d.drag_id == drag_id) else {
-            return;
+        let path = {
+            let mut st = self.shared.native_drag.lock().expect("native_drag");
+            let Some(d) = st.cur.as_mut().filter(|d| d.drag_id == drag_id) else {
+                return;
+            };
+            if d.files.iter().any(|f| f.transfer_id == transfer_id) {
+                return;
+            }
+            let path = unique_in(&d.dir, &d.files, name);
+            d.files.push(NativeFile {
+                transfer_id: transfer_id.to_string(),
+                path: path.clone(),
+                done: false,
+            });
+            path
         };
-        if d.files.iter().any(|f| f.transfer_id == transfer_id) {
-            return;
+        if let Some(is_dir) = placeholder_is_dir {
+            if is_dir {
+                let _ = std::fs::create_dir_all(&path);
+            } else {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path);
+            }
         }
-        let path = unique_in(&d.dir, &d.files, name);
-        d.files.push(NativeFile {
-            transfer_id: transfer_id.to_string(),
-            path,
-            done: false,
-        });
     }
 
     /// `accept_file`: where a native drag transfer is installed, if it is one.

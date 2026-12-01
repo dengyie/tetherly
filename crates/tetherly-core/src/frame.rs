@@ -328,18 +328,32 @@ pub struct ClipSet {
 
 impl ClipSet {
     pub fn text(clip_seq: u64, text: impl Into<String>) -> Result<Self, CoreError> {
-        let text = text.into();
+        let raw = text.into();
+        let text = if raw.contains('\0') {
+            raw.replace('\0', "")
+        } else {
+            raw
+        };
         if text.len() > CLIP_TEXT_MAX || text.len() > INNER_PAYLOAD_MAX.saturating_sub(256) {
             return Err(CoreError::ClipboardTooLarge);
         }
         let hash = hex_sha256(text.as_bytes());
-        Ok(Self {
+        let candidate = Self {
             mime: "text/plain".into(),
             text: Some(text),
             blob_ref: None,
             clip_seq,
             hash,
-        })
+        };
+        // JSON escaping (`\n` -> `\\n`, `"` -> `\"`) can expand a 50 KB string
+        // past INNER_PAYLOAD_MAX; reject here so `to_frame()` never fails later.
+        let encoded_len = serde_json::to_vec(&candidate)
+            .map_err(CoreError::from)?
+            .len();
+        if encoded_len > INNER_PAYLOAD_MAX {
+            return Err(CoreError::ClipboardTooLarge);
+        }
+        Ok(candidate)
     }
 
     pub fn to_frame(&self) -> Result<InnerFrame, CoreError> {

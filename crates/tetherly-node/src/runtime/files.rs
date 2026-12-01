@@ -563,6 +563,9 @@ impl Node {
                                 if let Some(parent) = fixed.parent() {
                                     std::fs::create_dir_all(parent)?;
                                 }
+                                if fixed.is_dir() {
+                                    let _ = std::fs::remove_dir(&fixed);
+                                }
                                 std::fs::rename(&unpack, &fixed)?;
                                 fixed
                             }
@@ -827,6 +830,13 @@ impl Node {
             tokio::task::spawn_blocking(move || -> std::io::Result<std::path::PathBuf> {
                 match native {
                     Some(fixed) => {
+                        if fixed
+                            .metadata()
+                            .map(|m| m.is_file() && m.len() == 0)
+                            .unwrap_or(false)
+                        {
+                            let _ = std::fs::remove_file(&fixed);
+                        }
                         super::dedupe::link_or_copy(&existing, &fixed)?;
                         Ok(fixed)
                     }
@@ -2935,6 +2945,10 @@ pub(super) fn reserve_inbox_target(
     dir: &std::path::Path,
     name: &str,
 ) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(windows)]
+    let normalized = tetherly_core::normalize_windows_file_name(name);
+    #[cfg(windows)]
+    let name = normalized.as_str();
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
         _ => (name, None),

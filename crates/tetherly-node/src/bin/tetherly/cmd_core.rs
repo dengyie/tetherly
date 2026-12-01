@@ -419,12 +419,13 @@ pub(crate) async fn run(
         loop {
             interval.tick().await;
             // 1. Ensure input capture hooks are armed if accessibility permission is granted
+            let has_topology_neighbors = !link_watcher.topology_layout().neighbors.is_empty();
             if !link_watcher.is_input_capture_active()
                 && tetherly_node::platform::is_accessibility_trusted()
             {
                 let status = link_watcher.input_tunnel_status();
                 let policy = link_watcher.input_policy();
-                if status.active || policy.edge.is_some() {
+                if status.active || policy.edge.is_some() || has_topology_neighbors {
                     let _ = link_watcher.ensure_input_capture();
                 }
             }
@@ -509,65 +510,29 @@ pub(crate) async fn run(
                 }
             }
 
-            if (status.active || policy.edge.is_some())
+            if (status.active || policy.edge.is_some() || has_topology_neighbors)
                 && !being_controlled
                 && !link_watcher.input_channel_open().await
             {
-                let target_peer = status
-                    .session
-                    .as_ref()
-                    .map(|s| s.peer_id.clone())
-                    .or_else(|| {
-                        let edge_opt = policy
-                            .edge
-                            .as_deref()
-                            .and_then(|e| e.parse::<tetherly_core::DisplayEdge>().ok());
-                        let layout = link_watcher.topology_layout();
-                        edge_opt
-                            .and_then(|edge| layout.neighbors.get(&edge).map(|n| n.peer_id.clone()))
-                    })
-                    .or_else(|| {
-                        let peers = link_watcher.live_peers();
-                        if peers.len() == 1 {
-                            Some(peers[0].device_id.to_string())
+                if let Some((peer_id, resolved_edge)) = link_watcher.configured_roaming_target() {
+                    let peers = link_watcher.live_peers();
+                    if peers.iter().any(|p| p.device_id == peer_id) {
+                        if let Err(e) = link_watcher.open_input(&peer_id).await {
+                            tracing::debug!(%peer_id, %e, "input channel auto-reconnect retry");
                         } else {
-                            None
-                        }
-                    });
-
-                if let Some(ref peer_str) = target_peer {
-                    if let Ok(peer_id) = link_watcher.resolve_peer(peer_str) {
-                        let peers = link_watcher.live_peers();
-                        if peers.iter().any(|p| p.device_id == peer_id) {
-                            if let Err(e) = link_watcher.open_input(&peer_id).await {
-                                tracing::debug!(%peer_id, %e, "input channel auto-reconnect retry");
-                            } else {
-                                tracing::info!(%peer_id, "input channel auto-reconnected successfully");
-                                if !status.active {
-                                    let edge_opt = policy
-                                        .edge
-                                        .as_deref()
-                                        .and_then(|e| e.parse::<tetherly_core::DisplayEdge>().ok());
-                                    // Same attach CAS the drive-kick uses: an
-                                    // attach spawned between the drive path's
-                                    // pre-arm and its channel open would
-                                    // otherwise overwrite that pre-arm.
-                                    if link_watcher.watcher_attach_claim(&peer_id) {
-                                        let result = link_watcher
-                                            .input_tunnel_attach(
-                                                &peer_id.to_string(),
-                                                edge_opt,
-                                                None,
-                                                None,
-                                            )
-                                            .await;
-                                        link_watcher.watcher_attach_clear();
-                                        if let Err(e) = result {
-                                            // Silent swallow here previously hid
-                                            // attach races from operators entirely.
-                                            tracing::warn!(%peer_id, %e, "input tunnel auto-attach failed; will retry next tick");
-                                        }
-                                    }
+                            tracing::info!(%peer_id, "input channel auto-reconnected successfully");
+                            if !status.active && link_watcher.watcher_attach_claim(&peer_id) {
+                                let result = link_watcher
+                                    .input_tunnel_attach(
+                                        &peer_id.to_string(),
+                                        resolved_edge,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                link_watcher.watcher_attach_clear();
+                                if let Err(e) = result {
+                                    tracing::warn!(%peer_id, %e, "input tunnel auto-attach failed; will retry next tick");
                                 }
                             }
                         }

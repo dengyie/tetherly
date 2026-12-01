@@ -1539,11 +1539,28 @@ impl Node {
 
         let session_id = format!("tun_{}", now_ms);
         let my_id = self.shared.identity.device_id().to_string();
+        let configured_edge: Option<DisplayEdge> = edge
+            .or_else(|| {
+                policy
+                    .edge
+                    .as_deref()
+                    .and_then(|e| e.parse::<DisplayEdge>().ok())
+            })
+            .or_else(|| {
+                let layout = self.shared.topology_layout.lock().expect("topology_layout");
+                layout.neighbors.iter().find_map(|(de, n)| {
+                    if n.peer_id == peer_str {
+                        Some(*de)
+                    } else {
+                        None
+                    }
+                })
+            });
 
         let req_frame = InputTunnelRequestFrame {
             session_id: session_id.clone(),
             client_device_id: my_id,
-            requested_edge: edge,
+            requested_edge: configured_edge,
             entry_x: x,
             entry_y: y,
             timestamp_ms: now_ms,
@@ -1566,7 +1583,7 @@ impl Node {
                 session_id: session_id.clone(),
                 peer_id: peer_str.clone(),
                 role: InputTunnelRole::Controller,
-                requested_edge: edge,
+                requested_edge: configured_edge,
                 entry_x: x,
                 entry_y: y,
                 capture_width: None,
@@ -1607,25 +1624,9 @@ impl Node {
             )));
         }
 
-        let effective_edge: tetherly_core::ScreenEdge = if let Some(e) = edge {
-            e.into()
-        } else if let Some(e) = self.input_policy().edge.as_deref() {
-            e.parse::<tetherly_core::ScreenEdge>()
-                .unwrap_or(tetherly_core::ScreenEdge::Right)
-        } else {
-            let layout = self.shared.topology_layout.lock().expect("topology_layout");
-            layout
-                .neighbors
-                .iter()
-                .find_map(|(de, n)| {
-                    if n.peer_id == peer_str {
-                        Some((*de).into())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(tetherly_core::ScreenEdge::Right)
-        };
+        let effective_edge: tetherly_core::ScreenEdge = configured_edge
+            .map(Into::into)
+            .unwrap_or(tetherly_core::ScreenEdge::Right);
         self.shared
             .input_engine
             .lock()
@@ -2131,10 +2132,11 @@ impl Node {
             let port = p.input_port.ok_or(tetherly_net::NetError::Handshake)?;
             SocketAddr::new(p.addr.ip(), port)
         };
-        let stream = TcpStream::connect(addr).await?;
+        let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
         let _ = stream.set_nodelay(true);
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
+        cfg.handshake_timeout = super::RECONNECT_CONNECT_TIMEOUT;
         let sess = match dial_session(stream, addr, &cfg).await {
             Ok(s) => s,
             Err(e) => {
@@ -2363,15 +2365,27 @@ impl Node {
         *self.shared.input_hook_control.lock().expect("hook_control") = Some(control);
         let (w, h) = crate::platform::screen_size();
         {
+            let initial_edge = self
+                .input_policy()
+                .edge
+                .as_deref()
+                .and_then(|e| e.parse::<tetherly_core::ScreenEdge>().ok())
+                .or_else(|| {
+                    let layout = self.shared.topology_layout.lock().expect("topology_layout");
+                    [
+                        DisplayEdge::Left,
+                        DisplayEdge::Right,
+                        DisplayEdge::Top,
+                        DisplayEdge::Bottom,
+                    ]
+                    .into_iter()
+                    .find(|e| layout.neighbors.contains_key(e))
+                    .map(Into::into)
+                })
+                .unwrap_or(tetherly_core::ScreenEdge::Right);
             let mut engine = self.shared.input_engine.lock().expect("engine");
             engine.resize(w.max(1), h.max(1));
-            // §171-C: mirror the persisted policy edge at capture start. The
-            // engine previously kept its default edge until the first
-            // attach/policy change called set_edge, so a cold-started daemon
-            // whose watcher arms the hooks before any session evaluated
-            // crossings against the wrong edge (registered un-mirrored item
-            // in the input-link ledger).
-            engine.set_edge(self.input_policy().resolved_edge());
+            engine.set_edge(initial_edge);
         }
         let node = self.clone_handle();
         std::thread::spawn(move || {
@@ -2420,6 +2434,8 @@ impl Node {
                                     }
                                 }
                             }
+                            let (mw, mh) = crate::platform::screen_size();
+                            let (w, h) = (mw.max(1), mh.max(1));
                             let res = node.drive_input_delta(x, y, dx, dy, w, h);
                             if let Err(e) = res {
                                 if node.input_engine_seat() == CursorSeat::Remote {
@@ -2520,7 +2536,7 @@ impl Node {
                             if node.notify_config().banners_enabled {
                                 crate::platform::show_system_toast(
                                     "Tetherly",
-                                    "已安全返回本地控制 (双击 Esc)",
+                                    "已安全返回本地控制 (三击 Esc / Ctrl+Alt+Esc)",
                                 );
                             }
                             break;
@@ -2752,10 +2768,11 @@ impl Node {
         ))
     }
 
-    /// Resolve the peer a self-heal dial should target. Same priority chain
-    /// as the watcher reconnect: the tunnel session's peer, then the
-    /// topology neighbor on our configured edge, then the single live peer.
-    fn reconnect_target_peer(&self) -> Option<DeviceId> {
+    /// Resolve the live peer and configured display edge for background
+    /// watcher pre-arming and self-heal reconnects: active tunnel session ->
+    /// legacy `input_policy.edge` -> `topology_layout.neighbors` (live peer)
+    /// -> single live peer fallback.
+    pub fn configured_roaming_target(&self) -> Option<(DeviceId, Option<DisplayEdge>)> {
         if let Some(s) = self
             .shared
             .active_input_tunnel
@@ -2764,21 +2781,37 @@ impl Node {
             .as_ref()
         {
             if let Ok(id) = DeviceId::parse(&s.peer_id) {
-                return Some(id);
+                return Some((id, s.requested_edge));
             }
         }
         let live = self.shared.live.lock().expect("live");
-        if let Some(edge) = self
+        let policy_edge = self
             .input_policy()
             .edge
             .as_deref()
-            .and_then(|e| e.parse::<tetherly_core::DisplayEdge>().ok())
+            .and_then(|e| e.parse::<tetherly_core::DisplayEdge>().ok());
         {
             let layout = self.shared.topology_layout.lock().expect("topology_layout");
-            if let Some(n) = layout.neighbors.get(&edge) {
-                if let Ok(id) = DeviceId::parse(&n.peer_id) {
-                    if live.contains_key(&id) {
-                        return Some(id);
+            if let Some(edge) = policy_edge {
+                if let Some(n) = layout.neighbors.get(&edge) {
+                    if let Ok(id) = DeviceId::parse(&n.peer_id) {
+                        if live.contains_key(&id) {
+                            return Some((id, Some(edge)));
+                        }
+                    }
+                }
+            }
+            for edge in [
+                DisplayEdge::Left,
+                DisplayEdge::Right,
+                DisplayEdge::Top,
+                DisplayEdge::Bottom,
+            ] {
+                if let Some(n) = layout.neighbors.get(&edge) {
+                    if let Ok(id) = DeviceId::parse(&n.peer_id) {
+                        if live.contains_key(&id) {
+                            return Some((id, Some(edge)));
+                        }
                     }
                 }
             }
@@ -2786,10 +2819,20 @@ impl Node {
         let mut peers: Vec<String> = live.keys().map(|d| d.to_string()).collect();
         peers.sort();
         if peers.len() == 1 {
-            DeviceId::parse(&peers.pop().expect("single peer")).ok()
+            DeviceId::parse(&peers.pop().expect("single peer"))
+                .ok()
+                .map(|id| (id, policy_edge))
         } else {
             None
         }
+    }
+
+    /// Resolve the peer a self-heal dial should target. Same priority chain
+    /// as the watcher reconnect: the tunnel session's peer, then the
+    /// topology neighbor on our configured edge, then any live topology
+    /// neighbor, then the single live peer.
+    fn reconnect_target_peer(&self) -> Option<DeviceId> {
+        self.configured_roaming_target().map(|(id, _)| id)
     }
 
     /// Clear all distance arming, dwell, and movement tracking state for auto-reverse.
@@ -2903,6 +2946,42 @@ impl Node {
             crate::platform::hide_cursor_until_local_motion();
         }
         Some((cx, cy))
+    }
+
+    /// On platforms without center-park-on-leave (Windows), unpin the target
+    /// cursor 16px inward from the shared edge when the controller leaves so
+    /// an optical sensor's zero-delta tick at `x=0` / `x=w-1` cannot open
+    /// `reverse_pinned_touch` and steal control back without user movement.
+    pub(crate) fn inset_target_cursor_after_leave(&self, screen: (i32, i32)) -> Option<(i32, i32)> {
+        const INSET_PX: i32 = 16;
+        if screen.0 <= INSET_PX * 2 || screen.1 <= INSET_PX * 2 {
+            return None;
+        }
+        *self
+            .shared
+            .reverse_pinned_touch
+            .lock()
+            .expect("reverse_pinned") = None;
+        *self.shared.reverse_arm_since.lock().expect("reverse_arm") = None;
+        *self.shared.reverse_last_tick.lock().expect("reverse_tick") = None;
+
+        let edge = self.shared.input_engine.lock().expect("engine").edge();
+        let (cx, cy) = self.shared.input_sink.lock().expect("sink").cursor;
+        let (w, h) = screen;
+        let (nx, ny) = match edge {
+            tetherly_core::ScreenEdge::Left if cx < INSET_PX => (INSET_PX, cy),
+            tetherly_core::ScreenEdge::Right if cx >= w - INSET_PX => (w - 1 - INSET_PX, cy),
+            tetherly_core::ScreenEdge::Top if cy < INSET_PX => (cx, INSET_PX),
+            tetherly_core::ScreenEdge::Bottom if cy >= h - INSET_PX => (cx, h - 1 - INSET_PX),
+            _ => return None,
+        };
+        self.shared.input_sink.lock().expect("sink").cursor = (nx, ny);
+        self.trace_input(
+            "target_inset",
+            format!("({cx},{cy})->({nx},{ny}) edge={edge}"),
+        );
+        crate::platform::warp_mouse_position(nx, ny);
+        Some((nx, ny))
     }
 
     /// Refresh physical activity timestamp without accumulating movement distance.
@@ -3105,11 +3184,11 @@ impl Node {
                 due
             };
             if due {
-                if let Some(peer) = self.reconnect_target_peer() {
+                if let Some((peer, edge_opt)) = self.configured_roaming_target() {
                     if self.kick_attach(&peer) {
                         self.trace_input(
                             "attach_kick",
-                            format!("ghost-roam guard pre-arm -> {peer}"),
+                            format!("ghost-roam guard pre-arm -> {peer} edge={edge_opt:?}"),
                         );
                         let rt = tokio::runtime::Handle::try_current()
                             .ok()
@@ -3118,7 +3197,7 @@ impl Node {
                             let node = self.clone_handle();
                             handle.spawn(async move {
                                 if let Err(e) = node
-                                    .input_tunnel_attach(&peer.to_string(), None, None, None)
+                                    .input_tunnel_attach(&peer.to_string(), edge_opt, None, None)
                                     .await
                                 {
                                     tracing::debug!(%peer, %e, "ghost-roam guard attach kick failed");
@@ -3141,19 +3220,40 @@ impl Node {
                 e.parse::<tetherly_core::ScreenEdge>()
                     .unwrap_or(tetherly_core::ScreenEdge::Right)
             } else {
-                let peer_opt = self.shared.input_peer.lock().expect("input_peer").clone();
-                let edge_from_topology = peer_opt.and_then(|p| {
+                let tun_edge = self
+                    .shared
+                    .active_input_tunnel
+                    .lock()
+                    .expect("active_input_tunnel")
+                    .as_ref()
+                    .and_then(|s| s.requested_edge.map(Into::into));
+                tun_edge.unwrap_or_else(|| {
+                    let peer_opt = self.shared.input_peer.lock().expect("input_peer").clone();
                     let layout = self.shared.topology_layout.lock().expect("topology_layout");
-                    let p_str = p.to_string();
-                    layout.neighbors.iter().find_map(|(e, n)| {
-                        if n.peer_id == p_str {
-                            Some((*e).into())
-                        } else {
-                            None
-                        }
-                    })
-                });
-                edge_from_topology.unwrap_or(tetherly_core::ScreenEdge::Right)
+                    peer_opt
+                        .and_then(|p| {
+                            let p_str = p.to_string();
+                            layout.neighbors.iter().find_map(|(e, n)| {
+                                if n.peer_id == p_str {
+                                    Some((*e).into())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .or_else(|| {
+                            [
+                                DisplayEdge::Left,
+                                DisplayEdge::Right,
+                                DisplayEdge::Top,
+                                DisplayEdge::Bottom,
+                            ]
+                            .into_iter()
+                            .find(|e| layout.neighbors.contains_key(e))
+                            .map(Into::into)
+                        })
+                        .unwrap_or(tetherly_core::ScreenEdge::Right)
+                })
             };
             server.set_edge(active_edge);
             // Speed-aware Top/Bottom redundancy band (macOS menu bar /
@@ -3667,6 +3767,7 @@ impl Node {
             .ok()?
             .get(&id)
             .map(|p| p.platform.clone())
+            .or_else(|| self.shared.peer_platforms.lock().ok()?.get(&id).cloned())
     }
 
     /// Role of this node in the currently active input tunnel, if any.
@@ -5076,10 +5177,16 @@ impl Node {
                                             // (production 2026-11-11).
                                             node.release_input_tunnel_local("controller left roaming");
                                             node.note_controller_left();
-                                            node.park_target_cursor_after_leave(
-                                                Node::TARGET_PARK_ON_LEAVE,
-                                                crate::platform::screen_size(),
-                                            );
+                                            let screen = crate::platform::screen_size();
+                                            if node
+                                                .park_target_cursor_after_leave(
+                                                    Node::TARGET_PARK_ON_LEAVE,
+                                                    screen,
+                                                )
+                                                .is_none()
+                                            {
+                                                node.inset_target_cursor_after_leave(screen);
+                                            }
                                         }
                                         if let Some(leave) = leave_opt {
                                             if let Ok(f) = leave.to_frame() {
@@ -5186,6 +5293,10 @@ impl Node {
                 // Bare input channel (no tunnel session): legacy behavior.
                 None => true,
             };
+            // Always release held buttons and modifier keys on the physical
+            // sink when an inbound session closes, even if a reverse takeover
+            // already promoted this node to Controller (`!still_current`).
+            client.release_all_inputs();
             if still_current {
                 client.on_peer_gone();
                 *node.shared.input_peer.lock().expect("input_peer") = None;

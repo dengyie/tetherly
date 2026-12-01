@@ -338,13 +338,22 @@ impl Node {
         let bytes = clip.text.as_ref().map_or(0, |s| s.len());
         let hash = clip.hash.clone();
         let seq = clip.clip_seq;
-        let apply = {
+        let (apply, snapshot) = {
             let mut hubs = self.shared.hubs.lock().expect("hubs");
-            hubs.clip.apply_remote(peer, clip, now)?
+            let snap = hubs.clip.state_snapshot();
+            (hubs.clip.apply_remote(peer, clip, now)?, snap)
         };
         match apply {
             ClipApply::Apply(text) => {
-                self.shared.clip.set_text(&text)?;
+                if let Err(e) = self.shared.clip.set_text(&text) {
+                    self.shared
+                        .hubs
+                        .lock()
+                        .expect("hubs")
+                        .clip
+                        .restore_state_snapshot(snapshot);
+                    return Err(e.into());
+                }
                 *self
                     .shared
                     .last_auto_sync_hash

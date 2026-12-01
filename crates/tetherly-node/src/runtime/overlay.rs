@@ -32,6 +32,9 @@ impl Node {
             let node = self.clone_handle();
             tokio::spawn(async move {
                 for l in bind_overlay(&overlay_addrs).await {
+                    if let Ok(a) = l.local_addr() {
+                        node.record_bound_listener(a);
+                    }
                     node_accept_loop(
                         node.clone_handle(),
                         l,
@@ -40,6 +43,9 @@ impl Node {
                     );
                 }
                 for l in bind_overlay(&overlay_file).await {
+                    if let Ok(a) = l.local_addr() {
+                        node.record_bound_listener(a);
+                    }
                     node_file_accept_loop(
                         node.clone_handle(),
                         l,
@@ -48,6 +54,9 @@ impl Node {
                     );
                 }
                 for l in bind_overlay(&overlay_input).await {
+                    if let Ok(a) = l.local_addr() {
+                        node.record_bound_listener(a);
+                    }
                     node_accept_loop(
                         node.clone_handle(),
                         l,
@@ -56,6 +65,9 @@ impl Node {
                     );
                 }
                 for l in bind_overlay(&overlay_screen).await {
+                    if let Ok(a) = l.local_addr() {
+                        node.record_bound_listener(a);
+                    }
                     node_accept_loop(
                         node.clone_handle(),
                         l,
@@ -79,6 +91,7 @@ impl Node {
                 break;
             }
             let st = sidecar::discover(&self.shared.cfg.overlay).await;
+            self.reconcile_listeners().await;
             let present = st.present;
             {
                 *self.shared.overlay.lock().expect("overlay") = st.clone();
@@ -103,20 +116,82 @@ impl Node {
             }
             let live = self.live_peers();
             let live_ips: Vec<IpAddr> = live.iter().map(|p| p.addr.ip()).collect();
+            let live_ids: std::collections::HashSet<tetherly_core::DeviceId> =
+                live.iter().map(|p| p.device_id.clone()).collect();
             let port = self.control_port();
-            let mut targets: Vec<SocketAddr> = self.shared.cfg.overlay.extra_peers.clone();
+            let now = std::time::Instant::now();
+
+            // 1. Explicit configured overlay targets (tests / static overrides): no backoff.
+            for addr in self.shared.cfg.overlay.extra_peers.clone() {
+                if self.already_live_on_ip(addr) {
+                    continue;
+                }
+                if let Err(e) = self.dial_overlay_probe(addr).await {
+                    debug!(%e, %addr, "overlay extra_peer dial");
+                }
+            }
+
+            // 2. Discovered EasyTier mesh peers: skip peers already live on LAN
+            //    or Overlay via cached DeviceId, and back off non-Tetherly VPS nodes.
             for ip in &st.peers {
                 if live_ips.contains(&IpAddr::V4(*ip)) {
                     continue;
                 }
-                targets.push(SocketAddr::from((*ip, port)));
-            }
-            for addr in targets {
+                let skip = {
+                    let cache = self
+                        .shared
+                        .overlay_peer_cache
+                        .lock()
+                        .expect("overlay_peer_cache");
+                    match cache.get(ip) {
+                        Some(super::OverlayPeerScanEntry::KnownPeer(id)) => live_ids.contains(id),
+                        Some(super::OverlayPeerScanEntry::Backoff { retry_after, .. }) => {
+                            now < *retry_after
+                        }
+                        None => false,
+                    }
+                };
+                if skip {
+                    continue;
+                }
+                let addr = SocketAddr::from((*ip, port));
                 if self.already_live_on_ip(addr) {
                     continue;
                 }
-                if let Err(e) = self.dial(addr).await {
-                    debug!(%e, %addr, "overlay dial");
+                match self.dial_overlay_probe(addr).await {
+                    Ok(Some(peer_id)) => {
+                        self.shared
+                            .overlay_peer_cache
+                            .lock()
+                            .expect("overlay_peer_cache")
+                            .insert(*ip, super::OverlayPeerScanEntry::KnownPeer(peer_id));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        debug!(%e, %addr, "overlay dial");
+                        let mut cache = self
+                            .shared
+                            .overlay_peer_cache
+                            .lock()
+                            .expect("overlay_peer_cache");
+                        let prev_fails = match cache.get(ip) {
+                            Some(super::OverlayPeerScanEntry::Backoff { fails, .. }) => *fails,
+                            // Known Tetherly peer temporarily offline: gentle 10s retry.
+                            Some(super::OverlayPeerScanEntry::KnownPeer(_)) => {
+                                continue;
+                            }
+                            None => 0,
+                        };
+                        let fails = prev_fails.saturating_add(1).min(4);
+                        let secs = (10u64 << (fails - 1)).min(60);
+                        cache.insert(
+                            *ip,
+                            super::OverlayPeerScanEntry::Backoff {
+                                fails,
+                                retry_after: std::time::Instant::now() + Duration::from_secs(secs),
+                            },
+                        );
+                    }
                 }
             }
             tokio::select! {

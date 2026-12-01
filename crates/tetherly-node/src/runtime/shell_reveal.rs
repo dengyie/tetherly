@@ -48,8 +48,29 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), CoreError> {
 
     #[cfg(target_os = "windows")]
     {
+        if crate::cred::process_runs_as_local_system() {
+            if path_str
+                .chars()
+                .any(|c| matches!(c, '"' | '\r' | '\n' | '\0'))
+            {
+                return Err(CoreError::UnsafeFileName);
+            }
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let explorer = format!(r"{root}\explorer.exe");
+            let line = format!("\"{explorer}\" \"/select,{path_str}\"");
+            let child = crate::platform::spawn_as_console_user(&explorer, &line, &[])?;
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(child.thread);
+                windows_sys::Win32::Foundation::CloseHandle(child.process);
+            }
+            return Ok(());
+        }
+
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut cmd = Command::new("explorer.exe");
         cmd.arg(format!("/select,{}", path_str))
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());

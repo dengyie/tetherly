@@ -94,6 +94,7 @@ fn main() -> Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    tetherly_node::platform::init_process_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
     let effective_args = if args.len() <= 1 || (args.len() == 2 && args[1].starts_with("-psn_")) {
         vec![args[0].clone(), "run".into()]
@@ -101,7 +102,20 @@ fn main() -> Result<()> {
         args
     };
 
-    let cli = Cli::parse_from(effective_args);
+    let cli = Cli::parse_from(&effective_args);
+
+    // Self-contained Windows SYSTEM Session-0 -> interactive console session relaunch:
+    // when Task Scheduler runs `tetherly.exe run` as LocalSystem in Session 0, spawn
+    // the real daemon onto the active user's `winsta0\default` desktop with
+    // `--data-dir <user LOCALAPPDATA>\tetherly` and exit this trampoline cleanly.
+    if matches!(&cli.cmd, Cmd::Run { .. }) {
+        if let Some(code) = tetherly_node::platform::maybe_relaunch_system_into_console_session(
+            &effective_args,
+            cli.data_dir.as_deref(),
+        ) {
+            std::process::exit(code);
+        }
+    }
 
     // The log lives in the effective data dir: the Windows SYSTEM launcher
     // passes --data-dir, and default_data_dir() under LocalSystem resolves
@@ -123,7 +137,8 @@ fn main() -> Result<()> {
             .ok()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
-            .or_else(|| tetherly_node::apitoken::read(&data_dir));
+            .or_else(|| tetherly_node::apitoken::read(&data_dir))
+            .or_else(|| tetherly_node::apitoken::read_client(&data_dir));
         tetherly_node::set_api_token(token);
     }
     if matches!(&cli.cmd, Cmd::Run { .. }) {

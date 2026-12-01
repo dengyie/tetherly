@@ -2068,11 +2068,15 @@ impl InputTunnelPolicy {
     ) -> tetherly_core::KeyMapProfile {
         match self.keymap.as_deref() {
             Some("auto") => {
+                let Some(peer_os) = peer_platform else {
+                    // When the peer platform is temporarily unknown (e.g. a
+                    // control-session reconnect while 45719 stays open), keep
+                    // identity instead of guessing cross-OS and unexpectedly
+                    // swapping Ctrl <-> Win on a Win<->Win pair.
+                    return tetherly_core::KeyMapProfile::identity();
+                };
                 let local = std::env::consts::OS;
-                let same_family = peer_platform
-                    .map(|p| platform_family(p) == platform_family(local))
-                    .unwrap_or(false);
-                if same_family {
+                if platform_family(peer_os) == platform_family(local) {
                     return tetherly_core::KeyMapProfile::identity();
                 }
                 #[cfg(target_os = "macos")]
@@ -4000,8 +4004,11 @@ mod tests {
         let (cross, expected_cross) = ("macos", tetherly_core::KeyMapProfile::identity());
         let resolved_cross = auto_pol.resolved_keymap_profile(Some(cross));
         assert_eq!(resolved_cross, expected_cross);
-        // Unknown peer keeps the historic local-OS heuristic.
-        let _ = auto_pol.resolved_keymap_profile(None);
+        // Unknown peer defaults safely to identity (never swaps Ctrl <-> Win on Win<->Win).
+        assert_eq!(
+            auto_pol.resolved_keymap_profile(None),
+            tetherly_core::KeyMapProfile::identity()
+        );
 
         // 3. Matching
         let prof_ok = PeerProfile {
