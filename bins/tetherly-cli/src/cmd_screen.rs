@@ -17,11 +17,11 @@ pub(crate) async fn screen(action: ScreenCmd) -> Result<()> {
             ui_port,
         } => cmd_screen_session::screen_start(peer, json, ui_port).await?,
         ScreenCmd::Stop { json, ui_port } => cmd_screen_session::screen_stop(json, ui_port).await?,
-        ScreenCmd::Status { json, ui_port } => {
-            cmd_screen_session::screen_status(json, ui_port).await?
-        }
         ScreenCmd::Keyframe { json, ui_port } => {
             cmd_screen_session::screen_keyframe(json, ui_port).await?
+        }
+        ScreenCmd::Status { json, ui_port } => {
+            cmd_screen_session::screen_status(json, ui_port).await?
         }
         ScreenCmd::Bitrate {
             kbps,

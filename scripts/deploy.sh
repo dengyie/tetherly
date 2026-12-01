@@ -163,42 +163,79 @@ install_client_mac() {
     echo "==> Desktop client installed: $(defaults read "$dest/Contents/Info" CFBundleShortVersionString)"
 }
 
+win_ps() {
+    local ps="$1" b64
+    b64=$(printf '%s' "$ps" | LC_ALL=C iconv -f UTF-8 -t UTF-16LE | base64 | LC_ALL=C tr -d '\r\n')
+    ssh "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" 2>/dev/null | LC_ALL=C tr -d '\r'
+}
+
+resolve_windows_paths() {
+    local ps
+    ps=$(cat <<'PS1'
+$ErrorActionPreference='Stop'
+$dataDir = $null
+$d = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'tetherly.exe' -and $_.CommandLine -match '(^|\s)run(\s|$)' } | Select-Object -First 1
+if ($d -and $d.CommandLine -match '--data-dir\s+(?:"([^"]+)"|(\S+))') {
+    $dataDir = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+}
+if (-not $dataDir) {
+    $u = (Get-CimInstance Win32_ComputerSystem).UserName
+    if ($u) {
+        try {
+            $sid = ([System.Security.Principal.NTAccount]$u).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            $prof = (Get-ItemProperty -LiteralPath "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction Stop).ProfileImagePath
+            if ($prof) { $dataDir = Join-Path $prof 'AppData\Local\tetherly' }
+        } catch {}
+    }
+}
+if (-not $dataDir) { $dataDir = Join-Path $env:LOCALAPPDATA 'tetherly' }
+$updatesDir = Join-Path $dataDir 'updates'
+New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
+$exePath = if ($d) { (Get-Process -Id $d.ProcessId -ErrorAction SilentlyContinue).Path } else { $null }
+if (-not $exePath) { $exePath = Join-Path $env:ProgramFiles 'Tetherly\tetherly.exe' }
+[pscustomobject]@{
+    data_dir = $dataDir
+    updates_dir = $updatesDir
+    scp_updates_dir = ($updatesDir -replace '\\', '/')
+    daemon_exe = $exePath
+} | ConvertTo-Json -Compress
+PS1
+)
+    win_ps "$ps"
+}
+
 install_client_windows() {
     [ -n "$TAG" ] || { echo "==> Skipping desktop client install (no release tag)."; return 0; }
-    local ver="${TAG#v}" msi msi_name ps b64 out
+    local ver="${TAG#v}" msi msi_name ps out paths_json win_updates scp_updates win_daemon_exe
     msi_name="Tetherly_${ver}_x64_en-US.msi"
     msi="$TMP_DIR/$msi_name"
     echo "==> Installing desktop client ${TAG} on ${REMOTE_HOST}..."
-    gh release download "$TAG" -p "$msi_name" -p "SHA256SUMS" -D "$TMP_DIR" --skip-existing || return 1
+    if [ -n "$STAGING_DIR" ] && [ -f "$STAGING_DIR/$msi_name" ]; then
+        cp "$STAGING_DIR/$msi_name" "$msi"
+        [ -f "$STAGING_DIR/SHA256SUMS" ] && cp "$STAGING_DIR/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
+    else
+        gh release download "$TAG" -p "$msi_name" -p "SHA256SUMS" -D "$TMP_DIR" --skip-existing || return 1
+    fi
     verify_release_digest "$msi" || { echo "digest mismatch for $msi_name" >&2; return 1; }
-    scp -q "$msi" "${REMOTE_HOST}:E:/code/tetherly/data/updates/${msi_name}" || return 1
-    # perMachine MSI: the elevated ssh session can install it silently. The
-    # client is `tetherly-shell.exe` (listed as `TETHER~1` when launched via
-    # the 8.3 path the scheme registers), distinct from the daemon's
-    # `tetherly.exe`, so stopping it never touches the daemon.
-    # Copy to a LOCAL path before msiexec (production 2026-11-26): installing
-    # straight from E:\... returned 1619 ERROR_INSTALL_PACKAGE_OPEN_FAILED —
-    # the mapped drive is not a valid MSI source for the elevated installer
-    # session. Same bytes from %LOCALAPPDATA%\Temp installed cleanly.
-    ps="\$ErrorActionPreference='Stop'; \$ProgressPreference='SilentlyContinue'; Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue | Where-Object { \$_.Path -and (Get-Item -LiteralPath \$_.Path).FullName -like '*\\tetherly-shell.exe' } | Stop-Process -Force; \$src='E:\\code\\tetherly\\data\\updates\\${msi_name}'; \$m=\$env:LOCALAPPDATA+'\\Temp\\tetherly-client-install.msi'; \$l=\$env:LOCALAPPDATA+'\\Temp\\tetherly-client-install.log'; Copy-Item \$src \$m -Force; \$p=Start-Process msiexec.exe -ArgumentList @('/i',\$m,'/qn','/norestart','/l*v',\$l) -Wait -PassThru; \$cmd=(Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\\tetherly\\shell\\open\\command' -ErrorAction SilentlyContinue).'(default)'; \$exe=if (\$cmd -match '^\"([^\"]+)\"') { \$Matches[1] } else { '' }; \$name=if (\$exe -and (Test-Path -LiteralPath \$exe)) { (Get-Item -LiteralPath \$exe).FullName } else { 'missing' }; Write-Output ('msi_exit=' + \$p.ExitCode + ' scheme=' + \$name)"
-    b64=$(printf '%s' "$ps" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\r\n')
-    out=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" 2>/dev/null | tr -d '\r') || return 1
+    paths_json=$(resolve_windows_paths) || return 1
+    win_updates=$(printf '%s' "$paths_json" | jq -r '.updates_dir')
+    scp_updates=$(printf '%s' "$paths_json" | jq -r '.scp_updates_dir')
+    win_daemon_exe=$(printf '%s' "$paths_json" | jq -r '.daemon_exe')
+    scp -q "$msi" "${REMOTE_HOST}:${scp_updates}/${msi_name}" || return 1
+    # perMachine MSI: the elevated ssh session can install it silently.
+    # Copy to a local Temp path before msiexec and clean up exact temp artifacts afterwards.
+    ps="\$ErrorActionPreference='Stop'; \$ProgressPreference='SilentlyContinue'; Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue | Where-Object { \$_.Path -and (Get-Item -LiteralPath \$_.Path).FullName -like '*\\tetherly-shell.exe' } | Stop-Process -Force; \$src='${win_updates}\\${msi_name}'; \$m=Join-Path \$env:TEMP 'tetherly-client-install.msi'; \$l=Join-Path \$env:TEMP 'tetherly-client-install.log'; Copy-Item -LiteralPath \$src -Destination \$m -Force; \$p=Start-Process msiexec.exe -ArgumentList @('/i',\$m,'/qn','/norestart','/l*v',\$l) -Wait -PassThru; Remove-Item -LiteralPath \$m,\$src -Force -ErrorAction SilentlyContinue; \$cmd=(Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\\tetherly\\shell\\open\\command' -ErrorAction SilentlyContinue).'(default)'; \$exe=if (\$cmd -match '^\"([^\"]+)\"') { \$Matches[1] } else { '' }; \$name=if (\$exe -and (Test-Path -LiteralPath \$exe)) { (Get-Item -LiteralPath \$exe).FullName } else { 'missing' }; Write-Output ('msi_exit=' + \$p.ExitCode + ' scheme=' + \$name)"
+    out=$(win_ps "$ps") || return 1
     echo "$out"
     case "$out" in
         *"msi_exit=0 "*|*"msi_exit=3010 "*) ;;
-        *) echo "msiexec failed (see E:\\code\\tetherly\\data\\updates\\client-install.log)" >&2; return 1 ;;
+        *) echo "msiexec failed (see %TEMP%\\tetherly-client-install.log on ${REMOTE_HOST})" >&2; return 1 ;;
     esac
     case "$out" in
         *tetherly-shell.exe*) ;;
         *) echo "tetherly:// scheme is not registered to tetherly-shell.exe" >&2; return 1 ;;
     esac
     echo "==> Desktop client installed on ${REMOTE_HOST}."
-    # Relaunch the client in the console user's desktop session (v0.2.99;
-    # production 2026-11-26: the install above stopped it and nothing
-    # brought it back). ssh runs in session 0, so a plain Start-Process
-    # would be invisible: a one-shot Interactive task runs it as the console
-    # user, then is removed. Unconditional — a client a previous deploy
-    # already left dead must come back too. Best-effort.
     ps=$(cat <<'PS1'
 $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
 $cmd=(Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command').'(default)'
@@ -209,27 +246,18 @@ if (Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue) { W
 $n='TetherlyClientRelaunch'
 $a=New-ScheduledTaskAction -Execute $exe
 $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName $n -Action $a -Principal $p -Force | Out-Null
+$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $n -Action $a -Principal $p -Settings $s -Force | Out-Null
 Start-ScheduledTask -TaskName $n
-$ok=$false; foreach ($i in 1..20) { Start-Sleep -Milliseconds 250; $s=Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue; if ($s) { $ok=$true; break } }
+$ok=$false; foreach ($i in 1..20) { Start-Sleep -Milliseconds 250; $proc=Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue; if ($proc) { $ok=$true; break } }
 Unregister-ScheduledTask -TaskName $n -Confirm:$false
-if ($ok) { Write-Output ('relaunch=ok session=' + ($s | Select-Object -First 1).SessionId) } else { Write-Output 'relaunch=failed' }
+if ($ok) { Write-Output ('relaunch=ok session=' + ($proc | Select-Object -First 1).SessionId) } else { Write-Output 'relaunch=failed' }
 PS1
 )
-    b64=$(printf '%s' "$ps" | LC_ALL=C iconv -f UTF-8 -t UTF-16LE | base64 | LC_ALL=C tr -d '\r\n')
-    out=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" 2>/dev/null | LC_ALL=C tr -d '\r') || \
-        out="relaunch=ssh-failed"
+    out=$(win_ps "$ps") || out="relaunch=ssh-failed"
     echo "==> Client relaunch: $out"
-    # Daemon autostart (2026-11-25): the scheduled task was hand-registered
-    # outside this repo, so a new machine or a wiped task silently lost
-    # boot persistence. The binary now self-registers; idempotent.
-    # Start-Process -Wait + file redirects: the release exe is GUI-subsystem,
-    # so `$out = exe ... 2>&1` neither waits nor captures (v0.2.99 deploy
-    # printed an empty line and the stray TetherlyDaemon task survived).
-    ps="\$ProgressPreference='SilentlyContinue'; \$o=\"\$env:TEMP\\tetherly-svc.out\"; \$e=\"\$env:TEMP\\tetherly-svc.err\"; \$p = Start-Process -FilePath 'E:\code\tetherly\target\release\tetherly.exe' -ArgumentList 'service','install','--json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput \$o -RedirectStandardError \$e; \$r = ((Get-Content \$o,\$e -ErrorAction SilentlyContinue) -join ' ').Trim(); Write-Output \"exit=\$(\$p.ExitCode) \$r\""
-    b64=$(printf '%s' "$ps" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\r\n')
-    out=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" 2>/dev/null | tr -d '\r') || \
-        out="(service install ssh failed — verify autostart manually)"
+    ps="\$ProgressPreference='SilentlyContinue'; \$exe='${win_daemon_exe}'; \$o=Join-Path \$env:TEMP 'tetherly-svc.out'; \$e=Join-Path \$env:TEMP 'tetherly-svc.err'; \$p = Start-Process -FilePath \$exe -ArgumentList 'service','install','--json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput \$o -RedirectStandardError \$e; \$r = ((Get-Content \$o,\$e -ErrorAction SilentlyContinue) -join ' ').Trim(); Remove-Item -LiteralPath \$o,\$e -Force -ErrorAction SilentlyContinue; Write-Output \"exit=\$(\$p.ExitCode) \$r\""
+    out=$(win_ps "$ps") || out="(service install ssh failed — verify autostart manually)"
     echo "==> Daemon autostart: $out"
 }
 
@@ -303,7 +331,7 @@ deploy_windows() {
 
     # Invariant: Preflight protected processes check
     echo "==> Pre-checking protected production processes on ${REMOTE_HOST}..."
-    WIN_AUDIT=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"Get-Process ${PROTECT_PROCS} -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, SessionId | ConvertTo-Json -Compress\"" 2>/dev/null || true)
+    WIN_AUDIT=$(win_ps "Get-Process ${PROTECT_PROCS} -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, SessionId | ConvertTo-Json -Compress" || true)
     echo "Protected processes live status: $WIN_AUDIT"
     ALIVE_BEFORE=""
     for p in $(echo "$PROTECT_PROCS" | tr ',' ' '); do
@@ -318,14 +346,19 @@ deploy_windows() {
         fi
     done
 
-    # Pre-deploy memory cleanup (v0.2.42): the host is over-committed and a
-    # paged-out daemon stalls the first crossing after idle (DEVELOPMENT.md
-    # §114). Kills only hung sshd command sessions and trims working sets; it
-    # never touches protected processes and exits 2 if any of them is gone.
+    PATHS_JSON=$(resolve_windows_paths)
+    WIN_DATA_DIR=$(printf '%s' "$PATHS_JSON" | jq -r '.data_dir')
+    WIN_UPDATES_DIR=$(printf '%s' "$PATHS_JSON" | jq -r '.updates_dir')
+    SCP_UPDATES_DIR=$(printf '%s' "$PATHS_JSON" | jq -r '.scp_updates_dir')
+    echo "==> Resolved remote Windows data_dir: ${WIN_DATA_DIR}"
+
+    # Pre-deploy memory cleanup (v0.2.42): kills only hung sshd command sessions
+    # and trims working sets; never touches protected processes and exits 2 if
+    # any of them is gone. Staged into the dynamic updates dir (never assumes E:).
     echo "==> Cleaning Windows memory before deploy (stale ssh sessions + working-set trim)..."
-    scp -q "$SCRIPT_DIR/win_memory_cleanup.ps1" "${REMOTE_HOST}:E:/code/tetherly/data/win_memory_cleanup.ps1"
+    scp -q "$SCRIPT_DIR/win_memory_cleanup.ps1" "${REMOTE_HOST}:${SCP_UPDATES_DIR}/tetherly_win_memory_cleanup.ps1"
     set +e
-    ssh "${REMOTE_HOST}" "powershell -NoProfile -ExecutionPolicy Bypass -File E:\\code\\tetherly\\data\\win_memory_cleanup.ps1 -Require ${ALIVE_BEFORE}"
+    win_ps "& '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Require ${ALIVE_BEFORE}; \$rc=\$LASTEXITCODE; Remove-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Force -ErrorAction SilentlyContinue; exit \$rc"
     CLEAN_RC=$?
     set -e
     if [ "$CLEAN_RC" -eq 2 ]; then
@@ -339,9 +372,6 @@ deploy_windows() {
     WIN_CLI="$TMP_DIR/tetherly-cli-windows-x86_64.exe"
 
     if [ -n "$STAGING_DIR" ]; then
-        # Pre-downloaded assets (production 2026-11-26: gh release download
-        # hit `unexpected EOF` on every attempt; curl -C - resume loop got
-        # the files through). Digest checks below still apply unchanged.
         echo "==> Using pre-staged assets from ${STAGING_DIR}..."
         cp "$STAGING_DIR"/tetherly-windows-x86_64.exe "$WIN_BIN"
         [ -f "$STAGING_DIR/tetherly-cli-windows-x86_64.exe" ] && \
@@ -369,8 +399,6 @@ deploy_windows() {
         echo "Error: digest mismatch for $(basename "$WIN_BIN"); refusing deployment." >&2
         exit 1
     fi
-    # The CLI binary is staged onto the host too (§212): same digest standard,
-    # otherwise a corrupted CLI would ship verified-daemon + unverified-cli.
     if [ -f "$WIN_CLI" ]; then
         expected_cli=$(awk -v name="$(basename "$WIN_CLI")" '$2 == name || $2 == "./" name || $2 == "*" name {print $1; exit}' "$TMP_DIR/SHA256SUMS")
         actual_cli=$(shasum -a 256 "$WIN_CLI" | awk '{print $1}')
@@ -380,80 +408,86 @@ deploy_windows() {
         fi
     fi
 
-    echo "==> Staging Windows binaries to ${REMOTE_HOST}:E:/code/tetherly/data/updates/..."
+    echo "==> Staging Windows binaries to ${REMOTE_HOST}:${SCP_UPDATES_DIR}/..."
     REMOTE_STAGING_NAME="tetherly-${TAG:-run_${RUN_ID}}.exe"
-    scp "$WIN_BIN" "${REMOTE_HOST}:E:/code/tetherly/data/updates/${REMOTE_STAGING_NAME}"
+    scp "$WIN_BIN" "${REMOTE_HOST}:${SCP_UPDATES_DIR}/${REMOTE_STAGING_NAME}"
     if [ -f "$WIN_CLI" ]; then
-        scp "$WIN_CLI" "${REMOTE_HOST}:E:/code/tetherly/data/updates/tetherly-cli.exe"
-        ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"Copy-Item 'E:\code\tetherly\data\updates\tetherly-cli.exe' 'E:\code\tetherly\target\release\tetherly-cli.exe' -Force\""
+        scp "$WIN_CLI" "${REMOTE_HOST}:${SCP_UPDATES_DIR}/tetherly-cli.exe"
     fi
 
-    echo "==> Performing preflight --help on remote staged binary..."
-    ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"& 'E:\code\tetherly\data\updates\\${REMOTE_STAGING_NAME}' --help | Select-Object -First 3\""
-
-    # /api/daemon/restart enforces its own staging allowlist on C:; binaries
-    # staged anywhere else are rejected (production 2026-11-11, twice).
-    echo "==> Mirroring staged binary into daemon update staging dir (C:)..."
-    ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force -Path 'C:\Users\mango\AppData\Local\tetherly\updates' | Out-Null; Copy-Item 'E:\code\tetherly\data\updates\\${REMOTE_STAGING_NAME}' 'C:\Users\mango\AppData\Local\tetherly\updates\\${REMOTE_STAGING_NAME}' -Force\""
-
-    echo "==> Capturing old daemon PID and process start-time rollback anchor..."
-    OLD_PROCESS=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match ' run\s*\$' } | Select-Object -First 1; \$p=Get-Process -Id \$d.ProcessId -ErrorAction Stop; [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; path=\$p.Path} | ConvertTo-Json -Compress\"")
-    OLD_PID=$(printf '%s' "$OLD_PROCESS" | jq -r '.pid // empty')
-    OLD_START_TICKS=$(printf '%s' "$OLD_PROCESS" | jq -r '.start_ticks // empty')
-    OLD_EXE=$(printf '%s' "$OLD_PROCESS" | jq -r '.path // empty')
-    OLD_SHA256=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"(Get-FileHash -Algorithm SHA256 -LiteralPath '$OLD_EXE').Hash.ToLowerInvariant()\"")
-    # PowerShell over ssh emits CRLF; a trailing CR breaks the hex anchor check.
-    OLD_SHA256=$(printf '%s' "$OLD_SHA256" | tr -d '\r\n')
-    if [ -z "$OLD_PID" ] || [ -z "$OLD_START_TICKS" ] || [ -z "$OLD_EXE" ] || ! [[ "$OLD_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-        echo "Error: failed to capture old daemon PID/start time; refusing restart." >&2
-        exit 1
-    fi
-
-    echo "==> Initiating NTFS in-use atomic hot-restart via /api/v1/system/restart..."
-    # v0.2.52 (P0-1): restart requires the daemon's per-start API token.
-    # §169: the endpoint lives at `/api/v1/system/restart` (Admin tier) since
-    # v0.2.64; the legacy `/api/daemon/restart` alias is gone. The file is
-    # SYSTEM/Administrators-only; the ssh session is an elevated
-    # Administrator, so it can read it.
-    RESTART_RESP=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$h=@{}; \$tf='C:\Users\mango\AppData\Local\tetherly\api.token'; if (Test-Path \$tf) { \$h['X-Tetherly-Token']=(Get-Content -Raw \$tf).Trim() }; Invoke-RestMethod -Uri http://127.0.0.1:45716/api/v1/system/restart -Method Post -Headers \$h -Body (ConvertTo-Json @{replacement_path='C:\Users\mango\AppData\Local\tetherly\updates\\${REMOTE_STAGING_NAME}'}) -ContentType 'application/json' | ConvertTo-Json -Compress\"")
-    echo "Restart response: $RESTART_RESP"
-    RESTART_OLD_PID=$(printf '%s' "$RESTART_RESP" | jq -r '.old_pid // empty')
-    if [ "$RESTART_OLD_PID" != "$OLD_PID" ]; then
-        echo "FATAL: restart response old_pid does not match captured process." >&2
-        exit 3
-    fi
-
-    echo "==> Waiting for replacement readiness (new PID/version/start time)..."
+    echo "==> Checking existing running daemon on ${REMOTE_HOST}..."
+    OLD_PROCESS=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; if (\$d) { \$p=Get-Process -Id \$d.ProcessId -ErrorAction Stop; [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; path=\$p.Path} | ConvertTo-Json -Compress }" || true)
+    OLD_PID=$(printf '%s' "$OLD_PROCESS" | jq -r '.pid // empty' 2>/dev/null || true)
     EXPECTED_VERSION="${TAG#v}"
-    READY=false
-    for _ in $(seq 1 30); do
-        PROBE=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match ' run\s*\$' } | Select-Object -First 1; \$p=if (\$d) { Get-Process -Id \$d.ProcessId -ErrorAction SilentlyContinue }; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; \$s=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/system -Headers @{'X-Tetherly-Token'=(Get-Content -Raw 'C:\\Users\\mango\\AppData\\Local\\tetherly\\api.token').Trim()} -ErrorAction Stop } catch { \$null }; if (\$p -and \$h -and \$s) { [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; health_pid=\$s.pid; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }\"")
-        NEW_PID=$(printf '%s' "$PROBE" | jq -r '.pid // empty' 2>/dev/null || true)
-        NEW_START_TICKS=$(printf '%s' "$PROBE" | jq -r '.start_ticks // empty' 2>/dev/null || true)
-        HEALTH_PID=$(printf '%s' "$PROBE" | jq -r '.health_pid // empty' 2>/dev/null || true)
-        HEALTH_VERSION=$(printf '%s' "$PROBE" | jq -r '.version // empty' 2>/dev/null || true)
-        HEALTH_OK=$(printf '%s' "$PROBE" | jq -r '.ok // false' 2>/dev/null || true)
-        if [ "$HEALTH_OK" = "true" ] && [ "$NEW_PID" = "$HEALTH_PID" ] && [ "$NEW_PID" != "$OLD_PID" ] && [ "$NEW_START_TICKS" != "$OLD_START_TICKS" ] && { [ -z "$TAG" ] || [ "$HEALTH_VERSION" = "$EXPECTED_VERSION" ]; }; then
-            READY=true
-            break
+
+    if [ -n "$OLD_PID" ]; then
+        OLD_START_TICKS=$(printf '%s' "$OLD_PROCESS" | jq -r '.start_ticks // empty')
+        OLD_EXE=$(printf '%s' "$OLD_PROCESS" | jq -r '.path // empty')
+        OLD_SHA256=$(win_ps "(Get-FileHash -Algorithm SHA256 -LiteralPath '${OLD_EXE}').Hash.ToLowerInvariant()" | tr -d '\r\n')
+        if [ -z "$OLD_START_TICKS" ] || [ -z "$OLD_EXE" ] || ! [[ "$OLD_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Error: failed to capture old daemon start_ticks/sha256; refusing restart." >&2
+            exit 1
         fi
-        sleep 0.5
-    done
-    if [ "$READY" != "true" ]; then
-        echo "FATAL: replacement readiness failed; restoring old daemon binary." >&2
-        ROLLBACK_PS="\$exe='$OLD_EXE'; Stop-Process -Name tetherly -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; \$old=Get-ChildItem (Split-Path \$exe) -Filter 'tetherly.exe.old.*' | Where-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath \$_.FullName).Hash.ToLowerInvariant() -eq '$OLD_SHA256' } | Select-Object -First 1; if (-not \$old) { throw 'matching rollback binary backup not found' }; Move-Item \$old.FullName \$exe -Force; Start-ScheduledTask -TaskName TetherlySystemLauncher"
-        ROLLBACK_B64=$(printf '%s' "$ROLLBACK_PS" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\r\n')
-        ssh "${REMOTE_HOST}" "powershell -NoProfile -EncodedCommand ${ROLLBACK_B64}" || {
-            echo "FATAL: automatic rollback command failed; old binary backup may need operator restoration." >&2
-            exit 4
-        }
-        exit 3
+        if [ -f "$WIN_CLI" ]; then
+            win_ps "\$dir = Split-Path -Parent '${OLD_EXE}'; Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe' -Destination (Join-Path \$dir 'tetherly-cli.exe') -Force"
+        fi
+
+        echo "==> Initiating NTFS in-use atomic hot-restart via /api/v1/system/restart..."
+        RESTART_RESP=$(win_ps "\$h=@{}; \$tf='${WIN_DATA_DIR}\\api.token'; if (Test-Path -LiteralPath \$tf) { \$h['X-Tetherly-Token']=(Get-Content -Raw -LiteralPath \$tf).Trim() }; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/system/restart -Method Post -Headers \$h -Body (ConvertTo-Json @{replacement_path='${WIN_UPDATES_DIR}\\${REMOTE_STAGING_NAME}'}) -ContentType 'application/json' | ConvertTo-Json -Compress")
+        echo "Restart response: $RESTART_RESP"
+        RESTART_OLD_PID=$(printf '%s' "$RESTART_RESP" | jq -r '.old_pid // empty')
+        if [ "$RESTART_OLD_PID" != "$OLD_PID" ]; then
+            echo "FATAL: restart response old_pid does not match captured process." >&2
+            exit 3
+        fi
+
+        echo "==> Waiting for replacement readiness (new PID/version/start time)..."
+        READY=false
+        for _ in $(seq 1 30); do
+            PROBE=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; \$p=if (\$d) { Get-Process -Id \$d.ProcessId -ErrorAction SilentlyContinue }; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; \$s=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/system -Headers @{'X-Tetherly-Token'=(Get-Content -Raw -LiteralPath '${WIN_DATA_DIR}\\api.token').Trim()} -ErrorAction Stop } catch { \$null }; if (\$p -and \$h -and \$s) { [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; health_pid=\$s.pid; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }" || true)
+            NEW_PID=$(printf '%s' "$PROBE" | jq -r '.pid // empty' 2>/dev/null || true)
+            NEW_START_TICKS=$(printf '%s' "$PROBE" | jq -r '.start_ticks // empty' 2>/dev/null || true)
+            HEALTH_PID=$(printf '%s' "$PROBE" | jq -r '.health_pid // empty' 2>/dev/null || true)
+            HEALTH_VERSION=$(printf '%s' "$PROBE" | jq -r '.version // empty' 2>/dev/null || true)
+            HEALTH_OK=$(printf '%s' "$PROBE" | jq -r '.ok // false' 2>/dev/null || true)
+            if [ "$HEALTH_OK" = "true" ] && [ "$NEW_PID" = "$HEALTH_PID" ] && [ "$NEW_PID" != "$OLD_PID" ] && [ "$NEW_START_TICKS" != "$OLD_START_TICKS" ] && { [ -z "$TAG" ] || [ "$HEALTH_VERSION" = "$EXPECTED_VERSION" ]; }; then
+                READY=true
+                break
+            fi
+            sleep 0.5
+        done
+        if [ "$READY" != "true" ]; then
+            echo "FATAL: replacement readiness failed; restoring old daemon binary." >&2
+            win_ps "\$exe='${OLD_EXE}'; Stop-Process -Name tetherly -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; \$old=Get-ChildItem (Split-Path \$exe) -Filter 'tetherly.exe.old.*' | Where-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath \$_.FullName).Hash.ToLowerInvariant() -eq '${OLD_SHA256}' } | Select-Object -First 1; if (-not \$old) { throw 'matching rollback binary backup not found' }; Move-Item -LiteralPath \$old.FullName -Destination \$exe -Force; Start-ScheduledTask -TaskName TetherlySystemLauncher" || {
+                echo "FATAL: automatic rollback command failed; old binary backup may need operator restoration." >&2
+                exit 4
+            }
+            exit 3
+        fi
+    else
+        echo "==> No running daemon on ${REMOTE_HOST}; performing fresh host bootstrap into %ProgramFiles%\\Tetherly..."
+        win_ps "\$ErrorActionPreference='Stop'; \$dir=Join-Path \$env:ProgramFiles 'Tetherly'; New-Item -ItemType Directory -Force -Path \$dir | Out-Null; Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\${REMOTE_STAGING_NAME}' -Destination (Join-Path \$dir 'tetherly.exe') -Force; if (Test-Path -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe') { Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe' -Destination (Join-Path \$dir 'tetherly-cli.exe') -Force }; \$o=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.out'; \$e=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.err'; \$p=Start-Process -FilePath (Join-Path \$dir 'tetherly.exe') -ArgumentList 'service','install','--json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput \$o -RedirectStandardError \$e; \$r=((Get-Content \$o,\$e -ErrorAction SilentlyContinue) -join ' ').Trim(); Remove-Item -LiteralPath \$o,\$e -Force -ErrorAction SilentlyContinue; if (\$p.ExitCode -ne 0) { throw ('service install failed: ' + \$r) }; Start-ScheduledTask -TaskName TetherlySystemLauncher; Write-Output ('bootstrap_svc=' + \$r)"
+        READY=false
+        for _ in $(seq 1 30); do
+            PROBE=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; if (\$d -and \$h) { [pscustomobject]@{pid=\$d.ProcessId; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }" || true)
+            HEALTH_VERSION=$(printf '%s' "$PROBE" | jq -r '.version // empty' 2>/dev/null || true)
+            HEALTH_OK=$(printf '%s' "$PROBE" | jq -r '.ok // false' 2>/dev/null || true)
+            if [ "$HEALTH_OK" = "true" ] && { [ -z "$TAG" ] || [ "$HEALTH_VERSION" = "$EXPECTED_VERSION" ]; }; then
+                READY=true
+                break
+            fi
+            sleep 0.5
+        done
+        if [ "$READY" != "true" ]; then
+            echo "FATAL: fresh bootstrap daemon did not become healthy on ${REMOTE_HOST}." >&2
+            exit 3
+        fi
     fi
-    HEALTH_JSON=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health | ConvertTo-Json -Compress\"")
+    HEALTH_JSON=$(win_ps "Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health | ConvertTo-Json -Compress")
     echo "$HEALTH_JSON"
 
     echo "==> Post-checking protected production processes on ${REMOTE_HOST}..."
-    WIN_POST_AUDIT=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"Get-Process ${PROTECT_PROCS} -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, SessionId | ConvertTo-Json -Compress\"" 2>/dev/null || true)
+    WIN_POST_AUDIT=$(win_ps "Get-Process ${PROTECT_PROCS} -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, SessionId | ConvertTo-Json -Compress" || true)
     for p in $(echo "$ALIVE_BEFORE" | tr ',' ' '); do
         if ! echo "$WIN_POST_AUDIT" | grep -qi "\"${p}\""; then
             echo "FATAL: protected process ${p} was interrupted during deployment!" >&2
@@ -461,13 +495,7 @@ deploy_windows() {
         fi
     done
     echo "Protected processes 100% intact: $WIN_POST_AUDIT"
-    # Privilege-drift guard (v0.2.20): the /api/v1/system/restart hot-restart
-    # inherits the running daemon's token, so privilege only degrades when a
-    # non-SYSTEM chain (TetherlyApp/autostart) was last used. A mango-owned
-    # daemon cannot inject into UAC/secure windows (UIPI) — warn, don't block.
-    # PowerShell's stdout arrives CRLF-terminated, so the owner string must
-    # be stripped before comparing (production: "runs as SYSTEM, not SYSTEM").
-    WIN_OWNER=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$p = Get-CimInstance Win32_Process -Filter \\\"Name='tetherly.exe'\\\" | Select-Object -First 1; if (\$p) { (Invoke-CimMethod -InputObject \$p -MethodName GetOwner).User }\"" 2>/dev/null || true)
+    WIN_OWNER=$(win_ps "\$p = Get-CimInstance Win32_Process -Filter \"Name='tetherly.exe'\" | Select-Object -First 1; if (\$p) { (Invoke-CimMethod -InputObject \$p -MethodName GetOwner).User }" || true)
     WIN_OWNER=$(printf '%s' "${WIN_OWNER}" | tr -d '\r\n')
     if [ -n "${WIN_OWNER}" ] && [ "${WIN_OWNER}" != "SYSTEM" ]; then
         echo "WARN: tetherly daemon runs as ${WIN_OWNER}, not SYSTEM — UAC/elevated-window clicks will be dropped by UIPI." >&2

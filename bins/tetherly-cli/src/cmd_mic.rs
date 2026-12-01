@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Microphone status/attach/detach/policy/watch.
 
-use super::util::{loopback_get, loopback_post, loopback_v1_events_connect};
 use super::*;
 
-/// `tetherly-cli mic` -- Mic arm of the top-level dispatch.
+/// `tetherly mic` -- Mic arm of the top-level dispatch.
 pub(crate) async fn mic(action: MicCmd) -> Result<()> {
     match action {
         MicCmd::Status { json, ui_port } => {
@@ -95,7 +94,15 @@ pub(crate) async fn mic(action: MicCmd) -> Result<()> {
 }
 
 pub(crate) async fn do_mic_status(ui_port: u16, json: bool) -> Result<()> {
-    let (code, body) = loopback_get(ui_port, "/api/mic").await?;
+    let path = "/api/v1/mic".to_string();
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "GET",
+        &path,
+        None,
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query virtual microphone status (HTTP {code}): {err_msg}");
@@ -219,8 +226,15 @@ pub(crate) async fn do_mic_attach(
     if let Some(agc) = auto_gain {
         req["auto_gain"] = serde_json::json!(agc);
     }
-    let (code, body) =
-        loopback_post(ui_port, "/api/mic/attach", &serde_json::to_vec(&req)?).await?;
+    let path = "/api/v1/mic/attach".to_string();
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        &path,
+        Some(&serde_json::to_vec(&req)?),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to attach virtual microphone (HTTP {code}): {err_msg}");
@@ -247,8 +261,15 @@ pub(crate) async fn do_mic_detach(ui_port: u16, reason: Option<String>, json: bo
     if let Some(r) = reason {
         req["reason"] = serde_json::json!(r);
     }
-    let (code, body) =
-        loopback_post(ui_port, "/api/mic/detach", &serde_json::to_vec(&req)?).await?;
+    let path = "/api/v1/mic/detach".to_string();
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        &path,
+        Some(&serde_json::to_vec(&req)?),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to detach virtual microphone (HTTP {code}): {err_msg}");
@@ -291,7 +312,15 @@ pub(crate) async fn do_mic_policy(
                 json: j,
                 ui_port: p,
             } => {
-                let (code, body) = loopback_get(p, "/api/mic/policy").await?;
+                let path = "/api/v1/mic/policy".to_string();
+                let (code, body) = tetherly_node::loopback_request(
+                    p,
+                    "GET",
+                    &path,
+                    None,
+                    tetherly_node::api_token_for(p).as_deref(),
+                )
+                .await?;
                 if code != 200 {
                     let err_msg = String::from_utf8_lossy(&body);
                     anyhow::bail!(
@@ -384,8 +413,15 @@ pub(crate) async fn do_mic_policy(
     }
 
     if update_needed {
-        let (code, body) =
-            loopback_post(ui_port, "/api/mic/policy", &serde_json::to_vec(&req)?).await?;
+        let path = "/api/v1/mic/policy".to_string();
+        let (code, body) = tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            &path,
+            Some(&serde_json::to_vec(&req)?),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await?;
         if code != 200 {
             let err_msg = String::from_utf8_lossy(&body);
             anyhow::bail!("failed to update virtual microphone policy (HTTP {code}): {err_msg}");
@@ -396,7 +432,15 @@ pub(crate) async fn do_mic_policy(
         }
     }
 
-    let (code, body) = loopback_get(ui_port, "/api/mic/policy").await?;
+    let path = "/api/v1/mic/policy".to_string();
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "GET",
+        &path,
+        None,
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query virtual microphone policy (HTTP {code}): {err_msg}");
@@ -486,9 +530,11 @@ pub(crate) fn print_mic_policy_value(body: &[u8]) -> Result<()> {
 }
 
 pub(crate) async fn do_mic_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = loopback_v1_events_connect(ui_port).await.map_err(|e| {
-        anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")
-    })?;
+    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")
+        })?;
     if !json {
         println!("Streaming live virtual microphone events on 127.0.0.1:{ui_port}...");
     }

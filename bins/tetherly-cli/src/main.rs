@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Phase 0 CLI: listen / dial / pair / ping. No GUI, no BLE, no EasyTier.
+//! Console-subsystem CLI for Tetherly (`/api/v1` loopback client + Phase 0 `listen`).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tetherly_core::pin::parse_pin;
 use tetherly_core::session::LockoutTable;
-use tetherly_core::{SystemClock, TcpLimiter};
+use tetherly_core::{now_ms, SystemClock, TcpLimiter};
 use tetherly_crypto::Identity;
 use tetherly_net::session::{
     accept_session, serve_pong_once, SessionConfig, CONTROL_PORT, HANDSHAKE_TIMEOUT,
 };
+use tetherly_node::NodeConfig;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
-// ---- CLI surface (v0.1.65 / ADR-129) ----
+// ---- CLI surface ----
 mod cli;
 mod cli_device;
 mod cli_ops;
@@ -28,7 +29,7 @@ pub(crate) use cli_ops::*;
 pub(crate) use cli_screen::*;
 pub(crate) use cli_tools::*;
 
-// ---- dispatch + command handlers (v0.1.65 / ADR-129) ----
+// ---- dispatch + command handlers ----
 mod cmd_action;
 mod cmd_ancs;
 mod cmd_audio;
@@ -57,7 +58,9 @@ mod cmd_screen_quality;
 mod cmd_screen_replay;
 mod cmd_screen_session;
 mod cmd_screen_tile;
+mod cmd_service;
 mod cmd_topology;
+pub(crate) use cmd_service::ServiceAction;
 mod dispatch;
 mod util;
 use dispatch::dispatch;
@@ -80,7 +83,6 @@ fn main() -> Result<()> {
 }
 
 async fn async_main() -> Result<()> {
-    // process quietly like any classic tool, not panic in println!.
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -89,11 +91,6 @@ async fn async_main() -> Result<()> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
                 .add_directive("tetherly=info".parse().unwrap())
-                // mdns-sd spams ERROR "Cannot find valid addrs for TYPE_SRV"
-                // on IPv6-only and TUN interfaces (sandbox-VPS soak logged it
-                // continuously); it is interface-enumeration noise, not a
-                // discovery failure — default it off so real errors surface.
-                // RUST_LOG still overrides for debugging.
                 .add_directive("mdns_sd=off".parse().unwrap()),
         )
         .init();
@@ -102,6 +99,18 @@ async fn async_main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    let data_dir = cli
+        .data_dir
+        .clone()
+        .unwrap_or_else(tetherly_node::store::default_data_dir);
+    let token = std::env::var("TETHERLY_API_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(|| tetherly_node::apitoken::read(&data_dir))
+        .or_else(|| tetherly_node::apitoken::read_client(&data_dir));
+    tetherly_node::set_api_token(token.clone());
+    tetherly_loopback::set_api_token(token);
 
     dispatch(cli).await
 }

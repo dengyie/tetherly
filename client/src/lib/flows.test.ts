@@ -216,4 +216,30 @@ describe("app flows over MockTransport", () => {
       expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/devices/d1/connect", body: {} }),
     );
   });
+
+  it("flow: outbound pairing form on devices page posts to /api/v1/pairing/dial", async () => {
+    const t = new MockTransport((method, path) => {
+      if (method === "POST" && path === "/api/v1/pairing/dial") {
+        return { ok: true, addr: "10.144.144.11:45717" };
+      }
+      return {};
+    });
+    render(App, { transport: t });
+    t.emit({ id: 1, type: "snapshot", data: snapshot([]) });
+
+    await fireEvent.click(screen.getByRole("button", { name: "设备" }));
+    const targetInput = await waitFor(() => screen.getByLabelText("对端地址或设备 ID"));
+    const pinInput = screen.getByLabelText("配对 PIN 码");
+    await fireEvent.input(targetInput, { target: { value: "10.144.144.11" } });
+    await fireEvent.input(pinInput, { target: { value: "1234 5678" } });
+    await fireEvent.click(screen.getByRole("button", { name: "配对连接" }));
+
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({
+        method: "POST",
+        path: "/api/v1/pairing/dial",
+        body: { addr: "10.144.144.11:45717", peer: null, pin: "12345678" },
+      }),
+    );
+  });
 });

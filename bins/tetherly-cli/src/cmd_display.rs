@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Virtual display status/attach/detach/policy/watch.
 
-use super::util::{loopback_get, loopback_post, loopback_v1_events_connect};
 use super::*;
 
-/// `tetherly-cli display` -- Display arm of the top-level dispatch.
+/// `tetherly display` -- Display arm of the top-level dispatch.
 pub(crate) async fn display(action: DisplayCmd) -> Result<()> {
     match action {
         DisplayCmd::Virtual { action } => match action {
@@ -130,7 +129,15 @@ pub(crate) async fn display(action: DisplayCmd) -> Result<()> {
 }
 
 pub(crate) async fn do_virtual_display_status(ui_port: u16, json: bool) -> Result<()> {
-    let (code, body) = loopback_get(ui_port, "/api/display/virtual").await?;
+    let path = "/api/v1/display/virtual".to_string();
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "GET",
+        &path,
+        None,
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query virtual display status (HTTP {code}): {err_msg}");
@@ -207,10 +214,13 @@ pub(crate) async fn do_virtual_display_attach(
     if let Some(f) = fps {
         req["fps"] = serde_json::json!(f);
     }
-    let (code, body) = loopback_post(
+    let path = "/api/v1/display/virtual/attach".to_string();
+    let (code, body) = tetherly_node::loopback_request(
         ui_port,
-        "/api/display/virtual/attach",
-        &serde_json::to_vec(&req)?,
+        "POST",
+        &path,
+        Some(&serde_json::to_vec(&req)?),
+        tetherly_node::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -254,10 +264,13 @@ pub(crate) async fn do_virtual_display_detach(
     if let Some(r) = reason {
         req["reason"] = serde_json::json!(r);
     }
-    let (code, body) = loopback_post(
+    let path = "/api/v1/display/virtual/detach".to_string();
+    let (code, body) = tetherly_node::loopback_request(
         ui_port,
-        "/api/display/virtual/detach",
-        &serde_json::to_vec(&req)?,
+        "POST",
+        &path,
+        Some(&serde_json::to_vec(&req)?),
+        tetherly_node::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -397,10 +410,13 @@ pub(crate) async fn do_virtual_display_policy(
                 }
             }
         }
-        let (code, body) = loopback_post(
+        let path = "/api/v1/display/virtual/policy".to_string();
+        let (code, body) = tetherly_node::loopback_request(
             ui_port,
-            "/api/display/virtual/policy",
-            &serde_json::to_vec(&req)?,
+            "PATCH",
+            &path,
+            Some(&serde_json::to_vec(&req)?),
+            tetherly_node::api_token_for(ui_port).as_deref(),
         )
         .await?;
         if code != 200 {
@@ -413,7 +429,15 @@ pub(crate) async fn do_virtual_display_policy(
         }
     }
 
-    let (code, body) = loopback_get(ui_port, "/api/display/virtual/policy").await?;
+    let path = "/api/v1/display/virtual/policy".to_string();
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "GET",
+        &path,
+        None,
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query virtual display policy (HTTP {code}): {err_msg}");
@@ -491,9 +515,11 @@ pub(crate) async fn do_virtual_display_policy(
 }
 
 pub(crate) async fn do_virtual_display_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = loopback_v1_events_connect(ui_port).await.map_err(|e| {
-        anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")
-    })?;
+    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")
+        })?;
     if !json {
         println!("Streaming live virtual display events on 127.0.0.1:{ui_port}...");
     }

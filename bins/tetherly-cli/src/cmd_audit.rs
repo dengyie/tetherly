@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Security audit trail list/clear/watch.
 
-use super::util::{loopback_get, loopback_post, loopback_v1_events_connect, now_ms};
+use super::util::now_ms;
 use super::*;
 
-/// `tetherly-cli audit` -- Audit arm of the top-level dispatch.
+/// `tetherly audit` -- Audit arm of the top-level dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn audit(
     action: Option<AuditCmd>,
@@ -130,15 +130,17 @@ pub(crate) async fn handle_audit_list(
     } else {
         format!("?{}", query_params.join("&"))
     };
-    let path = format!("/api/audit{qs}");
-    let (code, resp) = loopback_get(ui_port, &path).await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-             start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
+    let path = format!("/api/v1/audit{qs}");
+    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "node refused audit query (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -154,7 +156,7 @@ pub(crate) async fn handle_audit_list(
 }
 
 pub(crate) async fn handle_audit_clear(json: bool, ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_post(ui_port, "/api/audit/clear", b"{}")
+    let (code, resp) = tetherly_node::loopback_delete(ui_port, "/api/v1/audit")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -163,7 +165,7 @@ pub(crate) async fn handle_audit_clear(json: bool, ui_port: u16) -> Result<()> {
             )
         })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "failed to clear audit log (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -187,12 +189,14 @@ pub(crate) async fn handle_audit_watch(
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let mut sse = loopback_v1_events_connect(ui_port).await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-             start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
+    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
     if !json {
         let cat_str = category.as_deref().unwrap_or("all");
         let sev_str = severity.as_deref().unwrap_or("all");
@@ -263,7 +267,7 @@ pub(crate) async fn handle_audit_watch(
                 }
             }
             Ok(None) => break,
-            Err(e) => bail!("event stream error: {e}"),
+            Err(e) => anyhow::bail!("event stream error: {e}"),
         }
     }
     Ok(())

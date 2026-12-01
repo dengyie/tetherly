@@ -4,8 +4,15 @@
 use super::*;
 
 #[derive(Parser)]
-#[command(name = "tetherly-cli", about = "Tetherly Phase 0 pairing and ping")]
+#[command(
+    name = "tetherly-cli",
+    about = "Tetherly CLI client and Phase 0 pairing/ping tool"
+)]
 pub(crate) struct Cli {
+    #[arg(long)]
+    pub(crate) data_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) name: Option<String>,
     #[command(subcommand)]
     pub(crate) cmd: Cmd,
 }
@@ -13,9 +20,22 @@ pub(crate) struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Cmd {
-    /// Print a new identity device_id (ephemeral; not persisted in Phase 0 CLI).
+    /// Listen on 127.0.0.1:port, pair with the given PIN, then answer one ping.
+    Listen {
+        #[arg(long, default_value_t = CONTROL_PORT)]
+        port: u16,
+        #[arg(long)]
+        pin: String,
+        #[arg(long, default_value = "host")]
+        name: String,
+    },
+    /// Print device_id of the persisted identity.
     Identity,
-    /// Show, inspect or clear the 8-digit pairing PIN on the *running* node.
+    /// Show an 8-digit PIN (3 min TTL) on the *running* node.
+    ///
+    /// A PIN is only meaningful to the process holding it, so this asks the
+    /// already-running node (its loopback UI API) to arm one. Starting a second
+    /// node here would print a code no listener could ever accept.
     Pin {
         /// Query the current PIN status and remaining TTL without generating a new one
         #[arg(long)]
@@ -30,16 +50,12 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Listen on 127.0.0.1:port, pair with the given PIN, then answer one ping.
-    Listen {
-        #[arg(long, default_value_t = CONTROL_PORT)]
-        port: u16,
-        #[arg(long)]
-        pin: String,
-        #[arg(long, default_value = "host")]
-        name: String,
-    },
     /// Ask the *running* node to dial a peer and pair or resume.
+    ///
+    /// Starting a second node here would bind the same LAN ports as the daemon
+    /// and fail with "no LAN address bound". The live node already holds the
+    /// identity, the PIN, and the listeners, so this only posts to its loopback
+    /// UI API — the same route the desktop shell's 「连接」 button uses.
     Dial {
         #[arg(long)]
         addr: Option<SocketAddr>,
@@ -64,7 +80,12 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Send a user-facing notification to a live peer.
+    /// Ask the *running* node to deliver a notify.push to one live peer.
+    ///
+    /// The body is the user's own text: it is delivered, never executed, and
+    /// never logged. A second node cannot deliver it — only the process that
+    /// holds the Noise session can. With one live peer the target is implied;
+    /// with more than one, `--peer` is required.
     Notify {
         #[arg(long)]
         title: String,
@@ -87,7 +108,7 @@ pub(crate) enum Cmd {
     Send {
         /// Path(s) to the file(s) to send.
         #[arg(required = true, num_args = 1..)]
-        paths: Vec<std::path::PathBuf>,
+        paths: Vec<PathBuf>,
         /// Optional filename override to declare to the peer (single file only).
         #[arg(long)]
         name: Option<String>,
@@ -257,8 +278,7 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: HandoffCmd,
     },
-    /// Cross-device media playback control, state synchronization, and volume governance (v1.73 / ADR-066).
-    #[command(alias = "player")]
+    /// Cross-device media playback control & state synchronization (v1.73 / ADR-066).
     Media {
         #[command(subcommand)]
         action: MediaCmd,
@@ -275,7 +295,8 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: LocateCmd,
     },
-    /// Cross-device predefined quick actions, local allowlist execution, and action governance pipeline (v1.76 / ADR-069).
+    /// Cross-device predefined quick actions, local allowlist execution, and governance pipeline (v1.76 / ADR-069).
+    #[command(alias = "act")]
     Action {
         #[command(subcommand)]
         action: ActionCmd,
@@ -401,6 +422,14 @@ pub(crate) enum Cmd {
     Mic {
         #[command(subcommand)]
         action: MicCmd,
+    },
+    /// Install, remove or report the OS autostart entry for this daemon.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+        /// Output raw JSON (top-level flag, applies to all actions).
+        #[arg(long, global = true)]
+        json: bool,
     },
     /// Cross-device link throughput benchmark & bandwidth profiling pipeline (v1.84 / ADR-077).
     Bench {
@@ -658,24 +687,24 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Check health, uptime, and bound ports of the running node daemon.
-    Health {
-        /// Output raw JSON health report instead of formatted text.
+    /// Inspect daemon process resources (RSS/Virt memory, threads, FDs, CPU) and host metrics.
+    Sys {
+        /// Watch mode: refresh system telemetry periodically until interrupted.
+        #[arg(long, short)]
+        watch: bool,
+        /// Refresh interval in seconds for --watch (default: 1).
+        #[arg(long, default_value_t = 1)]
+        interval: u64,
+        /// Output raw JSON system metrics report instead of formatted text.
         #[arg(long)]
         json: bool,
         /// UI API port of the running node (loopback only).
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Query process memory, CPU time, threads, open FDs and host resource telemetry.
-    Sys {
-        /// Watch mode: continuously stream system metrics.
-        #[arg(long, short)]
-        watch: bool,
-        /// Refresh interval in seconds for --watch (default: 1).
-        #[arg(long, default_value_t = 1)]
-        interval: u64,
-        /// Output raw JSON system report instead of formatted tables.
+    /// Check health, uptime, and bound ports of the running node daemon.
+    Health {
+        /// Output raw JSON health report instead of formatted text.
         #[arg(long)]
         json: bool,
         /// UI API port of the running node (loopback only).
@@ -715,6 +744,22 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
+    /// Print (or open) the dashboard URL carrying the local API token.
+    ///
+    /// Privileged dashboard actions (config, local actions, file send,
+    /// restart) need the token from `<data_dir>/api.token`; on Windows that
+    /// file is readable by SYSTEM/Administrators only, so run this elevated.
+    Dashboard {
+        /// UI API port of the running node (loopback only).
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+        /// Open the URL in the default browser instead of printing it.
+        #[arg(long)]
+        open: bool,
+        /// Point at the ADR-139 SPA at /next/ (M2b) instead of the legacy console.
+        #[arg(long)]
+        next: bool,
+    },
     /// Gracefully stop the running node daemon.
     Stop {
         /// UI API port of the running node (loopback only).
@@ -751,6 +796,24 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
+    /// Introspect local and peer capabilities, or dynamically update enabled features.
+    Caps {
+        /// Target peer (tdev_... or alias) to introspect capability profile
+        #[arg(long)]
+        peer: Option<String>,
+        /// Enable a feature capability (e.g. notify, clip, file, input, screen)
+        #[arg(long)]
+        enable: Option<String>,
+        /// Disable a feature capability (e.g. notify, clip, file, input, screen)
+        #[arg(long)]
+        disable: Option<String>,
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+        /// UI API port of the running node (loopback only).
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
     /// Inspect unified network traffic, multi-channel bandwidth, and protocol telemetry.
     Metrics {
         /// Reset all traffic and protocol telemetry counters to zero
@@ -769,24 +832,6 @@ pub(crate) enum Cmd {
         #[arg(long)]
         reset: bool,
         /// Output raw JSON format instead of human-readable tables
-        #[arg(long)]
-        json: bool,
-        /// UI API port of the running node (loopback only).
-        #[arg(long, default_value_t = 45716)]
-        ui_port: u16,
-    },
-    /// Introspect local and peer capabilities, or dynamically update enabled features.
-    Caps {
-        /// Target peer (tdev_... or alias) to introspect capability profile
-        #[arg(long)]
-        peer: Option<String>,
-        /// Enable a feature capability (e.g. notify, clip, file, input, screen)
-        #[arg(long)]
-        enable: Option<String>,
-        /// Disable a feature capability (e.g. notify, clip, file, input, screen)
-        #[arg(long)]
-        disable: Option<String>,
-        /// Output in JSON format
         #[arg(long)]
         json: bool,
         /// UI API port of the running node (loopback only).

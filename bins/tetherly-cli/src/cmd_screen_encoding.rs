@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Screen quality analysis: metric/qoe/pir/ltr/svc/motion/delta.
 
-use super::util::{loopback_get, loopback_post};
 use super::*;
 
-/// `tetherly-cli screen delta` -- Delta arm of the screen dispatcher.
+/// `tetherly screen delta` -- Delta arm of the screen dispatcher.
 pub(crate) async fn screen_delta(
     action: Option<ScreenDeltaSubCmd>,
     json: bool,
@@ -17,7 +16,15 @@ pub(crate) async fn screen_delta(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_get(port, "/api/screen/delta").await.map_err(|e| {
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "GET",
+                "/api/v1/screen/delta",
+                None,
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
                 anyhow::anyhow!(
                     "no running node reachable on 127.0.0.1:{port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
@@ -49,15 +56,20 @@ pub(crate) async fn screen_delta(
                 "enabled": enabled,
                 "keyframe_interval": interval,
             });
-            let (code, resp) =
-                loopback_post(port, "/api/screen/delta", &serde_json::to_vec(&payload)?)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "PATCH",
+                "/api/v1/screen/delta",
+                Some(&serde_json::to_vec(&payload)?),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                  start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen delta set failed (HTTP {code}): {}",
@@ -79,14 +91,20 @@ pub(crate) async fn screen_delta(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_post(port, "/api/screen/delta/reset", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "DELETE",
+                "/api/v1/screen/delta",
+                Some(b"{}".as_slice()),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen delta reset failed (HTTP {code}): {}",
@@ -103,14 +121,20 @@ pub(crate) async fn screen_delta(
             }
         }
         None => {
-            let (code, resp) = loopback_get(ui_port, "/api/screen/delta")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/delta",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen delta query failed (HTTP {code}): {}",
@@ -129,7 +153,7 @@ pub(crate) async fn screen_delta(
     Ok(())
 }
 
-/// `tetherly-cli screen metric` -- Metric arm of the screen dispatcher.
+/// `tetherly screen metric` -- Metric arm of the screen dispatcher.
 pub(crate) async fn screen_metric(
     action: Option<ScreenMetricSubCmd>,
     json: bool,
@@ -142,14 +166,20 @@ pub(crate) async fn screen_metric(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_get(port, "/api/screen/metric")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "GET",
+                "/api/v1/screen/metric",
+                None,
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen metric query failed (HTTP {code}): {}",
@@ -176,15 +206,20 @@ pub(crate) async fn screen_metric(
                 "enabled": enabled,
                 "sample_interval": interval,
             });
-            let (code, resp) =
-                loopback_post(port, "/api/screen/metric", &serde_json::to_vec(&payload)?)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "PATCH",
+                "/api/v1/screen/metric",
+                Some(&serde_json::to_vec(&payload)?),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                  start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen metric set failed (HTTP {code}): {}",
@@ -206,14 +241,20 @@ pub(crate) async fn screen_metric(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_post(port, "/api/screen/metric/reset", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "DELETE",
+                "/api/v1/screen/metric",
+                Some(b"{}".as_slice()),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen metric reset failed (HTTP {code}): {}",
@@ -230,14 +271,20 @@ pub(crate) async fn screen_metric(
             }
         }
         None => {
-            let (code, resp) = loopback_get(ui_port, "/api/screen/metric")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/metric",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen metric query failed (HTTP {code}): {}",
@@ -256,7 +303,7 @@ pub(crate) async fn screen_metric(
     Ok(())
 }
 
-/// `tetherly-cli screen qoe` -- Qoe arm of the screen dispatcher.
+/// `tetherly screen qoe` -- Qoe arm of the screen dispatcher.
 pub(crate) async fn screen_qoe(
     action: Option<ScreenQoeSubCmd>,
     json: bool,
@@ -269,10 +316,18 @@ pub(crate) async fn screen_qoe(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_get(port, "/api/screen/qoe").await.map_err(|e| {
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "GET",
+                "/api/v1/screen/qoe",
+                None,
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
                 anyhow::anyhow!(
                     "no running node reachable on 127.0.0.1:{port} ({e}); \
-                                         start one with `tetherly --data-dir <dir> run` first"
+                                     start one with `tetherly --data-dir <dir> run` first"
                 )
             })?;
             if code != 200 {
@@ -303,15 +358,20 @@ pub(crate) async fn screen_qoe(
                 "target_psnr": target_psnr,
                 "target_ssim": target_ssim,
             });
-            let (code, resp) =
-                loopback_post(port, "/api/screen/qoe", &serde_json::to_vec(&payload)?)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{port} ({e}); \
-                                     start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "PATCH",
+                "/api/v1/screen/qoe",
+                Some(&serde_json::to_vec(&payload)?),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
+                                 start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen qoe set failed (HTTP {code}): {}",
@@ -333,14 +393,20 @@ pub(crate) async fn screen_qoe(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_post(port, "/api/screen/qoe/reset", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
-                                         start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "DELETE",
+                "/api/v1/screen/qoe",
+                Some(b"{}".as_slice()),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
+                                     start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen qoe reset failed (HTTP {code}): {}",
@@ -357,14 +423,20 @@ pub(crate) async fn screen_qoe(
             }
         }
         None => {
-            let (code, resp) = loopback_get(ui_port, "/api/screen/qoe")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                                         start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+            let (code, resp) = tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/qoe",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                                     start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen qoe query failed (HTTP {code}): {}",
@@ -383,7 +455,7 @@ pub(crate) async fn screen_qoe(
     Ok(())
 }
 
-/// `tetherly-cli screen pir` -- Pir arm of the screen dispatcher.
+/// `tetherly screen pir` -- Pir arm of the screen dispatcher.
 pub(crate) async fn screen_pir(
     action: Option<ScreenPirSubCmd>,
     json: bool,
@@ -396,7 +468,15 @@ pub(crate) async fn screen_pir(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_get(port, "/api/screen/pir").await.map_err(|e| {
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "GET",
+                "/api/v1/screen/pir",
+                None,
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
                 anyhow::anyhow!(
                     "no running node reachable on 127.0.0.1:{port} ({e}); \
                          start one with `tetherly --data-dir <dir> run` first"
@@ -428,15 +508,20 @@ pub(crate) async fn screen_pir(
                 "mode": mode,
                 "bands": bands,
             });
-            let (code, resp) =
-                loopback_post(port, "/api/screen/pir", &serde_json::to_vec(&payload)?)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "PATCH",
+                "/api/v1/screen/pir",
+                Some(&serde_json::to_vec(&payload)?),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                      start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen pir set failed (HTTP {code}): {}",
@@ -458,14 +543,20 @@ pub(crate) async fn screen_pir(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_post(port, "/api/screen/pir/reset", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "DELETE",
+                "/api/v1/screen/pir",
+                Some(b"{}".as_slice()),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                          start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen pir reset failed (HTTP {code}): {}",
@@ -482,14 +573,20 @@ pub(crate) async fn screen_pir(
             }
         }
         None => {
-            let (code, resp) = loopback_get(ui_port, "/api/screen/pir")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/pir",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                          start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen pir query failed (HTTP {code}): {}",
@@ -508,7 +605,7 @@ pub(crate) async fn screen_pir(
     Ok(())
 }
 
-/// `tetherly-cli screen ltr` -- Ltr arm of the screen dispatcher.
+/// `tetherly screen ltr` -- Ltr arm of the screen dispatcher.
 pub(crate) async fn screen_ltr(
     action: Option<ScreenLtrSubCmd>,
     json: bool,
@@ -521,7 +618,15 @@ pub(crate) async fn screen_ltr(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_get(port, "/api/screen/ltr").await.map_err(|e| {
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "GET",
+                "/api/v1/screen/ltr",
+                None,
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
                 anyhow::anyhow!(
                     "no running node reachable on 127.0.0.1:{port} ({e}); \
                                          start one with `tetherly --data-dir <dir> run` first"
@@ -553,15 +658,20 @@ pub(crate) async fn screen_ltr(
                 "enabled": enabled.unwrap_or(true),
                 "auto_interval": interval,
             });
-            let (code, resp) =
-                loopback_post(port, "/api/screen/ltr", &serde_json::to_vec(&payload)?)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "PATCH",
+                "/api/v1/screen/ltr",
+                Some(&serde_json::to_vec(&payload)?),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen ltr set failed (HTTP {code}): {}",
@@ -583,14 +693,20 @@ pub(crate) async fn screen_ltr(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_post(port, "/api/screen/ltr/anchor", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "POST",
+                "/api/v1/screen/ltr/anchor",
+                Some(b"{}".as_slice()),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                          start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen ltr anchor failed (HTTP {code}): {}",
@@ -612,14 +728,20 @@ pub(crate) async fn screen_ltr(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_post(port, "/api/screen/ltr/recover", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "POST",
+                "/api/v1/screen/ltr/recover",
+                Some(b"{}".as_slice()),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                          start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen ltr recovery request failed (HTTP {code}): {}",
@@ -643,14 +765,20 @@ pub(crate) async fn screen_ltr(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = loopback_post(port, "/api/screen/ltr/reset", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "DELETE",
+                "/api/v1/screen/ltr",
+                Some(b"{}".as_slice()),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                          start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen ltr reset failed (HTTP {code}): {}",
@@ -667,14 +795,20 @@ pub(crate) async fn screen_ltr(
             }
         }
         None => {
-            let (code, resp) = loopback_get(ui_port, "/api/screen/ltr")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/ltr",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                          start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen ltr query failed (HTTP {code}): {}",
@@ -693,7 +827,7 @@ pub(crate) async fn screen_ltr(
     Ok(())
 }
 
-/// `tetherly-cli screen svc` -- Svc arm of the screen dispatcher.
+/// `tetherly screen svc` -- Svc arm of the screen dispatcher.
 pub(crate) async fn screen_svc(
     action: Option<ScreenSvcSubCmd>,
     json: bool,
@@ -701,14 +835,20 @@ pub(crate) async fn screen_svc(
 ) -> Result<()> {
     match action {
         None => {
-            let (code, resp) = loopback_get(ui_port, "/api/screen/svc")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                                     start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+            let (code, resp) = tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/svc",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen svc query failed (HTTP {code}): {}",
@@ -727,12 +867,20 @@ pub(crate) async fn screen_svc(
             json: j,
             ui_port: p,
         }) => {
-            let effective_json = json || j;
             let port = if p != 45716 { p } else { ui_port };
-            let (code, resp) = loopback_get(port, "/api/screen/svc").await.map_err(|e| {
+            let is_json = j || json;
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "GET",
+                "/api/v1/screen/svc",
+                None,
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
                 anyhow::anyhow!(
                     "no running node reachable on 127.0.0.1:{port} ({e}); \
-                                     start one with `tetherly --data-dir <dir> run` first"
+                     start one with `tetherly --data-dir <dir> run` first"
                 )
             })?;
             if code != 200 {
@@ -741,7 +889,7 @@ pub(crate) async fn screen_svc(
                     String::from_utf8_lossy(&resp)
                 );
             }
-            if effective_json {
+            if is_json {
                 println!("{}", String::from_utf8_lossy(&resp).trim());
             } else {
                 let rep: serde_json::Value = serde_json::from_slice(&resp)
@@ -755,8 +903,8 @@ pub(crate) async fn screen_svc(
             json: j,
             ui_port: p,
         }) => {
-            let effective_json = json || j;
             let port = if p != 45716 { p } else { ui_port };
+            let is_json = j || json;
             let mut payload = serde_json::Map::new();
             if let Some(m) = mode {
                 payload.insert("mode".to_string(), serde_json::Value::String(m));
@@ -765,25 +913,32 @@ pub(crate) async fn screen_svc(
                 payload.insert("drop_t1".to_string(), serde_json::Value::Bool(d));
             }
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = loopback_post(port, "/api/screen/svc", &bytes)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
-                                 start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "PATCH",
+                "/api/v1/screen/svc",
+                Some(&bytes),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen svc set failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
             }
-            if effective_json {
+            if is_json {
                 println!("{}", String::from_utf8_lossy(&resp).trim());
             } else {
                 let rep: serde_json::Value = serde_json::from_slice(&resp)
                     .map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+                println!("Screen Temporal Scalability (SVC-T) configuration updated.");
                 print_screen_svc_report(&rep);
             }
         }
@@ -792,31 +947,38 @@ pub(crate) async fn screen_svc(
             json: j,
             ui_port: p,
         }) => {
-            let effective_json = json || j;
             let port = if p != 45716 { p } else { ui_port };
+            let is_json = j || json;
             let payload = serde_json::json!({
                 "drop_t1": drop.unwrap_or(true)
             });
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = loopback_post(port, "/api/screen/svc/drop-t1", &bytes)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
-                                     start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "POST",
+                "/api/v1/screen/svc/drop-t1",
+                Some(&bytes),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen svc drop-t1 failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
             }
-            if effective_json {
+            if is_json {
                 println!("{}", String::from_utf8_lossy(&resp).trim());
             } else {
                 let rep: serde_json::Value = serde_json::from_slice(&resp)
                     .map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+                println!("Screen Temporal Scalability (SVC-T) T1 drop policy updated.");
                 print_screen_svc_report(&rep);
             }
         }
@@ -824,27 +986,34 @@ pub(crate) async fn screen_svc(
             json: j,
             ui_port: p,
         }) => {
-            let effective_json = json || j;
             let port = if p != 45716 { p } else { ui_port };
-            let (code, resp) = loopback_post(port, "/api/screen/svc/reset", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
-                                     start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+            let is_json = j || json;
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "DELETE",
+                "/api/v1/screen/svc",
+                Some(b"{}".as_slice()),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen svc reset failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
             }
-            if effective_json {
+            if is_json {
                 println!("{}", String::from_utf8_lossy(&resp).trim());
             } else {
                 let rep: serde_json::Value = serde_json::from_slice(&resp)
                     .map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+                println!("Screen Temporal Scalability (SVC-T) reset to default disabled state.");
                 print_screen_svc_report(&rep);
             }
         }
@@ -852,7 +1021,7 @@ pub(crate) async fn screen_svc(
     Ok(())
 }
 
-/// `tetherly-cli screen motion` -- Motion arm of the screen dispatcher.
+/// `tetherly screen motion` -- Motion arm of the screen dispatcher.
 pub(crate) async fn screen_motion(
     action: Option<ScreenMotionSubCmd>,
     json: bool,
@@ -860,14 +1029,20 @@ pub(crate) async fn screen_motion(
 ) -> Result<()> {
     match action {
         None => {
-            let (code, resp) = loopback_get(ui_port, "/api/screen/motion")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/motion",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen motion query failed (HTTP {code}): {}",
@@ -886,23 +1061,29 @@ pub(crate) async fn screen_motion(
             json: j,
             ui_port: p,
         }) => {
-            let effective_json = json || j;
             let port = if p != 45716 { p } else { ui_port };
-            let (code, resp) = loopback_get(port, "/api/screen/motion")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let is_json = j || json;
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "GET",
+                "/api/v1/screen/motion",
+                None,
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen motion query failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
             }
-            if effective_json {
+            if is_json {
                 println!("{}", String::from_utf8_lossy(&resp).trim());
             } else {
                 let rep: serde_json::Value = serde_json::from_slice(&resp)
@@ -916,8 +1097,8 @@ pub(crate) async fn screen_motion(
             json: j,
             ui_port: p,
         }) => {
-            let effective_json = json || j;
             let port = if p != 45716 { p } else { ui_port };
+            let is_json = j || json;
             let mut payload = serde_json::Map::new();
             if let Some(en) = enabled {
                 payload.insert("enabled".to_string(), serde_json::Value::Bool(en));
@@ -929,25 +1110,32 @@ pub(crate) async fn screen_motion(
                 );
             }
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = loopback_post(port, "/api/screen/motion", &bytes)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "PATCH",
+                "/api/v1/screen/motion",
+                Some(&bytes),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                  start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen motion set failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
             }
-            if effective_json {
+            if is_json {
                 println!("{}", String::from_utf8_lossy(&resp).trim());
             } else {
                 let rep: serde_json::Value = serde_json::from_slice(&resp)
                     .map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+                println!("Screen 2D motion estimation mode updated.");
                 print_screen_motion_report(&rep);
             }
         }
@@ -955,27 +1143,34 @@ pub(crate) async fn screen_motion(
             json: j,
             ui_port: p,
         }) => {
-            let effective_json = json || j;
             let port = if p != 45716 { p } else { ui_port };
-            let (code, resp) = loopback_post(port, "/api/screen/motion/reset", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{port} ({e}); \
+            let is_json = j || json;
+            let (code, resp) = tetherly_node::loopback_request(
+                port,
+                "DELETE",
+                "/api/v1/screen/motion",
+                Some(b"{}".as_slice()),
+                tetherly_node::api_token_for(port).as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "screen motion reset failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
             }
-            if effective_json {
+            if is_json {
                 println!("{}", String::from_utf8_lossy(&resp).trim());
             } else {
                 let rep: serde_json::Value = serde_json::from_slice(&resp)
                     .map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+                println!("Screen 2D motion estimation reset to default disabled state.");
                 print_screen_motion_report(&rep);
             }
         }

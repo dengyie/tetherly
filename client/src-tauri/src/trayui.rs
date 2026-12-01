@@ -151,7 +151,8 @@ impl<R: Runtime> TrayUi<R> {
     fn render(&self, link_up: bool) {
         let fold = self.fold.lock().expect("tray fold");
         let state = fold.state(link_up);
-        let peer_name = fold.peer().map(str::to_string);
+        let tooltip = fold.tooltip_line(link_up);
+        let status_text = fold.status_line(link_up);
         drop(fold);
         let icon = match state {
             TrayState::Local => &self.icon_local,
@@ -161,17 +162,7 @@ impl<R: Runtime> TrayUi<R> {
         }
         .clone();
         let _ = self.icon.set_icon(Some(icon));
-        let _ = self
-            .icon
-            .set_tooltip(Some(state.tooltip(peer_name.as_deref())));
-        // Status line + pause label follow the live state.
-        let status_text = match (&state, peer_name.as_deref()) {
-            (TrayState::Local, _) => "键鼠在本机".to_string(),
-            (TrayState::Remote, Some(p)) => format!("键鼠在 {p}"),
-            (TrayState::Remote, None) => "键鼠被远端接管".to_string(),
-            (TrayState::Paused, _) => "共享已暂停".to_string(),
-            (TrayState::Offline, _) => "daemon 未连接".to_string(),
-        };
+        let _ = self.icon.set_tooltip(Some(tooltip));
         let _ = self.status_item.set_text(status_text);
         let toggle_text = match state {
             TrayState::Paused => "恢复共享",

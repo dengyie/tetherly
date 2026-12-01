@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! The `tetherly-cli` dispatch table: one arm per `Cmd` variant, each delegating to a handler.
+//! The `tetherly` dispatch table: one arm per `Cmd` variant, each delegating to a handler.
 
 use super::*;
 
 pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
+    let mut cfg = NodeConfig::default();
+    if let Some(d) = cli.data_dir {
+        cfg.data_dir = d;
+    }
+    if let Some(n) = cli.name {
+        cfg.name = n;
+    }
+
     match cli.cmd {
         Cmd::Identity => {
-            cmd_core::identity().await?;
+            cmd_core::identity(cfg).await?;
         }
         Cmd::Pin {
             status,
@@ -214,6 +222,9 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
         Cmd::Mic { action } => {
             cmd_mic::mic(action).await?;
         }
+        Cmd::Service { action, json } => {
+            cmd_service::service(action, json).await?;
+        }
         Cmd::Bench { action } => {
             cmd_bench::bench(action).await?;
         }
@@ -364,9 +375,6 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
         } => {
             cmd_core::status(watch, interval, json, ui_port).await?;
         }
-        Cmd::Health { json, ui_port } => {
-            cmd_core::health(json, ui_port).await?;
-        }
         Cmd::Sys {
             watch,
             interval,
@@ -374,6 +382,9 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
             ui_port,
         } => {
             cmd_core::sys(watch, interval, json, ui_port).await?;
+        }
+        Cmd::Health { json, ui_port } => {
+            cmd_core::health(json, ui_port).await?;
         }
         Cmd::Config {
             name,
@@ -391,6 +402,13 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
             ui_port,
         } => {
             cmd_peers::ping(peer, count, json, ui_port).await?;
+        }
+        Cmd::Dashboard {
+            ui_port,
+            open,
+            next,
+        } => {
+            cmd_core::dashboard(ui_port, open, next)?;
         }
         Cmd::Stop { ui_port } => {
             cmd_core::stop(ui_port).await?;

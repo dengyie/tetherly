@@ -519,17 +519,17 @@ pub(crate) enum LocateCmd {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ActionCmd {
-    /// Manage locally registered quick actions and executable commands.
+    /// Manage predefined local actions on this host (ADR-008 allowlist).
     Local {
         #[command(subcommand)]
         sub: ActionLocalSubCmd,
     },
-    /// Query or list predefined actions exposed by a remote peer device.
+    /// List advertised safe action metadata from a remote peer.
     Remote {
-        /// Peer ID or alias to inspect.
-        #[arg(long, alias = "target")]
+        /// Target peer ID or alias.
+        #[arg(long)]
         peer: String,
-        /// Force refreshing action list from peer over wire protocol.
+        /// Force an active remote query over mesh to refresh advertised actions.
         #[arg(long)]
         refresh: bool,
         #[arg(long)]
@@ -537,38 +537,37 @@ pub(crate) enum ActionCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Trigger execution of a predefined quick action on a remote peer device.
-    #[command(alias = "trigger")]
+    /// Trigger execution of a predefined quick action on a remote target peer.
     Run {
-        /// Peer ID or alias on which to trigger the action.
-        #[arg(long, alias = "target")]
+        /// Target peer ID or alias.
+        #[arg(long)]
         peer: String,
-        /// Action identifier to trigger (e.g. "lock_screen", "mute_mic").
-        #[arg(long, alias = "id")]
+        /// Action identifier to trigger on target (must match target's registered allowlist).
+        #[arg(long = "id", alias = "action")]
         action_id: String,
         #[arg(long)]
         json: bool,
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// View recent action execution results and execution history.
+    /// View recent inbound and outbound action execution history.
     History {
         #[arg(long)]
         json: bool,
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Inspect or update action execution policy, admission mode, timeout ceilings, and peer filters.
+    /// Inspect or update action governance policy, access mode, timeout bounds, and peer filters.
     Policy {
         /// Policy subcommand: show or set.
         action: Option<String>,
-        /// Access mode: allow, prompt_only, disabled.
+        /// Access mode: Allow, PromptOnly, or Disabled.
         #[arg(long)]
         mode: Option<String>,
-        /// Maximum execution timeout ceiling in seconds (1..=30).
+        /// Maximum allowed execution timeout in seconds (1..=30).
         #[arg(long = "timeout", alias = "max-timeout")]
         max_timeout_secs: Option<u32>,
-        /// Whether to expose local action list metadata to connected peers.
+        /// Allow advertising safe action metadata list to eligible peers.
         #[arg(long)]
         expose: Option<bool>,
         /// Add one or more allowed peer groups.
@@ -588,7 +587,7 @@ pub(crate) enum ActionCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Live watch action events (requested, received, triggered, result, policy changed) via SSE stream.
+    /// Live watch action events (requested, received, triggered, result) via SSE stream.
     Watch {
         #[arg(long)]
         json: bool,
@@ -860,37 +859,37 @@ pub(crate) enum TopologyPolicySubCmd {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ActionLocalSubCmd {
-    /// List all locally registered quick action definitions.
+    /// List all registered local action definitions.
     List {
         #[arg(long)]
         json: bool,
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Register or update a local quick action definition.
+    /// Register or update a predefined local action.
     Add {
-        /// Unique action identifier (e.g. "lock_screen", alphanumeric + underscores/hyphens).
+        /// Unique action identifier (e.g., lock_screen, sleep_display).
         #[arg(long)]
         id: String,
-        /// Human-readable action name (e.g. "Lock Screen").
+        /// Human-readable action name.
         #[arg(long)]
         name: String,
-        /// Local executable command path or binary (e.g. "loginctl", "pmset").
-        #[arg(long, alias = "command")]
+        /// Executable command on local host.
+        #[arg(long)]
         cmd: String,
-        /// Predefined arguments for the command (comma-separated, e.g. "displaysleepnow").
-        #[arg(long, value_delimiter = ',')]
+        /// Optional command arguments (comma-separated or multiple flags).
+        #[arg(long = "arg")]
         args: Option<Vec<String>>,
-        /// Optional description of the action.
-        #[arg(long, alias = "description")]
+        /// Action description.
+        #[arg(long)]
         desc: Option<String>,
-        /// Optional icon identifier or name (e.g. "lock", "moon").
+        /// Optional icon identifier or emoji.
         #[arg(long)]
         icon: Option<String>,
-        /// Execution timeout ceiling in seconds (1..=30, default: 10).
+        /// Maximum execution timeout in seconds (1..=30).
         #[arg(long, default_value_t = 10)]
         timeout: u32,
-        /// Whether the action is enabled for peer invocation (default: true).
+        /// Whether the action is active and triggerable.
         #[arg(long, default_value_t = true)]
         enabled: bool,
         #[arg(long)]
@@ -898,10 +897,10 @@ pub(crate) enum ActionLocalSubCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Remove a registered local quick action by ID.
+    /// Remove a registered local action by identifier.
     Remove {
         /// Action identifier to remove.
-        #[arg(long, alias = "action_id")]
+        #[arg(long)]
         id: String,
         #[arg(long)]
         json: bool,

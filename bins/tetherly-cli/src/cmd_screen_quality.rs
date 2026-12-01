@@ -1,18 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Screen quality/transport knobs: bitrate/fps/fec/twcc/probe/sync.
 
-use super::util::{loopback_get, loopback_post};
 use super::*;
 
-/// `tetherly-cli screen bitrate` -- Bitrate arm of the screen dispatcher.
+/// `tetherly screen bitrate` -- Bitrate arm of the screen dispatcher.
 pub(crate) async fn screen_bitrate(kbps: Option<u32>, json: bool, ui_port: u16) -> Result<()> {
     let (code, resp) = match kbps {
         Some(k) => {
             let req = serde_json::json!({ "kbps": k });
             let body = serde_json::to_vec(&req)?;
-            loopback_post(ui_port, "/api/screen/bitrate", &body).await
+            tetherly_node::loopback_request(
+                ui_port,
+                "PATCH",
+                "/api/v1/screen/bitrate",
+                Some(&body),
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
         }
-        None => loopback_get(ui_port, "/api/screen/bitrate").await,
+        None => {
+            tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/bitrate",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+        }
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -21,7 +36,7 @@ pub(crate) async fn screen_bitrate(kbps: Option<u32>, json: bool, ui_port: u16) 
         )
     })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen bitrate query/update failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -29,32 +44,28 @@ pub(crate) async fn screen_bitrate(kbps: Option<u32>, json: bool, ui_port: u16) 
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let bitrate_kbps = v.get("bitrate_kbps").and_then(|n| n.as_u64()).unwrap_or(0);
-        let bitrate_bps = v.get("bitrate_bps").and_then(|n| n.as_u64()).unwrap_or(0);
-        let min_bps = v.get("min_bps").and_then(|n| n.as_u64()).unwrap_or(0);
-        let max_bps = v.get("max_bps").and_then(|n| n.as_u64()).unwrap_or(0);
+        let rep: tetherly_node::ScreenBitrateReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         match kbps {
             Some(_) => {
                 println!(
                     "Screen target bitrate set to {} kbps ({} bps)",
-                    bitrate_kbps, bitrate_bps
+                    rep.bitrate_kbps, rep.bitrate_bps
                 );
             }
             None => {
                 println!("Screen Streaming Bitrate:");
                 println!(
                     "  Current: {} kbps ({:.2} Mbps)",
-                    bitrate_kbps,
-                    bitrate_bps as f64 / 1_000_000.0
+                    rep.bitrate_kbps,
+                    rep.bitrate_bps as f64 / 1_000_000.0
                 );
                 println!(
                     "  Range:   {} kbps - {} kbps ({:.1} Mbps - {:.1} Mbps)",
-                    min_bps / 1000,
-                    max_bps / 1000,
-                    min_bps as f64 / 1_000_000.0,
-                    max_bps as f64 / 1_000_000.0
+                    rep.min_bps / 1000,
+                    rep.max_bps / 1000,
+                    rep.min_bps as f64 / 1_000_000.0,
+                    rep.max_bps as f64 / 1_000_000.0
                 );
             }
         }
@@ -62,15 +73,31 @@ pub(crate) async fn screen_bitrate(kbps: Option<u32>, json: bool, ui_port: u16) 
     Ok(())
 }
 
-/// `tetherly-cli screen fps` -- Fps arm of the screen dispatcher.
+/// `tetherly screen fps` -- Fps arm of the screen dispatcher.
 pub(crate) async fn screen_fps(fps: Option<u32>, json: bool, ui_port: u16) -> Result<()> {
     let (code, resp) = match fps {
         Some(f) => {
             let req = serde_json::json!({ "fps": f });
             let body = serde_json::to_vec(&req)?;
-            loopback_post(ui_port, "/api/screen/fps", &body).await
+            tetherly_node::loopback_request(
+                ui_port,
+                "PATCH",
+                "/api/v1/screen/fps",
+                Some(&body),
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
         }
-        None => loopback_get(ui_port, "/api/screen/fps").await,
+        None => {
+            tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/fps",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+        }
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -79,7 +106,7 @@ pub(crate) async fn screen_fps(fps: Option<u32>, json: bool, ui_port: u16) -> Re
         )
     })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen fps query/update failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -87,35 +114,27 @@ pub(crate) async fn screen_fps(fps: Option<u32>, json: bool, ui_port: u16) -> Re
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let cur_fps = v.get("fps").and_then(|n| n.as_u64()).unwrap_or(0);
-        let interval_us = v.get("interval_us").and_then(|n| n.as_u64()).unwrap_or(0);
-        let min_fps = v.get("min_fps").and_then(|n| n.as_u64()).unwrap_or(0);
-        let max_fps = v.get("max_fps").and_then(|n| n.as_u64()).unwrap_or(0);
-        let auto_profile = v
-            .get("auto_profile")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
+        let rep: tetherly_node::ScreenFpsReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         match fps {
             Some(_) => {
                 println!(
                     "Screen target frame rate set to {} FPS (pacing interval: {:.2} ms)",
-                    cur_fps,
-                    interval_us as f64 / 1000.0
+                    rep.fps,
+                    rep.interval_us as f64 / 1000.0
                 );
             }
             None => {
                 println!("Screen Streaming Frame Rate:");
                 println!(
                     "  Current:   {} FPS (pacing interval: {:.2} ms)",
-                    cur_fps,
-                    interval_us as f64 / 1000.0
+                    rep.fps,
+                    rep.interval_us as f64 / 1000.0
                 );
-                println!("  Range:     {} FPS - {} FPS", min_fps, max_fps);
+                println!("  Range:     {} FPS - {} FPS", rep.min_fps, rep.max_fps);
                 println!(
                     "  Auto-tier: {}",
-                    if auto_profile {
+                    if rep.auto_profile {
                         "enabled (derived from link bandwidth)"
                     } else {
                         "manual override"
@@ -127,15 +146,31 @@ pub(crate) async fn screen_fps(fps: Option<u32>, json: bool, ui_port: u16) -> Re
     Ok(())
 }
 
-/// `tetherly-cli screen scale` -- Scale arm of the screen dispatcher.
+/// `tetherly screen scale` -- Scale arm of the screen dispatcher.
 pub(crate) async fn screen_scale(scale: Option<u32>, json: bool, ui_port: u16) -> Result<()> {
     let (code, resp) = match scale {
         Some(s) => {
             let req = serde_json::json!({ "scale": s });
             let body = serde_json::to_vec(&req)?;
-            loopback_post(ui_port, "/api/screen/scale", &body).await
+            tetherly_node::loopback_request(
+                ui_port,
+                "PATCH",
+                "/api/v1/screen/scale",
+                Some(&body),
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
         }
-        None => loopback_get(ui_port, "/api/screen/scale").await,
+        None => {
+            tetherly_node::loopback_request(
+                ui_port,
+                "GET",
+                "/api/v1/screen/scale",
+                None,
+                tetherly_node::api_token_for(ui_port).as_deref(),
+            )
+            .await
+        }
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -144,7 +179,7 @@ pub(crate) async fn screen_scale(scale: Option<u32>, json: bool, ui_port: u16) -
         )
     })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen scale query/update failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -152,29 +187,25 @@ pub(crate) async fn screen_scale(scale: Option<u32>, json: bool, ui_port: u16) -
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let scale_pct = v.get("scale_pct").and_then(|n| n.as_u64()).unwrap_or(0);
-        let min_scale_pct = v.get("min_scale_pct").and_then(|n| n.as_u64()).unwrap_or(0);
-        let max_scale_pct = v.get("max_scale_pct").and_then(|n| n.as_u64()).unwrap_or(0);
-        let auto_profile = v
-            .get("auto_profile")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
+        let rep: tetherly_node::ScreenScaleReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         match scale {
             Some(_) => {
                 println!(
                     "Screen target resolution scale set to {}% (allowed: {}%..={}%)",
-                    scale_pct, min_scale_pct, max_scale_pct
+                    rep.scale_pct, rep.min_scale_pct, rep.max_scale_pct
                 );
             }
             None => {
                 println!("Screen Streaming Resolution Scale:");
-                println!("  Current:   {}%", scale_pct);
-                println!("  Range:     {}% - {}%", min_scale_pct, max_scale_pct);
+                println!("  Current:   {}%", rep.scale_pct);
+                println!(
+                    "  Range:     {}% - {}%",
+                    rep.min_scale_pct, rep.max_scale_pct
+                );
                 println!(
                     "  Auto-tier: {}",
-                    if auto_profile {
+                    if rep.auto_profile {
                         "enabled (derived from link bandwidth)"
                     } else {
                         "manual override"
@@ -186,7 +217,7 @@ pub(crate) async fn screen_scale(scale: Option<u32>, json: bool, ui_port: u16) -
     Ok(())
 }
 
-/// `tetherly-cli screen profile` -- Profile arm of the screen dispatcher.
+/// `tetherly screen profile` -- Profile arm of the screen dispatcher.
 pub(crate) async fn screen_profile(
     profile: Option<String>,
     min_qp: Option<u8>,
@@ -207,9 +238,23 @@ pub(crate) async fn screen_profile(
             req.insert("max_qp".into(), serde_json::json!(max));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/profile", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/profile",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/profile").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/profile",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -218,7 +263,7 @@ pub(crate) async fn screen_profile(
         )
     })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen profile query/update failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -226,31 +271,20 @@ pub(crate) async fn screen_profile(
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let p = v.get("profile").and_then(|s| s.as_str()).unwrap_or("");
-        let min = v.get("min_qp").and_then(|n| n.as_u64()).unwrap_or(0);
-        let max = v.get("max_qp").and_then(|n| n.as_u64()).unwrap_or(0);
-        let is_custom_qp = v
-            .get("is_custom_qp")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        let auto_profile = v
-            .get("auto_profile")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
+        let rep: tetherly_node::ScreenProfileReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         if has_update {
             println!(
                 "Screen content profile updated: {} (QP range: {}..={}, custom={})",
-                p, min, max, is_custom_qp
+                rep.profile, rep.min_qp, rep.max_qp, rep.is_custom_qp
             );
         } else {
             println!("Screen Streaming Content Profile & Quality:");
-            println!("  Profile:     {}", p);
-            println!("  QP Range:    {} - {}", min, max);
+            println!("  Profile:     {}", rep.profile);
+            println!("  QP Range:    {} - {}", rep.min_qp, rep.max_qp);
             println!(
                 "  Custom QP:   {}",
-                if is_custom_qp {
+                if rep.is_custom_qp {
                     "yes"
                 } else {
                     "no (profile default)"
@@ -258,7 +292,7 @@ pub(crate) async fn screen_profile(
             );
             println!(
                 "  Auto-tier:   {}",
-                if auto_profile {
+                if rep.auto_profile {
                     "enabled (auto-selects profile on stream start)"
                 } else {
                     "manual override"
@@ -269,7 +303,7 @@ pub(crate) async fn screen_profile(
     Ok(())
 }
 
-/// `tetherly-cli screen matrix` -- Matrix arm of the screen dispatcher.
+/// `tetherly screen matrix` -- Matrix arm of the screen dispatcher.
 pub(crate) async fn screen_matrix(mode: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let has_update = mode.is_some();
     let (code, resp) = if has_update {
@@ -278,9 +312,23 @@ pub(crate) async fn screen_matrix(mode: Option<String>, json: bool, ui_port: u16
             req.insert("mode".into(), serde_json::json!(m));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/matrix", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/matrix",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/matrix").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/matrix",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -289,7 +337,7 @@ pub(crate) async fn screen_matrix(mode: Option<String>, json: bool, ui_port: u16
         )
     })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen matrix query/update failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -297,45 +345,26 @@ pub(crate) async fn screen_matrix(mode: Option<String>, json: bool, ui_port: u16
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let m = v.get("mode").and_then(|s| s.as_str()).unwrap_or("");
-        let health = v.get("health").and_then(|s| s.as_str()).unwrap_or("");
-        let bitrate_bps = v.get("bitrate_bps").and_then(|n| n.as_u64()).unwrap_or(0);
-        let fps_target = v.get("fps_target").and_then(|n| n.as_u64()).unwrap_or(0);
-        let scale_pct = v.get("scale_pct").and_then(|n| n.as_u64()).unwrap_or(0);
-        let profile = v.get("profile").and_then(|s| s.as_str()).unwrap_or("");
-        let qp_min = v.get("qp_min").and_then(|n| n.as_u64()).unwrap_or(0);
-        let qp_max = v.get("qp_max").and_then(|n| n.as_u64()).unwrap_or(0);
-        let healthy_acks = v
-            .get("consecutive_healthy_acks")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let drops = v
-            .get("consecutive_drops")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let in_flight = v.get("in_flight").and_then(|n| n.as_u64()).unwrap_or(0);
-        let rtt_us = v.get("rtt_us").and_then(|n| n.as_u64());
-
+        let rep: tetherly_node::ScreenMatrixReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         if has_update {
             println!(
                 "Screen 4D matrix coordinator mode updated: {} (health: {})",
-                m, health
+                rep.mode, rep.health
             );
         } else {
             println!("Screen Streaming 4D Autonomous Adaptation Matrix (ADR-086):");
-            println!("  Coordinator Mode: {}", m);
-            println!("  Network Health:   {}", health);
-            println!("  Bitrate (kbps):   {}", bitrate_bps / 1000);
-            println!("  FPS Target:       {}", fps_target);
-            println!("  Resolution Scale: {}%", scale_pct);
-            println!("  Content Profile:  {}", profile);
-            println!("  QP Range:         {} - {}", qp_min, qp_max);
-            println!("  Healthy Acks:     {}", healthy_acks);
-            println!("  Consec. Drops:    {}", drops);
-            println!("  In Flight:        {}", in_flight);
-            if let Some(rtt) = rtt_us {
+            println!("  Coordinator Mode: {}", rep.mode);
+            println!("  Network Health:   {}", rep.health);
+            println!("  Bitrate (kbps):   {}", rep.bitrate_bps / 1000);
+            println!("  FPS Target:       {}", rep.fps_target);
+            println!("  Resolution Scale: {}%", rep.scale_pct);
+            println!("  Content Profile:  {}", rep.profile);
+            println!("  QP Range:         {} - {}", rep.qp_min, rep.qp_max);
+            println!("  Healthy Acks:     {}", rep.consecutive_healthy_acks);
+            println!("  Consec. Drops:    {}", rep.consecutive_drops);
+            println!("  In Flight:        {}", rep.in_flight);
+            if let Some(rtt) = rep.rtt_us {
                 println!(
                     "  RTT (latest):     {:.2} ms ({rtt} us)",
                     rtt as f64 / 1000.0
@@ -348,7 +377,7 @@ pub(crate) async fn screen_matrix(mode: Option<String>, json: bool, ui_port: u16
     Ok(())
 }
 
-/// `tetherly-cli screen playout` -- Playout arm of the screen dispatcher.
+/// `tetherly screen playout` -- Playout arm of the screen dispatcher.
 pub(crate) async fn screen_playout(mode: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let has_update = mode.is_some();
     let (code, resp) = if has_update {
@@ -357,9 +386,23 @@ pub(crate) async fn screen_playout(mode: Option<String>, json: bool, ui_port: u1
             req.insert("mode".into(), serde_json::json!(m));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/playout", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/playout",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/playout").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/playout",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -368,7 +411,7 @@ pub(crate) async fn screen_playout(mode: Option<String>, json: bool, ui_port: u1
         )
     })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen playout query/update failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -376,61 +419,29 @@ pub(crate) async fn screen_playout(mode: Option<String>, json: bool, ui_port: u1
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let m = v.get("mode").and_then(|s| s.as_str()).unwrap_or("");
-        let target_delay_ms = v
-            .get("target_delay_ms")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let current_jitter_ms = v
-            .get("current_jitter_ms")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let target_delay_us = v
-            .get("target_delay_us")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let current_jitter_us = v
-            .get("current_jitter_us")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let buffered_frames = v
-            .get("buffered_frames")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let played_frames = v.get("played_frames").and_then(|n| n.as_u64()).unwrap_or(0);
-        let dropped_late = v
-            .get("dropped_late_frames")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let dropped_overflow = v
-            .get("dropped_overflow_frames")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let custom_delay_us = v.get("custom_delay_us").and_then(|n| n.as_u64());
-
+        let rep: tetherly_node::ScreenPlayoutReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         if has_update {
             println!(
                 "Screen receiver playout mode updated: {} (target delay: {:.1} ms)",
-                m, target_delay_ms
+                rep.mode, rep.target_delay_ms
             );
         } else {
             println!("Screen Streaming Receiver Playout Buffer & Dejitterizer (ADR-087):");
-            println!("  Playout Mode:        {}", m);
+            println!("  Playout Mode:        {}", rep.mode);
             println!(
                 "  Target Delay:        {:.1} ms ({} us)",
-                target_delay_ms, target_delay_us
+                rep.target_delay_ms, rep.target_delay_us
             );
             println!(
                 "  Interarrival Jitter: {:.2} ms ({} us)",
-                current_jitter_ms, current_jitter_us
+                rep.current_jitter_ms, rep.current_jitter_us
             );
-            println!("  Buffered Frames:     {}", buffered_frames);
-            println!("  Played Frames:       {}", played_frames);
-            println!("  Late Dropped:        {}", dropped_late);
-            println!("  Overflow Dropped:    {}", dropped_overflow);
-            if let Some(c) = custom_delay_us {
+            println!("  Buffered Frames:     {}", rep.buffered_frames);
+            println!("  Played Frames:       {}", rep.played_frames);
+            println!("  Late Dropped:        {}", rep.dropped_late_frames);
+            println!("  Overflow Dropped:    {}", rep.dropped_overflow_frames);
+            if let Some(c) = rep.custom_delay_us {
                 println!(
                     "  Custom Delay:        {:.1} ms ({c} us)",
                     c as f64 / 1000.0
@@ -441,7 +452,7 @@ pub(crate) async fn screen_playout(mode: Option<String>, json: bool, ui_port: u1
     Ok(())
 }
 
-/// `tetherly-cli screen cursor` -- Cursor arm of the screen dispatcher.
+/// `tetherly screen cursor` -- Cursor arm of the screen dispatcher.
 pub(crate) async fn screen_cursor(mode: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let has_update = mode.is_some();
     let (code, resp) = if has_update {
@@ -450,9 +461,23 @@ pub(crate) async fn screen_cursor(mode: Option<String>, json: bool, ui_port: u16
             req.insert("mode".into(), serde_json::json!(m));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/cursor", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/cursor",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/cursor").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/cursor",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -461,7 +486,7 @@ pub(crate) async fn screen_cursor(mode: Option<String>, json: bool, ui_port: u16
         )
     })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen cursor query/update failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -469,45 +494,29 @@ pub(crate) async fn screen_cursor(mode: Option<String>, json: bool, ui_port: u16
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let m = v.get("mode").and_then(|s| s.as_str()).unwrap_or("");
-        let x = v.get("x").and_then(|n| n.as_i64()).unwrap_or(0);
-        let y = v.get("y").and_then(|n| n.as_i64()).unwrap_or(0);
-        let visible = v.get("visible").and_then(|b| b.as_bool()).unwrap_or(false);
-        let shape = v.get("shape").and_then(|s| s.as_str()).unwrap_or("");
-        let sent = v.get("updates_sent").and_then(|n| n.as_u64()).unwrap_or(0);
-        let received = v
-            .get("updates_received")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let dedup = v
-            .get("updates_dropped_dedup")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let rate = v
-            .get("updates_dropped_rate")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-
+        let rep: tetherly_node::ScreenCursorReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         if has_update {
-            println!("Screen hardware cursor decoupling mode updated: {m}");
+            println!(
+                "Screen hardware cursor decoupling mode updated: {}",
+                rep.mode
+            );
         } else {
             println!("Screen Streaming Hardware Cursor Decoupling Controller (ADR-088):");
-            println!("  Cursor Mode:         {m}");
-            println!("  Current Position:    ({x}, {y})");
-            println!("  Cursor Visible:      {visible}");
-            println!("  Cursor Shape:        {shape}");
-            println!("  Updates Sent:        {sent}");
-            println!("  Updates Received:    {received}");
-            println!("  Dropped (Dedup):     {dedup}");
-            println!("  Dropped (Rate):      {rate}");
+            println!("  Cursor Mode:         {}", rep.mode);
+            println!("  Current Position:    ({}, {})", rep.x, rep.y);
+            println!("  Cursor Visible:      {}", rep.visible);
+            println!("  Cursor Shape:        {}", rep.shape);
+            println!("  Updates Sent:        {}", rep.updates_sent);
+            println!("  Updates Received:    {}", rep.updates_received);
+            println!("  Dropped (Dedup):     {}", rep.updates_dropped_dedup);
+            println!("  Dropped (Rate):      {}", rep.updates_dropped_rate);
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli screen squelch` -- Squelch arm of the screen dispatcher.
+/// `tetherly screen squelch` -- Squelch arm of the screen dispatcher.
 pub(crate) async fn screen_squelch(mode: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let has_update = mode.is_some();
     let (code, resp) = if has_update {
@@ -516,9 +525,23 @@ pub(crate) async fn screen_squelch(mode: Option<String>, json: bool, ui_port: u1
             req.insert("mode".into(), serde_json::json!(m));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/squelch", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/squelch",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/squelch").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/squelch",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -527,7 +550,7 @@ pub(crate) async fn screen_squelch(mode: Option<String>, json: bool, ui_port: u1
         )
     })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen squelch query/update failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -535,55 +558,34 @@ pub(crate) async fn screen_squelch(mode: Option<String>, json: bool, ui_port: u1
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let m = v.get("mode").and_then(|s| s.as_str()).unwrap_or("");
-        let is_squelched = v
-            .get("is_squelched")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        let frames_evaluated = v
-            .get("frames_evaluated")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let frames_passed = v.get("frames_passed").and_then(|n| n.as_u64()).unwrap_or(0);
-        let frames_squelched = v
-            .get("frames_squelched")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let keepalive_frames = v
-            .get("keepalive_frames")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let last_dirty_ratio = v
-            .get("last_dirty_ratio")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let consecutive_static_frames = v
-            .get("consecutive_static_frames")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-
+        let rep: tetherly_node::ScreenSquelchReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         if has_update {
-            println!("Screen static frame adaptive squelch mode updated: {m}");
+            println!(
+                "Screen static frame adaptive squelch mode updated: {}",
+                rep.mode
+            );
         } else {
             println!(
                 "Screen Streaming Dirty-Rect Detection & Adaptive Squelch Controller (ADR-089):"
             );
-            println!("  Squelch Mode:        {m}");
-            println!("  Currently Squelched: {is_squelched}");
-            println!("  Frames Evaluated:    {frames_evaluated}");
-            println!("  Frames Passed:       {frames_passed}");
-            println!("  Frames Squelched:    {frames_squelched}");
-            println!("  Keepalive Frames:    {keepalive_frames}");
-            println!("  Last Dirty Ratio:    {:.2}%", last_dirty_ratio * 100.0);
-            println!("  Static Frames Run:   {consecutive_static_frames}");
+            println!("  Squelch Mode:        {}", rep.mode);
+            println!("  Currently Squelched: {}", rep.is_squelched);
+            println!("  Frames Evaluated:    {}", rep.frames_evaluated);
+            println!("  Frames Passed:       {}", rep.frames_passed);
+            println!("  Frames Squelched:    {}", rep.frames_squelched);
+            println!("  Keepalive Frames:    {}", rep.keepalive_frames);
+            println!(
+                "  Last Dirty Ratio:    {:.2}%",
+                rep.last_dirty_ratio * 100.0
+            );
+            println!("  Static Frames Run:   {}", rep.consecutive_static_frames);
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli screen fec` -- Fec arm of the screen dispatcher.
+/// `tetherly screen fec` -- Fec arm of the screen dispatcher.
 pub(crate) async fn screen_fec(mode: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let has_update = mode.is_some();
     let (code, resp) = if has_update {
@@ -592,9 +594,23 @@ pub(crate) async fn screen_fec(mode: Option<String>, json: bool, ui_port: u16) -
             req.insert("mode".into(), serde_json::json!(m));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/fec", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/fec",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/fec").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/fec",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -611,60 +627,31 @@ pub(crate) async fn screen_fec(mode: Option<String>, json: bool, ui_port: u16) -
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
+        let rep: tetherly_core::ScreenFecReport =
             serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        let m = v.get("mode").and_then(|s| s.as_str()).unwrap_or("unknown");
-        let redundancy_pct = v
-            .get("redundancy_pct")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let blocks_encoded = v
-            .get("blocks_encoded")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let data_shards_sent = v
-            .get("data_shards_sent")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let parity_shards_sent = v
-            .get("parity_shards_sent")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let blocks_decoded = v
-            .get("blocks_decoded")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let recovered_shards = v
-            .get("recovered_shards")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let unrecoverable_blocks = v
-            .get("unrecoverable_blocks")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-
         if has_update {
             println!(
-                "Screen forward error correction mode updated: {m} (redundancy: {redundancy_pct}%)"
+                "Screen forward error correction mode updated: {} (redundancy: {}%)",
+                rep.mode, rep.redundancy_pct
             );
         } else {
             println!(
                 "Screen Forward Error Correction (FEC) & Adaptive Redundancy Protection (ADR-090):"
             );
-            println!("  FEC Mode:             {m}");
-            println!("  Redundancy:           {redundancy_pct}%");
-            println!("  Blocks Encoded:       {blocks_encoded}");
-            println!("  Data Shards Sent:     {data_shards_sent}");
-            println!("  Parity Shards Sent:   {parity_shards_sent}");
-            println!("  Blocks Decoded:       {blocks_decoded}");
-            println!("  Recovered Shards:     {recovered_shards}");
-            println!("  Unrecoverable Blocks: {unrecoverable_blocks}");
+            println!("  FEC Mode:             {}", rep.mode);
+            println!("  Redundancy:           {}%", rep.redundancy_pct);
+            println!("  Blocks Encoded:       {}", rep.blocks_encoded);
+            println!("  Data Shards Sent:     {}", rep.data_shards_sent);
+            println!("  Parity Shards Sent:   {}", rep.parity_shards_sent);
+            println!("  Blocks Decoded:       {}", rep.blocks_decoded);
+            println!("  Recovered Shards:     {}", rep.recovered_shards);
+            println!("  Unrecoverable Blocks: {}", rep.unrecoverable_blocks);
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli screen pacer` -- Pacer arm of the screen dispatcher.
+/// `tetherly screen pacer` -- Pacer arm of the screen dispatcher.
 pub(crate) async fn screen_pacer(mode: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let has_update = mode.is_some();
     let (code, resp) = if has_update {
@@ -673,9 +660,23 @@ pub(crate) async fn screen_pacer(mode: Option<String>, json: bool, ui_port: u16)
             req.insert("mode".into(), serde_json::json!(m));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/pacer", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/pacer",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/pacer").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/pacer",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -692,32 +693,23 @@ pub(crate) async fn screen_pacer(mode: Option<String>, json: bool, ui_port: u16)
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
+        let rep: tetherly_core::ScreenPacerReport =
             serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        let m = v.get("mode").and_then(|s| s.as_str()).unwrap_or("unknown");
-        let packets_paced = v.get("packets_paced").and_then(|n| n.as_u64()).unwrap_or(0);
-        let bursts_smoothed = v
-            .get("bursts_smoothed")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let avg_delay_us = v.get("avg_delay_us").and_then(|n| n.as_u64()).unwrap_or(0);
-        let last_delay_us = v.get("last_delay_us").and_then(|n| n.as_u64()).unwrap_or(0);
-
         if has_update {
-            println!("Screen microsecond packet pacer mode updated: {m}");
+            println!("Screen microsecond packet pacer mode updated: {}", rep.mode);
         } else {
             println!("Screen Microsecond Packet Pacing & Burst Shaper (ADR-091):");
-            println!("  Pacer Mode:           {m}");
-            println!("  Packets Paced:        {packets_paced}");
-            println!("  Bursts Smoothed:      {bursts_smoothed}");
-            println!("  Average Delay:        {avg_delay_us} us");
-            println!("  Last Packet Delay:    {last_delay_us} us");
+            println!("  Pacer Mode:           {}", rep.mode);
+            println!("  Packets Paced:        {}", rep.packets_paced);
+            println!("  Bursts Smoothed:      {}", rep.bursts_smoothed);
+            println!("  Average Delay:        {} us", rep.avg_delay_us);
+            println!("  Last Packet Delay:    {} us", rep.last_delay_us);
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli screen trendline` -- Trendline arm of the screen dispatcher.
+/// `tetherly screen trendline` -- Trendline arm of the screen dispatcher.
 pub(crate) async fn screen_trendline(mode: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let has_update = mode.is_some();
     let (code, resp) = if has_update {
@@ -726,9 +718,23 @@ pub(crate) async fn screen_trendline(mode: Option<String>, json: bool, ui_port: 
             req.insert("mode".into(), serde_json::json!(m));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/trendline", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/trendline",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/trendline").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/trendline",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -745,45 +751,31 @@ pub(crate) async fn screen_trendline(mode: Option<String>, json: bool, ui_port: 
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
+        let rep: tetherly_core::ScreenTrendlineReport =
             serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        let m = v.get("mode").and_then(|s| s.as_str()).unwrap_or("unknown");
-        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("normal");
-        let current_slope = v
-            .get("current_slope_us_per_frame")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let threshold = v
-            .get("threshold_us_per_frame")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let accumulated_delay = v
-            .get("accumulated_delay_us")
-            .and_then(|n| n.as_i64())
-            .unwrap_or(0);
-        let overuse_count = v.get("overuse_count").and_then(|n| n.as_u64()).unwrap_or(0);
-        let underuse_count = v
-            .get("underuse_count")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-
         if has_update {
-            println!("Screen delay trendline filter mode updated: {m}");
+            println!("Screen delay trendline filter mode updated: {}", rep.mode);
         } else {
             println!("Screen Delay-Based Congestion Controller & Trendline Filter (ADR-092):");
-            println!("  Trendline Mode:       {m}");
-            println!("  Usage State:          {state}");
-            println!("  Current Slope:        {current_slope:.2} us/frame");
-            println!("  Threshold:            {threshold:.2} us/frame");
-            println!("  Accumulated Delay:    {accumulated_delay} us");
-            println!("  Overuse Events:       {overuse_count}");
-            println!("  Underuse Events:      {underuse_count}");
+            println!("  Trendline Mode:       {}", rep.mode);
+            println!("  Usage State:          {}", rep.state);
+            println!(
+                "  Current Slope:        {:.2} us/frame",
+                rep.current_slope_us_per_frame
+            );
+            println!(
+                "  Threshold:            {:.2} us/frame",
+                rep.threshold_us_per_frame
+            );
+            println!("  Accumulated Delay:    {} us", rep.accumulated_delay_us);
+            println!("  Overuse Events:       {}", rep.overuse_count);
+            println!("  Underuse Events:      {}", rep.underuse_count);
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli screen harq` -- Harq arm of the screen dispatcher.
+/// `tetherly screen harq` -- Harq arm of the screen dispatcher.
 pub(crate) async fn screen_harq(mode: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let has_update = mode.is_some();
     let (code, resp) = if has_update {
@@ -792,9 +784,23 @@ pub(crate) async fn screen_harq(mode: Option<String>, json: bool, ui_port: u16) 
             req.insert("mode".into(), serde_json::json!(m));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/harq", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/harq",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/harq").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/harq",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -811,52 +817,31 @@ pub(crate) async fn screen_harq(mode: Option<String>, json: bool, ui_port: u16) 
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
+        let rep: tetherly_core::ScreenHarqReport =
             serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        let m = v.get("mode").and_then(|s| s.as_str()).unwrap_or("unknown");
-        let nacks_sent = v.get("nacks_sent").and_then(|n| n.as_u64()).unwrap_or(0);
-        let nacks_received = v
-            .get("nacks_received")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let shards_retransmitted = v
-            .get("shards_retransmitted")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let recovered_frames = v
-            .get("recovered_frames")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let retransmit_timeouts = v
-            .get("retransmit_timeouts")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let buffer_occupancy = v
-            .get("buffer_occupancy")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let buffer_capacity = v
-            .get("buffer_capacity")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(tetherly_core::SCREEN_HARQ_DEFAULT_BUFFER_CAPACITY as u64);
-
         if has_update {
-            println!("Screen HARQ selective retransmission mode updated: {m}");
+            println!(
+                "Screen HARQ selective retransmission mode updated: {}",
+                rep.mode
+            );
         } else {
             println!("Screen Selective NACK & Hybrid ARQ (HARQ) Pipeline (ADR-093):");
-            println!("  HARQ Mode:            {m}");
-            println!("  NACKs Sent:           {nacks_sent}");
-            println!("  NACKs Received:       {nacks_received}");
-            println!("  Shards Retransmitted: {shards_retransmitted}");
-            println!("  Recovered Frames:     {recovered_frames}");
-            println!("  Retransmit Timeouts:  {retransmit_timeouts}");
-            println!("  Buffer Occupancy:     {buffer_occupancy}/{buffer_capacity}");
+            println!("  HARQ Mode:            {}", rep.mode);
+            println!("  NACKs Sent:           {}", rep.nacks_sent);
+            println!("  NACKs Received:       {}", rep.nacks_received);
+            println!("  Shards Retransmitted: {}", rep.shards_retransmitted);
+            println!("  Recovered Frames:     {}", rep.recovered_frames);
+            println!("  Retransmit Timeouts:  {}", rep.retransmit_timeouts);
+            println!(
+                "  Buffer Occupancy:     {}/{}",
+                rep.buffer_occupancy, rep.buffer_capacity
+            );
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli screen twcc` -- Twcc arm of the screen dispatcher.
+/// `tetherly screen twcc` -- Twcc arm of the screen dispatcher.
 pub(crate) async fn screen_twcc(mode: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let has_update = mode.is_some();
     let (code, resp) = if has_update {
@@ -865,9 +850,23 @@ pub(crate) async fn screen_twcc(mode: Option<String>, json: bool, ui_port: u16) 
             req.insert("mode".into(), serde_json::json!(m));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/twcc", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/twcc",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/twcc").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/twcc",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -884,68 +883,36 @@ pub(crate) async fn screen_twcc(mode: Option<String>, json: bool, ui_port: u16) 
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
+        let rep: tetherly_core::ScreenTwccReport =
             serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        let m = v.get("mode").and_then(|s| s.as_str()).unwrap_or("unknown");
-        let feedbacks_sent = v
-            .get("feedbacks_sent")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let feedbacks_received = v
-            .get("feedbacks_received")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let packets_tracked = v
-            .get("packets_tracked")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let packets_acknowledged = v
-            .get("packets_acknowledged")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let packets_lost = v.get("packets_lost").and_then(|n| n.as_u64()).unwrap_or(0);
-        let loss_ratio = v.get("loss_ratio").and_then(|n| n.as_f64()).unwrap_or(0.0);
-        let delivery_rate_bps = v
-            .get("delivery_rate_bps")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let delay_gradient_us = v
-            .get("delay_gradient_us")
-            .and_then(|n| n.as_i64())
-            .unwrap_or(0);
-        let smoothed_rtt_us = v
-            .get("smoothed_rtt_us")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-
         if has_update {
-            println!("Screen TWCC feedback mode updated: {m}");
+            println!("Screen TWCC feedback mode updated: {}", rep.mode);
         } else {
             println!("Screen Transport-Wide Congestion Control (TWCC) Pipeline (ADR-094):");
-            println!("  TWCC Mode:            {m}");
-            println!("  Feedbacks Sent:       {feedbacks_sent}");
-            println!("  Feedbacks Received:   {feedbacks_received}");
-            println!("  Packets Tracked:      {packets_tracked}");
-            println!("  Packets Acknowledged: {packets_acknowledged}");
-            println!("  Packets Lost:         {packets_lost}");
-            println!("  Loss Ratio:           {:.2}%", loss_ratio * 100.0);
+            println!("  TWCC Mode:            {}", rep.mode);
+            println!("  Feedbacks Sent:       {}", rep.feedbacks_sent);
+            println!("  Feedbacks Received:   {}", rep.feedbacks_received);
+            println!("  Packets Tracked:      {}", rep.packets_tracked);
+            println!("  Packets Acknowledged: {}", rep.packets_acknowledged);
+            println!("  Packets Lost:         {}", rep.packets_lost);
+            println!("  Loss Ratio:           {:.2}%", rep.loss_ratio * 100.0);
             println!(
                 "  Delivery Rate:        {:.2} Mbps ({} bps)",
-                delivery_rate_bps as f64 / 1_000_000.0,
-                delivery_rate_bps
+                rep.delivery_rate_bps as f64 / 1_000_000.0,
+                rep.delivery_rate_bps
             );
-            println!("  Delay Gradient:       {delay_gradient_us} us");
+            println!("  Delay Gradient:       {} us", rep.delay_gradient_us);
             println!(
                 "  Smoothed RTT:         {} us ({:.2} ms)",
-                smoothed_rtt_us,
-                smoothed_rtt_us as f64 / 1_000.0
+                rep.smoothed_rtt_us,
+                rep.smoothed_rtt_us as f64 / 1_000.0
             );
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli screen probe` -- Probe arm of the screen dispatcher.
+/// `tetherly screen probe` -- Probe arm of the screen dispatcher.
 pub(crate) async fn screen_probe(
     mode: Option<String>,
     target_kbps: Option<u32>,
@@ -966,9 +933,23 @@ pub(crate) async fn screen_probe(
             req.insert("trigger".into(), serde_json::json!(true));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/probe", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "POST",
+            "/api/v1/screen/probe",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/probe").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/probe",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(
@@ -1030,7 +1011,7 @@ pub(crate) async fn screen_probe(
     Ok(())
 }
 
-/// `tetherly-cli screen sync` -- Sync arm of the screen dispatcher.
+/// `tetherly screen sync` -- Sync arm of the screen dispatcher.
 pub(crate) async fn screen_sync(
     mode: Option<String>,
     trigger: bool,
@@ -1047,9 +1028,23 @@ pub(crate) async fn screen_sync(
             req.insert("trigger".into(), serde_json::json!(true));
         }
         let body = serde_json::to_vec(&req)?;
-        loopback_post(ui_port, "/api/screen/sync", &body).await
+        tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/screen/sync",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     } else {
-        loopback_get(ui_port, "/api/screen/sync").await
+        tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/sync",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
     }
     .map_err(|e| {
         anyhow::anyhow!(

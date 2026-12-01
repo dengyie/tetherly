@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Camera stream status/attach/detach/policy/watch.
 
-use super::util::{loopback_get, loopback_post, loopback_v1_events_connect};
 use super::*;
 
-/// `tetherly-cli camera` -- Camera arm of the top-level dispatch.
+/// `tetherly camera` -- Camera arm of the top-level dispatch.
 pub(crate) async fn camera(action: CameraCmd) -> Result<()> {
     match action {
         CameraCmd::Stream { action } => match action {
@@ -154,11 +153,18 @@ pub(crate) async fn camera(action: CameraCmd) -> Result<()> {
 }
 
 pub(crate) async fn do_camera_status(ui_port: u16, peer: Option<&str>, json: bool) -> Result<()> {
-    let mut path = "/api/camera".to_string();
+    let mut path = "/api/v1/camera".to_string();
     if let Some(p) = peer {
-        path = format!("/api/camera?peer={p}");
+        path = format!("/api/v1/camera?peer={}", super::util::url_encode(p));
     }
-    let (code, body) = loopback_get(ui_port, &path).await?;
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "GET",
+        &path,
+        None,
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query virtual camera status (HTTP {code}): {err_msg}");
@@ -284,8 +290,14 @@ pub(crate) async fn do_camera_attach(
     if let Some(z) = zoom {
         req["zoom"] = serde_json::json!(z);
     }
-    let (code, body) =
-        loopback_post(ui_port, "/api/camera/attach", &serde_json::to_vec(&req)?).await?;
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/camera/attach",
+        Some(&serde_json::to_vec(&req)?),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to attach virtual camera (HTTP {code}): {err_msg}");
@@ -316,8 +328,14 @@ pub(crate) async fn do_camera_detach(
     if let Some(r) = reason {
         req["reason"] = serde_json::json!(r);
     }
-    let (code, body) =
-        loopback_post(ui_port, "/api/camera/detach", &serde_json::to_vec(&req)?).await?;
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/camera/detach",
+        Some(&serde_json::to_vec(&req)?),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to detach virtual camera (HTTP {code}): {err_msg}");
@@ -359,7 +377,14 @@ pub(crate) async fn do_camera_policy(
                 json: j,
                 ui_port: p,
             } => {
-                let (code, body) = loopback_get(p, "/api/camera/policy").await?;
+                let (code, body) = tetherly_node::loopback_request(
+                    p,
+                    "GET",
+                    "/api/v1/camera/policy",
+                    None,
+                    tetherly_node::api_token_for(p).as_deref(),
+                )
+                .await?;
                 if code != 200 {
                     let err_msg = String::from_utf8_lossy(&body);
                     anyhow::bail!("failed to query virtual camera policy (HTTP {code}): {err_msg}");
@@ -448,8 +473,14 @@ pub(crate) async fn do_camera_policy(
     }
 
     if update_needed {
-        let (code, body) =
-            loopback_post(ui_port, "/api/camera/policy", &serde_json::to_vec(&req)?).await?;
+        let (code, body) = tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/camera/policy",
+            Some(&serde_json::to_vec(&req)?),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await?;
         if code != 200 {
             let err_msg = String::from_utf8_lossy(&body);
             anyhow::bail!("failed to update virtual camera policy (HTTP {code}): {err_msg}");
@@ -460,7 +491,14 @@ pub(crate) async fn do_camera_policy(
         }
     }
 
-    let (code, body) = loopback_get(ui_port, "/api/camera/policy").await?;
+    let (code, body) = tetherly_node::loopback_request(
+        ui_port,
+        "GET",
+        "/api/v1/camera/policy",
+        None,
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query virtual camera policy (HTTP {code}): {err_msg}");
@@ -549,9 +587,11 @@ pub(crate) fn print_camera_policy_value(body: &[u8]) -> Result<()> {
 }
 
 pub(crate) async fn do_camera_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = loopback_v1_events_connect(ui_port).await.map_err(|e| {
-        anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")
-    })?;
+    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")
+        })?;
     if !json {
         println!("Streaming live virtual camera events on 127.0.0.1:{ui_port}...");
     }

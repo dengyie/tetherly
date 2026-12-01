@@ -8,6 +8,8 @@ import type {
   Device,
   DevicePatch,
   Diagnostics,
+  DialReport,
+  DialRequest,
   Health,
   Inbox,
   InboxOpenRequest,
@@ -113,6 +115,9 @@ export class Api {
   }
   revokePin(): Promise<void> {
     return this.t.request("DELETE", "/api/v1/pairing/pin");
+  }
+  dial(req: DialRequest): Promise<DialReport> {
+    return this.t.request("POST", "/api/v1/pairing/dial", req);
   }
 
   input(): Promise<Input> {

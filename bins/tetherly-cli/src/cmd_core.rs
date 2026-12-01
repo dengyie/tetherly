@@ -1,23 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `run`/`identity`/`pin`/`dial` plus node status, metrics, events and caps.
 
-use super::util::{
-    format_bytes, format_speed, format_uptime, loopback_get, loopback_post,
-    loopback_v1_events_connect, now_ms,
-};
+use super::util::{format_bytes, format_speed, format_uptime};
 use super::*;
 
 /// `tetherly-cli identity` -- Identity arm of the top-level dispatch.
-pub(crate) async fn identity() -> Result<()> {
+pub(crate) async fn identity(cfg: NodeConfig) -> Result<()> {
+    if cfg.data_dir.join(tetherly_node::cred::REF_FILE).exists()
+        || cfg.data_dir.join("identity.bin").exists()
+    {
+        if let Ok(id) = tetherly_node::cred::load_or_create_identity(&cfg.data_dir) {
+            println!("{}", id.device_id());
+            return Ok(());
+        }
+    }
     let id = Identity::generate().context("identity")?;
     println!("{}", id.device_id());
     Ok(())
 }
 
-/// `tetherly-cli pin` -- Pin arm of the top-level dispatch.
+/// `tetherly pin` -- Pin arm of the top-level dispatch.
 pub(crate) async fn pin(status: bool, clear: bool, json: bool, ui_port: u16) -> Result<()> {
     if clear {
-        let (code, resp) = loopback_post(ui_port, "/api/pin/clear", b"{}")
+        // §142: v1 pairing/pin — a 204 clears whatever was armed, and unlike
+        // the legacy alias it is idempotent (no separate "was one armed?" flag).
+        let (code, resp) = tetherly_node::loopback_delete(ui_port, "/api/v1/pairing/pin")
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -25,31 +32,35 @@ pub(crate) async fn pin(status: bool, clear: bool, json: bool, ui_port: u16) -> 
                      start one with `tetherly --data-dir <dir> run` first"
                 )
             })?;
-        if code != 200 {
+        if code != 204 {
             anyhow::bail!(
                 "node refused PIN clear request (HTTP {code}): {}",
                 String::from_utf8_lossy(&resp)
             );
         }
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         if json {
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            println!("{{\"cleared\": true}}");
         } else {
-            let cleared = v.get("cleared").and_then(|c| c.as_bool()).unwrap_or(false);
-            if cleared {
-                println!("armed PIN successfully revoked and cleared.");
-            } else {
-                println!("no active PIN was armed.");
-            }
+            println!("armed PIN successfully revoked and cleared.");
         }
     } else if status {
-        let (code, resp) = loopback_get(ui_port, "/api/pin").await.map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/pairing/pin")
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
+        // v1 models "no PIN armed" as 404, not a 200 with active:false.
+        if code == 404 {
+            if json {
+                println!("{{\"active\": false}}");
+            } else {
+                println!("No active PIN armed.");
+            }
+            return Ok(());
+        }
         if code != 200 {
             anyhow::bail!(
                 "node refused PIN status request (HTTP {code}): {}",
@@ -59,31 +70,28 @@ pub(crate) async fn pin(status: bool, clear: bool, json: bool, ui_port: u16) -> 
         let v: serde_json::Value =
             serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         if json {
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            let mut obj = v.clone();
+            obj["active"] = serde_json::Value::Bool(true);
+            println!("{}", serde_json::to_string_pretty(&obj)?);
         } else {
-            let active = v.get("active").and_then(|a| a.as_bool()).unwrap_or(false);
-            if active {
-                let pin = v.get("pin").and_then(|p| p.as_str()).unwrap_or("???? ????");
-                let expires = v
-                    .get("expires_in_secs")
-                    .and_then(|e| e.as_u64())
-                    .unwrap_or(0);
-                let ttl = v.get("ttl_secs").and_then(|t| t.as_u64()).unwrap_or(180);
-                println!("Active PIN: {pin} (valid for {expires}s / {ttl}s TTL)");
-            } else {
-                println!("No active PIN armed.");
-            }
+            let pin = v.get("pin").and_then(|p| p.as_str()).unwrap_or("???? ????");
+            let expires = v
+                .get("expires_in_secs")
+                .and_then(|e| e.as_u64())
+                .unwrap_or(0);
+            println!("Active PIN: {pin} (valid for {expires}s / 180s TTL)");
         }
     } else {
-        let (code, resp) = loopback_post(ui_port, "/api/pin", b"{}")
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                         start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
-        if code != 200 {
+        let (code, resp) =
+            tetherly_node::loopback_post(ui_port, "/api/v1/pairing/pin/rotate", b"{}")
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+                    )
+                })?;
+        if code != 201 {
             anyhow::bail!(
                 "node refused PIN request (HTTP {code}): {}",
                 String::from_utf8_lossy(&resp)
@@ -92,7 +100,9 @@ pub(crate) async fn pin(status: bool, clear: bool, json: bool, ui_port: u16) -> 
         let v: serde_json::Value =
             serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         if json {
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            let mut obj = v.clone();
+            obj["active"] = serde_json::Value::Bool(true);
+            println!("{}", serde_json::to_string_pretty(&obj)?);
         } else {
             let pin = v
                 .get("pin")
@@ -116,14 +126,33 @@ pub(crate) async fn listen(port: u16, pin: String, name: String) -> Result<()> {
     info!(device_id = %identity.device_id(), port, "listen");
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let (stream, addr) = listener.accept().await?;
-    let cfg = cfg(identity, &name, pin);
+    let cfg = phase0_session_cfg(identity, &name, pin);
     let mut sess = accept_session(stream, addr, &cfg).await?;
     info!(peer = %sess.peer_id, "paired; waiting for ping");
     serve_pong_once(&mut sess).await?;
     Ok(())
 }
 
-/// `tetherly-cli dial` -- Dial arm of the top-level dispatch.
+fn phase0_session_cfg(identity: Identity, name: &str, pin: [u8; 8]) -> SessionConfig {
+    SessionConfig {
+        identity,
+        name: name.to_string(),
+        platform: std::env::consts::OS.to_string(),
+        trust: Arc::new(Mutex::new(Default::default())),
+        lockout: Arc::new(Mutex::new(LockoutTable::default())),
+        tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
+        pin: Some(pin),
+        pin_created_ms: now_ms(),
+        clock: Arc::new(SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: false,
+        screen_only: false,
+        caps: None,
+    }
+}
+
+/// `tetherly dial` -- Dial arm of the top-level dispatch.
 pub(crate) async fn dial(
     addr: Option<SocketAddr>,
     peer: Option<String>,
@@ -139,17 +168,25 @@ pub(crate) async fn dial(
         "pin": pin,
     });
     let body = serde_json::to_vec(&payload)?;
-    let (code, resp) = loopback_post(ui_port, "/api/dial", &body)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+    // §154: speaks v1 — POST /api/v1/pairing/dial (DialRequest/DialReport
+    // contract, same pin-then-dial semantics as the legacy /api/dial).
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/pairing/dial",
+        Some(&body),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+             start one with `tetherly --data-dir <dir> run` first"
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
-            "node refused dial request (HTTP {code}): {}",
+            "node refused dial (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
     }
@@ -157,19 +194,21 @@ pub(crate) async fn dial(
         .map(|a| a.to_string())
         .or_else(|| peer.clone())
         .unwrap_or_default();
-    println!("dial dispatched to {target_desc}");
+    println!("dialed {target_desc}");
     Ok(())
 }
 
-/// `tetherly-cli discover` -- Discover arm of the top-level dispatch.
+/// `tetherly discover` -- Discover arm of the top-level dispatch.
 pub(crate) async fn discover(rescan: bool, json: bool, ui_port: u16) -> Result<()> {
     if rescan {
-        let (code, resp) = loopback_post(ui_port, "/api/discovery/rescan", b"{}")
+        // §160: rescan posts the v1 discovery action (verb folded into the
+        // method; the rescan report's message carries no information).
+        let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/discovery", b"{}")
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
                     "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                     start one with `tetherly --data-dir <dir> run` first"
+                         start one with `tetherly --data-dir <dir> run` first"
                 )
             })?;
         if code != 200 {
@@ -179,15 +218,17 @@ pub(crate) async fn discover(rescan: bool, json: bool, ui_port: u16) -> Result<(
             );
         }
     }
-    let (code, resp) = loopback_get(ui_port, "/api/discovery").await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/discovery")
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
+            )
+        })?;
     if code != 200 {
         anyhow::bail!(
-            "node returned HTTP {code} on /api/discovery: {}",
+            "node returned HTTP {code} on /api/v1/discovery: {}",
             String::from_utf8_lossy(&resp)
         );
     }
@@ -195,75 +236,130 @@ pub(crate) async fn discover(rescan: bool, json: bool, ui_port: u16) -> Result<(
         println!("{}", String::from_utf8_lossy(&resp));
         return Ok(());
     }
-    let rep: serde_json::Value = serde_json::from_slice(&resp)?;
-    let count = rep["count"].as_u64().unwrap_or(0);
-    println!("Discovered LAN Peers ({count}):");
-    let peers = rep["peers"].as_array();
-    if peers.map(|p| p.is_empty()).unwrap_or(true) {
+    let rep: tetherly_api::Discovery = serde_json::from_slice(&resp)?;
+    println!("Discovered LAN Peers ({}):", rep.count);
+    if rep.peers.is_empty() {
         println!("  (no peers discovered on local network)");
-    } else if let Some(peers) = peers {
-        for p in peers {
-            let name = p["name"].as_str().unwrap_or("unknown");
-            let dev_id = p["device_id"].as_str().unwrap_or("unknown");
-            let trusted_mark = if p["is_trusted"].as_bool().unwrap_or(false) {
+    } else {
+        for p in rep.peers {
+            let trusted_mark = if p.is_trusted {
                 "[trusted]"
             } else {
                 "[unpaired]"
             };
-            let online_mark = if p["is_online"].as_bool().unwrap_or(false) {
-                "[online]"
-            } else {
-                "[idle]"
-            };
-            let port = p["port"].as_u64().unwrap_or(0);
-            let fp_str = p["fp"].as_str().unwrap_or("none");
-            let caps_str = p["caps"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            let addrs_str = p["addrs"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
+            let online_mark = if p.is_online { "[online]" } else { "[idle]" };
+            let fp_str = p.fp.as_deref().unwrap_or("none");
+            let addrs_str = p.addrs.join(", ");
             println!(
                 "  * {} ({}) {} {} - port: {}, fp: {}, caps: [{}], addrs: [{}]",
-                name, dev_id, trusted_mark, online_mark, port, fp_str, caps_str, addrs_str
+                p.name,
+                p.device_id,
+                trusted_mark,
+                online_mark,
+                p.port,
+                fp_str,
+                p.caps.join(", "),
+                addrs_str
             );
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli status` -- Status arm of the top-level dispatch.
+/// `tetherly status` -- Status arm of the top-level dispatch.
+///
+/// §146: composes the legacy one-shot state view from four v1 resources —
+/// `/system` (identity + `lan_only`), `/pairing` (PIN), `/devices` (live
+/// peers), `/transfers` (list + §145 session stats). The composed JSON keeps
+/// the legacy field names so both the human printer and `--json` consumers
+/// are unchanged.
 pub(crate) async fn status(watch: bool, interval: u64, json: bool, ui_port: u16) -> Result<()> {
-    loop {
-        let (code, resp) = loopback_get(ui_port, "/api/state").await.map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                         start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+    /// One GET with the standard reachability error text.
+    async fn v1_get(ui_port: u16, path: &str) -> Result<serde_json::Value> {
+        let (code, resp) = tetherly_node::loopback_get(ui_port, path)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                             start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
         if code != 200 {
-            bail!(
-                "node refused status query (HTTP {code}): {}",
+            anyhow::bail!(
+                "node refused {path} (HTTP {code}): {}",
                 String::from_utf8_lossy(&resp)
             );
         }
+        serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))
+    }
+
+    let mut iteration = 0u64;
+    loop {
+        // §158: a monitor loop tolerates transient failures (a daemon
+        // restart, a 5xx blip) — it warns on stderr and keeps polling instead
+        // of dying; only a cold-start miss (first iteration) is fatal so
+        // one-shot `status` without a running node still errors.
+        let first = iteration == 0;
+        let snapshot = async {
+            Ok::<_, anyhow::Error>((
+                v1_get(ui_port, "/api/v1/system").await?,
+                v1_get(ui_port, "/api/v1/pairing").await?,
+                v1_get(ui_port, "/api/v1/devices").await?,
+                v1_get(ui_port, "/api/v1/transfers").await?,
+            ))
+        };
+        let (system, pairing, devices, transfers) = match snapshot.await {
+            Ok(v) => v,
+            Err(e) => {
+                if !watch || first {
+                    return Err(e);
+                }
+                eprintln!("status: {e:#}; retrying in {}s", interval.max(1));
+                iteration += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(interval.max(1))).await;
+                continue;
+            }
+        };
+        iteration += 1;
+
+        let peers: Vec<serde_json::Value> = devices
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|d| d["online"].as_bool() == Some(true))
+                    .map(|d| {
+                        serde_json::json!({
+                            "device_id": d["id"],
+                            "name": d["name"],
+                            "alias": d["alias"],
+                            "platform": d["platform"],
+                            "device_type": d["device_type"],
+                            "tags": d["tags"],
+                            "group": d["group"],
+                            "path": d["path"],
+                            "addr": d["addr"],
+                            "rtt_ms": d["rtt_ms"],
+                            "features": d["features"],
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let v = serde_json::json!({
+            "device_id": system["device_id"],
+            "name": system["name"],
+            "platform": system["platform"],
+            "pin_active": pairing["pin_active"],
+            "lan_only": system["lan_only"],
+            "peers": peers,
+            "transfers": transfers["transfers"],
+            "transfer_stats": transfers["stats"],
+        });
+
         if json {
-            println!("{}", String::from_utf8_lossy(&resp));
+            println!("{v}");
         } else {
-            let v: serde_json::Value = serde_json::from_slice(&resp)
-                .map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
             if watch {
                 print!("\x1b[2J\x1b[H");
             }
@@ -277,80 +373,46 @@ pub(crate) async fn status(watch: bool, interval: u64, json: bool, ui_port: u16)
     Ok(())
 }
 
-/// `tetherly-cli health` -- Health arm of the top-level dispatch.
-pub(crate) async fn health(json: bool, ui_port: u16) -> Result<()> {
-    let t0 = std::time::Instant::now();
-    let (code, resp) = loopback_get(ui_port, "/api/health").await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-             start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
-    let rtt = t0.elapsed();
-    if code != 200 {
-        bail!(
-            "node health check failed (HTTP {code}): {}",
-            String::from_utf8_lossy(&resp)
-        );
-    }
-    if json {
-        println!("{}", String::from_utf8_lossy(&resp));
-    } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let status = v["status"].as_str().unwrap_or("unknown");
-        let version = v["version"].as_str().unwrap_or("?");
-        let device_id = v["device_id"].as_str().unwrap_or("?");
-        let name = v["name"].as_str().unwrap_or("?");
-        let platform = v["platform"].as_str().unwrap_or("?");
-        let pid = v["pid"].as_u64().unwrap_or(0);
-        let uptime_secs = v["uptime_secs"].as_u64().unwrap_or(0);
-        let live_peers = v["live_peers"].as_u64().unwrap_or(0);
-        let trusted_peers = v["trusted_peers"].as_u64().unwrap_or(0);
-        let ports = &v["ports"];
-        let control_port = ports["control"].as_u64().unwrap_or(0);
-        let file_port = ports["file"].as_u64().unwrap_or(0);
-        let input_port = ports["input"].as_u64().unwrap_or(0);
-        let screen_port = ports["screen"].as_u64().unwrap_or(0);
-        let ui_port = ports["ui"].as_u64().unwrap_or(0);
-
-        println!("Node Health Status: {status} (200 OK)");
-        println!("  Version:          {version}");
-        println!("  Device ID:        {device_id}");
-        println!("  Node Name:        {name} ({platform})");
-        println!("  PID:              {pid}");
-        println!(
-            "  Uptime:           {} ({uptime_secs}s)",
-            format_uptime(uptime_secs)
-        );
-        println!("  Bound Ports:");
-        println!("    Control (Mesh): {control_port}");
-        println!("    File Transfer:  {file_port}");
-        println!("    Input (Remote): {input_port}");
-        println!("    Screen (Video): {screen_port}");
-        println!("    UI (Loopback):  {ui_port}");
-        println!("  Live Peers:       {live_peers}");
-        println!("  Trusted Peers:    {trusted_peers}");
-        println!("  Loopback Latency: {:.2}ms", rtt.as_secs_f64() * 1000.0);
-    }
-    Ok(())
-}
-
-/// `tetherly-cli sys` -- Sys arm of the top-level dispatch.
+/// `tetherly sys` -- Sys arm of the top-level dispatch.
 pub(crate) async fn sys(watch: bool, interval: u64, json: bool, ui_port: u16) -> Result<()> {
+    // §158: same tolerance contract as `status --watch` — a monitor loop
+    // survives transient fetch failures; the cold-start miss stays fatal.
+    let mut iteration = 0u64;
     loop {
-        let (code, resp) = loopback_get(ui_port, "/api/sys").await.map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+        let first = iteration == 0;
+        // §146: v1 diagnostics/sys keeps the legacy field names (`node_name`,
+        // `device_id`, `process`, `host`, `timestamp_ms`) so both the human
+        // printer and `--json` consumers are unchanged.
+        let fetch = async {
+            let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/diagnostics/sys")
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                          start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
-        if code != 200 {
-            bail!(
-                "node refused system telemetry query (HTTP {code}): {}",
-                String::from_utf8_lossy(&resp)
-            );
-        }
+                    )
+                })?;
+            if code != 200 {
+                anyhow::bail!(
+                    "node refused system telemetry query (HTTP {code}): {}",
+                    String::from_utf8_lossy(&resp)
+                );
+            }
+            Ok(resp)
+        };
+        let resp = match fetch.await {
+            Ok(r) => r,
+            Err(e) => {
+                if !watch || first {
+                    return Err(e);
+                }
+                eprintln!("sys: {e:#}; retrying in {}s", interval.max(1));
+                iteration += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(interval.max(1))).await;
+                continue;
+            }
+        };
+        iteration += 1;
         if json {
             println!("{}", String::from_utf8_lossy(&resp).trim());
         } else {
@@ -369,7 +431,98 @@ pub(crate) async fn sys(watch: bool, interval: u64, json: bool, ui_port: u16) ->
     Ok(())
 }
 
-/// `tetherly-cli config` -- Config arm of the top-level dispatch.
+/// `tetherly health` -- Health arm of the top-level dispatch.
+///
+/// §143: speaks v1 — `GET /api/v1/health` for the liveness+version pair and
+/// `GET /api/v1/system` for the identity/ports/peer-count details. The old
+/// `/api/health` alias folded both into one `HealthReport`; v1 splits them,
+/// and the human `status` line is a constant ("ok" — the legacy field could
+/// never be anything else since a failing node had no listener to answer).
+pub(crate) async fn health(json: bool, ui_port: u16) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/health")
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
+    let rtt = t0.elapsed();
+    if code != 200 {
+        anyhow::bail!(
+            "node health check failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    let basic: tetherly_api::Health = serde_json::from_slice(&resp)?;
+    if json {
+        // Compose the two v1 resources into the legacy one-shot shape.
+        let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/system")
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("no running node reachable on 127.0.0.1:{ui_port} ({e})")
+            })?;
+        if code != 200 {
+            anyhow::bail!("node system query failed (HTTP {code})");
+        }
+        let sys: tetherly_api::System = serde_json::from_slice(&resp)?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": basic.ok,
+                "status": "ok",
+                "version": basic.version,
+                "device_id": sys.device_id,
+                "name": sys.name,
+                "platform": sys.platform,
+                "pid": sys.pid,
+                "uptime_secs": sys.uptime_secs,
+                "ports": sys.ports,
+                "live_peers": sys.peers.live,
+                "trusted_peers": sys.peers.trusted,
+            })
+        );
+    } else {
+        println!("Node Health Status: ok (200 OK)");
+        println!("  Version:          {}", basic.version);
+        let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/system")
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("no running node reachable on 127.0.0.1:{ui_port} ({e})")
+            })?;
+        if code != 200 {
+            anyhow::bail!("node system query failed (HTTP {code})");
+        }
+        let sys: tetherly_api::System = serde_json::from_slice(&resp)?;
+        println!("  Device ID:        {}", sys.device_id);
+        println!("  Node Name:        {} ({})", sys.name, sys.platform);
+        println!("  PID:              {}", sys.pid);
+        println!(
+            "  Uptime:           {} ({}s)",
+            format_uptime(sys.uptime_secs),
+            sys.uptime_secs
+        );
+        println!("  Bound Ports:");
+        println!("    Control (Mesh): {}", sys.ports.control);
+        println!("    File Transfer:  {}", sys.ports.file);
+        println!("    Input (Remote): {}", sys.ports.input);
+        println!("    Screen (Video): {}", sys.ports.screen);
+        println!("    UI (Loopback):  {}", sys.ports.ui);
+        println!("  Live Peers:       {}", sys.peers.live);
+        println!("  Trusted Peers:    {}", sys.peers.trusted);
+        println!("  Loopback Latency: {:.2}ms", rtt.as_secs_f64() * 1000.0);
+    }
+    Ok(())
+}
+
+/// `tetherly config` -- Config arm of the top-level dispatch.
+///
+/// §146: reads v1 `/system` + `/settings` and writes via `PATCH /settings`
+/// (the same fields the legacy `/api/config` carried: name/advertise/
+/// reconnect). The legacy report's environment-only rows — data directory,
+/// memory-clip/notifier test toggles, the ANCS section — have no v1
+/// resource and are dropped from the output.
 pub(crate) async fn config(
     name: Option<String>,
     advertise: Option<bool>,
@@ -378,111 +531,20 @@ pub(crate) async fn config(
     ui_port: u16,
 ) -> Result<()> {
     let has_updates = name.is_some() || advertise.is_some() || reconnect.is_some();
-    let (code, resp) = if has_updates {
+    if has_updates {
         let body = serde_json::json!({
             "name": name,
             "advertise": advertise,
             "reconnect": reconnect,
         });
         let bytes = serde_json::to_vec(&body)?;
-        loopback_post(ui_port, "/api/config", &bytes)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                     start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?
-    } else {
-        loopback_get(ui_port, "/api/config").await.map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?
-    };
-    if code != 200 {
-        bail!(
-            "node config query/update failed (HTTP {code}): {}",
-            String::from_utf8_lossy(&resp)
-        );
-    }
-    if json {
-        println!("{}", String::from_utf8_lossy(&resp));
-    } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        if has_updates {
-            println!("Tetherly Node Configuration (Updated):");
-        } else {
-            println!("Tetherly Node Configuration:");
-        }
-        let device_id = v["device_id"].as_str().unwrap_or("?");
-        let name = v["name"].as_str().unwrap_or("?");
-        let platform = v["platform"].as_str().unwrap_or("?");
-        let data_dir = v["data_dir"].as_str().unwrap_or("?");
-        let loopback_only = v["loopback_only"].as_bool().unwrap_or(false);
-        let advertise = v["advertise"].as_bool().unwrap_or(false);
-        let reconnect = v["reconnect"].as_bool().unwrap_or(false);
-        let memory_clip = v["memory_clip"].as_bool().unwrap_or(false);
-        let overlay_enabled = v["overlay_enabled"].as_bool().unwrap_or(false);
-        let ancs_attached = v["ancs_attached"].as_bool().unwrap_or(false);
-        let ancs_peripheral = v["ancs_peripheral"].as_str().unwrap_or("-");
-        let control_port = v["control_port"].as_u64().unwrap_or(0);
-        let file_port = v["file_port"].as_u64().unwrap_or(0);
-        let input_port = v["input_port"].as_u64().unwrap_or(0);
-        let screen_port = v["screen_port"].as_u64().unwrap_or(0);
-        let ui_port_num = v["ui_port"].as_u64().unwrap_or(0);
-
-        println!("  Device ID:        {device_id}");
-        println!("  Node Name:        {name} ({platform})");
-        println!("  Data Directory:   {data_dir}");
-        println!(
-            "  Loopback Only:    {}",
-            if loopback_only {
-                "true (127.0.0.1 only)"
-            } else {
-                "false (LAN + Loopback)"
-            }
-        );
-        println!(
-            "  mDNS Advertise:   {}",
-            if advertise { "enabled" } else { "disabled" }
-        );
-        println!(
-            "  Auto Reconnect:   {}",
-            if reconnect { "enabled" } else { "disabled" }
-        );
-        println!("  Memory Clip:      {memory_clip}");
-        println!(
-            "  Overlay Sidecar:  {}",
-            if overlay_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        );
-        println!(
-            "  ANCS Service:     {}",
-            if ancs_attached {
-                format!("attached ({ancs_peripheral})")
-            } else {
-                format!("detached ({ancs_peripheral})")
-            }
-        );
-        println!("  Bound Ports:");
-        println!("    Control (Mesh): {control_port}");
-        println!("    File Transfer:  {file_port}");
-        println!("    Input (Remote): {input_port}");
-        println!("    Screen (Video): {screen_port}");
-        println!("    UI (Loopback):  {ui_port_num}");
-    }
-    Ok(())
-}
-
-/// `tetherly-cli stop` -- Stop arm of the top-level dispatch.
-pub(crate) async fn stop(ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_post(ui_port, "/api/daemon/shutdown", b"")
+        let (code, resp) = tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/settings",
+            Some(&bytes),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -490,8 +552,164 @@ pub(crate) async fn stop(ui_port: u16) -> Result<()> {
                  start one with `tetherly --data-dir <dir> run` first"
             )
         })?;
+        if code != 200 {
+            anyhow::bail!(
+                "node config update failed (HTTP {code}): {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+    }
+    async fn v1_get(ui_port: u16, path: &str) -> Result<serde_json::Value> {
+        let (code, resp) = tetherly_node::loopback_get(ui_port, path)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
+        if code != 200 {
+            anyhow::bail!(
+                "node config query failed (HTTP {code}): {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))
+    }
+    let system = v1_get(ui_port, "/api/v1/system").await?;
+    let settings = v1_get(ui_port, "/api/v1/settings").await?;
+    let general = settings["general"].clone();
+    let ports = system["ports"].clone();
+
+    let v = serde_json::json!({
+        "ok": true,
+        "device_id": system["device_id"],
+        "name": general["name"],
+        "platform": system["platform"],
+        "loopback_only": general["loopback_only"],
+        "advertise": general["advertise"],
+        "reconnect": general["reconnect"],
+        "overlay_enabled": general["overlay_enabled"],
+        "ports": ports,
+    });
+    if json {
+        println!("{v}");
+    } else {
+        let g = &general;
+        if has_updates {
+            println!("Tetherly Node Configuration (Updated):");
+        } else {
+            println!("Tetherly Node Configuration:");
+        }
+        println!(
+            "  Device ID:        {}",
+            system["device_id"].as_str().unwrap_or("?")
+        );
+        println!(
+            "  Node Name:        {} ({})",
+            g["name"].as_str().unwrap_or("?"),
+            system["platform"].as_str().unwrap_or("?")
+        );
+        println!(
+            "  Loopback Only:    {}",
+            if g["loopback_only"].as_bool().unwrap_or(false) {
+                "true (127.0.0.1 only)"
+            } else {
+                "false (LAN + Loopback)"
+            }
+        );
+        println!(
+            "  mDNS Advertise:   {}",
+            if g["advertise"].as_bool().unwrap_or(false) {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
+        println!(
+            "  Auto Reconnect:   {}",
+            if g["reconnect"].as_bool().unwrap_or(false) {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
+        println!(
+            "  Overlay Sidecar:  {}",
+            if g["overlay_enabled"].as_bool().unwrap_or(false) {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
+        println!("  Bound Ports:");
+        println!("    Control (Mesh): {}", ports["control"]);
+        println!("    File Transfer:  {}", ports["file"]);
+        println!("    Input (Remote): {}", ports["input"]);
+        println!("    Screen (Video): {}", ports["screen"]);
+        println!("    UI (Loopback):  {}", ports["ui"]);
+    }
+    Ok(())
+}
+
+/// `tetherly dashboard` -- print or open the tokenized dashboard URL. The
+/// token was loaded at CLI startup (env `TETHERLY_API_TOKEN` or the data
+/// dir's `api.token`); without it the plain URL still serves every
+/// read-only view. Note: the printed URL embeds the token in the fragment
+/// (browser-safe — never sent to the server), but printing it DOES put the
+/// token on stdout; prefer `--open` in shared shells.
+pub(crate) fn dashboard(ui_port: u16, open: bool, next: bool) -> Result<()> {
+    let token = tetherly_node::api_token();
+    if token.is_none() {
+        eprintln!(
+            "warning: api token not readable (Windows: run elevated); \
+             privileged dashboard actions will answer 401"
+        );
+    }
+    let url = if next {
+        tetherly_node::apitoken::next_url(ui_port, token.as_deref())
+    } else {
+        tetherly_node::apitoken::dashboard_url(ui_port, token.as_deref())
+    };
+    if !open {
+        println!("{url}");
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(&url).status();
+    #[cfg(windows)]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", "", &url])
+        .status();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let status = std::process::Command::new("xdg-open").arg(&url).status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => anyhow::bail!("browser launcher exited with {s}"),
+        Err(e) => anyhow::bail!("could not launch browser: {e}"),
+    }
+}
+
+/// `tetherly stop` -- Stop arm of the top-level dispatch.
+pub(crate) async fn stop(ui_port: u16) -> Result<()> {
+    // §160: v1 Admin-tier shutdown — requires the daemon token (client
+    // token answers 403), same as the legacy privileged route.
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/system/shutdown",
+        Some(b"{}"),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+        )
+    })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "node shutdown failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -500,28 +718,36 @@ pub(crate) async fn stop(ui_port: u16) -> Result<()> {
     Ok(())
 }
 
-/// `tetherly-cli restart` -- Restart arm of the top-level dispatch.
+/// `tetherly restart` -- Restart arm of the top-level dispatch.
 pub(crate) async fn restart(
     replacement: Option<String>,
     delay_ms: u64,
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let payload = serde_json::json!({
-        "replacement_path": replacement,
-        "delay_ms": delay_ms,
-    });
+    // §160: v1 Admin-tier restart. The legacy `delay_ms: Option<u64>` keeps
+    // its alias folding (delay → delay_ms) at the contract layer.
+    let payload = tetherly_api::DaemonRestartRequest {
+        replacement_path: replacement,
+        delay_ms: Some(delay_ms),
+    };
     let body = serde_json::to_vec(&payload)?;
-    let (code, resp) = loopback_post(ui_port, "/api/daemon/restart", &body)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/system/restart",
+        Some(&body),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+        )
+    })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "node restart failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -529,31 +755,30 @@ pub(crate) async fn restart(
     if json {
         println!("{}", String::from_utf8_lossy(&resp));
     } else {
-        let rep: serde_json::Value = serde_json::from_slice(&resp)?;
-        let old_pid = rep.get("old_pid").and_then(|v| v.as_u64()).unwrap_or(0);
-        let new_pid = rep.get("new_pid").and_then(|v| v.as_u64()).unwrap_or(0);
-        let action = rep.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let rep: tetherly_api::DaemonRestartReport = serde_json::from_slice(&resp)?;
         println!(
             "Node daemon restart initiated: old PID {} -> new PID {} ({})",
-            old_pid, new_pid, action
+            rep.old_pid, rep.new_pid, rep.action
         );
     }
     Ok(())
 }
 
-/// `tetherly-cli events` -- Events arm of the top-level dispatch.
+/// `tetherly events` -- Events arm of the top-level dispatch.
 pub(crate) async fn events(
     count: usize,
     timeout_secs: u64,
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let mut sse = loopback_v1_events_connect(ui_port).await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-             start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
+    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
     if !json {
         println!("Listening for real-time node events on 127.0.0.1:{ui_port}...");
     }
@@ -593,20 +818,20 @@ pub(crate) async fn events(
             }
             Ok(None) => break,
             Err(e) => {
-                bail!("event stream error: {e}");
+                anyhow::bail!("event stream error: {e}");
             }
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli metrics` -- Metrics arm of the top-level dispatch.
+/// `tetherly metrics` -- Metrics arm of the top-level dispatch.
 pub(crate) async fn metrics(reset: bool, json: bool, ui_port: u16) -> Result<()> {
     handle_traffic_cmd(reset, json, ui_port).await?;
     Ok(())
 }
 
-/// `tetherly-cli caps` -- Caps arm of the top-level dispatch.
+/// `tetherly caps` -- Caps arm of the top-level dispatch.
 pub(crate) async fn caps(
     peer: Option<String>,
     enable: Option<String>,
@@ -618,23 +843,383 @@ pub(crate) async fn caps(
     Ok(())
 }
 
-pub(crate) fn cfg(identity: Identity, name: &str, pin: [u8; 8]) -> SessionConfig {
-    SessionConfig {
-        identity,
-        name: name.to_string(),
-        platform: std::env::consts::OS.to_string(),
-        trust: Arc::new(Mutex::new(Default::default())),
-        lockout: Arc::new(Mutex::new(LockoutTable::default())),
-        tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
-        pin: Some(pin),
-        pin_created_ms: now_ms(),
-        clock: Arc::new(SystemClock),
-        handshake_timeout: HANDSHAKE_TIMEOUT,
-        hello_override: None,
-        resume_only: false,
-        screen_only: false,
-        caps: None,
+pub(crate) async fn handle_traffic_cmd(
+    reset: bool,
+    json: bool,
+    ui_port: u16,
+) -> anyhow::Result<()> {
+    // §153: speaks v1 — GET /api/v1/diagnostics/metrics for the report,
+    // PATCH (idempotent reset) for `--reset`; both fold into the same
+    // readback, so the reset arm just prints the zeroed report.
+    if reset {
+        let payload = serde_json::json!({ "reset": true });
+        let bytes = serde_json::to_vec(&payload)?;
+        let (code, resp) = tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/diagnostics/metrics",
+            Some(&bytes),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                         start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
+        if code != 200 {
+            anyhow::bail!(
+                "traffic telemetry reset failed (HTTP {code}): {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        if !json {
+            println!("Traffic and protocol telemetry counters successfully reset to zero.");
+        }
+        // fall through to the shared readback printer below.
     }
+
+    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/diagnostics/metrics")
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
+    if code != 200 {
+        anyhow::bail!(
+            "traffic telemetry query failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&resp));
+        return Ok(());
+    }
+
+    let v: serde_json::Value =
+        serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
+    let uptime_secs = v["uptime_secs"].as_u64().unwrap_or(0);
+    let total_tx_bytes = v["total_tx_bytes"].as_u64().unwrap_or(0);
+    let total_rx_bytes = v["total_rx_bytes"].as_u64().unwrap_or(0);
+    let total_tx_frames = v["total_tx_frames"].as_u64().unwrap_or(0);
+    let total_rx_frames = v["total_rx_frames"].as_u64().unwrap_or(0);
+
+    let ctrl = &v["control"];
+    let file = &v["file"];
+    let input = &v["input"];
+    let screen = &v["screen"];
+    let msgs = &v["messages"];
+
+    println!(
+        "Network Traffic & Protocol Telemetry (Uptime: {})",
+        format_uptime(uptime_secs)
+    );
+    println!("  Total Throughput:");
+    println!(
+        "    Outbound (TX): {:<14} ({} frames)",
+        format_bytes(total_tx_bytes),
+        total_tx_frames
+    );
+    println!(
+        "    Inbound  (RX): {:<14} ({} frames)",
+        format_bytes(total_rx_bytes),
+        total_rx_frames
+    );
+
+    println!("\n  Multi-Channel Bandwidth Distribution:");
+    println!(
+        "    {:<18} {:<16} {:<16} {:<12} {:<12}",
+        "Channel", "TX Bytes", "RX Bytes", "TX Frames", "RX Frames"
+    );
+    println!("    {}", "-".repeat(76));
+    for (name, ch) in [
+        ("Control (Noise)", ctrl),
+        ("File Transfer", file),
+        ("Input Stream", input),
+        ("Screen Capture", screen),
+    ] {
+        let tx_b = ch["tx_bytes"].as_u64().unwrap_or(0);
+        let rx_b = ch["rx_bytes"].as_u64().unwrap_or(0);
+        let tx_f = ch["tx_frames"].as_u64().unwrap_or(0);
+        let rx_f = ch["rx_frames"].as_u64().unwrap_or(0);
+        println!(
+            "    {:<18} {:<16} {:<16} {:<12} {:<12}",
+            name,
+            format_bytes(tx_b),
+            format_bytes(rx_b),
+            tx_f,
+            rx_f
+        );
+    }
+
+    println!("\n  Core Protocol Message Distribution:");
+    println!(
+        "    {:<18} {:<12} {:<12}",
+        "Message Type", "TX Count", "RX Count"
+    );
+    println!("    {}", "-".repeat(44));
+    for (name, tx_key, rx_key) in [
+        ("Ping", "ping_tx", "ping_rx"),
+        ("Pong", "pong_tx", "pong_rx"),
+        ("Notify", "notify_tx", "notify_rx"),
+        ("Clipboard", "clip_tx", "clip_rx"),
+        ("File Offer", "file_offer_tx", "file_offer_rx"),
+    ] {
+        let tx_c = msgs[tx_key].as_u64().unwrap_or(0);
+        let rx_c = msgs[rx_key].as_u64().unwrap_or(0);
+        println!("    {:<18} {:<12} {:<12}", name, tx_c, rx_c);
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn handle_caps_cmd(
+    peer: Option<String>,
+    enable: Option<String>,
+    disable: Option<String>,
+    json: bool,
+    ui_port: u16,
+) -> anyhow::Result<()> {
+    if enable.is_some() || disable.is_some() {
+        let mut enables = Vec::new();
+        if let Some(e) = enable {
+            enables.push(e);
+        }
+        let mut disables = Vec::new();
+        if let Some(d) = disable {
+            disables.push(d);
+        }
+        let req_body = serde_json::json!({
+            "enable": enables,
+            "disable": disables,
+        });
+        // §156a: v1 caps PATCH — CapsUpdate body, Write-tier token required
+        // (no loopback_patch helper; loopback_request carries the token).
+        let bytes = serde_json::to_vec(&req_body).unwrap_or_default();
+        let (code, resp) = tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/caps",
+            Some(&bytes),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
+        if code != 200 {
+            anyhow::bail!(
+                "node returned HTTP {code}: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        if json {
+            println!("{}", String::from_utf8_lossy(&resp));
+            return Ok(());
+        }
+        let rep: serde_json::Value =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        let dev = rep["device_id"].as_str().unwrap_or("-");
+        let feats = rep["features"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let fp = rep["file_port"].as_u64().unwrap_or(0);
+        let ip = rep["input_port"].as_u64().unwrap_or(0);
+        let sp = rep["screen_port"].as_u64().unwrap_or(0);
+
+        println!("Local node capabilities updated:");
+        println!("  Node ID:     {dev}");
+        println!("  Features:    [{feats}]");
+        println!("  Ports:       file: {fp}, input: {ip}, screen: {sp}");
+        return Ok(());
+    }
+
+    if let Some(ref target) = peer {
+        // §156a: v1 single-peer caps — the legacy PeersCapsReport{peers:[...]}
+        // envelope folds into one PeerCaps object (unknown peer → 404 error
+        // body instead of an empty array).
+        let path = format!("/api/v1/devices/{target}/caps");
+        let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+                )
+            })?;
+        if code != 200 {
+            anyhow::bail!(
+                "node returned HTTP {code}: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        if json {
+            println!("{}", String::from_utf8_lossy(&resp));
+            return Ok(());
+        }
+        let p: serde_json::Value =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        let dev = p["device_id"].as_str().unwrap_or("-");
+        let name = p["name"].as_str().unwrap_or("-");
+        let alias = p["alias"].as_str();
+        let alias_str = match alias {
+            Some(a) if !a.is_empty() && a != name => format!(" (alias: \"{a}\")"),
+            _ => String::new(),
+        };
+        let online = p["online"].as_bool().unwrap_or(false);
+        let online_str = if online { "ONLINE" } else { "OFFLINE" };
+        let feats = p["features"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let fp = p["file_port"]
+            .as_u64()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "n/a".into());
+        let ip = p["input_port"]
+            .as_u64()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "n/a".into());
+        let sp = p["screen_port"]
+            .as_u64()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "n/a".into());
+
+        println!("Peer Capabilities ({target}):");
+        println!("  * [{online_str}] {name}{alias_str} · {dev}");
+        println!("    Features: [{feats}]");
+        println!("    Ports:    file: {fp}, input: {ip}, screen: {sp}");
+        return Ok(());
+    }
+
+    // Both local and peers (§156a: v1 caps resources; the peers side is the
+    // legacy PeersCapsReport envelope folded to a bare PeerCaps array).
+    let (code_local, resp_local) = tetherly_node::loopback_get(ui_port, "/api/v1/caps")
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
+    let (code_peers, resp_peers) = tetherly_node::loopback_get(ui_port, "/api/v1/caps/peers")
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
+    if code_local != 200 {
+        anyhow::bail!(
+            "node returned HTTP {code_local}: {}",
+            String::from_utf8_lossy(&resp_local)
+        );
+    }
+    if code_peers != 200 {
+        anyhow::bail!(
+            "node returned HTTP {code_peers}: {}",
+            String::from_utf8_lossy(&resp_peers)
+        );
+    }
+    if json {
+        let local_v: serde_json::Value = serde_json::from_slice(&resp_local)
+            .map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        let peers_v: serde_json::Value = serde_json::from_slice(&resp_peers)
+            .map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "local": local_v,
+                "peers": peers_v,
+            })
+        );
+        return Ok(());
+    }
+
+    let local_v: serde_json::Value =
+        serde_json::from_slice(&resp_local).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+    let peers_v: serde_json::Value =
+        serde_json::from_slice(&resp_peers).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+
+    let self_id = local_v["device_id"].as_str().unwrap_or("-");
+    let local_feats = local_v["features"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let fp = local_v["file_port"].as_u64().unwrap_or(0);
+    let ip = local_v["input_port"].as_u64().unwrap_or(0);
+    let sp = local_v["screen_port"].as_u64().unwrap_or(0);
+
+    println!("Local Node Capabilities:");
+    println!("  Node ID:     {self_id}");
+    println!("  Features:    [{local_feats}]");
+    println!("  Ports:       file: {fp}, input: {ip}, screen: {sp}");
+
+    let peers_arr = peers_v.as_array().cloned().unwrap_or_default();
+    let count = peers_arr.len();
+    println!("\nConnected Peers Capabilities ({count}):");
+    if peers_arr.is_empty() {
+        println!("  (no live peers connected)");
+    } else {
+        for p in &peers_arr {
+            let dev = p["device_id"].as_str().unwrap_or("-");
+            let name = p["name"].as_str().unwrap_or("-");
+            let alias = p["alias"].as_str();
+            let alias_str = match alias {
+                Some(a) if !a.is_empty() && a != name => format!(" (alias: \"{a}\")"),
+                _ => String::new(),
+            };
+            let feats = p["features"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let p_fp = p["file_port"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "n/a".into());
+            let p_ip = p["input_port"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "n/a".into());
+            let p_sp = p["screen_port"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "n/a".into());
+
+            println!("  * {name}{alias_str} · {dev}");
+            println!("    Features: [{feats}]");
+            println!("    Ports:    file: {p_fp}, input: {p_ip}, screen: {p_sp}");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn print_event(v: &serde_json::Value) {
@@ -699,6 +1284,22 @@ pub(crate) fn print_event(v: &serde_json::Value) {
                 Some(n) => println!("[inbox_file_opened] name={n}"),
                 None => println!("[inbox_file_opened] directory"),
             }
+        }
+        "notification_banner_sent" => {
+            let title = v["title"].as_str().unwrap_or("?");
+            let app = v["app_name"].as_str().unwrap_or("-");
+            let is_otp = v["is_otp"].as_bool().unwrap_or(false);
+            println!("[notification_banner_sent] title=\"{title}\" app={app} is_otp={is_otp}");
+        }
+        "notify_config_changed" => {
+            let banners = v["banners_enabled"].as_bool().unwrap_or(false);
+            let dnd = v["dnd_mode"].as_str().unwrap_or("off");
+            let sound = v["sound_enabled"].as_bool().unwrap_or(true);
+            let mask_otp = v["mask_otp"].as_bool().unwrap_or(false);
+            let allow_otp_dnd = v["allow_otp_in_dnd"].as_bool().unwrap_or(true);
+            println!(
+                "[notify_config_changed] banners={banners} dnd={dnd} sound={sound} mask_otp={mask_otp} allow_otp_in_dnd={allow_otp_dnd}"
+            );
         }
         "pairing_needed" => {
             let dev = v["device_id"].as_str().unwrap_or("?");
@@ -871,26 +1472,6 @@ pub(crate) fn print_event(v: &serde_json::Value) {
             let dev = v["device_id"].as_str().unwrap_or("?");
             println!("[peer_expired] peer={dev}");
         }
-        "notification_banner_sent" => {
-            let title = v["title"].as_str().unwrap_or("");
-            let app = v["app_name"]
-                .as_str()
-                .map(|a| format!(" app={a}"))
-                .unwrap_or_default();
-            let is_otp = v["is_otp"].as_bool().unwrap_or(false);
-            let otp_str = if is_otp { " [OTP]" } else { "" };
-            println!("[notification_banner_sent] title=\"{title}\"{app}{otp_str}");
-        }
-        "notify_config_changed" => {
-            let banners = v["banners_enabled"].as_bool().unwrap_or(false);
-            let dnd = v["dnd_mode"].as_str().unwrap_or("off");
-            let sound = v["sound_enabled"].as_bool().unwrap_or(true);
-            let mask = v["mask_otp"].as_bool().unwrap_or(true);
-            let allow_otp = v["allow_otp_in_dnd"].as_bool().unwrap_or(true);
-            println!(
-                "[notify_config_changed] banners={banners} dnd={dnd} sound={sound} mask_otp={mask} allow_otp_in_dnd={allow_otp}"
-            );
-        }
         "system_metrics_refreshed" => {
             let pid = v["pid"].as_u64().unwrap_or(0);
             let rss = v["rss_bytes"].as_u64().unwrap_or(0);
@@ -982,20 +1563,17 @@ pub(crate) fn print_event(v: &serde_json::Value) {
         "peer_profile_updated" => {
             let dev = v["device_id"].as_str().unwrap_or("?");
             let dev_type = v["device_type"].as_str().unwrap_or("other");
-            let grp = v["group"]
-                .as_str()
-                .map(|g| format!(" group=\"{g}\""))
-                .unwrap_or_default();
+            let grp = v["group"].as_str().unwrap_or("<none>");
             let tags = v["tags"]
                 .as_array()
                 .map(|a| {
                     a.iter()
                         .filter_map(|s| s.as_str())
                         .collect::<Vec<_>>()
-                        .join(",")
+                        .join(", ")
                 })
                 .unwrap_or_default();
-            println!("[peer_profile_updated] peer={dev} type={dev_type}{grp} tags=[{tags}]");
+            println!("[peer_profile_updated] peer={dev} type={dev_type} group={grp} tags=[{tags}]");
         }
         "multi_dispatch_completed" => {
             let kind = v["kind"].as_str().unwrap_or("?");
@@ -1036,396 +1614,6 @@ pub(crate) fn print_event(v: &serde_json::Value) {
             println!("[{other}] {v}");
         }
     }
-}
-
-pub(crate) async fn handle_caps_cmd(
-    peer: Option<String>,
-    enable: Option<String>,
-    disable: Option<String>,
-    json: bool,
-    ui_port: u16,
-) -> Result<()> {
-    if enable.is_some() || disable.is_some() {
-        let mut enables = Vec::new();
-        if let Some(e) = enable {
-            enables.push(e);
-        }
-        let mut disables = Vec::new();
-        if let Some(d) = disable {
-            disables.push(d);
-        }
-        let req_body = serde_json::json!({
-            "enable": enables,
-            "disable": disables,
-        });
-        let (code, resp) = loopback_post(
-            ui_port,
-            "/api/caps",
-            serde_json::to_vec(&req_body).unwrap_or_default().as_slice(),
-        )
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
-        if code != 200 {
-            bail!(
-                "node returned HTTP {code}: {}",
-                String::from_utf8_lossy(&resp)
-            );
-        }
-        if json {
-            println!("{}", String::from_utf8_lossy(&resp));
-            return Ok(());
-        }
-        let rep: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        let dev = rep["device_id"].as_str().unwrap_or("-");
-        let feats = rep["features"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        let fp = rep["file_port"].as_u64().unwrap_or(0);
-        let ip = rep["input_port"].as_u64().unwrap_or(0);
-        let sp = rep["screen_port"].as_u64().unwrap_or(0);
-
-        println!("Local node capabilities updated:");
-        println!("  Node ID:     {dev}");
-        println!("  Features:    [{feats}]");
-        println!("  Ports:       file: {fp}, input: {ip}, screen: {sp}");
-        return Ok(());
-    }
-
-    if let Some(ref target) = peer {
-        let path = format!("/api/peers/caps?peer={target}");
-        let (code, resp) = loopback_get(ui_port, &path).await.map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
-        if code != 200 {
-            bail!(
-                "node returned HTTP {code}: {}",
-                String::from_utf8_lossy(&resp)
-            );
-        }
-        if json {
-            println!("{}", String::from_utf8_lossy(&resp));
-            return Ok(());
-        }
-        let rep: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        println!("Peer Capabilities ({target}):");
-        if let Some(arr) = rep["peers"].as_array() {
-            if arr.is_empty() {
-                println!("  (peer not found)");
-            } else {
-                for p in arr {
-                    let dev = p["device_id"].as_str().unwrap_or("-");
-                    let name = p["name"].as_str().unwrap_or("-");
-                    let alias = p["alias"].as_str();
-                    let alias_str = match alias {
-                        Some(a) if !a.is_empty() && a != name => format!(" (alias: \"{a}\")"),
-                        _ => String::new(),
-                    };
-                    let online = p["online"].as_bool().unwrap_or(false);
-                    let online_str = if online { "ONLINE" } else { "OFFLINE" };
-                    let feats = p["features"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default();
-                    let fp = p["file_port"]
-                        .as_u64()
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "n/a".into());
-                    let ip = p["input_port"]
-                        .as_u64()
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "n/a".into());
-                    let sp = p["screen_port"]
-                        .as_u64()
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "n/a".into());
-
-                    println!("  * [{online_str}] {name}{alias_str} · {dev}");
-                    println!("    Features: [{feats}]");
-                    println!("    Ports:    file: {fp}, input: {ip}, screen: {sp}");
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    // Both local and peers
-    let (code_local, resp_local) = loopback_get(ui_port, "/api/caps").await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-             start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
-    let (code_peers, resp_peers) = loopback_get(ui_port, "/api/peers/caps")
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
-    if code_local != 200 {
-        bail!(
-            "node returned HTTP {code_local}: {}",
-            String::from_utf8_lossy(&resp_local)
-        );
-    }
-    if code_peers != 200 {
-        bail!(
-            "node returned HTTP {code_peers}: {}",
-            String::from_utf8_lossy(&resp_peers)
-        );
-    }
-    if json {
-        let local_v: serde_json::Value = serde_json::from_slice(&resp_local)
-            .map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        let peers_v: serde_json::Value = serde_json::from_slice(&resp_peers)
-            .map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        println!(
-            "{}",
-            serde_json::json!({
-                "local": local_v,
-                "peers": peers_v,
-            })
-        );
-        return Ok(());
-    }
-
-    let local_v: serde_json::Value =
-        serde_json::from_slice(&resp_local).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-    let peers_v: serde_json::Value =
-        serde_json::from_slice(&resp_peers).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-
-    let self_id = local_v["device_id"].as_str().unwrap_or("-");
-    let local_feats = local_v["features"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
-    let fp = local_v["file_port"].as_u64().unwrap_or(0);
-    let ip = local_v["input_port"].as_u64().unwrap_or(0);
-    let sp = local_v["screen_port"].as_u64().unwrap_or(0);
-
-    println!("Local Node Capabilities:");
-    println!("  Node ID:     {self_id}");
-    println!("  Features:    [{local_feats}]");
-    println!("  Ports:       file: {fp}, input: {ip}, screen: {sp}");
-
-    let count = peers_v["count"].as_u64().unwrap_or(0);
-    println!("\nConnected Peers Capabilities ({count}):");
-    if let Some(arr) = peers_v["peers"].as_array() {
-        if arr.is_empty() {
-            println!("  (no live peers connected)");
-        } else {
-            for p in arr {
-                let dev = p["device_id"].as_str().unwrap_or("-");
-                let name = p["name"].as_str().unwrap_or("-");
-                let alias = p["alias"].as_str();
-                let alias_str = match alias {
-                    Some(a) if !a.is_empty() && a != name => format!(" (alias: \"{a}\")"),
-                    _ => String::new(),
-                };
-                let feats = p["features"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                let p_fp = p["file_port"]
-                    .as_u64()
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "n/a".into());
-                let p_ip = p["input_port"]
-                    .as_u64()
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "n/a".into());
-                let p_sp = p["screen_port"]
-                    .as_u64()
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "n/a".into());
-
-                println!("  * {name}{alias_str} · {dev}");
-                println!("    Features: [{feats}]");
-                println!("    Ports:    file: {p_fp}, input: {p_ip}, screen: {p_sp}");
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn handle_traffic_cmd(reset: bool, json: bool, ui_port: u16) -> Result<()> {
-    if reset {
-        let (code, resp) = loopback_post(ui_port, "/api/metrics/reset", b"{}")
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                     start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
-        if code != 200 {
-            bail!(
-                "traffic telemetry reset failed (HTTP {code}): {}",
-                String::from_utf8_lossy(&resp)
-            );
-        }
-        if json {
-            println!("{}", String::from_utf8_lossy(&resp));
-        } else {
-            println!("Traffic and protocol telemetry counters successfully reset to zero.");
-        }
-        return Ok(());
-    }
-
-    let (code, resp) = loopback_get(ui_port, "/api/metrics").await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-             start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
-    if code != 200 {
-        bail!(
-            "traffic telemetry query failed (HTTP {code}): {}",
-            String::from_utf8_lossy(&resp)
-        );
-    }
-    if json {
-        println!("{}", String::from_utf8_lossy(&resp));
-        return Ok(());
-    }
-
-    let v: serde_json::Value =
-        serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-    let uptime_secs = v["uptime_secs"].as_u64().unwrap_or(0);
-    let total_tx_bytes = v["total_tx_bytes"].as_u64().unwrap_or(0);
-    let total_rx_bytes = v["total_rx_bytes"].as_u64().unwrap_or(0);
-    let total_tx_frames = v["total_tx_frames"].as_u64().unwrap_or(0);
-    let total_rx_frames = v["total_rx_frames"].as_u64().unwrap_or(0);
-
-    let ctrl = &v["control"];
-    let file = &v["file"];
-    let input = &v["input"];
-    let screen = &v["screen"];
-    let msgs = &v["messages"];
-
-    println!(
-        "Network Traffic & Protocol Telemetry (Uptime: {})",
-        format_uptime(uptime_secs)
-    );
-    println!("  Total Throughput:");
-    println!(
-        "    Outbound (TX): {:<14} ({} frames)",
-        format_bytes(total_tx_bytes),
-        total_tx_frames
-    );
-    println!(
-        "    Inbound  (RX): {:<14} ({} frames)",
-        format_bytes(total_rx_bytes),
-        total_rx_frames
-    );
-
-    println!("\n  Multi-Channel Bandwidth Distribution:");
-    println!(
-        "    {:<18} {:<16} {:<16} {:<12} {:<12}",
-        "Channel", "TX Bytes", "RX Bytes", "TX Frames", "RX Frames"
-    );
-    println!("    {}", "-".repeat(74));
-    println!(
-        "    {:<18} {:<16} {:<16} {:<12} {:<12}",
-        "Control (45717)",
-        format_bytes(ctrl["tx_bytes"].as_u64().unwrap_or(0)),
-        format_bytes(ctrl["rx_bytes"].as_u64().unwrap_or(0)),
-        ctrl["tx_frames"].as_u64().unwrap_or(0),
-        ctrl["rx_frames"].as_u64().unwrap_or(0)
-    );
-    println!(
-        "    {:<18} {:<16} {:<16} {:<12} {:<12}",
-        "File (45718)",
-        format_bytes(file["tx_bytes"].as_u64().unwrap_or(0)),
-        format_bytes(file["rx_bytes"].as_u64().unwrap_or(0)),
-        "-",
-        "-"
-    );
-    println!(
-        "    {:<18} {:<16} {:<16} {:<12} {:<12}",
-        "Input (45719)",
-        format_bytes(input["tx_bytes"].as_u64().unwrap_or(0)),
-        format_bytes(input["rx_bytes"].as_u64().unwrap_or(0)),
-        input["tx_frames"].as_u64().unwrap_or(0),
-        input["rx_frames"].as_u64().unwrap_or(0)
-    );
-    println!(
-        "    {:<18} {:<16} {:<16} {:<12} {:<12}",
-        "Screen (45720)",
-        format_bytes(screen["tx_bytes"].as_u64().unwrap_or(0)),
-        format_bytes(screen["rx_bytes"].as_u64().unwrap_or(0)),
-        screen["tx_frames"].as_u64().unwrap_or(0),
-        screen["rx_frames"].as_u64().unwrap_or(0)
-    );
-
-    println!("\n  Protocol Message Telemetry:");
-    println!(
-        "    Ping Probes:        Sent {:<8} Recv {}",
-        msgs["pings_sent"].as_u64().unwrap_or(0),
-        msgs["pings_recv"].as_u64().unwrap_or(0)
-    );
-    println!(
-        "    Pong Replies:       Sent {:<8} Recv {}",
-        msgs["pongs_sent"].as_u64().unwrap_or(0),
-        msgs["pongs_recv"].as_u64().unwrap_or(0)
-    );
-    println!(
-        "    Notifications:      Sent {:<8} Recv {}",
-        msgs["notifies_sent"].as_u64().unwrap_or(0),
-        msgs["notifies_recv"].as_u64().unwrap_or(0)
-    );
-    println!(
-        "    Clipboard Sync:     Sent {:<8} Recv {}",
-        msgs["clips_sent"].as_u64().unwrap_or(0),
-        msgs["clips_recv"].as_u64().unwrap_or(0)
-    );
-    println!(
-        "    File Offers:        Sent {:<8} Recv {}",
-        msgs["file_offers_sent"].as_u64().unwrap_or(0),
-        msgs["file_offers_recv"].as_u64().unwrap_or(0)
-    );
-
-    let established = v["sessions_established"].as_u64().unwrap_or(0);
-    let closed = v["sessions_closed"].as_u64().unwrap_or(0);
-    let handshakes_failed = v["handshakes_failed"].as_u64().unwrap_or(0);
-    println!("\n  Session Lifecycle:");
-    println!("    Sessions Established: {established}");
-    println!("    Sessions Closed:      {closed}");
-    println!("    Handshakes Failed:    {handshakes_failed}");
-
-    Ok(())
 }
 
 pub(crate) fn print_status_summary(v: &serde_json::Value) {

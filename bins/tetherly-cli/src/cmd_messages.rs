@@ -2,10 +2,10 @@
 //! Peer text message send/history/clear/watch.
 
 use super::cmd_core::print_event;
-use super::util::{loopback_get, loopback_post, loopback_v1_events_connect, now_ms};
+use super::util::now_ms;
 use super::*;
 
-/// `tetherly-cli message` -- Message arm of the top-level dispatch.
+/// `tetherly message` -- Message arm of the top-level dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn message(
     action: Option<MessageCmd>,
@@ -188,7 +188,9 @@ pub(crate) async fn handle_message_send(
             "text": text,
         });
         let bytes = serde_json::to_vec(&payload)?;
-        let (code, resp) = loopback_post(ui_port, "/api/message/send-multi", &bytes)
+        // §161: v1 POST /messages with selector fields — the response is
+        // the MessageDispatchReport (same field names the printer reads).
+        let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/messages", &bytes)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -197,7 +199,7 @@ pub(crate) async fn handle_message_send(
                 )
             })?;
         if code != 200 {
-            bail!(
+            anyhow::bail!(
                 "failed to send targeted message (HTTP {code}): {}",
                 String::from_utf8_lossy(&resp)
             );
@@ -260,7 +262,8 @@ pub(crate) async fn handle_message_send(
         "text": text,
     });
     let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = loopback_post(ui_port, "/api/message/send", &bytes)
+    // §161: v1 POST /messages (MessageSendRequest/Report).
+    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/messages", &bytes)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -269,7 +272,7 @@ pub(crate) async fn handle_message_send(
             )
         })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "failed to send message (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -317,15 +320,18 @@ pub(crate) async fn handle_message_history(
     } else {
         format!("?{}", query_params.join("&"))
     };
-    let path = format!("/api/message/history{qs}");
-    let (code, resp) = loopback_get(ui_port, &path).await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    // §161: v1 GET /messages (MessageQuery → MessageHistory).
+    let path = format!("/api/v1/messages{qs}");
+    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
+            )
+        })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "failed to query message history (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -388,20 +394,26 @@ pub(crate) async fn handle_message_clear(
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let payload = serde_json::json!({
-        "peer": peer,
-    });
-    let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = loopback_post(ui_port, "/api/message/clear", &bytes)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+    // §161: v1 DELETE /messages?peer= (MessageClearReport; the peer moves
+    // to the query — DELETE has no body, so the legacy JSON envelope folds).
+    let (code, resp) = tetherly_node::loopback_delete(
+        ui_port,
+        &format!(
+            "/api/v1/messages{}",
+            peer.as_deref()
+                .map(|p| format!("?peer={p}"))
+                .unwrap_or_default()
+        ),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+             start one with `tetherly --data-dir <dir> run` first"
+        )
+    })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "failed to clear messages (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -424,12 +436,14 @@ pub(crate) async fn handle_message_watch(
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let mut sse = loopback_v1_events_connect(ui_port).await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-             start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
+    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
     if !json {
         let filter_info = match &peer {
             Some(p) => format!(" (filter peer: {p})"),

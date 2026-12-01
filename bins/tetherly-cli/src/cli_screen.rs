@@ -350,12 +350,12 @@ pub(crate) enum ScreenCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Capture a live screen snapshot as standard BMP image or raw data (v2.17 / ADR-103).
+    /// Extract a live static snapshot of the screen stream and optionally save as a standard Top-Down BMP image (v2.17 / ADR-103).
     Snapshot {
-        /// Optional output file path for the captured snapshot (e.g. screenshot.bmp).
+        /// Optional destination path on the host node filesystem to save the BMP image (e.g. ./snapshot.bmp).
         #[arg(long)]
         out: Option<String>,
-        /// Snapshot format: 'bmp' (standard 32-bit Windows DIB) or 'raw' (default: bmp).
+        /// Snapshot format: "bmp" (default) or "raw".
         #[arg(long, default_value = "bmp")]
         format: String,
         /// Output raw JSON instead of formatted text.
@@ -614,7 +614,7 @@ pub(crate) enum ScreenCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Screen Streaming Tile Presentation Transaction & Anti-Tearing Pipeline (v2.35 / ADR-121).
+    /// Screen Streaming Tile-Level Atomic Presentation Transaction, Double-Buffered Front-Swap & Anti-Tearing Pipeline (v2.35 / ADR-121).
     TilePresent {
         #[command(subcommand)]
         action: Option<ScreenTilePresentSubCmd>,
@@ -625,7 +625,7 @@ pub(crate) enum ScreenCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Manage tile presentation transaction and double-buffered swapping (alias for screen tile present) (v2.35 / ADR-121).
+    /// Manage tile-level atomic presentation transaction & anti-tearing pipeline (alias for screen tile present) (v2.35 / ADR-121).
     Present {
         #[command(subcommand)]
         action: Option<ScreenTilePresentSubCmd>,
@@ -816,7 +816,7 @@ pub(crate) enum ScreenTileSubCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Manage tile presentation transaction and double-buffered swapping (v2.35 / ADR-121).
+    /// Manage tile presentation transaction and anti-tearing v-sync pipeline (v2.35 / ADR-121).
     Present {
         #[command(subcommand)]
         action: Option<ScreenTilePresentSubCmd>,
@@ -2105,17 +2105,17 @@ pub(crate) enum ScreenRecordingSubCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Extract a single frame from a recorded TREC container and export as BMP (v2.17 / ADR-103).
+    /// Seek and extract a single frame from a recorded TREC container as a standard Top-Down BMP image (v2.17 / ADR-103).
     Snapshot {
-        /// Path to the .trec container file.
+        /// Path to the recorded .trec container file.
         path: String,
-        /// Target frame sequence number to extract.
+        /// Frame sequence number to extract (e.g. 0, 1, 10). If omitted, extracts by pts or first frame.
         #[arg(long)]
         frame: Option<u64>,
-        /// Target presentation timestamp (PTS in microseconds) to extract.
+        /// Microsecond PTS timestamp to seek to (e.g. 1000000 for 1s).
         #[arg(long)]
         pts: Option<u64>,
-        /// Output file path for the extracted frame (e.g. frame.bmp).
+        /// Optional destination path on the host node filesystem to save the BMP image (e.g. ./frame.bmp).
         #[arg(long)]
         out: Option<String>,
         /// Output raw JSON instead of formatted text.

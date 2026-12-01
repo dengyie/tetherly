@@ -63,6 +63,15 @@ pub struct TrayFold {
     advertise: Option<bool>,
     /// `input.peer` (device id) while remote.
     peer: Option<String>,
+    /// `input.role` (`controller` / `target` / `session_controller` / `session_target`).
+    #[serde(default)]
+    role: Option<String>,
+    /// `input.cursor_here` (`true` on target while driven by controller).
+    #[serde(default)]
+    cursor_here: Option<bool>,
+    /// Device ID -> friendly name map folded from `snapshot` / `device.updated`.
+    #[serde(skip)]
+    device_names: std::collections::HashMap<String, String>,
 }
 
 impl TrayFold {
@@ -77,12 +86,29 @@ impl TrayFold {
                         self.advertise = Some(g.advertise);
                     }
                     self.peer = v.input.peer;
+                    self.role = v.input.role;
+                    self.cursor_here = v.input.cursor_here;
+                    for d in v.devices {
+                        self.device_names.insert(d.id, d.name);
+                    }
                 }
             }
             "input.changed" => {
                 if let Ok(v) = serde_json::from_value::<InputSlice>(data.clone()) {
                     self.seat = Some(v.seat);
                     self.peer = v.peer;
+                    self.role = v.role;
+                    self.cursor_here = v.cursor_here;
+                }
+            }
+            "device.updated" => {
+                if let Ok(d) = serde_json::from_value::<DeviceSlice>(data.clone()) {
+                    self.device_names.insert(d.id, d.name);
+                }
+            }
+            "device.removed" => {
+                if let Some(id) = data.get("id").and_then(|v| v.as_str()) {
+                    self.device_names.remove(id);
                 }
             }
             "settings.changed" => {
@@ -113,11 +139,50 @@ impl TrayFold {
     pub fn peer(&self) -> Option<&str> {
         self.peer.as_deref()
     }
+
+    /// Friendly peer name if known in the folded device map, else raw peer ID.
+    pub fn peer_display(&self) -> Option<&str> {
+        let id = self.peer.as_deref()?;
+        Some(self.device_names.get(id).map(String::as_str).unwrap_or(id))
+    }
+
+    fn is_target_driven(&self) -> bool {
+        self.cursor_here == Some(true)
+            && matches!(self.role.as_deref(), Some("target" | "session_target"))
+    }
+
+    /// Role-aware menu status line (distinguishes controller roaming to peer
+    /// vs target desktop currently driven by peer).
+    pub fn status_line(&self, link_up: bool) -> String {
+        let state = self.state(link_up);
+        let peer_name = self.peer_display();
+        match (state, peer_name) {
+            (TrayState::Local, _) => "键鼠在本机".to_string(),
+            (TrayState::Remote, Some(p)) if self.is_target_driven() => format!("由 {p} 控制本机"),
+            (TrayState::Remote, Some(p)) => format!("键鼠在 {p}"),
+            (TrayState::Remote, None) => "键鼠被远端接管".to_string(),
+            (TrayState::Paused, _) => "共享已暂停".to_string(),
+            (TrayState::Offline, _) => "daemon 未连接".to_string(),
+        }
+    }
+
+    /// Role-aware tray hover tooltip.
+    pub fn tooltip_line(&self, link_up: bool) -> String {
+        let state = self.state(link_up);
+        if state == TrayState::Remote && self.is_target_driven() {
+            if let Some(p) = self.peer_display() {
+                return format!("Tetherly · 由 {p} 控制本机");
+            }
+        }
+        state.tooltip(self.peer_display())
+    }
 }
 
 #[derive(Deserialize)]
 struct SnapshotSlice {
     input: InputSlice,
+    #[serde(default)]
+    devices: Vec<DeviceSlice>,
     /// The v1 `Snapshot` is `{system, devices, pairing, input}` — it carries
     /// no settings section, so this is absent on the real wire and only
     /// present on richer mock payloads. Requiring it made the whole snapshot
@@ -125,6 +190,12 @@ struct SnapshotSlice {
     /// `input.changed`.
     #[serde(default)]
     general: Option<GeneralSlice>,
+}
+
+#[derive(Deserialize)]
+struct DeviceSlice {
+    id: String,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -141,6 +212,10 @@ struct SettingsSlice {
 struct InputSlice {
     seat: String,
     peer: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    cursor_here: Option<bool>,
 }
 
 /// The status-tint colors per tray state, as (r, g, b): green = all good on
@@ -447,6 +522,37 @@ mod tests {
         assert_eq!(TrayState::Remote.tooltip(None), "Tetherly · 键鼠被远端接管");
         assert_eq!(TrayState::Paused.tooltip(None), "Tetherly · 共享已暂停");
         assert_eq!(TrayState::Offline.tooltip(None), "Tetherly · daemon 未连接");
+    }
+
+    #[test]
+    fn target_driven_fold_distinguishes_controller_and_resolves_device_name() {
+        let mut f = TrayFold::default();
+        f.apply(
+            "snapshot",
+            &json!({
+                "devices": [{"id": "tdev_desk", "name": "home-win"}],
+                "input": {
+                    "seat": "remote",
+                    "peer": "tdev_desk",
+                    "role": "target",
+                    "cursor_here": true
+                }
+            }),
+        );
+        assert_eq!(f.status_line(true), "由 home-win 控制本机");
+        assert_eq!(f.tooltip_line(true), "Tetherly · 由 home-win 控制本机");
+
+        f.apply(
+            "input.changed",
+            &json!({
+                "seat": "remote",
+                "peer": "tdev_desk",
+                "role": "controller",
+                "cursor_here": false
+            }),
+        );
+        assert_eq!(f.status_line(true), "键鼠在 home-win");
+        assert_eq!(f.tooltip_line(true), "Tetherly · 键鼠在 home-win");
     }
 
     #[test]

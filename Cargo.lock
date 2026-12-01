@@ -5086,6 +5086,7 @@ dependencies = [
  "clap",
  "libc",
  "serde_json",
+ "tetherly-api",
  "tetherly-core",
  "tetherly-crypto",
  "tetherly-loopback",

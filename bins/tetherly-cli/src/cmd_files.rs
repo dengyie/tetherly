@@ -2,16 +2,13 @@
 //! File send/transfer/offer/accept flows plus storage and inbox/outbox.
 
 use super::cmd_core::print_event;
-use super::util::{
-    format_bytes, format_speed, format_timestamp_ago, loopback_get, loopback_post,
-    loopback_v1_events_connect, now_ms, now_secs, url_encode,
-};
+use super::util::{format_bytes, format_speed, format_timestamp_ago, now_ms, now_secs, url_encode};
 use super::*;
 
-/// `tetherly-cli send` -- Send arm of the top-level dispatch.
+/// `tetherly send` -- Send arm of the top-level dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send(
-    paths: Vec<std::path::PathBuf>,
+    paths: Vec<PathBuf>,
     name: Option<String>,
     peer: Option<String>,
     tag: Option<String>,
@@ -23,7 +20,7 @@ pub(crate) async fn send(
     ui_port: u16,
 ) -> Result<()> {
     if paths.is_empty() {
-        bail!("no file paths provided");
+        anyhow::bail!("no file paths provided");
     }
     let is_multi = all || tag.is_some() || group.is_some() || device_type.is_some();
     if is_multi {
@@ -37,20 +34,22 @@ pub(crate) async fn send(
                 "peer": peer,
                 "tag": tag,
                 "group": group,
-                "type": device_type,
+                "device_type": device_type,
                 "all": all,
             });
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = loopback_post(ui_port, "/api/file/send-multi", &bytes)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            // §162b: v1 transfers resource — the multi (selector) send.
+            let (code, resp) =
+                tetherly_node::loopback_post(ui_port, "/api/v1/transfers/multi", &bytes)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                          start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                        )
+                    })?;
             if code != 200 {
-                bail!(
+                anyhow::bail!(
                     "node refused targeted file send (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
@@ -126,16 +125,29 @@ pub(crate) async fn send(
             "peer": peer,
         });
         let bytes = serde_json::to_vec(&payload)?;
-        let (code, resp) = loopback_post(ui_port, "/api/file/send", &bytes)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                     start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+        // The daemon hashes the whole file before answering POST /transfers
+        // (the transfer id is content-addressed) — the default 30s budget
+        // fails large sends on loaded machines while the transfer actually
+        // completes: a false failure. Give the hash a wide deadline.
+        const FILE_SEND_CONNECT: std::time::Duration = std::time::Duration::from_secs(5);
+        const FILE_SEND_REQUEST: std::time::Duration = std::time::Duration::from_secs(300);
+        // §162b: v1 transfers resource — the single-peer send.
+        let (code, resp) = tetherly_node::loopback_post_with_deadlines(
+            ui_port,
+            "/api/v1/transfers",
+            &bytes,
+            FILE_SEND_CONNECT,
+            FILE_SEND_REQUEST,
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
         if code != 200 {
-            bail!(
+            anyhow::bail!(
                 "node refused file send (HTTP {code}): {}",
                 String::from_utf8_lossy(&resp)
             );
@@ -156,7 +168,10 @@ pub(crate) async fn send(
             println!("watching transfer progress for [{transfer_id}]...");
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                let (status_code, state_resp) = loopback_get(ui_port, "/api/state").await?;
+                // §148: v1 transfers resource — same `transfers` array and
+                // field names the watch loop reads.
+                let (status_code, state_resp) =
+                    tetherly_node::loopback_get(ui_port, "/api/v1/transfers").await?;
                 if status_code != 200 {
                     continue;
                 }
@@ -205,14 +220,14 @@ pub(crate) async fn send(
                             .get("error")
                             .and_then(|e| e.as_str())
                             .unwrap_or("transfer failed");
-                        bail!("\n✗ Transfer failed: {err_msg}");
+                        anyhow::bail!("\n✗ Transfer failed: {err_msg}");
                     }
                 }
             }
         }
     } else {
         if name.is_some() {
-            bail!("--name cannot be specified when sending multiple files in batch");
+            anyhow::bail!("--name cannot be specified when sending multiple files in batch");
         }
         let path_strs: Vec<String> = paths
             .iter()
@@ -223,7 +238,8 @@ pub(crate) async fn send(
             "peer": peer,
         });
         let bytes = serde_json::to_vec(&payload)?;
-        let (code, resp) = loopback_post(ui_port, "/api/file/send-batch", &bytes)
+        // §162b: v1 transfers resource — the batch (one peer, many files).
+        let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/transfers/batch", &bytes)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -232,7 +248,7 @@ pub(crate) async fn send(
                 )
             })?;
         if code != 200 {
-            bail!(
+            anyhow::bail!(
                 "node refused batch file send (HTTP {code}): {}",
                 String::from_utf8_lossy(&resp)
             );
@@ -241,42 +257,35 @@ pub(crate) async fn send(
             println!("{}", String::from_utf8_lossy(&resp));
             return Ok(());
         }
-        let rep: serde_json::Value =
+        let rep: tetherly_api::FileBatchReport =
             serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-        let batch_id = rep["batch_id"].as_str().unwrap_or("?");
-        let target = rep["peer_alias"]
-            .as_str()
-            .or_else(|| rep["peer"].as_str())
-            .unwrap_or("?");
-        let succ = rep["successful_files"].as_u64().unwrap_or(0);
-        let total_f = rep["total_files"].as_u64().unwrap_or(0);
-        let failed_f = rep["failed_files"].as_u64().unwrap_or(0);
-        let total_bytes = rep["total_bytes"].as_u64().unwrap_or(0);
+        let target = rep.peer_alias.as_deref().unwrap_or(&rep.peer);
         println!(
-            "Batch [{batch_id}] to {target}: {succ}/{total_f} succeeded, {failed_f} failed ({} total)",
-            format_bytes(total_bytes)
+            "Batch [{}] to {}: {}/{} succeeded, {} failed ({} total)",
+            rep.batch_id,
+            target,
+            rep.successful_files,
+            rep.total_files,
+            rep.failed_files,
+            format_bytes(rep.total_bytes)
         );
-        if let Some(items) = rep["items"].as_array() {
-            for item in items {
-                let iname = item["name"].as_str().unwrap_or("?");
-                let isize = item["size"].as_u64().unwrap_or(0);
-                let status = item["status"].as_str().unwrap_or("?");
-                if status == "sent" || status == "queued" {
-                    let tid = item["transfer_id"].as_str().unwrap_or("?");
-                    println!("  ✓ {} ({}) -> [{tid}]", iname, format_bytes(isize));
-                } else {
-                    let err = item["error"].as_str().unwrap_or("unknown error");
-                    println!("  ✗ {iname} -> failed: {err}");
-                }
+        for item in rep.items {
+            if item.status == "sent" || item.status == "queued" {
+                let tid = item.transfer_id.as_deref().unwrap_or("?");
+                println!("  ✓ {} ({}) -> [{tid}]", item.name, format_bytes(item.size));
+            } else {
+                let err = item.error.as_deref().unwrap_or("unknown error");
+                println!("  ✗ {} -> failed: {err}", item.name);
             }
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli resume` -- Resume arm of the top-level dispatch.
+/// `tetherly resume` -- Resume arm of the top-level dispatch.
 pub(crate) async fn resume(json: bool, ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_get(ui_port, "/api/file/resume")
+    // §162b: v1 resume-markers resource.
+    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/resume")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -285,7 +294,7 @@ pub(crate) async fn resume(json: bool, ui_port: u16) -> Result<()> {
             )
         })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "node returned HTTP {code} querying resume markers: {}",
             String::from_utf8_lossy(&resp)
         );
@@ -294,73 +303,57 @@ pub(crate) async fn resume(json: bool, ui_port: u16) -> Result<()> {
         println!("{}", String::from_utf8_lossy(&resp));
         return Ok(());
     }
-    let rep: serde_json::Value =
+    let rep: tetherly_api::ResumeMarkers =
         serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-    let markers = rep["markers"].as_array();
-    let count = rep["count"].as_u64().unwrap_or(0);
-    let total_part = rep["total_partial_bytes"].as_u64().unwrap_or(0);
-    if count == 0 || markers.map(|m| m.is_empty()).unwrap_or(true) {
+    if rep.markers.is_empty() {
         println!("No resumable transfer markers found in inbox.");
         return Ok(());
     }
     println!(
         "Found {} resumable marker(s) ({} total partial data):",
-        count,
-        format_bytes(total_part)
+        rep.count,
+        format_bytes(rep.total_partial_bytes)
     );
     println!(
         "{:<20} {:<24} {:<22} {:<10} {:<10} {:<10}",
         "TRANSFER ID", "SOURCE", "OFFSET / TOTAL", "PROGRESS", "ALIGNED", ".PART FILE"
     );
-    if let Some(list) = markers {
-        for m in list {
-            let tid = m["transfer_id"].as_str().unwrap_or("?");
-            let src = m["source_alias"]
-                .as_str()
-                .or_else(|| m["source"].as_str())
-                .unwrap_or("?");
-            let off = m["offset_bytes"].as_u64().unwrap_or(0);
-            let tot = m["total_bytes"].as_u64().unwrap_or(0);
-            let pct = m["progress_percent"].as_f64().unwrap_or(0.0);
-            let aligned = if m["chunk_aligned"].as_bool().unwrap_or(false) {
-                "yes"
-            } else {
-                "no"
-            };
-            let part_exists = m["part_file_exists"].as_bool().unwrap_or(false);
-            let part_bytes = m["part_file_bytes"].as_u64().unwrap_or(0);
-            let part = if part_exists {
-                format!("yes ({})", format_bytes(part_bytes))
-            } else {
-                "no".to_string()
-            };
-            println!(
-                "{:<20} {:<24} {:<22} {:<10} {:<10} {:<10}",
-                tid,
-                src,
-                format!("{} / {}", format_bytes(off), format_bytes(tot)),
-                format!("{:.1}%", pct),
-                aligned,
-                part
-            );
-        }
+    for m in rep.markers {
+        let src = m.source_alias.as_deref().unwrap_or(&m.source);
+        let off_tot = format!(
+            "{} / {}",
+            format_bytes(m.offset_bytes),
+            format_bytes(m.total_bytes)
+        );
+        let prog = format!("{:.1}%", m.progress_percent);
+        let align = if m.chunk_aligned { "yes" } else { "no" };
+        let part = if m.part_file_exists {
+            format!("yes ({})", format_bytes(m.part_file_bytes))
+        } else {
+            "no".to_string()
+        };
+        println!(
+            "{:<20} {:<24} {:<22} {:<10} {:<10} {:<10}",
+            m.transfer_id, src, off_tot, prog, align, part
+        );
     }
     Ok(())
 }
 
-/// `tetherly-cli cancel` -- Cancel arm of the top-level dispatch.
+/// `tetherly cancel` -- Cancel arm of the top-level dispatch.
 pub(crate) async fn cancel(id: String, ui_port: u16) -> Result<()> {
-    let body = serde_json::to_vec(&serde_json::json!({ "id": id }))?;
-    let (code, resp) = loopback_post(ui_port, "/api/file/cancel", &body)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    // §162a: v1 transfers resource — cancel is a POST action on the item.
+    let (code, resp) =
+        tetherly_node::loopback_post(ui_port, &format!("/api/v1/transfers/{id}/cancel"), b"")
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+                )
+            })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "cancel failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -369,7 +362,7 @@ pub(crate) async fn cancel(id: String, ui_port: u16) -> Result<()> {
     Ok(())
 }
 
-/// `tetherly-cli transfers` -- Transfers arm of the top-level dispatch.
+/// `tetherly transfers` -- Transfers arm of the top-level dispatch.
 pub(crate) async fn transfers(
     id: Option<String>,
     active: bool,
@@ -382,9 +375,28 @@ pub(crate) async fn transfers(
     Ok(())
 }
 
-/// `tetherly-cli clear transfers` -- ClearTransfers arm of the top-level dispatch.
+/// `tetherly clear transfers` -- ClearTransfers arm of the top-level dispatch.
 pub(crate) async fn clear_transfers(ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_post(ui_port, "/api/file/clear", b"{}")
+    // §162a: v1 transfers resource — DELETE drops the terminal entries. The
+    // cleared count is the terminal_count read just before the delete (the
+    // v1 response is the updated resource, not a count report).
+    let (pre_code, pre_resp) = tetherly_node::loopback_get(ui_port, "/api/v1/transfers")
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
+    let cleared = if pre_code == 200 {
+        serde_json::from_slice::<serde_json::Value>(&pre_resp)
+            .ok()
+            .and_then(|v| v.get("terminal_count").and_then(|c| c.as_u64()))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let (code, resp) = tetherly_node::loopback_delete(ui_port, "/api/v1/transfers")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -393,19 +405,16 @@ pub(crate) async fn clear_transfers(ui_port: u16) -> Result<()> {
             )
         })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "clear failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
     }
-    let v: serde_json::Value =
-        serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
-    let cleared = v.get("cleared").and_then(|c| c.as_u64()).unwrap_or(0);
     println!("cleared {cleared} finished transfer(s) from history");
     Ok(())
 }
 
-/// `tetherly-cli offers` -- Offers arm of the top-level dispatch.
+/// `tetherly offers` -- Offers arm of the top-level dispatch.
 pub(crate) async fn offers(
     peer: Option<String>,
     id: Option<String>,
@@ -416,7 +425,7 @@ pub(crate) async fn offers(
     Ok(())
 }
 
-/// `tetherly-cli accept` -- Accept arm of the top-level dispatch.
+/// `tetherly accept` -- Accept arm of the top-level dispatch.
 pub(crate) async fn accept(
     id: Option<String>,
     all: bool,
@@ -428,7 +437,7 @@ pub(crate) async fn accept(
     Ok(())
 }
 
-/// `tetherly-cli reject` -- Reject arm of the top-level dispatch.
+/// `tetherly reject` -- Reject arm of the top-level dispatch.
 pub(crate) async fn reject(
     id: Option<String>,
     all: bool,
@@ -440,7 +449,7 @@ pub(crate) async fn reject(
     Ok(())
 }
 
-/// `tetherly-cli auto accept` -- AutoAccept arm of the top-level dispatch.
+/// `tetherly auto accept` -- AutoAccept arm of the top-level dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn auto_accept(
     enable: bool,
@@ -468,59 +477,12 @@ pub(crate) async fn auto_accept(
     Ok(())
 }
 
-/// `tetherly-cli storage` -- Storage arm of the top-level dispatch.
+/// `tetherly storage` -- Storage arm of the top-level dispatch.
 pub(crate) async fn storage(action: StorageCmd) -> Result<()> {
     match action {
         StorageCmd::Status { json, ui_port } => {
-            let (code, resp) = loopback_get(ui_port, "/api/storage").await.map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                             start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
-            if code != 200 {
-                anyhow::bail!(
-                    "storage status query failed (HTTP {code}): {}",
-                    String::from_utf8_lossy(&resp)
-                );
-            }
-            if json {
-                println!("{}", String::from_utf8_lossy(&resp));
-            } else {
-                let v: serde_json::Value = serde_json::from_slice(&resp)
-                    .map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-                let data_dir = v["data_dir"].as_str().unwrap_or("-");
-                let inbox_dir = v["inbox_dir"].as_str().unwrap_or("-");
-                let inbox_total_bytes = v["inbox_total_bytes"].as_u64().unwrap_or(0);
-                let inbox_file_count = v["inbox_file_count"].as_u64().unwrap_or(0);
-                let partial_bytes = v["partial_bytes"].as_u64().unwrap_or(0);
-                let partial_count = v["partial_count"].as_u64().unwrap_or(0);
-                let orphaned_partial_count = v["orphaned_partial_count"].as_u64().unwrap_or(0);
-                let orphaned_partial_bytes = v["orphaned_partial_bytes"].as_u64().unwrap_or(0);
-                let meta_bytes = v["meta_bytes"].as_u64().unwrap_or(0);
-
-                println!("Node Storage Status:");
-                println!("  Data Directory:    {data_dir}");
-                println!("  Inbox Directory:   {inbox_dir}");
-                println!(
-                    "  Inbox Files:       {inbox_file_count} ({})",
-                    format_bytes(inbox_total_bytes)
-                );
-                println!(
-                    "  Partial In-flight: {partial_count} ({})",
-                    format_bytes(partial_bytes)
-                );
-                println!(
-                    "  Orphaned Partials: {orphaned_partial_count} ({})",
-                    format_bytes(orphaned_partial_bytes)
-                );
-                println!("  Metadata Storage:  {}", format_bytes(meta_bytes));
-            }
-        }
-        StorageCmd::Clean { all, ui_port } => {
-            let payload = serde_json::json!({ "orphaned_only": !all });
-            let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = loopback_post(ui_port, "/api/storage/clean", &bytes)
+            // §162b: v1 storage resource.
+            let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/storage")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -530,28 +492,67 @@ pub(crate) async fn storage(action: StorageCmd) -> Result<()> {
                 })?;
             if code != 200 {
                 anyhow::bail!(
+                    "storage status query failed (HTTP {code}): {}",
+                    String::from_utf8_lossy(&resp)
+                );
+            }
+            if json {
+                println!("{}", String::from_utf8_lossy(&resp));
+            } else {
+                let rep: tetherly_api::Storage = serde_json::from_slice(&resp)?;
+                println!("Node Storage Status:");
+                println!("  Data Directory:    {}", rep.data_dir);
+                println!("  Inbox Directory:   {}", rep.inbox_dir);
+                println!(
+                    "  Inbox Files:       {} ({})",
+                    rep.inbox_file_count,
+                    format_bytes(rep.inbox_total_bytes)
+                );
+                println!(
+                    "  Partial In-flight: {} ({})",
+                    rep.partial_count,
+                    format_bytes(rep.partial_bytes)
+                );
+                println!(
+                    "  Orphaned Partials: {} ({})",
+                    rep.orphaned_partial_count,
+                    format_bytes(rep.orphaned_partial_bytes)
+                );
+                println!("  Metadata Storage:  {}", format_bytes(rep.meta_bytes));
+            }
+        }
+        StorageCmd::Clean { all, ui_port } => {
+            let payload = serde_json::json!({ "orphaned_only": !all });
+            let bytes = serde_json::to_vec(&payload)?;
+            // §162b: v1 storage resource — the clean action.
+            let (code, resp) =
+                tetherly_node::loopback_post(ui_port, "/api/v1/storage/clean", &bytes)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                                     start one with `tetherly --data-dir <dir> run` first"
+                        )
+                    })?;
+            if code != 200 {
+                anyhow::bail!(
                     "storage clean failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
             }
-            let v: serde_json::Value = serde_json::from_slice(&resp)
-                .map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-            let freed_bytes = v["freed_bytes"].as_u64().unwrap_or(0);
-            let deleted_files = v["deleted_files_count"].as_u64().unwrap_or(0);
-            let cleared_resumes = v["cleared_resume_entries"].as_u64().unwrap_or(0);
-
+            let rep: tetherly_api::StorageCleanReport = serde_json::from_slice(&resp)?;
             println!("Storage cleanup complete:");
-            println!("  Freed Space:     {}", format_bytes(freed_bytes));
-            println!("  Deleted Files:   {deleted_files}");
-            if cleared_resumes > 0 {
-                println!("  Cleared Resumes: {cleared_resumes}");
+            println!("  Freed Space:     {}", format_bytes(rep.freed_bytes));
+            println!("  Deleted Files:   {}", rep.deleted_files_count);
+            if rep.cleared_resume_entries > 0 {
+                println!("  Cleared Resumes: {}", rep.cleared_resume_entries);
             }
         }
     }
     Ok(())
 }
 
-/// `tetherly-cli inbox` -- Inbox arm of the top-level dispatch.
+/// `tetherly inbox` -- Inbox arm of the top-level dispatch.
 pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
     match action {
         InboxCmd::List {
@@ -560,10 +561,12 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
             json,
             ui_port,
         } => {
-            let mut path = "/api/file/inbox".to_string();
+            // §162a: v1 inbox resource — search/limit are served by the same
+            // query params the legacy list took (server-side, same semantics).
+            let mut path = "/api/v1/inbox".to_string();
             let mut query_params = Vec::new();
             if let Some(s) = search {
-                query_params.push(format!("search={s}"));
+                query_params.push(format!("search={}", url_encode(&s)));
             }
             if let Some(l) = limit {
                 query_params.push(format!("limit={l}"));
@@ -572,14 +575,16 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
                 path.push('?');
                 path.push_str(&query_params.join("&"));
             }
-            let (code, resp) = loopback_get(ui_port, &path).await.map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                             start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                                 start one with `tetherly --data-dir <dir> run` first"
+                    )
+                })?;
             if code != 200 {
-                bail!(
+                anyhow::bail!(
                     "inbox list query failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
@@ -587,42 +592,32 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
             if json {
                 println!("{}", String::from_utf8_lossy(&resp));
             } else {
-                let v: serde_json::Value = serde_json::from_slice(&resp)
-                    .map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-                let count = v["count"].as_u64().unwrap_or(0);
-                let total_bytes = v["total_bytes"].as_u64().unwrap_or(0);
-                let empty_vec = Vec::new();
-                let files = v["files"].as_array().unwrap_or(&empty_vec);
-
-                if files.is_empty() {
+                let rep: tetherly_api::Inbox = serde_json::from_slice(&resp)?;
+                if rep.files.is_empty() {
                     println!("Inbox is empty (0 files).");
                 } else {
                     println!(
                         "Inbox Files ({}, total {}):",
-                        count,
-                        format_bytes(total_bytes)
+                        rep.count,
+                        format_bytes(rep.total_bytes)
                     );
                     println!(
                         "{:<32} {:<12} {:<16} {:<6}",
                         "NAME", "SIZE", "MODIFIED", "SAFE"
                     );
                     println!("{:-<70}", "");
-                    for f in files {
-                        let name = f["name"].as_str().unwrap_or("-");
-                        let size = f["size"].as_u64().unwrap_or(0);
-                        let mod_secs = f["modified_at_secs"].as_u64().unwrap_or(0);
-                        let is_safe = f["is_safe"].as_bool().unwrap_or(false);
-                        let mod_str = format_timestamp_ago(mod_secs, now_secs());
-                        let safe_str = if is_safe { "yes" } else { "no" };
-                        let name_display = if name.len() > 30 {
-                            format!("{}...", &name[..27])
+                    for f in &rep.files {
+                        let mod_str = format_timestamp_ago(f.modified_at_secs, now_secs());
+                        let safe_str = if f.is_safe { "yes" } else { "no" };
+                        let name_display = if f.name.len() > 30 {
+                            format!("{}...", &f.name[..27])
                         } else {
-                            name.to_string()
+                            f.name.clone()
                         };
                         println!(
                             "{:<32} {:<12} {:<16} {:<6}",
                             name_display,
-                            format_bytes(size),
+                            format_bytes(f.size),
                             mod_str,
                             safe_str,
                         );
@@ -635,9 +630,11 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
             json,
             ui_port,
         } => {
-            let payload = serde_json::json!({ "name": name });
-            let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = loopback_post(ui_port, "/api/file/inbox/delete", &bytes)
+            // §162a: v1 inbox resource — DELETE /api/v1/inbox/{name} returns
+            // the updated resource; the freed size is the file's size read
+            // just before the delete.
+            let encoded = url_encode(&name);
+            let (pre_code, pre_resp) = tetherly_node::loopback_get(ui_port, "/api/v1/inbox")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -645,8 +642,30 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
                                  start one with `tetherly --data-dir <dir> run` first"
                     )
                 })?;
+            let mut freed_bytes = 0u64;
+            if pre_code == 200 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&pre_resp) {
+                    if let Some(files) = v.get("files").and_then(|f| f.as_array()) {
+                        freed_bytes = files
+                            .iter()
+                            .find(|f| f.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+                            .and_then(|f| f.get("size"))
+                            .and_then(|s| s.as_u64())
+                            .unwrap_or(0);
+                    }
+                }
+            }
+            let (code, resp) =
+                tetherly_node::loopback_delete(ui_port, &format!("/api/v1/inbox/{encoded}"))
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                                     start one with `tetherly --data-dir <dir> run` first"
+                        )
+                    })?;
             if code != 200 {
-                bail!(
+                anyhow::bail!(
                     "inbox delete failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
@@ -654,13 +673,8 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
             if json {
                 println!("{}", String::from_utf8_lossy(&resp));
             } else {
-                let v: serde_json::Value = serde_json::from_slice(&resp)
-                    .map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-                let deleted_name = v["name"].as_str().unwrap_or(&name);
-                let freed_bytes = v["freed_bytes"].as_u64().unwrap_or(0);
                 println!(
-                    "Deleted inbox file '{}' (freed {}).",
-                    deleted_name,
+                    "Deleted inbox file '{name}' (freed {}).",
                     format_bytes(freed_bytes)
                 );
             }
@@ -680,33 +694,62 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
                     return Ok(());
                 }
             }
-            let payload = serde_json::json!({ "before_secs": before_secs });
-            let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = loopback_post(ui_port, "/api/file/inbox/clear", &bytes)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                                 start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+            // §162a: v1 inbox resource — DELETE /api/v1/inbox?before=<secs>
+            // carries the legacy cutoff. The deleted count / freed size are
+            // the deltas between the snapshots taken before and after.
+            let snapshot = || async {
+                tetherly_node::loopback_get(ui_port, "/api/v1/inbox")
+                    .await
+                    .ok()
+                    .filter(|(c, _)| *c == 200)
+                    .and_then(|(_, r)| serde_json::from_slice::<serde_json::Value>(&r).ok())
+            };
+            let before_snap = snapshot().await;
+            let mut query = String::new();
+            if let Some(secs) = before_secs {
+                query = format!("?before={secs}");
+            }
+            let (code, resp) =
+                tetherly_node::loopback_delete(ui_port, &format!("/api/v1/inbox{query}"))
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                                     start one with `tetherly --data-dir <dir> run` first"
+                        )
+                    })?;
             if code != 200 {
-                bail!(
+                anyhow::bail!(
                     "inbox clear failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
             }
+            let after_snap = snapshot().await;
+            let counts = |v: Option<serde_json::Value>| -> (u64, u64) {
+                match v {
+                    Some(x) => (
+                        x.get("count").and_then(|c| c.as_u64()).unwrap_or(0),
+                        x.get("total_bytes").and_then(|c| c.as_u64()).unwrap_or(0),
+                    ),
+                    None => (0, 0),
+                }
+            };
+            let (pre_count, pre_bytes) = counts(before_snap);
+            let (post_count, post_bytes) = counts(after_snap);
+            let deleted = pre_count.saturating_sub(post_count);
+            let freed = pre_bytes.saturating_sub(post_bytes);
             if json {
-                println!("{}", String::from_utf8_lossy(&resp));
-            } else {
-                let v: serde_json::Value = serde_json::from_slice(&resp)
-                    .map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-                let deleted_count = v["deleted_count"].as_u64().unwrap_or(0);
-                let freed_bytes = v["freed_bytes"].as_u64().unwrap_or(0);
                 println!(
-                    "Inbox cleared: deleted {} files (freed {}).",
-                    deleted_count,
-                    format_bytes(freed_bytes)
+                    "{}",
+                    serde_json::json!({
+                        "deleted_count": deleted,
+                        "freed_bytes": freed,
+                    })
+                );
+            } else {
+                println!(
+                    "Inbox cleared: deleted {deleted} files (freed {}).",
+                    format_bytes(freed)
                 );
             }
         }
@@ -715,16 +758,19 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
             dest,
             ui_port,
         } => {
+            // §162b: v1 inbox resource — raw bytes at /inbox/{name}/content.
             let encoded_name = url_encode(&name);
-            let path = format!("/api/file/inbox/download?name={encoded_name}");
-            let (code, resp) = loopback_get(ui_port, &path).await.map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                             start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            let path = format!("/api/v1/inbox/{encoded_name}/content");
+            let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                                     start one with `tetherly --data-dir <dir> run` first"
+                    )
+                })?;
             if code != 200 {
-                bail!(
+                anyhow::bail!(
                     "inbox get failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
@@ -757,9 +803,15 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
             json,
             ui_port,
         } => {
-            let payload = serde_json::json!({ "name": name });
-            let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = loopback_post(ui_port, "/api/file/inbox/open", &bytes)
+            // §162a: v1 inbox resource — POST /api/v1/inbox reveals the
+            // directory (name omitted); POST /api/v1/inbox/{name}/open now
+            // answers the open report (name + on-disk path) instead of an
+            // empty 204.
+            let path = match &name {
+                Some(n) => format!("/api/v1/inbox/{}/open", url_encode(n)),
+                None => "/api/v1/inbox".to_string(),
+            };
+            let (code, resp) = tetherly_node::loopback_post(ui_port, &path, b"")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -768,7 +820,7 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
                     )
                 })?;
             if code != 200 {
-                bail!(
+                anyhow::bail!(
                     "inbox open failed (HTTP {code}): {}",
                     String::from_utf8_lossy(&resp)
                 );
@@ -776,19 +828,16 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
             if json {
                 println!("{}", String::from_utf8_lossy(&resp));
             } else {
-                let v: serde_json::Value = serde_json::from_slice(&resp)
-                    .map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-                if let Some(f) = v["name"].as_str() {
-                    let path_str = v["path"].as_str().unwrap_or("?");
+                let rep: tetherly_api::InboxOpenReport = serde_json::from_slice(&resp)?;
+                if let Some(f) = rep.name {
                     println!(
-                        "Opened file '{}' in system default handler (path: {}).",
-                        f, path_str
+                        "Opened file '{f}' in system default handler (path: {}).",
+                        rep.path
                     );
                 } else {
-                    let path_str = v["path"].as_str().unwrap_or("?");
                     println!(
                         "Opened inbox directory in system file manager (path: {}).",
-                        path_str
+                        rep.path
                     );
                 }
             }
@@ -797,7 +846,7 @@ pub(crate) async fn inbox(action: InboxCmd) -> Result<()> {
     Ok(())
 }
 
-/// `tetherly-cli outbox` -- Outbox arm of the top-level dispatch.
+/// `tetherly outbox` -- Outbox arm of the top-level dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn outbox(
     action: Option<OutboxCmd>,
@@ -914,10 +963,10 @@ pub(crate) async fn handle_outbox_list(
 ) -> Result<()> {
     let mut query_params = Vec::new();
     if let Some(p) = &peer {
-        query_params.push(format!("peer={p}"));
+        query_params.push(format!("peer={}", url_encode(p)));
     }
     if let Some(s) = &status {
-        query_params.push(format!("status={s}"));
+        query_params.push(format!("status={}", url_encode(s)));
     }
     if let Some(l) = limit {
         query_params.push(format!("limit={l}"));
@@ -927,15 +976,18 @@ pub(crate) async fn handle_outbox_list(
     } else {
         format!("?{}", query_params.join("&"))
     };
-    let path = format!("/api/file/outbox{qs}");
-    let (code, resp) = loopback_get(ui_port, &path).await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    // §162b: v1 outbox resource — same peer/status/limit query as legacy.
+    let path = format!("/api/v1/outbox{qs}");
+    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
+            )
+        })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "failed to query outbox history (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -1007,12 +1059,21 @@ pub(crate) async fn handle_outbox_clear(
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let payload = serde_json::json!({
-        "peer": peer,
-        "status": status,
-    });
-    let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = loopback_post(ui_port, "/api/file/outbox/clear", &bytes)
+    // §162b: v1 outbox resource — DELETE /outbox?peer=&status= replaces the
+    // legacy body-driven clear; the CLI printer keeps reading the report.
+    let mut query_params = Vec::new();
+    if let Some(p) = &peer {
+        query_params.push(format!("peer={}", url_encode(p)));
+    }
+    if let Some(s) = &status {
+        query_params.push(format!("status={}", url_encode(s)));
+    }
+    let qs = if query_params.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", query_params.join("&"))
+    };
+    let (code, resp) = tetherly_node::loopback_delete(ui_port, &format!("/api/v1/outbox{qs}"))
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1021,7 +1082,7 @@ pub(crate) async fn handle_outbox_clear(
             )
         })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "failed to clear outbox records (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -1040,20 +1101,21 @@ pub(crate) async fn handle_outbox_clear(
 }
 
 pub(crate) async fn handle_outbox_resend(id: &str, json: bool, ui_port: u16) -> Result<()> {
-    let payload = serde_json::json!({
-        "id": id,
-    });
-    let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = loopback_post(ui_port, "/api/file/outbox/resend", &bytes)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    // §162b: v1 outbox resource — POST /outbox/{id}/resend.
+    let (code, resp) = tetherly_node::loopback_post(
+        ui_port,
+        &format!("/api/v1/outbox/{}/resend", url_encode(id)),
+        b"",
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "failed to resend outbox file (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -1079,12 +1141,14 @@ pub(crate) async fn handle_outbox_watch(
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let mut sse = loopback_v1_events_connect(ui_port).await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
+            )
+        })?;
     if !json {
         let filter_info = match &peer {
             Some(p) => format!(" (filter peer: {p})"),
@@ -1121,66 +1185,110 @@ pub(crate) async fn do_transfers(
     direction: Option<String>,
     json: bool,
 ) -> Result<()> {
-    let mut query_params = Vec::new();
-    if let Some(ref target_id) = id {
-        query_params.push(format!("id={target_id}"));
-    }
-    if active {
-        query_params.push("active=true".to_string());
-    }
-    if terminal {
-        query_params.push("terminal=true".to_string());
-    }
-    if let Some(ref dir) = direction {
-        query_params.push(format!("direction={dir}"));
-    }
+    // §162a: v1 transfers resource — the filters are view concerns, applied
+    // client-side over the full list the resource returns.
+    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/transfers")
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
 
-    let path = if query_params.is_empty() {
-        "/api/file/transfers".to_string()
-    } else {
-        format!("/api/file/transfers?{}", query_params.join("&"))
-    };
-
-    let (code, resp) = loopback_get(ui_port, &path).await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-             start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
-
-    if code == 404 {
-        if let Some(ref target_id) = id {
-            bail!("transfer not found: {target_id}");
-        } else {
-            bail!("endpoint returned 404: {}", String::from_utf8_lossy(&resp));
-        }
-    }
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "query transfers failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
     }
 
-    let v: serde_json::Value =
+    let mut v: serde_json::Value =
         serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+
+    // Client-side filtering mirroring the legacy /api/file/transfers query:
+    // phase buckets, direction aliases, and the single-transfer id lookup.
+    if let Some(list) = v.get_mut("transfers").and_then(|t| t.as_array_mut()) {
+        if active {
+            list.retain(|t| {
+                matches!(
+                    t.get("phase").and_then(|p| p.as_str()),
+                    Some("transferring") | Some("verifying")
+                )
+            });
+        } else if terminal {
+            list.retain(|t| {
+                matches!(
+                    t.get("phase").and_then(|p| p.as_str()),
+                    Some("completed") | Some("failed")
+                )
+            });
+        }
+        if let Some(dir) = direction.as_deref() {
+            let dir_lower = dir.to_ascii_lowercase();
+            let want_in = dir_lower == "in" || dir_lower == "inbound";
+            let want_out = dir_lower == "out" || dir_lower == "outbound";
+            list.retain(|t| {
+                let got = t.get("direction").and_then(|d| d.as_str()).unwrap_or("");
+                (want_in && got == "inbound") || (want_out && got == "outbound")
+            });
+        }
+        if let Some(ref target_id) = id {
+            list.retain(|t| {
+                t.get("transfer_id").and_then(|i| i.as_str()) == Some(target_id.as_str())
+            });
+        }
+    }
+
+    // §162a: recompute the counts from the filtered list so the printed
+    // header matches what legacy reported for the same view.
+    if active || terminal || direction.is_some() || id.is_some() {
+        let listed = v
+            .get("transfers")
+            .and_then(|t| t.as_array())
+            .map(|l| l.len())
+            .unwrap_or(0);
+        let listed_active = v
+            .get("transfers")
+            .and_then(|t| t.as_array())
+            .map(|l| {
+                l.iter()
+                    .filter(|t| {
+                        matches!(
+                            t.get("phase").and_then(|p| p.as_str()),
+                            Some("transferring") | Some("verifying")
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        v["active_count"] = serde_json::json!(listed_active);
+        v["terminal_count"] = serde_json::json!(listed.saturating_sub(listed_active));
+        v["total_count"] = serde_json::json!(listed);
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
 
-    if id.is_some() {
-        let tid = v.get("transfer_id").and_then(|s| s.as_str()).unwrap_or("?");
-        let filename = v.get("filename").and_then(|s| s.as_str()).unwrap_or("?");
-        let dir = v.get("direction").and_then(|s| s.as_str()).unwrap_or("?");
-        let peer = v.get("peer").and_then(|s| s.as_str()).unwrap_or("?");
-        let total = v.get("total").and_then(|s| s.as_u64()).unwrap_or(0);
-        let transferred = v.get("transferred").and_then(|s| s.as_u64()).unwrap_or(0);
-        let speed = v.get("speed_bps").and_then(|s| s.as_u64()).unwrap_or(0);
-        let phase = v.get("phase").and_then(|s| s.as_str()).unwrap_or("?");
-        let started_ms = v.get("started_ms").and_then(|s| s.as_u64()).unwrap_or(0);
-        let error = v.get("error").and_then(|s| s.as_str());
+    if let Some(ref target_id) = id {
+        let Some(t) = v.get("transfers").and_then(|t| t.as_array()).and_then(|l| {
+            l.iter()
+                .find(|t| t.get("transfer_id").and_then(|i| i.as_str()) == Some(target_id.as_str()))
+        }) else {
+            anyhow::bail!("transfer not found: {target_id}");
+        };
+        let tid = t.get("transfer_id").and_then(|s| s.as_str()).unwrap_or("?");
+        let filename = t.get("filename").and_then(|s| s.as_str()).unwrap_or("?");
+        let dir = t.get("direction").and_then(|s| s.as_str()).unwrap_or("?");
+        let peer = t.get("peer").and_then(|s| s.as_str()).unwrap_or("?");
+        let total = t.get("total").and_then(|s| s.as_u64()).unwrap_or(0);
+        let transferred = t.get("transferred").and_then(|s| s.as_u64()).unwrap_or(0);
+        let speed = t.get("speed_bps").and_then(|s| s.as_u64()).unwrap_or(0);
+        let phase = t.get("phase").and_then(|s| s.as_str()).unwrap_or("?");
+        let started_ms = t.get("started_ms").and_then(|s| s.as_u64()).unwrap_or(0);
+        let error = t.get("error").and_then(|s| s.as_str());
         let pct = if total > 0 {
             (transferred as f64 / total as f64) * 100.0
         } else {
@@ -1215,7 +1323,11 @@ pub(crate) async fn do_transfers(
         .get("terminal_count")
         .and_then(|s| s.as_u64())
         .unwrap_or(0);
-    let total_count = v.get("total_count").and_then(|s| s.as_u64()).unwrap_or(0);
+    // §162a: the v1 resource carries active+terminal only; total is their sum.
+    let total_count = v
+        .get("total_count")
+        .and_then(|s| s.as_u64())
+        .unwrap_or(active_count + terminal_count);
 
     println!("Transfers: {total_count} total ({active_count} active, {terminal_count} terminal)");
 
@@ -1291,31 +1403,32 @@ pub(crate) async fn do_file_offers(
 ) -> Result<()> {
     let mut query_params = Vec::new();
     if let Some(ref target_id) = id {
-        query_params.push(format!("id={target_id}"));
+        query_params.push(format!("id={}", url_encode(target_id)));
     }
     if let Some(ref target_peer) = peer {
-        query_params.push(format!("peer={target_peer}"));
+        query_params.push(format!("peer={}", url_encode(target_peer)));
     }
+    // §162b: v1 offers resource — same id/peer query filters as legacy.
     let path = if query_params.is_empty() {
-        "/api/file/offers".to_string()
+        "/api/v1/offers".to_string()
     } else {
-        format!("/api/file/offers?{}", query_params.join("&"))
+        format!("/api/v1/offers?{}", query_params.join("&"))
     };
-    let (code, resp) = loopback_get(ui_port, &path).await.map_err(|e| {
-        anyhow::anyhow!(
-            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-             start one with `tetherly --data-dir <dir> run` first"
-        )
-    })?;
-    if code == 404 {
-        if let Some(ref target_id) = id {
-            bail!("file offer not found: {target_id}");
-        } else {
-            bail!("endpoint returned 404: {}", String::from_utf8_lossy(&resp));
-        }
-    }
+    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
     if code != 200 {
-        bail!(
+        if code == 404 {
+            if let Some(ref target_id) = id {
+                anyhow::bail!("file offer not found: {target_id}");
+            }
+        }
+        anyhow::bail!(
             "query file offers failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -1327,13 +1440,22 @@ pub(crate) async fn do_file_offers(
         return Ok(());
     }
 
-    if id.is_some() {
-        let tid = v.get("transfer_id").and_then(|s| s.as_str()).unwrap_or("?");
-        let filename = v.get("filename").and_then(|s| s.as_str()).unwrap_or("?");
-        let source = v.get("source").and_then(|s| s.as_str()).unwrap_or("?");
-        let total_bytes = v.get("total_bytes").and_then(|s| s.as_u64()).unwrap_or(0);
-        let resume_from = v.get("resume_from").and_then(|s| s.as_u64()).unwrap_or(0);
-        let ts = v.get("timestamp_ms").and_then(|s| s.as_u64()).unwrap_or(0);
+    // §162b: the v1 resource is a list; the single-id view reads the first
+    // (and only) entry — an empty list means the id matched nothing.
+    if let Some(ref target_id) = id {
+        let Some(o) = v
+            .get("offers")
+            .and_then(|o| o.as_array())
+            .and_then(|l| l.first())
+        else {
+            anyhow::bail!("file offer not found: {target_id}");
+        };
+        let tid = o.get("transfer_id").and_then(|s| s.as_str()).unwrap_or("?");
+        let filename = o.get("filename").and_then(|s| s.as_str()).unwrap_or("?");
+        let source = o.get("source").and_then(|s| s.as_str()).unwrap_or("?");
+        let total_bytes = o.get("total_bytes").and_then(|s| s.as_u64()).unwrap_or(0);
+        let resume_from = o.get("resume_from").and_then(|s| s.as_u64()).unwrap_or(0);
+        let ts = o.get("timestamp_ms").and_then(|s| s.as_u64()).unwrap_or(0);
 
         println!("File Offer {tid}:");
         println!("  File:        {filename}");
@@ -1389,7 +1511,7 @@ pub(crate) async fn do_file_accept(
     json: bool,
 ) -> Result<()> {
     if !all && id.is_none() {
-        bail!("specify a transfer ID to accept or use --all");
+        anyhow::bail!("specify a transfer ID to accept or use --all");
     }
     let body_json = serde_json::json!({
         "id": id,
@@ -1397,7 +1519,8 @@ pub(crate) async fn do_file_accept(
         "peer": peer,
     });
     let body = serde_json::to_vec(&body_json)?;
-    let (code, resp) = loopback_post(ui_port, "/api/file/accept", &body)
+    // §162b: v1 offers resource — the accept action folds single + batch.
+    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/offers/accept", &body)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1406,7 +1529,7 @@ pub(crate) async fn do_file_accept(
             )
         })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "accept file offer failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -1460,7 +1583,7 @@ pub(crate) async fn do_file_reject(
     json: bool,
 ) -> Result<()> {
     if !all && id.is_none() {
-        bail!("specify a transfer ID to reject or use --all");
+        anyhow::bail!("specify a transfer ID to reject or use --all");
     }
     let body_json = serde_json::json!({
         "id": id,
@@ -1468,7 +1591,8 @@ pub(crate) async fn do_file_reject(
         "peer": peer,
     });
     let body = serde_json::to_vec(&body_json)?;
-    let (code, resp) = loopback_post(ui_port, "/api/file/reject", &body)
+    // §162b: v1 offers resource — the reject action folds single + batch.
+    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/offers/reject", &body)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1477,7 +1601,7 @@ pub(crate) async fn do_file_reject(
             )
         })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "reject file offer failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -1528,7 +1652,7 @@ pub(crate) async fn do_file_auto_accept(
     json: bool,
 ) -> Result<()> {
     if enable && disable {
-        bail!("cannot specify both --enable and --disable");
+        anyhow::bail!("cannot specify both --enable and --disable");
     }
     let has_update = enable
         || disable
@@ -1569,16 +1693,23 @@ pub(crate) async fn do_file_auto_accept(
             }
         }
         let body = serde_json::to_vec(&serde_json::Value::Object(body_map))?;
-        let (code, resp) = loopback_post(ui_port, "/api/file/auto-accept/policy", &body)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+        // §162b: v1 policy resource — PATCH /policy/auto-accept.
+        let (code, resp) = tetherly_node::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/policy/auto-accept",
+            Some(&body),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                      start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            )
+        })?;
         if code != 200 {
-            bail!(
+            anyhow::bail!(
                 "configure auto-accept policy failed (HTTP {code}): {}",
                 String::from_utf8_lossy(&resp)
             );
@@ -1588,12 +1719,10 @@ pub(crate) async fn do_file_auto_accept(
         if json {
             println!("{}", serde_json::to_string_pretty(&v)?);
         } else {
-            let pol = &v["policy"];
+            // §162b: the policy resource is flat (no nested `policy` object).
+            let pol = &v;
             let enabled = pol["enabled"].as_bool().unwrap_or(false);
-            let count = v
-                .get("cumulative_auto_accepted_count")
-                .and_then(|c| c.as_u64())
-                .unwrap_or(0);
+            let count = pol["auto_accepted_count"].as_u64().unwrap_or(0);
             let grps = pol["allowed_groups"]
                 .as_array()
                 .map(|a| {
@@ -1636,7 +1765,8 @@ pub(crate) async fn do_file_auto_accept(
         return Ok(());
     }
 
-    let (code, resp) = loopback_get(ui_port, "/api/file/auto-accept/policy")
+    // §162b: v1 policy resource — GET /policy/auto-accept.
+    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/policy/auto-accept")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1645,7 +1775,7 @@ pub(crate) async fn do_file_auto_accept(
             )
         })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "query auto-accept policy failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -1655,12 +1785,10 @@ pub(crate) async fn do_file_auto_accept(
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
-        let pol = &v["policy"];
+        // §162b: the policy resource is flat (no nested `policy` object).
+        let pol = &v;
         let enabled = pol["enabled"].as_bool().unwrap_or(false);
-        let count = v
-            .get("cumulative_auto_accepted_count")
-            .and_then(|c| c.as_u64())
-            .unwrap_or(0);
+        let count = pol["auto_accepted_count"].as_u64().unwrap_or(0);
         let grps = pol["allowed_groups"]
             .as_array()
             .map(|a| {

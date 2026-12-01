@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Screen session lifecycle: allow/revoke/start/stop/status/snapshot.
 
-use super::util::{loopback_get, loopback_post};
 use super::*;
 
-/// `tetherly-cli screen allow` -- Allow arm of the screen dispatcher.
+/// `tetherly screen allow` -- Allow arm of the screen dispatcher.
 pub(crate) async fn screen_allow(json: bool, ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_post(ui_port, "/api/screen/allow", b"{}")
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/screen/allow",
+        Some(b"{}".as_slice()),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen allow failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -23,29 +28,34 @@ pub(crate) async fn screen_allow(json: bool, ui_port: u16) -> Result<()> {
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
-        let allowed = v.get("allowed").and_then(|b| b.as_bool()).unwrap_or(true);
+        let rep: tetherly_node::ScreenControlReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
         println!(
-            "Screen viewing allowed (local consent granted). State: {state}, Allowed: {allowed}"
+            "Screen viewing allowed (local consent granted). State: {}, Allowed: {}",
+            rep.state, rep.allowed
         );
     }
     Ok(())
 }
 
-/// `tetherly-cli screen revoke` -- Revoke arm of the screen dispatcher.
+/// `tetherly screen revoke` -- Revoke arm of the screen dispatcher.
 pub(crate) async fn screen_revoke(json: bool, ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_post(ui_port, "/api/screen/revoke", b"{}")
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/screen/revoke",
+        Some(b"{}".as_slice()),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen revoke failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -53,29 +63,36 @@ pub(crate) async fn screen_revoke(json: bool, ui_port: u16) -> Result<()> {
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
-        let allowed = v.get("allowed").and_then(|b| b.as_bool()).unwrap_or(false);
-        println!("Screen viewing consent revoked. State: {state}, Allowed: {allowed}");
+        let rep: tetherly_node::ScreenControlReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        println!(
+            "Screen viewing consent revoked. State: {}, Allowed: {}",
+            rep.state, rep.allowed
+        );
     }
     Ok(())
 }
 
-/// `tetherly-cli screen start` -- Start arm of the screen dispatcher.
+/// `tetherly screen start` -- Start arm of the screen dispatcher.
 pub(crate) async fn screen_start(peer: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     let payload = serde_json::json!({ "peer": peer });
     let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = loopback_post(ui_port, "/api/screen/start", &bytes)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/screen/start",
+        Some(&bytes),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen start failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -83,27 +100,35 @@ pub(crate) async fn screen_start(peer: Option<String>, json: bool, ui_port: u16)
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
-        let p = v.get("peer").and_then(|s| s.as_str()).unwrap_or("none");
-        println!("Screen streaming started. State: {state}, Target peer: {p}");
+        let rep: tetherly_node::ScreenControlReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        println!(
+            "Screen streaming started. State: {}, Target peer: {}",
+            rep.state,
+            rep.peer.as_deref().unwrap_or("none")
+        );
     }
     Ok(())
 }
 
-/// `tetherly-cli screen stop` -- Stop arm of the screen dispatcher.
+/// `tetherly screen stop` -- Stop arm of the screen dispatcher.
 pub(crate) async fn screen_stop(json: bool, ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_post(ui_port, "/api/screen/stop", b"{}")
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/screen/stop",
+        Some(b"{}".as_slice()),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen stop failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -111,1252 +136,31 @@ pub(crate) async fn screen_stop(json: bool, ui_port: u16) -> Result<()> {
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
-        println!("Screen streaming stopped. State: {state}");
+        let rep: tetherly_node::ScreenControlReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        println!("Screen streaming stopped. State: {}", rep.state);
     }
     Ok(())
 }
 
-/// `tetherly-cli screen status` -- Status arm of the screen dispatcher.
-pub(crate) async fn screen_status(json: bool, ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_get(ui_port, "/api/screen").await.map_err(|e| {
+/// `tetherly screen keyframe` -- Keyframe arm of the screen dispatcher.
+pub(crate) async fn screen_keyframe(json: bool, ui_port: u16) -> Result<()> {
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/screen/keyframe",
+        Some(b"".as_slice()),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
         anyhow::anyhow!(
             "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
         )
     })?;
     if code != 200 {
-        bail!(
-            "screen status query failed (HTTP {code}): {}",
-            String::from_utf8_lossy(&resp)
-        );
-    }
-    if json {
-        println!("{}", String::from_utf8_lossy(&resp));
-    } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("unknown");
-        let allowed = v.get("allowed").and_then(|b| b.as_bool()).unwrap_or(false);
-        let open = v
-            .get("channel_open")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        let active_peer = v.get("active_peer").and_then(|s| s.as_str());
-        let sent = v.get("sent").and_then(|n| n.as_u64()).unwrap_or(0);
-        let received = v.get("received").and_then(|n| n.as_u64()).unwrap_or(0);
-        let acked = v.get("acked").and_then(|n| n.as_u64()).unwrap_or(0);
-        let in_flight = v.get("in_flight").and_then(|n| n.as_u64()).unwrap_or(0);
-        let dropped = v.get("dropped").and_then(|n| n.as_u64()).unwrap_or(0);
-        let refused = v.get("refused").and_then(|n| n.as_u64()).unwrap_or(0);
-        let bytes = v.get("bytes").and_then(|n| n.as_u64()).unwrap_or(0);
-        let rx_bytes = v.get("rx_bytes").and_then(|n| n.as_u64()).unwrap_or(0);
-        let p95 = v.get("p95_frame_interval_us").and_then(|n| n.as_u64());
-        let rtt_latest = v.get("rtt_latest_us").and_then(|n| n.as_u64());
-        let rtt_p95 = v.get("rtt_p95_us").and_then(|n| n.as_u64());
-        let congested = v
-            .get("is_congested")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        let keyframes_requested = v
-            .get("keyframes_requested")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let gaps = v.get("gaps").and_then(|n| n.as_u64()).unwrap_or(0);
-        let bitrate_bps = v.get("bitrate_bps").and_then(|n| n.as_u64()).unwrap_or(0);
-        let fps_target = v.get("fps_target").and_then(|n| n.as_u64()).unwrap_or(0);
-        let scale_pct = v.get("scale_pct").and_then(|n| n.as_u64()).unwrap_or(0);
-        let profile = v.get("profile").and_then(|s| s.as_str()).unwrap_or("");
-        let qp_min = v.get("qp_min").and_then(|n| n.as_u64()).unwrap_or(0);
-        let qp_max = v.get("qp_max").and_then(|n| n.as_u64()).unwrap_or(0);
-        let matrix_mode = v.get("matrix_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let network_health = v
-            .get("network_health")
-            .and_then(|s| s.as_str())
-            .unwrap_or("");
-        let playout_mode = v.get("playout_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let playout_delay_ms = v
-            .get("playout_delay_ms")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let playout_jitter_ms = v
-            .get("playout_jitter_ms")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let playout_buffered = v
-            .get("playout_buffered")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let cursor_mode = v.get("cursor_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let cursor_x = v.get("cursor_x").and_then(|n| n.as_i64()).unwrap_or(0);
-        let cursor_y = v.get("cursor_y").and_then(|n| n.as_i64()).unwrap_or(0);
-        let cursor_visible = v
-            .get("cursor_visible")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        let cursor_shape = v.get("cursor_shape").and_then(|s| s.as_str()).unwrap_or("");
-        let cursor_updates_sent = v
-            .get("cursor_updates_sent")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let cursor_updates_received = v
-            .get("cursor_updates_received")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let squelch_mode = v.get("squelch_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let is_squelched = v
-            .get("is_squelched")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        let squelched_frames = v
-            .get("squelched_frames")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let fec_mode = v.get("fec_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let fec_redundancy_pct = v
-            .get("fec_redundancy_pct")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let fec_recovered_shards = v
-            .get("fec_recovered_shards")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let fec_unrecoverable_blocks = v
-            .get("fec_unrecoverable_blocks")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let pacer_mode = v.get("pacer_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let pacer_packets_paced = v
-            .get("pacer_packets_paced")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let pacer_bursts_smoothed = v
-            .get("pacer_bursts_smoothed")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let pacer_avg_delay_us = v
-            .get("pacer_avg_delay_us")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let trendline_mode = v
-            .get("trendline_mode")
-            .and_then(|s| s.as_str())
-            .unwrap_or("");
-        let trendline_state = v
-            .get("trendline_state")
-            .and_then(|s| s.as_str())
-            .unwrap_or("normal");
-        let trendline_slope_us = v
-            .get("trendline_slope_us")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let trendline_overuse_count = v
-            .get("trendline_overuse_count")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let harq_mode = v.get("harq_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let harq_nacks_sent = v
-            .get("harq_nacks_sent")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let harq_nacks_received = v
-            .get("harq_nacks_received")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let harq_shards_retransmitted = v
-            .get("harq_shards_retransmitted")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let harq_recovered_frames = v
-            .get("harq_recovered_frames")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let harq_buffer_occupancy = v
-            .get("harq_buffer_occupancy")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let twcc_mode = v.get("twcc_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let twcc_feedbacks_sent = v
-            .get("twcc_feedbacks_sent")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let twcc_feedbacks_received = v
-            .get("twcc_feedbacks_received")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let twcc_delivery_rate_bps = v
-            .get("twcc_delivery_rate_bps")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let twcc_delay_gradient_us = v
-            .get("twcc_delay_gradient_us")
-            .and_then(|n| n.as_i64())
-            .unwrap_or(0);
-        let twcc_loss_ratio = v
-            .get("twcc_loss_ratio")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let probe_mode = v.get("probe_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let probe_state = v.get("probe_state").and_then(|s| s.as_str()).unwrap_or("");
-        let probes_triggered = v
-            .get("probes_triggered")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let probes_completed = v
-            .get("probes_completed")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let probes_failed = v.get("probes_failed").and_then(|n| n.as_u64()).unwrap_or(0);
-        let probe_target_bps = v
-            .get("probe_target_bps")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let probe_measured_bps = v
-            .get("probe_measured_bps")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let sync_mode = v.get("sync_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let sync_beacons_sent = v
-            .get("sync_beacons_sent")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let sync_beacons_received = v
-            .get("sync_beacons_received")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let sync_skew_us = v.get("sync_skew_us").and_then(|n| n.as_i64()).unwrap_or(0);
-        let sync_clock_drift_ppm = v
-            .get("sync_clock_drift_ppm")
-            .and_then(|n| n.as_f64())
-            .unwrap_or(0.0);
-        let sync_adjustments_applied = v
-            .get("sync_adjustments_applied")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let in_sync = v.get("in_sync").and_then(|b| b.as_bool()).unwrap_or(true);
-        let active_display_id = v
-            .get("active_display_id")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0) as u8;
-        let display_count = v.get("display_count").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
-        let display_switches_count = v
-            .get("display_switches_count")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let latency_mode = v.get("latency_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let latency_bottleneck = v
-            .get("latency_bottleneck")
-            .and_then(|s| s.as_str())
-            .unwrap_or("");
-        let latency_total_e2e_us = v
-            .get("latency_total_e2e_us")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let latency_p95_e2e_us = v
-            .get("latency_p95_e2e_us")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let tuning_mode = v.get("tuning_mode").and_then(|s| s.as_str()).unwrap_or("");
-        let tuning_actions_total = v
-            .get("tuning_actions_total")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let tuning_recoveries = v
-            .get("tuning_recoveries")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let tuning_last_stage = v
-            .get("tuning_last_stage")
-            .and_then(|s| s.as_str())
-            .unwrap_or("");
-        let tuning_last_action = v
-            .get("tuning_last_action")
-            .and_then(|s| s.as_str())
-            .unwrap_or("");
-        let recording_active = v
-            .get("recording_active")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        let peer_recording = v
-            .get("peer_recording")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        let recording_frames = v
-            .get("recording_frames")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let playback_active = v
-            .get("playback_active")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        let playback_state = v
-            .get("playback_state")
-            .and_then(|x| x.as_str())
-            .unwrap_or("idle");
-        let playback_frame = v
-            .get("playback_frame")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let snapshot_count = v
-            .get("snapshot_count")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let watermark_enabled = v
-            .get("watermark_enabled")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        let watermark_enforced = v
-            .get("watermark_enforced")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        let watermark_frames = v
-            .get("watermark_frames")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let annotations_count = v
-            .get("annotations_count")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let laser_active = v
-            .get("laser_active")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        let annotations_total = v
-            .get("annotations_total")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let laser_updates_total = v
-            .get("laser_updates_total")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let whiteboard_undo_count = v
-            .get("whiteboard_undo_count")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let whiteboard_redo_count = v
-            .get("whiteboard_redo_count")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let latency_frames_profiled = v
-            .get("latency_frames_profiled")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-
-        println!("Screen Channel Status:");
-        println!("  State:        {state}");
-        println!("  Allowed:      {allowed}");
-        println!("  Channel Open: {open}");
-        if let Some(peer) = active_peer {
-            println!("  Active Peer:  {peer}");
-        }
-        println!("  Frames Sent:  {sent}");
-        println!("  Frames Recv:  {received}");
-        println!("  Frames Acked: {acked}");
-        println!("  In Flight:    {in_flight}");
-        println!("  Dropped:      {dropped}");
-        println!("  Refused:      {refused}");
-        println!("  Bytes Sent:   {bytes}");
-        println!("  Bytes Recv:   {rx_bytes}");
-        match p95 {
-            Some(us) => {
-                println!("  p95 Interval: {:.2} ms ({us} us)", us as f64 / 1000.0);
-            }
-            None => println!("  p95 Interval: (not yet measurable)"),
-        }
-        match rtt_latest {
-            Some(us) => {
-                println!("  RTT (latest): {:.2} ms ({us} us)", us as f64 / 1000.0);
-            }
-            None => println!("  RTT (latest): (no ack yet)"),
-        }
-        match rtt_p95 {
-            Some(us) => {
-                println!("  RTT (p95):    {:.2} ms ({us} us)", us as f64 / 1000.0);
-            }
-            None => println!("  RTT (p95):    (no ack yet)"),
-        }
-        println!("  Congested:    {congested}");
-        println!("  Keyframe Req: {keyframes_requested}");
-        println!("  Gaps:         {gaps}");
-        if bitrate_bps > 0 {
-            println!(
-                "  Bitrate:      {} kbps ({:.2} Mbps)",
-                bitrate_bps / 1000,
-                bitrate_bps as f64 / 1_000_000.0
-            );
-        }
-        if fps_target > 0 {
-            println!("  FPS:          {fps_target} FPS");
-        }
-        if scale_pct > 0 {
-            println!("  Scale:        {scale_pct}%");
-        }
-        if !profile.is_empty() {
-            println!("  Profile:      {profile} (QP {qp_min}-{qp_max})");
-        }
-        if !matrix_mode.is_empty() {
-            println!("  Matrix Mode:  {matrix_mode}");
-        }
-        if !network_health.is_empty() {
-            println!("  Net Health:   {network_health}");
-        }
-        if !playout_mode.is_empty() {
-            println!(
-                "  Playout Mode: {} ({:.1} ms delay, {:.2} ms jitter, {} buf)",
-                playout_mode, playout_delay_ms, playout_jitter_ms, playout_buffered
-            );
-        }
-        if !cursor_mode.is_empty() {
-            println!(
-                "  Cursor Mode:  {} (pos: {},{}, vis: {}, shape: {}, tx: {}, rx: {})",
-                cursor_mode,
-                cursor_x,
-                cursor_y,
-                cursor_visible,
-                cursor_shape,
-                cursor_updates_sent,
-                cursor_updates_received
-            );
-        }
-        if !squelch_mode.is_empty() {
-            println!(
-                "  Squelch Mode: {} (squelched={}, suppressed_frames={})",
-                squelch_mode, is_squelched, squelched_frames
-            );
-        }
-        if !fec_mode.is_empty() {
-            println!(
-                "  FEC Mode:     {} (redundancy: {}%, recovered: {}, unrecoverable: {})",
-                fec_mode, fec_redundancy_pct, fec_recovered_shards, fec_unrecoverable_blocks
-            );
-        }
-        if !pacer_mode.is_empty() {
-            println!(
-                "  Pacer Mode:   {} (paced_packets: {}, bursts_smoothed: {}, avg_delay: {} us)",
-                pacer_mode, pacer_packets_paced, pacer_bursts_smoothed, pacer_avg_delay_us
-            );
-        }
-        if !trendline_mode.is_empty() {
-            println!(
-                "  Trendline:    {} [state: {}] (slope: {:.2} us/frame, overuse_cnt: {})",
-                trendline_mode, trendline_state, trendline_slope_us, trendline_overuse_count
-            );
-        }
-        if !harq_mode.is_empty() {
-            println!(
-                "  HARQ:         {} (sent_nacks: {}, rcvd_nacks: {}, retx_shards: {}, recovered: {}, buf: {}/{})",
-                harq_mode,
-                harq_nacks_sent,
-                harq_nacks_received,
-                harq_shards_retransmitted,
-                harq_recovered_frames,
-                harq_buffer_occupancy,
-                tetherly_core::SCREEN_HARQ_DEFAULT_BUFFER_CAPACITY
-            );
-        }
-        if !twcc_mode.is_empty() {
-            println!(
-                "  TWCC:         {} (sent_fb: {}, rcvd_fb: {}, rate: {:.2} Mbps, grad: {} us, loss: {:.2}%)",
-                twcc_mode,
-                twcc_feedbacks_sent,
-                twcc_feedbacks_received,
-                twcc_delivery_rate_bps as f64 / 1_000_000.0,
-                twcc_delay_gradient_us,
-                twcc_loss_ratio * 100.0
-            );
-        }
-        if !probe_mode.is_empty() {
-            println!(
-                "  Probe:        {} (state: {}, trg: {}, ok: {}, fail: {}, target: {:.2} Mbps, emp: {:.2} Mbps)",
-                probe_mode,
-                probe_state,
-                probes_triggered,
-                probes_completed,
-                probes_failed,
-                probe_target_bps as f64 / 1_000_000.0,
-                probe_measured_bps as f64 / 1_000_000.0
-            );
-        }
-        if !sync_mode.is_empty() {
-            println!(
-                "  Sync:         {} (sent: {}, recv: {}, skew: {:.2} ms, drift: {:+.1} ppm, adj: {}, in-sync: {})",
-                sync_mode,
-                sync_beacons_sent,
-                sync_beacons_received,
-                sync_skew_us as f64 / 1_000.0,
-                sync_clock_drift_ppm,
-                sync_adjustments_applied,
-                in_sync
-            );
-        }
-        if display_count > 0 {
-            println!(
-                "  Display:      ID {} (total: {}, switches: {})",
-                active_display_id, display_count, display_switches_count
-            );
-        }
-        if !latency_mode.is_empty() {
-            println!(
-                "  Latency:      {} [bottleneck: {}] (total: {:.2} ms, P95: {:.2} ms, frames: {})",
-                latency_mode,
-                latency_bottleneck,
-                latency_total_e2e_us as f64 / 1_000.0,
-                latency_p95_e2e_us as f64 / 1_000.0,
-                latency_frames_profiled
-            );
-        }
-        if !tuning_mode.is_empty() {
-            println!(
-                "  Tuning:       {} [last: {} / {}] (actions: {}, recoveries: {})",
-                tuning_mode,
-                tuning_last_stage,
-                tuning_last_action,
-                tuning_actions_total,
-                tuning_recoveries
-            );
-        }
-        if recording_active || peer_recording {
-            println!(
-                "  Recording:    local: {} (frames: {}) · peer_recording: {}",
-                recording_active, recording_frames, peer_recording
-            );
-        }
-        if playback_active || playback_state != "idle" {
-            println!(
-                "  Playback:     state: {} (frame: {})",
-                playback_state, playback_frame
-            );
-        }
-        if snapshot_count > 0 {
-            println!("  Snapshots:    {}", snapshot_count);
-        }
-        if watermark_enabled || watermark_enforced || watermark_frames > 0 {
-            println!(
-                "  Watermark:    enabled: {} · host_enforced: {} · frames: {}",
-                watermark_enabled, watermark_enforced, watermark_frames
-            );
-        }
-        if annotations_count > 0
-            || laser_active
-            || annotations_total > 0
-            || laser_updates_total > 0
-            || whiteboard_undo_count > 0
-            || whiteboard_redo_count > 0
-        {
-            println!(
-                "  Annotations:  active: {} · total_added: {} · laser_active: {} · laser_updates: {}",
-                annotations_count, annotations_total, laser_active, laser_updates_total
-            );
-            if whiteboard_undo_count > 0
-                || whiteboard_redo_count > 0
-                || v.get("whiteboard_policy").is_some()
-            {
-                let pol_str = if let Some(p) = v.get("whiteboard_policy") {
-                    format!(
-                        " [read_only: {}, allow_clear: {}, max: {}]",
-                        p.get("read_only")
-                            .and_then(|b| b.as_bool())
-                            .unwrap_or(false),
-                        p.get("allow_peer_clear")
-                            .and_then(|b| b.as_bool())
-                            .unwrap_or(true),
-                        p.get("max_items").and_then(|m| m.as_u64()).unwrap_or(1000)
-                    )
-                } else {
-                    String::new()
-                };
-                println!(
-                    "  Whiteboard:   undo_events: {} · redo_events: {}{}",
-                    whiteboard_undo_count, whiteboard_redo_count, pol_str
-                );
-            }
-        }
-        let roi_active = v
-            .get("roi_active")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let roi_x = v.get("roi_x").and_then(|v| v.as_u64()).unwrap_or(0);
-        let roi_y = v.get("roi_y").and_then(|v| v.as_u64()).unwrap_or(0);
-        let roi_w = v.get("roi_w").and_then(|v| v.as_u64()).unwrap_or(0);
-        let roi_h = v.get("roi_h").and_then(|v| v.as_u64()).unwrap_or(0);
-        let roi_zoom = v
-            .get("roi_zoom_percent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(100);
-        let roi_updates = v.get("roi_updates").and_then(|v| v.as_u64()).unwrap_or(0);
-        if roi_active || roi_zoom != 100 || roi_updates > 0 {
-            if roi_active {
-                println!(
-                    "  ROI Viewport: active [x: {roi_x}, y: {roi_y}, {roi_w}x{roi_h}, zoom: {roi_zoom}%, updates: {roi_updates}]"
-                );
-            } else {
-                println!(
-                    "  ROI Viewport: inactive (full-screen) [zoom: {roi_zoom}%, updates: {roi_updates}]"
-                );
-            }
-        }
-        let color_mode = v
-            .get("color_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("full_color32");
-        let color_threshold = v
-            .get("color_threshold")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(128);
-        let color_updates = v.get("color_updates").and_then(|v| v.as_u64()).unwrap_or(0);
-        if color_mode != "full_color32" || color_updates > 0 {
-            println!(
-                "  Color Depth:  mode: {color_mode} · threshold: {color_threshold} · updates: {color_updates}"
-            );
-        }
-        let delta_enabled = v
-            .get("delta_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let delta_keyframe_interval = v
-            .get("delta_keyframe_interval")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(60);
-        let delta_frames_sent = v
-            .get("delta_frames_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let delta_keyframes_sent = v
-            .get("delta_keyframes_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let delta_saved_bytes = v
-            .get("delta_saved_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if delta_enabled || delta_frames_sent > 0 || delta_saved_bytes > 0 {
-            println!(
-                "  Delta Patch:  enabled: {delta_enabled} · interval: {delta_keyframe_interval} · delta_sent: {delta_frames_sent} · keyframes: {delta_keyframes_sent} · saved: {delta_saved_bytes} B"
-            );
-        }
-        let metric_enabled = v
-            .get("metric_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let metric_sample_interval = v
-            .get("metric_sample_interval")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(10);
-        let metric_evaluated_frames = v
-            .get("metric_evaluated_frames")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let metric_psnr_db = v
-            .get("metric_psnr_db")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let metric_ssim = v.get("metric_ssim").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let metric_quality_warning = v
-            .get("metric_quality_warning")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if metric_enabled || metric_evaluated_frames > 0 {
-            let warn_str = if metric_quality_warning {
-                " [QUALITY WARNING]"
-            } else {
-                ""
-            };
-            println!(
-                "  Visual Metric:enabled: {metric_enabled} · interval: {metric_sample_interval} · evaluated: {metric_evaluated_frames} · psnr: {:.2} dB · ssim: {:.4}{warn_str}",
-                metric_psnr_db, metric_ssim
-            );
-        }
-        let qoe_enabled = v
-            .get("qoe_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let qoe_mode = v.get("qoe_mode").and_then(|v| v.as_str()).unwrap_or("off");
-        let qoe_target_psnr_db = v
-            .get("qoe_target_psnr_db")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30);
-        let qoe_target_ssim_pct = v
-            .get("qoe_target_ssim_pct")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(85);
-        let qoe_actions_total = v
-            .get("qoe_actions_total")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let qoe_last_action = v
-            .get("qoe_last_action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("hold");
-        if qoe_enabled || qoe_actions_total > 0 || qoe_mode != "off" {
-            println!(
-                "  QoE Closed-Loop: mode: {qoe_mode} · target: {qoe_target_psnr_db} dB / {qoe_target_ssim_pct}% · actions: {qoe_actions_total} · last: {qoe_last_action}"
-            );
-        }
-        let pir_enabled = v
-            .get("pir_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let pir_mode = v
-            .get("pir_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("disabled");
-        let pir_bands = v.get("pir_bands").and_then(|v| v.as_u64()).unwrap_or(8);
-        let pir_sweeps_completed = v
-            .get("pir_sweeps_completed")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let pir_slices_sent = v
-            .get("pir_slices_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if pir_enabled || pir_sweeps_completed > 0 || pir_slices_sent > 0 || pir_mode != "disabled"
-        {
-            println!(
-                "  PIR Anti-Burst: mode: {pir_mode} · bands: {pir_bands} · sweeps: {pir_sweeps_completed} · slices_sent: {pir_slices_sent}"
-            );
-        }
-        let ltr_enabled = v
-            .get("ltr_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let ltr_auto_interval = v
-            .get("ltr_auto_interval")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(60);
-        let ltr_current_seq = v
-            .get("ltr_current_seq")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let ltr_anchors_established = v
-            .get("ltr_anchors_established")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let ltr_recoveries_completed = v
-            .get("ltr_recoveries_completed")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if ltr_enabled || ltr_anchors_established > 0 || ltr_recoveries_completed > 0 {
-            println!(
-                "  LTR Recovery:   status: {} · auto_interval: {ltr_auto_interval} · anchor_seq: #{ltr_current_seq} · anchors: {ltr_anchors_established} · recoveries: {ltr_recoveries_completed}",
-                if ltr_enabled { "enabled" } else { "disabled" }
-            );
-        }
-        let svc_enabled = v
-            .get("svc_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let svc_mode = v
-            .get("svc_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("disabled");
-        let svc_drop_t1 = v
-            .get("svc_drop_t1")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let svc_t0_sent = v.get("svc_t0_sent").and_then(|v| v.as_u64()).unwrap_or(0);
-        let svc_t1_sent = v.get("svc_t1_sent").and_then(|v| v.as_u64()).unwrap_or(0);
-        let svc_t1_dropped = v
-            .get("svc_t1_dropped")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if svc_enabled
-            || svc_t0_sent > 0
-            || svc_t1_sent > 0
-            || svc_t1_dropped > 0
-            || svc_mode != "disabled"
-        {
-            println!(
-                "  SVC-T Stream:   status: {} · mode: {svc_mode} · drop_t1: {svc_drop_t1} · T0: {svc_t0_sent} · T1: {svc_t1_sent} · dropped: {svc_t1_dropped}",
-                if svc_enabled { "enabled" } else { "disabled" }
-            );
-        }
-        let motion_enabled = v
-            .get("motion_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let motion_max_disp = v
-            .get("motion_max_displacement")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(64);
-        let motion_frames_sent = v
-            .get("motion_frames_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let motion_fallback = v
-            .get("motion_fallback_frames_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let motion_saved_bytes = v
-            .get("motion_saved_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if motion_enabled || motion_frames_sent > 0 || motion_fallback > 0 || motion_saved_bytes > 0
-        {
-            println!(
-                "  Motion Scroll:  status: {} · max_disp: {motion_max_disp}px · motion_frames: {motion_frames_sent} · fallback: {motion_fallback} · saved: {motion_saved_bytes}B",
-                if motion_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-        let tile_enabled = v
-            .get("tile_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_size = v.get("tile_size").and_then(|v| v.as_u64()).unwrap_or(64);
-        let tile_frames_sent = v
-            .get("tile_frames_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let dirty_tiles_sent = v
-            .get("dirty_tiles_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let skipped_tiles_count = v
-            .get("skipped_tiles_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_saved_bytes = v
-            .get("tile_saved_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_enabled || tile_frames_sent > 0 || dirty_tiles_sent > 0 || tile_saved_bytes > 0 {
-            println!(
-                "  Spatial Tile-Grid: status: {} · tile_size: {tile_size}px · grid_frames: {tile_frames_sent} · dirty_tiles: {dirty_tiles_sent} · skipped: {skipped_tiles_count} · saved: {tile_saved_bytes}B",
-                if tile_enabled { "enabled" } else { "disabled" }
-            );
-        }
-        let tile_cache_enabled = v
-            .get("tile_cache_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_cache_entries = v
-            .get("tile_cache_entries")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_cache_hits = v
-            .get("tile_cache_hits")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_cache_misses = v
-            .get("tile_cache_misses")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_cache_saved_bytes = v
-            .get("tile_cache_saved_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_cache_enabled
-            || tile_cache_entries > 0
-            || tile_cache_hits > 0
-            || tile_cache_misses > 0
-            || tile_cache_saved_bytes > 0
-        {
-            let total_lookups = tile_cache_hits + tile_cache_misses;
-            let hit_pct = if total_lookups > 0 {
-                (tile_cache_hits as f64 / total_lookups as f64) * 100.0
-            } else {
-                0.0
-            };
-            println!(
-                "  Tile Dictionary:  status: {} · entries: {tile_cache_entries} · hits: {tile_cache_hits} · misses: {tile_cache_misses} · hit_ratio: {hit_pct:.1}% · saved: {tile_cache_saved_bytes}B",
-                if tile_cache_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-        let focus_enabled = v
-            .get("focus_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let focus_mode = v
-            .get("focus_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("cursor");
-        let focus_radius = v
-            .get("focus_radius")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(256);
-        let focus_skip_ratio = v
-            .get("focus_peripheral_skip_ratio")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(2);
-        let focus_tiles_sent = v
-            .get("focus_tiles_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let peripheral_tiles_sent = v
-            .get("peripheral_tiles_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let peripheral_tiles_skipped = v
-            .get("peripheral_tiles_skipped")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let focus_saved_bandwidth_bytes = v
-            .get("focus_saved_bandwidth_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if focus_enabled
-            || focus_tiles_sent > 0
-            || peripheral_tiles_sent > 0
-            || peripheral_tiles_skipped > 0
-            || focus_saved_bandwidth_bytes > 0
-        {
-            println!(
-                "  Foveated Focus:   status: {} · mode: {focus_mode} · radius: {focus_radius}px · skip_ratio: {focus_skip_ratio} · focus_tiles: {focus_tiles_sent} · peripheral_sent: {peripheral_tiles_sent} · peripheral_skipped: {peripheral_tiles_skipped} · saved: {focus_saved_bandwidth_bytes}B",
-                if focus_enabled { "enabled" } else { "disabled" }
-            );
-        }
-        let tile_palette_enabled = v
-            .get("tile_palette_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_palette_max_colors = v
-            .get("tile_palette_max_colors")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(16);
-        let tile_palette_solid_tiles = v
-            .get("tile_palette_solid_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_palette_bilevel_tiles = v
-            .get("tile_palette_bilevel_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_palette_palette_tiles = v
-            .get("tile_palette_palette_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_palette_truecolor_tiles = v
-            .get("tile_palette_truecolor_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_palette_saved_bytes = v
-            .get("tile_palette_saved_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_palette_enabled
-            || tile_palette_solid_tiles > 0
-            || tile_palette_bilevel_tiles > 0
-            || tile_palette_palette_tiles > 0
-            || tile_palette_truecolor_tiles > 0
-            || tile_palette_saved_bytes > 0
-        {
-            println!(
-                "  Tile Palette:     status: {} · max_colors: {tile_palette_max_colors} · solid: {tile_palette_solid_tiles} · bilevel: {tile_palette_bilevel_tiles} · palette: {tile_palette_palette_tiles} · truecolor: {tile_palette_truecolor_tiles} · saved: {tile_palette_saved_bytes}B",
-                if tile_palette_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-        let tile_predict_enabled = v
-            .get("tile_predict_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_predict_filter_mode = v
-            .get("tile_predict_filter_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("auto");
-        let tile_predict_enable_rct = v
-            .get("tile_predict_enable_rct")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let tile_predict_tiles_sent = v
-            .get("tile_predict_tiles_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_predict_saved_bytes = v
-            .get("tile_predict_saved_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_predict_enabled || tile_predict_tiles_sent > 0 || tile_predict_saved_bytes > 0 {
-            println!(
-                "  Tile Predict:     status: {} · filter: {tile_predict_filter_mode} · rct: {tile_predict_enable_rct} · predict_tiles: {tile_predict_tiles_sent} · saved: {tile_predict_saved_bytes}B",
-                if tile_predict_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-        let tile_present_enabled = v
-            .get("tile_present_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_present_vsync_mode = v
-            .get("tile_present_vsync_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("off");
-        let tile_present_double_buffer = v
-            .get("tile_present_double_buffer")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let tile_present_tear_prevention = v
-            .get("tile_present_tear_prevention")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let tile_present_committed_transactions = v
-            .get("tile_present_committed_transactions")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_present_swapped_frames = v
-            .get("tile_present_swapped_frames")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_present_torn_frames_prevented = v
-            .get("tile_present_torn_frames_prevented")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_present_avg_swap_latency_us = v
-            .get("tile_present_avg_swap_latency_us")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_present_enabled
-            || tile_present_committed_transactions > 0
-            || tile_present_swapped_frames > 0
-        {
-            println!(
-                "  Tile Present:     status: {} · vsync: {tile_present_vsync_mode} · double_buf: {tile_present_double_buffer} · anti_tear: {tile_present_tear_prevention} · committed_tx: {tile_present_committed_transactions} · swapped: {tile_present_swapped_frames} · torn_prevented: {tile_present_torn_frames_prevented} · avg_latency: {tile_present_avg_swap_latency_us}µs",
-                if tile_present_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-        let tile_nack_enabled = v
-            .get("tile_nack_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_nack_timeout_ms = v
-            .get("tile_nack_timeout_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(20);
-        let tile_nack_max_retries = v
-            .get("tile_nack_max_retries")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(2);
-        let tile_nack_requests_sent = v
-            .get("tile_nack_requests_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_nack_tiles_retransmitted = v
-            .get("tile_nack_tiles_retransmitted")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_nack_degraded_commits = v
-            .get("tile_nack_degraded_commits")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_nack_enabled
-            || tile_nack_requests_sent > 0
-            || tile_nack_tiles_retransmitted > 0
-            || tile_nack_degraded_commits > 0
-        {
-            println!(
-                "  Tile Micro-NACK:  status: {} · timeout: {tile_nack_timeout_ms}ms · max_retries: {tile_nack_max_retries} · nack_sent: {tile_nack_requests_sent} · retransmitted: {tile_nack_tiles_retransmitted} · degraded: {tile_nack_degraded_commits}",
-                if tile_nack_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-        let tile_saliency_enabled = v
-            .get("tile_saliency_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_saliency_high_threshold = v
-            .get("tile_saliency_high_threshold")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(120);
-        let tile_saliency_low_threshold = v
-            .get("tile_saliency_low_threshold")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(40);
-        let tile_saliency_drop_background_on_congestion = v
-            .get("tile_saliency_drop_background_on_congestion")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let tile_saliency_critical_tiles = v
-            .get("tile_saliency_critical_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_saliency_normal_tiles = v
-            .get("tile_saliency_normal_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_saliency_background_tiles = v
-            .get("tile_saliency_background_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_saliency_background_skipped = v
-            .get("tile_saliency_background_skipped")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_saliency_enabled
-            || tile_saliency_critical_tiles > 0
-            || tile_saliency_normal_tiles > 0
-            || tile_saliency_background_tiles > 0
-            || tile_saliency_background_skipped > 0
-        {
-            println!(
-                "  Tile Saliency:    status: {} · high_thresh: {tile_saliency_high_threshold} · low_thresh: {tile_saliency_low_threshold} · drop_bg_congest: {tile_saliency_drop_background_on_congestion} · critical: {tile_saliency_critical_tiles} · normal: {tile_saliency_normal_tiles} · background: {tile_saliency_background_tiles} · bg_skipped: {tile_saliency_background_skipped}",
-                if tile_saliency_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-        let tile_lod_enabled = v
-            .get("tile_lod_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_lod_max_lod = v
-            .get("tile_lod_max_lod")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1);
-        let tile_lod_auto_lod_on_congestion = v
-            .get("tile_lod_auto_lod_on_congestion")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let tile_lod0_tiles = v
-            .get("tile_lod0_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_lod1_tiles = v
-            .get("tile_lod1_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_lod2_tiles = v
-            .get("tile_lod2_tiles")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_lod_bytes_saved = v
-            .get("tile_lod_bytes_saved")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_lod_enabled
-            || tile_lod0_tiles > 0
-            || tile_lod1_tiles > 0
-            || tile_lod2_tiles > 0
-            || tile_lod_bytes_saved > 0
-        {
-            println!(
-                "  Tile LoD Downsample: status: {} · max_lod: Lod{tile_lod_max_lod} · auto_lod_congest: {tile_lod_auto_lod_on_congestion} · lod0: {tile_lod0_tiles} · lod1: {tile_lod1_tiles} · lod2: {tile_lod2_tiles} · bytes_saved: {tile_lod_bytes_saved} B",
-                if tile_lod_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-        let tile_batch_enabled = v
-            .get("tile_batch_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_batch_target_chunk_bytes = v
-            .get("tile_batch_target_chunk_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1200);
-        let tile_batch_pacing_interval_us = v
-            .get("tile_batch_pacing_interval_us")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(200);
-        let tile_batches_sent = v
-            .get("tile_batches_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_chunks_sent = v
-            .get("tile_chunks_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_batch_avg_chunk_bytes = v
-            .get("tile_batch_avg_chunk_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_batch_pacing_pauses = v
-            .get("tile_batch_pacing_pauses")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_batch_enabled
-            || tile_batches_sent > 0
-            || tile_chunks_sent > 0
-            || tile_batch_pacing_pauses > 0
-        {
-            println!(
-                "  Tile Batching:    status: {} · target_chunk: {tile_batch_target_chunk_bytes} B · pacing: {tile_batch_pacing_interval_us} µs · batches: {tile_batches_sent} · chunks: {tile_chunks_sent} · avg_chunk: {tile_batch_avg_chunk_bytes} B · pauses: {tile_batch_pacing_pauses}",
-                if tile_batch_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-        let tile_motion_enabled = v
-            .get("tile_motion_enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let tile_motion_max_displacement = v
-            .get("tile_motion_max_displacement")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(32);
-        let tile_motion_min_match_ratio = v
-            .get("tile_motion_min_match_ratio")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(90);
-        let tile_motion_tiles_sent = v
-            .get("tile_motion_tiles_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_motion_fallback_tiles_sent = v
-            .get("tile_motion_fallback_tiles_sent")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let tile_motion_bytes_saved = v
-            .get("tile_motion_bytes_saved")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        if tile_motion_enabled
-            || tile_motion_tiles_sent > 0
-            || tile_motion_fallback_tiles_sent > 0
-            || tile_motion_bytes_saved > 0
-        {
-            println!(
-                "  Tile Motion Est:  status: {} · max_disp: {tile_motion_max_displacement} px · min_match: {tile_motion_min_match_ratio}% · motion_tiles: {tile_motion_tiles_sent} · fallback_tiles: {tile_motion_fallback_tiles_sent} · bytes_saved: {tile_motion_bytes_saved} B",
-                if tile_motion_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-        }
-    }
-    Ok(())
-}
-
-/// `tetherly-cli screen keyframe` -- Keyframe arm of the screen dispatcher.
-pub(crate) async fn screen_keyframe(json: bool, ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_post(ui_port, "/api/screen/keyframe", b"{}")
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
-    if code != 200 {
-        bail!(
+        anyhow::bail!(
             "screen keyframe request failed (HTTP {code}): {}",
             String::from_utf8_lossy(&resp)
         );
@@ -1364,27 +168,646 @@ pub(crate) async fn screen_keyframe(json: bool, ui_port: u16) -> Result<()> {
     if json {
         println!("{}", String::from_utf8_lossy(&resp).trim());
     } else {
-        let v: serde_json::Value =
-            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response JSON: {e}"))?;
-        let total = v
-            .get("keyframes_requested")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        println!("On-demand IDR keyframe requested from screen host. Total requested: {total}");
+        let rep: tetherly_node::ScreenControlReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        println!(
+            "Keyframe requested from host. State: {}, Target peer: {}",
+            rep.state,
+            rep.peer.as_deref().unwrap_or("none")
+        );
     }
     Ok(())
 }
 
-/// `tetherly-cli screen displays` -- Displays arm of the screen dispatcher.
-pub(crate) async fn screen_displays(json: bool, ui_port: u16) -> Result<()> {
-    let (code, resp) = loopback_get(ui_port, "/api/screen/displays")
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+/// `tetherly screen status` -- Status arm of the screen dispatcher.
+pub(crate) async fn screen_status(json: bool, ui_port: u16) -> Result<()> {
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "GET",
+        "/api/v1/screen",
+        None,
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
+    if code != 200 {
+        anyhow::bail!(
+            "screen status query failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&resp).trim());
+    } else {
+        let rep: tetherly_node::ScreenStatusReport =
+            serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        println!("Screen Channel Status:");
+        println!("  State:        {}", rep.state);
+        println!("  Allowed:      {}", rep.allowed);
+        println!("  Channel Open: {}", rep.channel_open);
+        if let Some(peer) = &rep.active_peer {
+            println!("  Active Peer:  {peer}");
+        }
+        println!("  Frames Sent:  {}", rep.sent);
+        println!("  Frames Recv:  {}", rep.received);
+        println!("  Frames Acked: {}", rep.acked);
+        println!("  In Flight:    {}", rep.in_flight);
+        println!("  Dropped:      {}", rep.dropped);
+        println!("  Refused:      {}", rep.refused);
+        println!("  Bytes Sent:   {}", rep.bytes);
+        println!("  Bytes Recv:   {}", rep.rx_bytes);
+        match rep.p95_frame_interval_us {
+            Some(us) => {
+                println!("  p95 Interval: {:.2} ms ({us} us)", us as f64 / 1000.0);
+            }
+            None => println!("  p95 Interval: (not yet measurable)"),
+        }
+        match rep.rtt_latest_us {
+            Some(us) => {
+                println!("  RTT (latest): {:.2} ms ({us} us)", us as f64 / 1000.0);
+            }
+            None => println!("  RTT (latest): (no ack yet)"),
+        }
+        match rep.rtt_p95_us {
+            Some(us) => {
+                println!("  RTT (p95):    {:.2} ms ({us} us)", us as f64 / 1000.0);
+            }
+            None => println!("  RTT (p95):    (no ack yet)"),
+        }
+        println!("  Congested:    {}", rep.is_congested);
+        println!("  Keyframe Req: {}", rep.keyframes_requested);
+        println!("  Gaps:         {}", rep.gaps);
+        if rep.bitrate_bps > 0 {
+            println!(
+                "  Bitrate:      {} kbps ({:.2} Mbps)",
+                rep.bitrate_bps / 1000,
+                rep.bitrate_bps as f64 / 1_000_000.0
+            );
+        }
+        if rep.fps_target > 0 {
+            println!("  FPS:          {} FPS", rep.fps_target);
+        }
+        if rep.scale_pct > 0 {
+            println!("  Scale:        {}%", rep.scale_pct);
+        }
+        if !rep.profile.is_empty() {
+            println!(
+                "  Profile:      {} (QP {}-{})",
+                rep.profile, rep.qp_min, rep.qp_max
+            );
+        }
+        if !rep.matrix_mode.is_empty() {
+            println!("  Matrix Mode:  {}", rep.matrix_mode);
+        }
+        if !rep.network_health.is_empty() {
+            println!("  Net Health:   {}", rep.network_health);
+        }
+        if !rep.playout_mode.is_empty() {
+            println!(
+                "  Playout Mode: {} ({:.1} ms delay, {:.2} ms jitter, {} buf)",
+                rep.playout_mode, rep.playout_delay_ms, rep.playout_jitter_ms, rep.playout_buffered
+            );
+        }
+        if !rep.cursor_mode.is_empty() {
+            println!(
+                "  Cursor Mode:  {} (pos: {},{}, vis: {}, shape: {}, tx: {}, rx: {})",
+                rep.cursor_mode,
+                rep.cursor_x,
+                rep.cursor_y,
+                rep.cursor_visible,
+                rep.cursor_shape,
+                rep.cursor_updates_sent,
+                rep.cursor_updates_received
+            );
+        }
+        if !rep.squelch_mode.is_empty() {
+            println!(
+                "  Squelch Mode: {} (squelched={}, suppressed_frames={})",
+                rep.squelch_mode, rep.is_squelched, rep.squelched_frames
+            );
+        }
+        if !rep.fec_mode.is_empty() {
+            println!(
+                "  FEC Mode:     {} (redundancy: {}%, recovered: {}, unrecoverable: {})",
+                rep.fec_mode,
+                rep.fec_redundancy_pct,
+                rep.fec_recovered_shards,
+                rep.fec_unrecoverable_blocks
+            );
+        }
+        if !rep.pacer_mode.is_empty() {
+            println!(
+                "  Pacer Mode:   {} (paced_packets: {}, bursts_smoothed: {}, avg_delay: {} us)",
+                rep.pacer_mode,
+                rep.pacer_packets_paced,
+                rep.pacer_bursts_smoothed,
+                rep.pacer_avg_delay_us
+            );
+        }
+        if !rep.trendline_mode.is_empty() {
+            println!(
+                "  Trendline:    {} [state: {}] (slope: {:.2} us/frame, overuse_cnt: {})",
+                rep.trendline_mode,
+                rep.trendline_state,
+                rep.trendline_slope_us,
+                rep.trendline_overuse_count
+            );
+        }
+        if !rep.harq_mode.is_empty() {
+            println!(
+                "  HARQ:         {} (sent_nacks: {}, rcvd_nacks: {}, retx_shards: {}, recovered: {}, buf: {}/{})",
+                rep.harq_mode,
+                rep.harq_nacks_sent,
+                rep.harq_nacks_received,
+                rep.harq_shards_retransmitted,
+                rep.harq_recovered_frames,
+                rep.harq_buffer_occupancy,
+                tetherly_core::SCREEN_HARQ_DEFAULT_BUFFER_CAPACITY
+            );
+        }
+        if !rep.twcc_mode.is_empty() {
+            println!(
+                "  TWCC:         {} (sent_fb: {}, rcvd_fb: {}, rate: {:.2} Mbps, grad: {} us, loss: {:.2}%)",
+                rep.twcc_mode,
+                rep.twcc_feedbacks_sent,
+                rep.twcc_feedbacks_received,
+                rep.twcc_delivery_rate_bps as f64 / 1_000_000.0,
+                rep.twcc_delay_gradient_us,
+                rep.twcc_loss_ratio * 100.0
+            );
+        }
+        if !rep.probe_mode.is_empty() {
+            println!(
+                "  Probe:        {} (state: {}, trg: {}, ok: {}, fail: {}, target: {:.2} Mbps, emp: {:.2} Mbps)",
+                rep.probe_mode,
+                rep.probe_state,
+                rep.probes_triggered,
+                rep.probes_completed,
+                rep.probes_failed,
+                rep.probe_target_bps as f64 / 1_000_000.0,
+                rep.probe_measured_bps as f64 / 1_000_000.0
+            );
+        }
+        if !rep.sync_mode.is_empty() {
+            println!(
+                "  Sync:         {} (sent: {}, recv: {}, skew: {:.2} ms, drift: {:+.1} ppm, adj: {}, in-sync: {})",
+                rep.sync_mode,
+                rep.sync_beacons_sent,
+                rep.sync_beacons_received,
+                rep.sync_skew_us as f64 / 1_000.0,
+                rep.sync_clock_drift_ppm,
+                rep.sync_adjustments_applied,
+                rep.in_sync
+            );
+        }
+        if rep.display_count > 0 {
+            println!(
+                "  Display:      ID {} (total: {}, switches: {})",
+                rep.active_display_id, rep.display_count, rep.display_switches_count
+            );
+        }
+        if !rep.latency_mode.is_empty() {
+            println!(
+                "  Latency:      {} [bottleneck: {}] (total: {:.2} ms, P95: {:.2} ms, frames: {})",
+                rep.latency_mode,
+                rep.latency_bottleneck,
+                rep.latency_total_e2e_us as f64 / 1_000.0,
+                rep.latency_p95_e2e_us as f64 / 1_000.0,
+                rep.latency_frames_profiled
+            );
+        }
+        if !rep.tuning_mode.is_empty() {
+            println!(
+                "  Tuning:       {} [last: {} / {}] (actions: {}, recoveries: {})",
+                rep.tuning_mode,
+                rep.tuning_last_stage,
+                rep.tuning_last_action,
+                rep.tuning_actions_total,
+                rep.tuning_recoveries
+            );
+        }
+        if rep.recording_active || rep.peer_recording {
+            println!(
+                "  Recording:    local: {} (frames: {}) · peer_recording: {}",
+                rep.recording_active, rep.recording_frames, rep.peer_recording
+            );
+        }
+        if rep.playback_active || rep.playback_state != "idle" {
+            println!(
+                "  Playback:     state: {} (frame: {})",
+                rep.playback_state, rep.playback_frame
+            );
+        }
+        if rep.snapshot_count > 0 {
+            println!("  Snapshots:    {}", rep.snapshot_count);
+        }
+        if rep.watermark_enabled || rep.watermark_enforced || rep.watermark_frames > 0 {
+            println!(
+                "  Watermark:    enabled: {} · host_enforced: {} · frames: {}",
+                rep.watermark_enabled, rep.watermark_enforced, rep.watermark_frames
+            );
+        }
+        if rep.annotations_count > 0
+            || rep.laser_active
+            || rep.annotations_total > 0
+            || rep.laser_updates_total > 0
+            || rep.whiteboard_undo_count > 0
+            || rep.whiteboard_redo_count > 0
+        {
+            println!(
+                "  Annotations:  active: {} · total_added: {} · laser_active: {} · laser_updates: {}",
+                rep.annotations_count,
+                rep.annotations_total,
+                rep.laser_active,
+                rep.laser_updates_total
+            );
+            if rep.whiteboard_undo_count > 0
+                || rep.whiteboard_redo_count > 0
+                || rep.whiteboard_read_only
+                || rep.whiteboard_max_items != 1000
+            {
+                println!(
+                    "  Whiteboard:   undo_events: {} · redo_events: {} [read_only: {}, max: {}]",
+                    rep.whiteboard_undo_count,
+                    rep.whiteboard_redo_count,
+                    rep.whiteboard_read_only,
+                    rep.whiteboard_max_items
+                );
+            }
+        }
+        if rep.roi_active || rep.roi_zoom_percent != 100 || rep.roi_updates > 0 {
+            if rep.roi_active {
+                println!(
+                    "  ROI Viewport: active [x: {}, y: {}, {}x{}, zoom: {}%, updates: {}]",
+                    rep.roi_x,
+                    rep.roi_y,
+                    rep.roi_w,
+                    rep.roi_h,
+                    rep.roi_zoom_percent,
+                    rep.roi_updates
+                );
+            } else {
+                println!(
+                    "  ROI Viewport: inactive (full-screen) [zoom: {}%, updates: {}]",
+                    rep.roi_zoom_percent, rep.roi_updates
+                );
+            }
+        }
+        if rep.color_mode != "full_color32" || rep.color_updates > 0 {
+            println!(
+                "  Color Depth:  mode: {} · threshold: {} · updates: {}",
+                rep.color_mode, rep.color_threshold, rep.color_updates
+            );
+        }
+        if rep.delta_enabled || rep.delta_frames_sent > 0 || rep.delta_saved_bytes > 0 {
+            println!(
+                "  Delta Patch:  enabled: {} · interval: {} · delta_sent: {} · keyframes: {} · saved: {} B",
+                rep.delta_enabled,
+                rep.delta_keyframe_interval,
+                rep.delta_frames_sent,
+                rep.delta_keyframes_sent,
+                rep.delta_saved_bytes
+            );
+        }
+        if rep.metric_enabled || rep.metric_evaluated_frames > 0 {
+            let warn_str = if rep.metric_quality_warning {
+                " [QUALITY WARNING]"
+            } else {
+                ""
+            };
+            println!(
+                "  Visual Metric:enabled: {} · interval: {} · evaluated: {} · psnr: {:.2} dB · ssim: {:.4}{warn_str}",
+                rep.metric_enabled,
+                rep.metric_sample_interval,
+                rep.metric_evaluated_frames,
+                rep.metric_psnr_db,
+                rep.metric_ssim
+            );
+        }
+        if rep.qoe_enabled || rep.qoe_actions_total > 0 || rep.qoe_mode != "off" {
+            println!(
+                "  QoE Closed-Loop: mode: {} · target: {} dB / {}% · actions: {} · last: {}",
+                rep.qoe_mode,
+                rep.qoe_target_psnr_db,
+                rep.qoe_target_ssim_pct,
+                rep.qoe_actions_total,
+                rep.qoe_last_action
+            );
+        }
+        if rep.pir_enabled
+            || rep.pir_sweeps_completed > 0
+            || rep.pir_slices_sent > 0
+            || rep.pir_mode != "disabled"
+        {
+            println!(
+                "  PIR Anti-Burst: mode: {} · bands: {} · sweeps: {} · slices_sent: {}",
+                rep.pir_mode, rep.pir_bands, rep.pir_sweeps_completed, rep.pir_slices_sent
+            );
+        }
+        if rep.ltr_enabled || rep.ltr_anchors_established > 0 || rep.ltr_recoveries_completed > 0 {
+            println!(
+                "  LTR Recovery:   status: {} · auto_interval: {} · anchor_seq: #{} · anchors: {} · recoveries: {}",
+                if rep.ltr_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.ltr_auto_interval,
+                rep.ltr_current_seq,
+                rep.ltr_anchors_established,
+                rep.ltr_recoveries_completed
+            );
+        }
+        if rep.svc_enabled
+            || rep.svc_t0_sent > 0
+            || rep.svc_t1_sent > 0
+            || rep.svc_t1_dropped > 0
+            || rep.svc_mode != "disabled"
+        {
+            println!(
+                "  SVC-T Stream:   status: {} · mode: {} · drop_t1: {} · T0: {} · T1: {} · dropped: {}",
+                if rep.svc_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.svc_mode,
+                rep.svc_drop_t1,
+                rep.svc_t0_sent,
+                rep.svc_t1_sent,
+                rep.svc_t1_dropped
+            );
+        }
+        if rep.motion_enabled
+            || rep.motion_frames_sent > 0
+            || rep.motion_fallback_frames_sent > 0
+            || rep.motion_saved_bytes > 0
+        {
+            println!(
+                "  Motion Scroll:  status: {} · max_disp: {}px · motion_frames: {} · fallback: {} · saved: {}B",
+                if rep.motion_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.motion_max_displacement,
+                rep.motion_frames_sent,
+                rep.motion_fallback_frames_sent,
+                rep.motion_saved_bytes
+            );
+        }
+        if rep.tile_enabled
+            || rep.tile_frames_sent > 0
+            || rep.dirty_tiles_sent > 0
+            || rep.tile_saved_bytes > 0
+        {
+            println!(
+                "  Spatial Tile-Grid: status: {} · tile_size: {}px · grid_frames: {} · dirty_tiles: {} · skipped: {} · saved: {}B",
+                if rep.tile_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_size,
+                rep.tile_frames_sent,
+                rep.dirty_tiles_sent,
+                rep.skipped_tiles_count,
+                rep.tile_saved_bytes
+            );
+        }
+        if rep.tile_cache_enabled
+            || rep.tile_cache_entries > 0
+            || rep.tile_cache_hits > 0
+            || rep.tile_cache_misses > 0
+            || rep.tile_cache_saved_bytes > 0
+        {
+            let total_lookups = rep.tile_cache_hits + rep.tile_cache_misses;
+            let hit_pct = if total_lookups > 0 {
+                (rep.tile_cache_hits as f64 / total_lookups as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "  Tile Dictionary:  status: {} · entries: {} · hits: {} · misses: {} · hit_ratio: {:.1}% · saved: {}B",
+                if rep.tile_cache_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_cache_entries,
+                rep.tile_cache_hits,
+                rep.tile_cache_misses,
+                hit_pct,
+                rep.tile_cache_saved_bytes
+            );
+        }
+        if rep.focus_enabled
+            || rep.focus_tiles_sent > 0
+            || rep.peripheral_tiles_sent > 0
+            || rep.peripheral_tiles_skipped > 0
+            || rep.focus_saved_bandwidth_bytes > 0
+        {
+            println!(
+                "  Foveated Focus:   status: {} · mode: {} · radius: {}px · skip_ratio: {} · focus_tiles: {} · peripheral_sent: {} · peripheral_skipped: {} · saved: {}B",
+                if rep.focus_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.focus_mode,
+                rep.focus_radius,
+                rep.focus_peripheral_skip_ratio,
+                rep.focus_tiles_sent,
+                rep.peripheral_tiles_sent,
+                rep.peripheral_tiles_skipped,
+                rep.focus_saved_bandwidth_bytes
+            );
+        }
+        if rep.tile_palette_enabled
+            || rep.tile_palette_solid_tiles > 0
+            || rep.tile_palette_bilevel_tiles > 0
+            || rep.tile_palette_palette_tiles > 0
+            || rep.tile_palette_truecolor_tiles > 0
+            || rep.tile_palette_saved_bytes > 0
+        {
+            println!(
+                "  Tile Palette:     status: {} · max_colors: {} · solid: {} · bilevel: {} · palette: {} · truecolor: {} · saved: {}B",
+                if rep.tile_palette_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_palette_max_colors,
+                rep.tile_palette_solid_tiles,
+                rep.tile_palette_bilevel_tiles,
+                rep.tile_palette_palette_tiles,
+                rep.tile_palette_truecolor_tiles,
+                rep.tile_palette_saved_bytes
+            );
+        }
+        if rep.tile_predict_enabled
+            || rep.tile_predict_tiles_sent > 0
+            || rep.tile_predict_saved_bytes > 0
+        {
+            println!(
+                "  Tile Predict:     status: {} · filter: {} · rct: {} · predict_tiles: {} · saved: {}B",
+                if rep.tile_predict_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_predict_filter_mode,
+                rep.tile_predict_enable_rct,
+                rep.tile_predict_tiles_sent,
+                rep.tile_predict_saved_bytes
+            );
+        }
+        if rep.tile_present_enabled
+            || rep.tile_present_committed_transactions > 0
+            || rep.tile_present_swapped_frames > 0
+        {
+            println!(
+                "  Tile Present:     status: {} · vsync: {} · double_buf: {} · anti_tear: {} · committed_tx: {} · swapped: {} · torn_prevented: {} · avg_latency: {}µs",
+                if rep.tile_present_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_present_vsync_mode,
+                rep.tile_present_double_buffer,
+                rep.tile_present_tear_prevention,
+                rep.tile_present_committed_transactions,
+                rep.tile_present_swapped_frames,
+                rep.tile_present_torn_frames_prevented,
+                rep.tile_present_avg_swap_latency_us
+            );
+        }
+        if rep.tile_nack_enabled
+            || rep.tile_nack_requests_sent > 0
+            || rep.tile_nack_tiles_retransmitted > 0
+            || rep.tile_nack_degraded_commits > 0
+        {
+            println!(
+                "  Tile Micro-NACK:  status: {} · timeout: {}ms · max_retries: {} · nack_sent: {} · retransmitted: {} · degraded: {}",
+                if rep.tile_nack_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_nack_timeout_ms,
+                rep.tile_nack_max_retries,
+                rep.tile_nack_requests_sent,
+                rep.tile_nack_tiles_retransmitted,
+                rep.tile_nack_degraded_commits
+            );
+        }
+        if rep.tile_saliency_enabled
+            || rep.tile_saliency_critical_tiles > 0
+            || rep.tile_saliency_normal_tiles > 0
+            || rep.tile_saliency_background_tiles > 0
+            || rep.tile_saliency_background_skipped > 0
+        {
+            println!(
+                "  Tile Saliency:    status: {} · high_thresh: {} · low_thresh: {} · drop_bg_congest: {} · critical: {} · normal: {} · background: {} · bg_skipped: {}",
+                if rep.tile_saliency_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_saliency_high_threshold,
+                rep.tile_saliency_low_threshold,
+                rep.tile_saliency_drop_background_on_congestion,
+                rep.tile_saliency_critical_tiles,
+                rep.tile_saliency_normal_tiles,
+                rep.tile_saliency_background_tiles,
+                rep.tile_saliency_background_skipped
+            );
+        }
+        if rep.tile_lod_enabled
+            || rep.tile_lod0_tiles > 0
+            || rep.tile_lod1_tiles > 0
+            || rep.tile_lod2_tiles > 0
+            || rep.tile_lod_bytes_saved > 0
+        {
+            println!(
+                "  Tile LoD Downsample: status: {} · max_lod: Lod{} · auto_lod_congest: {} · lod0: {} · lod1: {} · lod2: {} · bytes_saved: {} B",
+                if rep.tile_lod_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_lod_max_lod,
+                rep.tile_lod_auto_lod_on_congestion,
+                rep.tile_lod0_tiles,
+                rep.tile_lod1_tiles,
+                rep.tile_lod2_tiles,
+                rep.tile_lod_bytes_saved
+            );
+        }
+        if rep.tile_batch_enabled
+            || rep.tile_batches_sent > 0
+            || rep.tile_chunks_sent > 0
+            || rep.tile_batch_pacing_pauses > 0
+        {
+            println!(
+                "  Tile Batching:    status: {} · target_chunk: {} B · pacing: {} µs · batches: {} · chunks: {} · avg_chunk: {} B · pauses: {}",
+                if rep.tile_batch_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_batch_target_chunk_bytes,
+                rep.tile_batch_pacing_interval_us,
+                rep.tile_batches_sent,
+                rep.tile_chunks_sent,
+                rep.tile_batch_avg_chunk_bytes,
+                rep.tile_batch_pacing_pauses
+            );
+        }
+        if rep.tile_motion_enabled
+            || rep.tile_motion_tiles_sent > 0
+            || rep.tile_motion_fallback_tiles_sent > 0
+            || rep.tile_motion_bytes_saved > 0
+        {
+            println!(
+                "  Tile Motion Est:  status: {} · max_disp: {} px · min_match: {}% · motion_tiles: {} · fallback_tiles: {} · bytes_saved: {} B",
+                if rep.tile_motion_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                rep.tile_motion_max_displacement,
+                rep.tile_motion_min_match_ratio,
+                rep.tile_motion_tiles_sent,
+                rep.tile_motion_fallback_tiles_sent,
+                rep.tile_motion_bytes_saved
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `tetherly screen displays` -- Displays arm of the screen dispatcher.
+pub(crate) async fn screen_displays(json: bool, ui_port: u16) -> Result<()> {
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "GET",
+        "/api/v1/screen/displays",
+        None,
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
             "screen displays query failed (HTTP {code}): {}",
@@ -1426,18 +849,24 @@ pub(crate) async fn screen_displays(json: bool, ui_port: u16) -> Result<()> {
     Ok(())
 }
 
-/// `tetherly-cli screen switch` -- Switch arm of the screen dispatcher.
+/// `tetherly screen switch` -- Switch arm of the screen dispatcher.
 pub(crate) async fn screen_switch(display_id: u8, json: bool, ui_port: u16) -> Result<()> {
     let req = serde_json::json!({ "display_id": display_id });
     let body = serde_json::to_vec(&req)?;
-    let (code, resp) = loopback_post(ui_port, "/api/screen/switch", &body)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/screen/switch",
+        Some(&body),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                     start one with `tetherly --data-dir <dir> run` first"
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
             "display switch failed (HTTP {code}): {}",
@@ -1457,37 +886,40 @@ pub(crate) async fn screen_switch(display_id: u8, json: bool, ui_port: u16) -> R
     Ok(())
 }
 
-/// `tetherly-cli screen snapshot` -- Snapshot arm of the screen dispatcher.
+/// `tetherly screen snapshot` -- Snapshot arm of the screen dispatcher.
 pub(crate) async fn screen_snapshot(
     out: Option<String>,
     format: String,
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let (code, resp) = if let Some(path) = out {
+    let (method, uri, body) = if let Some(path) = out {
         let body = serde_json::to_vec(&serde_json::json!({
             "format": format,
             "out": path,
         }))?;
-        tetherly_loopback::loopback_post(ui_port, "/api/v1/screen/snapshot", &body)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                     start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?
+        ("POST", "/api/v1/screen/snapshot".to_string(), Some(body))
     } else {
-        let uri = format!("/api/v1/screen/snapshot?format={format}");
-        tetherly_loopback::loopback_get(ui_port, &uri)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
-                 start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?
+        (
+            "GET",
+            format!("/api/v1/screen/snapshot?format={format}"),
+            None,
+        )
     };
+    let (code, resp) = tetherly_node::loopback_request(
+        ui_port,
+        method,
+        &uri,
+        body.as_deref(),
+        tetherly_node::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
             "screen snapshot failed (HTTP {code}): {}",
@@ -1504,7 +936,7 @@ pub(crate) async fn screen_snapshot(
     Ok(())
 }
 
-/// `tetherly-cli screen laser` -- Laser arm of the screen dispatcher.
+/// `tetherly screen laser` -- Laser arm of the screen dispatcher.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn screen_laser(
     x: Option<u16>,
@@ -1517,14 +949,20 @@ pub(crate) async fn screen_laser(
     ui_port: u16,
 ) -> Result<()> {
     if status || (x.is_none() && y.is_none() && !off && color.is_none() && radius.is_none()) {
-        let (code, resp) = loopback_get(ui_port, "/api/screen/laser")
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+        let (code, resp) = tetherly_node::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/screen/laser",
+            None,
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                      start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            )
+        })?;
         if code != 200 {
             anyhow::bail!(
                 "screen laser query failed (HTTP {code}): {}",
@@ -1592,14 +1030,20 @@ pub(crate) async fn screen_laser(
             payload.insert("radius".to_string(), serde_json::json!(r));
         }
         let bytes = serde_json::to_vec(&payload)?;
-        let (code, resp) = loopback_post(ui_port, "/api/screen/laser", &bytes)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+        let (code, resp) = tetherly_node::loopback_request(
+            ui_port,
+            "POST",
+            "/api/v1/screen/laser",
+            Some(&bytes),
+            tetherly_node::api_token_for(ui_port).as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                      start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            )
+        })?;
         if code != 200 {
             anyhow::bail!(
                 "screen laser update failed (HTTP {code}): {}",
@@ -1627,7 +1071,7 @@ pub(crate) async fn screen_laser(
 
 pub(crate) fn print_screen_snapshot_report(rep: &serde_json::Value) {
     println!("Screen Snapshot (Zero-Dependency BMP Pipeline, ADR-103):");
-    let ok = rep.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ok = true; // v1 contract folds the legacy `ok` envelope (HTTP 200 implies success)
     let source = rep
         .get("source")
         .and_then(|v| v.as_str())
