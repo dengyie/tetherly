@@ -121,12 +121,13 @@ impl Node {
             let port = self.control_port();
             let now = std::time::Instant::now();
 
-            // 1. Explicit configured overlay targets (tests / static overrides): no backoff.
+            // 1. Explicit configured overlay targets (tests / static overrides):
+            //    operator-supplied unicast targets honor armed pairing PINs and skip backoff.
             for addr in self.shared.cfg.overlay.extra_peers.clone() {
                 if self.already_live_on_ip(addr) {
                     continue;
                 }
-                if let Err(e) = self.dial_overlay_probe(addr).await {
+                if let Err(e) = self.dial(addr).await {
                     debug!(%e, %addr, "overlay extra_peer dial");
                 }
             }

@@ -3220,40 +3220,31 @@ impl Node {
                 e.parse::<tetherly_core::ScreenEdge>()
                     .unwrap_or(tetherly_core::ScreenEdge::Right)
             } else {
-                let tun_edge = self
-                    .shared
-                    .active_input_tunnel
-                    .lock()
-                    .expect("active_input_tunnel")
-                    .as_ref()
-                    .and_then(|s| s.requested_edge.map(Into::into));
-                tun_edge.unwrap_or_else(|| {
-                    let peer_opt = self.shared.input_peer.lock().expect("input_peer").clone();
-                    let layout = self.shared.topology_layout.lock().expect("topology_layout");
-                    peer_opt
-                        .and_then(|p| {
-                            let p_str = p.to_string();
-                            layout.neighbors.iter().find_map(|(e, n)| {
-                                if n.peer_id == p_str {
-                                    Some((*e).into())
-                                } else {
-                                    None
-                                }
-                            })
+                let peer_opt = self.shared.input_peer.lock().expect("input_peer").clone();
+                let layout = self.shared.topology_layout.lock().expect("topology_layout");
+                peer_opt
+                    .and_then(|p| {
+                        let p_str = p.to_string();
+                        layout.neighbors.iter().find_map(|(e, n)| {
+                            if n.peer_id == p_str {
+                                Some((*e).into())
+                            } else {
+                                None
+                            }
                         })
-                        .or_else(|| {
-                            [
-                                DisplayEdge::Left,
-                                DisplayEdge::Right,
-                                DisplayEdge::Top,
-                                DisplayEdge::Bottom,
-                            ]
-                            .into_iter()
-                            .find(|e| layout.neighbors.contains_key(e))
-                            .map(Into::into)
-                        })
-                        .unwrap_or(tetherly_core::ScreenEdge::Right)
-                })
+                    })
+                    .or_else(|| {
+                        [
+                            DisplayEdge::Left,
+                            DisplayEdge::Right,
+                            DisplayEdge::Top,
+                            DisplayEdge::Bottom,
+                        ]
+                        .into_iter()
+                        .find(|e| layout.neighbors.contains_key(e))
+                        .map(Into::into)
+                    })
+                    .unwrap_or(tetherly_core::ScreenEdge::Right)
             };
             server.set_edge(active_edge);
             // Speed-aware Top/Bottom redundancy band (macOS menu bar /
