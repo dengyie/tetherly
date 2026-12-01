@@ -5,9 +5,18 @@ use super::cmd_core::print_event;
 use super::util::{format_bytes, format_speed, format_timestamp_ago, now_ms, now_secs, url_encode};
 use super::*;
 
+fn admin_auth_hint(code: u16) -> &'static str {
+    if (code == 401 || code == 403) && cfg!(windows) {
+        " (hint: /api/v1/transfers requires the daemon's admin api.token; run from an elevated Administrator terminal or share via the Tetherly desktop window's Shelf)"
+    } else {
+        ""
+    }
+}
+
 /// `tetherly send` -- Send arm of the top-level dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send(
+    data_dir: &std::path::Path,
     paths: Vec<PathBuf>,
     name: Option<String>,
     peer: Option<String>,
@@ -25,12 +34,15 @@ pub(crate) async fn send(
     let is_multi = all || tag.is_some() || group.is_some() || device_type.is_some();
     if is_multi {
         for path in &paths {
-            let path_str = path
+            let (staged_path, staged_name) = tetherly_node::stage_cli_send_path(data_dir, path)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let path_str = staged_path
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("path contains invalid UTF-8"))?;
+            let effective_name = name.clone().or(staged_name);
             let payload = serde_json::json!({
                 "path": path_str,
-                "name": name,
+                "name": effective_name,
                 "peer": peer,
                 "tag": tag,
                 "group": group,
@@ -50,8 +62,9 @@ pub(crate) async fn send(
                     })?;
             if code != 200 {
                 anyhow::bail!(
-                    "node refused targeted file send (HTTP {code}): {}",
-                    String::from_utf8_lossy(&resp)
+                    "node refused targeted file send (HTTP {code}): {}{}",
+                    String::from_utf8_lossy(&resp),
+                    admin_auth_hint(code)
                 );
             }
             if json {
@@ -116,12 +129,15 @@ pub(crate) async fn send(
     }
     if paths.len() == 1 {
         let path = &paths[0];
-        let path_str = path
+        let (staged_path, staged_name) = tetherly_node::stage_cli_send_path(data_dir, path)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let path_str = staged_path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("path contains invalid UTF-8"))?;
+        let effective_name = name.or(staged_name);
         let payload = serde_json::json!({
             "path": path_str,
-            "name": name,
+            "name": effective_name,
             "peer": peer,
         });
         let bytes = serde_json::to_vec(&payload)?;
@@ -148,8 +164,9 @@ pub(crate) async fn send(
         })?;
         if code != 200 {
             anyhow::bail!(
-                "node refused file send (HTTP {code}): {}",
-                String::from_utf8_lossy(&resp)
+                "node refused file send (HTTP {code}): {}{}",
+                String::from_utf8_lossy(&resp),
+                admin_auth_hint(code)
             );
         }
         if json {
@@ -229,12 +246,17 @@ pub(crate) async fn send(
         if name.is_some() {
             anyhow::bail!("--name cannot be specified when sending multiple files in batch");
         }
-        let path_strs: Vec<String> = paths
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
+        let mut items = Vec::with_capacity(paths.len());
+        for p in &paths {
+            let (staged_path, staged_name) = tetherly_node::stage_cli_send_path(data_dir, p)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            items.push(serde_json::json!({
+                "path": staged_path.to_string_lossy().to_string(),
+                "name": staged_name,
+            }));
+        }
         let payload = serde_json::json!({
-            "paths": path_strs,
+            "items": items,
             "peer": peer,
         });
         let bytes = serde_json::to_vec(&payload)?;
@@ -249,8 +271,9 @@ pub(crate) async fn send(
             })?;
         if code != 200 {
             anyhow::bail!(
-                "node refused batch file send (HTTP {code}): {}",
-                String::from_utf8_lossy(&resp)
+                "node refused batch file send (HTTP {code}): {}{}",
+                String::from_utf8_lossy(&resp),
+                admin_auth_hint(code)
             );
         }
         if json {

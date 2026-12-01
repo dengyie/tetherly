@@ -483,6 +483,13 @@ struct Shared {
     /// stale task exiting late (e.g. after a takeover rebuilt the channel)
     /// must not kill the new channel.
     input_out: Mutex<Option<(u64, mpsc::Sender<InnerFrame>)>>,
+    /// Peer device owning the live `input_out` socket (`None` in synthetic
+    /// queue-only unit tests), so multi-neighbor switching knows when
+    /// `open_input` must replace an existing channel to a different peer.
+    input_out_peer: Mutex<Option<DeviceId>>,
+    /// Last approached live neighbor `(edge, peer_id)` on a multi-neighbor
+    /// topology hub, preferred by `configured_roaming_target` while local.
+    preferred_roam_target: Mutex<Option<(tetherly_core::DisplayEdge, DeviceId)>>,
     input_reconnect_deadline: Mutex<Option<std::time::Instant>>,
     input_buffered_frames: Mutex<VecDeque<InnerFrame>>,
     live: Mutex<HashMap<DeviceId, LivePeer>>,
@@ -1045,10 +1052,11 @@ struct Shared {
     /// The generation check and all slot clears must be one critical section;
     /// otherwise an old task can check ownership, yield, and clear a successor.
     pub(crate) screen_registration: AsyncMutex<()>,
-    /// Handle of the running inbound input-client task. A newer accept
-    /// aborts the previous one so stacked inbound sessions can never leave
-    /// two clients racing on `input_sink` / the real injection sink.
-    input_client_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Per-peer handles of running inbound input-client tasks (`45719`).
+    /// Keying by `DeviceId` aborts stacked reconnects from the SAME peer while
+    /// allowing 3+ devices to hold idle pre-armed channels simultaneously
+    /// without ping-pong aborting each other every second.
+    input_client_task: Mutex<HashMap<DeviceId, (u64, tokio::task::JoinHandle<()>)>>,
     /// Single-dialer gate for `open_input`. Concurrent callers (link watcher
     /// tick, takeover attach, UI) must not open competing connections to the
     /// same peer: the loser's session would become a zombie and flip

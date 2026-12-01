@@ -124,6 +124,7 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
             ui_port,
         } => {
             cmd_files::send(
+                &cfg.data_dir,
                 paths,
                 name,
                 peer,

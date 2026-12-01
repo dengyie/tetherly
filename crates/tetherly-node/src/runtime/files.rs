@@ -284,6 +284,35 @@ pub(super) fn validate_send_source_path(
     Ok(canonical)
 }
 
+/// Stage a local CLI file path into `<data_dir>/send/drag/<rand>/<safe_name>`
+/// (hard-linking when on the same volume, copying otherwise) when `requested`
+/// is an existing regular file outside `<data_dir>/send/`. Paths already inside
+/// `<data_dir>/send/` (including relative staging paths) pass through untouched.
+pub fn stage_cli_send_path(
+    data_dir: &std::path::Path,
+    requested: &std::path::Path,
+) -> Result<(std::path::PathBuf, Option<String>), String> {
+    if validate_send_source_path(data_dir, requested).is_ok() {
+        return Ok((requested.to_path_buf(), None));
+    }
+    if requested
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("file path must not contain '..' components".to_string());
+    }
+    let sym = std::fs::symlink_metadata(requested)
+        .map_err(|e| format!("cannot access {}: {e}", requested.display()))?;
+    if sym.file_type().is_symlink() {
+        return Err(format!("refusing to stage symlink {}", requested.display()));
+    }
+    let now_ms = tetherly_core::now_ms();
+    let staging = crate::store::send_staging_dir(data_dir);
+    let _ = crate::store::ensure_private_dir(&staging);
+    let (staged, safe_name) = super::drag_handoff::stage_user_file(&staging, requested, now_ms)?;
+    Ok((staged, Some(safe_name)))
+}
+
 impl Node {
     /// Validate a path supplied to any privileged file-send operation.
     pub fn validate_send_source_path(
@@ -3026,6 +3055,15 @@ mod send_path_policy_tests {
         );
         assert!(validate_send_source_path(&data, &outside).is_err());
         assert!(validate_send_source_path(&data, Path::new("../outside.txt")).is_err());
+
+        let (staged, staged_name) = super::stage_cli_send_path(&data, &outside).unwrap();
+        assert_eq!(staged_name.as_deref(), Some("outside.txt"));
+        assert!(validate_send_source_path(&data, &staged).is_ok());
+
+        let (passthrough, pass_name) = super::stage_cli_send_path(&data, &inside).unwrap();
+        assert_eq!(passthrough, inside);
+        assert_eq!(pass_name, None);
+        assert!(super::stage_cli_send_path(&data, Path::new("../outside.txt")).is_err());
 
         let _ = std::fs::remove_dir_all(data);
     }

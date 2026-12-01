@@ -22,6 +22,8 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 /// Monotonic generation counter for outbound input channels.
 static INPUT_CHANNEL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Monotonic generation counter for inbound per-peer input client tasks.
+static INPUT_CLIENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Monotonic epoch for pre-armed input tunnel grants. Bumped on every
 /// grant construction (controller pre-arm AND target accept) so a stale
@@ -415,6 +417,38 @@ impl Node {
             }
             (None, None) => (None, None),
         };
+
+        // Multi-controller coexistence (3+ devices): while another peer
+        // actively holds the Remote cursor seat on this Target screen, a
+        // background idle pre-arm (`entry_x == None && entry_y == None`) from
+        // a third node's watcher must NOT hijack `active_input_tunnel`,
+        // `input_peer`, or `engine.edge()` mid-roam. Acknowledge with screen
+        // dimensions so the idle peer's watcher stays satisfied without
+        // disturbing the live roaming session.
+        let other_peer_roaming_here = clamped_entry_x.is_none()
+            && clamped_entry_y.is_none()
+            && self.input_seat() == Some(CursorSeat::Remote)
+            && self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel")
+                .as_ref()
+                .is_some_and(|s| s.role == InputTunnelRole::Target && s.peer_id != peer_str);
+        if other_peer_roaming_here {
+            let resp = InputTunnelRespFrame {
+                session_id: frame.session_id,
+                accepted: true,
+                reject_reason: None,
+                capture_width: Some(width),
+                capture_height: Some(height),
+                timestamp_ms: now_ms,
+            };
+            if let Ok(inner) = resp.to_frame() {
+                let _ = self.send_to(peer, inner).await;
+            }
+            return;
+        }
 
         let session = ActiveInputTunnelSession {
             session_id: frame.session_id.clone(),
@@ -1606,6 +1640,7 @@ impl Node {
         // second dial (gen N+1) on the first drive — production trace
         // showed two `channel_open` per takeover and a stalled first entry.
         *self.shared.input_out.lock().expect("input_out") = None;
+        *self.shared.input_out_peer.lock().expect("input_out_peer") = None;
         let inner = req_frame.to_frame()?;
         tracing::info!(session_id = %session_id, peer = %peer_str, "input tunnel attach: controller session pre-armed");
         if let Err(e) = self.send_to(&peer_id, inner).await {
@@ -2075,7 +2110,14 @@ impl Node {
         // ClipHint (the client counts it without touching the cursor) and
         // rebuild on a dead queue instead of trusting the slot.
         if self.input_channel_open_sync() {
-            let probe_alive = {
+            let same_peer = self
+                .shared
+                .input_out_peer
+                .lock()
+                .expect("input_out_peer")
+                .as_ref()
+                .is_none_or(|p| p == peer);
+            let probe_alive = if same_peer {
                 let probe = {
                     let mut engine = self.shared.input_engine.lock().expect("engine");
                     let seq = engine.next_seq();
@@ -2101,12 +2143,19 @@ impl Node {
                     }
                     Err(_) => false,
                 }
+            } else {
+                false
             };
             if probe_alive {
                 return Ok(());
             }
-            warn!("input channel probe found a dead queue; rebuilding");
+            if same_peer {
+                warn!("input channel probe found a dead queue; rebuilding");
+            } else {
+                info!(%peer, "switching outbound input channel to target peer");
+            }
             *self.shared.input_out.lock().expect("input_out") = None;
+            *self.shared.input_out_peer.lock().expect("input_out_peer") = None;
         }
         if self
             .shared
@@ -2200,6 +2249,7 @@ impl Node {
             .expect("buffered")
             .clear();
         *self.shared.input_out.lock().expect("input_out") = None;
+        *self.shared.input_out_peer.lock().expect("input_out_peer") = None;
         let peer = self.shared.input_peer.lock().expect("input_peer").take();
         self.shared
             .input_engine
@@ -2801,6 +2851,22 @@ impl Node {
                     }
                 }
             }
+            if let Some((pref_edge, pref_id)) = self
+                .shared
+                .preferred_roam_target
+                .lock()
+                .expect("preferred_roam_target")
+                .clone()
+            {
+                if layout
+                    .neighbors
+                    .get(&pref_edge)
+                    .is_some_and(|n| n.peer_id == pref_id.as_str())
+                    && live.contains_key(&pref_id)
+                {
+                    return Some((pref_id, Some(pref_edge)));
+                }
+            }
             for edge in [
                 DisplayEdge::Left,
                 DisplayEdge::Right,
@@ -2825,6 +2891,68 @@ impl Node {
         } else {
             None
         }
+    }
+
+    /// When a hub node has multiple neighbors in `topology_layout.neighbors`
+    /// (e.g. `right -> laptop-win` AND `bottom -> mac-local`) and no single-edge
+    /// `input_policy.edge` override, detect which live neighbor boundary the
+    /// local cursor `(x, y)` is currently approaching so `drive_input_delta`
+    /// can switch the pre-armed outbound channel/grant to that neighbor.
+    fn approaching_topology_neighbor(
+        &self,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+        width: i32,
+        height: i32,
+    ) -> Option<(DisplayEdge, DeviceId)> {
+        const APPROACH_BAND_PX: i32 = 24;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let layout = self.shared.topology_layout.lock().expect("topology_layout");
+        if layout.neighbors.is_empty() {
+            return None;
+        }
+        let live = self.shared.live.lock().expect("live");
+        let candidates: [(DisplayEdge, bool, i32); 4] = [
+            (
+                DisplayEdge::Right,
+                x >= width.saturating_sub(APPROACH_BAND_PX) && dx >= 0,
+                (width.saturating_sub(1) - x).max(0),
+            ),
+            (
+                DisplayEdge::Left,
+                x <= APPROACH_BAND_PX && dx <= 0,
+                x.max(0),
+            ),
+            (
+                DisplayEdge::Bottom,
+                y >= height.saturating_sub(APPROACH_BAND_PX) && dy >= 0,
+                (height.saturating_sub(1) - y).max(0),
+            ),
+            (DisplayEdge::Top, y <= APPROACH_BAND_PX && dy <= 0, y.max(0)),
+        ];
+        let mut best: Option<(i32, DisplayEdge, DeviceId)> = None;
+        for (edge, matched, dist) in candidates {
+            if !matched {
+                continue;
+            }
+            let Some(n) = layout.neighbors.get(&edge) else {
+                continue;
+            };
+            let Ok(id) = DeviceId::parse(&n.peer_id) else {
+                continue;
+            };
+            if !live.contains_key(&id) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(b_dist, _, _)| dist < *b_dist) {
+                best = Some((dist, edge, id));
+            }
+        }
+        best.map(|(_, edge, id)| (edge, id))
     }
 
     /// Resolve the peer a self-heal dial should target. Same priority chain
@@ -3094,6 +3222,96 @@ impl Node {
                 .expect("deadline");
             dl.map(|d| std::time::Instant::now() < d).unwrap_or(false)
         };
+        let session_drives_this_node_ctrl = self
+            .shared
+            .remote_session
+            .lock()
+            .expect("remote_session")
+            .as_ref()
+            .is_some_and(|s| !s.role.is_receiving());
+        // Multi-neighbor topology hub: while in the Local seat with no legacy
+        // single-edge override, switch the pre-armed outbound channel/grant to
+        // whichever live neighbor edge `(x, y)` is approaching.
+        if !in_grace
+            && !session_drives_this_node_ctrl
+            && self.input_engine_seat() == CursorSeat::Local
+            && self.policy_edge_str().is_none()
+        {
+            if let Some((approach_edge, approach_peer)) =
+                self.approaching_topology_neighbor(x, y, dx, dy, width, height)
+            {
+                *self
+                    .shared
+                    .preferred_roam_target
+                    .lock()
+                    .expect("preferred_roam_target") = Some((approach_edge, approach_peer.clone()));
+                let tunnel_other = self
+                    .shared
+                    .active_input_tunnel
+                    .lock()
+                    .expect("active_input_tunnel")
+                    .as_ref()
+                    .is_some_and(|s| {
+                        s.role == tetherly_core::InputTunnelRole::Controller
+                            && s.peer_id != approach_peer.as_str()
+                    });
+                let chan_other = self
+                    .shared
+                    .input_out_peer
+                    .lock()
+                    .expect("input_out_peer")
+                    .as_ref()
+                    .is_some_and(|p| p != &approach_peer);
+                if tunnel_other || chan_other {
+                    if self.kick_attach(&approach_peer) {
+                        self.trace_input(
+                            "attach_kick",
+                            format!(
+                                "multi-neighbor switch -> {approach_peer} edge={approach_edge:?}"
+                            ),
+                        );
+                        let rt = tokio::runtime::Handle::try_current()
+                            .ok()
+                            .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
+                        if let Some(handle) = rt {
+                            let node = self.clone_handle();
+                            handle.spawn(async move {
+                                if node.active_tunnel_role()
+                                    == Some(tetherly_core::InputTunnelRole::Controller)
+                                {
+                                    let _ = node
+                                        .input_tunnel_release(Some("switching topology edge"))
+                                        .await;
+                                }
+                                if let Err(e) = node
+                                    .input_tunnel_attach(
+                                        &approach_peer.to_string(),
+                                        Some(approach_edge),
+                                        None,
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    tracing::debug!(
+                                        peer = %approach_peer,
+                                        %e,
+                                        "multi-neighbor switch attach failed"
+                                    );
+                                }
+                                node.shared
+                                    .input_attaching
+                                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                            });
+                        } else {
+                            self.shared
+                                .input_attaching
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    return Ok(None);
+                }
+            }
+        }
         if !self.input_channel_open_sync() && !in_grace {
             {
                 let remote = self.input_engine_seat() == CursorSeat::Remote;
@@ -3148,13 +3366,6 @@ impl Node {
         // deltas are the session's input stream (m6_10: guarding them
         // dead-ended the session mouse, the "Windows mouse cannot control
         // the Mac" bug class).
-        let session_drives_this_node_ctrl = self
-            .shared
-            .remote_session
-            .lock()
-            .expect("remote_session")
-            .as_ref()
-            .is_some_and(|s| !s.role.is_receiving());
         if !in_grace
             && !session_drives_this_node_ctrl
             && self.active_tunnel_role() != Some(tetherly_core::InputTunnelRole::Controller)
@@ -4763,6 +4974,7 @@ impl Node {
 
         let channel_gen = INPUT_CHANNEL_SEQ.fetch_add(1, Ordering::SeqCst);
         *self.shared.input_out.lock().expect("input_out") = Some((channel_gen, tx));
+        *self.shared.input_out_peer.lock().expect("input_out_peer") = Some(peer_id.clone());
         *self.shared.input_peer.lock().expect("input_peer") = Some(peer_id.clone());
         self.trace_input(
             "channel_open",
@@ -4882,6 +5094,7 @@ impl Node {
                 if let Some((gen, _)) = out.as_ref() {
                     if *gen == channel_gen {
                         *out = None;
+                        *node.shared.input_out_peer.lock().expect("input_out_peer") = None;
                     }
                 }
             }
@@ -5023,7 +5236,20 @@ impl Node {
 
     pub(super) async fn attach_input_client(&self, mut sess: ActiveSession) {
         let peer_id = sess.peer_id.clone();
-        *self.shared.input_peer.lock().expect("input_peer") = Some(peer_id.clone());
+        let peer_key = peer_id.clone();
+        let client_gen = INPUT_CLIENT_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        // Do NOT overwrite `input_peer` while this node is actively controlling
+        // another peer or while another peer holds the Remote seat on this
+        // screen — an idle background 45719 accept from a 3rd device must not
+        // clobber keymap/topology/supersession attribution.
+        {
+            let controlling = self.active_tunnel_role() == Some(InputTunnelRole::Controller);
+            let remote_busy = self.input_seat() == Some(CursorSeat::Remote);
+            let mut p_guard = self.shared.input_peer.lock().expect("input_peer");
+            if p_guard.is_none() || (!controlling && !remote_busy) {
+                *p_guard = Some(peer_id.clone());
+            }
+        }
         let real = self.shared.input_real_sink.clone();
         let mut client = InputClient::new(DualInputSink::new(real));
         let mut stop = self.shared.shutdown.subscribe();
@@ -5048,6 +5274,65 @@ impl Node {
                                 node.shared.telemetry.record_input_rx(f_len);
                                 node.note_inbound_tunnel_activity(peer_id.as_str());
                                 if let Ok(ev) = InputEvent::from_frame(&frame) {
+                                    // Unfocused ClipHint probes (`open_input` liveness
+                                    // checks from idle peers) must never overwrite
+                                    // `input_sink` or `input_seat`.
+                                    if matches!(ev.kind, InputKind::ClipHint) && !client.focused() {
+                                        let _ = client.apply(ev);
+                                        node.shared
+                                            .input_rx_applied
+                                            .store(client.applied(), Ordering::SeqCst);
+                                        continue;
+                                    }
+                                    let controlling_someone =
+                                        node.active_tunnel_role() == Some(InputTunnelRole::Controller);
+                                    let another_peer_focused =
+                                        node.input_seat() == Some(CursorSeat::Remote)
+                                            && node
+                                                .shared
+                                                .input_peer
+                                                .lock()
+                                                .expect("input_peer")
+                                                .as_ref()
+                                                .is_some_and(|p| p != &peer_id);
+                                    if matches!(ev.kind, InputKind::Enter) {
+                                        // Guard against two physical mice fighting
+                                        // simultaneously: ignore a competing Enter if
+                                        // another peer actively moved within 1.5s.
+                                        if another_peer_focused {
+                                            let now_ms = node.shared.clock.unix_ms();
+                                            let other_active = node
+                                                .shared
+                                                .active_input_tunnel
+                                                .lock()
+                                                .expect("active_input_tunnel")
+                                                .as_ref()
+                                                .is_some_and(|s| {
+                                                    s.role == InputTunnelRole::Target
+                                                        && s.peer_id != peer_id.as_str()
+                                                        && now_ms.saturating_sub(s.last_activity_ms)
+                                                            < 1500
+                                                });
+                                            if other_active {
+                                                tracing::debug!(
+                                                    peer = %peer_id,
+                                                    "ignoring competing Enter while another controller is active"
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                        if controlling_someone {
+                                            let _ = node.input_stop().await;
+                                        }
+                                        *node.shared.input_peer.lock().expect("input_peer") =
+                                            Some(peer_id.clone());
+                                        node.sync_target_tunnel_on_enter(&peer_id);
+                                    } else if !client.focused()
+                                        && (controlling_someone || another_peer_focused)
+                                    {
+                                        let _ = client.apply(ev);
+                                        continue;
+                                    }
                                     // Diagnostic (v0.1.81): log the entry placement
                                     // moment — Enter and the first Move after it —
                                     // so a mis-placed crossing cursor is attributable
@@ -5265,6 +5550,21 @@ impl Node {
                     }
                 }
             }
+            // Remove our own handle from the per-peer task table if no newer
+            // connection from the same peer has superseded it.
+            {
+                let mut tasks = node
+                    .shared
+                    .input_client_task
+                    .lock()
+                    .expect("input_client_task");
+                if tasks
+                    .get(&peer_id)
+                    .is_some_and(|(gen, _)| *gen == client_gen)
+                {
+                    tasks.remove(&peer_id);
+                }
+            }
             // Supersession guard (mirror of the server-side one): after a
             // takeover this node may already be the Controller with a live
             // roaming engine — the dying target-era session must not force
@@ -5281,8 +5581,14 @@ impl Node {
                 // the Controller with a live roaming engine — the dying
                 // target-era session must not force it back to Local.
                 Some(s) => s.role == InputTunnelRole::Target && s.peer_id == peer_id.as_str(),
-                // Bare input channel (no tunnel session): legacy behavior.
-                None => true,
+                // Bare input channel (no tunnel session): only tear down if
+                // this peer actually owned focus / `input_peer` (an idle 3rd
+                // peer disconnecting must not clear another peer's state).
+                None => {
+                    client.focused()
+                        || node.shared.input_peer.lock().expect("input_peer").as_ref()
+                            == Some(&peer_id)
+                }
             };
             // Always release held buttons and modifier keys on the physical
             // sink when an inbound session closes, even if a reverse takeover
@@ -5298,18 +5604,99 @@ impl Node {
             }
         });
 
-        // Abort any previous inbound client task: stacked accepts (reconnect
-        // races, controller takeover) must never leave two clients applying
-        // frames against the same injection sink.
+        // Abort any previous inbound client task FROM THE SAME PEER: stacked
+        // reconnects from one peer never race on `input_sink`, while idle
+        // pre-armed channels from OTHER peers coexist peacefully.
         let mut guard = self
             .shared
             .input_client_task
             .lock()
             .expect("input_client_task");
-        if let Some(old) = guard.replace(task) {
+        if let Some((_, old)) = guard.insert(peer_key, (client_gen, task)) {
             old.abort();
         }
         drop(guard);
+    }
+
+    /// Ensure `active_input_tunnel` and `input_engine.edge()` match `peer` when
+    /// `InputKind::Enter` arrives over a persistent `45719` channel (e.g. when
+    /// another idle peer's pre-arm had last written `active_input_tunnel`).
+    fn sync_target_tunnel_on_enter(&self, peer: &DeviceId) {
+        if self.remote_session_active() {
+            return;
+        }
+        let peer_str = peer.to_string();
+        let target_edge: tetherly_core::ScreenEdge = {
+            let tun_edge = self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel")
+                .as_ref()
+                .and_then(|s| {
+                    if s.role == InputTunnelRole::Target && s.peer_id == peer_str {
+                        s.requested_edge
+                    } else {
+                        None
+                    }
+                });
+            if let Some(e) = tun_edge {
+                let se: tetherly_core::ScreenEdge = e.into();
+                se.opposite()
+            } else if let Some(e) = self.policy_edge_str().as_deref() {
+                e.parse::<tetherly_core::ScreenEdge>()
+                    .unwrap_or(tetherly_core::ScreenEdge::Right)
+            } else {
+                let layout = self.shared.topology_layout.lock().expect("topology_layout");
+                layout
+                    .neighbors
+                    .iter()
+                    .find_map(|(de, n)| {
+                        if n.peer_id == peer_str {
+                            Some((*de).into())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(tetherly_core::ScreenEdge::Right)
+            }
+        };
+        {
+            let mut engine = self.shared.input_engine.lock().expect("engine");
+            engine.set_edge(target_edge);
+            let (ew, eh) = crate::platform::screen_size();
+            engine.resize(ew.max(1), eh.max(1));
+        }
+        let now_ms = self.shared.clock.unix_ms();
+        let (width, height) = {
+            let layout = self.shared.topology_layout.lock().expect("topology_layout");
+            (layout.display.width, layout.display.height)
+        };
+        let mut guard = self
+            .shared
+            .active_input_tunnel
+            .lock()
+            .expect("active_input_tunnel");
+        let needs_sync = match guard.as_ref() {
+            Some(s) => s.role == InputTunnelRole::Target && s.peer_id != peer_str,
+            None => false,
+        };
+        if needs_sync {
+            let req_edge: DisplayEdge = target_edge.opposite().into();
+            *guard = Some(ActiveInputTunnelSession {
+                session_id: format!("tun_{now_ms}"),
+                peer_id: peer_str,
+                role: InputTunnelRole::Target,
+                requested_edge: Some(req_edge),
+                entry_x: None,
+                entry_y: None,
+                capture_width: Some(width),
+                capture_height: Some(height),
+                started_at_ms: now_ms,
+                last_activity_ms: now_ms,
+                pre_arm_epoch: next_pre_arm_epoch(),
+            });
+        }
     }
 
     /// Append one decision to the input-engine trace ring (drops the oldest
@@ -9067,5 +9454,262 @@ mod attach_channel_tests {
             .unwrap()
             .insert(peer_id.clone(), live(vec![cap.clone()]));
         assert!(node.peer_supports_fine_input(&peer_id));
+    }
+}
+
+#[cfg(test)]
+mod multi_peer_coexistence_tests {
+    use super::*;
+    use tetherly_core::EdgeNeighbor;
+
+    fn dummy_live_peer(id: &DeviceId) -> crate::runtime::trust::LivePeer {
+        crate::runtime::trust::LivePeer {
+            device_id: id.clone(),
+            name: "peer".into(),
+            platform: "windows".into(),
+            addr: "127.0.0.1:45717".parse().unwrap(),
+            handshake_hash: [0u8; 32],
+            file_port: Some(45718),
+            input_port: Some(45719),
+            screen_port: Some(45720),
+            caps: Vec::new(),
+            path: tetherly_core::PathKind::Lan,
+            rtt_ms: Some(1),
+            last_seen_ms: 1000,
+        }
+    }
+
+    fn ephemeral_cfg(name: &str) -> (NodeConfig, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-3node-{name}-{}-{}",
+            std::process::id(),
+            tetherly_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = NodeConfig {
+            name: name.into(),
+            data_dir: dir.clone(),
+            control_port: 0,
+            file_port: 0,
+            input_port: 0,
+            screen_port: 0,
+            ui_port: 0,
+            advertise: false,
+            memory_clip: true,
+            memory_notifier: true,
+            loopback_only: true,
+            reconnect: false,
+            ..NodeConfig::default()
+        };
+        (cfg, dir)
+    }
+
+    #[tokio::test]
+    async fn three_node_idle_input_channels_coexist_without_aborting_each_other() {
+        let (hub_cfg, d_hub) = ephemeral_cfg("hub-win");
+        let hub = Node::start(hub_cfg).unwrap();
+        let hub_run = hub.clone_handle();
+        tokio::spawn(async move {
+            let _ = hub_run.run().await;
+        });
+
+        let (p1_cfg, d_p1) = ephemeral_cfg("mac-peer");
+        let p1 = Node::start(p1_cfg).unwrap();
+        let p1_run = p1.clone_handle();
+        tokio::spawn(async move {
+            let _ = p1_run.run().await;
+        });
+
+        let (p2_cfg, d_p2) = ephemeral_cfg("laptop-peer");
+        let p2 = Node::start(p2_cfg).unwrap();
+        let p2_run = p2.clone_handle();
+        tokio::spawn(async move {
+            let _ = p2_run.run().await;
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while (hub.control_port() == 0 || hub.input_port() == 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_ne!(hub.control_port(), 0);
+        assert_ne!(hub.input_port(), 0);
+
+        let pin1 = [1, 2, 3, 4, 5, 6, 7, 8];
+        hub.set_pin(pin1);
+        p1.set_pin(pin1);
+        p1.dial(hub.control_addr()).await.unwrap();
+
+        let pin2 = [8, 7, 6, 5, 4, 3, 2, 1];
+        hub.set_pin(pin2);
+        p2.set_pin(pin2);
+        p2.dial(hub.control_addr()).await.unwrap();
+
+        let hub_id = hub.identity().device_id().clone();
+        let p1_id = p1.identity().device_id().clone();
+        let p2_id = p2.identity().device_id().clone();
+
+        // Wait until CapsUpdate populates hub's input_port on both peers.
+        let cap_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < cap_deadline {
+            let ok1 = p1
+                .shared
+                .live
+                .lock()
+                .unwrap()
+                .get(&hub_id)
+                .and_then(|l| l.input_port)
+                .is_some();
+            let ok2 = p2
+                .shared
+                .live
+                .lock()
+                .unwrap()
+                .get(&hub_id)
+                .and_then(|l| l.input_port)
+                .is_some();
+            if ok1 && ok2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        p1.open_input(&hub_id).await.unwrap();
+        p2.open_input(&hub_id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        assert_eq!(
+            hub.shared.input_client_task.lock().unwrap().len(),
+            2,
+            "both inbound 45719 client tasks must coexist without aborting each other"
+        );
+        assert!(p1.input_channel_open_sync());
+        assert!(p2.input_channel_open_sync());
+
+        // Probing p1 again must keep p1 AND p2 alive.
+        p1.open_input(&hub_id).await.unwrap();
+        p2.open_input(&hub_id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(hub.shared.input_client_task.lock().unwrap().len(), 2);
+
+        // Now p2 pre-arms and crosses into hub; a background idle pre-arm and
+        // ClipHint probe from p1 must NOT hijack hub's active Remote seat.
+        p2.input_tunnel_attach(&hub_id.to_string(), Some(DisplayEdge::Left), None, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        p2.send_input_events(
+            vec![
+                InputEvent::enter(1),
+                InputEvent::move_to(
+                    2,
+                    tetherly_core::SCREEN_UNITS / 2,
+                    tetherly_core::SCREEN_UNITS / 2,
+                ),
+            ],
+            "test_p2_roam",
+        )
+        .unwrap();
+        let roam_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hub.input_seat() != Some(CursorSeat::Remote)
+            && tokio::time::Instant::now() < roam_deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(hub.input_seat(), Some(CursorSeat::Remote));
+        assert_eq!(*hub.shared.input_peer.lock().unwrap(), Some(p2_id.clone()));
+
+        // Background idle pre-arm + ClipHint probe from p1 while p2 is roaming:
+        hub.receive_input_tunnel_request(
+            &p1_id,
+            InputTunnelRequestFrame {
+                session_id: "tun_idle_p1".into(),
+                client_device_id: p1_id.to_string(),
+                requested_edge: Some(DisplayEdge::Top),
+                entry_x: None,
+                entry_y: None,
+                timestamp_ms: tetherly_core::now_ms(),
+            },
+        )
+        .await;
+        p1.open_input(&hub_id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        assert_eq!(
+            hub.input_seat(),
+            Some(CursorSeat::Remote),
+            "idle ClipHint probe from 3rd node must not clobber Remote seat"
+        );
+        assert_eq!(
+            *hub.shared.input_peer.lock().unwrap(),
+            Some(p2_id.clone()),
+            "idle pre-arm from 3rd node must not steal input_peer from active controller"
+        );
+        assert_eq!(
+            hub.shared
+                .active_input_tunnel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.peer_id.as_str()),
+            Some(p2_id.as_str()),
+            "active Target tunnel must stay bound to p2 during p1's idle pre-arm"
+        );
+
+        hub.shutdown();
+        p1.shutdown();
+        p2.shutdown();
+        let _ = std::fs::remove_dir_all(d_hub);
+        let _ = std::fs::remove_dir_all(d_p1);
+        let _ = std::fs::remove_dir_all(d_p2);
+    }
+
+    #[test]
+    fn multi_neighbor_approaching_edge_switches_preferred_roam_target() {
+        let (hub, _dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("multi-neighbor-hub");
+        let right_peer = DeviceId::from_id_pk(&[61u8; 32]);
+        let bottom_peer = DeviceId::from_id_pk(&[62u8; 32]);
+        {
+            let mut live = hub.shared.live.lock().unwrap();
+            live.insert(right_peer.clone(), dummy_live_peer(&right_peer));
+            live.insert(bottom_peer.clone(), dummy_live_peer(&bottom_peer));
+        }
+        {
+            let mut layout = hub.shared.topology_layout.lock().unwrap();
+            layout.neighbors.insert(
+                DisplayEdge::Right,
+                EdgeNeighbor {
+                    peer_id: right_peer.to_string(),
+                    peer_edge: DisplayEdge::Left,
+                    offset: 0,
+                },
+            );
+            layout.neighbors.insert(
+                DisplayEdge::Bottom,
+                EdgeNeighbor {
+                    peer_id: bottom_peer.to_string(),
+                    peer_edge: DisplayEdge::Top,
+                    offset: 0,
+                },
+            );
+        }
+
+        assert_eq!(
+            hub.approaching_topology_neighbor(1918, 540, 4, 0, 1920, 1080),
+            Some((DisplayEdge::Right, right_peer.clone()))
+        );
+        assert_eq!(
+            hub.approaching_topology_neighbor(960, 1078, 0, 4, 1920, 1080),
+            Some((DisplayEdge::Bottom, bottom_peer.clone()))
+        );
+        *hub.shared.preferred_roam_target.lock().unwrap() =
+            Some((DisplayEdge::Bottom, bottom_peer.clone()));
+        assert_eq!(
+            hub.configured_roaming_target(),
+            Some((bottom_peer, Some(DisplayEdge::Bottom)))
+        );
     }
 }
