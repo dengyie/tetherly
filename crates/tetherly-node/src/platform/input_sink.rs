@@ -418,7 +418,7 @@ pub(super) static INJECTED_MODIFIER_FLAGS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// The keyboard-modifier `CGEventFlag` a Win32 VK carries, if any.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 pub(super) fn modifier_event_flag(code: u16) -> Option<objc2_core_graphics::CGEventFlags> {
     use objc2_core_graphics::CGEventFlags;
     match code {
@@ -438,7 +438,7 @@ pub(super) fn modifier_event_flag(code: u16) -> Option<objc2_core_graphics::CGEv
 /// - modifier up: the keyup still carries the mask (hardware behavior) and
 ///   the state drops it afterwards;
 /// - any other key: post with the currently held masks, state unchanged.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 pub(super) fn next_injected_flags(
     state: u64,
     code: u16,
