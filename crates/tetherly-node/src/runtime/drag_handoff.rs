@@ -21,7 +21,7 @@
 
 use super::*;
 use std::path::{Path, PathBuf};
-use tetherly_core::drag::{DragCancelReason, DragControlMsg};
+use tetherly_core::drag::{DragCancelReason, DragControlMsg, DragRelayAction, DRAG_HOP_CAP};
 use tetherly_core::frame::FileMeta;
 use tetherly_core::DeviceId;
 use tokio::sync::oneshot;
@@ -68,6 +68,14 @@ pub(crate) struct OutgoingDrag {
     pub(crate) pulled: bool,
 }
 
+/// A drag picked up on a remote target peer (`source_peer`) by this
+/// controller and carried across onto `target_peer` (or back onto self).
+#[derive(Debug, Clone)]
+pub(crate) struct RelayedDrag {
+    pub(crate) source_peer: DeviceId,
+    pub(crate) target_peer: DeviceId,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DragHandoffState {
     outgoing: HashMap<u64, u64>,
@@ -82,6 +90,11 @@ pub(crate) struct DragHandoffState {
     /// at the injected LMB down on the controlled side.
     pub(crate) pb_baseline: Option<i64>,
     pub(crate) out: Option<OutgoingDrag>,
+    /// Controller side: relayed drag picked up from a remote screen.
+    pub(crate) relayed: Option<RelayedDrag>,
+    /// Source side: controller-initiated relay waiting for local drag probe:
+    /// `controller_peer -> (target_peer, already_released, registered_ms)`.
+    pub(crate) pending_relay_targets: HashMap<DeviceId, (DeviceId, bool, u64)>,
     /// Carries the cursor brought back (drag id → when). A pull honoured
     /// just before the return must not re-announce the carry afterwards:
     /// v0.3.2 field log, the late enter made the receiver take the same
@@ -151,7 +164,7 @@ impl DragHandoffState {
     }
 
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    fn register_probe(&mut self) -> (u64, oneshot::Receiver<Vec<String>>) {
+    pub(crate) fn register_probe(&mut self) -> (u64, oneshot::Receiver<Vec<String>>) {
         self.next_probe = self.next_probe.wrapping_add(1).max(1);
         let id = self.next_probe;
         let (tx, rx) = oneshot::channel();
@@ -559,16 +572,57 @@ impl Node {
         self.handoff_inject(true, false);
     }
 
+    /// Target side: release an injected local LMB after probing completes.
+    pub(crate) fn release_local_lmb(&self) {
+        self.handoff_inject(false, true);
+    }
+
+    fn spawn_drag_control_msg(&self, peer: DeviceId, msg: DragControlMsg, err_ctx: &'static str) {
+        let node = self.clone_handle();
+        let rt = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
+        if let Some(h) = rt {
+            h.spawn(async move {
+                if let Err(e) = node.send_drag_control(&peer, &msg).await {
+                    warn!(peer = %peer, error = %e, "{err_ctx}");
+                }
+            });
+        }
+    }
+
+    /// Finish an outgoing carry after LMB release (local physical release on
+    /// the controller, or relayed release from the multi-hop controller).
+    pub(crate) fn finish_released_outgoing_drag(&self, mut out: OutgoingDrag) {
+        if out.pulled {
+            if let Some(drag_id) = out.announced {
+                self.spawn_drag_control_msg(
+                    out.peer,
+                    DragControlMsg::RemoteDropConfirm {
+                        drag_id,
+                        drop_norm_x: 0.5,
+                        drop_norm_y: 0.5,
+                    },
+                    "native drag: release notice failed",
+                );
+            }
+            return;
+        }
+        match out.files.take() {
+            Some(files) => {
+                self.spawn_handoff(out.peer, files, out.announced);
+            }
+            None => {
+                let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+                out.released = true;
+                st.out = Some(out);
+            }
+        }
+    }
+
     /// Controller side: physical LMB observed (any seat).
     pub(crate) fn drag_handoff_on_lmb(&self, seat: CursorSeat, down: bool) {
         // v0.2.99: the baseline is refreshed on every RELEASE (any seat).
-        // No OS drag can start between a release and the next press, so the
-        // count read here predates the next gesture's drag however late the
-        // blocking read runs. Reading it at the press (pre-v0.2.99) raced
-        // the drag itself: a delayed read saw the post-drag count, and the
-        // probe reported "no files" (production 2026-11-26, daemon under
-        // launchd Background throttling). A press only fills a missing one.
-        // Only macOS has a drag pasteboard; elsewhere the baseline stays None.
         let refresh = cfg!(target_os = "macos")
             && (!down
                 || self
@@ -579,7 +633,6 @@ impl Node {
                     .pb_baseline
                     .is_none());
         if refresh {
-            // Off the hook thread: the pasteboard read is an IPC.
             let node = self.clone_handle();
             let rt = tokio::runtime::Handle::try_current()
                 .ok()
@@ -589,55 +642,47 @@ impl Node {
             }
         }
         if seat != CursorSeat::Remote {
-            let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
-            st.local_lmb_down = down;
-            if down {
-                st.out = None;
+            let relayed = {
+                let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+                st.local_lmb_down = down;
+                if down {
+                    st.out = None;
+                    st.relayed = None;
+                    None
+                } else {
+                    st.relayed.take()
+                }
+            };
+            if let Some(r) = relayed {
+                self.spawn_drag_control_msg(
+                    r.source_peer,
+                    DragControlMsg::RemoteDragRelay {
+                        action: DragRelayAction::Release,
+                    },
+                    "drag relay: local release notice failed",
+                );
             }
             return;
         }
         if down {
             return;
         }
-        let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
-        st.local_lmb_down = false;
-        let Some(mut out) = st.out.take() else {
-            return;
+        let (out_opt, relayed_opt) = {
+            let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+            st.local_lmb_down = false;
+            (st.out.take(), st.relayed.take())
         };
-        if out.pulled {
-            // v0.3.0: already offered. The receiver's drag source sees the
-            // forwarded button-up itself; the confirm is the backstop for a
-            // release that beat the helper's own press.
-            drop(st);
-            if let Some(drag_id) = out.announced {
-                let node = self.clone_handle();
-                let rt = tokio::runtime::Handle::try_current()
-                    .ok()
-                    .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
-                if let Some(h) = rt {
-                    h.spawn(async move {
-                        let confirm = DragControlMsg::RemoteDropConfirm {
-                            drag_id,
-                            drop_norm_x: 0.5,
-                            drop_norm_y: 0.5,
-                        };
-                        if let Err(e) = node.send_drag_control(&out.peer, &confirm).await {
-                            warn!(peer = %out.peer, error = %e, "native drag: release notice failed");
-                        }
-                    });
-                }
-            }
-            return;
+        if let Some(r) = relayed_opt {
+            self.spawn_drag_control_msg(
+                r.source_peer,
+                DragControlMsg::RemoteDragRelay {
+                    action: DragRelayAction::Release,
+                },
+                "drag relay: remote release notice failed",
+            );
         }
-        match out.files.take() {
-            Some(files) => {
-                drop(st);
-                self.spawn_handoff(out.peer, files, out.announced);
-            }
-            None => {
-                out.released = true;
-                st.out = Some(out);
-            }
+        if let Some(out) = out_opt {
+            self.finish_released_outgoing_drag(out);
         }
     }
 
@@ -668,19 +713,13 @@ impl Node {
         let Some(h) = rt else { return };
         h.spawn(async move {
             let files = node.probe_drag_files(baseline).await;
-            // The physical release never reaches this machine's OS while the
-            // seat is remote: end the local drag (Esc so nothing drops at
-            // the edge) and release the button it still believes is held,
-            // ONLY if the carry was not already cancelled by a quick return
-            // back to the local seat while probing.
             let still_remote_carry = node
                 .shared
                 .drag_handoff
                 .lock()
                 .expect("drag_handoff")
                 .out
-                .as_ref()
-                .is_some_and(|o| o.peer == peer);
+                .is_some();
             if still_remote_carry {
                 node.handoff_inject(!files.is_empty(), true);
             }
@@ -688,36 +727,35 @@ impl Node {
                 info!(peer = %peer, "lmb held across the edge; no dragged files on the pasteboard");
             }
             let now = node.now_ms();
-            // Still held: tell the peer what is being carried now, so its
-            // screen shows the files while the cursor moves over it. The
-            // files are published only after the enter is queued, so a
-            // release in between hands off behind it (frames keep order).
             let announce = {
                 let mut st = node.shared.drag_handoff.lock().expect("drag_handoff");
                 let Some(mut out) = st.out.take() else {
                     return; // cancelled (returned to local) while probing
                 };
-                if out.peer != peer || files.is_empty() {
+                if files.is_empty() {
                     return;
                 }
-                info!(peer = %peer, count = files.len(), "file drag left the screen");
+                let target_peer = out.peer.clone();
+                info!(peer = %target_peer, count = files.len(), "file drag left the screen");
                 if out.released {
-                    None
+                    Some((target_peer, None))
                 } else {
                     let drag_id = random_u64();
                     out.announced = Some(drag_id);
                     st.out = Some(out);
                     st.note_outgoing(drag_id, now);
-                    Some(drag_id)
+                    Some((target_peer, Some(drag_id)))
                 }
             };
-            let Some(drag_id) = announce else {
-                node.spawn_handoff(peer, files, None);
+            let Some((target_peer, Some(drag_id))) = announce else {
+                if let Some((target_peer, None)) = announce {
+                    node.spawn_handoff(target_peer, files, None);
+                }
                 return;
             };
             let enter = carry_enter(drag_id, &files);
-            if let Err(e) = node.send_drag_control(&peer, &enter).await {
-                warn!(peer = %peer, error = %e, "drag handoff: carry announce failed");
+            if let Err(e) = node.send_drag_control(&target_peer, &enter).await {
+                warn!(peer = %target_peer, error = %e, "drag handoff: carry announce failed");
             }
             let released = {
                 let mut st = node.shared.drag_handoff.lock().expect("drag_handoff");
@@ -726,11 +764,13 @@ impl Node {
                 };
                 if out.released {
                     true
-                } else if out.pulled {
-                    // The pull overtook the files: hand off right now.
+                } else if out.pulled && out.peer == target_peer {
+                    // The pull overtook the files: keep files on `out` so a subsequent
+                    // multi-hop transition can still re-announce to a 3rd screen.
+                    out.files = Some(files.clone());
                     st.out = Some(out);
                     drop(st);
-                    node.spawn_pulled_handoff(peer, files, drag_id);
+                    node.spawn_pulled_handoff(target_peer, files, drag_id);
                     return;
                 } else {
                     out.files = Some(files.clone());
@@ -739,22 +779,161 @@ impl Node {
                 }
             };
             if released {
-                node.spawn_handoff(peer, files, Some(drag_id));
+                node.spawn_handoff(target_peer, files, Some(drag_id));
             }
         });
+    }
+
+    /// Controller side: cursor hopped directly from `old_peer` to `new_peer`
+    /// while remaining in `Remote` seat. Re-targets any active origin drag or
+    /// coordinates remote-pickup relay if LMB is held.
+    pub(crate) fn drag_handoff_on_hop(
+        &self,
+        old_peer: &DeviceId,
+        new_peer: &DeviceId,
+        lmb_down: bool,
+    ) {
+        let now = self.now_ms();
+        enum HopAction {
+            Origin {
+                old_cancel: Option<(DeviceId, u64, DragCancelReason)>,
+                new_enter: Option<(DeviceId, u64, Vec<PathBuf>)>,
+            },
+            Relay(DeviceId, DragRelayAction),
+            None,
+        }
+        let action = {
+            let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+            if st.out.is_some() {
+                let (old_id, prev_peer, files_opt, released) = {
+                    let out = st.out.as_mut().expect("checked is_some");
+                    let old_id = out.announced.take();
+                    let prev_peer = std::mem::replace(&mut out.peer, new_peer.clone());
+                    out.pulled = false;
+                    (old_id, prev_peer, out.files.clone(), out.released)
+                };
+                if let Some(id) = old_id {
+                    st.note_returned(id, now);
+                }
+                let old_cancel = old_id.map(|id| {
+                    let reason = if self.peer_has_cap(&prev_peer, DRAG_HOP_CAP) {
+                        DragCancelReason::HoppedToAnotherPeer
+                    } else {
+                        DragCancelReason::DraggedBackToLocal
+                    };
+                    (prev_peer, id, reason)
+                });
+                let new_enter = if !released {
+                    files_opt.map(|files| {
+                        let new_id = random_u64();
+                        if let Some(out) = st.out.as_mut() {
+                            out.announced = Some(new_id);
+                        }
+                        st.note_outgoing(new_id, now);
+                        (new_peer.clone(), new_id, files)
+                    })
+                } else {
+                    None
+                };
+                HopAction::Origin {
+                    old_cancel,
+                    new_enter,
+                }
+            } else if let Some(relayed) = st.relayed.as_mut() {
+                let src = relayed.source_peer.clone();
+                if src == *new_peer {
+                    st.relayed = None;
+                    HopAction::Relay(src, DragRelayAction::Cancel)
+                } else {
+                    relayed.target_peer = new_peer.clone();
+                    HopAction::Relay(
+                        src,
+                        DragRelayAction::Hop {
+                            target_peer: new_peer.to_string(),
+                        },
+                    )
+                }
+            } else if lmb_down && self.peer_has_cap(old_peer, DRAG_HOP_CAP) {
+                st.relayed = Some(RelayedDrag {
+                    source_peer: old_peer.clone(),
+                    target_peer: new_peer.clone(),
+                });
+                HopAction::Relay(
+                    old_peer.clone(),
+                    DragRelayAction::Start {
+                        target_peer: new_peer.to_string(),
+                    },
+                )
+            } else {
+                HopAction::None
+            }
+        };
+        match action {
+            HopAction::Origin {
+                old_cancel,
+                new_enter,
+            } => {
+                if let Some((prev_peer, old_id, reason)) = old_cancel {
+                    self.spawn_drag_control_msg(
+                        prev_peer,
+                        DragControlMsg::RemoteDragCancel {
+                            drag_id: old_id,
+                            reason,
+                        },
+                        "drag handoff: hop cancel failed",
+                    );
+                }
+                if let Some((dst_peer, new_id, files)) = new_enter {
+                    self.spawn_drag_control_msg(
+                        dst_peer,
+                        carry_enter(new_id, &files),
+                        "drag handoff: hop announce failed",
+                    );
+                }
+            }
+            HopAction::Relay(src, act) => {
+                self.spawn_drag_control_msg(
+                    src,
+                    DragControlMsg::RemoteDragRelay { action: act },
+                    "drag handoff: relay hop failed",
+                );
+            }
+            HopAction::None => {}
+        }
     }
 
     /// Controller side: the cursor came back without releasing.
     pub(crate) fn drag_handoff_on_return(&self) {
         let now = self.now_ms();
-        let out = {
+        let (out, relay_hop) = {
             let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
             let out = st.out.take();
             if let Some(id) = out.as_ref().and_then(|o| o.announced) {
                 st.note_returned(id, now);
             }
-            out
+            let relay_hop = st.relayed.as_mut().and_then(|r| {
+                let my_id = self.shared.identity.device_id();
+                if r.target_peer != *my_id {
+                    r.target_peer = my_id.clone();
+                    Some((
+                        r.source_peer.clone(),
+                        DragRelayAction::Hop {
+                            target_peer: my_id.to_string(),
+                        },
+                    ))
+                } else {
+                    None
+                }
+            });
+            (out, relay_hop)
         };
+        if let Some((src, act)) = relay_hop {
+            self.spawn_drag_control_msg(
+                src,
+                DragControlMsg::RemoteDragRelay { action: act },
+                "drag handoff: return relay hop failed",
+            );
+        }
         let Some(OutgoingDrag {
             peer,
             announced: Some(drag_id),
@@ -763,20 +942,171 @@ impl Node {
         else {
             return;
         };
-        let node = self.clone_handle();
-        let rt = tokio::runtime::Handle::try_current()
-            .ok()
-            .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
-        if let Some(h) = rt {
-            h.spawn(async move {
-                let cancel = DragControlMsg::RemoteDragCancel {
-                    drag_id,
-                    reason: DragCancelReason::DraggedBackToLocal,
-                };
-                if let Err(e) = node.send_drag_control(&peer, &cancel).await {
-                    warn!(peer = %peer, error = %e, "drag handoff: carry cancel failed");
-                }
+        self.spawn_drag_control_msg(
+            peer,
+            DragControlMsg::RemoteDragCancel {
+                drag_id,
+                reason: DragCancelReason::DraggedBackToLocal,
+            },
+            "drag handoff: carry cancel failed",
+        );
+    }
+
+    /// Source side (after detached `drag-probe` succeeds): check whether a
+    /// multi-hop controller pre-registered a `RemoteDragRelay::Start`.
+    /// Returns `(target_peer, already_released)`.
+    pub(crate) fn take_pending_drag_relay(
+        &self,
+        controller_peer: &DeviceId,
+    ) -> Option<(DeviceId, bool)> {
+        let now = self.now_ms();
+        let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+        st.pending_relay_targets
+            .retain(|_, (_, _, ts)| now.saturating_sub(*ts) <= 10_000);
+        st.pending_relay_targets
+            .remove(controller_peer)
+            .map(|(target, released, _)| (target, released))
+    }
+
+    /// Source side: begin carrying locally probed files onto a 3rd screen
+    /// requested via `RemoteDragRelay::Start`.
+    pub(crate) async fn start_relayed_outgoing_drag(
+        &self,
+        target_peer: DeviceId,
+        files: Vec<PathBuf>,
+        already_released: bool,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        if already_released {
+            self.hand_off_drag_files(&target_peer, files, None).await;
+            return;
+        }
+        let now = self.now_ms();
+        let drag_id = random_u64();
+        {
+            let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+            st.out = Some(OutgoingDrag {
+                peer: target_peer.clone(),
+                files: Some(files.clone()),
+                released: false,
+                announced: Some(drag_id),
+                pulled: false,
             });
+            st.note_outgoing(drag_id, now);
+        }
+        info!(peer = %target_peer, drag_id, count = files.len(), "relayed drag started toward 3rd screen");
+        let enter = carry_enter(drag_id, &files);
+        if let Err(e) = self.send_drag_control(&target_peer, &enter).await {
+            warn!(peer = %target_peer, error = %e, "drag relay: carry announce failed");
+        }
+    }
+
+    /// Source side: handle an inbound `DragRelayAction` from the active controller.
+    pub(crate) async fn receive_drag_relay(&self, peer: &DeviceId, action: DragRelayAction) {
+        let now = self.now_ms();
+        match action {
+            DragRelayAction::Start { target_peer } => {
+                let Ok(dst) = DeviceId::parse(&target_peer) else {
+                    return;
+                };
+                if dst != *self.shared.identity.device_id() && !self.is_trusted(&dst) {
+                    return;
+                }
+                let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+                st.pending_relay_targets
+                    .insert(peer.clone(), (dst, false, now));
+            }
+            DragRelayAction::Hop { target_peer } => {
+                let Ok(dst) = DeviceId::parse(&target_peer) else {
+                    return;
+                };
+                if dst != *self.shared.identity.device_id() && !self.is_trusted(&dst) {
+                    return;
+                }
+                let hop_msgs = {
+                    let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+                    if let Some((ref mut target, _, ref mut ts)) =
+                        st.pending_relay_targets.get_mut(peer)
+                    {
+                        *target = dst;
+                        *ts = now;
+                        None
+                    } else if st.out.is_some() {
+                        let (old_id, old_peer, files_opt) = {
+                            let out = st.out.as_mut().expect("checked is_some");
+                            let old_id = out.announced.take();
+                            let old_peer = std::mem::replace(&mut out.peer, dst.clone());
+                            out.pulled = false;
+                            (old_id, old_peer, out.files.clone())
+                        };
+                        if let Some(id) = old_id {
+                            st.note_returned(id, now);
+                        }
+                        let old_cancel = old_id.map(|id| {
+                            let reason = if self.peer_has_cap(&old_peer, DRAG_HOP_CAP) {
+                                DragCancelReason::HoppedToAnotherPeer
+                            } else {
+                                DragCancelReason::DraggedBackToLocal
+                            };
+                            (old_peer, id, reason)
+                        });
+                        let new_enter = files_opt.map(|files| {
+                            let new_id = random_u64();
+                            if let Some(out) = st.out.as_mut() {
+                                out.announced = Some(new_id);
+                            }
+                            st.note_outgoing(new_id, now);
+                            (dst, new_id, files)
+                        });
+                        Some((old_cancel, new_enter))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((old_cancel, new_enter)) = hop_msgs {
+                    if let Some((old_peer, old_id, reason)) = old_cancel {
+                        let cancel = DragControlMsg::RemoteDragCancel {
+                            drag_id: old_id,
+                            reason,
+                        };
+                        if let Err(e) = self.send_drag_control(&old_peer, &cancel).await {
+                            warn!(peer = %old_peer, error = %e, "drag relay: hop cancel failed");
+                        }
+                    }
+                    if let Some((dst_peer, new_id, files)) = new_enter {
+                        let enter = carry_enter(new_id, &files);
+                        if let Err(e) = self.send_drag_control(&dst_peer, &enter).await {
+                            warn!(peer = %dst_peer, error = %e, "drag relay: hop announce failed");
+                        }
+                    }
+                }
+            }
+            DragRelayAction::Release => {
+                let out_opt = {
+                    let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+                    if let Some((_, ref mut released, ref mut ts)) =
+                        st.pending_relay_targets.get_mut(peer)
+                    {
+                        *released = true;
+                        *ts = now;
+                        None
+                    } else {
+                        st.out.take()
+                    }
+                };
+                if let Some(out) = out_opt {
+                    self.finish_released_outgoing_drag(out);
+                }
+            }
+            DragRelayAction::Cancel => {
+                {
+                    let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+                    st.pending_relay_targets.remove(peer);
+                }
+                self.drag_handoff_on_return();
+            }
         }
     }
 
@@ -797,9 +1127,9 @@ impl Node {
                 return;
             }
             out.pulled = true;
-            // `None`: the probe result is still being published; the enter
-            // task hands off when it stores the files.
-            out.files.take()
+            // Retain `out.files` so a subsequent multi-hop across another screen
+            // still has the file list without re-probing.
+            out.files.clone()
         };
         if let Some(files) = files {
             self.spawn_pulled_handoff(peer.clone(), files, drag_id);
@@ -1335,5 +1665,217 @@ mod tests {
         assert!(node.complete_drag_probe(id, vec!["C:\\a.txt".into()]));
         assert_eq!(rx.await.unwrap(), vec!["C:\\a.txt".to_string()]);
         assert!(!node.complete_drag_probe(id, vec![]), "single use");
+    }
+
+    /// v0.4.5: an active OutgoingDrag retains `files` after a pull on screen B,
+    /// cancels B with `HoppedToAnotherPeer` when hopping to screen C, announces
+    /// to C, and fulfills C's pull + release.
+    #[tokio::test]
+    async fn outgoing_drag_hops_across_intermediate_peer_and_announces_next() {
+        use tetherly_core::drag::{DragCancelReason, DragControlMsg, DRAG_HOP_CAP, DRAG_PULL_CAP};
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("drag-hop-origin");
+        let reg = |seed: u8| {
+            let node = &node;
+            async move {
+                let peer = DeviceId::from_id_pk(&[seed; 32]);
+                let (tx, rx) = tokio::sync::mpsc::channel::<tetherly_core::frame::InnerFrame>(32);
+                let live = crate::runtime::LivePeer {
+                    device_id: peer.clone(),
+                    name: format!("p{seed}"),
+                    platform: "windows".into(),
+                    addr: "127.0.0.1:1".parse().unwrap(),
+                    handshake_hash: [seed; 32],
+                    file_port: None,
+                    input_port: None,
+                    screen_port: None,
+                    caps: vec![DRAG_PULL_CAP.into(), DRAG_HOP_CAP.into()],
+                    path: tetherly_core::PathKind::Lan,
+                    rtt_ms: None,
+                    last_seen_ms: 0,
+                };
+                node.register_session(live, tx).await;
+                (peer, rx)
+            }
+        };
+        let (peer_b, mut rx_b) = reg(71).await;
+        let (peer_c, mut rx_c) = reg(72).await;
+
+        let src = dir.join("multi.txt");
+        std::fs::write(&src, b"multi-hop-bytes").unwrap();
+        node.shared.drag_handoff.lock().unwrap().out = Some(OutgoingDrag {
+            peer: peer_b.clone(),
+            files: Some(vec![src]),
+            released: false,
+            announced: Some(501),
+            pulled: false,
+        });
+
+        // Pull on B retains `files` on `out`.
+        node.drag_handoff_on_pull(&peer_b, 501);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            node.shared
+                .drag_handoff
+                .lock()
+                .unwrap()
+                .out
+                .as_ref()
+                .and_then(|o| o.files.as_ref())
+                .is_some(),
+            "files must remain on OutgoingDrag after pull for multi-hop"
+        );
+
+        // Hop B -> C while LMB is held.
+        node.drag_handoff_on_hop(&peer_b, &peer_c, true);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let mut msgs_b = Vec::new();
+        while let Ok(f) = rx_b.try_recv() {
+            if let Ok(m) = DragControlMsg::from_payload(&f.payload) {
+                msgs_b.push(m);
+            }
+        }
+        assert!(
+            msgs_b.iter().any(|m| matches!(
+                m,
+                DragControlMsg::RemoteDragCancel {
+                    drag_id: 501,
+                    reason: DragCancelReason::HoppedToAnotherPeer
+                }
+            )),
+            "old intermediate peer B must receive HoppedToAnotherPeer cancel: {msgs_b:?}"
+        );
+
+        let mut msgs_c = Vec::new();
+        while let Ok(f) = rx_c.try_recv() {
+            if let Ok(m) = DragControlMsg::from_payload(&f.payload) {
+                msgs_c.push(m);
+            }
+        }
+        let c_drag_id = msgs_c
+            .iter()
+            .find_map(|m| match m {
+                DragControlMsg::RemoteDragEnter { drag_id, .. } => Some(*drag_id),
+                _ => None,
+            })
+            .expect("final peer C must receive RemoteDragEnter after hop");
+
+        // Final pull + release on C.
+        node.drag_handoff_on_pull(&peer_c, c_drag_id);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        node.drag_handoff_on_lmb(CursorSeat::Remote, false);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v0.4.5: picking up a file on remote peer A via controller C, hopping onto
+    /// peer B, then onto another target and releasing delivers the file via relay.
+    #[tokio::test]
+    async fn relayed_drag_from_remote_screen_hops_and_delivers() {
+        use tetherly_core::drag::{
+            DragCancelReason, DragControlMsg, DragRelayAction, DRAG_HOP_CAP,
+        };
+        use tetherly_core::TrustStore;
+        let (src_node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("drag-hop-relay");
+        let trusted = |seed: u8| {
+            let src_node = &src_node;
+            async move {
+                let id_sk = [seed; 32];
+                let peer = DeviceId::from_id_pk(&id_sk);
+                let _ = src_node
+                    .shared
+                    .trust
+                    .lock()
+                    .unwrap()
+                    .put(tetherly_core::TrustedPeer {
+                        device_id: peer.clone(),
+                        alias: format!("n{seed}"),
+                        id_pk: id_sk,
+                        n_pk: [seed; 32],
+                        paired_at: 1,
+                        revoked: false,
+                    });
+                let (tx, rx) = tokio::sync::mpsc::channel::<tetherly_core::frame::InnerFrame>(32);
+                let live = crate::runtime::LivePeer {
+                    device_id: peer.clone(),
+                    name: format!("n{seed}"),
+                    platform: "windows".into(),
+                    addr: "127.0.0.1:1".parse().unwrap(),
+                    handshake_hash: [seed; 32],
+                    file_port: None,
+                    input_port: None,
+                    screen_port: None,
+                    caps: vec![DRAG_HOP_CAP.into()],
+                    path: tetherly_core::PathKind::Lan,
+                    rtt_ms: None,
+                    last_seen_ms: 0,
+                };
+                src_node.register_session(live, tx).await;
+                (peer, rx)
+            }
+        };
+        let (ctrl_peer, mut rx_ctrl) = trusted(81).await;
+        let (mid_peer, mut rx_mid) = trusted(82).await;
+
+        let src = dir.join("laptop-file.txt");
+        std::fs::write(&src, b"from-laptop").unwrap();
+
+        // 1. Controller announces relay start -> mid_peer; detached probe completes cleanly.
+        src_node
+            .receive_drag_relay(
+                &ctrl_peer,
+                DragRelayAction::Start {
+                    target_peer: mid_peer.to_string(),
+                },
+            )
+            .await;
+        let (hop_target, already_rel) = src_node
+            .take_pending_drag_relay(&ctrl_peer)
+            .expect("pending relay must be registered");
+        assert_eq!(hop_target, mid_peer);
+        assert!(!already_rel);
+        src_node
+            .start_relayed_outgoing_drag(hop_target, vec![src], already_rel)
+            .await;
+
+        // 2. Controller sweeps across mid_peer back onto itself and releases LMB.
+        src_node
+            .receive_drag_relay(
+                &ctrl_peer,
+                DragRelayAction::Hop {
+                    target_peer: ctrl_peer.to_string(),
+                },
+            )
+            .await;
+        src_node
+            .receive_drag_relay(&ctrl_peer, DragRelayAction::Release)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let mut mid_msgs = Vec::new();
+        while let Ok(f) = rx_mid.try_recv() {
+            if let Ok(m) = DragControlMsg::from_payload(&f.payload) {
+                mid_msgs.push(m);
+            }
+        }
+        assert!(mid_msgs.iter().any(|m| matches!(
+            m,
+            DragControlMsg::RemoteDragCancel {
+                reason: DragCancelReason::HoppedToAnotherPeer,
+                ..
+            }
+        )));
+
+        let mut ctrl_msgs = Vec::new();
+        while let Ok(f) = rx_ctrl.try_recv() {
+            if let Ok(m) = DragControlMsg::from_payload(&f.payload) {
+                ctrl_msgs.push(m);
+            }
+        }
+        assert!(ctrl_msgs
+            .iter()
+            .any(|m| matches!(m, DragControlMsg::RemoteDropConfirm { .. })));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

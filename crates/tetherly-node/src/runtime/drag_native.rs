@@ -58,6 +58,8 @@ pub(crate) enum NativeOutcome {
     Dropped,
     /// Pre-v0.3.0 delivery: move into the inbox, reveal when asked.
     Fallback { reveal: bool },
+    /// Drag hopped to another screen while held: discard this hop's copy cleanly.
+    Discarded,
 }
 
 #[derive(Debug, Clone)]
@@ -476,7 +478,7 @@ impl Node {
     /// `RemoteDragCancel` for the native drag.
     pub(crate) fn native_drag_cancelled(&self, drag_id: u64, reason: DragCancelReason) -> bool {
         let back = matches!(reason, DragCancelReason::DraggedBackToLocal);
-        let reveal = !back;
+        let hopped = matches!(reason, DragCancelReason::HoppedToAnotherPeer);
         {
             let now = self.now_ms();
             let mut st = self.shared.native_drag.lock().expect("native_drag");
@@ -484,11 +486,16 @@ impl Node {
                 Some(d) => d.cancelled = true,
                 None => return false,
             }
-            if back {
+            if back || hopped {
                 st.returned.insert(drag_id, now);
             }
         }
-        self.native_drag_resolve(drag_id, NativeOutcome::Fallback { reveal });
+        let outcome = if hopped {
+            NativeOutcome::Discarded
+        } else {
+            NativeOutcome::Fallback { reveal: !back }
+        };
+        self.native_drag_resolve(drag_id, outcome);
         true
     }
 
@@ -639,6 +646,13 @@ impl Node {
                         warn!(error = %e, "native drag: reveal failed");
                     }
                 }
+            }
+            NativeOutcome::Discarded => {
+                let _ = std::fs::remove_dir_all(&d.dir);
+                info!(
+                    drag_id = d.drag_id,
+                    "native drag discarded after hop to another peer"
+                );
             }
         }
     }
@@ -952,5 +966,29 @@ mod tests {
         assert!(!node.native_drag_confirmed(15));
         assert!(node.native_drag_view(14, None).released);
         assert!(!node.native_drag_delivered("unrelated"));
+    }
+
+    /// v0.4.5: hopping across an intermediate screen discards its transient
+    /// payload cleanly without delivering anything to that screen's inbox.
+    #[test]
+    fn hopped_drag_discards_intermediate_payload_without_inbox_delivery() {
+        let (node, _dir) = temp_test_node("native_hop_discard");
+        let p = peer();
+        assert!(node.native_drag_install(&p, 29, 1, node.now_ms()));
+        assert!(node.claim_drag_offer(&p, "t1"));
+        node.native_drag_bind("t1", "hop.txt");
+        assert!(node.native_drag_cancelled(29, DragCancelReason::HoppedToAnotherPeer));
+        assert_eq!(node.native_drag_view(29, None).state, "cancel");
+        land(&node, "t1", b"hop-bytes");
+        assert!(!node.is_native_drag(29));
+        let inbox = node.shared.cfg.data_dir.join("inbox");
+        assert!(
+            !inbox.join("hop.txt").exists(),
+            "intermediate hop screen must not keep file in inbox"
+        );
+        assert!(
+            !inbox.join(NATIVE_DRAG_DIR).join("29").exists(),
+            "intermediate .drag staging dir must be removed"
+        );
     }
 }

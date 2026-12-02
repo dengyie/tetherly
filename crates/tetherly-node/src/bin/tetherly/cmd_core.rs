@@ -510,7 +510,8 @@ pub(crate) async fn run(
                 }
             }
 
-            if (status.active || policy.edge.is_some() || has_topology_neighbors)
+            if policy.enabled
+                && (status.active || policy.edge.is_some() || has_topology_neighbors)
                 && !being_controlled
                 && !link_watcher.input_channel_open().await
             {

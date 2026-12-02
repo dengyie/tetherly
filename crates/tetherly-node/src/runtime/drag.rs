@@ -203,6 +203,9 @@ impl Node {
                 // the carried files now, while the button is still held.
                 self.drag_handoff_on_pull(peer, drag_id);
             }
+            DragControlMsg::RemoteDragRelay { action } => {
+                self.receive_drag_relay(peer, action).await;
+            }
         }
     }
 

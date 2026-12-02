@@ -36,10 +36,28 @@ pub enum DragCancelReason {
     UserEscPressed,
     /// Dragged back across the border to the local screen.
     DraggedBackToLocal,
+    /// Drag hopped across to another remote screen while the button stayed held.
+    HoppedToAnotherPeer,
     /// Session timed out without a drop confirmation.
     SessionTimeout,
     /// Underlying TCP connection disconnected.
     NetworkDisconnected,
+}
+
+/// Relay actions sent by a multi-hop controller (`peer C`) to the drag's origin
+/// screen (`peer A`) when picking up a file on `peer A` and dragging it across
+/// intermediate screens to `peer B` (or back onto `C`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DragRelayAction {
+    /// Controller started leaving the source peer onto `target_peer` with LMB held.
+    Start { target_peer: String },
+    /// Already-relayed drag moved onto a new `target_peer`.
+    Hop { target_peer: String },
+    /// Controller released physical LMB on the final destination screen.
+    Release,
+    /// Relayed drag was returned back to the source peer or cancelled.
+    Cancel,
 }
 
 /// Control-plane messages exchanged over TCP 45719 for roaming drag & drop.
@@ -90,6 +108,10 @@ pub enum DragControlMsg {
     /// to peers advertising [`DRAG_PULL_CAP`]: older nodes fail to decode an
     /// unknown variant and would drop the session.
     RemoteDragPull { drag_id: u64 },
+
+    /// v0.4.5 multi-hop drag relay (controller → drag source screen). Only
+    /// sent to peers advertising [`DRAG_HOP_CAP`].
+    RemoteDragRelay { action: DragRelayAction },
 }
 
 /// Capability token advertised by nodes that understand
@@ -101,6 +123,10 @@ pub const DRAG_PULL_CAP: &str = "dragpull";
 /// a carry containing a folder into a native drag for such a sender; an
 /// older one skips folders, so nothing would ever be offered.
 pub const DRAG_DIR_CAP: &str = "dragdir";
+
+/// Capability token advertised by nodes that understand multi-hop drag routing
+/// (`HoppedToAnotherPeer` cancel reason and `RemoteDragRelay` actions).
+pub const DRAG_HOP_CAP: &str = "draghop";
 
 impl DragControlMsg {
     /// Serialize into an inner frame for the session channel.

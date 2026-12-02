@@ -351,8 +351,16 @@ fn quote_arg(a: &str) -> String {
 /// so the daemon's waiter never has to time out on a healthy child.
 #[cfg(windows)]
 pub fn run_drag_probe_process(ui_port: u16, probe_id: u64) -> i32 {
-    let paths = win::probe_paths(std::time::Duration::from_millis(240));
-    tracing::info!(probe_id, files = paths.len(), "drag probe finished");
+    let (paths, cursor_x, cursor_y, nudges) =
+        win::probe_paths(std::time::Duration::from_millis(400));
+    tracing::info!(
+        probe_id,
+        files = paths.len(),
+        cursor_x,
+        cursor_y,
+        nudges,
+        "drag probe finished"
+    );
     let body = serde_json::json!({ "probe_id": probe_id, "paths": paths });
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -396,18 +404,21 @@ mod win {
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SetLayeredWindowAttributes,
-        ShowWindow, TranslateMessage, LWA_ALPHA, MSG, PM_REMOVE, QS_ALLINPUT, SW_SHOWNOACTIVATE,
-        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetSystemMetrics, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SetCursorPos,
+        SetLayeredWindowAttributes, ShowWindow, TranslateMessage, LWA_ALPHA, MSG, PM_REMOVE,
+        QS_ALLINPUT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     const CF_HDROP: u16 = 15;
     const DROPEFFECT_NONE: DROPEFFECT = DROPEFFECT(0);
-    const PROBE_SIZE: i32 = 48;
+    const PROBE_SIZE: i32 = 96;
 
     thread_local! {
         static FOUND: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
@@ -501,21 +512,27 @@ mod win {
         DefWindowProcW(hwnd, msg, w, l)
     }
 
-    fn nudge(dx: i32) {
+    fn nudge_to_pixel(px: i32, py: i32, vx: i32, vy: i32, vw: i32, vh: i32) {
+        let abs_coord = |p: i32, origin: i32, extent: i32| -> i32 {
+            let max_rel = extent.saturating_sub(1).max(1) as i64;
+            let rel = (p - origin).clamp(0, max_rel as i32) as i64;
+            ((rel * 65_535 + max_rel / 2) / max_rel) as i32
+        };
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx,
-                    dy: 0,
+                    dx: abs_coord(px, vx, vw),
+                    dy: abs_coord(py, vy, vh),
                     mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: 0,
                 },
             },
         };
         unsafe {
+            let _ = SetCursorPos(px, py);
             SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
         }
     }
@@ -558,18 +575,19 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Run one probe: window under the cursor, nudges, bounded pump.
-    pub(super) fn probe_paths(budget: std::time::Duration) -> Vec<String> {
+    /// Run one probe: window under the cursor, pixel-exact nudges, bounded pump.
+    /// Returns `(paths, cursor_x, cursor_y, nudges)`.
+    pub(super) fn probe_paths(budget: std::time::Duration) -> (Vec<String>, i32, i32, u32) {
         if unsafe { OleInitialize(None) }.is_err() {
             tracing::warn!("drag probe: OleInitialize refused");
-            return Vec::new();
+            return (Vec::new(), 0, 0, 0);
         }
-        let paths = probe_inner(budget);
+        let res = probe_inner(budget);
         unsafe { OleUninitialize() };
-        paths
+        res
     }
 
-    fn probe_inner(budget: std::time::Duration) -> Vec<String> {
+    fn probe_inner(budget: std::time::Duration) -> (Vec<String>, i32, i32, u32) {
         let class = wide("TetherlyDragProbe");
         let title = wide("");
         let wc = WNDCLASSW {
@@ -586,17 +604,29 @@ mod win {
         };
         unsafe { RegisterClassW(&wc) };
         let mut pt = POINT { x: 0, y: 0 };
-        unsafe { GetCursorPos(&mut pt) };
+        let (vx, vy, vw, vh) = unsafe {
+            GetCursorPos(&mut pt);
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+            )
+        };
+        let win_w = PROBE_SIZE.min(vw);
+        let win_h = PROBE_SIZE.min(vh);
+        let wx = (pt.x - win_w / 2).clamp(vx, vx + vw - win_w);
+        let wy = (pt.y - win_h / 2).clamp(vy, vy + vh - win_h);
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP,
-                pt.x - PROBE_SIZE / 2,
-                pt.y - PROBE_SIZE / 2,
-                PROBE_SIZE,
-                PROBE_SIZE,
+                wx,
+                wy,
+                win_w,
+                win_h,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -605,7 +635,7 @@ mod win {
         };
         if hwnd.is_null() {
             tracing::warn!("drag probe: CreateWindowExW failed");
-            return Vec::new();
+            return (Vec::new(), pt.x, pt.y, 0);
         }
         unsafe {
             // Alpha 1: invisible to the eye but still hit-tested by OLE.
@@ -617,17 +647,23 @@ mod win {
         if unsafe { RegisterDragDrop(hwnd_win, &target) }.is_err() {
             tracing::warn!("drag probe: RegisterDragDrop refused");
             unsafe { DestroyWindow(hwnd) };
-            return Vec::new();
+            return (Vec::new(), pt.x, pt.y, 0);
         }
+        // Step inward across screen pixels so DPI scaling / pointer ballistics /
+        // edge clamping at x=0 cannot swallow the nudge.
+        let step_x = if pt.x + 6 < vx + vw { 4 } else { -4 };
+        let step_y = if pt.y + 6 < vy + vh { 2 } else { -2 };
         let start = std::time::Instant::now();
         let mut nudges = 0u32;
         let mut result = None;
         while start.elapsed() < budget {
-            // The source's DoDragDrop loop re-hit-tests on mouse input; a
-            // ±1 px injected wiggle makes it find the probe window.
-            let due = start.elapsed().as_millis() as u32 / 45;
-            if nudges <= due && nudges < 6 {
-                nudge(if nudges % 2 == 0 { 1 } else { -1 });
+            let due = start.elapsed().as_millis() as u32 / 40;
+            if nudges <= due && nudges < 8 {
+                if nudges % 2 == 0 {
+                    nudge_to_pixel(pt.x + step_x, pt.y + step_y, vx, vy, vw, vh);
+                } else {
+                    nudge_to_pixel(pt.x, pt.y, vx, vy, vw, vh);
+                }
                 nudges += 1;
             }
             let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -644,7 +680,7 @@ mod win {
             unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 15, QS_ALLINPUT) };
         }
         if nudges % 2 == 1 {
-            nudge(-1);
+            nudge_to_pixel(pt.x, pt.y, vx, vy, vw, vh);
         }
         unsafe {
             let _ = RevokeDragDrop(hwnd_win);
@@ -657,7 +693,7 @@ mod win {
         if result.as_ref().is_some_and(Vec::is_empty) {
             tap_escape();
         }
-        result.unwrap_or_default()
+        (result.unwrap_or_default(), pt.x, pt.y, nudges)
     }
 }
 

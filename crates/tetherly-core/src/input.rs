@@ -342,6 +342,33 @@ pub enum ScreenEdge {
 }
 
 impl ScreenEdge {
+    pub const ALL: [ScreenEdge; 4] = [
+        ScreenEdge::Left,
+        ScreenEdge::Right,
+        ScreenEdge::Top,
+        ScreenEdge::Bottom,
+    ];
+
+    /// Bitmask bit representing this edge in remote exit-edge sets.
+    pub const fn bit(self) -> u8 {
+        match self {
+            ScreenEdge::Left => 1 << 0,
+            ScreenEdge::Right => 1 << 1,
+            ScreenEdge::Top => 1 << 2,
+            ScreenEdge::Bottom => 1 << 3,
+        }
+    }
+
+    /// Array index `0..=3` matching `Self::ALL`.
+    pub const fn index(self) -> usize {
+        match self {
+            ScreenEdge::Left => 0,
+            ScreenEdge::Right => 1,
+            ScreenEdge::Top => 2,
+            ScreenEdge::Bottom => 3,
+        }
+    }
+
     /// Returns the geometrically opposing edge.
     pub fn opposite(&self) -> Self {
         match self {
@@ -495,6 +522,12 @@ pub struct InputServer {
     seat: CursorSeat,
     edge: ScreenEdge,
     last_crossed_edge: ScreenEdge,
+    remote_entry_edge: ScreenEdge,
+    remote_return_edges: u8,
+    remote_hop_edges: u8,
+    local_return_edge_for_remote: [Option<ScreenEdge>; 4],
+    pending_remote_hop: Option<(ScreenEdge, i32, i32)>,
+    far_push_edge: Option<ScreenEdge>,
     remote_interior: bool,
     buttons_down: u8,
     next_seq: u64,
@@ -574,6 +607,12 @@ impl InputServer {
             seat: CursorSeat::Local,
             edge: ScreenEdge::Right,
             last_crossed_edge: ScreenEdge::Right,
+            remote_entry_edge: ScreenEdge::Left,
+            remote_return_edges: ScreenEdge::Left.bit(),
+            remote_hop_edges: 0,
+            local_return_edge_for_remote: [None; 4],
+            pending_remote_hop: None,
+            far_push_edge: None,
             remote_interior: false,
             buttons_down: 0,
             next_seq: 1,
@@ -784,6 +823,9 @@ impl InputServer {
             self.rem_frac_y = 0;
             self.far_push_accum = 0;
             self.far_push_last = None;
+            self.far_push_edge = None;
+            self.remote_hop_edges = 0;
+            self.pending_remote_hop = None;
             self.pending.clear();
         }
     }
@@ -798,6 +840,9 @@ impl InputServer {
             self.rem_frac_y = 0;
             self.far_push_accum = 0;
             self.far_push_last = None;
+            self.far_push_edge = None;
+            self.remote_hop_edges = 0;
+            self.pending_remote_hop = None;
             self.push(InputKind::Leave);
             // Park on the crossed edge, but map the free axis back from the
             // last remote position so an emergency return lands at the
@@ -894,6 +939,12 @@ impl InputServer {
         self.remote_entered_at = Some(std::time::Instant::now());
         self.remote_interior = false;
         self.buttons_down = 0;
+        self.remote_entry_edge = self.last_crossed_edge.opposite();
+        self.remote_return_edges = self.remote_entry_edge.bit();
+        self.remote_hop_edges = 0;
+        self.local_return_edge_for_remote = [None; 4];
+        self.pending_remote_hop = None;
+        self.far_push_edge = None;
         // §171-D: mirror the emitted center into the engine's remote
         // coordinate. The engine tracks `rem_x/rem_y` as the source of
         // truth for `force_local` / boundary remaps; leaving them at the
@@ -923,6 +974,119 @@ impl InputServer {
                 x: self.rem_x,
                 y: self.rem_y,
             });
+        }
+    }
+
+    /// Configure the remote screen's return-to-local and multi-hop exit edges
+    /// for the active remote seat.
+    pub fn set_remote_topology_edges(
+        &mut self,
+        entry_edge: Option<ScreenEdge>,
+        return_mask: u8,
+        hop_mask: u8,
+        local_return_edges: [Option<ScreenEdge>; 4],
+    ) {
+        if let Some(entry) = entry_edge {
+            self.remote_entry_edge = entry;
+        }
+        self.remote_return_edges =
+            if return_mask == 0 && (hop_mask & self.remote_entry_edge.bit() == 0) {
+                self.remote_entry_edge.bit()
+            } else {
+                return_mask
+            };
+        self.remote_hop_edges = hop_mask & !self.remote_return_edges;
+        self.local_return_edge_for_remote = local_return_edges;
+    }
+
+    /// Update the tracked normalized cursor position on the active remote
+    /// screen (used when initial crossing computes exact offset entry).
+    pub fn set_remote_pos(&mut self, rem_x: i32, rem_y: i32) {
+        self.rem_x = rem_x.clamp(0, SCREEN_UNITS);
+        self.rem_y = rem_y.clamp(0, SCREEN_UNITS);
+        self.rem_frac_x = 0;
+        self.rem_frac_y = 0;
+    }
+
+    /// Rewrite the normalized coordinate of the queued `Enter` + `Move` batch
+    /// and update `rem_x`/`rem_y` when neighbor offset or orthogonal edge
+    /// mapping refines the initial crossing entry.
+    pub fn replace_pending_enter_move(&mut self, rem_x: i32, rem_y: i32) {
+        self.set_remote_pos(rem_x, rem_y);
+        for ev in self.pending.iter_mut().rev() {
+            if let InputKind::Move { x, y } = &mut ev.kind {
+                *x = self.rem_x;
+                *y = self.rem_y;
+                break;
+            }
+        }
+    }
+
+    /// Take the pending remote-to-remote hop emitted by `local_move_delta`:
+    /// `(exit_edge_on_current_remote, exit_rem_x, exit_rem_y)`.
+    pub fn take_remote_hop(&mut self) -> Option<(ScreenEdge, i32, i32)> {
+        self.pending_remote_hop.take()
+    }
+
+    /// Transition an active `Remote` controller stint directly onto the next
+    /// remote screen in a multi-hop topology without dropping to `Local`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enter_remote_hop(
+        &mut self,
+        entry_edge: ScreenEdge,
+        entry_rem_x: i32,
+        entry_rem_y: i32,
+        remote_screen: Option<(i32, i32)>,
+        return_mask: u8,
+        hop_mask: u8,
+        local_return_edges: [Option<ScreenEdge>; 4],
+    ) {
+        self.seat = CursorSeat::Remote;
+        self.remote_entered_at = Some(std::time::Instant::now());
+        self.remote_peak_depth = 0;
+        self.reset_stint_balance();
+        self.remote_interior = false;
+        self.far_push_accum = 0;
+        self.far_push_last = None;
+        self.far_push_edge = None;
+        self.pending_remote_hop = None;
+        self.set_remote_screen(remote_screen);
+        self.set_remote_topology_edges(Some(entry_edge), return_mask, hop_mask, local_return_edges);
+        self.set_remote_pos(entry_rem_x, entry_rem_y);
+        self.pending.clear();
+        self.push(InputKind::Enter);
+        self.push(InputKind::Move {
+            x: self.rem_x,
+            y: self.rem_y,
+        });
+    }
+
+    /// Measure raw push delta, boundary contact, and pre/post interior depth
+    /// against `edge` in remote `0..=SCREEN_UNITS` coordinates.
+    fn remote_edge_metrics(
+        edge: ScreenEdge,
+        rem_x: i32,
+        rem_y: i32,
+        next_rem_x: i32,
+        next_rem_y: i32,
+        dx: i32,
+        dy: i32,
+    ) -> (i32, bool, i32, i32) {
+        match edge {
+            ScreenEdge::Bottom => (
+                dy,
+                next_rem_y >= SCREEN_UNITS,
+                SCREEN_UNITS - rem_y,
+                SCREEN_UNITS - next_rem_y,
+            ),
+            ScreenEdge::Top => (-dy, next_rem_y <= 0, rem_y, next_rem_y),
+            ScreenEdge::Right => (
+                dx,
+                next_rem_x >= SCREEN_UNITS,
+                SCREEN_UNITS - rem_x,
+                SCREEN_UNITS - next_rem_x,
+            ),
+            ScreenEdge::Left => (-dx, next_rem_x <= 0, rem_x, next_rem_x),
         }
     }
 
@@ -974,11 +1138,47 @@ impl InputServer {
         }
     }
 
+    fn enter_remote_on_edge(&mut self, edge: ScreenEdge, x: i32, y: i32) -> ScreenEdge {
+        self.x = x;
+        self.y = y;
+        let (rem_x, rem_y) = match edge {
+            ScreenEdge::Right => (0, self.norm_y()),
+            ScreenEdge::Left => (SCREEN_UNITS, self.norm_y()),
+            ScreenEdge::Top => (self.norm_x(), SCREEN_UNITS),
+            ScreenEdge::Bottom => (self.norm_x(), 0),
+        };
+        self.rem_x = rem_x;
+        self.rem_y = rem_y;
+        self.seat = CursorSeat::Remote;
+        self.remote_entered_at = Some(std::time::Instant::now());
+        self.remote_peak_depth = 0;
+        self.reset_stint_balance();
+        self.remote_interior = false;
+        self.last_crossed_edge = edge;
+        self.remote_entry_edge = edge.opposite();
+        self.remote_return_edges = edge.opposite().bit();
+        self.remote_hop_edges = 0;
+        self.local_return_edge_for_remote = [None; 4];
+        self.pending_remote_hop = None;
+        self.far_push_edge = None;
+        self.tb_band_quiet_since = None;
+        // Root-fix E: drop any stale frame lingering in the pending queue
+        // (e.g. a remote-branch Move that raced a teardown) — the crossing
+        // batch must be [Enter, Move{rem}].
+        self.pending.clear();
+        self.push(InputKind::Enter);
+        self.push(InputKind::Move {
+            x: self.rem_x,
+            y: self.rem_y,
+        });
+        edge
+    }
+
     pub fn local_move_delta(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Option<ScreenEdge> {
         let y_clamped = y.clamp(0, self.height.saturating_sub(1));
         let x_clamped = x.clamp(0, self.width.saturating_sub(1));
         if self.seat == CursorSeat::Remote {
-            let crossed_edge = self.last_crossed_edge;
+            let entry_edge = self.remote_entry_edge;
             // Fractional-accumulator normalization: keep the exact
             // `delta * SCREEN_UNITS * speed% / (dimension * 100)` remainder
             // between events so the applied remote displacement depends on
@@ -1021,154 +1221,185 @@ impl InputServer {
             let next_rem_y = (self.rem_y + delta_y).clamp(0, SCREEN_UNITS);
 
             const REMOTE_INTERIOR_HYSTERESIS: i32 = SCREEN_UNITS / 50;
-            let is_interior = match crossed_edge {
-                ScreenEdge::Top => next_rem_y < SCREEN_UNITS - REMOTE_INTERIOR_HYSTERESIS,
-                ScreenEdge::Bottom => next_rem_y > REMOTE_INTERIOR_HYSTERESIS,
-                ScreenEdge::Left => next_rem_x < SCREEN_UNITS - REMOTE_INTERIOR_HYSTERESIS,
-                ScreenEdge::Right => next_rem_x > REMOTE_INTERIOR_HYSTERESIS,
+            let is_interior = match entry_edge {
+                ScreenEdge::Bottom => next_rem_y < SCREEN_UNITS - REMOTE_INTERIOR_HYSTERESIS,
+                ScreenEdge::Top => next_rem_y > REMOTE_INTERIOR_HYSTERESIS,
+                ScreenEdge::Right => next_rem_x < SCREEN_UNITS - REMOTE_INTERIOR_HYSTERESIS,
+                ScreenEdge::Left => next_rem_x > REMOTE_INTERIOR_HYSTERESIS,
             };
             if is_interior {
                 self.remote_interior = true;
+            }
+
+            // Track stint balance relative to the entry edge for ReturnDiag.
+            let (entry_push, _, _, entry_depth_after) = Self::remote_edge_metrics(
+                entry_edge, self.rem_x, self.rem_y, next_rem_x, next_rem_y, dx, dy,
+            );
+            self.remote_peak_depth = self.remote_peak_depth.max(entry_depth_after);
+            self.stint_events = self.stint_events.saturating_add(1);
+            if entry_push > 0 {
+                self.stint_toward_px = self.stint_toward_px.saturating_add(entry_push);
+                self.stint_max_toward = self.stint_max_toward.max(entry_push);
+            } else {
+                self.stint_away_px = self.stint_away_px.saturating_add(-entry_push);
             }
 
             // v0.2.89: a held button no longer blocks the return — the
             // cross-screen file drag carries the cursor back with LMB down
             // (the node hands the dragged files over at the crossing).
             //
-            // Deskflow-style sustained-push switch-back: the shared edge (the
-            // entry edge on the target) must receive an ACCUMULATED push of
-            // FAR_PUSH_RETURN_PX raw px within FAR_PUSH_WINDOW — not a
-            // per-event flick. The old per-event `|delta| > 4` gate demanded
-            // a >2000 px/s jerk at 500 Hz report rates, so a deliberate slow
-            // push never returned and both nodes were stranded in Remote
-            // seat (production 2026-11-11). Fast flicks still return
-            // instantly: one event contributes its whole delta.
-            let (push_toward_edge, at_shared_edge, depth_before, depth_after) = match crossed_edge {
-                ScreenEdge::Top => (
-                    dy,
-                    next_rem_y >= SCREEN_UNITS,
-                    SCREEN_UNITS - self.rem_y,
-                    SCREEN_UNITS - next_rem_y,
-                ),
-                ScreenEdge::Bottom => (-dy, next_rem_y <= 0, self.rem_y, next_rem_y),
-                ScreenEdge::Left => (
-                    dx,
-                    next_rem_x >= SCREEN_UNITS,
-                    SCREEN_UNITS - self.rem_x,
-                    SCREEN_UNITS - next_rem_x,
-                ),
-                ScreenEdge::Right => (-dx, next_rem_x <= 0, self.rem_x, next_rem_x),
+            // Deskflow-style sustained-push exit: any configured return edge
+            // or multi-hop edge on the remote screen that receives an
+            // accumulated push of FAR_PUSH_RETURN_PX (or entry ramp on
+            // `entry_edge`) exits that edge cleanly.
+            let active_mask = {
+                let m = self.remote_return_edges | self.remote_hop_edges;
+                if m == 0 {
+                    entry_edge.bit()
+                } else {
+                    m
+                }
             };
-            self.remote_peak_depth = self.remote_peak_depth.max(depth_after);
-            self.stint_events = self.stint_events.saturating_add(1);
-            if push_toward_edge > 0 {
-                self.stint_toward_px = self.stint_toward_px.saturating_add(push_toward_edge);
-                self.stint_max_toward = self.stint_max_toward.max(push_toward_edge);
-            } else {
-                self.stint_away_px = self.stint_away_px.saturating_add(-push_toward_edge);
+            let mut active_push: Option<(ScreenEdge, i32, i32)> = None;
+            let mut held_prev_edge = false;
+            for cand in ScreenEdge::ALL {
+                if active_mask & cand.bit() == 0 {
+                    continue;
+                }
+                let (push_toward, at_edge, depth_before, _) = Self::remote_edge_metrics(
+                    cand, self.rem_x, self.rem_y, next_rem_x, next_rem_y, dx, dy,
+                );
+                if self.far_push_edge == Some(cand) && at_edge && push_toward == 0 {
+                    held_prev_edge = true;
+                }
+                if at_edge && push_toward > 0 {
+                    let div = match cand {
+                        ScreenEdge::Top | ScreenEdge::Bottom => div_y,
+                        ScreenEdge::Left | ScreenEdge::Right => div_x,
+                    };
+                    let px_to_edge = (depth_before.max(0) as i64 * div
+                        / (SCREEN_UNITS as i64 * pct.max(1)))
+                        as i32;
+                    let beyond = (push_toward - px_to_edge).max(0);
+                    let replace = match active_push {
+                        None => true,
+                        Some((best_e, _, best_beyond)) => {
+                            (self.far_push_edge == Some(cand) && self.far_push_edge != Some(best_e))
+                                || beyond > best_beyond
+                        }
+                    };
+                    if replace {
+                        active_push = Some((cand, push_toward, beyond));
+                    }
+                }
             }
-            // v0.2.38: only the motion that goes PAST the shared edge pushes
-            // against it. The travel back to the edge is ordinary roaming —
-            // counting the whole event delta let a shallow entry's
-            // lift-and-reset stroke clear the return threshold (production
-            // 2026-11-13 19:27: five bounces 0.34-0.63 s after entry).
-            let push_beyond_edge = if at_shared_edge && push_toward_edge > 0 {
-                let div = match crossed_edge {
-                    ScreenEdge::Top | ScreenEdge::Bottom => div_y,
-                    ScreenEdge::Left | ScreenEdge::Right => div_x,
-                };
-                let px_to_edge =
-                    (depth_before.max(0) as i64 * div / (SCREEN_UNITS as i64 * pct.max(1))) as i32;
-                (push_toward_edge - px_to_edge).max(0)
-            } else {
-                0
-            };
+
             let now = std::time::Instant::now();
             let window_expired = self
                 .far_push_last
                 .map(|t| now.duration_since(t) > Self::FAR_PUSH_WINDOW)
                 .unwrap_or(true);
-            if window_expired || !at_shared_edge || push_toward_edge < 0 {
-                self.far_push_accum = 0;
-            }
-            if push_beyond_edge > 0 {
-                self.far_push_accum = self.far_push_accum.saturating_add(push_beyond_edge);
-                self.far_push_last = Some(now);
-            }
-            // v0.2.32 entry return ramp (replaces the v0.2.31 hard grace):
-            // right after the crossing the hand's residual momentum lands
-            // small pushes on the shared edge, so the required push starts
-            // at 10x the base (v0.2.38; 4x in v0.2.32 let a shallow entry's
-            // reset stroke bounce the seat) and decays to it over the grace.
-            // A deliberate
-            // flick clears the ramp at any time; a hard cut instead bounced
-            // the seat the instant the grace expired (production
-            // 2026-11-13: five bounces in one 3-minute session).
-            let required_push = self.current_return_push_px(now);
-            let returning_local = self.remote_interior && self.far_push_accum >= required_push;
+            match active_push {
+                Some((cand_edge, _push_toward, push_beyond_edge)) => {
+                    if window_expired || self.far_push_edge != Some(cand_edge) {
+                        self.far_push_accum = 0;
+                    }
+                    self.far_push_edge = Some(cand_edge);
+                    if push_beyond_edge > 0 {
+                        self.far_push_accum = self.far_push_accum.saturating_add(push_beyond_edge);
+                        self.far_push_last = Some(now);
+                    }
+                    let is_entry = cand_edge == entry_edge;
+                    let required_push = if is_entry {
+                        self.current_return_push_px(now)
+                    } else {
+                        Self::FAR_PUSH_RETURN_PX
+                    };
+                    let triggered =
+                        (!is_entry || self.remote_interior) && self.far_push_accum >= required_push;
 
-            if returning_local {
-                self.last_return_diag = Some(ReturnDiag {
-                    elapsed_ms: self
-                        .remote_entered_at
-                        .map(|t| now.duration_since(t).as_millis() as u64)
-                        .unwrap_or(0),
-                    peak_depth: self.remote_peak_depth,
-                    push: self.far_push_accum,
-                    required_push,
-                    away_px: self.stint_away_px,
-                    toward_px: self.stint_toward_px,
-                    events: self.stint_events,
-                    max_toward: self.stint_max_toward,
-                });
-                self.seat = CursorSeat::Local;
-                self.remote_interior = false;
-                self.far_push_accum = 0;
-                self.far_push_last = None;
-                self.pending.clear();
-                self.push(InputKind::Leave);
-                // Deskflow OSXScreen semantics: the return parks on the
-                // crossed edge, and the FREE axis maps back from the last
-                // remote (0..=1000) position so the cursor re-enters this
-                // screen at the location matching where it left the target.
-                // Using the raw hook x/y here would land wherever the parked
-                // local cursor sat (screen center on macOS), losing the
-                // cross-screen position mapping in both directions.
-                match crossed_edge {
-                    ScreenEdge::Top => {
-                        self.x = self.denorm_x(self.rem_x);
-                        // v0.2.26: same band-safe dock as force_local — the
-                        // old y=16 parked inside the redundancy band and
-                        // re-crossed on the next stray dy<=0 event.
-                        self.y = self.band_safe_dock_y();
-                    }
-                    ScreenEdge::Bottom => {
-                        self.x = self.denorm_x(self.rem_x);
-                        self.y = self
-                            .height
-                            .saturating_sub(1)
-                            .saturating_sub(self.band_safe_dock_y());
-                    }
-                    ScreenEdge::Left => {
-                        self.x = 16.min(self.width.saturating_sub(1));
-                        self.y = self.denorm_y(self.rem_y);
-                    }
-                    ScreenEdge::Right => {
-                        self.x = self.width.saturating_sub(17).max(0);
-                        self.y = self.denorm_y(self.rem_y);
+                    if triggered {
+                        let is_hop = (self.remote_hop_edges & cand_edge.bit() != 0)
+                            && (self.remote_return_edges & cand_edge.bit() == 0);
+                        if is_hop {
+                            self.rem_x = next_rem_x;
+                            self.rem_y = next_rem_y;
+                            self.pending_remote_hop = Some((cand_edge, next_rem_x, next_rem_y));
+                            self.far_push_accum = 0;
+                            self.far_push_last = None;
+                            self.far_push_edge = None;
+                            self.pending.clear();
+                            self.push(InputKind::Leave);
+                            self.x = x_clamped;
+                            self.y = y_clamped;
+                            return Some(cand_edge);
+                        }
+                        let landing_local_edge = self.local_return_edge_for_remote
+                            [cand_edge.index()]
+                        .unwrap_or(self.last_crossed_edge);
+                        self.last_crossed_edge = landing_local_edge;
+                        self.rem_x = next_rem_x;
+                        self.rem_y = next_rem_y;
+                        self.last_return_diag = Some(ReturnDiag {
+                            elapsed_ms: self
+                                .remote_entered_at
+                                .map(|t| now.duration_since(t).as_millis() as u64)
+                                .unwrap_or(0),
+                            peak_depth: self.remote_peak_depth,
+                            push: self.far_push_accum,
+                            required_push,
+                            away_px: self.stint_away_px,
+                            toward_px: self.stint_toward_px,
+                            events: self.stint_events,
+                            max_toward: self.stint_max_toward,
+                        });
+                        self.seat = CursorSeat::Local;
+                        self.remote_interior = false;
+                        self.far_push_accum = 0;
+                        self.far_push_last = None;
+                        self.far_push_edge = None;
+                        self.remote_hop_edges = 0;
+                        self.pending_remote_hop = None;
+                        self.pending.clear();
+                        self.push(InputKind::Leave);
+                        match landing_local_edge {
+                            ScreenEdge::Top => {
+                                self.x = self.denorm_x(self.rem_x);
+                                // v0.2.26: same band-safe dock as force_local — the
+                                // old y=16 parked inside the redundancy band and
+                                // re-crossed on the next stray dy<=0 event.
+                                self.y = self.band_safe_dock_y();
+                            }
+                            ScreenEdge::Bottom => {
+                                self.x = self.denorm_x(self.rem_x);
+                                self.y = self
+                                    .height
+                                    .saturating_sub(1)
+                                    .saturating_sub(self.band_safe_dock_y());
+                            }
+                            ScreenEdge::Left => {
+                                self.x = 16.min(self.width.saturating_sub(1));
+                                self.y = self.denorm_y(self.rem_y);
+                            }
+                            ScreenEdge::Right => {
+                                self.x = self.width.saturating_sub(17).max(0);
+                                self.y = self.denorm_y(self.rem_y);
+                            }
+                        }
+                        return Some(landing_local_edge);
                     }
                 }
-                return Some(crossed_edge);
+                None => {
+                    if window_expired || !held_prev_edge {
+                        self.far_push_accum = 0;
+                        self.far_push_edge = None;
+                    }
+                }
             }
 
             // Wire economy (v0.2.30): only a CHANGED normalized position is
             // information for the target — the previous Move already parked
-            // its cursor there. The OS-clamped zero-delta tail (Windows), the
-            // post-warp settle events whose deltas the macOS tap zeroes (4
-            // per park warp) and sub-unit deltas still carrying their
-            // fraction all used to push one redundant Move per event (the
-            // `push: lone edge-clamp move` quadruplets in production logs).
-            // Bookkeeping (fraction carry, local x/y) still updates.
+            // its cursor there.
             let rem_changed = next_rem_x != self.rem_x || next_rem_y != self.rem_y;
             self.rem_x = next_rem_x;
             self.rem_y = next_rem_y;
@@ -1186,29 +1417,11 @@ impl InputServer {
         match self.edge {
             ScreenEdge::Right => {
                 if x >= self.width {
-                    self.x = self.width.saturating_sub(1);
-                    self.y = y_clamped;
-                    self.rem_x = 0;
-                    self.rem_y = self.norm_y();
-                    self.seat = CursorSeat::Remote;
-                    self.remote_entered_at = Some(std::time::Instant::now());
-                    self.remote_peak_depth = 0;
-                    self.reset_stint_balance();
-                    self.remote_interior = false;
-                    self.last_crossed_edge = ScreenEdge::Right;
-                    // Root-fix E: drop any stale frame lingering in the
-                    // pending queue (e.g. a remote-branch Move that raced a
-                    // teardown) — the crossing batch must be exactly
-                    // [Enter, Move{rem}]; a stale Move after the Enter
-                    // re-places the cursor at an old position (production:
-                    // cursor snapped to screen center).
-                    self.pending.clear();
-                    self.push(InputKind::Enter);
-                    self.push(InputKind::Move {
-                        x: self.rem_x,
-                        y: self.rem_y,
-                    });
-                    return Some(ScreenEdge::Right);
+                    return Some(self.enter_remote_on_edge(
+                        ScreenEdge::Right,
+                        self.width.saturating_sub(1),
+                        y_clamped,
+                    ));
                 }
                 if x < 0 {
                     self.x = 0;
@@ -1218,29 +1431,7 @@ impl InputServer {
             }
             ScreenEdge::Left => {
                 if x <= 0 || (x <= 4 && dx < 0) {
-                    self.x = 0;
-                    self.y = y_clamped;
-                    self.rem_x = SCREEN_UNITS;
-                    self.rem_y = self.norm_y();
-                    self.seat = CursorSeat::Remote;
-                    self.remote_entered_at = Some(std::time::Instant::now());
-                    self.remote_peak_depth = 0;
-                    self.reset_stint_balance();
-                    self.remote_interior = false;
-                    self.last_crossed_edge = ScreenEdge::Left;
-                    // Root-fix E: drop any stale frame lingering in the
-                    // pending queue (e.g. a remote-branch Move that raced a
-                    // teardown) — the crossing batch must be exactly
-                    // [Enter, Move{rem}]; a stale Move after the Enter
-                    // re-places the cursor at an old position (production:
-                    // cursor snapped to screen center).
-                    self.pending.clear();
-                    self.push(InputKind::Enter);
-                    self.push(InputKind::Move {
-                        x: self.rem_x,
-                        y: self.rem_y,
-                    });
-                    return Some(ScreenEdge::Left);
+                    return Some(self.enter_remote_on_edge(ScreenEdge::Left, 0, y_clamped));
                 }
                 if x >= self.width {
                     self.x = self.width.saturating_sub(1);
@@ -1249,50 +1440,15 @@ impl InputServer {
                 }
             }
             ScreenEdge::Top => {
-                // Speed-aware redundancy: EVERY into-edge motion (dy <= 0,
-                // including the OS-clamped y==0 tail with dy==0) goes through
-                // the band gate — a fast push (|dy| >= fast_push_delta_px)
-                // crosses immediately, a slow glide must settle inside the
-                // band for slow_dwell_ms first. Outgoing motion (dy > 0) and
-                // interior positions never cross. Without gating the clamped
-                // y==0 tail, a slow trackpad glide toward the macOS menu bar
-                // teleports the seat across (production complaint).
                 let into_edge = dy <= 0 && y <= 8;
                 let may_cross = if into_edge {
                     self.tb_band_gate(y <= self.tb_band_px as i32, dy)
                 } else {
-                    // §171-B: outgoing motion voids any in-flight
-                    // slow-dwell — "quiet" must mean quiet while parked
-                    // at the edge, not quiet since some earlier visit.
-                    // (The gate itself only clears on fast pushes and
-                    // out-of-band motion; it never sees this path.)
                     self.tb_band_quiet_since = None;
                     false
                 };
                 if may_cross {
-                    self.x = x_clamped;
-                    self.y = 0;
-                    self.rem_x = self.norm_x();
-                    self.rem_y = SCREEN_UNITS;
-                    self.seat = CursorSeat::Remote;
-                    self.remote_entered_at = Some(std::time::Instant::now());
-                    self.remote_peak_depth = 0;
-                    self.reset_stint_balance();
-                    self.remote_interior = false;
-                    self.last_crossed_edge = ScreenEdge::Top;
-                    // Root-fix E: drop any stale frame lingering in the
-                    // pending queue (e.g. a remote-branch Move that raced a
-                    // teardown) — the crossing batch must be exactly
-                    // [Enter, Move{rem}]; a stale Move after the Enter
-                    // re-places the cursor at an old position (production:
-                    // cursor snapped to screen center).
-                    self.pending.clear();
-                    self.push(InputKind::Enter);
-                    self.push(InputKind::Move {
-                        x: self.rem_x,
-                        y: self.rem_y,
-                    });
-                    return Some(ScreenEdge::Top);
+                    return Some(self.enter_remote_on_edge(ScreenEdge::Top, x_clamped, 0));
                 }
                 if y >= self.height {
                     self.x = x_clamped;
@@ -1301,45 +1457,20 @@ impl InputServer {
                 }
             }
             ScreenEdge::Bottom => {
-                // Win-side twin of the Top redundancy band: EVERY into-edge
-                // motion (dy >= 0 near the bottom, including the OS-clamped
-                // y==height-1 tail with dy==0) goes through the band gate —
-                // a fast push crosses immediately, a slow glide toward the
-                // Windows task bar must settle inside the band first.
                 let into_edge = dy >= 0 && y >= self.height.saturating_sub(8);
                 let may_cross = if into_edge {
                     let depth = self.height.saturating_sub(y);
                     self.tb_band_gate(depth <= self.tb_band_px as i32, dy)
                 } else {
-                    // §171-B: outgoing motion voids any in-flight
-                    // slow-dwell (twin of the Top-edge fix above).
                     self.tb_band_quiet_since = None;
                     false
                 };
                 if may_cross {
-                    self.x = x_clamped;
-                    self.y = self.height.saturating_sub(1);
-                    self.rem_x = self.norm_x();
-                    self.rem_y = 0;
-                    self.seat = CursorSeat::Remote;
-                    self.remote_entered_at = Some(std::time::Instant::now());
-                    self.remote_peak_depth = 0;
-                    self.reset_stint_balance();
-                    self.remote_interior = false;
-                    self.last_crossed_edge = ScreenEdge::Bottom;
-                    // Root-fix E: drop any stale frame lingering in the
-                    // pending queue (e.g. a remote-branch Move that raced a
-                    // teardown) — the crossing batch must be exactly
-                    // [Enter, Move{rem}]; a stale Move after the Enter
-                    // re-places the cursor at an old position (production:
-                    // cursor snapped to screen center).
-                    self.pending.clear();
-                    self.push(InputKind::Enter);
-                    self.push(InputKind::Move {
-                        x: self.rem_x,
-                        y: self.rem_y,
-                    });
-                    return Some(ScreenEdge::Bottom);
+                    return Some(self.enter_remote_on_edge(
+                        ScreenEdge::Bottom,
+                        x_clamped,
+                        self.height.saturating_sub(1),
+                    ));
                 }
                 if y <= 0 {
                     self.x = x_clamped;
@@ -1366,6 +1497,11 @@ impl InputServer {
         self.buttons_down = 0;
         self.rem_frac_x = 0;
         self.rem_frac_y = 0;
+        self.far_push_accum = 0;
+        self.far_push_last = None;
+        self.far_push_edge = None;
+        self.remote_hop_edges = 0;
+        self.pending_remote_hop = None;
         // §180: dock Top/Bottom outside the redundancy band, same as
         // `force_local` and the far-push return (v0.2.26 lesson). The old
         // y=1 / height-1 park sat inside the band AND inside the y<=8
@@ -1399,6 +1535,11 @@ impl InputServer {
         self.buttons_down = 0;
         self.rem_frac_x = 0;
         self.rem_frac_y = 0;
+        self.far_push_accum = 0;
+        self.far_push_last = None;
+        self.far_push_edge = None;
+        self.remote_hop_edges = 0;
+        self.pending_remote_hop = None;
         self.x = self.width / 2;
         self.y = self.height / 2;
     }
@@ -1496,6 +1637,18 @@ impl<S: InputSink> InputClient<S> {
     /// (`BTN_*` mask). A held LMB at Leave means a drag is crossing back.
     pub fn buttons_down(&self) -> u8 {
         self.buttons_down
+    }
+
+    /// Hand ownership of a held `BTN_LEFT` to an asynchronous drag probe on
+    /// `Leave` without injecting `LEFTUP` during `apply(Leave)`, keeping the
+    /// OS drag session alive while keys and other buttons still release.
+    pub fn take_left_button_for_drag_probe(&mut self) -> bool {
+        if self.buttons_down & BTN_LEFT != 0 {
+            self.buttons_down &= !BTN_LEFT;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn dropped(&self) -> u64 {
@@ -3001,5 +3154,118 @@ mod tests {
             guard.keys_down.is_empty(),
             "Drop must release held modifier keys"
         );
+    }
+
+    #[test]
+    fn multi_hop_remote_edges_hop_across_hub_and_return_along_reverse_path() {
+        // Topology: Local Mac (1470x956) --Top<->Bottom-- Hub (1920x1080) --Right<->Left-- Laptop (2560x1600)
+        let mut srv = InputServer::new(1470, 956);
+        srv.set_edge(ScreenEdge::Top);
+        srv.set_entry_return_grace(std::time::Duration::from_secs(3));
+        srv.set_remote_screen(Some((1920, 1080)));
+
+        // 1. Cross Mac Top -> Hub Bottom (Bottom returns to Mac Top, Right hops to Laptop Left)
+        assert_eq!(srv.local_move_delta(735, 0, 0, -10), Some(ScreenEdge::Top));
+        srv.set_remote_topology_edges(
+            Some(ScreenEdge::Bottom),
+            ScreenEdge::Bottom.bit(),
+            ScreenEdge::Right.bit(),
+            [None, None, None, Some(ScreenEdge::Top)],
+        );
+        srv.drain();
+
+        // Sweep across Hub to Right edge and push 14px past Right edge -> hop!
+        // Works immediately without waiting 3s entry-return grace because Right != Bottom.
+        assert_eq!(srv.local_move_delta(735, 478, 960, -400), None);
+        assert_eq!(srv.take_remote_hop(), None);
+        assert_eq!(
+            srv.local_move_delta(735, 478, 14, 0),
+            Some(ScreenEdge::Right)
+        );
+        assert_eq!(srv.seat(), CursorSeat::Remote);
+        let hop1 = srv.take_remote_hop().expect("must emit Right hop");
+        assert_eq!(hop1.0, ScreenEdge::Right);
+        assert_eq!(hop1.1, SCREEN_UNITS);
+        let leave_old = srv.drain();
+        assert_eq!(leave_old.len(), 1);
+        assert_eq!(leave_old[0].kind, InputKind::Leave);
+
+        // 2. Enter Laptop (Left entry returns to Hub via hop, no Local return edges on Laptop).
+        srv.enter_remote_hop(
+            ScreenEdge::Left,
+            0,
+            hop1.2,
+            Some((2560, 1600)),
+            0,
+            ScreenEdge::Left.bit(),
+            [None; 4],
+        );
+        let enter_laptop = srv.drain();
+        assert_eq!(enter_laptop[0].kind, InputKind::Enter);
+        assert!(matches!(enter_laptop[1].kind, InputKind::Move { x: 0, .. }));
+
+        // Move into Laptop interior, then push firmly Left (>120px entry grace) -> hop BACK to Hub.
+        assert_eq!(srv.local_move_delta(735, 478, 200, 0), None);
+        assert_eq!(srv.local_move_delta(735, 478, -200, 0), None);
+        assert_eq!(
+            srv.local_move_delta(735, 478, -130, 0),
+            Some(ScreenEdge::Left)
+        );
+        assert_eq!(srv.seat(), CursorSeat::Remote);
+        let hop2 = srv
+            .take_remote_hop()
+            .expect("Laptop Left push must hop back to Hub");
+        assert_eq!(hop2.0, ScreenEdge::Left);
+
+        // 3. Re-enter Hub at Right edge -> move down to Hub Bottom edge -> return to Local Mac!
+        srv.enter_remote_hop(
+            ScreenEdge::Right,
+            SCREEN_UNITS,
+            hop2.2,
+            Some((1920, 1080)),
+            ScreenEdge::Bottom.bit(),
+            ScreenEdge::Right.bit(),
+            [None, None, None, Some(ScreenEdge::Top)],
+        );
+        srv.drain();
+        assert_eq!(srv.local_move_delta(735, 478, -300, 400), None);
+        assert_eq!(
+            srv.local_move_delta(735, 478, 0, 200),
+            Some(ScreenEdge::Top)
+        );
+        assert_eq!(srv.take_remote_hop(), None);
+        assert_eq!(srv.seat(), CursorSeat::Local);
+    }
+
+    #[test]
+    fn take_left_button_for_drag_probe_spares_left_up_during_leave() {
+        let mut cli = InputClient::new(MemorySink::default());
+        cli.apply(InputEvent::enter(1)).unwrap();
+        cli.apply(InputEvent::button(2, BTN_LEFT, true)).unwrap();
+        cli.apply(InputEvent::button(3, BTN_RIGHT, true)).unwrap();
+        cli.apply(InputEvent::key(4, 0xA0, true, 0)).unwrap();
+
+        assert!(cli.take_left_button_for_drag_probe());
+        assert!(!cli.take_left_button_for_drag_probe(), "one-shot transfer");
+        cli.apply(InputEvent::leave(5)).unwrap();
+
+        // Only RIGHT and Shift should have been released by Leave; LEFT stays down for drag-probe.
+        let left_ups = cli
+            .sink()
+            .applied
+            .iter()
+            .filter(|k| {
+                matches!(
+                    k,
+                    InputKind::Button {
+                        mask,
+                        down: false
+                    } if *mask == BTN_LEFT
+                )
+            })
+            .count();
+        assert_eq!(left_ups, 0, "BTN_LEFT must stay down until probe completes");
+        assert_eq!(cli.sink().buttons, BTN_LEFT);
+        assert!(cli.sink().keys_down.is_empty());
     }
 }

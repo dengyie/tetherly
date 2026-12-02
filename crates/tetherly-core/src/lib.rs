@@ -89,9 +89,9 @@ pub use dedup::{
 };
 pub use device_id::DeviceId;
 pub use drag::{
-    denormalize_coord, normalize_coord, DragCancelReason, DragControlMsg, DragPhase, DragSession,
-    DragStateMachine, DEFAULT_DROP_NORM, DEFAULT_EDGE_ENTRY_NORM, DRAG_CONTROL_MSG_MAX,
-    DRAG_SESSION_TIMEOUT_MS,
+    denormalize_coord, normalize_coord, DragCancelReason, DragControlMsg, DragPhase,
+    DragRelayAction, DragSession, DragStateMachine, DEFAULT_DROP_NORM, DEFAULT_EDGE_ENTRY_NORM,
+    DRAG_CONTROL_MSG_MAX, DRAG_HOP_CAP, DRAG_SESSION_TIMEOUT_MS,
 };
 pub use error::CoreError;
 pub use filexfer::{FileHub, IncomingTransfer, ResumeState, ResumeTable, TransferStatus, FILE_MAX};

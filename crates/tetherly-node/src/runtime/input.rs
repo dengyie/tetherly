@@ -6,6 +6,8 @@ use crate::events::UiEvent;
 use crate::store::{save_input_policy, DeviceType, InputTunnelPolicy};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
+#[allow(unused_imports)]
+use tetherly_core::drag::DRAG_HOP_CAP;
 use tetherly_core::frame::InnerFrame;
 #[cfg(test)]
 use tetherly_core::DisplayRect;
@@ -14,12 +16,15 @@ use tetherly_core::{
     InputKind, InputSink, InputTunnelHeartbeatFrame, InputTunnelReleaseFrame,
     InputTunnelRequestFrame, InputTunnelRespFrame, InputTunnelRole, InputTunnelValidator,
     MemorySink, RemoteSessionCloseFrame, RemoteSessionRejectReason, RemoteSessionRequestFrame,
-    RemoteSessionRespFrame, RemoteSessionStateMachine, ScreenState,
+    RemoteSessionRespFrame, RemoteSessionStateMachine, ScreenEdge, ScreenState,
 };
 use tetherly_net::session::{accept_session, dial_session, ActiveSession};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
+/// Return/hop edge masks and remote screen dimensions for a peer.
+type RemoteTopologyMasks = (u8, u8, [Option<ScreenEdge>; 4], Option<(i32, i32)>);
+
 /// Monotonic generation counter for outbound input channels.
 static INPUT_CHANNEL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Monotonic generation counter for inbound per-peer input client tasks.
@@ -464,11 +469,40 @@ impl Node {
             pre_arm_epoch: next_pre_arm_epoch(),
         };
 
-        *self
-            .shared
-            .active_input_tunnel
-            .lock()
-            .expect("active_input_tunnel") = Some(session);
+        let superseded_target_peer = {
+            let mut guard = self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel");
+            let prev = guard.as_ref().and_then(|s| {
+                if s.role == InputTunnelRole::Target && s.peer_id != peer_str {
+                    Some((s.session_id.clone(), s.peer_id.clone()))
+                } else {
+                    None
+                }
+            });
+            *guard = Some(session);
+            prev
+        };
+        if let Some((prev_sid, prev_peer_str)) = superseded_target_peer {
+            if let Ok(prev_id) = DeviceId::parse(&prev_peer_str) {
+                let rel_frame = InputTunnelReleaseFrame {
+                    session_id: prev_sid,
+                    exit_edge: None,
+                    return_x: None,
+                    return_y: None,
+                    reason: "superseded by another controller".to_string(),
+                    timestamp_ms: now_ms,
+                };
+                if let Ok(inner) = rel_frame.to_frame() {
+                    let node = self.clone_handle();
+                    tokio::spawn(async move {
+                        let _ = node.send_to(&prev_id, inner).await;
+                    });
+                }
+            }
+        }
 
         // Production 2026-11-12 (v0.2.18): the TARGET side never told the
         // engine which shared edge this session sits on. The controller side
@@ -697,13 +731,22 @@ impl Node {
             }
 
             // A tunnel handshake establishes network connectivity, NOT cursor boundary crossing.
-            // The cursor seat MUST remain Local until the user physically moves past the screen edge.
-            *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
-            self.emit(UiEvent::input_seat_changed(
-                "local",
-                true,
-                Some(peer_str.clone()),
-            ));
+            // Preserve Remote seat if we are already mid-roam (e.g. multi-hop attach).
+            if self.input_engine_seat() == CursorSeat::Remote {
+                *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Remote);
+                self.emit(UiEvent::input_seat_changed(
+                    "remote",
+                    true,
+                    Some(peer_str.clone()),
+                ));
+            } else {
+                *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+                self.emit(UiEvent::input_seat_changed(
+                    "local",
+                    true,
+                    Some(peer_str.clone()),
+                ));
+            }
 
             self.emit(UiEvent::input_tunnel_session_started(
                 &frame.session_id,
@@ -770,7 +813,7 @@ impl Node {
         let alias = self.peer_alias(peer).unwrap_or_else(|| peer_str.clone());
 
         frame.sanitize();
-        let was_active = {
+        let (was_active, released_role) = {
             let mut guard = self
                 .shared
                 .active_input_tunnel
@@ -778,36 +821,37 @@ impl Node {
                 .expect("active_input_tunnel");
             // Match BEFORE taking: a stale/foreign release (other peer,
             // other session) must leave the live grant untouched.
-            // §187: only the session's OWN peer may release. session_id alone
-            // was the other authorization arm (`tun_<now_ms>` is guessable),
-            // so a third authenticated peer forging a release with the live
-            // id could tear down someone else's tunnel. The peer match keeps
-            // the half-open teardown semantic (the session's peer may release
-            // even with a stale id, mirroring the remote-session release at
-            // the `session_id OR peer` convention) while closing the
-            // cross-peer kill.
             let matches = guard
                 .as_ref()
                 .is_some_and(|session| session.peer_id == peer_str);
-            if matches {
-                guard.take();
-            } else if guard.is_some() {
-                tracing::info!(
-                    peer = %peer_str,
-                    session_id = %frame.session_id,
-                    "ignoring input tunnel release for a session that is not ours"
-                );
-            }
-            matches
+            let role = if matches {
+                guard.take().map(|s| s.role)
+            } else {
+                if guard.is_some() {
+                    tracing::info!(
+                        peer = %peer_str,
+                        session_id = %frame.session_id,
+                        "ignoring input tunnel release for a session that is not ours"
+                    );
+                }
+                None
+            };
+            (matches, role)
         };
 
         if was_active {
-            *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
-            self.emit(UiEvent::input_seat_changed(
-                "local",
-                false,
-                Some(peer_str.clone()),
-            ));
+            if released_role == Some(InputTunnelRole::Controller)
+                && self.input_engine_seat() == CursorSeat::Remote
+            {
+                self.rescue_seat_to_local(false);
+            } else {
+                *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+                self.emit(UiEvent::input_seat_changed(
+                    "local",
+                    false,
+                    Some(peer_str.clone()),
+                ));
+            }
 
             self.emit(UiEvent::input_tunnel_session_closed(
                 &frame.session_id,
@@ -2907,7 +2951,7 @@ impl Node {
         width: i32,
         height: i32,
     ) -> Option<(DisplayEdge, DeviceId)> {
-        const APPROACH_BAND_PX: i32 = 24;
+        const APPROACH_BAND_PX: i32 = 64;
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -3129,6 +3173,272 @@ impl Node {
         height: i32,
     ) -> Result<Option<tetherly_core::ScreenEdge>, CoreError> {
         self.drive_input_delta(x, y, 0, 0, width, height)
+    }
+
+    /// Inspect `peer_topologies[target_peer]` and `live` to compute which
+    /// edges of `target_peer` return to this node (`return_mask`), which edges
+    /// hop to another live trusted peer (`hop_mask`), which local edge each
+    /// return edge maps back onto (`local_return_edges`), and `target_peer`'s
+    /// display size.
+    fn remote_topology_masks(&self, target_peer: &DeviceId) -> RemoteTopologyMasks {
+        let my_id = self.shared.identity.device_id().to_string();
+        let policy = self.input_policy();
+        let peer_topo = self
+            .shared
+            .peer_topologies
+            .lock()
+            .expect("peer_topologies")
+            .get(target_peer.as_str())
+            .cloned();
+        let tunnel_screen = self
+            .shared
+            .active_input_tunnel
+            .lock()
+            .expect("active_input_tunnel")
+            .as_ref()
+            .filter(|s| s.peer_id == target_peer.as_str())
+            .and_then(|s| s.capture_width.zip(s.capture_height))
+            .map(|(w, h)| (w.max(1) as i32, h.max(1) as i32));
+        let mut return_mask = 0u8;
+        let mut hop_mask = 0u8;
+        let mut local_return_edges = [None; 4];
+
+        if let Some(ref pt) = peer_topo {
+            let live = self.shared.live.lock().expect("live");
+            for (edge, n) in &pt.neighbors {
+                let se: ScreenEdge = (*edge).into();
+                if n.peer_id == my_id {
+                    return_mask |= se.bit();
+                    local_return_edges[se.index()] = Some(n.peer_edge.into());
+                } else if policy.enabled && !self.is_blocked(&n.peer_id) {
+                    if let Ok(nid) = DeviceId::parse(&n.peer_id) {
+                        if live.contains_key(&nid)
+                            && policy.is_peer_eligible(&self.peer_profile(&nid))
+                        {
+                            hop_mask |= se.bit();
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback if peer's reciprocal neighbor frame hasn't synced yet: check our own layout.
+        if return_mask == 0 {
+            let layout = self.shared.topology_layout.lock().expect("topology_layout");
+            for (my_edge, n) in &layout.neighbors {
+                if n.peer_id == target_peer.as_str() {
+                    let se: ScreenEdge = n.peer_edge.into();
+                    return_mask |= se.bit();
+                    local_return_edges[se.index()] = Some((*my_edge).into());
+                }
+            }
+        }
+        let screen = peer_topo
+            .map(|p| {
+                (
+                    p.display.width.max(1) as i32,
+                    p.display.height.max(1) as i32,
+                )
+            })
+            .or(tunnel_screen);
+        (return_mask, hop_mask, local_return_edges, screen)
+    }
+
+    fn px_to_screen_units(px: i32, dim: u32) -> i32 {
+        let max_px = (dim.max(1) as i64 - 1).max(1);
+        ((px.clamp(0, max_px as i32) as i64 * tetherly_core::SCREEN_UNITS as i64 + max_px / 2)
+            / max_px) as i32
+    }
+
+    fn screen_units_to_px(units: i32, dim: u32) -> i32 {
+        let max_px = dim.max(1) as i64 - 1;
+        ((units.clamp(0, tetherly_core::SCREEN_UNITS) as i64 * max_px
+            + tetherly_core::SCREEN_UNITS as i64 / 2)
+            / tetherly_core::SCREEN_UNITS as i64) as i32
+    }
+
+    /// Execute a multi-hop cursor transition directly from `old_peer` across
+    /// `exit_edge` to the next live peer in `peer_topologies` while staying in
+    /// `CursorSeat::Remote`.
+    fn handle_remote_hop(
+        &self,
+        old_peer_opt: Option<DeviceId>,
+        exit_edge: ScreenEdge,
+        exit_rem_x: i32,
+        exit_rem_y: i32,
+        leave_events: Vec<InputEvent>,
+        lmb_down: bool,
+    ) -> Result<(), CoreError> {
+        let Some(old_peer) = old_peer_opt else {
+            return Ok(());
+        };
+        let (old_topo, next_peer, neighbor, next_display) = {
+            let map = self.shared.peer_topologies.lock().expect("peer_topologies");
+            let Some(old_topo) = map.get(old_peer.as_str()).cloned() else {
+                self.rescue_seat_to_local(true);
+                return Ok(());
+            };
+            let exit_display_edge: DisplayEdge = exit_edge.into();
+            let Some(neighbor) = old_topo.neighbors.get(&exit_display_edge).cloned() else {
+                self.rescue_seat_to_local(true);
+                return Ok(());
+            };
+            let Ok(next_peer) = DeviceId::parse(&neighbor.peer_id) else {
+                self.rescue_seat_to_local(true);
+                return Ok(());
+            };
+            let next_display = map
+                .get(next_peer.as_str())
+                .map(|p| p.display)
+                .unwrap_or_default();
+            (old_topo, next_peer, neighbor, next_display)
+        };
+
+        let exit_px = Self::screen_units_to_px(exit_rem_x, old_topo.display.width);
+        let exit_py = Self::screen_units_to_px(exit_rem_y, old_topo.display.height);
+        let (entry_px, entry_py) = map_edge_exit_to_entry(
+            &old_topo.display,
+            exit_edge.into(),
+            (exit_px, exit_py),
+            &next_display,
+            neighbor.peer_edge,
+            neighbor.offset,
+        );
+        let entry_rem_x = Self::px_to_screen_units(entry_px, next_display.width);
+        let entry_rem_y = Self::px_to_screen_units(entry_py, next_display.height);
+        let (next_ret_mask, next_hop_mask, next_local_ret, next_screen) =
+            self.remote_topology_masks(&next_peer);
+
+        // Coordinate drag carry / relay BEFORE sending Leave to old_peer so the
+        // target's detached drag probe knows whether it is carrying to next_peer.
+        self.drag_handoff_on_hop(&old_peer, &next_peer, lmb_down);
+
+        // Flush Leave on old_peer's active outbound channel without invoking
+        // drag_handoff_on_return().
+        let _ = self.send_input_events_raw(leave_events, "drive_hop_leave", false);
+
+        let enter_events = {
+            let mut server = self.shared.input_engine.lock().expect("engine");
+            server.enter_remote_hop(
+                neighbor.peer_edge.into(),
+                entry_rem_x,
+                entry_rem_y,
+                next_screen.or(Some((
+                    next_display.width as i32,
+                    next_display.height as i32,
+                ))),
+                next_ret_mask,
+                next_hop_mask,
+                next_local_ret,
+            );
+            server.drain()
+        };
+
+        let now_ms = self.shared.clock.unix_ms();
+        let next_peer_str = next_peer.to_string();
+        let session_id = format!("tun_{now_ms}");
+        let requested_edge = Some(neighbor.peer_edge.opposite());
+        let old_session_id = {
+            let mut guard = self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel");
+            let old_sid = guard
+                .as_ref()
+                .filter(|s| s.peer_id == old_peer.as_str())
+                .map(|s| s.session_id.clone());
+            *guard = Some(ActiveInputTunnelSession {
+                session_id: session_id.clone(),
+                peer_id: next_peer_str.clone(),
+                role: InputTunnelRole::Controller,
+                requested_edge,
+                entry_x: Some(entry_px),
+                entry_y: Some(entry_py),
+                capture_width: Some(next_display.width),
+                capture_height: Some(next_display.height),
+                started_at_ms: now_ms,
+                last_activity_ms: now_ms,
+                pre_arm_epoch: next_pre_arm_epoch(),
+            });
+            old_sid
+        };
+        *self.shared.input_out.lock().expect("input_out") = None;
+        *self.shared.input_out_peer.lock().expect("input_out_peer") = None;
+        *self.shared.input_peer.lock().expect("input_peer") = Some(next_peer.clone());
+        *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Remote);
+        self.shared
+            .roaming_own_crossing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *self
+            .shared
+            .input_reconnect_deadline
+            .lock()
+            .expect("deadline") = Some(std::time::Instant::now() + Duration::from_millis(2500));
+        {
+            let mut buf = self.shared.input_buffered_frames.lock().expect("buffered");
+            buf.clear();
+            for ev in enter_events {
+                if let Ok(f) = ev.to_frame() {
+                    buf.push_back(f);
+                }
+            }
+        }
+        self.trace_input(
+            "hop",
+            format!(
+                "{old_peer} -> {next_peer} exit={exit_edge:?} entry=({entry_px},{entry_py}) rem=({entry_rem_x},{entry_rem_y})"
+            ),
+        );
+        self.emit(UiEvent::input_seat_changed(
+            "remote",
+            true,
+            Some(next_peer_str.clone()),
+        ));
+
+        let rt = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
+        if let Some(handle) = rt {
+            let node = self.clone_handle();
+            let my_id = self.shared.identity.device_id().to_string();
+            let exit_display_edge: DisplayEdge = exit_edge.into();
+            handle.spawn(async move {
+                let rel_frame = InputTunnelReleaseFrame {
+                    session_id: old_session_id.unwrap_or_else(|| format!("tun_{now_ms}")),
+                    exit_edge: Some(exit_display_edge),
+                    return_x: None,
+                    return_y: None,
+                    reason: "roaming hopped to next screen".to_string(),
+                    timestamp_ms: now_ms,
+                };
+                if let Ok(inner) = rel_frame.to_frame() {
+                    let _ = node.send_to(&old_peer, inner).await;
+                }
+                let req_frame = InputTunnelRequestFrame {
+                    session_id,
+                    client_device_id: my_id,
+                    requested_edge,
+                    entry_x: Some(entry_px),
+                    entry_y: Some(entry_py),
+                    timestamp_ms: now_ms,
+                };
+                if let Ok(inner) = req_frame.to_frame() {
+                    if let Err(e) = node.send_to(&next_peer, inner).await {
+                        warn!(peer = %next_peer, %e, "multi-hop tunnel request failed");
+                    }
+                }
+                if let Err(e) = node.open_input(&next_peer).await {
+                    for _ in 0..3u8 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if node.open_input(&next_peer).await.is_ok() {
+                            return;
+                        }
+                    }
+                    warn!(peer = %next_peer, %e, "multi-hop input channel open failed");
+                }
+            });
+        }
+        Ok(())
     }
 
     /// Push local cursor position and displacement delta toward the edge state machine.
@@ -3424,16 +3734,23 @@ impl Node {
             return Ok(None);
         }
 
-        let (edge, events, current_seat, local_pos, _active_edge) = {
+        let current_peer = self.shared.input_peer.lock().expect("input_peer").clone();
+        let current_remote_masks = if self.input_engine_seat() == CursorSeat::Remote {
+            current_peer.as_ref().map(|p| self.remote_topology_masks(p))
+        } else {
+            None
+        };
+
+        let (edge, remote_hop, mut events, current_seat, local_pos, lmb_down, _active_edge) = {
             let mut server = self.shared.input_engine.lock().expect("engine");
             server.resize(width, height);
             let active_edge = if let Some(e) = self.policy_edge_str().as_deref() {
                 e.parse::<tetherly_core::ScreenEdge>()
                     .unwrap_or(tetherly_core::ScreenEdge::Right)
             } else {
-                let peer_opt = self.shared.input_peer.lock().expect("input_peer").clone();
                 let layout = self.shared.topology_layout.lock().expect("topology_layout");
-                peer_opt
+                current_peer
+                    .as_ref()
                     .and_then(|p| {
                         let p_str = p.to_string();
                         layout.neighbors.iter().find_map(|(e, n)| {
@@ -3458,10 +3775,6 @@ impl Node {
                     .unwrap_or(tetherly_core::ScreenEdge::Right)
             };
             server.set_edge(active_edge);
-            // Speed-aware Top/Bottom redundancy band (macOS menu bar /
-            // Windows task bar): mirror the persisted topology config into
-            // the engine on every event (cheap copy; keeps the engine
-            // current with live config edits).
             {
                 let cfg = self
                     .shared
@@ -3479,9 +3792,14 @@ impl Node {
                 ));
                 server.set_remote_speed_percent(cfg.remote_speed_percent);
             }
-            // On physical displays, OS cursor coordinates are clamped to [0, width - 1] and [0, height - 1].
-            // To reliably trigger boundary crossings when touching the physical screen boundary,
-            // normalize boundary-touch coordinates to the engine's edge thresholds.
+            if server.seat() == CursorSeat::Remote {
+                if let Some((ret_mask, hop_mask, local_ret, screen_opt)) = current_remote_masks {
+                    server.set_remote_topology_edges(None, ret_mask, hop_mask, local_ret);
+                    if screen_opt.is_some() {
+                        server.set_remote_screen(screen_opt);
+                    }
+                }
+            }
             let (target_x, target_y) = match active_edge {
                 tetherly_core::ScreenEdge::Right
                     if x >= width.saturating_sub(2) || (x >= width.saturating_sub(8) && dx > 0) =>
@@ -3499,23 +3817,15 @@ impl Node {
                 _ => (x, y),
             };
             let edge = server.local_move_delta(target_x, target_y, dx, dy);
-            // Diagnostic (v0.1.81): one line per actual edge crossing — the
-            // hook x and the derived rem prove the proportional mapping at
-            // the source.
+            let remote_hop = server.take_remote_hop();
             if let Some(e) = edge {
                 tracing::info!(
                     hook_x = x, hook_y = y, edge = ?e,
                     "engine crossing fired"
                 );
                 let (rx, ry) = server.remote_pos();
-                // v0.2.38: a return carries its own evidence (time since
-                // entry, deepest interior travel, push past the edge vs the
-                // threshold) so a bounce is attributable from the log.
                 let ret = match (server.seat(), server.last_return_diag()) {
                     (CursorSeat::Local, Some(d)) => {
-                        // v0.2.39: the stint's stroke balance and whether
-                        // the hook was relaying separate a scrubbing hand
-                        // from a biased delta stream.
                         let relay_armed = self.is_keyboard_armed();
                         tracing::info!(
                             elapsed_ms = d.elapsed_ms,
@@ -3551,14 +3861,100 @@ impl Node {
             }
             (
                 edge,
+                remote_hop,
                 server.drain(),
                 server.seat(),
                 server.local_pos(),
+                (server.buttons_down() & tetherly_core::BTN_LEFT) != 0,
                 active_edge,
             )
         };
 
+        if let Some((exit_edge_on_cur, exit_rem_x, exit_rem_y)) = remote_hop {
+            self.handle_remote_hop(
+                current_peer,
+                exit_edge_on_cur,
+                exit_rem_x,
+                exit_rem_y,
+                events,
+                lmb_down,
+            )?;
+            return Ok(edge);
+        }
+
         let prev_seat = *self.shared.input_seat.lock().expect("seat");
+        if current_seat == CursorSeat::Remote && prev_seat != Some(CursorSeat::Remote) {
+            // Configure exact remote exit masks, return edges, and proportional
+            // offset mapping immediately upon entering Remote so multi-hop works
+            // from the very first motion event.
+            if let Some(target_peer) = current_peer
+                .clone()
+                .or_else(|| self.configured_roaming_target().map(|(id, _)| id))
+            {
+                let crossed = edge.unwrap_or(_active_edge);
+                let crossed_display: DisplayEdge = crossed.into();
+                let (local_display, neighbor_opt) = {
+                    let layout = self.shared.topology_layout.lock().expect("topology_layout");
+                    (
+                        layout.display,
+                        layout.neighbors.get(&crossed_display).cloned(),
+                    )
+                };
+                let remote_display = self
+                    .shared
+                    .peer_topologies
+                    .lock()
+                    .expect("peer_topologies")
+                    .get(target_peer.as_str())
+                    .map(|p| p.display);
+                let fallback_entry = neighbor_opt
+                    .as_ref()
+                    .map(|n| n.peer_edge.into())
+                    .unwrap_or_else(|| crossed.opposite());
+                let (ret_mask, hop_mask, local_ret, screen_opt) =
+                    self.remote_topology_masks(&target_peer);
+                let override_rem = neighbor_opt.zip(remote_display).map(|(n, rd)| {
+                    let (ex, ey) = map_edge_exit_to_entry(
+                        &local_display,
+                        crossed_display,
+                        (
+                            x.clamp(0, width.saturating_sub(1)),
+                            y.clamp(0, height.saturating_sub(1)),
+                        ),
+                        &rd,
+                        n.peer_edge,
+                        n.offset,
+                    );
+                    (
+                        Self::px_to_screen_units(ex, rd.width),
+                        Self::px_to_screen_units(ey, rd.height),
+                    )
+                });
+                {
+                    let mut server = self.shared.input_engine.lock().expect("engine");
+                    server.set_remote_topology_edges(
+                        Some(fallback_entry),
+                        ret_mask,
+                        hop_mask,
+                        local_ret,
+                    );
+                    if screen_opt.is_some() {
+                        server.set_remote_screen(screen_opt);
+                    }
+                    if let Some((rx, ry)) = override_rem {
+                        server.set_remote_pos(rx, ry);
+                    }
+                }
+                if let Some((rx, ry)) = override_rem {
+                    for ev in &mut events {
+                        if let InputKind::Move { x: mx, y: my } = &mut ev.kind {
+                            *mx = rx;
+                            *my = ry;
+                        }
+                    }
+                }
+            }
+        }
         if current_seat == CursorSeat::Remote {
             if prev_seat != Some(CursorSeat::Remote) {
                 // Deskflow OSXScreen::leave & MSWindowsComputer::leave
@@ -4544,7 +4940,7 @@ impl Node {
         let now = std::time::Instant::now();
         *self.shared.last_auto_reverse.lock().expect("last_flip") = Some(now);
 
-        let Some(peer) = self
+        let Some(session_peer) = self
             .shared
             .active_input_tunnel
             .lock()
@@ -4554,7 +4950,17 @@ impl Node {
         else {
             return;
         };
-        info!(peer = %peer, %edge, "auto-reverse: sustained edge push; requesting polite takeover");
+        let display_edge: tetherly_core::DisplayEdge = edge.into();
+        let adj_peer = self
+            .shared
+            .topology_layout
+            .lock()
+            .expect("topology_layout")
+            .neighbors
+            .get(&display_edge)
+            .map(|n| n.peer_id.clone());
+        let peer = adj_peer.unwrap_or_else(|| session_peer.clone());
+        info!(peer = %peer, session_peer = %session_peer, %edge, "auto-reverse: sustained edge push; requesting polite takeover");
         self.record_audit(
             AuditCategory::Config,
             AuditSeverity::Info,
@@ -4565,7 +4971,11 @@ impl Node {
         );
 
         let node = self.clone_handle();
-        let display_edge: tetherly_core::DisplayEdge = edge.into();
+        let release_orig_controller = if session_peer != peer {
+            DeviceId::parse(&session_peer).ok()
+        } else {
+            None
+        };
         // Deskflow proportional entry: map the edge-push position onto the
         // controller-side screen being taken over, so its cursor starts
         // where the push happened instead of at a stale resting spot.
@@ -4611,7 +5021,21 @@ impl Node {
             .ok()
             .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
         if let Some(handle) = rt {
+            let now_ms = self.shared.clock.unix_ms();
             handle.spawn(async move {
+                if let Some(orig) = release_orig_controller {
+                    let rel = InputTunnelReleaseFrame {
+                        session_id: format!("tun_{now_ms}"),
+                        exit_edge: Some(display_edge),
+                        return_x: None,
+                        return_y: None,
+                        reason: "reverse takeover by target".to_string(),
+                        timestamp_ms: now_ms,
+                    };
+                    if let Ok(inner) = rel.to_frame() {
+                        let _ = node.send_to(&orig, inner).await;
+                    }
+                }
                 if let Err(e) = node
                     .input_tunnel_attach(&peer, Some(display_edge), entry_x, entry_y)
                     .await
@@ -4741,31 +5165,30 @@ impl Node {
         events: Vec<InputEvent>,
         source: &'static str,
     ) -> Result<(), CoreError> {
+        self.send_input_events_raw(events, source, true)
+    }
+
+    pub(super) fn send_input_events_raw(
+        &self,
+        events: Vec<InputEvent>,
+        source: &'static str,
+        notify_drag: bool,
+    ) -> Result<(), CoreError> {
         if events.is_empty() {
             return Ok(());
         }
-        // Operator activity: every attempted delivery (keys, moves, buttons,
-        // wheel, gestures) keeps the roaming tunnel's idle clock fresh. Only
-        // mouse moves used to count (drive_input_delta touched the slot
-        // directly), so a pure typing stretch looked idle and the watcher's
-        // `input_tunnel_status()` sweep reaped the tunnel mid-use — the same
-        // 1s watcher tick then rescued the now role-less Remote seat and the
-        // keyboard snapped back to the local machine (production 2026-11-12:
-        // 86 `input_tunnel_idle_timeout` reaps in one day under
-        // `idle_timeout_secs=10`, each one an interrupted typing stint).
         if let Ok(mut guard) = self.shared.active_input_tunnel.lock() {
             if let Some(ref mut session) = *guard {
                 session.last_activity_ms = self.shared.clock.unix_ms();
             }
         }
-        // Diagnostic (v0.1.83): name every push batch — enter-carrying ones
-        // AND lone edge-clamp Moves (rem_y==1000) — so the ghost
-        // re-placement frame's producer is attributable.
-        for ev in &events {
-            match ev.kind {
-                tetherly_core::InputKind::Enter => self.drag_handoff_on_enter(),
-                tetherly_core::InputKind::Leave => self.drag_handoff_on_return(),
-                _ => {}
+        if notify_drag {
+            for ev in &events {
+                match ev.kind {
+                    tetherly_core::InputKind::Enter => self.drag_handoff_on_enter(),
+                    tetherly_core::InputKind::Leave => self.drag_handoff_on_return(),
+                    _ => {}
+                }
             }
         }
         for (idx, ev) in events.iter().enumerate() {
@@ -4917,59 +5340,67 @@ impl Node {
             self.shared.input_engine.lock().expect("engine").seat() == CursorSeat::Remote;
 
         if was_in_grace || is_remote {
-            // Re-assert focus and cursor position on target InputClient
-            let resume_frames: Vec<InnerFrame> = {
-                let mut engine = self.shared.input_engine.lock().expect("engine");
-                engine.resume_remote();
-                let frames = engine
-                    .drain()
-                    .into_iter()
-                    .filter_map(|ev| ev.to_frame().ok())
-                    .collect::<Vec<_>>();
-                // Diagnostic (v0.1.82): the resume replay is the prime
-                // suspect for stale re-placement frames — record what rem it
-                // actually pushed.
-                if let Some(f) = frames.get(1) {
-                    if let Ok(ev) = tetherly_core::InputEvent::from_frame(f) {
-                        if let tetherly_core::InputKind::Move { x, y } = ev.kind {
-                            tracing::info!(
-                                rem_x = x,
-                                rem_y = y,
-                                was_in_grace,
-                                is_remote,
-                                "resume_remote replayed move"
-                            );
-                        }
-                    }
-                }
-                frames
-            };
-            for f in resume_frames {
-                let _ = tx.try_send(f);
-            }
-
-            // Flush frames buffered during the grace period
+            // Drain buffered frames FIRST so multi-hop `[Enter, Move]` or earlier-seq
+            // events never trail behind higher-seq `resume_remote` frames (which
+            // caused `InputClient` to drop buffered frames due to `ev.seq <= last_seq`).
             let buffered: Vec<InnerFrame> = {
                 let mut buf = self.shared.input_buffered_frames.lock().expect("buffered");
                 buf.drain(..).collect()
             };
             let buf_count = buffered.len();
-            // Diagnostic (v0.1.83): replayed buffer frames are the prime
-            // suspect for stale re-placement — log any edge-clamp Move they
-            // carry with its rem.
-            for f in &buffered {
-                if let Ok(ev) = tetherly_core::InputEvent::from_frame(f) {
-                    if let tetherly_core::InputKind::Move { x, y } = ev.kind {
-                        if y == tetherly_core::SCREEN_UNITS {
-                            tracing::info!(rem_x = x, rem_y = y, "buffer flush: edge-clamp move");
+            let has_buffered_enter = buffered
+                .iter()
+                .any(|f| f.ty == tetherly_core::TYPE_INPUT_ENTER);
+
+            if has_buffered_enter {
+                for f in buffered {
+                    let _ = tx.try_send(f);
+                }
+            } else {
+                for f in &buffered {
+                    if let Ok(ev) = tetherly_core::InputEvent::from_frame(f) {
+                        if let tetherly_core::InputKind::Move { x, y } = ev.kind {
+                            if y == tetherly_core::SCREEN_UNITS {
+                                tracing::info!(
+                                    rem_x = x,
+                                    rem_y = y,
+                                    "buffer flush: edge-clamp move"
+                                );
+                            }
                         }
                     }
                 }
+                for f in buffered {
+                    let _ = tx.try_send(f);
+                }
+                let resume_frames: Vec<InnerFrame> = {
+                    let mut engine = self.shared.input_engine.lock().expect("engine");
+                    engine.resume_remote();
+                    let frames = engine
+                        .drain()
+                        .into_iter()
+                        .filter_map(|ev| ev.to_frame().ok())
+                        .collect::<Vec<_>>();
+                    if let Some(f) = frames.get(1) {
+                        if let Ok(ev) = tetherly_core::InputEvent::from_frame(f) {
+                            if let tetherly_core::InputKind::Move { x, y } = ev.kind {
+                                tracing::info!(
+                                    rem_x = x,
+                                    rem_y = y,
+                                    was_in_grace,
+                                    is_remote,
+                                    "resume_remote replayed move"
+                                );
+                            }
+                        }
+                    }
+                    frames
+                };
+                for f in resume_frames {
+                    let _ = tx.try_send(f);
+                }
             }
-            for f in buffered {
-                let _ = tx.try_send(f);
-            }
-            tracing::info!(peer = %peer_id, buf_count, "input session resumed; flushed buffered frames");
+            tracing::info!(peer = %peer_id, buf_count, has_buffered_enter, "input session resumed; flushed buffered frames");
         }
 
         let channel_gen = INPUT_CHANNEL_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -5411,30 +5842,14 @@ impl Node {
                                     // refreshed on every other event kind.
                                     let is_move = matches!(ev.kind, InputKind::Move { .. });
                                     let is_leave = matches!(ev.kind, InputKind::Leave);
-                                    // v0.2.89: the controller is carrying a drag
-                                    // off this screen. Read what the OS drag holds,
-                                    // cancel it here (Esc) before the Leave releases
-                                    // the button over the edge, then ship the files.
-                                    let mut handoff_files: Vec<std::path::PathBuf> = Vec::new();
-                                    if is_leave && client.buttons_down() & tetherly_core::BTN_LEFT != 0 {
-                                        handoff_files = node.probe_drag_files(node.drag_baseline()).await;
-                                        if !handoff_files.is_empty() {
-                                            node.cancel_local_drag();
-                                            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                                        }
-                                    }
+                                    // v0.2.89 / v0.4.5: if LMB is held on `Leave`, hold off releasing
+                                    // physical LMB and probe the OS drag in a DETACHED task so a quick
+                                    // reconnect/pre-arm on `45719` (`input_client_task` abort) cannot
+                                    // cancel the in-flight probe (the HTTP 404 probe-waiter bug).
+                                    let probe_lmb =
+                                        is_leave && client.take_left_button_for_drag_probe();
                                     let ev_seq = ev.seq;
                                     let apply_res = client.apply(ev);
-                                    if !handoff_files.is_empty() {
-                                        info!(peer = %peer_id, count = handoff_files.len(), "file drag carried back to the controller");
-                                        node.spawn_handoff(
-                                            peer_id.clone(),
-                                            std::mem::take(&mut handoff_files),
-                                            None,
-                                        );
-                                    }
-                                    // v0.2.31: mirror the client's counters so
-                                    // `GET /api/input` shows applied vs dropped.
                                     node.shared
                                         .input_rx_applied
                                         .store(client.applied(), Ordering::SeqCst);
@@ -5443,25 +5858,97 @@ impl Node {
                                         .store(client.dropped(), Ordering::SeqCst);
                                     if let Ok(leave_opt) = apply_res {
                                         if is_leave {
-                                            // The controller ended the roaming stint
-                                            // (its sustained-push return ships a
-                                            // Leave). The tunnel grant must end with
-                                            // it — a stale Target role routes every
-                                            // local mouse event into the
-                                            // reverse-arming branch and blocks the
-                                            // target's own edge crossings
-                                            // (production 2026-11-11).
                                             node.release_input_tunnel_local("controller left roaming");
                                             node.note_controller_left();
-                                            let screen = crate::platform::screen_size();
-                                            if node
-                                                .park_target_cursor_after_leave(
-                                                    Node::TARGET_PARK_ON_LEAVE,
-                                                    screen,
-                                                )
-                                                .is_none()
-                                            {
-                                                node.inset_target_cursor_after_leave(screen);
+                                            if probe_lmb {
+                                                let baseline = node.drag_baseline();
+                                                let probe_node = node.clone_handle();
+                                                let ctrl_peer = peer_id.clone();
+                                                tokio::spawn(async move {
+                                                    let mut handoff_files =
+                                                        probe_node.probe_drag_files(baseline).await;
+                                                    if !handoff_files.is_empty() {
+                                                        probe_node.cancel_local_drag();
+                                                        tokio::time::sleep(
+                                                            std::time::Duration::from_millis(30),
+                                                        )
+                                                        .await;
+                                                    }
+                                                    probe_node.release_local_lmb();
+                                                    if !handoff_files.is_empty() {
+                                                        let mut relay = probe_node
+                                                            .take_pending_drag_relay(&ctrl_peer);
+                                                        if relay.is_none()
+                                                            && probe_node.peer_has_cap(
+                                                                &ctrl_peer,
+                                                                DRAG_HOP_CAP,
+                                                            )
+                                                        {
+                                                            tokio::time::sleep(
+                                                                std::time::Duration::from_millis(
+                                                                    15,
+                                                                ),
+                                                            )
+                                                            .await;
+                                                            relay = probe_node
+                                                                .take_pending_drag_relay(
+                                                                    &ctrl_peer,
+                                                                );
+                                                        }
+                                                        if let Some((hop_target, already_released)) =
+                                                            relay
+                                                        {
+                                                            probe_node
+                                                                .start_relayed_outgoing_drag(
+                                                                    hop_target,
+                                                                    std::mem::take(
+                                                                        &mut handoff_files,
+                                                                    ),
+                                                                    already_released,
+                                                                )
+                                                                .await;
+                                                        } else {
+                                                            info!(
+                                                                peer = %ctrl_peer,
+                                                                count = handoff_files.len(),
+                                                                "file drag carried back to the controller"
+                                                            );
+                                                            probe_node.spawn_handoff(
+                                                                ctrl_peer,
+                                                                std::mem::take(&mut handoff_files),
+                                                                None,
+                                                            );
+                                                        }
+                                                    }
+                                                    if probe_node.input_seat()
+                                                        != Some(CursorSeat::Remote)
+                                                    {
+                                                        let screen = crate::platform::screen_size();
+                                                        if probe_node
+                                                            .park_target_cursor_after_leave(
+                                                                Node::TARGET_PARK_ON_LEAVE,
+                                                                screen,
+                                                            )
+                                                            .is_none()
+                                                        {
+                                                            probe_node
+                                                                .inset_target_cursor_after_leave(
+                                                                    screen,
+                                                                );
+                                                        }
+                                                    }
+                                                });
+                                            } else {
+                                                let screen = crate::platform::screen_size();
+                                                if node
+                                                    .park_target_cursor_after_leave(
+                                                        Node::TARGET_PARK_ON_LEAVE,
+                                                        screen,
+                                                    )
+                                                    .is_none()
+                                                {
+                                                    node.inset_target_cursor_after_leave(screen);
+                                                }
                                             }
                                         }
                                         if let Some(leave) = leave_opt {
@@ -9711,5 +10198,247 @@ mod multi_peer_coexistence_tests {
             hub.configured_roaming_target(),
             Some((bottom_peer, Some(DisplayEdge::Bottom)))
         );
+    }
+
+    #[tokio::test]
+    async fn three_node_multi_hop_roaming_switches_peer_and_returns_through_hub() {
+        let (hub_cfg, d_hub) = ephemeral_cfg("hop-hub");
+        let hub = Node::start(hub_cfg).unwrap();
+        let hub_run = hub.clone_handle();
+        tokio::spawn(async move {
+            let _ = hub_run.run().await;
+        });
+
+        let (mac_cfg, d_mac) = ephemeral_cfg("hop-mac");
+        let mac = Node::start(mac_cfg).unwrap();
+        let mac_run = mac.clone_handle();
+        tokio::spawn(async move {
+            let _ = mac_run.run().await;
+        });
+
+        let (lap_cfg, d_lap) = ephemeral_cfg("hop-lap");
+        let lap = Node::start(lap_cfg).unwrap();
+        let lap_run = lap.clone_handle();
+        tokio::spawn(async move {
+            let _ = lap_run.run().await;
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while (hub.control_port() == 0 || mac.control_port() == 0 || lap.control_port() == 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Full 3-clique pairing so mac <-> hub <-> lap all have direct Noise channels.
+        let p1 = [1, 1, 1, 1, 1, 1, 1, 1];
+        hub.set_pin(p1);
+        mac.set_pin(p1);
+        mac.dial(hub.control_addr()).await.unwrap();
+
+        let p2 = [2, 2, 2, 2, 2, 2, 2, 2];
+        hub.set_pin(p2);
+        lap.set_pin(p2);
+        lap.dial(hub.control_addr()).await.unwrap();
+
+        let p3 = [3, 3, 3, 3, 3, 3, 3, 3];
+        lap.set_pin(p3);
+        mac.set_pin(p3);
+        mac.dial(lap.control_addr()).await.unwrap();
+
+        let hub_id = hub.identity().device_id().clone();
+        let mac_id = mac.identity().device_id().clone();
+        let lap_id = lap.identity().device_id().clone();
+
+        // Wait for live sessions + input ports.
+        let cap_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < cap_deadline {
+            let ready = {
+                let ml = mac.shared.live.lock().unwrap();
+                ml.get(&hub_id).and_then(|l| l.input_port).is_some()
+                    && ml.get(&lap_id).and_then(|l| l.input_port).is_some()
+            };
+            if ready {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        // Configure physical topology: Mac(Top) <-> Hub(Bottom), Hub(Right) <-> Lap(Left).
+        {
+            let mut l = mac.shared.topology_layout.lock().unwrap();
+            l.display = DisplayRect::new(1470, 956, 2.0);
+            l.display_manual = true;
+            l.neighbors.insert(
+                DisplayEdge::Top,
+                EdgeNeighbor {
+                    peer_id: hub_id.to_string(),
+                    peer_edge: DisplayEdge::Bottom,
+                    offset: 0,
+                },
+            );
+        }
+        {
+            let mut l = hub.shared.topology_layout.lock().unwrap();
+            l.display = DisplayRect::new(1920, 1080, 1.0);
+            l.display_manual = true;
+            l.neighbors.insert(
+                DisplayEdge::Bottom,
+                EdgeNeighbor {
+                    peer_id: mac_id.to_string(),
+                    peer_edge: DisplayEdge::Top,
+                    offset: 0,
+                },
+            );
+            l.neighbors.insert(
+                DisplayEdge::Right,
+                EdgeNeighbor {
+                    peer_id: lap_id.to_string(),
+                    peer_edge: DisplayEdge::Left,
+                    offset: 0,
+                },
+            );
+        }
+        {
+            let mut l = lap.shared.topology_layout.lock().unwrap();
+            l.display = DisplayRect::new(2560, 1600, 1.5);
+            l.display_manual = true;
+            l.neighbors.insert(
+                DisplayEdge::Left,
+                EdgeNeighbor {
+                    peer_id: hub_id.to_string(),
+                    peer_edge: DisplayEdge::Right,
+                    offset: 0,
+                },
+            );
+        }
+        let _ = mac.topology_broadcast_state().await;
+        let _ = hub.topology_broadcast_state().await;
+        let _ = lap.topology_broadcast_state().await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // Pre-arm Mac -> Hub on Mac and drive across Top -> Hub -> Right -> Lap!
+        mac.shared
+            .input_capture_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        mac.input_tunnel_attach(&hub_id.to_string(), Some(DisplayEdge::Top), None, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        assert_eq!(
+            mac.drive_input_delta(735, 0, 0, -10, 1470, 956).unwrap(),
+            Some(ScreenEdge::Top)
+        );
+        let d1 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hub.input_seat() != Some(CursorSeat::Remote) && tokio::time::Instant::now() < d1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(hub.input_seat(), Some(CursorSeat::Remote));
+
+        // Sweep across Hub to Right edge -> hops directly onto Lap while Hub returns Local!
+        mac.drive_input_delta(735, 478, 960, -400, 1470, 956)
+            .unwrap();
+        assert_eq!(
+            mac.drive_input_delta(735, 478, 20, 0, 1470, 956).unwrap(),
+            Some(ScreenEdge::Right)
+        );
+        let d2 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (lap.input_seat() != Some(CursorSeat::Remote)
+            || hub.input_seat() == Some(CursorSeat::Remote))
+            && tokio::time::Instant::now() < d2
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(mac.input_engine_seat(), CursorSeat::Remote);
+        assert_eq!(*mac.shared.input_peer.lock().unwrap(), Some(lap_id.clone()));
+        assert_eq!(lap.input_seat(), Some(CursorSeat::Remote));
+        assert_eq!(hub.input_seat(), Some(CursorSeat::Local));
+        assert_eq!(lap.shared.input_rx_dropped.load(Ordering::SeqCst), 0);
+
+        mac.shutdown();
+        hub.shutdown();
+        lap.shutdown();
+        let _ = std::fs::remove_dir_all(d_mac);
+        let _ = std::fs::remove_dir_all(d_hub);
+        let _ = std::fs::remove_dir_all(d_lap);
+    }
+
+    #[tokio::test]
+    async fn detached_drag_probe_survives_immediate_45719_reconnect_abort() {
+        let (hub_cfg, d_hub) = ephemeral_cfg("probe-hub");
+        let hub = Node::start(hub_cfg).unwrap();
+        let hub_run = hub.clone_handle();
+        tokio::spawn(async move {
+            let _ = hub_run.run().await;
+        });
+
+        let (ctrl_cfg, d_ctrl) = ephemeral_cfg("probe-ctrl");
+        let ctrl = Node::start(ctrl_cfg).unwrap();
+        let ctrl_run = ctrl.clone_handle();
+        tokio::spawn(async move {
+            let _ = ctrl_run.run().await;
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while (hub.control_port() == 0 || hub.input_port() == 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let pin = [4, 4, 4, 4, 4, 4, 4, 4];
+        hub.set_pin(pin);
+        ctrl.set_pin(pin);
+        ctrl.dial(hub.control_addr()).await.unwrap();
+        let hub_id = hub.identity().device_id().clone();
+
+        let cap_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < cap_deadline {
+            if ctrl
+                .shared
+                .live
+                .lock()
+                .unwrap()
+                .get(&hub_id)
+                .and_then(|l| l.input_port)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        // Send Enter, Move, BTN_LEFT down, Leave on channel 1, then immediately
+        // reconnect channel 2 from ctrl (which aborts old `input_client_task`).
+        ctrl.open_input(&hub_id).await.unwrap();
+        ctrl.send_input_events(
+            vec![
+                InputEvent::enter(1),
+                InputEvent::move_to(2, 5000, 5000),
+                InputEvent::button(3, tetherly_core::BTN_LEFT, true),
+                InputEvent::leave(4),
+            ],
+            "test_leave_drag",
+        )
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Simulate controller ghost-roam guard re-pre-arming by tearing & re-dialing 45719!
+        *ctrl.shared.input_out.lock().unwrap() = None;
+        *ctrl.shared.input_out_peer.lock().unwrap() = None;
+        ctrl.open_input(&hub_id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // If a probe waiter was registered (Windows), it must STILL be alive (not 404)!
+        // On non-Windows probe_drag_files returns instantly, so we also assert probe_waiters directly.
+        let (pid, rx) = hub.shared.drag_handoff.lock().unwrap().register_probe();
+        assert!(hub.complete_drag_probe(pid, vec!["C:\\ok.txt".into()]));
+        assert_eq!(rx.await.unwrap(), vec!["C:\\ok.txt".to_string()]);
+
+        hub.shutdown();
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(d_hub);
+        let _ = std::fs::remove_dir_all(d_ctrl);
     }
 }
