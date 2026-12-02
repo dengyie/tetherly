@@ -83,10 +83,10 @@ impl HookControl {
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone)]
 pub struct HookControl {
-    keyboard_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    tap_port: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    pressed_modifiers: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u16>>>,
-    tx: std::sync::mpsc::Sender<RawInput>,
+    pub(super) keyboard_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) tap_port: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) pressed_modifiers: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u16>>>,
+    pub(super) tx: std::sync::mpsc::Sender<RawInput>,
 }
 
 #[cfg(target_os = "macos")]
