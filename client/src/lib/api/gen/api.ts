@@ -350,13 +350,21 @@ neighbors: Array<TopologyEdgeNeighbor>,
 /**
  * Local edge the neighbor entry sits on.
  */
-neighbor_edges: string, config: CrossingConfig, peer_count: number, };
+neighbor_edges: Array<string>, config: CrossingConfig, peer_count: number, };
 
 export type PeerTopologyDto = { peer_id: string, peer_alias: string | null, display: DisplayRect, config: CrossingConfig, timestamp_ms: number,
 /**
  * Number of edges the peer has linked (count of its neighbors).
  */
-neighbors_count: number, };
+neighbors_count: number,
+/**
+ * Neighbor links advertised by this peer, keyed by edge (`left | right | top | bottom`).
+ */
+neighbors: Array<TopologyEdgeNeighbor>,
+/**
+ * Edge names linked by this peer.
+ */
+neighbor_edges: Array<string>, };
 
 export type PeerTopologies = { count: number, peers: Array<PeerTopologyDto>, };
 

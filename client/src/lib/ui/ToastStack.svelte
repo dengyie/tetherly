@@ -15,7 +15,7 @@
   <div class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 w-80 max-w-[calc(100vw-2rem)]" aria-live="polite" data-testid="toast-stack">
     {#each $toasts as t (t.id)}
       <div
-        class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-lg text-sm text-zinc-800 dark:text-zinc-200"
+        class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-[var(--line)] bg-[var(--card)] shadow-lg text-sm text-[var(--fg)]"
         role="alert"
         data-type={t.type}
       >

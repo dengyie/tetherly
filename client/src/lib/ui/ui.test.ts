@@ -8,6 +8,11 @@ import EmptyState from "./EmptyState.svelte";
 import CommandPalette from "./CommandPalette.svelte";
 import ToastStack from "./ToastStack.svelte";
 import Switch from "./Switch.svelte";
+import ConfirmDialog from "./ConfirmDialog.svelte";
+import SideDrawer from "./SideDrawer.svelte";
+import Tabs from "./Tabs.svelte";
+import AlertBanner from "./AlertBanner.svelte";
+import LiveTailLogConsole from "./LiveTailLogConsole.svelte";
 import { clearToasts, pushToast, toasts, withToast } from "./toast";
 import { applyTheme, resolveTheme } from "./theme";
 import { get } from "svelte/store";
@@ -131,5 +136,58 @@ describe("theme", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(false);
     expect(["light", "dark"]).toContain(resolveTheme("auto"));
     applyTheme("auto");
+  });
+});
+
+describe("ConfirmDialog, SideDrawer, Tabs, AlertBanner & LiveTailLogConsole", () => {
+  it("ConfirmDialog handles typed confirmation and confirm/cancel", async () => {
+    const onconfirm = vi.fn();
+    render(ConfirmDialog, { open: true, title: "删除设备", requireText: "DELETE", onconfirm });
+    const btn = screen.getByRole("button", { name: "确认" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    await fireEvent.input(screen.getByPlaceholderText("DELETE"), { target: { value: "DELETE" } });
+    expect(btn.disabled).toBe(false);
+    await fireEvent.click(btn);
+    expect(onconfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("SideDrawer opens and closes on Escape", async () => {
+    const onclose = vi.fn();
+    render(SideDrawer, { open: true, title: "详情面板", onclose });
+    expect(screen.getByRole("dialog", { name: "详情面板" })).toBeTruthy();
+    await fireEvent.keyDown(document, { key: "Escape" });
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+
+  it("Tabs switches active tab and supports arrow navigation", async () => {
+    const onchange = vi.fn();
+    render(Tabs, {
+      tabs: [
+        { id: "a", label: "第一" },
+        { id: "b", label: "第二", badge: 3 },
+      ],
+      activeId: "a",
+      onchange,
+    });
+    await fireEvent.click(screen.getByRole("tab", { name: /第二/ }));
+    expect(onchange).toHaveBeenCalledWith("b");
+  });
+
+  it("AlertBanner triggers action and LiveTailLogConsole filters lines", async () => {
+    const onaction = vi.fn();
+    render(AlertBanner, { tone: "warning", title: "连接警告", actionText: "重试", onaction });
+    await fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(onaction).toHaveBeenCalledTimes(1);
+
+    render(LiveTailLogConsole, {
+      lines: [
+        { level: "info", message: "boot completed", source: "node" },
+        { level: "error", message: "handshake failed", source: "net" },
+      ],
+    });
+    expect(screen.getByText("boot completed")).toBeTruthy();
+    await fireEvent.input(screen.getByPlaceholderText("筛选日志关键词…"), { target: { value: "handshake" } });
+    expect(screen.queryByText("boot completed")).toBeNull();
+    expect(screen.getByText("handshake failed")).toBeTruthy();
   });
 });

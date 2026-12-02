@@ -1,30 +1,83 @@
 // Typed client for the /api/v1 contract (ADR-139 §4.2). One method per
 // endpoint; pages never build fetch calls themselves. Everything rides on
 // the Transport seam so the same methods work under MockTransport tests and
-// the future Tauri shell.
+// the Tauri loopback proxy.
 import type {
+  Activity,
+  AuditClearReport,
+  AuditTrail,
+  AutoAcceptPolicyDto,
+  AutoAcceptPolicyPatch,
   BlockRequest,
+  ClipClearReport,
+  ClipContent,
+  ClipHistory,
+  ClipPolicyDto,
+  ClipPolicyPatch,
+  ClipStatus,
+  ClipSyncReport,
+  ClipSyncRequest,
   ConnectRequest,
   Device,
   DevicePatch,
   Diagnostics,
   DialReport,
   DialRequest,
-  Health,
-  Inbox,
-  InboxOpenRequest,
+  FileDecisionReport,
+  FileDecisionRequest,
+  FileOffers,
+  FileSendReport,
+  FileSendRequest,
   GestureMapDto,
   GestureMapPatch,
-  Activity,
+  HandoffInbox,
+  HandoffInboxActionReport,
+  HandoffInboxActionRequest,
+  HandoffInboxClearReport,
+  HandoffSendReport,
+  HandoffSendRequest,
+  Health,
+  Inbox,
+  InboxOpenReport,
+  InboxOpenRequest,
   Input,
+  InputAttachRequest,
+  InputControl,
+  InputPolicyDto,
+  InputPolicyPatch,
+  InputStartRequest,
+  InputStatus,
+  InputTrace,
+  InputTunnelDecision,
+  InputTunnelStatus,
   Layout,
-  LogTail,
   LogLevel,
   LogLevelRequest,
+  LogTail,
+  MessageClearReport,
+  MessageHistory,
+  MessageSendReport,
+  MessageSendRequest,
+  NotifyActionReport,
+  NotifyCandidates,
+  NotifyConfigPatch,
+  NotifyConfigReportDto,
+  NotifyDismissReport,
+  NotifyDismissRequest,
+  NotifyIdRequest,
+  NotifyOtpReport,
+  NotifyTestReportDto,
+  NotifyTestRequestDto,
+  Outbox,
+  OutboxClearReport,
+  OutboxResendReport,
   Pairing,
+  PeerTopologies,
   PinGrant,
   Settings,
   SettingsPatch,
+  Shelf,
+  ShelfAddReport,
   System,
   Topology,
   TopologyConfigPatch,
@@ -36,11 +89,35 @@ import type {
   TopologySyncReport,
   TopologyUnlinkReport,
   TopologyUnlinkRequest,
+  TrafficTelemetry,
   Transfers,
-  Shelf,
-  ShelfAddReport,
 } from "./gen/api";
 import type { Transport } from "../transport/transport";
+
+export type SysTelemetry = {
+  ok: boolean;
+  node_name: string;
+  device_id: string;
+  process: {
+    pid: number;
+    uptime_secs: number;
+    rss_bytes: number;
+    virt_bytes: number;
+    thread_count: number;
+    open_fds: number | null;
+    cpu_time_ms: number;
+    memory_rss_formatted: string;
+    memory_virt_formatted: string;
+  };
+  host: {
+    os: string;
+    arch: string;
+    num_cpus: number;
+    total_memory_bytes: number | null;
+    total_memory_formatted: string | null;
+  };
+  timestamp_ms: number;
+};
 
 export class Api {
   constructor(private readonly t: Transport) {}
@@ -50,11 +127,16 @@ export class Api {
     return this.t.request("GET", "/api/v1/health");
   }
 
-  // No GET /snapshot: the initial state arrives as the first event-stream
-  // frame; the store layer owns it.
   system(): Promise<System> {
     return this.t.request("GET", "/api/v1/system");
   }
+  restartSystem(body: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return this.t.request("POST", "/api/v1/system/restart", body);
+  }
+  shutdownSystem(): Promise<Record<string, unknown>> {
+    return this.t.request("POST", "/api/v1/system/shutdown", {});
+  }
+
   devices(): Promise<Device[]> {
     return this.t.request("GET", "/api/v1/devices");
   }
@@ -69,6 +151,12 @@ export class Api {
   }
   connectDevice(id: string, req: ConnectRequest = {}): Promise<void> {
     return this.t.request("POST", `/api/v1/devices/${encodeURIComponent(id)}/connect`, req);
+  }
+  pingDevice(id: string): Promise<Record<string, unknown>> {
+    return this.t.request("POST", `/api/v1/devices/${encodeURIComponent(id)}/ping`, {});
+  }
+  probeDevice(id: string, req: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return this.t.request("POST", `/api/v1/devices/${encodeURIComponent(id)}/probe`, req);
   }
   blockDevice(id: string, req: BlockRequest = {}): Promise<void> {
     return this.t.request("POST", `/api/v1/devices/${encodeURIComponent(id)}/block`, req);
@@ -87,6 +175,12 @@ export class Api {
   }
   topology(): Promise<Topology> {
     return this.t.request("GET", "/api/v1/topology");
+  }
+  peerTopologies(): Promise<PeerTopologies> {
+    return this.t.request("GET", "/api/v1/topology/peers");
+  }
+  topologyPolicy(): Promise<TopologyPolicy> {
+    return this.t.request("GET", "/api/v1/topology/policy");
   }
   linkEdge(req: TopologyLinkRequest): Promise<TopologyLinkReport> {
     return this.t.request("POST", "/api/v1/topology/links", req);
@@ -120,11 +214,35 @@ export class Api {
     return this.t.request("POST", "/api/v1/pairing/dial", req);
   }
 
-  input(): Promise<Input> {
+  input(): Promise<Input | InputStatus> {
     return this.t.request("GET", "/api/v1/input");
+  }
+  inputStatus(): Promise<InputStatus> {
+    return this.t.request("GET", "/api/v1/input");
+  }
+  inputTrace(): Promise<InputTrace> {
+    return this.t.request("GET", "/api/v1/input/trace");
+  }
+  startInput(req: InputStartRequest = {}): Promise<InputControl> {
+    return this.t.request("POST", "/api/v1/input/start", req);
+  }
+  stopInput(): Promise<InputControl> {
+    return this.t.request("POST", "/api/v1/input/stop", {});
+  }
+  inputTunnel(): Promise<InputTunnelStatus> {
+    return this.t.request("GET", "/api/v1/input/tunnel");
+  }
+  attachInput(req: InputAttachRequest): Promise<InputTunnelDecision> {
+    return this.t.request("POST", "/api/v1/input/tunnel/attach", req);
   }
   releaseInput(): Promise<void> {
     return this.t.request("POST", "/api/v1/input/release");
+  }
+  inputPolicy(): Promise<InputPolicyDto> {
+    return this.t.request("GET", "/api/v1/input/policy");
+  }
+  patchInputPolicy(patch: InputPolicyPatch): Promise<InputPolicyDto> {
+    return this.t.request("PATCH", "/api/v1/input/policy", patch);
   }
   gestureMap(): Promise<GestureMapDto> {
     return this.t.request("GET", "/api/v1/input/gesture");
@@ -136,11 +254,32 @@ export class Api {
   transfers(): Promise<Transfers> {
     return this.t.request("GET", "/api/v1/transfers");
   }
+  sendFile(req: FileSendRequest): Promise<FileSendReport> {
+    return this.t.request("POST", "/api/v1/transfers", req);
+  }
   cancelTransfer(id: string): Promise<Transfers> {
     return this.t.request("POST", `/api/v1/transfers/${encodeURIComponent(id)}/cancel`);
   }
   clearTransfers(): Promise<Transfers> {
     return this.t.request("DELETE", "/api/v1/transfers");
+  }
+  offers(): Promise<FileOffers> {
+    return this.t.request("GET", "/api/v1/offers");
+  }
+  acceptOffer(req: FileDecisionRequest): Promise<FileDecisionReport> {
+    return this.t.request("POST", "/api/v1/offers/accept", req);
+  }
+  rejectOffer(req: FileDecisionRequest): Promise<FileDecisionReport> {
+    return this.t.request("POST", "/api/v1/offers/reject", req);
+  }
+  outbox(): Promise<Outbox> {
+    return this.t.request("GET", "/api/v1/outbox");
+  }
+  clearOutbox(): Promise<OutboxClearReport> {
+    return this.t.request("DELETE", "/api/v1/outbox");
+  }
+  resendOutbox(id: string): Promise<OutboxResendReport> {
+    return this.t.request("POST", `/api/v1/outbox/${encodeURIComponent(id)}/resend`, {});
   }
 
   shelf(): Promise<Shelf> {
@@ -159,17 +298,34 @@ export class Api {
     );
   }
 
-  inbox(): Promise<Inbox> {
-    return this.t.request("GET", "/api/v1/inbox");
+  inbox(search?: string, limit?: number): Promise<Inbox> {
+    const q = new URLSearchParams();
+    if (search) q.set("search", search);
+    if (limit !== undefined) q.set("limit", String(limit));
+    const qs = q.toString();
+    return this.t.request("GET", qs ? `/api/v1/inbox?${qs}` : "/api/v1/inbox");
   }
   openInboxFile(name: string, req: InboxOpenRequest = { name }): Promise<void> {
     return this.t.request("POST", `/api/v1/inbox/${encodeURIComponent(name)}/open`, req);
+  }
+  openInboxDir(): Promise<InboxOpenReport> {
+    return this.t.request("POST", "/api/v1/inbox", {});
+  }
+  inboxContentUrl(name: string): string {
+    return `/api/v1/inbox/${encodeURIComponent(name)}/content`;
   }
   deleteInboxFile(name: string): Promise<Inbox> {
     return this.t.request("DELETE", `/api/v1/inbox/${encodeURIComponent(name)}`);
   }
   clearInbox(): Promise<Inbox> {
     return this.t.request("DELETE", "/api/v1/inbox");
+  }
+
+  autoAcceptPolicy(): Promise<AutoAcceptPolicyDto> {
+    return this.t.request("GET", "/api/v1/policy/auto-accept");
+  }
+  patchAutoAcceptPolicy(patch: Partial<AutoAcceptPolicyPatch>): Promise<AutoAcceptPolicyDto> {
+    return this.t.request("PATCH", "/api/v1/policy/auto-accept", patch);
   }
 
   settings(): Promise<Settings> {
@@ -182,6 +338,76 @@ export class Api {
     return this.t.request("PATCH", "/api/v1/settings", patch);
   }
 
+  clip(): Promise<ClipContent> {
+    return this.t.request("GET", "/api/v1/clip");
+  }
+  clipStatus(): Promise<ClipStatus> {
+    return this.t.request("GET", "/api/v1/clip/status");
+  }
+  clipHistory(): Promise<ClipHistory> {
+    return this.t.request("GET", "/api/v1/clip/history");
+  }
+  clearClip(): Promise<ClipClearReport> {
+    return this.t.request("DELETE", "/api/v1/clip");
+  }
+  syncClip(req: ClipSyncRequest = {}): Promise<ClipSyncReport> {
+    return this.t.request("POST", "/api/v1/clip/sync", req);
+  }
+  clipPolicy(): Promise<ClipPolicyDto> {
+    return this.t.request("GET", "/api/v1/clip/policy");
+  }
+  patchClipPolicy(patch: ClipPolicyPatch): Promise<ClipPolicyDto> {
+    return this.t.request("PATCH", "/api/v1/clip/policy", patch);
+  }
+
+  messages(): Promise<MessageHistory> {
+    return this.t.request("GET", "/api/v1/messages");
+  }
+  sendMessage(req: MessageSendRequest): Promise<MessageSendReport> {
+    return this.t.request("POST", "/api/v1/messages", req);
+  }
+  clearMessages(): Promise<MessageClearReport> {
+    return this.t.request("DELETE", "/api/v1/messages", {});
+  }
+
+  handoffInbox(): Promise<HandoffInbox> {
+    return this.t.request("GET", "/api/v1/handoff/inbox");
+  }
+  sendHandoff(req: HandoffSendRequest): Promise<HandoffSendReport> {
+    return this.t.request("POST", "/api/v1/handoff/send", req);
+  }
+  openHandoff(req: HandoffInboxActionRequest): Promise<HandoffInboxActionReport> {
+    return this.t.request("POST", "/api/v1/handoff/inbox/open", req);
+  }
+  dismissHandoff(req: HandoffInboxActionRequest): Promise<HandoffInboxActionReport> {
+    return this.t.request("POST", "/api/v1/handoff/inbox/dismiss", req);
+  }
+  clearHandoffInbox(): Promise<HandoffInboxClearReport> {
+    return this.t.request("DELETE", "/api/v1/handoff/inbox");
+  }
+
+  notifyCandidates(): Promise<NotifyCandidates> {
+    return this.t.request("GET", "/api/v1/notify/candidates");
+  }
+  copyNotify(req: NotifyIdRequest): Promise<NotifyActionReport> {
+    return this.t.request("POST", "/api/v1/notify/copies", req);
+  }
+  copyLatestOtp(): Promise<NotifyOtpReport> {
+    return this.t.request("POST", "/api/v1/notify/otp", {});
+  }
+  dismissNotify(req: NotifyDismissRequest): Promise<NotifyDismissReport> {
+    return this.t.request("POST", "/api/v1/notify/dismissals", req);
+  }
+  notifyConfig(): Promise<NotifyConfigReportDto> {
+    return this.t.request("GET", "/api/v1/notify/config");
+  }
+  patchNotifyConfig(patch: NotifyConfigPatch): Promise<NotifyConfigReportDto> {
+    return this.t.request("PATCH", "/api/v1/notify/config", patch);
+  }
+  testNotify(req: NotifyTestRequestDto = {}): Promise<NotifyTestReportDto> {
+    return this.t.request("POST", "/api/v1/notify/test", req);
+  }
+
   diagnostics(): Promise<Diagnostics> {
     return this.t.request("GET", "/api/v1/diagnostics");
   }
@@ -190,5 +416,20 @@ export class Api {
   }
   setLogLevel(req: LogLevelRequest): Promise<LogLevel> {
     return this.t.request("PATCH", "/api/v1/diagnostics/log-level", req);
+  }
+  sysTelemetry(): Promise<SysTelemetry> {
+    return this.t.request("GET", "/api/v1/diagnostics/sys");
+  }
+  trafficMetrics(): Promise<TrafficTelemetry> {
+    return this.t.request("GET", "/api/v1/diagnostics/metrics");
+  }
+  resetTrafficMetrics(): Promise<TrafficTelemetry> {
+    return this.t.request("PATCH", "/api/v1/diagnostics/metrics", {});
+  }
+  audit(limit = 100): Promise<AuditTrail> {
+    return this.t.request("GET", `/api/v1/audit?limit=${limit}`);
+  }
+  clearAudit(): Promise<AuditClearReport> {
+    return this.t.request("DELETE", "/api/v1/audit", {});
   }
 }

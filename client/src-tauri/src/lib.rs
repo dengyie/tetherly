@@ -291,6 +291,26 @@ pub fn run() {
                     }
                 });
             });
+            let reclaim_act = handle.clone();
+            handle.listen(trayui::RECLAIM_REQUEST, move |_| {
+                let app = reclaim_act.clone();
+                tauri::async_runtime::spawn(async move {
+                    let d = app.state::<Daemon>();
+                    match proxy::request(
+                        d.port,
+                        &d.token(),
+                        "POST",
+                        "/api/v1/input/release",
+                        Some(&serde_json::json!({})),
+                    )
+                    .await
+                    {
+                        Ok(r) if r.status < 300 => tracing::info!("tray reclaim: released input"),
+                        Ok(r) => tracing::warn!("tray reclaim: HTTP {}", r.status),
+                        Err(e) => tracing::warn!("tray reclaim failed: {e}"),
+                    }
+                });
+            });
             // Tray panel SPA actions (§6.3/§225): 打开主窗口 shows the main
             // shell and hides the popover; 关闭 only hides; 退出 ends the
             // shell. Toggles/errors are already reflected via the

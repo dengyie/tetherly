@@ -13,14 +13,16 @@
   import { applyEvent as layoutEvent, initialLayout, type LayoutState } from "./lib/stores/layout";
   import { applyEvent as settingsEvent, initialSettings, type SettingsState } from "./lib/stores/settings";
   import { applyEvent as activityEvent, initialActivity, type ActivityState } from "./lib/stores/activity";
-  import { hydrateSections, sectionOf, type HydratedSection } from "./lib/stores/hydrate";
+  import { hydrateCoreSnapshot, hydrateSections, sectionOf, type HydratedSection } from "./lib/stores/hydrate";
   import type { Snapshot } from "./lib/api/gen/api";
   import { Api } from "./lib/api/client";
   import type { Transport } from "./lib/transport/transport";
   import { brandLogo, brandName } from "./lib/brand";
+  import AlertBanner from "./lib/ui/AlertBanner.svelte";
   import Icon from "./lib/ui/Icon.svelte";
   import ToastStack from "./lib/ui/ToastStack.svelte";
   import CommandPalette, { type PaletteItem } from "./lib/ui/CommandPalette.svelte";
+  import { withToast } from "./lib/ui/toast";
   import { applyTheme, type ThemeMode } from "./lib/ui/theme";
   import Overview from "./routes/Overview.svelte";
   import Devices from "./routes/Devices.svelte";
@@ -32,17 +34,19 @@
   import Activity from "./routes/Activity.svelte";
   import Tray from "./routes/Tray.svelte";
 
+  export type SseEventRecord = {
+    id: number;
+    type: string;
+    tsMs: number;
+    summary: string;
+  };
+
   // Tray panel mode: the shell (or the daemon's own menubar panel, §225)
   // opens the frameless 380-wide window at index with the #tray fragment
   // (§6.3) — the compact single-screen view replaces sidebar + header.
-  // `#tray&token=…` is the daemon handoff form (token stripped below).
   const isTrayPanel = $state(/^#tray(?:&|$)/.test(location.hash));
-  // Lets app.css make html/body transparent for the frosted native panel.
   document.documentElement.dataset.tray = isTrayPanel ? "panel" : "main";
 
-  // Token arrives via the daemon URL fragment (#token=… or #tray&token=…);
-  // read and strip it immediately so it never stays in the address bar or
-  // history. The #tray marker is kept so a reload stays in panel mode.
   function readFragmentToken(): string | null {
     const m = /(?:^#|&)token=([^&]*)/.exec(location.hash);
     if (!m) return null;
@@ -60,20 +64,21 @@
   let pairing: PairingState = $state(initialPairing());
   let input: InputState = $state(initialInput());
   let transfers: TransfersState = $state(initialTransfers());
-  // v0.2.89: bumped whenever the shelf view must be refetched.
   let shelfTick = $state(0);
+  let domainTick = $state(0);
   let inbox: InboxState = $state(initialInbox());
   let layout: LayoutState = $state(initialLayout());
   let settings: SettingsState = $state(initialSettings());
   let activity: ActivityState = $state(initialActivity());
+  let sseEvents = $state<SseEventRecord[]>([]);
   let api = $state<Api | null>(null);
+  let mobileNavOpen = $state(false);
+  let bannerDismissed = $state(false);
 
   type Page = "overview" | "devices" | "transfers" | "inbox" | "activity" | "settings" | "layout" | "diagnostics";
   let page: Page = $state("overview");
   let paletteOpen = $state(false);
 
-  // Magpie-style grouped sidebar (§224): everyday pages first, maintenance
-  // last, 设置 pinned to the bottom like Magpie's 設定.
   type NavItem = { id: Page; label: string; icon: string; hint: string; group: string };
   const groups: { label: string; items: NavItem[] }[] = [
     {
@@ -81,40 +86,54 @@
       items: [
         { id: "overview", label: "概览", icon: "home", hint: "本机状态、输入归属与配对", group: "使用" },
         { id: "devices", label: "设备", icon: "monitor", hint: "已配对与已屏蔽设备", group: "使用" },
-        { id: "layout", label: "布局", icon: "layout", hint: "屏幕邻接与跨屏参数", group: "使用" },
+        { id: "layout", label: "布局", icon: "layout", hint: "2D 屏幕邻接与跨屏参数", group: "使用" },
       ],
     },
     {
       label: "传输",
       items: [
-        { id: "transfers", label: "传输", icon: "send", hint: "文件传输队列", group: "传输" },
+        { id: "transfers", label: "传输", icon: "send", hint: "文件发送、报价与共享架", group: "传输" },
         { id: "inbox", label: "收件箱", icon: "inbox", hint: "已接收的文件", group: "传输" },
-        { id: "activity", label: "动态", icon: "activity", hint: "通知、消息与投递", group: "传输" },
+        { id: "activity", label: "动态", icon: "activity", hint: "剪贴板、消息、接力与通知", group: "传输" },
       ],
     },
     {
       label: "维护",
-      items: [{ id: "diagnostics", label: "诊断", icon: "terminal", hint: "事件流与日志", group: "维护" }],
+      items: [{ id: "diagnostics", label: "诊断", icon: "terminal", hint: "实时日志、事件流与系统遥测", group: "维护" }],
     },
   ];
-  const settingsItem: NavItem = { id: "settings", label: "设置", icon: "settings", hint: "外观、节点名称与共享策略", group: "系统" };
+  const settingsItem: NavItem = { id: "settings", label: "设置", icon: "settings", hint: "外观、节点与共享策略", group: "系统" };
   const nav: NavItem[] = [...groups.flatMap((g) => g.items), settingsItem];
   const current = $derived(nav.find((n) => n.id === page) ?? nav[0]);
 
-  // macOS Tauri shell draws the traffic lights over the sidebar
-  // (titleBarStyle=Overlay); leave room for them. Windows ignores that flag.
   const macOverlay = isTauri() && /Mac/i.test(navigator.platform);
   const daemonAddr = isTauri() ? "127.0.0.1:45716" : location.host;
 
   const paletteItems: PaletteItem[] = $derived([
     ...nav.map((n) => ({ id: `go:${n.id}`, label: n.label, hint: n.hint, group: "页面", icon: n.icon })),
+    { id: "act:reclaim", label: "收回键鼠", hint: "强制结束远端会话并归还输入焦点", group: "快捷操作", icon: "arrow-left" },
+    { id: "act:sync-topology", label: "同步拓扑布局", hint: "向所有在线对端广播当前布局", group: "快捷操作", icon: "refresh" },
+    { id: "act:sync-clip", label: "立即同步剪贴板", hint: "将本机剪贴板推送至对端", group: "快捷操作", icon: "clipboard" },
+    { id: "act:rotate-pin", label: "生成 / 轮换配对 PIN", hint: "开启新的配对接受窗口", group: "快捷操作", icon: "key" },
     { id: "theme:auto", label: "主题：跟随系统", group: "外观", icon: "monitor" },
     { id: "theme:light", label: "主题：浅色", group: "外观", icon: "sun" },
     { id: "theme:dark", label: "主题：深色", group: "外观", icon: "moon" },
   ]);
   function onPalette(item: PaletteItem) {
-    if (item.id.startsWith("go:")) page = item.id.slice(3) as Page;
-    else if (item.id.startsWith("theme:")) applyTheme(item.id.slice(6) as ThemeMode);
+    if (item.id.startsWith("go:")) {
+      page = item.id.slice(3) as Page;
+      mobileNavOpen = false;
+    } else if (item.id.startsWith("theme:")) {
+      applyTheme(item.id.slice(6) as ThemeMode);
+    } else if (api) {
+      if (item.id === "act:reclaim") void withToast(() => api!.releaseInput(), "已收回键鼠");
+      else if (item.id === "act:sync-topology") void withToast(() => api!.syncTopology(), "已向对端同步布局");
+      else if (item.id === "act:sync-clip") void withToast(() => api!.syncClip({}), "剪贴板同步请求已发送");
+      else if (item.id === "act:rotate-pin") {
+        page = "overview";
+        void withToast(() => api!.rotatePin(), "已轮换配对 PIN");
+      }
+    }
   }
   function onShellKey(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -123,15 +142,26 @@
     }
   }
 
+  function summarizeEvent(type: string, data: unknown): string {
+    if (!data || typeof data !== "object") return "";
+    const obj = data as Record<string, unknown>;
+    if (type === "snapshot") return "全量快照已加载";
+    if (type === "input.changed") return `seat=${String(obj.seat ?? "?")} here=${String(obj.cursor_here ?? "?")}`;
+    if (type === "layout.changed") return "屏幕布局已更新";
+    if (type === "device.updated") {
+      const dev = (obj.device as Record<string, unknown> | undefined) ?? obj;
+      return `${String(dev.name ?? dev.id ?? "")} online=${String(dev.online ?? "?")}`;
+    }
+    if (type === "transfers.changed") return `active=${String(obj.active_count ?? "?")}`;
+    return Object.keys(obj).slice(0, 4).join(", ");
+  }
+
   onMount(() => {
     setApiToken(readFragmentToken() ?? sessionStorage.getItem("tetherly_token"));
-    // In the Tauri shell the Rust side owns the token and the SSE
-    // connection; the browser build keeps same-origin fetch + fragment auth.
     const t: Transport = transport ?? (isTauri() ? new TauriTransport() : new HttpTransport());
     const client = new Api(t);
     api = client;
-    // Reducer mirrors: mutated inside the event callback, assigned to the
-    // $state variables so Svelte 5 picks up the change.
+
     let d = initialDevices();
     let s = initialSystem();
     let p = initialPairing();
@@ -141,9 +171,8 @@
     let la = initialLayout();
     let se = initialSettings();
     let ac = initialActivity();
-    // Per-section count of real `*.changed` frames: hydration compares it
-    // before/after its fetch and drops a result the stream has outrun.
     const changed: Record<HydratedSection, number> = { layout: 0, settings: 0, transfers: 0, inbox: 0, activity: 0 };
+
     const apply = (ev: { id: number; type: string; data: unknown }) => {
       if (ev.type === "snapshot") {
         const snap = ev.data as Snapshot;
@@ -172,15 +201,32 @@
       settings = se;
       activity = ac;
     };
+
     let stopped = false;
-    // §220: the daemon's subscribe burst is the Snapshot alone. In the Tauri
-    // shell the SSE handshake can complete before the WebView's listeners
-    // exist, so that first snapshot frame can be lost even though the
-    // connection is healthy — every event-fed page would then sit on its
-    // waiting placeholder forever (production 2026-11-23). Remember whether
-    // a snapshot arrived; the first live/resyncing state that lands WITHOUT
-    // one triggers the same REST hydration the snapshot path uses.
-    let sawSnapshot = false;
+    let sawRealSnapshot = false;
+    let hydratedOnce = false;
+    let coreHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const triggerHydration = (seq: number, needCore: boolean) => {
+      const before = { ...changed };
+      if (needCore && coreHydrateTimer === null) {
+        // Yield briefly so an opening SSE `snapshot` arriving right after `live`
+        // (live daemon burst & test harnesses) wins with zero redundant REST calls.
+        coreHydrateTimer = setTimeout(() => {
+          coreHydrateTimer = null;
+          if (!stopped && !sawRealSnapshot) {
+            void hydrateCoreSnapshot(client, () => stopped || sawRealSnapshot, apply, seq);
+          }
+        }, 120);
+      }
+      void hydrateSections(
+        client,
+        (section) => stopped || changed[section] !== before[section],
+        apply,
+        seq,
+      );
+    };
+
     const unsubscribe = t.subscribe(
       null,
       (ev) => {
@@ -189,35 +235,34 @@
         if (sec) changed[sec] += 1;
         apply(ev);
         if (isShelfInvalidation(ev)) shelfTick += 1;
+        domainTick += 1;
+        sseEvents = [
+          { id: ev.id, type: ev.type, tsMs: Date.now(), summary: summarizeEvent(ev.type, ev.data) },
+          ...sseEvents.slice(0, 199),
+        ];
         if (ev.type === "snapshot") {
-          sawSnapshot = true;
-          // The daemon's burst is the Snapshot only (§220): pull the five
-          // event-fed sections over REST once per (re)connection.
-          const before = { ...changed };
-          void hydrateSections(
-            client,
-            (section) => stopped || changed[section] !== before[section],
-            apply,
-            ev.id,
-          );
+          sawRealSnapshot = true;
+          if (coreHydrateTimer !== null) {
+            clearTimeout(coreHydrateTimer);
+            coreHydrateTimer = null;
+          }
+          hydratedOnce = true;
+          triggerHydration(ev.id, false);
         }
       },
       (st) => {
         linkState.set(st);
-        if ((st === "live" || st === "resyncing") && !sawSnapshot) {
-          sawSnapshot = true; // hydrate once; a real snapshot supersedes us.
-          const before = { ...changed };
-          void hydrateSections(
-            client,
-            (section) => stopped || changed[section] !== before[section],
-            apply,
-            0,
-          );
+        if (st === "live") bannerDismissed = false;
+        if ((st === "live" || st === "resyncing") && !hydratedOnce) {
+          hydratedOnce = true;
+          triggerHydration(0, !sawRealSnapshot);
         }
       },
     );
+
     return () => {
       stopped = true;
+      if (coreHydrateTimer !== null) clearTimeout(coreHydrateTimer);
       unsubscribe();
     };
   });
@@ -239,6 +284,11 @@
   const activeTransfers = $derived(
     transfers.transfers?.transfers.filter((t) => t.phase === "transferring" || t.phase === "verifying").length ?? 0,
   );
+  const inboxCount = $derived(inbox.inbox?.count ?? 0);
+  const unreadActivityCount = $derived(
+    (activity.activity?.messages.filter((m) => !m.read).length ?? 0) +
+      (activity.activity?.handoffs.filter((h) => h.status === "pending").length ?? 0),
+  );
 </script>
 
 <svelte:window onkeydown={isTrayPanel ? undefined : onShellKey} />
@@ -249,7 +299,10 @@
   </div>
 {:else}
   <div class="shell flex h-screen overflow-hidden" data-tray="main">
-    <aside class="side {macOverlay ? 'pt-9' : ''}">
+    {#if mobileNavOpen}
+      <div class="fixed inset-0 z-30 bg-black/35 md:hidden" aria-hidden="true" onclick={() => (mobileNavOpen = false)}></div>
+    {/if}
+    <aside class="side {macOverlay ? 'pt-9' : ''} {mobileNavOpen ? 'fixed inset-y-0 left-0 z-40 flex' : 'hidden md:flex'}">
       <div class="side-head" data-tauri-drag-region>
         <img src={brandLogo} alt="" width="22" height="22" draggable="false" />
         <span>{brandName}</span>
@@ -258,18 +311,36 @@
         {#each groups as g (g.label)}
           <div class="nav-gl">{g.label}</div>
           {#each g.items as n (n.id)}
-            <button type="button" class="nav-btn {page === n.id ? 'on' : ''}" title={n.hint} aria-current={page === n.id ? "page" : undefined} onclick={() => (page = n.id)}>
+            <button
+              type="button"
+              class="nav-btn {page === n.id ? 'on' : ''}"
+              title={n.hint}
+              aria-current={page === n.id ? "page" : undefined}
+              onclick={() => {
+                page = n.id;
+                mobileNavOpen = false;
+              }}
+            >
               <span class="nav-ic"><Icon name={n.icon} size={15} /></span>
               {n.label}
-              <!-- counters are decorative (aria-hidden) so the button's accessible name stays the bare label -->
               {#if n.id === "devices" && onlineCount > 0}<span class="cnt" aria-hidden="true">{onlineCount}</span>{/if}
               {#if n.id === "transfers" && activeTransfers > 0}<span class="cnt" aria-hidden="true">{activeTransfers}</span>{/if}
+              {#if n.id === "inbox" && inboxCount > 0}<span class="cnt" aria-hidden="true">{inboxCount}</span>{/if}
+              {#if n.id === "activity" && unreadActivityCount > 0}<span class="cnt" aria-hidden="true">{unreadActivityCount}</span>{/if}
             </button>
           {/each}
         {/each}
       </nav>
       <div class="side-foot">
-        <button type="button" class="nav-btn {page === 'settings' ? 'on' : ''}" aria-current={page === "settings" ? "page" : undefined} onclick={() => (page = "settings")}>
+        <button
+          type="button"
+          class="nav-btn {page === 'settings' ? 'on' : ''}"
+          aria-current={page === "settings" ? "page" : undefined}
+          onclick={() => {
+            page = "settings";
+            mobileNavOpen = false;
+          }}
+        >
           <span class="nav-ic"><Icon name="settings" size={15} /></span>
           设置
         </button>
@@ -283,6 +354,14 @@
 
     <main class="flex min-w-0 flex-1 flex-col">
       <header class="topbar" data-tauri-drag-region>
+        <button
+          type="button"
+          class="icon md:hidden"
+          aria-label="展开导航"
+          onclick={() => (mobileNavOpen = !mobileNavOpen)}
+        >
+          <Icon name="dots" size={15} />
+        </button>
         <div class="crumb">
           <span>{current.group}</span><i>/</i><h1>{current.label}</h1>
         </div>
@@ -296,24 +375,35 @@
         </div>
       </header>
       <div class="min-h-0 flex-1 overflow-y-auto px-5 pb-6 pt-1">
-        <!-- Magpie: content hugs the breadcrumb's left edge and spans the pane, capped for ultra-wide. -->
         <div class="w-full max-w-[1180px] flex flex-col gap-3">
+          {#if ($linkState === "offline" || $linkState === "resyncing") && !bannerDismissed}
+            <AlertBanner
+              tone={$linkState === "offline" ? "danger" : "warning"}
+              title={$linkState === "offline" ? "与本机 Daemon 的连接已断开" : "正在重新同步状态…"}
+              description={$linkState === "offline" ? "控制面暂不可用，重连后将自动恢复实时数据流。" : "SSE 连接正在补全断线期间的增量事件。"}
+              actionText="刷新"
+              dismissible
+              onaction={() => location.reload()}
+              ondismiss={() => (bannerDismissed = true)}
+            />
+          {/if}
+
           {#if page === "overview" && api}
-            <Overview {devices} {system} {input} {pairing} {api} />
+            <Overview {devices} {system} {input} {pairing} transfers={transfers.transfers} inbox={inbox.inbox} {api} />
           {:else if page === "devices" && api}
             <Devices list={[...devices.byId.values()]} {api} />
           {:else if page === "transfers" && api}
-            <Transfers data={transfers.transfers} {api} {shelfTick} />
+            <Transfers data={transfers.transfers} devices={[...devices.byId.values()]} {api} {shelfTick} {domainTick} />
           {:else if page === "inbox" && api}
             <Inbox data={inbox.inbox} {api} />
-          {:else if page === "activity"}
-            <Activity data={activity.activity} />
+          {:else if page === "activity" && api}
+            <Activity data={activity.activity} devices={[...devices.byId.values()]} {api} {domainTick} />
           {:else if page === "settings" && api}
             <Settings data={settings.settings} {api} />
           {:else if page === "layout" && api}
-            <Layout data={layout.layout} {devices} {api} />
+            <Layout data={layout.layout} {devices} {input} {system} {api} {domainTick} />
           {:else if page === "diagnostics" && api}
-            <Diagnostics {api} />
+            <Diagnostics {api} {sseEvents} {devices} {input} />
           {/if}
         </div>
       </div>

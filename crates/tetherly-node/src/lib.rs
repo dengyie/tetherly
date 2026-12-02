@@ -6,6 +6,7 @@
 pub mod ancs;
 pub mod apitoken;
 pub mod apiv1;
+pub mod cli_common;
 pub mod cred;
 pub mod events;
 pub mod instance_lock;
@@ -56,9 +57,8 @@ pub use runtime::{
     ScreenPlayoutReport, ScreenProfileReport, ScreenRecordingReplayRecord,
     ScreenRecordingReplayReport, ScreenRecordingReport, ScreenRecordingSession, ScreenScaleReport,
     ScreenSquelchReport, ScreenStatusReport, StorageCleanReport, StorageReport, SystemReport,
-    TransferDirection, TransferPhase, TransferStats, TransfersReport, UserCommand,
-    VirtualDisplayDecisionReport, VirtualDisplayPolicyReport, VirtualDisplayPolicyUpdate,
-    VirtualDisplayStatusReport,
+    TransferDirection, TransferPhase, TransferStats, TransfersReport, VirtualDisplayDecisionReport,
+    VirtualDisplayPolicyReport, VirtualDisplayPolicyUpdate, VirtualDisplayStatusReport,
 };
 pub use screen::{
     screen_bitrate_from_profile, screen_fps_from_profile, screen_profile_from_profile,

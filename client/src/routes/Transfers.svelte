@@ -1,48 +1,154 @@
 <script lang="ts">
-  import type { Shelf, ShelfItem, Transfers } from "../lib/api/gen/api";
+  import type { AutoAcceptPolicyDto, Device, FileOffers, Outbox, Shelf, ShelfItem, Transfers } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
-  import { bytes } from "../lib/fmt";
+  import { bytes, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
   import { listenFileDrops } from "../lib/shelf";
+  import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
   import ProgressBar from "../lib/ui/ProgressBar.svelte";
+  import Switch from "../lib/ui/Switch.svelte";
 
-  let { data, api, shelfTick = 0 }: { data: Transfers | null; api: Api; shelfTick?: number } = $props();
+  let {
+    data,
+    devices = [],
+    api,
+    shelfTick = 0,
+    domainTick = 0,
+  }: {
+    data: Transfers | null;
+    devices?: Device[];
+    api: Api;
+    shelfTick?: number;
+    domainTick?: number;
+  } = $props();
 
-  // v0.2.89 共享架: dropping files here only registers path/size/mtime; the
-  // bytes move when another device presses 下载 (the owner re-checks then).
+  const onlinePeers = $derived(devices.filter((d) => d.trusted && !d.blocked && d.online));
   let shelf: Shelf | null = $state(null);
+  let offers = $state<FileOffers | null>(null);
+  let outbox = $state<Outbox | null>(null);
+  let autoAccept = $state<AutoAcceptPolicyDto | null>(null);
   let dropOver = $state(false);
-  async function loadShelf() {
-    try {
-      shelf = await api.shelf();
-    } catch {
-      // Older daemon or transient link loss: keep the last view.
-    }
+  let confirmClearOpen = $state(false);
+
+  // Direct send form state
+  let sendPeer = $state("");
+  let sendPath = $state("");
+  let sending = $state(false);
+
+  $effect(() => {
+    if (!sendPeer && onlinePeers.length > 0) sendPeer = onlinePeers[0].id;
+  });
+
+  async function loadAll() {
+    const [sh, of, ob, aa] = await Promise.all([
+      api.shelf().catch(() => null),
+      api.offers().catch(() => null),
+      api.outbox().catch(() => null),
+      api.autoAcceptPolicy().catch(() => null),
+    ]);
+    if (sh && Array.isArray(sh.mine)) shelf = sh;
+    if (of && Array.isArray(of.offers)) offers = of;
+    if (ob && Array.isArray(ob.entries)) outbox = ob;
+    if (aa && typeof aa.enabled === "boolean") autoAccept = aa;
   }
+
   $effect(() => {
     void shelfTick;
-    void loadShelf();
+    void domainTick;
+    void loadAll();
   });
+
   async function addPaths(paths: string[]) {
     try {
       const r = await api.addShelf(paths);
       if (r.added.length > 0) pushToast(`已加入共享架 ${r.added.length} 个文件`, "success");
       for (const e of r.errors.slice(0, 3)) pushToast(e, "error", 6000);
-      await loadShelf();
+      await loadAll();
     } catch (e) {
       pushToast(e instanceof Error ? e.message : String(e), "error");
     }
   }
   $effect(() => listenFileDrops((p) => void addPaths(p), (o) => (dropOver = o)));
-  const unshare = (it: ShelfItem) => run(`mine:${it.id}`, async () => {
-    await api.removeShelf(it.id);
-    await loadShelf();
-  }, `已移出共享 ${it.name}`);
+
+  async function submitDirectSend() {
+    const path = sendPath.trim();
+    if (!path || sending) return;
+    sending = true;
+    await withToast(async () => {
+      await api.sendFile({ path, peer: sendPeer || undefined });
+      sendPath = "";
+      await loadAll();
+    }, "已发起文件发送");
+    sending = false;
+  }
+
+  function encodeBase64(buf: ArrayBuffer): string {
+    const arr = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < arr.length; i += 8192) {
+      bin += String.fromCharCode(...arr.subarray(i, i + 8192));
+    }
+    return btoa(bin);
+  }
+
+  async function handlePickedFiles(e: Event) {
+    const inputEl = e.currentTarget as HTMLInputElement;
+    const files = inputEl.files;
+    if (!files || files.length === 0) return;
+    sending = true;
+    for (const file of files) {
+      if (file.size > 16 * 1024 * 1024) {
+        pushToast(`${file.name} 超过 16 MiB 浏览器直传限制，请填写本地路径或拖入共享架`, "warning", 5000);
+        continue;
+      }
+      await withToast(async () => {
+        const buf = await file.arrayBuffer();
+        await api.sendFile({
+          name: file.name,
+          data_base64: encodeBase64(buf),
+          peer: sendPeer || undefined,
+        });
+      }, `已发送 ${file.name}`);
+    }
+    inputEl.value = "";
+    sending = false;
+    await loadAll();
+  }
+
+  const unshare = (it: ShelfItem) =>
+    run(`mine:${it.id}`, async () => {
+      await api.removeShelf(it.id);
+      await loadAll();
+    }, `已移出共享 ${it.name}`);
+
   const fetchItem = (owner: string, it: ShelfItem) =>
     run(`${owner}:${it.id}`, () => api.fetchShelf(owner, it.id), `已请求下载 ${it.name}，完成后在收件箱查看`);
+
+  const acceptOffer = (id: string, filename: string) =>
+    run(`acc:${id}`, async () => {
+      await api.acceptOffer({ id });
+      await loadAll();
+    }, `已接收 ${filename}`);
+
+  const rejectOffer = (id: string, filename: string) =>
+    run(`rej:${id}`, async () => {
+      await api.rejectOffer({ id });
+      await loadAll();
+    }, `已拒绝 ${filename}`);
+
+  const resendOutbox = (id: string, filename: string) =>
+    run(`resend:${id}`, async () => {
+      await api.resendOutbox(id);
+      await loadAll();
+    }, `已重新发送 ${filename}`);
+
+  const toggleAutoAccept = (enabled: boolean) =>
+    run("aa", async () => {
+      autoAccept = await api.patchAutoAcceptPolicy({ enabled });
+    }, enabled ? "已开启自动接收文件" : "已关闭自动接收文件");
 
   const phaseLabel: Record<string, string> = {
     transferring: "传输中",
@@ -67,10 +173,20 @@
   }
   const cancel = (t: { transfer_id: string; filename: string }) =>
     run(t.transfer_id, () => api.cancelTransfer(t.transfer_id), `已取消 ${t.filename}`);
-  const clearAll = () => run("__all__", () => api.clearTransfers(), "已清空历史记录");
+  const clearConfirmed = async () => {
+    confirmClearOpen = false;
+    await run("__all__", () => api.clearTransfers(), "已清空历史记录");
+  };
 </script>
 
-<PageHeader subtitle="设备间文件传输队列" />
+<PageHeader subtitle="设备间点对点发送、接收报价确认、共享架与传输队列">
+  {#if autoAccept}
+    <div class="flex items-center gap-2 text-xs text-[var(--muted)]">
+      <span>自动接收</span>
+      <Switch checked={autoAccept.enabled} label="自动接收传入文件" onchange={(v) => void toggleAutoAccept(v)} />
+    </div>
+  {/if}
+</PageHeader>
 
 {#if data}
   <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -78,6 +194,49 @@
     <div class="list row stat"><span class="k">历史</span><span class="v">{data.terminal_count}</span></div>
     <div class="list row stat"><span class="k">已发送</span><span class="v" style="font-size: 16px">{bytes(data.stats.bytes_sent)}</span></div>
     <div class="list row stat"><span class="k">已接收</span><span class="v" style="font-size: 16px">{bytes(data.stats.bytes_received)}</span></div>
+  </div>
+{/if}
+
+<div class="list-title">直接发送文件</div>
+<div class="list">
+  <form class="row flex-wrap gap-2" onsubmit={(e) => { e.preventDefault(); void submitDirectSend(); }}>
+    <span class="ic lg"><Icon name="send" size={15} /></span>
+    <select class="field" bind:value={sendPeer} aria-label="目标设备">
+      <option value="">自动（当前或唯一在线对端）</option>
+      {#each onlinePeers as d (d.id)}
+        <option value={d.id}>{d.alias || d.name}</option>
+      {/each}
+    </select>
+    <input class="input mono min-w-[200px] flex-1" bind:value={sendPath} placeholder="本机文件路径，例如 D:\Share\demo.zip" aria-label="本机文件路径" disabled={sending} />
+    <button type="submit" class="btn btn-sm btn-primary" disabled={sending || !sendPath.trim()}>
+      <Icon name="send" size={12} />发送路径
+    </button>
+    <label class="btn btn-sm cursor-pointer">
+      <Icon name="upload" size={12} />选择文件上传
+      <input type="file" multiple class="hidden" disabled={sending} onchange={(e) => void handlePickedFiles(e)} />
+    </label>
+  </form>
+</div>
+
+{#if offers && offers.offers.length > 0}
+  <div class="list-title">待确认的传入文件 <span class="acts dim">{offers.offers.length}</span></div>
+  <div class="list">
+    {#each offers.offers as o (o.transfer_id)}
+      <div class="row hov flex-wrap">
+        <span class="ic lg text-amber-500"><Icon name="inbox" size={15} /></span>
+        <div class="main">
+          <div class="flex items-center gap-2">
+            <span class="name truncate">{o.filename}</span>
+            <span class="badge badge-warn">待确认</span>
+          </div>
+          <div class="sub">来自 {o.peer_alias || o.peer} · {bytes(o.size)} · {whenMs(o.offered_ms)}</div>
+        </div>
+        <div class="acts">
+          <button type="button" class="btn btn-sm btn-primary" disabled={busyId === `acc:${o.transfer_id}`} onclick={() => acceptOffer(o.transfer_id, o.filename)}>接收</button>
+          <button type="button" class="btn btn-sm btn-text btn-danger" disabled={busyId === `rej:${o.transfer_id}`} onclick={() => rejectOffer(o.transfer_id, o.filename)}>拒绝</button>
+        </div>
+      </div>
+    {/each}
   </div>
 {/if}
 
@@ -132,12 +291,12 @@
 <div class="list-title">
   传输队列 <span class="dim font-normal">活跃 {data?.active_count ?? 0} · 历史 {data?.terminal_count ?? 0}</span>
   {#if (data?.terminal_count ?? 0) > 0}
-    <span class="acts"><button type="button" class="btn btn-sm btn-text" disabled={busyId === "__all__"} onclick={clearAll}><Icon name="trash" size={12} />清空历史</button></span>
+    <span class="acts"><button type="button" class="btn btn-sm btn-text" disabled={busyId === "__all__"} onclick={() => (confirmClearOpen = true)}><Icon name="trash" size={12} />清空历史</button></span>
   {/if}
 </div>
 <div class="list">
   {#if !data || data.transfers.length === 0}
-    <EmptyState icon="send" title="暂无传输记录" description="拖拽文件到设备，或从其他设备发送，进度会显示在这里。" />
+    <EmptyState icon="send" title="暂无传输记录" description="跨屏拖拽、使用上方发送表单或共享架，进度会显示在这里。" />
   {:else}
     {#each data.transfers as t (t.transfer_id)}
       <div class="row hov">
@@ -148,26 +307,48 @@
             <span class="badge">{dirLabel[t.direction] ?? t.direction}</span>
           </div>
           <div class="mt-1.5">
-            <ProgressBar value={pctNum(t)} status={barStatus(t.phase)} label="{bytes(t.transferred)} / {bytes(t.total)} · {bytes(t.speed_bps)}/s" />
+            <ProgressBar
+              value={pctNum(t)}
+              label={`${t.filename} — ${phaseLabel[t.phase] ?? t.phase}`}
+              status={barStatus(t.phase)}
+            />
+            <div class="sub mono mt-0.5">{bytes(t.transferred)} / {bytes(t.total)}{t.speed_bps > 0 ? ` · ${bytes(t.speed_bps)}/s` : ""}{t.error ? ` · ${t.error}` : ""}</div>
           </div>
-          {#if t.error}<div class="sub text-[var(--err)]">{t.error}</div>{/if}
         </div>
-        <div class="acts">
-          <span class="badge {phaseBadge[t.phase] ?? ''}">{phaseLabel[t.phase] ?? t.phase}</span>
-          {#if isActive(t.phase)}
-            <button type="button" class="btn btn-sm" disabled={busyId === t.transfer_id} onclick={() => cancel(t)}>取消</button>
-          {/if}
-        </div>
+        <span class="badge {phaseBadge[t.phase] ?? ''}">{phaseLabel[t.phase] ?? t.phase}</span>
+        {#if isActive(t.phase)}
+          <button type="button" class="btn btn-sm btn-text btn-danger" disabled={busyId === t.transfer_id} onclick={() => cancel(t)}><Icon name="x" size={12} />取消</button>
+        {/if}
       </div>
     {/each}
   {/if}
 </div>
 
-<style>
-  .shelf-drop {
-    transition: box-shadow 120ms ease, background-color 120ms ease;
-  }
-  .shelf-drop.over {
-    box-shadow: inset 0 0 0 2px var(--accent, #4f8cff);
-  }
-</style>
+{#if outbox && outbox.entries.length > 0}
+  <div class="list-title">发件箱记录 <span class="acts dim">{outbox.entries.length}</span></div>
+  <div class="list">
+    {#each outbox.entries.slice(0, 12) as e (e.id)}
+      <div class="row compact hov">
+        <span class="ic"><Icon name="upload" size={14} /></span>
+        <div class="main">
+          <div class="name truncate">{e.filename} <span class="dim font-normal">→ {e.peer_alias || e.peer}</span></div>
+          <div class="sub">{bytes(e.size)} · {e.status}{e.error ? ` · ${e.error}` : ""}</div>
+        </div>
+        {#if e.status === "failed" || e.status === "cancelled"}
+          <button type="button" class="btn btn-sm" disabled={busyId === `resend:${e.id}`} onclick={() => resendOutbox(e.id, e.filename)}>
+            <Icon name="rotate" size={12} />重发
+          </button>
+        {/if}
+      </div>
+    {/each}
+  </div>
+{/if}
+
+<ConfirmDialog
+  bind:open={confirmClearOpen}
+  title="确认清空已完成/失败的传输历史？"
+  description="此操作仅清理队列历史展示，不会删除收件箱中已保存的文件。"
+  confirmText="清空历史"
+  tone="warning"
+  onconfirm={() => void clearConfirmed()}
+/>

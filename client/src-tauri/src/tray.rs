@@ -102,7 +102,15 @@ impl TrayFold {
                 }
             }
             "device.updated" => {
-                if let Ok(d) = serde_json::from_value::<DeviceSlice>(data.clone()) {
+                // Wire `Event::DeviceUpdated` sends `{"device": Device}` while
+                // simplified test fixtures may pass `{id, name}` flat.
+                if let Ok(d) = serde_json::from_value::<tetherly_api::Device>(
+                    data.get("device").cloned().unwrap_or_else(|| data.clone()),
+                ) {
+                    self.device_names.insert(d.id, d.name);
+                } else if let Ok(d) = serde_json::from_value::<DeviceSlice>(
+                    data.get("device").cloned().unwrap_or_else(|| data.clone()),
+                ) {
                     self.device_names.insert(d.id, d.name);
                 }
             }
@@ -308,8 +316,12 @@ impl NoticeSeen {
 /// allows desktop notifications. Anything unreadable counts as OFF (§234:
 /// notifications are opt-in on every platform).
 pub fn notices_enabled(config: &serde_json::Value) -> bool {
+    if let Ok(cfg) = serde_json::from_value::<tetherly_api::NotifyConfigDto>(config.clone()) {
+        return cfg.banners_enabled;
+    }
     config["config"]["banners_enabled"]
         .as_bool()
+        .or_else(|| config["banners_enabled"].as_bool())
         .unwrap_or(false)
 }
 

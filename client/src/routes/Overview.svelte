@@ -1,16 +1,19 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import type { DevicesState } from "../lib/stores/devices";
   import type { SystemState } from "../lib/stores/system";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
   import type { PairingState } from "../lib/stores/pairing";
+  import type { Inbox, Transfers } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
-  import { uptime } from "../lib/fmt";
-  import { withToast } from "../lib/ui/toast";
+  import { bytes, uptime } from "../lib/fmt";
+  import { pushToast, withToast } from "../lib/ui/toast";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
   import AnimatedCounter from "../lib/ui/AnimatedCounter.svelte";
+  import ProgressBar from "../lib/ui/ProgressBar.svelte";
   import StatusIndicator from "../lib/ui/StatusIndicator.svelte";
 
   let {
@@ -18,20 +21,23 @@
     system,
     input,
     pairing,
+    transfers = null,
+    inbox = null,
     api,
   }: {
     devices: DevicesState;
     system: SystemState;
     input: InputState;
     pairing: PairingState;
+    transfers?: Transfers | null;
+    inbox?: Inbox | null;
     api: Api;
   } = $props();
+
   const all = $derived([...devices.byId.values()]);
   const online = $derived(all.filter((d) => d.online && d.trusted));
   const trusted = $derived(all.filter((d) => d.trusted && !d.blocked));
-  // §229: the card follows the physical cursor (`cursor_here`), not
-  // `channel_open`/`seat`, which are node-centric and read inverted on the
-  // target side. 收回 is a controller-only affordance.
+
   const away = $derived(cursorAway(input.input));
   const driving = $derived(isDriving(input.input));
   const driven = $derived(isDriven(input.input));
@@ -50,30 +56,66 @@
 
   let pin = $state("");
   let pinBusy = $state(false);
-  async function runPin(op: () => Promise<string>) {
+  let totalWindowSecs = $state(180);
+  let remainingSecs = $state(0);
+
+  const pinActive = $derived(pairing.pairing?.pin_active === true);
+  $effect(() => {
+    const exp = pairing.pairing?.pin_expires_in_secs ?? 0;
+    if (pinActive && exp > 0) {
+      remainingSecs = exp;
+      if (exp > totalWindowSecs) totalWindowSecs = exp;
+    } else if (!pinActive) {
+      remainingSecs = 0;
+    }
+  });
+
+  onMount(() => {
+    const id = setInterval(() => {
+      if (pinActive && remainingSecs > 0) {
+        remainingSecs = Math.max(0, remainingSecs - 1);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
+  async function runPin(op: () => Promise<{ pin: string; expires_in_secs?: number } | null>) {
     pinBusy = true;
     await withToast(async () => {
-      pin = await op();
+      const rep = await op();
+      if (rep) {
+        pin = rep.pin;
+        if (typeof rep.expires_in_secs === "number" && rep.expires_in_secs > 0) {
+          remainingSecs = rep.expires_in_secs;
+          totalWindowSecs = Math.max(rep.expires_in_secs, 60);
+        }
+      } else {
+        pin = "";
+      }
     });
     pinBusy = false;
   }
-  const pinActive = $derived(pairing.pairing?.pin_active === true);
-  // `GET /pairing/pin` is 404 while no PIN is active (§223): with nothing to
-  // show, the primary action generates one instead of surfacing that error.
-  const showPin = () => runPin(async () => (pinActive ? await api.pin() : await api.rotatePin()).pin);
-  const rotatePin = () => runPin(async () => (await api.rotatePin()).pin);
-  const revokePin = () => runPin(async () => {
-    await api.revokePin();
-    return "";
-  });
-  // Drop the displayed digits once the daemon reports the window closed
-  // (expiry or a revoke from elsewhere); never on the inactive→active edge,
-  // which races the pairing.changed event right after generation.
+
+  const showPin = () => runPin(async () => (pinActive ? await api.pin() : await api.rotatePin()));
+  const rotatePin = () => runPin(async () => await api.rotatePin());
+  const revokePin = () =>
+    runPin(async () => {
+      await api.revokePin();
+      return null;
+    });
+
+  function copyPin() {
+    if (!pin || typeof navigator === "undefined" || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(pin).then(() => pushToast("PIN 已复制到剪贴板", "success"));
+  }
+
   let wasActive = false;
   $effect(() => {
     if (wasActive && !pinActive) pin = "";
     wasActive = pinActive;
   });
+
+  const pinPct = $derived(pinActive && totalWindowSecs > 0 ? Math.min(100, Math.round((remainingSecs / totalWindowSecs) * 100)) : 0);
   const releaseInput = () => withToast(() => api.releaseInput(), "已收回键鼠");
 </script>
 
@@ -101,6 +143,10 @@
         <div class="row compact"><div class="main name">版本</div><span class="val">{system.system.version} <span class="dim">· api {system.system.api}</span></span></div>
         <div class="row compact"><div class="main name">平台</div><span class="val">{system.system.platform}</span></div>
         <div class="row compact"><div class="main name">对端</div><span class="val">{system.system.peers.live} 在线 · {system.system.peers.trusted} 已信任</span></div>
+        <div class="row compact">
+          <div class="main name">传输与收件</div>
+          <span class="val mono text-[11.5px]">活跃 {transfers?.active_count ?? 0} · 收件 {inbox?.count ?? 0} ({bytes(inbox?.total_bytes ?? 0)})</span>
+        </div>
         <div class="row compact"><div class="main name">设备 ID</div><span class="val mono break-all text-[11px]">{system.system.device_id}</span></div>
       {:else}
         <div class="empty">等待快照…</div>
@@ -126,19 +172,29 @@
     <div class="list-title">
       配对
       <span class="acts">
-        {#if pairing.pairing?.pin_active}
+        {#if pinActive}
           <StatusIndicator status="online" label="PIN 接受窗口开启中" />
-          <span class="dim mono text-[11.5px]">{pairing.pairing.pin_expires_in_secs}s</span>
+          <span class="dim mono text-[11.5px]">{remainingSecs}s</span>
         {:else}
           <StatusIndicator status="offline" label="PIN 未激活" />
         {/if}
       </span>
     </div>
     <div class="list">
+      {#if pinActive}
+        <div class="px-3.5 pt-3">
+          <ProgressBar value={pinPct} label="配对窗口剩余时间" status="streaming" />
+        </div>
+      {/if}
       {#if pin}
         <div class="row justify-center py-4">
           <div class="text-center">
-            <div class="pin">{pin}</div>
+            <div class="flex items-center justify-center gap-2">
+              <div class="pin">{pin}</div>
+              <button type="button" class="icon" aria-label="复制 PIN" title="复制 PIN" onclick={copyPin}>
+                <Icon name="copy" size={14} />
+              </button>
+            </div>
             <div class="sub mt-1">在另一台设备上输入此 PIN 完成配对</div>
           </div>
         </div>
@@ -168,8 +224,13 @@
       <div class="row hov">
         <span class="dot" data-state="online"></span>
         <div class="main">
-          <div class="name">{d.name}</div>
-          <div class="sub">{d.platform ?? "?"}{d.path ? ` · ${d.path}` : ""}</div>
+          <div class="flex items-center gap-2">
+            <span class="name">{d.name}</span>
+            {#if d.caps.includes("draghop")}
+              <span class="badge badge-accent text-[10px]">多跳中继</span>
+            {/if}
+          </div>
+          <div class="sub">{d.platform ?? "?"}{d.path ? ` · ${d.path}` : ""}{d.addr ? ` · ${d.addr}` : ""}</div>
         </div>
         <span class="val mono">{d.rtt_ms ?? "—"} ms</span>
       </div>

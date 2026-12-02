@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Static hosting of the two consoles (ADR-139).
+//! Static hosting of the embedded control SPA (ADR-139 M4/M5).
 //!
-//! Since M4 the built `client/dist` SPA IS the console at `/`; the legacy
-//! single-file console moved to `/legacy/` and stays until M5 deletes it.
-//! Both are embedded at compile time with fixed file names (see
-//! `client/vite.config.ts`: hash-free asset names), so the daemon binary
-//! ships both consoles without a sidecar. Nothing under `/api/*` changes.
-//! SPA assets live at the fixed rooted paths `/assets/*` (GET-only); unknown
-//! `/legacy/*` paths fall back to the legacy entry (it is one file with
-//! inline styles/scripts, so sub-resource resolution never happens).
+//! Built from `client/src/` into `client/dist/` with hash-free asset names
+//! (see `client/vite.config.ts`) and embedded at compile time via
+//! `include_str!` (`index.html`, `assets/app.js`, `assets/index.css`). Legacy
+//! `/api/*` and `/legacy/` surfaces were removed in M5; dynamic JS code
+//! splitting is intentionally disabled so all assets resolve from this module.
 
 use super::*;
 

@@ -5210,6 +5210,8 @@ dependencies = [
  "tauri-plugin-deep-link",
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
+ "tetherly-api",
+ "tetherly-loopback",
  "tokio",
  "tracing",
  "tracing-subscriber",

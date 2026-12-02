@@ -22,6 +22,8 @@ tauri-plugin-deep-link = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 serde.workspace = true
 serde_json.workspace = true
+tetherly-api.workspace = true
+tetherly-loopback.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

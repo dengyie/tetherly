@@ -17,52 +17,14 @@ use tetherly_node::NodeConfig;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
-// ---- CLI surface ----
+// ---- CLI surface & shared handlers (`cli_common`) ----
 mod cli;
-mod cli_device;
-mod cli_ops;
-mod cli_screen;
-mod cli_tools;
 pub(crate) use cli::*;
-pub(crate) use cli_device::*;
-pub(crate) use cli_ops::*;
-pub(crate) use cli_screen::*;
-pub(crate) use cli_tools::*;
+pub(crate) use tetherly_node::cli_common::*;
 
-// ---- dispatch + command handlers ----
-mod cmd_action;
-mod cmd_ancs;
-mod cmd_audio;
-mod cmd_audit;
-mod cmd_bench;
-mod cmd_camera;
-mod cmd_clip;
+// ---- bin-specific dispatch + listen handler ----
 mod cmd_core;
-mod cmd_display;
-mod cmd_files;
-mod cmd_focus;
-mod cmd_handoff;
-mod cmd_input;
-mod cmd_locate;
-mod cmd_media;
-mod cmd_messages;
-mod cmd_mic;
-mod cmd_notify;
-mod cmd_peers;
-mod cmd_power;
-mod cmd_profile;
-mod cmd_screen;
-mod cmd_screen_encoding;
-mod cmd_screen_overlay;
-mod cmd_screen_quality;
-mod cmd_screen_replay;
-mod cmd_screen_session;
-mod cmd_screen_tile;
-mod cmd_service;
-mod cmd_topology;
-pub(crate) use cmd_service::ServiceAction;
 mod dispatch;
-mod util;
 use dispatch::dispatch;
 
 // §218: the CLI's long-running watchers (watch/audit SSE consumers) ride

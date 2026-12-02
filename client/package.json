@@ -8,6 +8,7 @@
     "build": "vite build",
     "build:ci": "pnpm check && pnpm test && pnpm build && test -z \"$(git status --porcelain -- dist)\"",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "check": "svelte-check --tsconfig ./tsconfig.json"
   },
   "devDependencies": {

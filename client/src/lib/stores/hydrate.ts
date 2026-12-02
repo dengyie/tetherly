@@ -1,16 +1,10 @@
-// Section hydration (§220). The daemon's subscribe burst is the Snapshot
-// alone (`uihttp/v1.rs` → `Event::Snapshot`); layout / settings / transfers /
-// inbox / activity are pushed as `*.changed` only when they change (hub.rs
-// `Key::Invalidate`). A fresh session would therefore sit on "等待…"
-// placeholders until something happened. Pull those sections over REST once
-// per (re)connection and feed them to the same reducers as synthetic events.
-//
-// Ordering: a real `*.changed` that lands while a fetch is in flight is newer
-// than the fetch result, so the caller reports whether the section moved
-// (`isStale`) and a stale result is dropped. Responses are shape-checked so a
-// stub/misbehaving backend can never put a half-object into a store (pages
-// dereference `data.general.name` etc.).
+// Section + core snapshot hydration (§220). The daemon's subscribe burst is
+// the Snapshot alone; in the Tauri shell (and lazy #tray window), listeners can
+// mount after the initial SSE snapshot frame already passed. Hydrating both the
+// core snapshot slices (system/devices/pairing/input) and the 5 event-fed
+// sections closes both startup & #tray races cleanly.
 import type { Api } from "../api/client";
+import type { Input, InputStatus, InputTunnelStatus, Snapshot } from "../api/gen/api";
 import type { ServerEvent } from "../transport/transport";
 
 export const HYDRATED_SECTIONS = ["layout", "settings", "transfers", "inbox", "activity"] as const;
@@ -29,6 +23,68 @@ export const SECTION_SHAPE: Record<HydratedSection, (v: unknown) => boolean> = {
 };
 
 export type SectionApi = Pick<Api, HydratedSection>;
+export type CoreSnapshotApi = Pick<Api, "system" | "devices" | "pairing" | "input"> & {
+  inputTunnel?: () => Promise<InputTunnelStatus>;
+};
+
+export function normalizeRestInput(raw: unknown, tunnel: InputTunnelStatus | null): Input {
+  if (isObj(raw) && typeof raw.cursor_here === "boolean") {
+    return raw as unknown as Input;
+  }
+  const st = (isObj(raw) ? raw : {}) as Partial<InputStatus>;
+  const seat = typeof st.seat === "string" ? st.seat : "local";
+  const channel_open = Boolean(st.channel_open);
+  const peer = typeof st.active_peer === "string" ? st.active_peer : tunnel?.session?.peer_id ?? null;
+  const role = tunnel?.session?.role ?? null;
+  const receiving = role === "target" || role === "session_target";
+  const remote = seat === "remote";
+  const cursor_here = role ? (receiving ? remote : !remote) : !remote;
+  return { seat, channel_open, peer, role, cursor_here };
+}
+
+/**
+ * Fetch the four Snapshot sections (`system`, `devices`, `pairing`, `input`) over
+ * REST when a window missed the initial SSE Snapshot frame (Tauri main or lazy `#tray`).
+ * Never throws; drops result if a real Snapshot arrived while fetching.
+ */
+export async function hydrateCoreSnapshot(
+  api: CoreSnapshotApi,
+  isStale: () => boolean,
+  apply: (ev: ServerEvent) => void,
+  seq: number,
+): Promise<boolean> {
+  try {
+    const [system, devices, pairing, rawInput, tunnel] = await Promise.all([
+      api.system(),
+      api.devices(),
+      api.pairing(),
+      api.input(),
+      api.inputTunnel ? api.inputTunnel().catch(() => null) : Promise.resolve(null),
+    ]);
+    if (isStale()) return false;
+    if (
+      !isObj(system) ||
+      typeof system.device_id !== "string" ||
+      !Array.isArray(devices) ||
+      !isObj(pairing) ||
+      typeof pairing.pin_active !== "boolean"
+    ) {
+      return false;
+    }
+    const input = normalizeRestInput(rawInput, tunnel);
+    const snap: Snapshot = {
+      system: system as Snapshot["system"],
+      devices: devices as Snapshot["devices"],
+      pairing: pairing as Snapshot["pairing"],
+      input,
+    };
+    apply({ id: seq, type: "snapshot", data: snap });
+    return true;
+  } catch (err) {
+    console.warn("[hydrate] core snapshot:", err);
+    return false;
+  }
+}
 
 /**
  * Fetch every hydrated section in parallel and hand each valid, still-fresh

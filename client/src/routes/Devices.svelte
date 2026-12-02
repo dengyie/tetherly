@@ -2,6 +2,8 @@
   import type { Device } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { withToast } from "../lib/ui/toast";
+  import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
+  import SideDrawer from "../lib/ui/SideDrawer.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
@@ -16,6 +18,17 @@
   let dialTarget = $state("");
   let dialPin = $state("");
   let dialBusy = $state(false);
+
+  let detailId: string | null = $state(null);
+  const selectedDevice = $derived(detailId ? (list.find((d) => d.id === detailId) ?? null) : null);
+  let aliasDraft = $state("");
+  let confirmForget: Device | null = $state(null);
+
+  $effect(() => {
+    if (selectedDevice) {
+      aliasDraft = selectedDevice.alias ?? selectedDevice.name;
+    }
+  });
 
   function normalizeDialRequest(rawTarget: string, rawPin: string) {
     const t = rawTarget.trim();
@@ -53,14 +66,42 @@
   }
   const connect = (d: Device) => run(d.id, () => api.connectDevice(d.id), `正在连接 ${d.name}…`);
   const disconnect = (d: Device) => run(d.id, () => api.disconnectDevice(d.id), `已断开 ${d.name}`);
+  const ping = (d: Device) => run(d.id, () => api.pingDevice(d.id), `已发送 Ping 至 ${d.name}`);
+  const probe = (d: Device) => run(d.id, () => api.probeDevice(d.id), `已完成链路探测：${d.name}`);
+  const attach = (d: Device) => run(d.id, () => api.attachInput({ peer: d.id }), `正在将键鼠切入 ${d.name}`);
   const block = (d: Device) => run(d.id, () => api.blockDevice(d.id), `已屏蔽 ${d.name}`);
   const unblock = (d: Device) => run(d.id, () => api.unblockDevice(d.id), `已解除屏蔽 ${d.name}`);
-  const forget = (d: Device) => run(d.id, () => api.forgetDevice(d.id), `已忘记 ${d.name}`);
+  const forgetConfirmed = async () => {
+    if (!confirmForget) return;
+    const target = confirmForget;
+    confirmForget = null;
+    if (detailId === target.id) detailId = null;
+    await run(target.id, () => api.forgetDevice(target.id), `已忘记 ${target.name}`);
+  };
+  const saveAlias = (d: Device) => {
+    const next = aliasDraft.trim();
+    if (!next) return;
+    void run(d.id, () => api.patchDevice(d.id, { alias: next }), `已更新备注为 ${next}`);
+  };
 
-  const platformIcon = (p: string | null) => (p === "macos" ? "monitor" : p === "windows" ? "monitor" : p === "android" || p === "ios" ? "mouse" : "cpu");
+  const CAP_LABEL: Record<string, string> = {
+    draghop: "跨屏拖拽 draghop",
+    roam: "键鼠漫游",
+    input: "键鼠控制",
+    clipboard: "剪贴板",
+    clip: "剪贴板",
+    files: "文件传输",
+    file: "文件传输",
+    screen: "屏幕流",
+    notify: "通知",
+    handoff: "接力",
+  };
+  const capLabel = (c: string) => CAP_LABEL[c.toLowerCase()] ?? c;
+  const platformIcon = (p: string | null) =>
+    p === "macos" ? "apple" : p === "windows" ? "windows" : p === "android" || p === "ios" ? "mouse" : "desktop";
 </script>
 
-<PageHeader subtitle="配对新设备，或管理已配对设备的连接、屏蔽与移除" />
+<PageHeader subtitle="配对新设备，或管理已配对设备的连接、能力探测、屏蔽与移除" />
 
 <div class="list-title">配对新设备</div>
 <div class="list">
@@ -74,7 +115,7 @@
     <span class="ic lg"><Icon name="link" size={16} /></span>
     <div class="main min-w-[180px]">
       <div class="name">主动拨号配对</div>
-      <div class="sub">输入对端局域网 / EasyTier 地址（如 10.144.144.11）及对端生成的 8 位 PIN。</div>
+      <div class="sub">输入对端局域网 / EasyTier 地址（如 10.126.126.13）及对端生成的 8 位 PIN。</div>
     </div>
     <div class="acts flex-wrap">
       <input
@@ -92,11 +133,7 @@
         disabled={dialBusy}
         placeholder="8 位 PIN"
       />
-      <button
-        type="submit"
-        class="btn btn-sm btn-primary"
-        disabled={dialBusy || !dialTarget.trim()}
-      >
+      <button type="submit" class="btn btn-sm btn-primary" disabled={dialBusy || !dialTarget.trim()}>
         <Icon name="link" size={13} />配对连接
       </button>
     </div>
@@ -129,26 +166,32 @@
     {#each trusted as d (d.id)}
       <div class="row hov flex-wrap">
         <span class="ic lg"><Icon name={platformIcon(d.platform)} size={16} /></span>
-        <div class="main">
+        <div class="main cursor-pointer" role="button" tabindex="0" onclick={() => (detailId = d.id)} onkeydown={(e) => e.key === "Enter" && (detailId = d.id)}>
           <div class="flex items-center gap-2.5">
-            <span class="name">{d.name}</span>
+            <span class="name">{d.alias || d.name}</span>
+            {#if d.alias && d.alias !== d.name}
+              <span class="dim text-[11px]">({d.name})</span>
+            {/if}
             <StatusIndicator status={d.online ? "online" : "offline"} label={d.online ? "在线" : "离线"} pingMs={d.online ? d.rtt_ms : null} />
           </div>
           <div class="sub flex flex-wrap items-center gap-1.5">
             <span>{d.platform ?? "?"}</span>
             {#if d.online && d.path}<span>· {d.path}</span>{/if}
             {#if d.group}<span class="badge">{d.group}</span>{/if}
-            {#each d.caps as c (c)}<span class="badge">{c}</span>{/each}
+            {#each d.caps as c (c)}<span class="badge {c === 'draghop' ? 'badge-accent' : ''}">{capLabel(c)}</span>{/each}
           </div>
         </div>
-        <div class="acts">
+        <div class="acts flex-wrap">
           {#if !d.online}
             <button type="button" class="btn btn-sm btn-primary" disabled={busyId === d.id} onclick={() => connect(d)}>连接</button>
           {:else}
+            <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => ping(d)}>Ping</button>
+            <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => attach(d)}>切入键鼠</button>
             <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => disconnect(d)}>断开</button>
           {/if}
+          <button type="button" class="btn btn-sm" onclick={() => (detailId = d.id)}>详情</button>
           <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => block(d)}>屏蔽</button>
-          <button type="button" class="btn btn-sm btn-text btn-danger" disabled={busyId === d.id} onclick={() => forget(d)}>忘记</button>
+          <button type="button" class="btn btn-sm btn-text btn-danger" disabled={busyId === d.id} onclick={() => (confirmForget = d)}>忘记</button>
         </div>
       </div>
     {/each}
@@ -170,3 +213,56 @@
     {/each}
   </div>
 {/if}
+
+<SideDrawer open={!!selectedDevice} title={selectedDevice?.alias || selectedDevice?.name || "设备详情"} description={selectedDevice?.id ?? ""} onclose={() => (detailId = null)}>
+  {#if selectedDevice}
+    <div class="flex flex-col gap-3">
+      <div class="list">
+        <div class="row compact"><div class="main name">平台 / 类型</div><span class="val">{selectedDevice.platform} · {selectedDevice.device_type}</span></div>
+        <div class="row compact"><div class="main name">地址</div><span class="val mono">{selectedDevice.addr ?? "—"}</span></div>
+        <div class="row compact"><div class="main name">传输路径</div><span class="val">{selectedDevice.path ?? "—"}</span></div>
+        <div class="row compact"><div class="main name">往返延迟</div><span class="val mono">{selectedDevice.rtt_ms != null ? `${selectedDevice.rtt_ms} ms` : "—"}</span></div>
+      </div>
+
+      <form class="flex items-center gap-2" onsubmit={(e) => { e.preventDefault(); saveAlias(selectedDevice); }}>
+        <input class="input flex-1" bind:value={aliasDraft} placeholder="设备备注名" aria-label="设备备注名" />
+        <button type="submit" class="btn btn-sm btn-primary" disabled={busyId === selectedDevice.id || !aliasDraft.trim()}>保存备注</button>
+      </form>
+
+      <div>
+        <div class="mb-1 text-[11px] font-medium text-[var(--muted)]">声明能力</div>
+        <div class="flex flex-wrap gap-1.5">
+          {#if selectedDevice.caps.length === 0}
+            <span class="dim">暂无能力标签</span>
+          {:else}
+            {#each selectedDevice.caps as c (c)}
+              <span class="badge {c === 'draghop' ? 'badge-accent' : ''}">{capLabel(c)}</span>
+            {/each}
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
+  {#snippet footer()}
+    {#if selectedDevice}
+      <div class="flex flex-wrap justify-between gap-2">
+        <button type="button" class="btn btn-sm" disabled={busyId === selectedDevice.id || !selectedDevice.online} onclick={() => probe(selectedDevice)}>
+          <Icon name="activity" size={12} />探测链路质量
+        </button>
+        <button type="button" class="btn btn-sm btn-danger" onclick={() => (confirmForget = selectedDevice)}>
+          <Icon name="trash" size={12} />移除设备
+        </button>
+      </div>
+    {/if}
+  {/snippet}
+</SideDrawer>
+
+<ConfirmDialog
+  open={!!confirmForget}
+  title="确认忘记设备？"
+  description={confirmForget ? `将移除对 ${confirmForget.name} 的信任与拓扑邻接记录，后续需重新配对。` : ""}
+  confirmText="移除设备"
+  tone="danger"
+  onconfirm={() => void forgetConfirmed()}
+  oncancel={() => (confirmForget = null)}
+/>

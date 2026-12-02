@@ -870,12 +870,27 @@ mod commands {
                 display: t.display,
                 config: t.config,
                 timestamp_ms: 1_700_000_000_000,
-                neighbors_count: 2,
+                neighbors_count: 1,
+                neighbors: t.neighbors.clone(),
+                neighbor_edges: t.neighbor_edges.clone(),
             }],
         };
         let back_p: PeerTopologies =
             serde_json::from_value(serde_json::to_value(&peers).unwrap()).unwrap();
         assert_eq!(back_p, peers);
+
+        // Backward compatibility: older daemons omit neighbors/neighbor_edges.
+        let legacy_peer: PeerTopologyDto = serde_json::from_value(json!({
+            "peer_id": "tdev_old",
+            "peer_alias": null,
+            "display": {"width": 1920, "height": 1080, "scale_factor": 1.0},
+            "config": t.config,
+            "timestamp_ms": 1_700_000_000_000u64,
+            "neighbors_count": 0
+        }))
+        .unwrap();
+        assert!(legacy_peer.neighbors.is_empty());
+        assert!(legacy_peer.neighbor_edges.is_empty());
 
         // POST /topology/links — edge/peer required; unknown fields denied.
         let req: TopologyLinkRequest =

@@ -814,17 +814,15 @@ fn display_rect_of(r: &tetherly_core::topology::DisplayRect) -> tetherly_api::Di
     display_rect(*r)
 }
 
-/// `GET /topology` — local spatial display topology (legacy
-/// `/api/topology/layout` slice; `ok`/`message` folded, the HashMap keyed by
-/// edge becomes parallel `neighbors` + `neighbor_edges` vectors).
-pub fn topology(node: &Node) -> tetherly_api::Topology {
-    let l = node.topology_layout();
-    // Sort by edge name so the wire shape is deterministic.
+fn edge_neighbors_sorted(
+    map: &std::collections::HashMap<DisplayEdge, tetherly_core::topology::EdgeNeighbor>,
+) -> (Vec<tetherly_api::TopologyEdgeNeighbor>, Vec<String>) {
+    // Sort by edge name so the wire shape is deterministic across nodes/runs.
     let mut entries: Vec<(DisplayEdge, &tetherly_core::topology::EdgeNeighbor)> =
-        l.neighbors.iter().map(|(e, n)| (*e, n)).collect();
+        map.iter().map(|(e, n)| (*e, n)).collect();
     entries.sort_by_key(|(e, _)| e.as_str());
-    let mut neighbors = Vec::new();
-    let mut neighbor_edges = Vec::new();
+    let mut neighbors = Vec::with_capacity(entries.len());
+    let mut neighbor_edges = Vec::with_capacity(entries.len());
     for (edge, n) in entries {
         neighbor_edges.push(edge.as_str().to_string());
         neighbors.push(tetherly_api::TopologyEdgeNeighbor {
@@ -833,6 +831,15 @@ pub fn topology(node: &Node) -> tetherly_api::Topology {
             offset: n.offset,
         });
     }
+    (neighbors, neighbor_edges)
+}
+
+/// `GET /topology` — local spatial display topology (legacy
+/// `/api/topology/layout` slice; `ok`/`message` folded, the HashMap keyed by
+/// edge becomes parallel `neighbors` + `neighbor_edges` vectors).
+pub fn topology(node: &Node) -> tetherly_api::Topology {
+    let l = node.topology_layout();
+    let (neighbors, neighbor_edges) = edge_neighbors_sorted(&l.neighbors);
     tetherly_api::Topology {
         display: display_rect_of(&l.display),
         neighbors,
@@ -842,21 +849,25 @@ pub fn topology(node: &Node) -> tetherly_api::Topology {
     }
 }
 
-/// `GET /topology/peers` — all known peer display topologies (legacy
-/// `/api/topology/peers` slice; `ok`/`message` folded, per-peer neighbors
-/// count replaces the full map).
+/// `GET /topology/peers` — all known peer display topologies including their
+/// deterministically sorted neighbor edges for multi-hop spatial rendering.
 pub fn peer_topologies(node: &Node) -> tetherly_api::PeerTopologies {
     let r = node.topology_peers();
     let peers: Vec<tetherly_api::PeerTopologyDto> = r
         .peers
         .into_iter()
-        .map(|p| tetherly_api::PeerTopologyDto {
-            peer_id: p.peer_id,
-            peer_alias: p.peer_alias,
-            display: display_rect_of(&p.display),
-            config: crossing(p.config),
-            timestamp_ms: p.timestamp_ms,
-            neighbors_count: p.neighbors.len() as u64,
+        .map(|p| {
+            let (neighbors, neighbor_edges) = edge_neighbors_sorted(&p.neighbors);
+            tetherly_api::PeerTopologyDto {
+                peer_id: p.peer_id,
+                peer_alias: p.peer_alias,
+                display: display_rect_of(&p.display),
+                config: crossing(p.config),
+                timestamp_ms: p.timestamp_ms,
+                neighbors_count: neighbors.len() as u64,
+                neighbors,
+                neighbor_edges,
+            }
         })
         .collect();
     tetherly_api::PeerTopologies {

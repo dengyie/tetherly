@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+use super::*;
+
+/// `PATCH /settings`: applies general config writes and the auto-accept
+/// master toggle, then returns the full settings resource.
+pub(super) fn patch_settings(node: &Node, body: &[u8]) -> Handled {
+    let patch: SettingsPatch = parse_body(body)?;
+    if patch.is_empty() {
+        return Err(error(ErrorCode::BadRequest, "patch sets no field"));
+    }
+    if let Some(owner) = patch.tray_owner {
+        let (owner, changed) = node.set_tray_owner(owner).map_err(core_error)?;
+        if changed {
+            // §6.3: fold the claim into the built-in tray's visibility.
+            crate::platform::tray::tray_set_visible(owner == tetherly_api::TrayOwner::Daemon);
+        }
+    }
+    if patch.name.is_some() || patch.advertise.is_some() || patch.reconnect.is_some() {
+        node.update_config(patch.name.as_deref(), patch.advertise, patch.reconnect)
+            .map_err(core_error)?;
+    }
+    if let Some(enabled) = patch.auto_accept {
+        let mut policy = node.auto_accept_policy();
+        policy.enabled = enabled;
+        node.set_auto_accept_policy(policy).map_err(core_error)?;
+    }
+    Ok(json(200, &crate::apiv1::model::settings(node)))
+}
+
+/// `PATCH /link/heartbeat`: dynamic keepalive interval/deadline (§152).
+pub(super) fn patch_heartbeat(node: &Node, body: &[u8]) -> Handled {
+    let patch: HeartbeatPatch = parse_body(body)?;
+    if patch.is_empty() {
+        return Err(error(ErrorCode::BadRequest, "patch sets no field"));
+    }
+    let cfg = node
+        .update_heartbeat_config(patch.interval_secs, patch.deadline_secs)
+        .map_err(core_error)?;
+    Ok(json(
+        200,
+        &tetherly_api::HeartbeatConfig {
+            interval_secs: cfg.interval_secs,
+            deadline_secs: cfg.deadline_secs,
+        },
+    ))
+}
+
+pub(super) fn patch_device(node: &Node, id: &str, body: &[u8]) -> Handled {
+    let patch: DevicePatch = parse_body(body)?;
+    if patch.is_empty() {
+        return Err(error(ErrorCode::BadRequest, "patch sets no field"));
+    }
+    let device_id = node.resolve_peer(id).map_err(core_error)?;
+    let id = device_id.to_string();
+    if let Some(alias) = &patch.alias {
+        node.set_peer_alias(&device_id, alias).map_err(core_error)?;
+    }
+    if let Some(tags) = patch.tags {
+        node.update_peer_profile(&id, None, Some(tags), None, None)
+            .map_err(core_error)?;
+    }
+    Ok(device_json(node, &id))
+}
+
+pub(super) async fn forget_device(node: &Node, id: &str) -> Handled {
+    let device_id = node.resolve_peer(id).map_err(core_error)?;
+    if node.unpair(&device_id).await {
+        Ok(no_content())
+    } else {
+        Err(error(ErrorCode::NotFound, format!("not paired: {id}")))
+    }
+}
+
+pub(super) async fn connect_device(node: &Node, id: &str, body: &[u8]) -> Handled {
+    let req: ConnectRequest = parse_body(body)?;
+    let id = resolve(node, id)?;
+    node.connect_peer(&id, req.addr.as_deref())
+        .await
+        .map_err(core_error)?;
+    Ok(device_json(node, &id))
+}
+
+/// `POST /devices/{id}/disconnect`: tear down an active session. The
+/// legacy PeerDisconnectReport distinctions (already_disconnected, session
+/// names) fold into the Device row (§151): `online` after the call is the
+/// answer, `name`/`alias` carry the display identity.
+pub(super) async fn disconnect_device(node: &Node, id: &str) -> Handled {
+    node.disconnect_peer(id).await.map_err(core_error)?;
+    Ok(device_json(node, id))
+}
+
+/// `POST /devices/{id}/ping`: one on-demand RTT probe over the Noise
+/// session (§152). The id must resolve; the "single connected peer"
+/// auto-target of the legacy endpoint is a CLI-side concern now.
+pub(super) async fn ping_device(node: &Node, id: &str) -> Handled {
+    let device_id = node.resolve_peer(id).map_err(core_error)?;
+    let rep = node.ping_peer(&device_id).await.map_err(core_error)?;
+    Ok(json(
+        200,
+        &tetherly_api::DevicePingReport {
+            device_id: rep.device_id,
+            rtt_ms: rep.rtt_ms,
+            path: rep.path,
+            addr: rep.addr,
+        },
+    ))
+}
+
+/// `POST /devices/{id}/probe`: an on-demand multi-ping over the Noise
+/// session (§152). Defaults match the legacy endpoint (count 5, 100 ms).
+pub(super) async fn probe_device(node: &Node, id: &str, body: &[u8]) -> Handled {
+    let req: LinkProbeRequest = parse_body(body)?;
+    node.resolve_peer(id).map_err(core_error)?;
+    let rep = node
+        .probe_peer_link(
+            id,
+            req.count.unwrap_or(5) as usize,
+            req.interval_ms.unwrap_or(100),
+        )
+        .await
+        .map_err(core_error)?;
+    Ok(json(
+        200,
+        &tetherly_api::LinkProbeReport {
+            device_id: rep.peer,
+            count: rep.count as u64,
+            sent_count: rep.sent as u64,
+            recv_count: rep.received as u64,
+            min_rtt_ms: rep.min_rtt_ms,
+            max_rtt_ms: rep.max_rtt_ms,
+            avg_rtt_ms: rep.avg_rtt_ms,
+            jitter_ms: rep.jitter_ms,
+            packet_loss_rate: rep.packet_loss_rate,
+            samples_ms: rep.samples,
+            grade: rep.grade.as_str().to_string(),
+        },
+    ))
+}
+
+pub(super) async fn block_device(node: &Node, id: &str, body: &[u8]) -> Handled {
+    let req: BlockRequest = parse_body(body)?;
+    let id = resolve(node, id)?;
+    node.block_peer(&id, req.reason.as_deref())
+        .await
+        .map_err(core_error)?;
+    Ok(device_json(node, &id))
+}
+
+pub(super) async fn unblock_device(node: &Node, id: &str) -> Handled {
+    let id = resolve(node, id)?;
+    node.unblock_peer(&id).await.map_err(core_error)?;
+    Ok(device_json(node, &id))
+}
+
+pub(super) fn pin_grant(node: &Node) -> Option<PinGrant> {
+    let r = node.pin_report();
+    match (r.active, r.pin) {
+        (true, Some(pin)) => Some(PinGrant {
+            pin,
+            expires_in_secs: r.expires_in_secs,
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn get_pin(node: &Node) -> UiResponse {
+    match pin_grant(node) {
+        Some(g) => json(200, &g),
+        None => error(ErrorCode::NotFound, "no active pairing PIN"),
+    }
+}
+
+/// `POST /pairing/pin/rotate`: a fresh PIN, replacing any active one.
+pub(super) fn rotate_pin(node: &Node) -> Handled {
+    node.generate_pin().map_err(core_error)?;
+    pin_grant(node)
+        .map(|g| json(201, &g))
+        .ok_or_else(|| error(ErrorCode::Internal, "PIN not active after generation"))
+}
+
+/// `POST /pairing/dial`: optionally prime the PIN, then dial one target by
+/// direct address or discovered name/id. §154 folds the legacy `/api/dial`
+/// reply (`{ok, addr}`) into the DialReport contract.
+pub(super) async fn dial_peer(node: &Node, body: &[u8]) -> Handled {
+    let req: DialRequest = parse_body(body)?;
+    if let Some(p) = req.pin.as_deref() {
+        let digits = tetherly_core::pin::parse_pin(p)
+            .map_err(|e| error(ErrorCode::BadRequest, format!("bad pin: {e}")))?;
+        node.set_pin(digits);
+    }
+    let target = req
+        .addr
+        .as_deref()
+        .or(req.peer.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| error(ErrorCode::BadRequest, "missing addr or peer"))?;
+    let resolved = node
+        .dial_peer(target)
+        .await
+        .map_err(|e| error(ErrorCode::BadRequest, e.to_string()))?;
+    Ok(json(
+        200,
+        &DialReport {
+            ok: true,
+            addr: resolved.to_string(),
+        },
+    ))
+}
+
+/// `GET /profiles/{id}` — one peer's profile; 404 with the legacy wording
+/// when the target cannot be resolved.
+pub(super) fn profile_json(node: &Node, target: &str) -> Handled {
+    match node.resolve_peer(target.trim()) {
+        Ok(id) => Ok(json(200, &profile_of(node, &id))),
+        Err(CoreError::PeerNotFound(e)) => {
+            Err(error(ErrorCode::NotFound, format!("peer not found: {e}")))
+        }
+        Err(e) => Err(error(ErrorCode::BadRequest, e.to_string())),
+    }
+}
+
+/// One parsed query-param value from the profiles filter set.
+pub(super) fn profile_filter(query: Option<&str>, key: &str) -> Option<String> {
+    query
+        .map(crate::uihttp::parse_query_map)
+        .unwrap_or_default()
+        .get(key)
+        .cloned()
+}
+
+/// `Patch<T>` -> the runtime's `Option<Option<String>>` update shape:
+/// `Leave` -> `None` (untouched), `Set` -> `Some(Some)`, `Clear` -> `Some(None)`.
+pub(super) fn patch_owned(p: &Patch<String>) -> Option<Option<String>> {
+    match p {
+        Patch::Leave => None,
+        Patch::Set(s) => Some(Some(s.clone())),
+        Patch::Clear => Some(None),
+    }
+}
+
+pub(super) fn profile_of(node: &Node, id: &tetherly_core::DeviceId) -> PeerProfileDto {
+    let p = node.peer_profile(id);
+    PeerProfileDto {
+        device_id: p.device_id,
+        device_type: p.device_type.as_str().to_string(),
+        tags: p.tags,
+        group: p.group,
+        notes: p.notes,
+        updated_ms: p.updated_ms,
+    }
+}
+
+/// `PATCH /profiles/{id}` — applies the three-state patch and returns the
+/// post-patch profile (§151 readback fold).
+pub(super) fn patch_profile(node: &Node, target: &str, body: &[u8]) -> Handled {
+    let patch: PeerProfilePatch = parse_body(body)?;
+    if patch.is_empty() {
+        return Err(error(ErrorCode::BadRequest, "patch sets no field"));
+    }
+    let device_type = match patch.device_type.as_deref() {
+        Some(s) => Some(
+            s.parse::<crate::store::DeviceType>()
+                .map_err(|e| error(ErrorCode::BadRequest, e))?,
+        ),
+        None => None,
+    };
+    let group = patch_owned(&patch.group);
+    let notes = patch_owned(&patch.notes);
+    let rep = node
+        .update_peer_profile(target, device_type, patch.tags, group, notes)
+        .map_err(profile_error)?;
+    Ok(json(
+        200,
+        &PeerProfileUpdated {
+            device_id: rep.device_id,
+            profile: profile_dto_of(rep.profile),
+        },
+    ))
+}
+
+pub(super) fn profile_dto_of(p: crate::store::PeerProfile) -> PeerProfileDto {
+    PeerProfileDto {
+        device_id: p.device_id,
+        device_type: p.device_type.as_str().to_string(),
+        tags: p.tags,
+        group: p.group,
+        notes: p.notes,
+        updated_ms: p.updated_ms,
+    }
+}
+
+pub(super) fn profile_error(e: CoreError) -> UiResponse {
+    match e {
+        CoreError::PeerNotFound(_) => error(ErrorCode::NotFound, e.to_string()),
+        _ => error(ErrorCode::BadRequest, e.to_string()),
+    }
+}
+
+/// `PATCH /caps` — enable/disable local feature flags; empty patch is the
+/// legacy "no capability changes specified" 400.
+pub(super) async fn patch_caps(node: &Node, body: &[u8]) -> Handled {
+    let patch: CapsUpdate = parse_body(body)?;
+    if patch.enable.is_empty() && patch.disable.is_empty() {
+        return Err(error(
+            ErrorCode::BadRequest,
+            "no capability changes specified",
+        ));
+    }
+    node.update_local_caps(&patch.enable, &patch.disable)
+        .await
+        .map_err(|e| error(ErrorCode::BadRequest, e.to_string()))?;
+    Ok(json(200, &crate::apiv1::model::local_caps(node)))
+}
+
+/// `GET /devices/{id}/caps` — one peer's capability profile; 404 mirrors the
+/// legacy resolve failure.
+pub(super) fn peer_caps_json(node: &Node, target: &str) -> Handled {
+    match crate::apiv1::model::peer_caps(node, target) {
+        Ok(c) => Ok(json(200, &c)),
+        Err(CoreError::PeerNotFound(e)) => {
+            Err(error(ErrorCode::NotFound, format!("peer not found: {e}")))
+        }
+        Err(e) => Err(error(ErrorCode::BadRequest, e.to_string())),
+    }
+}
+
+// ---- §156b: topology handlers ----
+
+/// `POST /topology/links` — attach a peer to a local display edge. Edge names
+/// parse case-insensitively (same FromStr as the legacy body path).
+pub(super) async fn post_topology_link(node: &Node, body: &[u8]) -> Handled {
+    let req: tetherly_api::TopologyLinkRequest = parse_body(body)?;
+    let edge = req
+        .edge
+        .trim()
+        .to_ascii_lowercase()
+        .parse::<tetherly_core::DisplayEdge>()
+        .map_err(|e| {
+            error(
+                ErrorCode::BadRequest,
+                format!("invalid edge '{}': {e}", req.edge),
+            )
+        })?;
+    let peer = req.peer.trim().to_string();
+    if peer.is_empty() {
+        return Err(error(ErrorCode::BadRequest, "missing 'peer' parameter"));
+    }
+    let peer_edge = req
+        .peer_edge
+        .as_deref()
+        .map(|s| {
+            s.trim()
+                .to_ascii_lowercase()
+                .parse::<tetherly_core::DisplayEdge>()
+                .map_err(|e| {
+                    error(
+                        ErrorCode::BadRequest,
+                        format!("invalid peer_edge '{s}': {e}"),
+                    )
+                })
+        })
+        .transpose()?;
+    let rep = node
+        .topology_link_neighbor(edge, &peer, peer_edge, req.offset)
+        .await
+        .map_err(core_error)?;
+    Ok(json(
+        200,
+        &tetherly_api::TopologyLinkReport {
+            edge: rep.edge.as_str().to_string(),
+            peer_id: rep.peer_id,
+            peer_edge: rep.peer_edge.as_str().to_string(),
+            offset: rep.offset,
+        },
+    ))
+}
+
+/// `POST /topology/unlinks` — detach a local display edge.
+pub(super) async fn post_topology_unlink(node: &Node, body: &[u8]) -> Handled {
+    let req: tetherly_api::TopologyUnlinkRequest = parse_body(body)?;
+    let edge = req
+        .edge
+        .trim()
+        .to_ascii_lowercase()
+        .parse::<tetherly_core::DisplayEdge>()
+        .map_err(|e| {
+            error(
+                ErrorCode::BadRequest,
+                format!("invalid edge '{}': {e}", req.edge),
+            )
+        })?;
+    let rep = node
+        .topology_unlink_neighbor(edge)
+        .await
+        .map_err(core_error)?;
+    Ok(json(
+        200,
+        &tetherly_api::TopologyUnlinkReport {
+            edge: rep.edge.as_str().to_string(),
+        },
+    ))
+}
+
+/// `POST /topology/sync` — dispatch sync requests + broadcast local state
+/// (legacy `ok`/`message`/duplicate `broadcast_count` folded).
+pub(super) async fn post_topology_sync(node: &Node) -> Handled {
+    let sync_res = node.topology_request_sync().await;
+    let bc_res = node.topology_broadcast_state().await;
+    match (sync_res, bc_res) {
+        (Ok(sent), Ok(bc)) => Ok(json(
+            200,
+            &tetherly_api::TopologySyncReport {
+                sync_requests_sent: sent as u64,
+                broadcasts_sent: bc as u64,
+            },
+        )),
+        (Err(e), _) | (_, Err(e)) => Err(core_error(e)),
+    }
+}
+
+/// `PATCH /topology/config` — sparse crossing-geometry update; every absent
+/// key keeps its current value (§4.2 sparse PATCH).
+pub(super) async fn patch_topology_config(node: &Node, body: &[u8]) -> Handled {
+    let patch: tetherly_api::TopologyConfigPatch = parse_body(body)?;
+    let rep = node
+        .topology_update_config(
+            patch.resistance_px,
+            patch.delay_ms,
+            patch.corner_lock_size_px,
+            patch.wrap_around,
+            patch.width,
+            patch.height,
+            patch.scale_factor,
+            patch.redundancy_band_px,
+            patch.slow_dwell_ms,
+            patch.fast_push_delta_px,
+            patch.entry_return_grace_ms,
+            patch.remote_speed_percent,
+            patch.display_auto,
+        )
+        .await
+        .map_err(core_error)?;
+    Ok(json(
+        200,
+        &tetherly_api::TopologyConfigReport {
+            display: crate::apiv1::model::display_rect(rep.display),
+            config: crate::apiv1::model::crossing(rep.config),
+        },
+    ))
+}
+
+/// `PATCH /topology/policy` — sparse governance-policy update; the legacy
+/// query-parameter variant is folded away (body-only, same as §4.2).
+pub(super) fn patch_topology_policy(node: &Node, body: &[u8]) -> Handled {
+    let patch: tetherly_api::TopologyPolicyPatch = parse_body(body)?;
+    let mut policy = node.topology_policy();
+    if let Some(v) = patch.enabled {
+        policy.enabled = v;
+    }
+    if let Some(v) = patch.allow_inbound_control {
+        policy.allow_inbound_control = v;
+    }
+    if let Some(v) = patch.auto_link_paired_peers {
+        policy.auto_link_paired_peers = v;
+    }
+    if let Some(v) = patch.allowed_groups {
+        policy.allowed_groups = v;
+    }
+    if let Some(v) = patch.allowed_tags {
+        policy.allowed_tags = v;
+    }
+    if let Some(types) = patch.allowed_types {
+        let mut dtypes = Vec::new();
+        for t in &types {
+            match t.parse::<crate::store::DeviceType>() {
+                Ok(dt) => dtypes.push(dt),
+                Err(e) => {
+                    return Err(error(
+                        ErrorCode::BadRequest,
+                        format!("invalid device type '{t}': {e}"),
+                    ));
+                }
+            }
+        }
+        policy.allowed_types = dtypes;
+    }
+    if patch.clear_filters == Some(true) {
+        policy.allowed_groups.clear();
+        policy.allowed_tags.clear();
+        policy.allowed_types.clear();
+    }
+    node.set_topology_policy(policy).map_err(core_error)?;
+    Ok(json(200, &crate::apiv1::model::topology_policy(node)))
+}
+
+// ---- §160: discovery / daemon lifecycle handlers ----
+
+/// `POST /system/shutdown` — schedule the daemon's own exit (Admin tier,
+/// mirroring the legacy `/api/daemon/shutdown` graceful path: the response
+/// is written first, the shutdown fires 50 ms later).
+pub(super) fn post_system_shutdown(node: &Node) -> UiResponse {
+    let n = node.clone_handle();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        n.shutdown();
+    });
+    json(
+        200,
+        &tetherly_api::DaemonShutdownReport {
+            status: "shutting_down".to_string(),
+        },
+    )
+}
+
+/// `POST /system/restart` — hot-replace the daemon binary (Admin tier; the
+/// legacy `ok: true`/`message` fields fold away, the action/pid/timestamp
+/// triple is the contract). Replacement path failures map through
+/// `core_error`-style classes: bad path → 400, in-progress → 409.
+pub(super) async fn post_system_restart(node: &Node, body: &[u8]) -> Handled {
+    let req: tetherly_api::DaemonRestartRequest = parse_body(body)?;
+    match node.restart_daemon(req.replacement_path.as_deref(), req.delay_ms) {
+        Ok(rep) => Ok(json(
+            200,
+            &tetherly_api::DaemonRestartReport {
+                action: rep.action,
+                old_pid: rep.old_pid,
+                new_pid: rep.new_pid,
+                timestamp_ms: rep.timestamp_ms,
+            },
+        )),
+        Err(e) if e.contains("not found") || e.contains("must be placed inside") => {
+            Err(error(ErrorCode::BadRequest, e))
+        }
+        Err(e) if e.contains("already in progress") => Err(error(ErrorCode::Conflict, e)),
+        Err(e) => Err(error(ErrorCode::Internal, e)),
+    }
+}
+
+// ---- §156b: routes / network handlers ----
+
+/// `POST /routes` — pin a peer to a physical socket address.
+pub(super) fn post_route(node: &Node, body: &[u8]) -> Handled {
+    let req: tetherly_api::RouteSetRequest = parse_body(body)?;
+    if req.peer.trim().is_empty() {
+        return Err(error(ErrorCode::BadRequest, "peer must be specified"));
+    }
+    if req.addr.trim().is_empty() {
+        return Err(error(ErrorCode::BadRequest, "addr must be specified"));
+    }
+    match node.add_route(&req.peer, &req.addr) {
+        Ok(rep) => Ok(json(
+            200,
+            &tetherly_api::RouteMutateReport {
+                device_id: rep.device_id,
+                addr: rep.addr,
+                action: rep.action,
+            },
+        )),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+/// `DELETE /routes?peer=` — unpin a peer's physical route; 404 mirrors the
+/// legacy resolve failure (§4.2 query style, body variant folded away).
+pub(super) fn delete_route(node: &Node, query: Option<&str>) -> Handled {
+    let params = query
+        .map(crate::uihttp::parse_query_map)
+        .unwrap_or_default();
+    let peer = params
+        .get("peer")
+        .or_else(|| params.get("device_id"))
+        .cloned()
+        .unwrap_or_default();
+    if peer.trim().is_empty() {
+        return Err(error(
+            ErrorCode::BadRequest,
+            "peer must be specified via query",
+        ));
+    }
+    match node.remove_route(&peer) {
+        Ok(rep) => Ok(json(
+            200,
+            &tetherly_api::RouteMutateReport {
+                device_id: rep.device_id,
+                addr: rep.addr,
+                action: rep.action,
+            },
+        )),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+pub(super) async fn log_tail(query: Option<&str>) -> Handled {
+    let params = query
+        .map(crate::uihttp::parse_query_map)
+        .unwrap_or_default();
+    let lines = match params.get("tail") {
+        None => 200,
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| error(ErrorCode::BadRequest, "tail must be a line count"))?,
+    };
+    let min_level = match params.get("level") {
+        None => None,
+        Some(l) => Some(crate::logging::parse_level(l).ok_or_else(|| {
+            error(
+                ErrorCode::BadRequest,
+                "level must be error|warn|info|debug|trace",
+            )
+        })?),
+    };
+    let q = crate::logging::TailQuery {
+        lines,
+        grep: params.get("grep").filter(|g| !g.is_empty()).cloned(),
+        min_level,
+    };
+    let path = crate::logging::log_path()
+        .ok_or_else(|| error(ErrorCode::Unavailable, "file logging not active"))?
+        .to_path_buf();
+    match tokio::task::spawn_blocking(move || crate::logging::tail(&path, &q)).await {
+        Ok(Ok(lines)) => Ok(json(200, &LogTail { lines })),
+        Ok(Err(e)) => Err(error(ErrorCode::Internal, format!("read log: {e}"))),
+        Err(_) => Err(error(ErrorCode::Internal, "tail task failed")),
+    }
+}
+
+pub(super) fn log_level(body: &[u8]) -> Handled {
+    let req: LogLevelRequest = parse_body(body)?;
+    if !req.reset && req.filter.is_none() {
+        return Err(error(
+            ErrorCode::BadRequest,
+            "body must set \"filter\" or \"reset\": true",
+        ));
+    }
+    let ctl = crate::logging::control()
+        .ok_or_else(|| error(ErrorCode::Unavailable, "logging control not active"))?;
+    let result = match req.filter.as_deref() {
+        Some(spec) if !req.reset => crate::logging::set_filter_with_revert(
+            ctl,
+            spec,
+            req.revert_after_secs
+                .filter(|s| *s > 0)
+                .map(std::time::Duration::from_secs),
+            crate::uihttp::node_clock_ms(),
+        ),
+        _ => ctl.reset().map(|_| ()),
+    };
+    result.map_err(|e| error(ErrorCode::BadRequest, e))?;
+    let s = crate::logging::status();
+    Ok(json(
+        200,
+        &LogLevel {
+            filter: s.filter,
+            baseline: s.baseline_filter,
+            revert_at_ms: s.revert_at_ms,
+        },
+    ))
+}

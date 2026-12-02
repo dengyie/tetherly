@@ -100,30 +100,11 @@ mod tests {
     fn claim_and_release_bodies_match_contract() {
         let claim = serde_json::json!({"tray_owner": "client"});
         let release = serde_json::json!({"tray_owner": "daemon"});
-        let parsed: tetherly_contract_shim::SettingsPatch =
+        let parsed: tetherly_api::SettingsPatch =
             serde_json::from_value(claim).expect("claim parses");
-        assert_eq!(parsed.tray_owner.map(|o| o as i32), Some(1));
-        let parsed: tetherly_contract_shim::SettingsPatch =
+        assert_eq!(parsed.tray_owner, Some(tetherly_api::TrayOwner::Client));
+        let parsed: tetherly_api::SettingsPatch =
             serde_json::from_value(release).expect("release parses");
-        assert_eq!(parsed.tray_owner.map(|o| o as i32), Some(0));
-    }
-
-    /// Minimal mirror of the wire contract (kept local so the shell crate
-    /// does not depend on daemon internals; drift is caught by the real
-    /// daemon's deny_unknown_fields parse in integration). Only the fields
-    /// the shim needs; the rest parse via serde defaults.
-    mod tetherly_contract_shim {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct SettingsPatch {
-            #[serde(default)]
-            pub tray_owner: Option<TrayOwner>,
-        }
-        #[derive(serde::Deserialize, Clone, Copy, PartialEq)]
-        #[serde(rename_all = "lowercase")]
-        pub enum TrayOwner {
-            Daemon = 0,
-            Client = 1,
-        }
+        assert_eq!(parsed.tray_owner, Some(tetherly_api::TrayOwner::Daemon));
     }
 }

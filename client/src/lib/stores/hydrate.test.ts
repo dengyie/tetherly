@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { hydrateSections, sectionOf, type SectionApi } from "./hydrate";
+import { hydrateCoreSnapshot, hydrateSections, normalizeRestInput, sectionOf, type CoreSnapshotApi, type SectionApi } from "./hydrate";
 import type { ServerEvent } from "../transport/transport";
 
 const layout = { display: { width: 1, height: 1, scale_factor: 1 }, edges: [], config: {}, policy: {} };
@@ -70,5 +70,45 @@ describe("sectionOf", () => {
     expect(sectionOf("input.changed")).toBeNull();
     expect(sectionOf("snapshot")).toBeNull();
     expect(sectionOf("device.updated")).toBeNull();
+  });
+});
+
+describe("hydrateCoreSnapshot", () => {
+  const sys = { device_id: "tdev_self", name: "win", platform: "windows", version: "0.4.6", api: 1, pid: 1, uptime_secs: 5, ports: { control: 45717, file: 45718, input: 45719, screen: 45720, ui: 45716 }, peers: { live: 1, trusted: 1 }, caps: [], features: [], lan_only: false };
+  const pairing = { pin_active: true, pin_expires_in_secs: 90 };
+
+  it("normalizes REST InputStatus + InputTunnelStatus and emits synthetic snapshot", async () => {
+    const events: ServerEvent[] = [];
+    const coreApi: CoreSnapshotApi = {
+      system: async () => sys,
+      devices: async () => [],
+      pairing: async () => pairing,
+      input: async () => ({ channel_open: true, seat: "remote", active_peer: "tdev_mac", applied: 1, dropped: 0, rx_buttons: 0, rx_wheel: 0, rx_keys: 0, tx_buttons: 0 }),
+      inputTunnel: async () => ({ active: true, session: { session_id: "s1", peer_id: "tdev_mac", role: "target", requested_edge: "bottom", capture_width: 1920, capture_height: 1080, started_at_ms: 1, last_activity_ms: 1 }, policy: { enabled: true, allow_outbound: true, allow_inbound: true, allow_keyboard: true, allow_mouse: true, require_trusted: true, release_hotkey: "Ctrl+Alt+Esc", edge_threshold_px: 2, release_delay_ms: 200, inactivity_timeout_secs: 600, max_capture_rate_hz: 120, allowed_groups: [], allowed_tags: [], allowed_types: [] }, accessibility_trusted: true, capture_active: false, timestamp_ms: 1 }),
+    } as unknown as CoreSnapshotApi;
+
+    const ok = await hydrateCoreSnapshot(coreApi, () => false, (e) => events.push(e), 99);
+    expect(ok).toBe(true);
+    expect(events).toHaveLength(1);
+    expect(events[0].type).toBe("snapshot");
+    expect((events[0].data as { input: { cursor_here: boolean; role: string; peer: string } }).input).toMatchObject({
+      cursor_here: true,
+      role: "target",
+      peer: "tdev_mac",
+    });
+  });
+
+  it("drops core hydration when stale (real SSE snapshot landed first)", async () => {
+    const events: ServerEvent[] = [];
+    const coreApi: CoreSnapshotApi = {
+      system: async () => sys,
+      devices: async () => [],
+      pairing: async () => pairing,
+      input: async () => ({ seat: "local", channel_open: false, peer: null, role: null, cursor_here: true }),
+    };
+    const ok = await hydrateCoreSnapshot(coreApi, () => true, (e) => events.push(e), 0);
+    expect(ok).toBe(false);
+    expect(events).toHaveLength(0);
+    expect(normalizeRestInput({ seat: "remote", channel_open: true, active_peer: "p1" }, null).cursor_here).toBe(false);
   });
 });

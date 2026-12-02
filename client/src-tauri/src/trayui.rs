@@ -20,12 +20,15 @@ use tauri_plugin_autostart::ManagerExt as _;
 
 use crate::tray::{TrayFold, TrayState};
 
+pub const MENU_RECLAIM: &str = "reclaim-input";
 pub const MENU_TOGGLE: &str = "toggle-share";
 pub const MENU_OPEN: &str = "open-main";
 pub const MENU_AUTOSTART: &str = "toggle-autostart";
 pub const MENU_QUIT: &str = "quit";
 /// Payload channel the tray uses to tell the app "user clicked pause/resume".
 pub const TOGGLE_REQUEST: &str = "tetherly://toggle-share";
+/// Payload channel the tray uses to tell the app "user clicked reclaim keyboard/mouse".
+pub const RECLAIM_REQUEST: &str = "tetherly://reclaim-input";
 
 /// Everything the tray needs to re-render on a state change.
 pub struct TrayUi<R: Runtime> {
@@ -35,6 +38,7 @@ pub struct TrayUi<R: Runtime> {
     icon_offline: tauri::image::Image<'static>,
     icon: TrayIcon<R>,
     status_item: MenuItem<R>,
+    reclaim_item: MenuItem<R>,
     toggle_item: MenuItem<R>,
     fold: Mutex<TrayFold>,
 }
@@ -44,6 +48,7 @@ impl<R: Runtime> TrayUi<R> {
     /// until the first snapshot lands.
     pub fn build(app: &AppHandle<R>) -> tauri::Result<Self> {
         let status = MenuItem::with_id(app, "status", "daemon 未连接", false, None::<&str>)?;
+        let reclaim = MenuItem::with_id(app, MENU_RECLAIM, "收回键鼠", false, None::<&str>)?;
         let toggle = MenuItem::with_id(app, MENU_TOGGLE, "暂停共享", true, None::<&str>)?;
         let open = MenuItem::with_id(app, MENU_OPEN, "打开主窗口", true, None::<&str>)?;
         // 自启 (§6.3): label reflects the REAL OS state, refreshed on build.
@@ -65,6 +70,7 @@ impl<R: Runtime> TrayUi<R> {
             &[
                 &status,
                 &PredefinedMenuItem::separator(app)?,
+                &reclaim,
                 &toggle,
                 &open,
                 &autostart,
@@ -79,7 +85,9 @@ impl<R: Runtime> TrayUi<R> {
             .show_menu_on_left_click(false)
             .tooltip(TrayState::Offline.tooltip(None))
             .on_menu_event(|app, event| {
-                if event.id() == MENU_TOGGLE {
+                if event.id() == MENU_RECLAIM {
+                    let _ = app.emit(RECLAIM_REQUEST, ());
+                } else if event.id() == MENU_TOGGLE {
                     let _ = app.emit(TOGGLE_REQUEST, ());
                 } else if event.id() == MENU_OPEN {
                     show_main_window(app);
@@ -115,6 +123,7 @@ impl<R: Runtime> TrayUi<R> {
             icon_offline: icon_for(app, TrayState::Offline)?,
             icon,
             status_item: status,
+            reclaim_item: reclaim,
             toggle_item: toggle,
             fold: Mutex::new(TrayFold::default()),
         })
@@ -170,6 +179,7 @@ impl<R: Runtime> TrayUi<R> {
         };
         let _ = self.toggle_item.set_text(toggle_text);
         let _ = self.toggle_item.set_enabled(state != TrayState::Offline);
+        let _ = self.reclaim_item.set_enabled(state != TrayState::Offline);
     }
 }
 

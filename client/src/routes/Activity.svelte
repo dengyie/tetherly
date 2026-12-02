@@ -1,11 +1,118 @@
 <script lang="ts">
-  import type { Activity } from "../lib/api/gen/api";
-  import { whenMs } from "../lib/fmt";
+  import type { Activity, ClipContent, ClipHistory, ClipStatus, Device, HandoffInbox, MessageHistory, NotifyCandidates } from "../lib/api/gen/api";
+  import type { Api } from "../lib/api/client";
+  import { bytes, whenMs } from "../lib/fmt";
+  import { pushToast, withToast } from "../lib/ui/toast";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
+  import Tabs from "../lib/ui/Tabs.svelte";
 
-  let { data }: { data: Activity | null } = $props();
+  let {
+    data,
+    devices = [],
+    api = null,
+    domainTick = 0,
+  }: {
+    data: Activity | null;
+    devices?: Device[];
+    api?: Api | null;
+    domainTick?: number;
+  } = $props();
+
+  let tab = $state("all");
+  const onlinePeers = $derived(devices.filter((d) => d.trusted && !d.blocked && d.online));
+
+  let clipStatus = $state<ClipStatus | null>(null);
+  let clipContent = $state<ClipContent | null>(null);
+  let clipHistory = $state<ClipHistory | null>(null);
+  let msgHistory = $state<MessageHistory | null>(null);
+  let handoffInbox = $state<HandoffInbox | null>(null);
+  let notifyCandidates = $state<NotifyCandidates | null>(null);
+
+  let clipText = $state("");
+  let targetPeer = $state("");
+  let msgText = $state("");
+  let handoffUrl = $state("");
+  let handoffTitle = $state("");
+  let busy = $state(false);
+
+  $effect(() => {
+    if (!targetPeer && onlinePeers.length > 0) targetPeer = onlinePeers[0].id;
+  });
+
+  async function refreshSecondary() {
+    if (!api || tab === "all") return;
+    if (tab === "clipboard") {
+      const [cs, cc, ch] = await Promise.all([
+        api.clipStatus().catch(() => null),
+        api.clip().catch(() => null),
+        api.clipHistory().catch(() => null),
+      ]);
+      if (cs) clipStatus = cs;
+      if (cc) clipContent = cc;
+      if (ch) clipHistory = ch;
+    } else if (tab === "comms") {
+      const [mh, hi] = await Promise.all([api.messages().catch(() => null), api.handoffInbox().catch(() => null)]);
+      if (mh) msgHistory = mh;
+      if (hi) handoffInbox = hi;
+    } else if (tab === "notify") {
+      const nc = await api.notifyCandidates().catch(() => null);
+      if (nc) notifyCandidates = nc;
+    }
+  }
+
+  $effect(() => {
+    void tab;
+    void domainTick;
+    void refreshSecondary();
+  });
+
+  async function syncClip(customText?: string) {
+    if (!api) return;
+    busy = true;
+    await withToast(async () => {
+      await api.syncClip({ text: customText || undefined, peer: targetPeer || undefined });
+      if (customText) clipText = "";
+      await refreshSecondary();
+    }, "剪贴板同步已发送");
+    busy = false;
+  }
+
+  async function sendMsg() {
+    if (!api || !msgText.trim()) return;
+    busy = true;
+    await withToast(async () => {
+      await api.sendMessage({ text: msgText.trim(), peer: targetPeer || undefined });
+      msgText = "";
+      await refreshSecondary();
+    }, "消息已发送");
+    busy = false;
+  }
+
+  async function sendHandoff() {
+    if (!api || !handoffUrl.trim()) return;
+    busy = true;
+    await withToast(async () => {
+      await api.sendHandoff({ url: handoffUrl.trim(), title: handoffTitle.trim() || undefined, peer: targetPeer || undefined });
+      handoffUrl = "";
+      handoffTitle = "";
+      await refreshSecondary();
+    }, "接力链接已投递");
+    busy = false;
+  }
+
+  async function copyOtp() {
+    if (!api) return;
+    busy = true;
+    await withToast(() => api.copyLatestOtp(), "已复制最新验证码");
+    busy = false;
+  }
+
+  function copyLocalText(text: string) {
+    if (typeof navigator === "undefined" || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(text).then(() => pushToast("已复制到剪贴板", "success"));
+  }
 
   const statusLabel: Record<string, string> = {
     pending: "待处理",
@@ -15,94 +122,257 @@
   };
   const statusTone: Record<string, string> = { pending: "badge-warn", opened: "badge-ok", rejected: "badge-err" };
 
-  const empty = $derived(
-    !data ||
-      (data.candidates.length === 0 && data.replies.length === 0 && data.messages.length === 0 && data.handoffs.length === 0),
-  );
+  const tabs = $derived([
+    { id: "all", label: "全部动态", icon: "activity" },
+    { id: "clipboard", label: "剪贴板同步", icon: "clipboard" },
+    { id: "comms", label: "消息与接力", icon: "message", badge: (data?.messages.length ?? 0) + (data?.handoffs.length ?? 0) || undefined },
+    { id: "notify", label: "通知与验证码", icon: "bell", badge: data?.candidates.length || undefined },
+  ]);
 </script>
 
-<PageHeader subtitle="设备间的通知、消息和投递" />
+<PageHeader subtitle="跨设备剪贴板、直连消息、接力投递与通知中心" />
 
-<div class="grid gap-x-4 lg:grid-cols-2">
-  <div>
-    <div class="list-title">通知候选 <span class="acts dim">{data?.candidates.length ?? 0}</span></div>
-    <div class="list">
-      {#if (data?.candidates.length ?? 0) === 0}
-        <EmptyState compact icon="bell" title="暂无通知候选" />
-      {:else}
-        {#each data?.candidates ?? [] as c (c.id)}
-          <div class="row hov">
-            <span class="ic"><Icon name="bell" size={15} /></span>
-            <div class="main">
-              <div class="flex items-center gap-2">
-                <span class="name">{c.app_name || c.app_id}</span>
-                {#if c.has_otp}<span class="badge badge-accent"><Icon name="key" size={10} />含验证码</span>{/if}
+<Tabs
+  bind:activeId={tab}
+  {tabs}
+  ariaLabel="动态分类"
+/>
+
+{#if tab === "all"}
+  <div class="grid gap-x-4 lg:grid-cols-2">
+    <div>
+      <div class="list-title">通知候选 <span class="acts dim">{data?.candidates.length ?? 0}</span></div>
+      <div class="list">
+        {#if (data?.candidates.length ?? 0) === 0}
+          <EmptyState compact icon="bell" title="暂无通知候选" />
+        {:else}
+          {#each data?.candidates ?? [] as c (c.id)}
+            <div class="row hov">
+              <span class="ic"><Icon name="bell" size={15} /></span>
+              <div class="main">
+                <div class="flex items-center gap-2">
+                  <span class="name">{c.app_name || c.app_id}</span>
+                  {#if c.has_otp}<span class="badge badge-accent"><Icon name="key" size={10} />含验证码</span>{/if}
+                </div>
+                <div class="text-[12.5px]">{c.title}</div>
+                <div class="sub">来自 {c.source} · {whenMs(c.expires_ms)} 过期</div>
               </div>
-              <div class="text-[12.5px]">{c.title}</div>
-              <div class="sub">来自 {c.source} · {whenMs(c.expires_ms)} 过期</div>
             </div>
-          </div>
-        {/each}
-      {/if}
+          {/each}
+        {/if}
+      </div>
+    </div>
+
+    <div>
+      <div class="list-title">待取回复 <span class="acts dim">{data?.replies.length ?? 0}</span></div>
+      <div class="list">
+        {#if (data?.replies.length ?? 0) === 0}
+          <EmptyState compact icon="message" title="没有等待取回的快速回复" />
+        {:else}
+          {#each data?.replies ?? [] as r (r.id)}
+            <div class="row hov">
+              <span class="ic"><Icon name="message" size={15} /></span>
+              <div class="main"><div class="name">{r.app_id}</div><div class="sub">来自 {r.source}</div></div>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
+
+    <div>
+      <div class="list-title">直连消息 <span class="acts dim">{data?.messages.length ?? 0}</span></div>
+      <div class="list">
+        {#if (data?.messages.length ?? 0) === 0}
+          <EmptyState compact icon="send" title="暂无消息记录" />
+        {:else}
+          {#each data?.messages ?? [] as m (m.id)}
+            <div class="row hov">
+              <span class="badge shrink-0">{m.direction === "inbound" ? "收" : "发"}</span>
+              <div class="main">
+                <div class="break-words text-[12.5px]">{m.text}</div>
+                <div class="sub">{m.peer} · {whenMs(m.timestamp_ms)}</div>
+              </div>
+              {#if !m.read}<span class="dot" data-state="connecting" title="未读"></span>{/if}
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
+
+    <div>
+      <div class="list-title">资源投递 <span class="acts dim">{data?.handoffs.length ?? 0}</span></div>
+      <div class="list">
+        {#if (data?.handoffs.length ?? 0) === 0}
+          <EmptyState compact icon="external-link" title="暂无来自其他设备的链接投递" />
+        {:else}
+          {#each data?.handoffs ?? [] as h (h.id)}
+            <div class="row hov">
+              <span class="ic"><Icon name="external-link" size={15} /></span>
+              <div class="main">
+                <div class="name truncate">{h.title || h.url}</div>
+                <div class="sub">{h.sender_alias || h.sender_id} · {whenMs(h.received_ms)}</div>
+              </div>
+              <span class="badge {statusTone[h.status] ?? ''}">{statusLabel[h.status] ?? h.status}</span>
+            </div>
+          {/each}
+        {/if}
+      </div>
     </div>
   </div>
-
-  <div>
-    <div class="list-title">待取回复 <span class="acts dim">{data?.replies.length ?? 0}</span></div>
-    <div class="list">
-      {#if (data?.replies.length ?? 0) === 0}
-        <EmptyState compact icon="message" title="没有等待取回的快速回复" />
-      {:else}
-        {#each data?.replies ?? [] as r (r.id)}
-          <div class="row hov">
-            <span class="ic"><Icon name="message" size={15} /></span>
-            <div class="main"><div class="name">{r.app_id}</div><div class="sub">来自 {r.source}</div></div>
-          </div>
+{:else if tab === "clipboard"}
+  <div class="list-title">
+    剪贴板同步
+    {#if clipStatus}
+      <span class="acts dim">入站 {clipStatus.inbound_count} · 出站 {clipStatus.outbound_count} · {bytes(clipStatus.bytes)}</span>
+    {/if}
+  </div>
+  <div class="list">
+    <form class="row flex-wrap gap-2" onsubmit={(e) => { e.preventDefault(); void syncClip(clipText.trim()); }}>
+      <select class="field" bind:value={targetPeer} aria-label="目标设备">
+        <option value="">自动选择对端</option>
+        {#each onlinePeers as d (d.id)}
+          <option value={d.id}>{d.alias || d.name}</option>
         {/each}
-      {/if}
-    </div>
+      </select>
+      <input class="input flex-1 min-w-[200px]" bind:value={clipText} placeholder="输入自定义文本推送到对端，或留空同步系统剪贴板" />
+      <button type="submit" class="btn btn-sm btn-primary" disabled={!api || busy}><Icon name="clipboard" size={12} />推送同步</button>
+    </form>
   </div>
 
-  <div>
-    <div class="list-title">直连消息 <span class="acts dim">{data?.messages.length ?? 0}</span></div>
-    <div class="list">
-      {#if (data?.messages.length ?? 0) === 0}
-        <EmptyState compact icon="send" title="暂无消息记录" />
-      {:else}
-        {#each data?.messages ?? [] as m (m.id)}
-          <div class="row hov">
+  {#if clipContent?.has_text && clipContent.text}
+    <div class="list-title">
+      当前剪贴板文本
+      <span class="acts"><button type="button" class="btn btn-sm" onclick={() => copyLocalText(clipContent!.text!)}>复制当前内容</button></span>
+    </div>
+    <div class="list pad"><pre class="m-0 whitespace-pre-wrap break-words text-xs text-[var(--fg-2)]">{clipContent.text}</pre></div>
+  {/if}
+
+  <div class="list-title">历史记录 <span class="acts dim">{clipHistory?.total ?? 0}</span></div>
+  <div class="list">
+    {#if !clipHistory || clipHistory.entries.length === 0}
+      <EmptyState compact icon="clipboard" title="暂无剪贴板历史" />
+    {:else}
+      {#each clipHistory.entries as entry (entry.seq)}
+        <div class="row hov">
+          <span class="badge shrink-0">{entry.direction === "inbound" ? "收" : "发"}</span>
+          <div class="main">
+            <div class="break-words text-[12.5px]">{entry.source || "系统剪贴板"}</div>
+            <div class="sub mono">{bytes(entry.bytes)} · #{entry.hash.slice(0, 12)} · {whenMs(entry.timestamp_ms)}</div>
+          </div>
+          <button type="button" class="btn btn-sm" onclick={() => copyLocalText(entry.hash)}>复制摘要</button>
+        </div>
+      {/each}
+    {/if}
+  </div>
+{:else if tab === "comms"}
+  <div class="grid gap-4 lg:grid-cols-2">
+    <div>
+      <div class="list-title">发送直连消息</div>
+      <div class="list">
+        <form class="row flex-wrap gap-2" onsubmit={(e) => { e.preventDefault(); void sendMsg(); }}>
+          <select class="field" bind:value={targetPeer} aria-label="消息目标设备">
+            <option value="">默认在线设备</option>
+            {#each onlinePeers as d (d.id)}
+              <option value={d.id}>{d.alias || d.name}</option>
+            {/each}
+          </select>
+          <input class="input flex-1 min-w-[160px]" bind:value={msgText} placeholder="输入要发送的消息文本…" />
+          <button type="submit" class="btn btn-sm btn-primary" disabled={!api || busy || !msgText.trim()}>发送</button>
+        </form>
+      </div>
+      <div class="list-title">消息记录 <span class="acts dim">{msgHistory?.total ?? data?.messages.length ?? 0}</span></div>
+      <div class="list">
+        {#each msgHistory?.messages ?? data?.messages ?? [] as m (m.id)}
+          <div class="row compact hov">
             <span class="badge shrink-0">{m.direction === "inbound" ? "收" : "发"}</span>
             <div class="main">
               <div class="break-words text-[12.5px]">{m.text}</div>
               <div class="sub">{m.peer} · {whenMs(m.timestamp_ms)}</div>
             </div>
-            {#if !m.read}<span class="dot" data-state="connecting" title="未读"></span>{/if}
           </div>
+        {:else}
+          <EmptyState compact icon="message" title="暂无消息" />
         {/each}
-      {/if}
+      </div>
     </div>
-  </div>
 
-  <div>
-    <div class="list-title">资源投递 <span class="acts dim">{data?.handoffs.length ?? 0}</span></div>
-    <div class="list">
-      {#if (data?.handoffs.length ?? 0) === 0}
-        <EmptyState compact icon="external-link" title="暂无来自其他设备的链接投递" />
-      {:else}
-        {#each data?.handoffs ?? [] as h (h.id)}
-          <div class="row hov">
-            <span class="ic"><Icon name="external-link" size={15} /></span>
-            <div class="main">
-              <div class="name truncate">{h.title || h.url}</div>
-              <div class="sub">{h.sender_alias || h.sender_id} · {whenMs(h.received_ms)}</div>
+    <div>
+      <div class="list-title">发送 URL / 接力任务</div>
+      <div class="list">
+        <form class="row flex-wrap gap-2" onsubmit={(e) => { e.preventDefault(); void sendHandoff(); }}>
+          <input class="input flex-1 min-w-[180px]" bind:value={handoffUrl} placeholder="https://..." />
+          <input class="input w-36" bind:value={handoffTitle} placeholder="标题（可选）" />
+          <button type="submit" class="btn btn-sm btn-primary" disabled={!api || busy || !handoffUrl.trim()}>投递</button>
+        </form>
+      </div>
+      <div class="list-title">接力收件箱 <span class="acts dim">{handoffInbox?.count ?? data?.handoffs.length ?? 0}</span></div>
+      <div class="list">
+        {#if handoffInbox}
+          {#each handoffInbox.entries as h (h.id)}
+            <div class="row hov flex-wrap">
+              <div class="main">
+                <div class="name truncate">{h.title || h.url}</div>
+                <div class="sub">{h.from_alias || h.from_peer} · {whenMs(h.received_at_ms)}</div>
+              </div>
+              {#if api}
+                <div class="acts">
+                  <button type="button" class="btn btn-sm btn-primary" onclick={() => void withToast(() => api!.openHandoff({ id: h.id })).then(refreshSecondary)}>打开</button>
+                  <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.dismissHandoff({ id: h.id })).then(refreshSecondary)}>忽略</button>
+                </div>
+              {/if}
             </div>
-            <span class="badge {statusTone[h.status] ?? ''}">{statusLabel[h.status] ?? h.status}</span>
-          </div>
-        {/each}
-      {/if}
+          {:else}
+            <EmptyState compact icon="external-link" title="暂无接力记录" />
+          {/each}
+        {:else}
+          {#each data?.handoffs ?? [] as h (h.id)}
+            <div class="row hov flex-wrap">
+              <div class="main">
+                <div class="name truncate">{h.title || h.url}</div>
+                <div class="sub">{h.sender_alias || h.sender_id} · {whenMs(h.received_ms)}</div>
+              </div>
+              {#if api && h.status === "pending"}
+                <div class="acts">
+                  <button type="button" class="btn btn-sm btn-primary" onclick={() => void withToast(() => api!.openHandoff({ id: h.id })).then(refreshSecondary)}>打开</button>
+                  <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.dismissHandoff({ id: h.id })).then(refreshSecondary)}>忽略</button>
+                </div>
+              {/if}
+            </div>
+          {:else}
+            <EmptyState compact icon="external-link" title="暂无接力记录" />
+          {/each}
+        {/if}
+      </div>
     </div>
   </div>
-</div>
-{#if empty}
-  <p class="dim m-0 text-center text-[11.5px]">设备间的通知、消息和投递都会出现在这里。</p>
+{:else if tab === "notify"}
+  <div class="list-title">
+    通知与验证码候选
+    {#if api}
+      <span class="acts"><button type="button" class="btn btn-sm btn-primary" disabled={busy} onclick={() => void copyOtp()}><Icon name="key" size={12} />一键复制最新验证码</button></span>
+    {/if}
+  </div>
+  <div class="list">
+    {#each notifyCandidates?.candidates ?? data?.candidates ?? [] as c (c.id)}
+      <div class="row hov">
+        <span class="ic"><Icon name="bell" size={15} /></span>
+        <div class="main">
+          <div class="flex items-center gap-2">
+            <span class="name">{c.app_name || c.app_id}</span>
+            {#if c.has_otp}<span class="badge badge-accent"><Icon name="key" size={10} />含验证码</span>{/if}
+          </div>
+          <div class="text-[12.5px]">{c.title}</div>
+          <div class="sub">来自 {c.source} · {whenMs(c.expires_ms)} 过期</div>
+        </div>
+        {#if api}
+          <div class="acts">
+            <button type="button" class="btn btn-sm" onclick={() => void withToast(() => api!.copyNotify({ id: c.id }), "已复制")}>复制</button>
+            <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.dismissNotify({ id: c.id })).then(refreshSecondary)}>忽略</button>
+          </div>
+        {/if}
+      </div>
+    {:else}
+      <EmptyState compact icon="bell" title="暂无通知候选" />
+    {/each}
+  </div>
 {/if}

@@ -88,16 +88,16 @@
     }}
   >
     <div
-      class="w-full max-w-lg mx-4 rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden"
+      class="w-full max-w-lg mx-4 rounded-2xl border border-[var(--line)] bg-[var(--card)] shadow-2xl overflow-hidden text-[var(--fg)]"
     >
-      <div class="flex items-center gap-2.5 px-4 py-3 border-b border-zinc-100 dark:border-zinc-800">
-        <Icon name="search" size={16} class="text-zinc-400" />
+      <div class="flex items-center gap-2.5 px-4 py-3 border-b border-[var(--line-2)]">
+        <Icon name="search" size={16} class="text-[var(--muted)]" />
         <input
           bind:this={input}
           bind:value={query}
           oninput={() => (active = 0)}
           type="text"
-          class="w-full bg-transparent border-none text-sm text-zinc-800 dark:text-zinc-200 placeholder-zinc-400 focus:outline-none"
+          class="w-full bg-transparent border-none text-sm text-[var(--fg)] placeholder:text-[var(--muted)] focus:outline-none"
           {placeholder}
           aria-label={placeholder}
         />
@@ -116,8 +116,8 @@
               role="option"
               aria-selected={idx === active}
               class="w-full flex items-center gap-3 px-2.5 py-2 rounded-lg text-left text-sm transition-colors cursor-pointer {idx === active
-                ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100'
-                : 'text-zinc-700 dark:text-zinc-300'}"
+                ? 'bg-[var(--pill)] text-[var(--fg)]'
+                : 'text-[var(--fg-2)]'}"
               onmouseenter={() => (active = idx)}
               onclick={() => select(item)}
             >

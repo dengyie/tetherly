@@ -24,7 +24,9 @@ export function applyEvent(state: DevicesState, ev: ServerEvent): DevicesState {
     case "snapshot":
       return applySnapshot(state, ev.data as Snapshot);
     case "device.updated": {
-      const d = ev.data as Device;
+      const payload = ev.data as Device | { device?: Device };
+      const d = (payload && "device" in payload && payload.device ? payload.device : payload) as Device;
+      if (!d?.id) return state;
       const byId = new Map(state.byId);
       byId.set(d.id, d);
       return { ...state, byId };

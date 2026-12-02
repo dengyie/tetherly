@@ -1,26 +1,87 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import type { Api } from "../lib/api/client";
-  import type { Diagnostics, LogTail } from "../lib/api/gen/api";
-  import { withToast } from "../lib/ui/toast";
+  import type { SseEventRecord } from "../App.svelte";
+  import type { Api, SysTelemetry } from "../lib/api/client";
+  import type { AuditTrail, Diagnostics, InputTrace, LogTail, TrafficTelemetry } from "../lib/api/gen/api";
+  import type { DevicesState } from "../lib/stores/devices";
+  import type { InputState } from "../lib/stores/input";
+  import { bytes, uptime, whenMs } from "../lib/fmt";
+  import { pushToast, withToast } from "../lib/ui/toast";
   import Icon from "../lib/ui/Icon.svelte";
+  import LiveTailLogConsole, { type LogEntry } from "../lib/ui/LiveTailLogConsole.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
+  import Tabs from "../lib/ui/Tabs.svelte";
 
-  let { api }: { api: Api } = $props();
+  let {
+    api,
+    sseEvents = [],
+    devices,
+    input,
+  }: {
+    api: Api;
+    sseEvents?: SseEventRecord[];
+    devices?: DevicesState;
+    input?: InputState;
+  } = $props();
 
-  let diag: Diagnostics | null = $state(null);
-  let logs: LogTail | null = $state(null);
+  let tab = $state("logs");
+  let diag = $state<Diagnostics | null>(null);
+  let logs = $state<LogTail | null>(null);
+  let inputTrace = $state<InputTrace | null>(null);
+  let sysTel = $state<SysTelemetry | null>(null);
+  let traffic = $state<TrafficTelemetry | null>(null);
+  let audit = $state<AuditTrail | null>(null);
   let filterInput = $state("");
+  let sseTopicFilter = $state("");
+  let liveTail = $state(true);
   let busy = $state(false);
+
+  function parseTracingLine(raw: string): LogEntry {
+    const upper = raw.toUpperCase();
+    const level: LogEntry["level"] = upper.includes(" ERROR ") || upper.startsWith("ERROR")
+      ? "error"
+      : upper.includes(" WARN ") || upper.startsWith("WARN")
+        ? "warn"
+        : upper.includes(" DEBUG ")
+          ? "debug"
+          : "info";
+    const m = /^(\S+)\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+([^:]+):\s*(.*)$/i.exec(raw);
+    if (m) return { ts: m[1], level, source: m[3].trim(), message: m[4] };
+    return { level, message: raw };
+  }
+
+  const parsedLogLines = $derived((logs?.lines ?? []).map(parseTracingLine));
+  const filteredSse = $derived.by(() => {
+    const q = sseTopicFilter.trim().toLowerCase();
+    return q ? sseEvents.filter((e) => e.type.toLowerCase().includes(q) || e.summary.toLowerCase().includes(q)) : sseEvents;
+  });
 
   async function refresh() {
     busy = true;
     await withToast(async () => {
-      [diag, logs] = await Promise.all([api.diagnostics(), api.logs(200)]);
+      [diag, logs] = await Promise.all([api.diagnostics(), api.logs(300)]);
+      if (tab === "input") {
+        inputTrace = await api.inputTrace().catch(() => null);
+      } else if (tab === "telemetry") {
+        const [st, tr, au] = await Promise.all([
+          api.sysTelemetry().catch(() => null),
+          api.trafficMetrics().catch(() => null),
+          api.audit(100).catch(() => null),
+        ]);
+        if (st) sysTel = st;
+        if (tr) traffic = tr;
+        if (au) audit = au;
+      }
     });
     busy = false;
   }
+
+  $effect(() => {
+    void tab;
+    void refresh();
+  });
+
   async function applyFilter() {
     busy = true;
     const ok = await withToast(() => api.setLogLevel({ filter: filterInput }), "日志级别已应用");
@@ -36,58 +97,139 @@
       await refresh();
     }
   }
+  function copyBundle() {
+    if (typeof navigator === "undefined" || !navigator.clipboard) return;
+    const payload = JSON.stringify({
+      diagnostics: diag,
+      system: sysTel,
+      traffic,
+      input: input?.input ?? null,
+      peers: devices ? [...devices.byId.values()].map((d) => ({ id: d.id, name: d.name, online: d.online, rtt_ms: d.rtt_ms, caps: d.caps })) : [],
+      recent_sse: sseEvents.slice(0, 40),
+    }, null, 2);
+    void navigator.clipboard.writeText(payload).then(() => pushToast("已复制诊断报告 JSON", "success"));
+  }
+
   onMount(() => {
     void refresh();
   });
 </script>
 
-<PageHeader subtitle="事件流、旧路由迁移监控与日志">
+<PageHeader subtitle="实时日志追踪、键鼠引擎轨迹、SSE 事件流与系统遥测">
+  <button type="button" class="btn btn-sm" onclick={copyBundle}><Icon name="copy" size={12} />复制诊断包</button>
   <button type="button" class="icon" aria-label="刷新" title="刷新" disabled={busy} onclick={refresh}><Icon name="refresh" size={14} class={busy ? "animate-spin" : ""} /></button>
 </PageHeader>
 
-<div class="grid gap-x-4 lg:grid-cols-2">
-  <div>
-    <div class="list-title">事件流</div>
-    <div class="list">
-      {#if diag}
-        <div class="row compact"><div class="main name">当前 seq</div><span class="val mono">{diag.event_seq}</span></div>
-        <div class="row compact"><div class="main name">旧路由命中 <span class="dim font-normal">迁移监控</span></div><span class="val mono">{diag.legacy_routes.length}</span></div>
-        {#if diag.legacy_routes.length > 0}
-          <div class="row-group border-t border-[var(--line-2)]">
-            <table class="w-full border-collapse text-[11.5px]">
-              <thead><tr class="dim text-left"><th class="px-3.5 py-1.5 font-medium">方法</th><th class="py-1.5 pr-2 font-medium">路由</th><th class="py-1.5 pr-2 font-medium">调用方</th><th class="py-1.5 pr-3 font-medium">次数</th></tr></thead>
-              <tbody>
-                {#each diag.legacy_routes as h}
-                  <tr class="border-t border-[var(--line-2)]"><td class="mono px-3.5 py-1.5">{h.method}</td><td class="mono py-1.5 pr-2">{h.route}</td><td class="py-1.5 pr-2">{h.caller}</td><td class="mono py-1.5 pr-3">{h.count}</td></tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
+<Tabs
+  bind:activeId={tab}
+  tabs={[
+    { id: "logs", label: "实时日志", icon: "terminal", badge: logs?.lines.length || undefined },
+    { id: "input", label: "键鼠追踪", icon: "cursor" },
+    { id: "sse", label: "实时事件流", icon: "bolt", badge: sseEvents.length || undefined },
+    { id: "telemetry", label: "审计与系统遥测", icon: "chart-bar" },
+  ]}
+  ariaLabel="诊断视图"
+/>
+
+{#if tab === "logs"}
+  <div class="grid gap-x-4 lg:grid-cols-2">
+    <div>
+      <div class="list-title">事件流</div>
+      <div class="list">
+        {#if diag}
+          <div class="row compact"><div class="main name">当前 seq</div><span class="val mono">{diag.event_seq}</span></div>
+          <div class="row compact"><div class="main name">旧路由命中 <span class="dim font-normal">迁移监控</span></div><span class="val mono">{diag.legacy_routes.length}</span></div>
+        {:else}
+          <div class="empty">{busy ? "加载中…" : "等待数据…"}</div>
         {/if}
+      </div>
+    </div>
+    <div>
+      <div class="list-title">日志级别</div>
+      <div class="list">
+        <form class="row flex-wrap" onsubmit={(e) => { e.preventDefault(); void applyFilter(); }}>
+          <input class="input mono min-w-0 flex-1" placeholder="例如 info,tetherly_node=debug" bind:value={filterInput} aria-label="日志过滤器" />
+          <button type="submit" class="btn btn-sm btn-primary" disabled={busy || !filterInput.trim()}>应用</button>
+          <button type="button" class="btn btn-sm" disabled={busy} onclick={resetFilter}>恢复默认</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="list-title">日志尾部 <span class="acts dim">{logs?.lines.length ?? 0} 行</span></div>
+  <LiveTailLogConsole lines={parsedLogLines} bind:liveTail onrefresh={() => void refresh()} />
+{:else if tab === "input"}
+  <div class="list-title">
+    键鼠追踪环形缓冲
+    <span class="acts">
+      <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void withToast(() => api.releaseInput(), "已收回键鼠")}>收回键鼠</button>
+    </span>
+  </div>
+  <div class="list">
+    {#if !inputTrace}
+      <EmptyState compact icon="cursor" title="等待键鼠轨迹数据…" />
+    {:else}
+      <div class="row compact"><div class="main name">当前 seat / 控制通道</div><span class="val mono">{inputTrace.seat} · {inputTrace.channel_open ? "开启" : "空闲"}</span></div>
+      {#each inputTrace.entries.slice().reverse() as ent, idx (idx)}
+        <div class="row compact hov">
+          <span class="badge mono shrink-0">{ent.kind}</span>
+          <div class="main mono text-[11.5px] break-all">{ent.detail}</div>
+          <span class="val mono text-[11px]">{whenMs(ent.ts_ms)}</span>
+        </div>
       {:else}
-        <div class="empty">{busy ? "加载中…" : "等待数据…"}</div>
-      {/if}
-    </div>
+        <EmptyState compact icon="cursor" title="暂无键鼠决策轨迹" />
+      {/each}
+    {/if}
   </div>
-
-  <div>
-    <div class="list-title">日志级别</div>
-    <div class="list">
-      <form class="row flex-wrap" onsubmit={(e) => { e.preventDefault(); void applyFilter(); }}>
-        <input class="input mono min-w-0 flex-1" placeholder="例如 info,tetherly_node=debug" bind:value={filterInput} aria-label="日志过滤器" />
-        <button type="submit" class="btn btn-sm btn-primary" disabled={busy || !filterInput.trim()}>应用</button>
-        <button type="button" class="btn btn-sm" disabled={busy} onclick={resetFilter}>恢复默认</button>
-      </form>
-      <div class="note">tracing EnvFilter 语法；留空则沿用启动时的级别。</div>
-    </div>
+{:else if tab === "sse"}
+  <div class="flex items-center gap-2">
+    <input class="input flex-1" bind:value={sseTopicFilter} placeholder="按事件类型或摘要过滤，例如 input / layout / device…" aria-label="过滤实时事件" />
   </div>
-</div>
-
-<div class="list-title">日志尾部 <span class="acts dim">{logs?.lines.length ?? 0} 行</span></div>
-<div class="list">
-  {#if logs && logs.lines.length > 0}
-    <pre class="log">{logs.lines.join("\n")}</pre>
-  {:else}
-    <EmptyState compact icon="code" title={busy ? "加载中…" : "暂无日志"} />
+  <div class="list">
+    {#if filteredSse.length === 0}
+      <EmptyState compact icon="bolt" title="暂无匹配的 SSE 事件" />
+    {:else}
+      {#each filteredSse as ev, i (`${ev.id}-${i}`)}
+        <div class="row compact hov">
+          <span class="badge mono shrink-0">#{ev.id}</span>
+          <span class="badge badge-accent shrink-0">{ev.type}</span>
+          <div class="main mono text-[11.5px] truncate">{ev.summary || "—"}</div>
+          <span class="val mono text-[11px]">{whenMs(ev.tsMs)}</span>
+        </div>
+      {/each}
+    {/if}
+  </div>
+{:else if tab === "telemetry"}
+  {#if sysTel}
+    <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div class="list row stat"><span class="k">RSS 内存</span><span class="v text-[16px]">{sysTel.process.memory_rss_formatted}</span></div>
+      <div class="list row stat"><span class="k">线程数</span><span class="v">{sysTel.process.thread_count}</span></div>
+      <div class="list row stat"><span class="k">CPU 核心 / 系统</span><span class="v text-[15px]">{sysTel.host.num_cpus}C · {sysTel.host.os}</span></div>
+      <div class="list row stat"><span class="k">运行时间</span><span class="v text-[16px]">{uptime(sysTel.process.uptime_secs)}</span></div>
+    </div>
   {/if}
-</div>
+  {#if traffic}
+    <div class="list-title">
+      通道流量统计
+      <span class="acts"><button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api.resetTrafficMetrics().then((t) => (traffic = t)), "已清零统计")}>重置计数</button></span>
+    </div>
+    <div class="list">
+      <div class="row compact"><div class="main name">总发送 / 接收</div><span class="val mono">{bytes(traffic.total_tx_bytes)} / {bytes(traffic.total_rx_bytes)}</span></div>
+      <div class="row compact"><div class="main name">控制通道 (tx/rx frames)</div><span class="val mono">{traffic.control.tx_frames} / {traffic.control.rx_frames}</span></div>
+      <div class="row compact"><div class="main name">键鼠通道 (tx/rx frames)</div><span class="val mono">{traffic.input.tx_frames} / {traffic.input.rx_frames}</span></div>
+      <div class="row compact"><div class="main name">文件通道 (tx/rx bytes)</div><span class="val mono">{bytes(traffic.file.tx_bytes)} / {bytes(traffic.file.rx_bytes)}</span></div>
+    </div>
+  {/if}
+  <div class="list-title">安全审计日志 <span class="acts dim">{audit?.returned ?? 0} 条</span></div>
+  <div class="list">
+    {#each audit?.entries ?? [] as a (a.id)}
+      <div class="row compact hov">
+        <span class="badge shrink-0">{a.category}</span>
+        <div class="main"><div class="name text-[12px]">{a.action}{a.target ? ` · ${a.target}` : ""}</div><div class="sub">{a.summary}</div></div>
+        <span class="val mono text-[11px]">{whenMs(a.timestamp_ms)}</span>
+      </div>
+    {:else}
+      <EmptyState compact icon="shield" title="暂无审计条目" />
+    {/each}
+  </div>
+{/if}

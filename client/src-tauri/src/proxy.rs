@@ -37,14 +37,35 @@ impl std::fmt::Display for ProxyError {
     }
 }
 
-/// One proxied request. `path` starts with `/api/v1`; body is the already
-/// serialized JSON (or absent).
+/// One proxied request with `tetherly_loopback::{CONNECT_TIMEOUT, REQUEST_TIMEOUT}`.
+/// `path` starts with `/api/v1`; body is the already serialized JSON (or absent).
 pub async fn request(
     port: u16,
     token: &str,
     method: &str,
     path: &str,
     body: Option<&serde_json::Value>,
+) -> Result<ProxyReply, ProxyError> {
+    request_with_timeouts(
+        port,
+        token,
+        method,
+        path,
+        body,
+        tetherly_loopback::CONNECT_TIMEOUT,
+        tetherly_loopback::REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn request_with_timeouts(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    connect_timeout: std::time::Duration,
+    request_timeout: std::time::Duration,
 ) -> Result<ProxyReply, ProxyError> {
     // Defense in depth: the WebView may only reach the versioned API on the
     // loopback UI port, never arbitrary paths (§5.1 capabilities minimalism).
@@ -61,8 +82,14 @@ pub async fn request(
         .transpose()
         .map_err(|_| ProxyError::BadResponse("body not serializable"))?;
 
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
+    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(("127.0.0.1", port)))
         .await
+        .map_err(|_| {
+            ProxyError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "loopback proxy connect timed out",
+            ))
+        })?
         .map_err(ProxyError::Io)?;
 
     let mut head = format!(
@@ -79,18 +106,60 @@ pub async fn request(
         ));
     }
     head.push_str("\r\n");
-    stream
-        .write_all(head.as_bytes())
-        .await
-        .map_err(ProxyError::Io)?;
-    if let Some(b) = &body_bytes {
-        stream.write_all(b).await.map_err(ProxyError::Io)?;
-    }
-    stream.flush().await.map_err(ProxyError::Io)?;
 
-    let mut raw = Vec::with_capacity(16 * 1024);
-    stream.read_to_end(&mut raw).await.map_err(ProxyError::Io)?;
+    let raw = tokio::time::timeout(request_timeout, async {
+        stream.write_all(head.as_bytes()).await?;
+        if let Some(b) = &body_bytes {
+            stream.write_all(b).await?;
+        }
+        stream.flush().await?;
+
+        read_http_response(&mut stream).await
+    })
+    .await
+    .map_err(|_| {
+        ProxyError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "loopback proxy request timed out",
+        ))
+    })?
+    .map_err(ProxyError::Io)?;
+
     parse_reply(&raw)
+}
+
+/// Read an HTTP response until `Content-Length` bytes arrive or EOF closes the
+/// stream, so a server omitting `Connection: close` does not stall until timeout.
+async fn read_http_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(16 * 1024);
+    let mut buf = [0u8; 8192];
+    let mut expected_total: Option<usize> = None;
+    loop {
+        if let Some(total) = expected_total {
+            if raw.len() >= total {
+                break;
+            }
+        }
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if expected_total.is_none() {
+            if let Some(sep) = find_header_end(&raw) {
+                let head = String::from_utf8_lossy(&raw[..sep]);
+                let cl = head.split("\r\n").find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                });
+                if let Some(len) = cl {
+                    expected_total = Some(sep + 4 + len);
+                }
+            }
+        }
+    }
+    Ok(raw)
 }
 
 /// Split head/body, find Content-Length and the status code, and parse the
@@ -245,5 +314,31 @@ mod tests {
         // Port 1 on loopback: nothing listens there.
         let err = request(1, "t", "GET", "/api/v1/health", None).await;
         assert!(matches!(err, Err(ProxyError::Io(_))), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn stalled_daemon_enforces_request_timeout() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let err = request_with_timeouts(
+            port,
+            "t",
+            "GET",
+            "/api/v1/health",
+            None,
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(80),
+        )
+        .await;
+        match err {
+            Err(ProxyError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut error, got {other:?}"),
+        }
     }
 }

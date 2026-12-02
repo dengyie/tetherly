@@ -1803,7 +1803,6 @@ pub struct Topology {
     /// Keyed by local edge name (`left | right | top | bottom`).
     pub neighbors: Vec<TopologyEdgeNeighbor>,
     /// Local edge the neighbor entry sits on.
-    #[cfg_attr(test, ts(type = "string"))]
     pub neighbor_edges: Vec<String>,
     pub config: CrossingConfig,
     #[cfg_attr(test, ts(type = "number"))]
@@ -1823,6 +1822,12 @@ pub struct PeerTopologyDto {
     /// Number of edges the peer has linked (count of its neighbors).
     #[cfg_attr(test, ts(type = "number"))]
     pub neighbors_count: u64,
+    /// Neighbor links advertised by this peer, keyed by edge (`left | right | top | bottom`).
+    #[serde(default)]
+    pub neighbors: Vec<TopologyEdgeNeighbor>,
+    /// Edge names linked by this peer.
+    #[serde(default)]
+    pub neighbor_edges: Vec<String>,
 }
 
 /// `GET /topology/peers` — all known peer display topologies.

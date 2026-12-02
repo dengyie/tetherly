@@ -85,7 +85,7 @@ const snapshot = {
     },
   ],
   pairing: { pin_active: false, pin_expires_in_secs: 0 },
-  input: { seat: "local", channel_open: false, peer: null },
+  input: { seat: "local", channel_open: false, peer: null, role: null, cursor_here: true },
 };
 
 const activity = {
@@ -168,6 +168,27 @@ const server = http.createServer((req, res) => {
   if (p === "/api/v1/health") {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, api: 1, version: "0.2.58" }));
+    return;
+  }
+  if (p === "/api/v1/topology/peers") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        count: 1,
+        peers: [
+          {
+            peer_id: "d1",
+            peer_alias: "E2E-WIN",
+            display: { width: 1920, height: 1080, scale_factor: 1 },
+            config: layout.config,
+            timestamp_ms: 1,
+            neighbors_count: 1,
+            neighbors: [{ peer_id: "self", peer_edge: "right", offset: 0 }],
+            neighbor_edges: ["left"],
+          },
+        ],
+      }),
+    );
     return;
   }
   if (p.startsWith("/api/")) {

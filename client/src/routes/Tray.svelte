@@ -1,9 +1,5 @@
 <script lang="ts">
-  // Menubar panel (§6.3 / §225): the same SPA mounts this route in the
-  // 380-wide frameless panel — the shell's Tauri popover or the daemon's
-  // native frosted NSPanel. Layout follows Magpie's menubar panel: brand
-  // header with icon actions, stacked cards (status / 设备 / 传输) on a
-  // translucent surface, text-button footer. No navigation.
+  // Menubar panel (§6.3 / §225): frameless 380-wide popover in Tauri / daemon NSPanel.
   import type { DevicesState } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
@@ -33,16 +29,11 @@
   } = $props();
 
   const online = $derived([...devices.byId.values()].filter((d) => d.online && d.trusted));
-  // Sections land via events (`transfers.changed`); null until first frame.
   const activeTransfers = $derived(
     transfers.transfers?.transfers.filter((t) => t.phase === "transferring" || t.phase === "verifying") ?? [],
   );
   const paused = $derived(!!settings.settings && !settings.settings.general.advertise);
 
-  // Same wording contract as the Rust tray fold (single source per meaning).
-  // §229: label by the physical cursor location (`cursor_here`), never by
-  // `seat` — on the Windows target `seat` stays "local" while the Mac
-  // controller keeps its cursor at home, which used to read "键鼠在本机".
   const away = $derived(cursorAway(input.input));
   const driving = $derived(isDriving(input.input));
   const driven = $derived(isDriven(input.input));
@@ -57,7 +48,7 @@
   const stateSub = $derived.by(() => {
     if (link !== "live") return "等待本机 daemon";
     if (paused) return "设备对局域网不可见";
-    if (away) return driving ? "按 Ctrl+Alt+Esc 收回" : "对端推到屏幕边缘即可跨到本机";
+    if (away) return driving ? "点击「收回键鼠」或 Ctrl+Alt+Esc 收回" : "对端推到屏幕边缘即可跨到本机";
     if (driven) return `${peer ?? "对端"} 正在控制本机`;
     return online.length === 0 ? "共享中 · 等待设备" : `共享中 · ${online.length} 台在线`;
   });
@@ -78,13 +69,41 @@
     }
   }
 
+  async function reclaimInput() {
+    if (!api || busy) return;
+    busy = true;
+    try {
+      await api.releaseInput();
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function syncClipboard() {
+    if (!api || busy) return;
+    busy = true;
+    try {
+      await api.syncClip({});
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function attachPeer(id: string) {
+    if (!api || busy) return;
+    busy = true;
+    try {
+      await api.attachInput({ peer: id });
+    } finally {
+      busy = false;
+    }
+  }
+
   const pct = (t: { transferred: number; total: number }) => (t.total > 0 ? Math.floor((t.transferred / t.total) * 100) : 0);
   const openMain = () => emitter.send("tray-action", { action: "open-main" });
   const quit = () => emitter.send("tray-action", { action: "quit" });
   const refresh = () => location.reload();
 
-  // Content-fitted height (§225): like Magpie, the panel is as tall as its
-  // cards. The host clamps and animates; above the max the view scrolls.
   let topEl = $state<HTMLElement | null>(null);
   let viewEl = $state<HTMLElement | null>(null);
   let stackEl = $state<HTMLElement | null>(null);
@@ -115,6 +134,7 @@
       <span>{brandName}</span>
     </div>
     <div class="tp-actions">
+      <button type="button" class="tp-ic" title="同步剪贴板" aria-label="同步剪贴板" disabled={!api || busy || link !== "live"} onclick={syncClipboard}><Icon name="clipboard" size={14} /></button>
       <button type="button" class="tp-ic" title="刷新" aria-label="刷新" onclick={refresh}><Icon name="refresh" size={14} /></button>
       <button type="button" class="tp-ic" title="打开主窗口" aria-label="打开主窗口" onclick={openMain}><Icon name="external-link" size={14} /></button>
     </div>
@@ -122,51 +142,55 @@
 
   <main class="tp-view" bind:this={viewEl}>
     <div class="tp-stack" bind:this={stackEl}>
-    <section class="list">
-      <div class="row">
-        <span class="tp-dot {tone}"></span>
-        <div class="main">
-          <div class="name" data-testid="tray-state">{stateLine}</div>
-          <div class="sub" data-testid="tray-sub">{stateSub}</div>
-        </div>
-        <div class="acts">
-          <button type="button" class="btn {paused ? 'btn-primary' : ''}" disabled={!api} aria-busy={busy} onclick={toggleShare} data-testid="tray-toggle">{paused ? "恢复共享" : "暂停共享"}</button>
-        </div>
-      </div>
-    </section>
-
-    <section class="list">
-      <div class="list-title">设备</div>
-      {#if online.length === 0}
-        <div class="empty">没有在线设备</div>
-      {:else}
-        {#each online as d (d.id)}
-          <div class="row compact" data-testid="tray-device">
-            <span class="ic"><Icon name="monitor" size={14} /></span>
-            <div class="main"><div class="name truncate">{d.name}</div></div>
-            <span class="val mono">{d.rtt_ms != null ? `${d.rtt_ms}ms` : ""}</span>
+      <section class="list">
+        <div class="row">
+          <span class="tp-dot {tone}"></span>
+          <div class="main">
+            <div class="name" data-testid="tray-state">{stateLine}</div>
+            <div class="sub" data-testid="tray-sub">{stateSub}</div>
           </div>
-        {/each}
-      {/if}
-    </section>
+          <div class="acts">
+            {#if away && driving}
+              <button type="button" class="btn btn-primary" disabled={!api || busy} onclick={reclaimInput} data-testid="tray-reclaim">收回键鼠</button>
+            {/if}
+            <button type="button" class="btn {paused ? 'btn-primary' : ''}" disabled={!api} aria-busy={busy} onclick={toggleShare} data-testid="tray-toggle">{paused ? "恢复共享" : "暂停共享"}</button>
+          </div>
+        </div>
+      </section>
 
-    <section class="list">
-      <div class="list-title">传输</div>
-      {#if activeTransfers.length === 0}
-        <div class="empty">没有进行中的传输</div>
-      {:else}
-        {#each activeTransfers as t (t.transfer_id)}
-          <div class="row" data-testid="tray-transfer">
-            <span class="ic"><Icon name={t.direction === "inbound" ? "download" : "upload"} size={14} /></span>
-            <div class="main">
-              <div class="name truncate">{t.filename}</div>
-              <div class="tp-bar"><i style="width: {pct(t)}%"></i></div>
+      <section class="list">
+        <div class="list-title">设备</div>
+        {#if online.length === 0}
+          <div class="empty">没有在线设备</div>
+        {:else}
+          {#each online as d (d.id)}
+            <div class="row compact hov" data-testid="tray-device">
+              <span class="ic"><Icon name="monitor" size={14} /></span>
+              <div class="main"><div class="name truncate">{d.alias || d.name}</div></div>
+              <span class="val mono mr-1">{d.rtt_ms != null ? `${d.rtt_ms}ms` : ""}</span>
+              <button type="button" class="btn btn-sm" disabled={!api || busy || link !== "live"} onclick={() => attachPeer(d.id)}>切入</button>
             </div>
-            <span class="val mono">{pct(t)}%</span>
-          </div>
-        {/each}
-      {/if}
-    </section>
+          {/each}
+        {/if}
+      </section>
+
+      <section class="list">
+        <div class="list-title">传输</div>
+        {#if activeTransfers.length === 0}
+          <div class="empty">没有进行中的传输</div>
+        {:else}
+          {#each activeTransfers as t (t.transfer_id)}
+            <div class="row" data-testid="tray-transfer">
+              <span class="ic"><Icon name={t.direction === "inbound" ? "download" : "upload"} size={14} /></span>
+              <div class="main">
+                <div class="name truncate">{t.filename}</div>
+                <div class="tp-bar"><i style="width: {pct(t)}%"></i></div>
+              </div>
+              <span class="val mono">{pct(t)}%</span>
+            </div>
+          {/each}
+        {/if}
+      </section>
     </div>
   </main>
 
@@ -177,8 +201,6 @@
 </div>
 
 <style>
-  /* Magpie menubar-panel tokens (captured 2026-11-22): translucent surface,
-     edge-shadow cards (no border), 46px header, 57px footer. */
   .tp {
     --card-edge: 0 0 0 1px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.04);
     display: flex;
@@ -198,87 +220,33 @@
     align-items: center;
     min-height: 46px;
     padding: 6px 6px 4px 12px;
-    flex-shrink: 0;
+    -webkit-app-region: drag;
   }
-  .tp-brand {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-weight: 600;
-  }
-  .tp-brand img { width: 18px; height: 18px; border-radius: 5px; }
-  .tp-actions { margin-left: auto; display: inline-flex; gap: 2px; }
+  .tp-brand { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; }
+  .tp-brand img { border-radius: 5px; }
+  .tp-actions { margin-left: auto; display: flex; align-items: center; gap: 2px; -webkit-app-region: no-drag; }
   .tp-ic {
-    width: 36px;
-    height: 36px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 0;
-    border-radius: 7px;
-    background: transparent;
-    color: var(--muted);
-    cursor: pointer;
-    transition: background 0.15s var(--ease), color 0.15s var(--ease);
+    width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 7px; background: transparent; color: var(--muted); cursor: pointer;
   }
-  .tp-ic:hover { background: var(--pill-hover); color: var(--fg); }
-  .tp-view {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 2px 12px 12px;
-  }
-  .tp-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .tp .list { border: 0; border-radius: 10px; box-shadow: var(--card-edge); flex-shrink: 0; }
-  .tp .row { min-height: 40px; padding: 7px 12px; gap: 9px; }
-  .tp .row.compact { min-height: 36px; padding: 5px 12px; }
-  .tp .row .name { font-size: 13.5px; }
-  .tp .row .val { font-size: 11.5px; color: var(--muted); }
-  .tp .row .ic { width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); flex-shrink: 0; }
-  .tp .list-title { padding: 10px 12px 2px; }
-  .tp-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    margin: 0 4px;
-    background: var(--ok);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent);
-  }
-  .tp-dot.warn { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 18%, transparent); }
-  .tp-dot.err { background: var(--err); box-shadow: 0 0 0 3px color-mix(in srgb, var(--err) 18%, transparent); }
-  .tp-dot.info { background: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18); }
-  .tp-bar {
-    margin-top: 5px;
-    height: 3px;
-    border-radius: 2px;
-    background: var(--seg-track);
-    overflow: hidden;
-  }
-  .tp-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 2px; transition: width 0.3s var(--ease); }
+  .tp-ic:hover:not(:disabled) { background: var(--pill); color: var(--fg); }
+  .tp-ic:disabled { opacity: 0.4; cursor: not-allowed; }
+  .tp-view { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 10px 8px; }
+  .tp-stack { display: flex; flex-direction: column; gap: 8px; }
+  .tp-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--offline); }
+  .tp-dot.ok { background: var(--ok); }
+  .tp-dot.warn { background: var(--warn); }
+  .tp-dot.err { background: var(--err); }
+  .tp-dot.info { background: var(--accent); }
+  .tp-bar { height: 4px; margin-top: 5px; border-radius: 2px; background: var(--seg-track); overflow: hidden; }
+  .tp-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
   .tp-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    min-height: 44px;
-    padding: 5px 8px 7px 8px;
-    border-top: 1px solid var(--line-2);
-    flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 14px 10px; border-top: 1px solid var(--line-2);
   }
   .tp-txt {
-    border: 0;
-    background: transparent;
-    color: var(--ctl-fg);
-    font: inherit;
-    font-size: 12px;
-    padding: 8px 10px;
-    border-radius: 6px;
-    cursor: pointer;
-    transition: background 0.15s var(--ease), color 0.15s var(--ease);
+    border: 0; background: transparent; padding: 4px 6px; border-radius: 6px;
+    color: var(--fg-2); font: inherit; font-size: 12.5px; cursor: pointer;
   }
-  .tp-txt:hover { background: var(--pill-hover); color: var(--fg); }
+  .tp-txt:hover { background: var(--pill); color: var(--fg); }
 </style>

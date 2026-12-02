@@ -1,7 +1,6 @@
 export { uiIcon, hasIcon } from "./icons";
 export { default as Icon } from "./Icon.svelte";
 export { default as StatusIndicator } from "./StatusIndicator.svelte";
-export { default as Glass } from "./Glass.svelte";
 export { default as ThemeToggle } from "./ThemeToggle.svelte";
 export { default as ToastStack } from "./ToastStack.svelte";
 export { default as EmptyState } from "./EmptyState.svelte";
@@ -9,5 +8,10 @@ export { default as ProgressBar } from "./ProgressBar.svelte";
 export { default as AnimatedCounter } from "./AnimatedCounter.svelte";
 export { default as CommandPalette } from "./CommandPalette.svelte";
 export { default as Switch } from "./Switch.svelte";
+export { default as ConfirmDialog } from "./ConfirmDialog.svelte";
+export { default as SideDrawer } from "./SideDrawer.svelte";
+export { default as Tabs } from "./Tabs.svelte";
+export { default as AlertBanner } from "./AlertBanner.svelte";
+export { default as LiveTailLogConsole } from "./LiveTailLogConsole.svelte";
 export * from "./theme";
 export * from "./toast";
