@@ -244,7 +244,7 @@ $u=(Get-CimInstance Win32_ComputerSystem).UserName
 if (-not $u) { Write-Output 'relaunch=skipped(no console user)'; exit 0 }
 if (Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue) { Write-Output 'relaunch=already-running'; exit 0 }
 $n='TetherlyClientRelaunch'
-$a=New-ScheduledTaskAction -Execute $exe
+$a=New-ScheduledTaskAction -Execute $exe -Argument '--minimized'
 $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited
 $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $n -Action $a -Principal $p -Settings $s -Force | Out-Null
@@ -271,13 +271,16 @@ deploy_mac() {
     echo "========================================================================"
 
     MAC_BIN="$TMP_DIR/tetherly-macos-arm64"
+    MAC_VIEWER="$TMP_DIR/tetherly-viewer-macos-arm64"
     if [ -n "$RUN_ID" ]; then
         echo "==> Fetching macOS binary from GitHub Actions run ${RUN_ID}..."
         gh run download "$RUN_ID" -n "tetherly-macos-arm64" -D "$TMP_DIR" --skip-existing
+        gh run download "$RUN_ID" -n "tetherly-viewer-macos-arm64" -D "$TMP_DIR" --skip-existing || true
         gh run download "$RUN_ID" -n "tetherly-release-digests" -D "$TMP_DIR" --skip-existing
     else
         echo "==> Fetching macOS binary from GitHub Release ${TAG}..."
         gh release download "$TAG" -p "tetherly-macos-arm64" -p "SHA256SUMS" -D "$TMP_DIR" --skip-existing
+        gh release download "$TAG" -p "tetherly-viewer-macos-arm64" -D "$TMP_DIR" --skip-existing || true
     fi
     if [ ! -s "$TMP_DIR/SHA256SUMS" ]; then
         echo "Error: release digest manifest is missing; refusing deployment." >&2
@@ -293,11 +296,22 @@ deploy_mac() {
         echo "Error: digest mismatch for $(basename "$MAC_BIN"); refusing deployment." >&2
         exit 1
     fi
+    VIEWER_ARGS=()
+    if [ -f "$MAC_VIEWER" ]; then
+        expected_v=$(awk -v name="$(basename "$MAC_VIEWER")" '$2 == name || $2 == "./" name || $2 == "*" name {print $1; exit}' "$TMP_DIR/SHA256SUMS")
+        actual_v=$(shasum -a 256 "$MAC_VIEWER" | awk '{print $1}')
+        if [ -z "$expected_v" ] || [ "$actual_v" != "$expected_v" ]; then
+            echo "Error: digest mismatch for $(basename "$MAC_VIEWER"); refusing deployment." >&2
+            exit 1
+        fi
+        chmod +x "$MAC_VIEWER"
+        VIEWER_ARGS=(--viewer "$MAC_VIEWER")
+    fi
 
     chmod +x "$MAC_BIN"
 
     echo "==> Packaging /Applications/Tetherly.app with stable Designated Requirement..."
-    "$SCRIPT_DIR/package-macos-app.sh" --binary "$MAC_BIN" --restart
+    "$SCRIPT_DIR/package-macos-app.sh" --binary "$MAC_BIN" "${VIEWER_ARGS[@]}" --restart
 
     echo "==> Verifying local macOS health (this is a gate, not a print)..."
     # §169: the legacy `/api/*` surface is gone as of v0.2.64 — the open
@@ -358,7 +372,7 @@ deploy_windows() {
     echo "==> Cleaning Windows memory before deploy (stale ssh sessions + working-set trim)..."
     scp -q "$SCRIPT_DIR/win_memory_cleanup.ps1" "${REMOTE_HOST}:${SCP_UPDATES_DIR}/tetherly_win_memory_cleanup.ps1"
     set +e
-    win_ps "& '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Require ${ALIVE_BEFORE}; \$rc=\$LASTEXITCODE; Remove-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Force -ErrorAction SilentlyContinue; exit \$rc"
+    win_ps "& '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Require '${ALIVE_BEFORE}'; \$rc=\$LASTEXITCODE; Remove-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Force -ErrorAction SilentlyContinue; exit \$rc"
     CLEAN_RC=$?
     set -e
     if [ "$CLEAN_RC" -eq 2 ]; then

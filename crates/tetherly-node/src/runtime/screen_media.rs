@@ -434,15 +434,19 @@ impl Node {
 
     /// Stop the active screen playback session (v2.16 / ADR-102).
     pub fn screen_playback_stop(&self) -> Result<ScreenPlaybackReport, CoreError> {
-        let guard = self.shared.screen_playback.lock().expect("playback");
-        if let Some(s) = guard.as_ref() {
-            let _ = s.stop_tx.send(true);
-            let mut r = s.report.lock().expect("lock");
-            r.state = ScreenPlaybackState::Stopped.as_str().to_string();
-            Ok(r.clone())
-        } else {
-            Ok(ScreenPlaybackReport::default())
-        }
+        let report = {
+            let guard = self.shared.screen_playback.lock().expect("playback");
+            if let Some(s) = guard.as_ref() {
+                let _ = s.stop_tx.send(true);
+                let mut r = s.report.lock().expect("lock");
+                r.state = ScreenPlaybackState::Stopped.as_str().to_string();
+                Ok(r.clone())
+            } else {
+                Ok(ScreenPlaybackReport::default())
+            }
+        };
+        self.reset_screen_frame_buffers();
+        report
     }
 
     /// Capture a live screen snapshot as raw or standard BMP bytes along with a structured telemetry report (v2.17 / ADR-103).

@@ -22,6 +22,7 @@
   import Icon from "./lib/ui/Icon.svelte";
   import ToastStack from "./lib/ui/ToastStack.svelte";
   import CommandPalette, { type PaletteItem } from "./lib/ui/CommandPalette.svelte";
+  import ShortcutsOverlay, { type ShortcutGroup } from "./lib/ui/ShortcutsOverlay.svelte";
   import { withToast } from "./lib/ui/toast";
   import { applyTheme, type ThemeMode } from "./lib/ui/theme";
   import Overview from "./routes/Overview.svelte";
@@ -65,7 +66,9 @@
   let input: InputState = $state(initialInput());
   let transfers: TransfersState = $state(initialTransfers());
   let shelfTick = $state(0);
-  let domainTick = $state(0);
+  let transfersTick = $state(0);
+  let activityTick = $state(0);
+  let layoutTick = $state(0);
   let inbox: InboxState = $state(initialInbox());
   let layout: LayoutState = $state(initialLayout());
   let settings: SettingsState = $state(initialSettings());
@@ -78,6 +81,25 @@
   type Page = "overview" | "devices" | "transfers" | "inbox" | "activity" | "settings" | "layout" | "diagnostics";
   let page: Page = $state("overview");
   let paletteOpen = $state(false);
+  let shortcutsOpen = $state(false);
+
+  const shortcutGroups: ShortcutGroup[] = [
+    {
+      label: "全局控制",
+      items: [
+        { label: "打开命令面板", keys: ["⌘/Ctrl", "K"] },
+        { label: "显示快捷键指南", keys: ["?"] },
+        { label: "紧急收回键鼠", keys: ["Ctrl", "Alt", "Esc"] },
+      ],
+    },
+    {
+      label: "窗口切换与手势",
+      items: [
+        { label: "连续切换模式（按住 Alt）", keys: ["四指左/右滑"] },
+        { label: "单页/全局弹窗关闭", keys: ["Esc"] },
+      ],
+    },
+  ];
 
   type NavItem = { id: Page; label: string; icon: string; hint: string; group: string };
   const groups: { label: string; items: NavItem[] }[] = [
@@ -115,6 +137,7 @@
     { id: "act:sync-topology", label: "同步拓扑布局", hint: "向所有在线对端广播当前布局", group: "快捷操作", icon: "refresh" },
     { id: "act:sync-clip", label: "立即同步剪贴板", hint: "将本机剪贴板推送至对端", group: "快捷操作", icon: "clipboard" },
     { id: "act:rotate-pin", label: "生成 / 轮换配对 PIN", hint: "开启新的配对接受窗口", group: "快捷操作", icon: "key" },
+    { id: "help:shortcuts", label: "查看快捷键指南", hint: "全局热键与四指手势参考", group: "帮助", icon: "keyboard", shortcut: "?" },
     { id: "theme:auto", label: "主题：跟随系统", group: "外观", icon: "monitor" },
     { id: "theme:light", label: "主题：浅色", group: "外观", icon: "sun" },
     { id: "theme:dark", label: "主题：深色", group: "外观", icon: "moon" },
@@ -125,6 +148,8 @@
       mobileNavOpen = false;
     } else if (item.id.startsWith("theme:")) {
       applyTheme(item.id.slice(6) as ThemeMode);
+    } else if (item.id === "help:shortcuts") {
+      shortcutsOpen = true;
     } else if (api) {
       if (item.id === "act:reclaim") void withToast(() => api!.releaseInput(), "已收回键鼠");
       else if (item.id === "act:sync-topology") void withToast(() => api!.syncTopology(), "已向对端同步布局");
@@ -139,6 +164,16 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       paletteOpen = !paletteOpen;
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    const tag = target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
+      return;
+    }
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === "?") {
+      e.preventDefault();
+      shortcutsOpen = !shortcutsOpen;
     }
   }
 
@@ -235,7 +270,21 @@
         if (sec) changed[sec] += 1;
         apply(ev);
         if (isShelfInvalidation(ev)) shelfTick += 1;
-        domainTick += 1;
+        if (ev.type === "snapshot" || sec === "transfers" || ev.type === "transfers.changed") {
+          transfersTick += 1;
+        }
+        if (ev.type === "snapshot" || sec === "activity" || ev.type === "activity.changed") {
+          activityTick += 1;
+        }
+        if (
+          ev.type === "snapshot" ||
+          sec === "layout" ||
+          ev.type === "layout.changed" ||
+          ev.type === "device.updated" ||
+          ev.type === "device.removed"
+        ) {
+          layoutTick += 1;
+        }
         sseEvents = [
           { id: ev.id, type: ev.type, tsMs: Date.now(), summary: summarizeEvent(ev.type, ev.data) },
           ...sseEvents.slice(0, 199),
@@ -367,6 +416,9 @@
         </div>
         <span class="link" data-state={$linkState}>{stateLabel[$linkState]}</span>
         <div class="ml-auto flex items-center gap-2">
+          <button type="button" class="icon" aria-label="快捷键指南" title="快捷键指南 (?)" onclick={() => (shortcutsOpen = true)}>
+            <Icon name="keyboard" size={14} />
+          </button>
           <button type="button" class="search-pill" aria-label="命令面板" title="命令面板 (⌘K)" onclick={() => (paletteOpen = true)}>
             <Icon name="search" size={13} />
             <span>搜索或跳转</span>
@@ -393,15 +445,15 @@
           {:else if page === "devices" && api}
             <Devices list={[...devices.byId.values()]} {api} />
           {:else if page === "transfers" && api}
-            <Transfers data={transfers.transfers} devices={[...devices.byId.values()]} {api} {shelfTick} {domainTick} />
+            <Transfers data={transfers.transfers} devices={[...devices.byId.values()]} {api} {shelfTick} domainTick={transfersTick} />
           {:else if page === "inbox" && api}
             <Inbox data={inbox.inbox} {api} />
           {:else if page === "activity" && api}
-            <Activity data={activity.activity} devices={[...devices.byId.values()]} {api} {domainTick} />
+            <Activity data={activity.activity} devices={[...devices.byId.values()]} {api} domainTick={activityTick} />
           {:else if page === "settings" && api}
             <Settings data={settings.settings} {api} />
           {:else if page === "layout" && api}
-            <Layout data={layout.layout} {devices} {input} {system} {api} {domainTick} />
+            <Layout data={layout.layout} {devices} {input} {system} {api} domainTick={layoutTick} />
           {:else if page === "diagnostics" && api}
             <Diagnostics {api} {sseEvents} {devices} {input} />
           {/if}
@@ -409,6 +461,7 @@
       </div>
     </main>
     <CommandPalette bind:open={paletteOpen} items={paletteItems} onselect={onPalette} />
+    <ShortcutsOverlay bind:open={shortcutsOpen} groups={shortcutGroups} />
   </div>
 {/if}
 <ToastStack />

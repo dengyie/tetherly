@@ -238,8 +238,8 @@
         <div class="main"><div class="name">免打扰模式</div></div>
         <select class="field" value={notifyCfg.config.dnd_mode} onchange={(e) => void withToast(() => api.patchNotifyConfig({ dnd_mode: e.currentTarget.value as NotifyDndMode }).then((n) => (notifyCfg = n)), "已更新免打扰模式")}>
           <option value="off">关闭</option>
-          <option value="quiet">安静模式</option>
-          <option value="dnd">完全免打扰</option>
+          <option value="silent">静音免打扰 (silent)</option>
+          <option value="all">完全免打扰 (all)</option>
         </select>
       </div>
       <div class="row">

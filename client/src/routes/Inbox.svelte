@@ -3,6 +3,7 @@
   import type { Api } from "../lib/api/client";
   import { bytes, whenSecs } from "../lib/fmt";
   import { withToast } from "../lib/ui/toast";
+  import { isTauri } from "../lib/transport/tauri";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
@@ -37,6 +38,10 @@
   const openDir = () => run("__dir__", () => api.openInboxDir(), "已打开收件箱目录");
 
   async function downloadInBrowser(name: string) {
+    if (isTauri()) {
+      await run(name, () => api.openInboxDir(), "已在文件管理器打开收件箱目录");
+      return;
+    }
     busyName = name;
     await withToast(async () => {
       const token = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("tetherly_token") : null;
@@ -112,7 +117,7 @@
         {/if}
         <div class="acts">
           {#if f.is_safe}
-            <button type="button" class="btn btn-sm" disabled={busyName === f.name} onclick={() => void downloadInBrowser(f.name)}><Icon name="download" size={12} />保存</button>
+            <button type="button" class="btn btn-sm" disabled={busyName === f.name} onclick={() => void downloadInBrowser(f.name)}><Icon name={isTauri() ? "folder" : "download"} size={12} />{isTauri() ? "定位" : "保存"}</button>
             <button type="button" class="btn btn-sm" disabled={busyName === f.name} onclick={() => open(f)}><Icon name="external-link" size={12} />打开</button>
           {/if}
           <button type="button" class="btn btn-sm btn-text btn-danger" disabled={busyName === f.name} onclick={() => (confirmDelete = f)}>删除</button>

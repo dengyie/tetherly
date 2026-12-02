@@ -40,7 +40,7 @@ pub fn read_api_token() -> std::io::Result<String> {
         }
     }
     let dir = daemon_data_dir();
-    for name in ["client.token", "api.token"] {
+    for name in ["api.token", "client.token"] {
         let path = dir.join(name);
         if let Ok(raw) = std::fs::read_to_string(&path) {
             let t = raw.trim().to_string();
@@ -103,6 +103,14 @@ pub(super) mod tests {
             "stale",
             "missing file keeps the last token"
         );
+        std::fs::write(dir.join("client.token"), "client_tok\n").unwrap();
+        assert_eq!(fresh_or("stale"), "client_tok");
+        std::fs::write(dir.join("api.token"), "admin_tok\n").unwrap();
+        assert_eq!(
+            fresh_or("stale"),
+            "admin_tok",
+            "api.token takes priority over client.token when both exist"
+        );
         unsafe { std::env::remove_var("TETHERLY_DATA_DIR") };
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -130,11 +138,11 @@ pub(super) mod tests {
         unsafe { std::env::set_var("TETHERLY_DATA_DIR", &dir) };
         assert_eq!(read_api_token().unwrap(), "abc123");
 
-        // §4.4: the client token wins when both exist (Windows SYSTEM
-        // daemon mints it into the user profile), and a client.token alone
-        // is enough.
+        // `api.token` takes priority when readable so local operator sessions retain Admin
+        // capabilities, falling back to `client.token` (e.g., Windows console user reading a
+        // SYSTEM-owned data dir where `api.token` is restricted to Administrators).
         std::fs::write(dir.join("client.token"), "clitok").unwrap();
-        assert_eq!(read_api_token().unwrap(), "clitok");
+        assert_eq!(read_api_token().unwrap(), "abc123");
         std::fs::remove_file(dir.join("api.token")).unwrap();
         assert_eq!(read_api_token().unwrap(), "clitok");
         std::fs::remove_file(dir.join("client.token")).unwrap();

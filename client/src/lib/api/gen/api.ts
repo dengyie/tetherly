@@ -1369,3 +1369,17 @@ export type DisplayAttachRequest = { peer?: string, edge?: string, width?: numbe
 
 export type DisplayDetachRequest = { reason?: string, };
 
+export type DoctorCheck = { id: string, category: string,
+/**
+ * `pass` | `warn` | `fail`.
+ */
+status: string, title: string, summary: string, remediation?: string, };
+
+export type DoctorReport = {
+/**
+ * Overall status: `ok` | `warn` | `fail`.
+ */
+status: string, pass_count: number, warn_count: number, fail_count: number, checks: Array<DoctorCheck>, };
+
+export type ClientTransferRequest = { peer?: string, name?: string, data_base64?: string, staged_rel?: string, };
+

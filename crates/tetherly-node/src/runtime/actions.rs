@@ -856,14 +856,31 @@ impl Node {
     }
 }
 
-/// Run an action command under its timeout. Without `kill_on_drop` a
-/// timed-out child kept running (as SYSTEM on Windows); dropping the
-/// timed-out `output()` future now kills it.
+/// Run an action command under its timeout. On Windows when running as
+/// `LocalSystem`, execute under the interactive console user's Medium-IL token
+/// (failing closed if no user session is active) rather than spawning children
+/// as `SYSTEM`.
 async fn run_action_command(
     command: &str,
     args: &[String],
     timeout: Duration,
 ) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    #[cfg(windows)]
+    if crate::cred::process_runs_as_local_system() {
+        let cmd_owned = command.to_string();
+        let args_owned = args.to_vec();
+        return Ok(tokio::task::spawn_blocking(move || {
+            let status =
+                crate::platform::run_command_as_console_user(&cmd_owned, &args_owned, timeout)?;
+            Ok(std::process::Output {
+                status,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string()))));
+    }
     let fut = tokio::process::Command::new(command)
         .args(args)
         .kill_on_drop(true)

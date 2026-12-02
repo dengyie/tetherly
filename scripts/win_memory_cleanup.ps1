@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0 OR MIT
+﻿# SPDX-License-Identifier: Apache-2.0 OR MIT
 # Pre-deploy memory cleanup for the Windows host (home-win).
 #
 # The host is over-committed (commit ~31 GB on 16 GB RAM); under that pressure
@@ -25,9 +25,9 @@
 param(
     [switch]$DryRun,
     [double]$MinAgeHours = 6,
-    # Comma list of protected names that must still be alive at the end
+    # Comma list or array of protected names that must still be alive at the end
     # (default: all). Names outside it stay protected, just not required.
-    [string]$Require = ''
+    [string[]]$Require = @()
 )
 
 $ErrorActionPreference = 'Continue'
@@ -138,7 +138,8 @@ Write-Output ("after:  " + (Get-MemSummary))
 # legitimately run in two sessions (Session 0 service + Session 1 tray), so
 # an instance count (4) would never equal the name count (3) and abort every
 # deploy on a healthy host. What matters is that each name is still alive.
-$requiredNames = if ($Require) { @($Require -split ',' | Where-Object { $_ }) } else { $protectedNames }
+$requiredList = @($Require | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$requiredNames = if ($requiredList.Count -gt 0) { $requiredList } else { $protectedNames }
 $alive = @(Get-Process $requiredNames -ErrorAction SilentlyContinue |
     Select-Object -ExpandProperty ProcessName -Unique).Count
 Write-Output ("protected processes alive: {0}/{1}; stale processes killed: {2}" -f $alive, $requiredNames.Count, $killed)

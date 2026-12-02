@@ -1060,3 +1060,40 @@ async fn m3_11_auto_reverse_gates_block_accidental_flips() {
     server.shutdown();
     client.shutdown();
 }
+
+#[test]
+fn m3_12_input_client_enforces_keyboard_and_mouse_policy_while_keeping_seq_monotonic() {
+    use tetherly_core::{InputClient, InputEvent, MemorySink, BTN_LEFT};
+
+    let mut client = InputClient::new(MemorySink::default());
+    client.set_allow_keyboard(false);
+    let _ = client.apply(InputEvent::enter(1));
+    let _ = client.apply(InputEvent::key(2, 0x41, true, 0));
+    let _ = client.apply(InputEvent::button(3, BTN_LEFT, true));
+    client.set_allow_keyboard(true);
+    client.set_allow_mouse(false);
+    let _ = client.apply(InputEvent::key(4, 0x42, true, 0));
+    let _ = client.apply(InputEvent::move_to(5, 600, 600));
+    let log = &client.sink().applied;
+    assert!(
+        !log.iter()
+            .any(|e| matches!(e, InputKind::Key { code: 0x41, .. })),
+        "key blocked when allow_keyboard=false: {log:?}"
+    );
+    assert!(
+        log.iter().any(|e| matches!(
+            e,
+            InputKind::Key {
+                code: 0x42,
+                down: true,
+                ..
+            }
+        )),
+        "subsequent key after re-enabling must not trip seq window: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|e| matches!(e, InputKind::Move { x: 600, y: 600 })),
+        "pointer move blocked when allow_mouse=false: {log:?}"
+    );
+}

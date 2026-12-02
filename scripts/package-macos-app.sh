@@ -21,9 +21,11 @@ APP_DIR="/Applications/Tetherly.app"
 BUNDLE_ID="dev.tetherly.tetherly"
 RESTART=false
 BINARY_PATH=""
+VIEWER_PATH=""
 FROM_TAG=""
 FROM_RUN=""
 BUILD_LOCAL=false
+ALLOW_UNSIGNED_DIGEST=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -33,6 +35,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --binary)
             BINARY_PATH="$2"
+            shift 2
+            ;;
+        --viewer)
+            VIEWER_PATH="$2"
             shift 2
             ;;
         --tag|--from-tag)
@@ -47,15 +53,21 @@ while [[ $# -gt 0 ]]; do
             BUILD_LOCAL=true
             shift
             ;;
+        --allow-unsigned-digest)
+            ALLOW_UNSIGNED_DIGEST=true
+            shift
+            ;;
         -h|--help)
-            echo "Usage: $0 [--restart] [--binary <path>] [--tag <vX.Y.Z>] [--run-id <id>] [--local]"
+            echo "Usage: $0 [--restart] [--binary <path>] [--viewer <path>] [--tag <vX.Y.Z>] [--run-id <id>] [--local] [--allow-unsigned-digest]"
             echo ""
             echo "Options:"
-            echo "  --restart        Gracefully stop running daemon and restart via LaunchServices after install"
-            echo "  --binary <path>  Install specified pre-built binary (e.g. from GitHub CI)"
-            echo "  --tag <vX.Y.Z>   Download and install binary from GitHub Release tag (default: latest)"
-            echo "  --run-id <id>    Download and install artifact from GitHub Actions workflow run"
-            echo "  --local          Compile release binary locally via cargo (discouraged; CI is preferred)"
+            echo "  --restart                Gracefully stop running daemon and restart via LaunchServices after install"
+            echo "  --binary <path>          Install specified pre-built binary (e.g. from GitHub CI)"
+            echo "  --viewer <path>          Install specified pre-built tetherly-viewer binary inside Contents/MacOS/"
+            echo "  --tag <vX.Y.Z>           Download and install binary from GitHub Release tag (default: latest)"
+            echo "  --run-id <id>            Download and install artifact from GitHub Actions workflow run"
+            echo "  --local                  Compile release binary locally via cargo (discouraged; CI is preferred)"
+            echo "  --allow-unsigned-digest  Skip mandatory SHA256SUMS enforcement for CI downloads"
             exit 0
             ;;
         *)
@@ -86,23 +98,36 @@ if [ -n "$BINARY_PATH" ]; then
         exit 1
     fi
     echo "==> Using provided binary: $BINARY_PATH"
+    if [ -z "$VIEWER_PATH" ]; then
+        SIBLING_VIEWER="$(dirname "$BINARY_PATH")/tetherly-viewer-macos-arm64"
+        if [ -f "$SIBLING_VIEWER" ]; then
+            VIEWER_PATH="$SIBLING_VIEWER"
+        elif [ -f "$(dirname "$BINARY_PATH")/tetherly-viewer" ]; then
+            VIEWER_PATH="$(dirname "$BINARY_PATH")/tetherly-viewer"
+        fi
+    fi
 elif [ -n "$FROM_RUN" ]; then
     echo "==> Downloading artifact from GitHub Actions run $FROM_RUN..."
     TMP_CLEANUP=$(mktemp -d /tmp/tetherly-ci-XXXXXX)
     # §212: digest-check like deploy.sh does — an unverified binary must not
     # reach /Applications just because it came from a different door.
     gh run download "$FROM_RUN" -n "tetherly-macos-arm64" -D "$TMP_CLEANUP"
+    gh run download "$FROM_RUN" -n "tetherly-viewer-macos-arm64" -D "$TMP_CLEANUP" || true
     gh run download "$FROM_RUN" -n "tetherly-release-digests" -D "$TMP_CLEANUP" || true
     BINARY_PATH="$TMP_CLEANUP/tetherly-macos-arm64"
+    [ -f "$TMP_CLEANUP/tetherly-viewer-macos-arm64" ] && VIEWER_PATH="$TMP_CLEANUP/tetherly-viewer-macos-arm64"
 elif [ -n "$FROM_TAG" ]; then
     echo "==> Downloading artifact from GitHub Release tag $FROM_TAG..."
     TMP_CLEANUP=$(mktemp -d /tmp/tetherly-ci-XXXXXX)
     gh release download "$FROM_TAG" -p "tetherly-macos-arm64" -p "SHA256SUMS" -D "$TMP_CLEANUP"
+    gh release download "$FROM_TAG" -p "tetherly-viewer-macos-arm64" -D "$TMP_CLEANUP" || true
     BINARY_PATH="$TMP_CLEANUP/tetherly-macos-arm64"
+    [ -f "$TMP_CLEANUP/tetherly-viewer-macos-arm64" ] && VIEWER_PATH="$TMP_CLEANUP/tetherly-viewer-macos-arm64"
 elif [ "$BUILD_LOCAL" = true ]; then
     echo "==> Building release binary locally via cargo..."
-    cargo build --release -p tetherly-node -p tetherly-cli
+    cargo build --release -p tetherly-node -p tetherly-cli -p tetherly-viewer
     BINARY_PATH="$REPO_ROOT/target/release/tetherly"
+    [ -f "$REPO_ROOT/target/release/tetherly-viewer" ] && VIEWER_PATH="$REPO_ROOT/target/release/tetherly-viewer"
 else
     # Default: download the latest release artifact from GitHub CI. There is
     # deliberately NO local-build fallback (the repo is CI-only by design —
@@ -115,17 +140,36 @@ else
     echo "==> No binary specified, downloading latest CI release ($LATEST_TAG)..."
     TMP_CLEANUP=$(mktemp -d /tmp/tetherly-ci-XXXXXX)
     gh release download "$LATEST_TAG" -p "tetherly-macos-arm64" -p "SHA256SUMS" -D "$TMP_CLEANUP"
+    gh release download "$LATEST_TAG" -p "tetherly-viewer-macos-arm64" -D "$TMP_CLEANUP" || true
     BINARY_PATH="$TMP_CLEANUP/tetherly-macos-arm64"
+    [ -f "$TMP_CLEANUP/tetherly-viewer-macos-arm64" ] && VIEWER_PATH="$TMP_CLEANUP/tetherly-viewer-macos-arm64"
 fi
 
-# §212: verify the downloaded binary against SHA256SUMS (single choke point
-# for all download modes; --binary from a trusted local path stays exempt).
-if [ -n "$TMP_CLEANUP" ] && [ -s "$TMP_CLEANUP/SHA256SUMS" ]; then
-    expected=$(awk -v name="$(basename "$BINARY_PATH")" '$2 == name || $2 == "./" name || $2 == "*" name {print $1; exit}' "$TMP_CLEANUP/SHA256SUMS")
-    actual=$(shasum -a 256 "$BINARY_PATH" | awk '{print $1}')
-    if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
-        echo "Error: digest mismatch for $(basename "$BINARY_PATH"); refusing install." >&2
-        exit 1
+# §212: verify the downloaded binary against SHA256SUMS (fail-closed unless
+# --allow-unsigned-digest is explicitly passed; --binary from a local path is exempt).
+if [ -n "$TMP_CLEANUP" ]; then
+    if [ ! -s "$TMP_CLEANUP/SHA256SUMS" ]; then
+        if [ "$ALLOW_UNSIGNED_DIGEST" = true ]; then
+            echo "WARN: SHA256SUMS missing; continuing because --allow-unsigned-digest was passed." >&2
+        else
+            echo "Error: SHA256SUMS manifest is missing for CI download; refusing install (pass --allow-unsigned-digest to override)." >&2
+            exit 1
+        fi
+    else
+        expected=$(awk -v name="$(basename "$BINARY_PATH")" '$2 == name || $2 == "./" name || $2 == "*" name {print $1; exit}' "$TMP_CLEANUP/SHA256SUMS")
+        actual=$(shasum -a 256 "$BINARY_PATH" | awk '{print $1}')
+        if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+            echo "Error: digest mismatch for $(basename "$BINARY_PATH"); refusing install." >&2
+            exit 1
+        fi
+        if [ -n "$VIEWER_PATH" ] && [ -f "$VIEWER_PATH" ]; then
+            expected_v=$(awk -v name="$(basename "$VIEWER_PATH")" '$2 == name || $2 == "./" name || $2 == "*" name {print $1; exit}' "$TMP_CLEANUP/SHA256SUMS")
+            actual_v=$(shasum -a 256 "$VIEWER_PATH" | awk '{print $1}')
+            if [ -z "$expected_v" ] || [ "$actual_v" != "$expected_v" ]; then
+                echo "Error: digest mismatch for $(basename "$VIEWER_PATH"); refusing install." >&2
+                exit 1
+            fi
+        fi
     fi
 fi
 
@@ -190,6 +234,12 @@ mkdir -p "$STAGED_APP/Contents/Resources"
 cp "$BINARY_PATH" "$STAGED_APP/Contents/MacOS/Tetherly"
 chmod +x "$STAGED_APP/Contents/MacOS/Tetherly"
 
+if [ -n "$VIEWER_PATH" ] && [ -f "$VIEWER_PATH" ]; then
+    echo "==> Bundling tetherly-viewer into app bundle..."
+    cp "$VIEWER_PATH" "$STAGED_APP/Contents/MacOS/tetherly-viewer"
+    chmod +x "$STAGED_APP/Contents/MacOS/tetherly-viewer"
+fi
+
 # §219 brand: the mango mark (client/src-tauri/icons/icon.icns, generated
 # from assets/brand/mac47054639-1024.png) becomes the bundle icon so Finder,
 # Dock and the login-items list show it instead of the generic app glyph.
@@ -239,6 +289,12 @@ codesign -f -s - \
     -r="designated => identifier \"$BUNDLE_ID\"" \
     "$STAGED_APP/Contents/MacOS/Tetherly"
 
+if [ -x "$STAGED_APP/Contents/MacOS/tetherly-viewer" ]; then
+    codesign -f -s - \
+        --identifier "${BUNDLE_ID}.viewer" \
+        "$STAGED_APP/Contents/MacOS/tetherly-viewer"
+fi
+
 codesign -f -s - \
     --identifier "$BUNDLE_ID" \
     -r="designated => identifier \"$BUNDLE_ID\"" \
@@ -248,53 +304,62 @@ echo "==> Verifying signature and DR of the staged bundle:"
 codesign -d -r- "$STAGED_APP"
 
 echo "==> Swapping staged bundle into $APP_DIR..."
+OLD_APP=""
 # Same-volume rename keeps this near-atomic; move the old bundle aside first
-# (rename onto a non-empty directory fails). The daemon is already stopped
-# at this point when --restart is used.
+# (rename onto a non-empty directory fails). When --restart is used, keep $OLD_APP
+# until /api/v1/health proves the new bundle came up cleanly, rolling back if not.
 if [ -d "$APP_DIR" ]; then
     OLD_APP="$APP_DIR.old.$$"
     mv "$APP_DIR" "$OLD_APP"
     if ! mv "$STAGED_APP" "$APP_DIR"; then
-        # Roll the previous (working) install back rather than leaving nothing.
         mv "$OLD_APP" "$APP_DIR"
         echo "Error: failed to move staged bundle into place; previous install restored." >&2
         exit 1
     fi
-    rm -rf "$OLD_APP"
 else
     mv "$STAGED_APP" "$APP_DIR"
 fi
 
 if [ "$RESTART" = true ]; then
     echo "==> [4/4] Restarting the daemon..."
-    # The LaunchAgent (RunAtLoad) is the ONE starter: `service install`
-    # bootstraps it, which launches the new binary. Also calling
-    # `open "$APP_DIR"` started a second daemon 0.4 s later (production
-    # 2026-11-26: it rotated the live tokens, then died on AddrInUse).
-    # Fall back to LaunchServices only when registration failed.
     echo "==> Ensuring daemon autostart (tetherly service install)..."
     if "$APP_DIR/Contents/MacOS/Tetherly" service install; then
-        # Already-loaded job (identical plist) is not restarted by install.
         launchctl kickstart "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
     else
         echo "WARN: service install failed — starting via LaunchServices" >&2
         open "$APP_DIR"
     fi
+    health_ready=""
     for _ in $(seq 1 40); do
-        curl -fs http://127.0.0.1:45716/api/v1/health >/dev/null 2>&1 && break
+        if curl -fs http://127.0.0.1:45716/api/v1/health >/dev/null 2>&1; then
+            health_ready=1
+            break
+        fi
         sleep 0.25
     done
+    if [ -z "$health_ready" ]; then
+        echo "Error: new daemon did not pass /api/v1/health within 10s!" >&2
+        if [ -n "$OLD_APP" ] && [ -d "$OLD_APP" ]; then
+            echo "==> Rolling back to previous bundle $OLD_APP..." >&2
+            launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+            pkill -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1 || true
+            rm -rf "$APP_DIR"
+            mv "$OLD_APP" "$APP_DIR"
+            "$APP_DIR/Contents/MacOS/Tetherly" service install >/dev/null 2>&1 || true
+            launchctl kickstart "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || open "$APP_DIR"
+        fi
+        exit 1
+    fi
+    [ -n "$OLD_APP" ] && [ -d "$OLD_APP" ] && rm -rf "$OLD_APP"
     echo "==> Verifying accessibility status:"
-    # §169: `GET /api/v1/input` (Read tier) reports the input engine state;
-    # the legacy `/api/input/ensure` is gone. This is a best-effort print.
     TOKEN_FILE="${TETHERLY_DATA_DIR:-$HOME/.local/share/tetherly}/api.token"
     if [ -r "$TOKEN_FILE" ]; then
-        # Same argv hygiene as the shutdown call above: token via stdin config.
         curl -s --config - <<CURLCFG | jq . || true
 header = "X-Tetherly-Token: $(tr -d '[:space:]' < "$TOKEN_FILE")"
 url = "http://127.0.0.1:45716/api/v1/input"
 CURLCFG
     fi
 else
+    [ -n "$OLD_APP" ] && [ -d "$OLD_APP" ] && rm -rf "$OLD_APP"
     echo "==> [4/4] Package complete: $APP_DIR is ready."
 fi

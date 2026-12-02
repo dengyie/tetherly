@@ -1053,6 +1053,9 @@ impl InputServer {
         self.set_remote_screen(remote_screen);
         self.set_remote_topology_edges(Some(entry_edge), return_mask, hop_mask, local_return_edges);
         self.set_remote_pos(entry_rem_x, entry_rem_y);
+        // Leave released non-drag buttons on peer_b (and native drag rides its
+        // own drag-source helper on peer_c), so clear held buttons on hop.
+        self.buttons_down = 0;
         self.pending.clear();
         self.push(InputKind::Enter);
         self.push(InputKind::Move {
@@ -1591,6 +1594,8 @@ pub struct InputClient<S: InputSink> {
     last_seq: u64,
     focused: bool,
     autonomous_leave: bool,
+    allow_keyboard: bool,
+    allow_mouse: bool,
     entry_edge: Option<ScreenEdge>,
     /// True after a focused move into the screen interior.
     interior: bool,
@@ -1607,12 +1612,40 @@ impl<S: InputSink> InputClient<S> {
             last_seq: 0,
             focused: false,
             autonomous_leave: false,
+            allow_keyboard: true,
+            allow_mouse: true,
             entry_edge: None,
             interior: false,
             dropped: 0,
             applied: 0,
             keys_down: std::collections::HashSet::new(),
             buttons_down: 0,
+        }
+    }
+
+    pub fn set_allow_keyboard(&mut self, allow: bool) {
+        if self.allow_keyboard != allow {
+            self.allow_keyboard = allow;
+            if !allow && !self.keys_down.is_empty() {
+                let held: Vec<u16> = self.keys_down.drain().collect();
+                for code in held {
+                    self.sink.key(code, false, 0);
+                }
+            }
+        }
+    }
+
+    pub fn set_allow_mouse(&mut self, allow: bool) {
+        if self.allow_mouse != allow {
+            self.allow_mouse = allow;
+            if !allow && self.buttons_down != 0 {
+                for &mask in &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_X1, BTN_X2] {
+                    if (self.buttons_down & mask) != 0 {
+                        self.sink.button(mask, false);
+                    }
+                }
+                self.buttons_down = 0;
+            }
         }
     }
 
@@ -1712,6 +1745,10 @@ impl<S: InputSink> InputClient<S> {
                 Ok(None)
             }
             InputKind::Move { x, y } => {
+                if !self.allow_mouse {
+                    self.dropped = self.dropped.saturating_add(1);
+                    return Ok(None);
+                }
                 if !self.focused {
                     // Resilient auto-focus on reconnect: if a remote controller reconnected
                     // and immediately transmits Move coordinates, accept focus instead of dropping.
@@ -1766,7 +1803,7 @@ impl<S: InputSink> InputClient<S> {
                 Ok(None)
             }
             InputKind::Button { mask, down } => {
-                if self.focused {
+                if self.focused && self.allow_mouse {
                     if down {
                         self.buttons_down |= mask;
                     } else {
@@ -1780,7 +1817,7 @@ impl<S: InputSink> InputClient<S> {
                 Ok(None)
             }
             InputKind::Wheel { dx, dy } => {
-                if self.focused {
+                if self.focused && self.allow_mouse {
                     self.sink.wheel(dx, dy);
                     self.applied = self.applied.saturating_add(1);
                 } else {
@@ -1789,7 +1826,7 @@ impl<S: InputSink> InputClient<S> {
                 Ok(None)
             }
             InputKind::Key { code, down, mods } => {
-                if self.focused {
+                if self.focused && self.allow_keyboard {
                     if down {
                         self.keys_down.insert(code);
                     } else {

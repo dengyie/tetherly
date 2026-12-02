@@ -102,6 +102,24 @@ function edgePairs(
   return out;
 }
 
+export type ScaleMode = "logical" | "physical";
+
+function rectDims(d: DisplayRect, scaleMode: ScaleMode): DisplayRect {
+  const sf = d.scale_factor && d.scale_factor > 0 ? d.scale_factor : 1;
+  if (scaleMode === "physical") {
+    return {
+      width: Math.max(1, Math.round(d.width * sf)),
+      height: Math.max(1, Math.round(d.height * sf)),
+      scale_factor: sf,
+    };
+  }
+  return {
+    width: Math.max(1, d.width),
+    height: Math.max(1, d.height),
+    scale_factor: sf,
+  };
+}
+
 export function computeSpatialLayout(params: {
   localId: string;
   localName: string;
@@ -111,15 +129,17 @@ export function computeSpatialLayout(params: {
   peerTopologies: PeerTopologyDto[];
   devices: Device[];
   gapPx?: number;
+  scaleMode?: ScaleMode;
 }): SpatialLayoutResult {
   const gapPx = params.gapPx ?? 48;
+  const scaleMode: ScaleMode = params.scaleMode ?? "logical";
   const devById = new Map<string, Device>();
   for (const d of params.devices) devById.set(d.id, d);
 
   const peerTopById = new Map<string, PeerTopologyDto>();
   for (const p of params.peerTopologies) peerTopById.set(p.peer_id, p);
 
-  const localDisplay: DisplayRect = params.topology?.display ?? { width: 1920, height: 1080, scale_factor: 1 };
+  const localDisplay = rectDims(params.topology?.display ?? { width: 1920, height: 1080, scale_factor: 1 }, scaleMode);
   const placed = new Map<string, SpatialNode>();
   const links: SpatialLink[] = [];
   const linkSeen = new Set<string>();
@@ -131,8 +151,8 @@ export function computeSpatialLayout(params: {
     isLocal: true,
     online: true,
     hasDraghop: (params.localCaps ?? []).includes("draghop"),
-    width: Math.max(1, localDisplay.width),
-    height: Math.max(1, localDisplay.height),
+    width: localDisplay.width,
+    height: localDisplay.height,
     scaleFactor: localDisplay.scale_factor || 1,
     x: 0,
     y: 0,
@@ -165,7 +185,7 @@ export function computeSpatialLayout(params: {
 
       const pt = peerTopById.get(targetId);
       const dev = devById.get(targetId);
-      const disp: DisplayRect = pt?.display ?? { width: 1920, height: 1080, scale_factor: 1 };
+      const disp = rectDims(pt?.display ?? { width: 1920, height: 1080, scale_factor: 1 }, scaleMode);
       const pos = neighborOffsetPos(cur, edge, disp, neighbor.offset ?? 0, gapPx);
       const node: SpatialNode = {
         id: targetId,
@@ -174,8 +194,8 @@ export function computeSpatialLayout(params: {
         isLocal: false,
         online: dev?.online ?? Boolean(pt),
         hasDraghop: (dev?.caps ?? []).includes("draghop"),
-        width: Math.max(1, disp.width),
-        height: Math.max(1, disp.height),
+        width: disp.width,
+        height: disp.height,
         scaleFactor: disp.scale_factor || 1,
         x: pos.x,
         y: pos.y,
@@ -204,7 +224,7 @@ export function computeSpatialLayout(params: {
     if (placed.has(id)) continue;
     const pt = peerTopById.get(id);
     const dev = devById.get(id);
-    const disp: DisplayRect = pt?.display ?? { width: 1440, height: 900, scale_factor: 1 };
+    const disp = rectDims(pt?.display ?? { width: 1440, height: 900, scale_factor: 1 }, scaleMode);
     const node: SpatialNode = {
       id,
       label: pt?.peer_alias ?? dev?.alias ?? dev?.name ?? id.slice(0, 10),

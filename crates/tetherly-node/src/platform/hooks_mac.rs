@@ -812,9 +812,17 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                             Some(cg_event),
                             CGEventField::ScrollWheelEventPointDeltaAxis2,
                         ) as i16;
-                        if pty != 0 || ptx != 0 {
-                            dy = pty.signum();
-                            dx = ptx.signum();
+                        thread_local! {
+                            static MAC_SCROLL_REM_X: std::cell::RefCell<i32> = const { std::cell::RefCell::new(0) };
+                            static MAC_SCROLL_REM_Y: std::cell::RefCell<i32> = const { std::cell::RefCell::new(0) };
+                        }
+                        if pty != 0 {
+                            dy = MAC_SCROLL_REM_Y
+                                .with(|r| mac_scroll_accumulate(&mut r.borrow_mut(), pty));
+                        }
+                        if ptx != 0 {
+                            dx = MAC_SCROLL_REM_X
+                                .with(|r| mac_scroll_accumulate(&mut r.borrow_mut(), ptx));
                         }
                     }
                     if dy != 0 || dx != 0 {
@@ -865,15 +873,29 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                     if armed && (is_combo || is_triple_tap) {
                         ESC_TAP_COUNT.store(0, Ordering::SeqCst);
                         ctx.keyboard_armed.store(false, Ordering::SeqCst);
+                        if let Ok(mut pressed) = ctx.pressed_modifiers.lock() {
+                            for mac_key in pressed.drain() {
+                                if let Some(vk) = mac_keycode_to_win_vk(mac_key) {
+                                    let _ = ctx.tx.send(RawInput::Key {
+                                        code: vk,
+                                        down: false,
+                                    });
+                                }
+                            }
+                        }
+                        drain_swallowed_mac_keys(&ctx.tx);
                         set_mouse_cursor_associated(true);
                         let _ = ctx.tx.send(RawInput::EmergencyEscape);
-                        return event.as_ptr();
+                        return std::ptr::null_mut();
                     }
                 }
 
                 if armed {
                     match armed_key_decision(keycode) {
                         ArmedKeyDecision::Forward { vk } => {
+                            if (vk as usize) < SWALLOWED_MAC_KEYS.len() {
+                                SWALLOWED_MAC_KEYS[vk as usize].store(true, Ordering::SeqCst);
+                            }
                             let _ = ctx.tx.send(RawInput::Key {
                                 code: vk,
                                 down: true,
@@ -888,24 +910,22 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
             }
             CGEventType::KeyUp => {
                 let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
-                if armed {
-                    let keycode = CGEvent::integer_value_field(
-                        Some(cg_event),
-                        CGEventField::KeyboardEventKeycode,
-                    ) as u16;
-                    match armed_key_decision(keycode) {
-                        ArmedKeyDecision::Forward { vk } => {
-                            let _ = ctx.tx.send(RawInput::Key {
-                                code: vk,
-                                down: false,
-                            });
-                            std::ptr::null_mut()
-                        }
-                        ArmedKeyDecision::PassThrough => event.as_ptr(),
+                let keycode = CGEvent::integer_value_field(
+                    Some(cg_event),
+                    CGEventField::KeyboardEventKeycode,
+                ) as u16;
+                if let ArmedKeyDecision::Forward { vk } = armed_key_decision(keycode) {
+                    let was_swallowed = (vk as usize) < SWALLOWED_MAC_KEYS.len()
+                        && SWALLOWED_MAC_KEYS[vk as usize].swap(false, Ordering::SeqCst);
+                    if armed || was_swallowed {
+                        let _ = ctx.tx.send(RawInput::Key {
+                            code: vk,
+                            down: false,
+                        });
+                        return std::ptr::null_mut();
                     }
-                } else {
-                    event.as_ptr()
                 }
+                event.as_ptr()
             }
             CGEventType::FlagsChanged => {
                 let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
@@ -950,18 +970,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 }
 
                 let is_down = if let Ok(mut pressed) = ctx.pressed_modifiers.lock() {
-                    if flags.contains(mask) && !mask.is_empty() {
-                        if pressed.contains(&keycode) {
-                            pressed.remove(&keycode);
-                            false
-                        } else {
-                            pressed.insert(keycode);
-                            true
-                        }
-                    } else {
-                        pressed.remove(&keycode);
-                        false
-                    }
+                    mac_modifier_is_down(flags.bits(), keycode, flags.contains(mask), &mut pressed)
                 } else {
                     flags.contains(mask)
                 };
@@ -1146,6 +1155,71 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
         .map_err(CoreError::Json)?;
 
     Ok(control)
+}
+
+/// Pure continuous-scroll point accumulator for smooth macOS trackpads
+/// (~12 pt per discrete wheel detent instead of `signum()`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn mac_scroll_accumulate(rem: &mut i32, pts: i16) -> i16 {
+    const PTS_PER_DETENT: i32 = 12;
+    *rem += pts as i32;
+    let detents = *rem / PTS_PER_DETENT;
+    *rem -= detents * PTS_PER_DETENT;
+    detents.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// Resolve modifier down/up from hardware device-dependent `CGEventFlags`
+/// bits when present (0x0001..=0x2000), falling back to aggregate mask toggle
+/// only if device bits are absent. Prevents state inversion across armed boundaries.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn mac_modifier_is_down(
+    flags_bits: u64,
+    keycode: u16,
+    agg_down: bool,
+    pressed: &mut std::collections::HashSet<u16>,
+) -> bool {
+    const DEVICE_MOD_MASK: u64 = 0x207F;
+    let dev_bit: u64 = match keycode {
+        0x3B => 0x0001, // Left Ctrl
+        0x3E => 0x2000, // Right Ctrl
+        0x38 => 0x0002, // Left Shift
+        0x3C => 0x0004, // Right Shift
+        0x37 => 0x0008, // Left Cmd
+        0x36 => 0x0010, // Right Cmd
+        0x3A => 0x0020, // Left Alt/Opt
+        0x3D => 0x0040, // Right Alt/Opt
+        _ => 0,
+    };
+    let is_down = if dev_bit != 0 && (flags_bits & DEVICE_MOD_MASK) != 0 {
+        (flags_bits & dev_bit) != 0
+    } else if agg_down {
+        !pressed.contains(&keycode)
+    } else {
+        false
+    };
+    if is_down {
+        pressed.insert(keycode);
+    } else {
+        pressed.remove(&keycode);
+    }
+    is_down
+}
+
+#[cfg(target_os = "macos")]
+static SWALLOWED_MAC_KEYS: [std::sync::atomic::AtomicBool; 256] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 256];
+
+#[cfg(target_os = "macos")]
+pub(super) fn drain_swallowed_mac_keys(tx: &std::sync::mpsc::Sender<RawInput>) {
+    use std::sync::atomic::Ordering;
+    for (vk, slot) in SWALLOWED_MAC_KEYS.iter().enumerate() {
+        if slot.swap(false, Ordering::SeqCst) {
+            let _ = tx.send(RawInput::Key {
+                code: vk as u16,
+                down: false,
+            });
+        }
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

@@ -3,6 +3,7 @@
   import type { Api } from "../lib/api/client";
   import { bytes, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
+  import CodeBlock from "../lib/ui/CodeBlock.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
@@ -157,6 +158,12 @@
                 <div class="text-[12.5px]">{c.title}</div>
                 <div class="sub">来自 {c.source} · {whenMs(c.expires_ms)} 过期</div>
               </div>
+              {#if api}
+                <div class="acts shrink-0">
+                  <button type="button" class="btn btn-sm" onclick={() => void withToast(() => api!.copyNotify({ id: c.id }), "已复制")}>复制</button>
+                  <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.dismissNotify({ id: c.id })).then(refreshSecondary)}>忽略</button>
+                </div>
+              {/if}
             </div>
           {/each}
         {/if}
@@ -242,9 +249,14 @@
   {#if clipContent?.has_text && clipContent.text}
     <div class="list-title">
       当前剪贴板文本
-      <span class="acts"><button type="button" class="btn btn-sm" onclick={() => copyLocalText(clipContent!.text!)}>复制当前内容</button></span>
+      <span class="acts flex items-center gap-1.5">
+        <button type="button" class="btn btn-sm" onclick={() => copyLocalText(clipContent!.text!)}>复制当前内容</button>
+        {#if api}
+          <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.clearClip(), "已清空剪贴板历史").then(refreshSecondary)}>清空</button>
+        {/if}
+      </span>
     </div>
-    <div class="list pad"><pre class="m-0 whitespace-pre-wrap break-words text-xs text-[var(--fg-2)]">{clipContent.text}</pre></div>
+    <CodeBlock filename="clipboard.txt" code={clipContent.text} maxHeight="180px" />
   {/if}
 
   <div class="list-title">历史记录 <span class="acts dim">{clipHistory?.total ?? 0}</span></div>
@@ -280,7 +292,15 @@
           <button type="submit" class="btn btn-sm btn-primary" disabled={!api || busy || !msgText.trim()}>发送</button>
         </form>
       </div>
-      <div class="list-title">消息记录 <span class="acts dim">{msgHistory?.total ?? data?.messages.length ?? 0}</span></div>
+      <div class="list-title">
+        消息记录
+        <span class="acts flex items-center gap-2 dim">
+          <span>{msgHistory?.total ?? data?.messages.length ?? 0}</span>
+          {#if api && (msgHistory?.messages.length || data?.messages.length)}
+            <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.clearMessages(), "消息记录已清空").then(refreshSecondary)}>清空</button>
+          {/if}
+        </span>
+      </div>
       <div class="list">
         {#each msgHistory?.messages ?? data?.messages ?? [] as m (m.id)}
           <div class="row compact hov">
@@ -305,7 +325,15 @@
           <button type="submit" class="btn btn-sm btn-primary" disabled={!api || busy || !handoffUrl.trim()}>投递</button>
         </form>
       </div>
-      <div class="list-title">接力收件箱 <span class="acts dim">{handoffInbox?.count ?? data?.handoffs.length ?? 0}</span></div>
+      <div class="list-title">
+        接力收件箱
+        <span class="acts flex items-center gap-2 dim">
+          <span>{handoffInbox?.count ?? data?.handoffs.length ?? 0}</span>
+          {#if api && (handoffInbox?.entries.length || data?.handoffs.length)}
+            <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.clearHandoffInbox(), "接力收件箱已清空").then(refreshSecondary)}>清空</button>
+          {/if}
+        </span>
+      </div>
       <div class="list">
         {#if handoffInbox}
           {#each handoffInbox.entries as h (h.id)}

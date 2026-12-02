@@ -60,6 +60,13 @@ const V1_ADMIN_PATHS: &[&str] = &[
     "/api/v1/transfers/batch",
     "/api/v1/screen/snapshot",
     "/api/v1/screen/whiteboard/export",
+    // On Windows the daemon runs as LocalSystem: action registration and
+    // policy mutations control OS command execution, so keep them Admin-tier.
+    "/api/v1/action/local",
+    "/api/v1/action/policy",
+    // Screen recording/playback start accept arbitrary output/input paths.
+    "/api/v1/screen/recording/start",
+    "/api/v1/screen/playback/start",
 ];
 
 /// Tier a `/api/v1` request needs, or `None` when it is open. Only
@@ -69,12 +76,15 @@ pub fn v1_required_tier(method: &str, path: &str) -> Option<Tier> {
     let (path_only, query) = path
         .split_once('?')
         .map_or((path, None), |(p, q)| (p, Some(q)));
-    let output_requested = query.is_some_and(|q| {
-        q.split('&').any(|part| {
-            let (key, value) = part.split_once('=').unwrap_or((part, ""));
-            key == "out" && !value.is_empty()
+    let query_param = |name: &str| -> Option<&str> {
+        query.and_then(|q| {
+            q.split('&').find_map(|part| {
+                let (key, value) = part.split_once('=').unwrap_or((part, ""));
+                (key == name && !value.is_empty()).then_some(value)
+            })
         })
-    });
+    };
+    let output_requested = query_param("out").is_some();
     if method == "GET" {
         if path_only == "/api/v1/health" {
             return None;
@@ -91,10 +101,29 @@ pub fn v1_required_tier(method: &str, path: &str) -> Option<Tier> {
         {
             return Some(Tier::Admin);
         }
+        // Absolute paths during replay probe arbitrary locations outside data_dir and
+        // require Admin tier; relative data_dir paths stay Read-tier (traversal guarded in handler).
+        if path_only == "/api/v1/screen/recording/replay" {
+            if let Some(val) = query_param("path") {
+                let lower = val.to_ascii_lowercase();
+                let is_abs = val.starts_with('/')
+                    || val.starts_with('\\')
+                    || lower.starts_with("%2f")
+                    || lower.starts_with("%5c")
+                    || val.contains(':')
+                    || lower.contains("%3a");
+                if is_abs {
+                    return Some(Tier::Admin);
+                }
+            }
+        }
         return Some(Tier::Read);
     }
     Some(
-        if V1_ADMIN_PATHS.contains(&path_only) || path_only == "/api/v1/screen/recording/snapshot" {
+        if V1_ADMIN_PATHS.contains(&path_only)
+            || path_only == "/api/v1/screen/recording/snapshot"
+            || path_only.starts_with("/api/v1/action/local/")
+        {
             Tier::Admin
         } else {
             Tier::Write
@@ -468,6 +497,24 @@ mod tests {
             t("GET", "/api/v1/screen/snapshot?out=escape.bmp"),
             Some(Tier::Admin)
         );
+        assert_eq!(
+            t(
+                "GET",
+                "/api/v1/screen/recording/replay?path=recordings/a.trec"
+            ),
+            Some(Tier::Read)
+        );
+        assert_eq!(
+            t("GET", "/api/v1/screen/recording/replay?path=/etc/passwd"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            t(
+                "GET",
+                "/api/v1/screen/recording/replay?path=C:\\Windows\\win.ini"
+            ),
+            Some(Tier::Admin)
+        );
         assert_eq!(t("POST", "/api/v1/health"), Some(Tier::Write));
         assert_eq!(t("POST", "/api/v1/system/restart"), Some(Tier::Admin));
         assert_eq!(
@@ -544,7 +591,36 @@ mod tests {
             v1_required_tier("POST", "/api/v1/system/shutdown"),
             Some(Tier::Admin)
         );
-        assert_eq!(V1_ADMIN_PATHS.len(), 8, "new admin paths extend this pin");
+        assert_eq!(
+            v1_required_tier("POST", "/api/v1/action/local"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("DELETE", "/api/v1/action/local/backup"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("PATCH", "/api/v1/action/policy"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("POST", "/api/v1/screen/recording/start"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("POST", "/api/v1/screen/playback/start"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("GET", "/api/v1/screen/recording/replay?path=C:/secret"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("POST", "/api/v1/transfers/client"),
+            Some(Tier::Write)
+        );
+        assert_eq!(v1_required_tier("GET", "/api/v1/doctor"), Some(Tier::Read));
+        assert_eq!(V1_ADMIN_PATHS.len(), 12, "new admin paths extend this pin");
     }
 
     #[test]

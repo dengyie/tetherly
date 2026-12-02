@@ -7,6 +7,7 @@
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
+  import SegmentedControl from "../lib/ui/SegmentedControl.svelte";
   import StatusIndicator from "../lib/ui/StatusIndicator.svelte";
 
   let { list, api }: { list: Device[]; api: Api } = $props();
@@ -15,9 +16,27 @@
   const blocked = $derived(list.filter((d) => d.blocked));
 
   let busyId: string | null = $state(null);
+  let query = $state("");
+  let statusFilter = $state("all");
+  let lastProbe: Record<string, unknown> | null = $state(null);
   let dialTarget = $state("");
   let dialPin = $state("");
   let dialBusy = $state(false);
+
+  const visibleTrusted = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    return trusted.filter((d) => {
+      if (statusFilter === "online" && !d.online) return false;
+      if (statusFilter === "offline" && d.online) return false;
+      if (!q) return true;
+      return (
+        d.name.toLowerCase().includes(q) ||
+        (d.alias ?? "").toLowerCase().includes(q) ||
+        d.id.toLowerCase().includes(q) ||
+        (d.addr ?? "").toLowerCase().includes(q)
+      );
+    });
+  });
 
   let detailId: string | null = $state(null);
   const selectedDevice = $derived(detailId ? (list.find((d) => d.id === detailId) ?? null) : null);
@@ -67,7 +86,12 @@
   const connect = (d: Device) => run(d.id, () => api.connectDevice(d.id), `正在连接 ${d.name}…`);
   const disconnect = (d: Device) => run(d.id, () => api.disconnectDevice(d.id), `已断开 ${d.name}`);
   const ping = (d: Device) => run(d.id, () => api.pingDevice(d.id), `已发送 Ping 至 ${d.name}`);
-  const probe = (d: Device) => run(d.id, () => api.probeDevice(d.id), `已完成链路探测：${d.name}`);
+  const probe = (d: Device) =>
+    run(d.id, async () => {
+      const rep = await api.probeDevice(d.id);
+      lastProbe = rep;
+      return rep;
+    }, `已完成链路探测：${d.name}`);
   const attach = (d: Device) => run(d.id, () => api.attachInput({ peer: d.id }), `正在将键鼠切入 ${d.name}`);
   const block = (d: Device) => run(d.id, () => api.blockDevice(d.id), `已屏蔽 ${d.name}`);
   const unblock = (d: Device) => run(d.id, () => api.unblockDevice(d.id), `已解除屏蔽 ${d.name}`);
@@ -158,12 +182,30 @@
   </div>
 {/if}
 
-<div class="list-title">已配对 <span class="acts dim">{trusted.length}</span></div>
+<div class="list-title">已配对 <span class="acts dim">{visibleTrusted.length} / {trusted.length}</span></div>
+<div class="flex flex-wrap items-center gap-2">
+  <div class="relative flex items-center flex-1 min-w-[180px]">
+    <span class="pointer-events-none absolute left-2.5 text-[var(--muted)] inline-flex"><Icon name="search" size={13} /></span>
+    <input class="input w-full pl-7" bind:value={query} placeholder="按设备名、别名、地址过滤…" aria-label="过滤已配对设备" />
+  </div>
+  <SegmentedControl
+    size="sm"
+    bind:value={statusFilter}
+    ariaLabel="在线状态过滤"
+    options={[
+      { value: "all", label: "全部", badge: trusted.length },
+      { value: "online", label: "在线", badge: trusted.filter((d) => d.online).length },
+      { value: "offline", label: "离线", badge: trusted.filter((d) => !d.online).length },
+    ]}
+  />
+</div>
 <div class="list">
   {#if trusted.length === 0}
     <EmptyState icon="link" title="还没有已配对设备" description="在另一台设备上拨号即可配对。" />
+  {:else if visibleTrusted.length === 0}
+    <EmptyState compact icon="search" title="没有匹配的设备" description="请调整筛选条件。" />
   {:else}
-    {#each trusted as d (d.id)}
+    {#each visibleTrusted as d (d.id)}
       <div class="row hov flex-wrap">
         <span class="ic lg"><Icon name={platformIcon(d.platform)} size={16} /></span>
         <div class="main cursor-pointer" role="button" tabindex="0" onclick={() => (detailId = d.id)} onkeydown={(e) => e.key === "Enter" && (detailId = d.id)}>
@@ -241,6 +283,13 @@
           {/if}
         </div>
       </div>
+
+      {#if lastProbe}
+        <div class="rounded-lg border border-[var(--line-2)] bg-[var(--card-2)] p-2.5 text-[11.5px] mono">
+          <div class="mb-1 text-[10.5px] font-sans font-medium text-[var(--muted)]">最近探测结果</div>
+          <div class="break-words">{JSON.stringify(lastProbe)}</div>
+        </div>
+      {/if}
     </div>
   {/if}
   {#snippet footer()}

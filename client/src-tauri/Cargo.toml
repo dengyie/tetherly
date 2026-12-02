@@ -7,10 +7,6 @@ rust-version.workspace = true
 description = "Tauri 2 desktop shell for the Tetherly control client (M3)"
 publish = false
 
-[lib]
-name = "tetherly_shell"
-crate-type = ["rlib"]
-
 [build-dependencies]
 tauri-build = { version = "2.6", features = [] }
 

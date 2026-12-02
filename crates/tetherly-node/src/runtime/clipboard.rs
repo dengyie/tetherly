@@ -806,7 +806,30 @@ impl Node {
         }
         let set = {
             let hubs = self.shared.hubs.lock().expect("hubs");
-            hubs.clip.preview_local(&text)?
+            match hubs.clip.preview_local(&text) {
+                Ok(s) => s,
+                Err(tetherly_core::CoreError::ClipboardTooLarge) => {
+                    *self
+                        .shared
+                        .last_auto_sync_hash
+                        .lock()
+                        .expect("last_auto_sync_hash") = Some(hash.clone());
+                    self.record_audit(
+                        AuditCategory::Clipboard,
+                        AuditSeverity::Warning,
+                        "clipboard_payload_too_large",
+                        None::<String>,
+                        format!(
+                            "Skipped auto-sync for oversized clipboard payload ({} bytes, sha256={})",
+                            text.len(),
+                            hash
+                        ),
+                        false,
+                    );
+                    return Ok(delivered);
+                }
+                Err(e) => return Err(e),
+            }
         };
         let Some(set) = set else {
             return Ok(delivered);

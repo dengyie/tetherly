@@ -393,6 +393,130 @@ pub(crate) fn spawn_as_console_user(
     }
 }
 
+/// Run an action command + args under the logged-in interactive console user's
+/// Medium-IL token on Windows (never as `LocalSystem`), waiting up to
+/// `timeout` and terminating the process cleanly if the deadline expires.
+#[cfg(windows)]
+pub(crate) fn run_command_as_console_user(
+    command: &str,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::os::windows::process::ExitStatusExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    };
+
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(quote_win_arg(command));
+    for a in args {
+        parts.push(quote_win_arg(a));
+    }
+    let line = parts.join(" ");
+
+    let child = crate::platform::opener_session::spawn_as_console_user_resolved(&line)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+
+    unsafe {
+        let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let wait_res = WaitForSingleObject(child.process, wait_ms);
+        if wait_res != WAIT_OBJECT_0 {
+            let _ = TerminateProcess(child.process, 1);
+            let _ = WaitForSingleObject(child.process, 2000);
+            CloseHandle(child.thread);
+            CloseHandle(child.process);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "console-user action command timed out",
+            ));
+        }
+        let mut code: u32 = 1;
+        let _ = GetExitCodeProcess(child.process, &mut code);
+        CloseHandle(child.thread);
+        CloseHandle(child.process);
+        Ok(std::process::ExitStatus::from_raw(code))
+    }
+}
+
+/// Variant of [`spawn_as_console_user`] where `lpApplicationName` is `NULL` so
+/// `CreateProcessAsUserW` resolves `command` across the user's `PATH`.
+#[cfg(windows)]
+fn spawn_as_console_user_resolved(line: &str) -> Result<ConsoleUserChild, CoreError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Environment::{
+        CreateEnvironmentBlock, DestroyEnvironmentBlock,
+    };
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+        STARTUPINFOW,
+    };
+
+    let refused =
+        |what: &str| CoreError::OpenRefused(format!("{what}: {}", std::io::Error::last_os_error()));
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let mut cmd = wide(line);
+    let mut desktop = wide(r"winsta0\default");
+
+    unsafe {
+        let session = WTSGetActiveConsoleSessionId();
+        if session == u32::MAX {
+            return Err(CoreError::OpenRefused(
+                "no interactive console session".into(),
+            ));
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        if WTSQueryUserToken(session, &mut token) == 0 {
+            return Err(refused("WTSQueryUserToken"));
+        }
+        let mut raw_env: *mut core::ffi::c_void = std::ptr::null_mut();
+        let have_env = CreateEnvironmentBlock(&mut raw_env, token, 0) != 0;
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.lpDesktop = desktop.as_mut_ptr();
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let flags = CREATE_NO_WINDOW
+            | if have_env {
+                CREATE_UNICODE_ENVIRONMENT
+            } else {
+                0
+            };
+        let ok = CreateProcessAsUserW(
+            token,
+            std::ptr::null(),
+            cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            flags,
+            if have_env {
+                raw_env
+            } else {
+                std::ptr::null_mut()
+            },
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        );
+        let err = (ok == 0).then(|| refused("CreateProcessAsUserW"));
+        if have_env {
+            DestroyEnvironmentBlock(raw_env);
+        }
+        CloseHandle(token);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(ConsoleUserChild {
+            process: pi.hProcess,
+            thread: pi.hThread,
+            pid: pi.dwProcessId,
+        })
+    }
+}
+
 impl Opener for SystemOpener {
     fn open(&self, url: &str) -> Result<(), CoreError> {
         #[cfg(windows)]

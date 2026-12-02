@@ -199,6 +199,9 @@ impl Node {
                                     // of heap allocs under the sink lock, so only
                                     // the cursor scalars are synced; the trace is
                                     // refreshed on every other event kind.
+                                    let pol = node.input_policy();
+                                    client.set_allow_keyboard(pol.allow_keyboard);
+                                    client.set_allow_mouse(pol.allow_mouse);
                                     let is_move = matches!(ev.kind, InputKind::Move { .. });
                                     let is_leave = matches!(ev.kind, InputKind::Leave);
                                     // v0.2.89 / v0.4.5: if LMB is held on `Leave`, hold off releasing

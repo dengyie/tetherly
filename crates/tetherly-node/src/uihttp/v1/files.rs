@@ -282,6 +282,140 @@ pub(super) fn post_native_drag_result(node: &Node, body: &[u8]) -> Handled {
     }
 }
 
+/// `POST /transfers/client` (`Tier::Write`): send a client-selected file via
+/// either inline `data_base64` (<= 16 MiB) or a `staged_rel` basename strictly
+/// inside `<data_dir>/send/ui/` staged by the local desktop shell.
+pub(super) async fn post_client_file_send(node: &Node, body: &[u8]) -> Handled {
+    const MAX_INLINE_BYTES: usize = 16 * 1024 * 1024;
+    let req: tetherly_api::ClientTransferRequest = parse_body(body)?;
+
+    if let Some(b64) = req.data_base64.as_deref() {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|_| error(ErrorCode::BadRequest, "invalid base64"))?;
+        if bytes.len() > MAX_INLINE_BYTES {
+            return Err(error(
+                ErrorCode::PayloadTooLarge,
+                "inline upload exceeds 16 MiB; use desktop file staging",
+            ));
+        }
+        let safe_name =
+            tetherly_core::sanitize_file_name(req.name.as_deref().unwrap_or("upload.bin"))
+                .map_err(|e| error(ErrorCode::BadRequest, format!("invalid file name: {e}")))?;
+        let target = resolve_send_target(node, req.peer.as_deref())?;
+        let digest = tetherly_core::hex_sha256(&bytes);
+        let size = bytes.len() as u64;
+        let id = node
+            .offer_and_send_bytes(&target, &safe_name, &bytes, false)
+            .await
+            .map_err(core_error)?;
+        return Ok(json(
+            200,
+            &tetherly_api::FileSendReport {
+                transfer_id: id,
+                name: safe_name,
+                size,
+                peer: target.as_str().to_string(),
+                sha256: Some(digest),
+            },
+        ));
+    }
+
+    let Some(rel) = req
+        .staged_rel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(error(
+            ErrorCode::BadRequest,
+            "either data_base64 or staged_rel must be provided",
+        ));
+    };
+    if rel.contains('/') || rel.contains('\\') || rel == "." || rel == ".." {
+        return Err(error(
+            ErrorCode::BadRequest,
+            "staged_rel must be a safe basename inside send/ui",
+        ));
+    }
+    let rel_path = std::path::Path::new(rel);
+    let mut comps = rel_path.components();
+    let single =
+        matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
+    if rel_path.is_absolute() || !single {
+        return Err(error(
+            ErrorCode::BadRequest,
+            "staged_rel must be a safe basename inside send/ui",
+        ));
+    }
+    let ui_dir = crate::store::send_staging_dir(node.data_dir()).join("ui");
+    let canonical_ui = std::fs::canonicalize(&ui_dir)
+        .map_err(|_| error(ErrorCode::NotFound, "staged ui directory not found"))?;
+    let candidate = canonical_ui.join(rel_path);
+    let sym = std::fs::symlink_metadata(&candidate)
+        .map_err(|_| error(ErrorCode::NotFound, "staged file not found"))?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err(error(
+            ErrorCode::BadRequest,
+            "staged source must be a regular non-symlink file",
+        ));
+    }
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|_| error(ErrorCode::NotFound, "staged file not readable"))?;
+    if !canonical.starts_with(&canonical_ui) || canonical == canonical_ui {
+        return Err(error(
+            ErrorCode::Forbidden,
+            "staged file escaped send/ui directory",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let f = std::fs::File::open(&canonical)
+            .map_err(|_| error(ErrorCode::NotFound, "staged file not readable"))?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as *mut _, &mut info) };
+        if ok == 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || info.nNumberOfLinks != 1
+        {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "refusing hardlinked or reparse-point staged file",
+            ));
+        }
+    }
+    let display_name = req.name.clone().unwrap_or_else(|| {
+        canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload.bin")
+            .to_string()
+    });
+    let safe_name = tetherly_core::sanitize_file_name(&display_name)
+        .map_err(|e| error(ErrorCode::BadRequest, format!("invalid file name: {e}")))?;
+    let target = resolve_send_target(node, req.peer.as_deref())?;
+    let size = std::fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
+    let id = node
+        .offer_and_send_file(&target, &canonical, Some(&safe_name))
+        .await
+        .map_err(core_error)?;
+    Ok(json(
+        200,
+        &tetherly_api::FileSendReport {
+            transfer_id: id,
+            name: safe_name,
+            size,
+            peer: target.as_str().to_string(),
+            sha256: None,
+        },
+    ))
+}
+
 /// `POST /transfers`: one file to one peer (legacy `/api/file/send`).
 pub(super) async fn post_file_send(node: &Node, body: &[u8]) -> Handled {
     let req: tetherly_api::FileSendRequest = parse_body(body)?;

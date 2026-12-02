@@ -7,7 +7,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache_2.0_OR_MIT-blue.svg?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-orange.svg?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Crates](https://img.shields.io/badge/Crates-7%20Modular%20Crates-purple.svg?style=flat-square)](Cargo.toml)
+[![Crates](https://img.shields.io/badge/Crates-8%20Modular%20Crates-purple.svg?style=flat-square)](Cargo.toml)
 [![Security](https://img.shields.io/badge/Crypto-SPAKE2%20%7C%20Noise%20IK-success.svg?style=flat-square)](crates/tetherly-crypto)
 [![Tests](https://img.shields.io/badge/tests-800+%20passed-brightgreen.svg?style=flat-square)]()
 
@@ -94,10 +94,11 @@ Heterogeneous desktop and mobile setups frequently suffer from protocol fragment
 
 ## Workspace Crate Topology
 
-The workspace maintains a modular separation of concerns across 7 specialized crates and 4 binaries (`tetherly`, `tetherly-viewer`, `tetherly-cli`, `android_probe`):
+The workspace maintains a modular separation of concerns across 7 specialized crates plus the contract/shell members (`tetherly-api`, `tetherly-shell`) and 4 core binaries (`tetherly`, `tetherly-viewer`, `tetherly-cli`, `android_probe`):
 
 | Crate / Binary | Path | Architectural Responsibility |
 | :--- | :--- | :--- |
+| **`tetherly-api`** | `crates/tetherly-api` | Domain-modularized `/api/v1/*` contract DTOs, `Event` / `Topic` taxonomy, and `ts-rs` TypeScript bindings generator. |
 | **`tetherly-core`** | `crates/tetherly-core` | Protocol frames, state machines, OTP heuristic parsing, rate limiters, screen tile codecs, zero OS dependencies. |
 | **`tetherly-crypto`** | `crates/tetherly-crypto` | Ed25519 identity, X25519 static exchange, Argon2id KDF, SPAKE2 password-authenticated exchange, Noise IK state. |
 | **`tetherly-net`** | `crates/tetherly-net` | TCP listener, SPAKE2 handshake pumps, Noise IK encrypted streams, mDNS discovery, and streaming file channels. |
@@ -209,10 +210,11 @@ Running daemons expose the versioned v1 contract (`/api/v1/*`, ADR-139) on `http
 | Endpoint | Method | Functional Description |
 | :--- | :--- | :--- |
 | `/api/v1/system` | `GET` | Node identity, uptime, active peers, and transport health. |
+| `/api/v1/doctor` | `GET` | Local self-check (`tetherly doctor`) across shield window, listeners, overlay sidecar, input trust/hooks, and staging cleanup. |
 | `/api/v1/pairing/pin` | `GET`/`DELETE`, `POST /api/v1/pairing/pin/rotate` | Query or revoke the 3-minute ephemeral pairing PIN; `rotate` mints a fresh one. |
 | `/api/v1/devices` | `GET` | List paired peers, link latency (RTT), tags, and profiles. |
 | `/api/v1/clip` | `GET`/`POST` | Inspect clipboard history ring buffer or synchronize content. |
-| `/api/v1/transfers` | `POST` | Initiate an outbound streaming file transfer offer. |
+| `/api/v1/transfers` | `POST` | Initiate an outbound streaming file transfer offer (`Tier::Admin` for host path, `/api/v1/transfers/client` at `Tier::Write` for inline base64 or staged `send/ui` uploads). |
 | `/api/v1/screen/start` | `POST` | Request peer permission and begin low-latency screen streaming. |
 | `/api/v1/ancs` | `GET` | Query Apple Notification Center BLE peripheral connection. |
 | `/api/v1/events` | `GET` | Server-Sent Events (SSE) feed with snapshot replay and `Last-Event-ID` resume. |

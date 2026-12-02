@@ -267,10 +267,12 @@ pub(super) fn allowed(path: &str) -> Option<&'static [&'static str]> {
         | "/api/v1/activity"
         | "/api/v1/diagnostics"
         | "/api/v1/diagnostics/sys"
-        | "/api/v1/diagnostics/logs" => Some(&["GET"]),
+        | "/api/v1/diagnostics/logs"
+        | "/api/v1/doctor" => Some(&["GET"]),
         "/api/v1/link" => Some(&["GET"]),
         "/api/v1/link/heartbeat" => Some(&["GET", "PATCH"]),
         "/api/v1/transfers" => Some(&["GET", "POST", "DELETE"]),
+        "/api/v1/transfers/client" => Some(&["POST"]),
         "/api/v1/inbox" => Some(&["GET", "DELETE", "POST"]),
         p if inbox_content_item(p).is_some() => Some(&["GET"]),
         "/api/v1/settings" => Some(&["GET", "PATCH"]),
@@ -628,6 +630,7 @@ pub(super) async fn route(
                 legacy_routes: hub.legacy.snapshot(),
             },
         )),
+        ("GET", "/api/v1/doctor") => Ok(json(200, &crate::apiv1::model::doctor(node))),
         ("GET", "/api/v1/diagnostics/sys") => match node.system_report() {
             Ok(rep) => Ok(json(
                 200,
@@ -710,6 +713,7 @@ pub(super) async fn route(
         ("POST", "/api/v1/offers/reject") => post_file_decision(node, query, body, false).await,
         ("POST", "/api/v1/transfers/multi") => post_file_send_multi(node, body).await,
         ("POST", "/api/v1/transfers/batch") => post_file_send_batch(node, body).await,
+        ("POST", "/api/v1/transfers/client") => post_client_file_send(node, body).await,
         ("POST", "/api/v1/transfers") => post_file_send(node, body).await,
         ("GET", "/api/v1/outbox") => {
             // §162b: outbox resource with the legacy peer/status/limit query.

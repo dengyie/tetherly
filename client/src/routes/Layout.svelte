@@ -4,17 +4,19 @@
   // together with the pure BFS solver in `lib/topology/spatial.ts` to render all local,
   // 1-hop, and multi-hop screens in proportional 2D coordinates, while preserving exact
   // edge-group semantics (`role="group" aria-label="{左|右|上|下}侧"`).
-  import type { CrossingConfig, Layout, PeerTopologyDto, System, Topology, TopologyPolicy } from "../lib/api/gen/api";
+  import type { CrossingConfig, InputPolicyDto, Layout, PeerTopologyDto, System, Topology, TopologyPolicy } from "../lib/api/gen/api";
   import type { DevicesState } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, peerName as activePeerName } from "../lib/stores/input";
   import type { Api } from "../lib/api/client";
-  import { computeSpatialLayout, oppositeEdge, type EdgeName, type SpatialNode } from "../lib/topology/spatial";
+  import { computeSpatialLayout, oppositeEdge, type EdgeName, type ScaleMode, type SpatialNode } from "../lib/topology/spatial";
   import { withToast } from "../lib/ui/toast";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
+  import SegmentedControl from "../lib/ui/SegmentedControl.svelte";
   import Switch from "../lib/ui/Switch.svelte";
+  import ZoomControlBar from "../lib/ui/ZoomControlBar.svelte";
 
   let {
     data,
@@ -41,17 +43,22 @@
   let topoDetail = $state<Topology | null>(null);
   let peerTopos = $state<PeerTopologyDto[]>([]);
   let policyDetail = $state<TopologyPolicy | null>(null);
+  let inputPol = $state<InputPolicyDto | null>(null);
+  let scaleMode = $state<ScaleMode>("logical");
+  let zoomPct = $state(100);
 
   async function refreshSpatial() {
     try {
-      const [t, pt, tp] = await Promise.all([
+      const [t, pt, tp, ip] = await Promise.all([
         api.topology().catch(() => null),
         api.peerTopologies().catch(() => null),
         api.topologyPolicy().catch(() => null),
+        api.inputPolicy().catch(() => null),
       ]);
       if (t && Array.isArray(t.neighbors)) topoDetail = t;
       if (pt && Array.isArray(pt.peers)) peerTopos = pt.peers;
       if (tp && typeof tp.enabled === "boolean") policyDetail = tp;
+      if (ip && typeof ip.allow_keyboard === "boolean") inputPol = ip;
     } catch {
       // Fallback gracefully to store-fed Layout slice in minimal mocks.
     }
@@ -133,16 +140,17 @@
       peerTopologies: peerTopos,
       devices: allDevices,
       gapPx: 64,
+      scaleMode,
     }),
   );
 
   // Fit 2D spatial stage cleanly inside a 560x260 canvas.
-  const STAGE_W = 540;
-  const STAGE_H = 250;
+  const STAGE_W = 560;
+  const STAGE_H = 260;
   const stageScale = $derived.by(() => {
     const bw = Math.max(1, spatial.bounds.width);
     const bh = Math.max(1, spatial.bounds.height);
-    return Math.min((STAGE_W - 24) / bw, (STAGE_H - 24) / bh);
+    return Math.min((STAGE_W - 28) / bw, (STAGE_H - 28) / bh) * (zoomPct / 100);
   });
 
   function stageRect(n: SpatialNode) {
@@ -157,6 +165,76 @@
       width: Math.max(54, Math.round(n.width * s)),
       height: Math.max(36, Math.round(n.height * s)),
     };
+  }
+
+  let draggingNode = $state<{
+    id: string;
+    startX: number;
+    startY: number;
+    dx: number;
+    dy: number;
+    snapEdge: EdgeName;
+    snapOffset: number;
+  } | null>(null);
+
+  const stageRectMap = $derived.by(() => {
+    const m = new Map<string, ReturnType<typeof stageRect>>();
+    for (const n of spatial.nodes) m.set(n.id, stageRect(n));
+    return m;
+  });
+
+  function startCanvasDrag(e: PointerEvent, n: SpatialNode) {
+    if (n.isLocal || busy) return;
+    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    draggingNode = {
+      id: n.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      dx: 0,
+      dy: 0,
+      snapEdge: "right",
+      snapOffset: 0,
+    };
+  }
+
+  function moveCanvasDrag(e: PointerEvent) {
+    if (!draggingNode) return;
+    const curNode = spatial.nodes.find((x) => x.id === draggingNode!.id);
+    const localNode = spatial.nodes.find((x) => x.isLocal);
+    if (!curNode || !localNode) return;
+    const dx = e.clientX - draggingNode.startX;
+    const dy = e.clientY - draggingNode.startY;
+    const rPeer = stageRect(curNode);
+    const rLocal = stageRect(localNode);
+    const pcx = rPeer.left + rPeer.width / 2 + dx;
+    const pcy = rPeer.top + rPeer.height / 2 + dy;
+    const lcx = rLocal.left + rLocal.width / 2;
+    const lcy = rLocal.top + rLocal.height / 2;
+    const vx = pcx - lcx;
+    const vy = pcy - lcy;
+    const snapEdge: EdgeName =
+      Math.abs(vx) >= Math.abs(vy) ? (vx >= 0 ? "right" : "left") : vy >= 0 ? "bottom" : "top";
+    const s = Math.max(0.01, stageScale);
+    const snapOffset =
+      snapEdge === "left" || snapEdge === "right"
+        ? Math.round((pcy - lcy) / s)
+        : Math.round((pcx - lcx) / s);
+    draggingNode = { ...draggingNode, dx, dy, snapEdge, snapOffset };
+  }
+
+  function endCanvasDrag() {
+    if (!draggingNode) return;
+    const d = draggingNode;
+    draggingNode = null;
+    if (Math.hypot(d.dx, d.dy) < 12) return;
+    void link(d.snapEdge, d.id, oppositeEdge(d.snapEdge), d.snapOffset);
+  }
+
+  function edgeAnchor(r: ReturnType<typeof stageRect>, edge: EdgeName) {
+    if (edge === "left") return { x: r.left, y: r.top + r.height / 2 };
+    if (edge === "right") return { x: r.left + r.width, y: r.top + r.height / 2 };
+    if (edge === "top") return { x: r.left + r.width / 2, y: r.top };
+    return { x: r.left + r.width / 2, y: r.top + r.height };
   }
 
   function peerName(id: string | null): string {
@@ -236,10 +314,11 @@
   }
   const cfg = (patch: Parameters<Api["patchTopologyConfig"]>[0]) => run(() => api.patchTopologyConfig(patch));
   const pol = (patch: Parameters<Api["patchTopologyPolicy"]>[0]) => run(() => api.patchTopologyPolicy(patch));
+  const ipol = (patch: Parameters<Api["patchInputPolicy"]>[0]) => run(() => api.patchInputPolicy(patch));
   const cfgTyped = $derived(data?.config as CrossingConfig | undefined);
 </script>
 
-<PageHeader subtitle="可视化 2D 跨屏拓扑（含多跳链路）、像素对齐与穿越调优">
+<PageHeader subtitle="可视化 2D 跨屏拓扑（支持拖拽磁吸对齐、多跳链路与像素调优）">
   {#if away}
     <button type="button" class="btn btn-sm" disabled={busy} onclick={release}><Icon name="arrow-left" size={12} />收回键鼠</button>
   {/if}
@@ -251,39 +330,87 @@
 {:else}
   <div class="list-title">
     2D 空间拓扑画布
-    <span class="acts dim">
-      {spatial.nodes.length} 块屏幕 · {spatial.links.length} 条邻接
-      {#if away && seatPeerLabel}
-        · 键鼠当前在 <strong class="text-[var(--fg)]">{seatPeerLabel}</strong>
-      {:else}
-        · 键鼠在本机
-      {/if}
+    <span class="acts flex flex-wrap items-center gap-2 dim">
+      <span>
+        {spatial.nodes.length} 块屏幕 · {spatial.links.length} 条邻接
+        {#if away && seatPeerLabel}
+          · 键鼠当前在 <strong class="text-[var(--fg)]">{seatPeerLabel}</strong>
+        {:else}
+          · 键鼠在本机
+        {/if}
+      </span>
+      <SegmentedControl
+        size="sm"
+        bind:value={scaleMode}
+        ariaLabel="画布尺寸模式"
+        options={[
+          { value: "logical", label: "逻辑尺寸" },
+          { value: "physical", label: "物理像素" },
+        ]}
+      />
+      <ZoomControlBar bind:value={zoomPct} min={50} max={160} step={10} presets={[60, 80, 100, 120, 150]} onfit={() => (zoomPct = 100)} />
     </span>
   </div>
   <div class="list pad">
     <div
-      class="relative mx-auto overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card-2)]"
+      class="relative mx-auto overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card-2)] select-none touch-none"
       style="width: 100%; max-width: {STAGE_W}px; height: {STAGE_H}px"
+      role="region"
+      aria-label="2D 空间拓扑画布"
       data-testid="spatial-canvas"
+      onpointermove={moveCanvasDrag}
+      onpointerup={endCanvasDrag}
+      onpointercancel={endCanvasDrag}
     >
+      <svg class="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
+        {#each spatial.links as lnk (`${lnk.fromId}:${lnk.fromEdge}->${lnk.toId}:${lnk.toEdge}`)}
+          {@const rf = stageRectMap.get(lnk.fromId)}
+          {@const rt = stageRectMap.get(lnk.toId)}
+          {#if rf && rt}
+            {@const p1 = edgeAnchor(rf, lnk.fromEdge)}
+            {@const p2 = edgeAnchor(rt, lnk.toEdge)}
+            <line
+              x1={p1.x}
+              y1={p1.y}
+              x2={p2.x}
+              y2={p2.y}
+              stroke="var(--accent)"
+              stroke-width="1.5"
+              stroke-dasharray="4 3"
+              stroke-opacity="0.7"
+            />
+          {/if}
+        {/each}
+      </svg>
+
       {#each spatial.nodes as n (n.id)}
         {@const r = stageRect(n)}
+        {@const isDragging = draggingNode?.id === n.id}
+        {@const dx = isDragging ? draggingNode!.dx : 0}
+        {@const dy = isDragging ? draggingNode!.dy : 0}
         {@const cursorActive = (n.isLocal && !away) || (!n.isLocal && away && seatPeerId === n.id)}
         <div
-          class="absolute flex flex-col justify-between rounded-lg border px-2 py-1.5 shadow-xs transition-all {cursorActive
-            ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
-            : n.unplaced
-              ? 'border-dashed border-[var(--line)] bg-[var(--card)] opacity-75'
-              : 'border-[var(--line)] bg-[var(--card)]'}"
-          style="left: {r.left}px; top: {r.top}px; width: {r.width}px; height: {r.height}px"
+          class="absolute flex flex-col justify-between rounded-lg border px-2 py-1.5 shadow-xs transition-colors {!n.isLocal ? 'cursor-grab active:cursor-grabbing' : ''} {isDragging
+            ? 'z-20 border-[var(--accent)] bg-[var(--accent-soft)] shadow-md'
+            : cursorActive
+              ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
+              : n.unplaced
+                ? 'border-dashed border-[var(--line)] bg-[var(--card)] opacity-75'
+                : 'border-[var(--line)] bg-[var(--card)]'}"
+          role="region"
+          aria-label="{n.label} 屏幕节点"
+          style="left: {r.left + dx}px; top: {r.top + dy}px; width: {r.width}px; height: {r.height}px"
           title="{n.label} ({n.width}×{n.height} · {Math.round(n.scaleFactor * 100)}%)"
+          onpointerdown={(e) => startCanvasDrag(e, n)}
         >
           <div class="flex items-center justify-between gap-1 text-[10.5px] leading-tight">
             <span class="inline-flex items-center gap-1 min-w-0 font-semibold truncate">
               <span class="dot shrink-0" data-state={n.online ? "online" : "offline"}></span>
               <span class="truncate">{n.label}</span>
             </span>
-            {#if n.isLocal}
+            {#if isDragging && draggingNode}
+              <span class="badge badge-accent shrink-0 text-[9px]">吸至{edgeLabel[draggingNode.snapEdge]}侧 ({draggingNode.snapOffset}px)</span>
+            {:else if n.isLocal}
               <span class="badge shrink-0 text-[9px]">本机</span>
             {:else if n.hop > 1}
               <span class="badge badge-accent shrink-0 text-[9px]">{n.hop}跳</span>
@@ -302,7 +429,7 @@
         </div>
       {/each}
     </div>
-    <p class="dim m-0 mt-2 text-[11px]">依据各端分辨率、DPI 缩放及对端邻接关系（PeerTopology.neighbors）按比例实时推演。</p>
+    <p class="dim m-0 mt-2 text-[11px]">支持直接在画布上拖动对端屏幕进行边缘磁吸连接与偏移对齐；切换「逻辑尺寸 / 物理像素」可核对高分屏映射比例。</p>
   </div>
 
   <div class="grid gap-x-4 lg:grid-cols-[1fr_280px]">
@@ -491,6 +618,24 @@
           </div>
         {/if}
       </div>
+
+      {#if inputPol}
+        <div class="list-title">键鼠通道控制策略</div>
+        <div class="list">
+          <div class="row">
+            <div class="main"><div class="name">允许键盘事件穿透</div><div class="sub">关闭后仅传输鼠标，丢弃远程键盘输入。</div></div>
+            <Switch checked={inputPol.allow_keyboard} aria-busy={busy} label="允许键盘事件穿透" onchange={(v) => ipol({ allow_keyboard: v })} />
+          </div>
+          <div class="row">
+            <div class="main"><div class="name">允许鼠标事件穿透</div><div class="sub">关闭后阻断鼠标移动、点击与滚轮注入。</div></div>
+            <Switch checked={inputPol.allow_mouse} aria-busy={busy} label="允许鼠标事件穿透" onchange={(v) => ipol({ allow_mouse: v })} />
+          </div>
+          <div class="row">
+            <div class="main"><div class="name">滚轮速度倍率</div><div class="sub mono">{inputPol.wheel_speed.toFixed(2)}x</div></div>
+            <input type="range" class="w-32" min="0.25" max="3" step="0.25" value={inputPol.wheel_speed} aria-busy={busy} onchange={(e) => ipol({ wheel_speed: num(e) })} aria-label="滚轮速度倍率" />
+          </div>
+        </div>
+      {/if}
     </div>
   </div>
 {/if}

@@ -37,6 +37,19 @@ pub(super) static MOUSE_RELAY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
+static SCREEN_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(windows)]
+static SCREEN_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(windows)]
+pub(super) fn refresh_win_hook_screen_size() {
+    use std::sync::atomic::Ordering;
+    let (w, h) = screen_size();
+    SCREEN_W.store(w, Ordering::Relaxed);
+    SCREEN_H.store(h, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
 impl HookControl {
     pub fn is_armed(&self) -> bool {
         MOUSE_RELAY.load(std::sync::atomic::Ordering::SeqCst)
@@ -111,17 +124,20 @@ impl HookControl {
                 let port = unsafe { &*(port_addr as *const objc2_core_foundation::CFMachPort) };
                 objc2_core_graphics::CGEvent::tap_enable(port, true);
             }
-        } else if let Ok(mut pressed) = self.pressed_modifiers.lock() {
-            // Seat returning to Local: flush key-up events for any held modifiers to remote
-            // before clearing, preventing stuck modifiers (Shift, Ctrl, Alt, Command) on target.
-            for mac_key in pressed.drain() {
-                if let Some(vk) = mac_keycode_to_win_vk(mac_key) {
-                    let _ = self.tx.send(RawInput::Key {
-                        code: vk,
-                        down: false,
-                    });
+        } else {
+            if let Ok(mut pressed) = self.pressed_modifiers.lock() {
+                // Seat returning to Local: flush key-up events for any held modifiers to remote
+                // before clearing, preventing stuck modifiers (Shift, Ctrl, Alt, Command) on target.
+                for mac_key in pressed.drain() {
+                    if let Some(vk) = mac_keycode_to_win_vk(mac_key) {
+                        let _ = self.tx.send(RawInput::Key {
+                            code: vk,
+                            down: false,
+                        });
+                    }
                 }
             }
+            super::hooks_mac::drain_swallowed_mac_keys(&self.tx);
         }
         if prev != on {
             // Deskflow OSXScreen::leave / OSXScreen::enter alignment:
@@ -184,11 +200,6 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
         .set(tx)
         .map_err(|_| CoreError::Json("input hooks already started".into()))?;
 
-    // Hook-side screen geometry for the bogus-motion filter
-    // (`hook_delta_is_bogus`), refreshed at hook install and on every
-    // remote-seat arm (`WM_HOOK_KB_ON`).
-    static SCREEN_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-    static SCREEN_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     // Tracks which VK codes had their KEYDOWN swallowed while MOUSE_RELAY was
     // armed so only matching KEYUPs are swallowed (a key pressed locally
     // before crossing still gets its local KEYUP) and any held keys are
@@ -196,9 +207,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     static SWALLOWED_KEYS: [std::sync::atomic::AtomicBool; 256] =
         [const { std::sync::atomic::AtomicBool::new(false) }; 256];
     use std::sync::atomic::Ordering;
-    let (init_w, init_h) = screen_size();
-    SCREEN_W.store(init_w, Ordering::Relaxed);
-    SCREEN_H.store(init_h, Ordering::Relaxed);
+    refresh_win_hook_screen_size();
 
     // WM_MOUSEMOVE plus the button/wheel events the roaming engine relays:
     // everything the physical mouse generates that must not reach local

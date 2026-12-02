@@ -273,3 +273,5 @@
 > 契约修正：`ActiveDisplaySessionDto.mode` 由 String 修为 `DisplayModeDto`（runtime 实字段为结构体，CLI 打印器读 `mode["width"]`）。
 
 > §169（M5 收敛）：legacy `/api/*` 路由面已整体删除——uihttp.rs 429 arms + 27 个 api_*.rs 模块 + requires_token legacy 特权表 + 107 个纯 legacy 集成测试，净 -33.8k 行。本表上方批次表保留作迁移史存档；`hub.legacy` 命中计数与 diagnostics 的 legacy_routes 观测字段保留至外部客户端迁移完成。
+
+> v0.4.8 补充（契约与安全边界加固）：`tetherly-api` 按领域拆分为 10 个子模块；新增 `GET /api/v1/doctor`（Read，`DoctorReport`）与 `POST /api/v1/transfers/client`（Write，`ClientTransferRequest`）；`POST/DELETE /api/v1/action/local*`、`GET/PATCH /api/v1/action/policy`、`POST /api/v1/screen/{recording,playback}/start` 及绝对路径 `GET /api/v1/screen/recording/replay?path=...` 统一收敛至 `Tier::Admin`。

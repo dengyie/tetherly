@@ -55,15 +55,20 @@
   const tone = $derived(link !== "live" ? "err" : paused ? "warn" : away || driven ? "info" : "ok");
 
   let busy = $state(false);
+  let actionError = $state<string | null>(null);
+
   async function toggleShare() {
     if (!api || busy) return;
     const on = settings.settings?.general.advertise ?? true;
     busy = true;
+    actionError = null;
     try {
       await api.patchSettings({ advertise: !on });
       emitter.send("tray-action", { action: "toggled", value: !on });
     } catch (e) {
-      emitter.send("tray-action", { action: "error", message: String(e) });
+      const msg = e instanceof Error ? e.message : String(e);
+      actionError = msg;
+      emitter.send("tray-action", { action: "error", message: msg });
     } finally {
       busy = false;
     }
@@ -72,8 +77,11 @@
   async function reclaimInput() {
     if (!api || busy) return;
     busy = true;
+    actionError = null;
     try {
       await api.releaseInput();
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
     } finally {
       busy = false;
     }
@@ -82,8 +90,11 @@
   async function syncClipboard() {
     if (!api || busy) return;
     busy = true;
+    actionError = null;
     try {
       await api.syncClip({});
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
     } finally {
       busy = false;
     }
@@ -92,8 +103,11 @@
   async function attachPeer(id: string) {
     if (!api || busy) return;
     busy = true;
+    actionError = null;
     try {
       await api.attachInput({ peer: id });
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
     } finally {
       busy = false;
     }
@@ -142,6 +156,11 @@
 
   <main class="tp-view" bind:this={viewEl}>
     <div class="tp-stack" bind:this={stackEl}>
+      {#if actionError}
+        <div class="rounded-lg border border-[var(--err)]/40 bg-[var(--err)]/10 px-2.5 py-1.5 text-[11.5px] text-[var(--err)]" role="alert">
+          操作失败：{actionError}
+        </div>
+      {/if}
       <section class="list">
         <div class="row">
           <span class="tp-dot {tone}"></span>

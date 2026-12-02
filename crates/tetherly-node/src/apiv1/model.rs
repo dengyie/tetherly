@@ -61,6 +61,8 @@ use tetherly_api::{
     DisplayPolicyDto,
     DisplayTierDto,
     DisplayVirtualStatus,
+    DoctorCheck,
+    DoctorReport,
     FileBatchItem,
     FileBatchReport,
     FileDecision,
@@ -402,6 +404,234 @@ pub async fn snapshot(node: &Node) -> Snapshot {
         devices: devices(node),
         pairing: pairing(node),
         input: input(node).await,
+    }
+}
+
+/// `GET /api/v1/doctor` — environment, permissions, listeners and mesh checks.
+pub fn doctor(node: &Node) -> DoctorReport {
+    let mut checks: Vec<DoctorCheck> = Vec::new();
+    let mut push = |id: &str,
+                    category: &str,
+                    status: &str,
+                    title: &str,
+                    summary: String,
+                    remediation: Option<String>| {
+        checks.push(DoctorCheck {
+            id: id.to_string(),
+            category: category.to_string(),
+            status: status.to_string(),
+            title: title.to_string(),
+            summary,
+            remediation,
+        });
+    };
+
+    // 1. OS Permissions / Desktop Integration
+    #[cfg(target_os = "macos")]
+    {
+        let trusted = crate::platform::is_accessibility_trusted();
+        push(
+            "macos_accessibility",
+            "permissions",
+            if trusted { "pass" } else { "fail" },
+            "辅助功能与输入监控权限",
+            if trusted {
+                "AXIsProcessTrusted() 已授权，本地键鼠捕获与全局注入正常".into()
+            } else {
+                "未授予辅助功能权限，跨屏键鼠漫游无法捕获或注入事件".into()
+            },
+            if trusted {
+                None
+            } else {
+                Some("系统设置 → 隐私与安全性 → 辅助功能，启用 Tetherly.app".into())
+            },
+        );
+        let viewer_ok = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("tetherly-viewer").is_file()))
+            .unwrap_or(false);
+        push(
+            "macos_viewer_bundle",
+            "packaging",
+            if viewer_ok { "pass" } else { "warn" },
+            "屏幕查看器 companion 二进制",
+            if viewer_ok {
+                "同目录下检测到 tetherly-viewer".into()
+            } else {
+                "未检测到 tetherly-viewer，屏幕串流查看器无法自动拉起".into()
+            },
+            if viewer_ok {
+                None
+            } else {
+                Some("使用新版 scripts/package-macos-app.sh 重新打包 Tetherly.app".into())
+            },
+        );
+    }
+    #[cfg(windows)]
+    {
+        let shield_ready = crate::platform::system_cursor::shield_window_ready();
+        push(
+            "win_cursor_shield",
+            "input",
+            if shield_ready { "pass" } else { "warn" },
+            "Windows 透明光标屏蔽窗口 (TetherlyCursorShield)",
+            if shield_ready {
+                "钩子线程局部屏蔽窗就绪，跨屏不修改全局系统指针".into()
+            } else {
+                "尚未创建屏蔽窗口（输入钩子可能未在交互桌面运行）".into()
+            },
+            if shield_ready {
+                None
+            } else {
+                Some("确保守护进程运行于活动控制台桌面会话（Session >= 1）".into())
+            },
+        );
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        push(
+            "input_platform",
+            "permissions",
+            "pass",
+            "平台输入权限",
+            format!("当前平台: {}", std::env::consts::OS),
+            None,
+        );
+    }
+
+    // 2. Network & Listeners
+    let net = node.network_report_dto();
+    let listen_ifaces = net.interfaces.iter().filter(|i| i.listen).count();
+    push(
+        "listeners",
+        "network",
+        if listen_ifaces > 0 { "pass" } else { "warn" },
+        "局域网 / 组网监听端口",
+        format!(
+            "已扫描 {} 个网卡，其中 {} 个活跃监听（控制/文件/输入/屏幕/UI）",
+            net.interfaces.len(),
+            listen_ifaces
+        ),
+        if listen_ifaces > 0 {
+            None
+        } else {
+            Some("点击“刷新网络”检查网卡、防火墙放行 45717–45720 及 UDP 5353".into())
+        },
+    );
+
+    let overlay_status = if !net.overlay.enabled || net.overlay.present {
+        if !net.overlay.enabled {
+            "warn"
+        } else {
+            "pass"
+        }
+    } else {
+        "warn"
+    };
+    push(
+        "overlay_mesh",
+        "network",
+        overlay_status,
+        "EasyTier 虚拟组网侧车",
+        if !net.overlay.enabled {
+            "当前以纯局域网模式运行 (--no-overlay)".into()
+        } else if net.overlay.present {
+            format!(
+                "在线 ({}) · 虚拟 IP: {} · 对端: {} 个",
+                net.overlay.source,
+                if net.overlay.local_ips.is_empty() {
+                    "-".into()
+                } else {
+                    net.overlay.local_ips.join(", ")
+                },
+                net.overlay.peer_count
+            )
+        } else {
+            "EasyTier 侧车未检测到（将仅走局域网直连）".into()
+        },
+        if net.overlay.enabled && !net.overlay.present {
+            Some("确认 easytier-core 正在运行且虚网 10.144.144.x 可达".into())
+        } else {
+            None
+        },
+    );
+
+    // 3. Peers & Topology
+    let devs = devices(node);
+    let trusted_cnt = devs.iter().filter(|d| d.trusted && !d.blocked).count();
+    let online_cnt = devs.iter().filter(|d| d.online && d.trusted).count();
+    let top = topology(node);
+    let linked_cnt = top.neighbors.len();
+    let peer_status = if trusted_cnt == 0 || online_cnt > 0 {
+        "pass"
+    } else {
+        "warn"
+    };
+    push(
+        "peers_and_topology",
+        "topology",
+        peer_status,
+        "对端连接与空间拓扑",
+        format!("已配对 {trusted_cnt} 台 · 当前在线 {online_cnt} 台 · 本机邻接边 {linked_cnt} 条"),
+        if trusted_cnt > 0 && online_cnt == 0 {
+            Some("检查对端节点在线状态、网络互通与 Static IP 路由".into())
+        } else {
+            None
+        },
+    );
+
+    // 4. Tokens & Storage Hygiene
+    let data_dir = node.data_dir();
+    let api_tok_ok = crate::apitoken::token_path(data_dir).is_file();
+    let client_tok_ok = crate::apitoken::client_token_path(data_dir).is_file();
+    let resume_rep = node.resume_markers_report();
+    let orphan_cnt = resume_rep.count;
+    let tok_status = if api_tok_ok && client_tok_ok {
+        "pass"
+    } else if api_tok_ok {
+        "warn"
+    } else {
+        "fail"
+    };
+    push(
+        "tokens_storage",
+        "security",
+        tok_status,
+        "本地双层 Token 与暂存卫生",
+        format!(
+            "api.token={}, client.token={}, 未完成断点残片={} 个 ({} B)",
+            if api_tok_ok { "正常" } else { "缺失" },
+            if client_tok_ok { "正常" } else { "缺失" },
+            orphan_cnt,
+            resume_rep.total_partial_bytes,
+        ),
+        if tok_status != "pass" {
+            Some("检查数据目录权限并重启 daemon 以重新签发令牌".into())
+        } else if orphan_cnt > 0 {
+            Some("可在“传输”页或运行 `tetherly storage clean` 清理断点残片".into())
+        } else {
+            None
+        },
+    );
+
+    let pass_count = checks.iter().filter(|c| c.status == "pass").count();
+    let warn_count = checks.iter().filter(|c| c.status == "warn").count();
+    let fail_count = checks.iter().filter(|c| c.status == "fail").count();
+    let status = if fail_count > 0 {
+        "fail"
+    } else if warn_count > 0 {
+        "warn"
+    } else {
+        "ok"
+    }
+    .to_string();
+
+    DoctorReport {
+        status,
+        pass_count,
+        warn_count,
+        fail_count,
+        checks,
     }
 }
 

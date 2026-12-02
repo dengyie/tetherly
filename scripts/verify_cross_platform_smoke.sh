@@ -195,6 +195,9 @@ echo -e "${BOLD}--- [4/7] Bi-directional Clipboard Synchronization ---${NC}"
 TEST_TOKEN_M2W="SmokeSync_MacToWin_${RANDOM}_$(date +%s)_🚀"
 TEST_TOKEN_W2M="SmokeSync_WinToMac_${RANDOM}_$(date +%s)_VERIFIED"
 
+ORIG_MAC_CLIP=$(curl -fsS -H "$AUTH_HEADER" "http://127.0.0.1:${LOCAL_PORT}/api/v1/clip" 2>/dev/null | jq -r '.text // empty' || true)
+ORIG_WIN_CLIP=$(remote_v1 "/api/v1/clip" 2>/dev/null | jq -r '.text // empty' || true)
+
 # 4.1 Mac -> Windows Sync
 SYNC_M2W=$(curl -fsS -X POST -H "$AUTH_HEADER" "http://127.0.0.1:${LOCAL_PORT}/api/v1/clip/sync" \
   -H "Content-Type: application/json" \
@@ -229,6 +232,14 @@ if [ "$MAC_HASH" = "$WIN_SENT_HASH" ] && [ "$MAC_TEXT" = "$TEST_TOKEN_W2M" ]; th
     log_pass "Windows -> Mac reverse clipboard sync confirmed (SHA256=${WIN_SENT_HASH:0:16}..., UTF-8/Emoji verified)"
 else
     log_fail "Windows -> Mac reverse clipboard sync mismatch (sent: $TEST_TOKEN_W2M, received: $MAC_TEXT)"
+fi
+
+if [ -n "$ORIG_MAC_CLIP" ]; then
+    MAC_RESTORE_B64=$(printf '%s' "$ORIG_MAC_CLIP" | base64 | tr -d '\r\n')
+    python3 -c 'import base64,json,sys,urllib.request; payload=json.dumps({"text":base64.b64decode(sys.argv[1]).decode("utf-8")}).encode(); req=urllib.request.Request(sys.argv[2], data=payload, headers={"X-Tetherly-Token":sys.argv[3],"Content-Type":"application/json"}, method="POST"); urllib.request.urlopen(req, timeout=3)' "$MAC_RESTORE_B64" "http://127.0.0.1:${LOCAL_PORT}/api/v1/clip/sync" "$API_TOKEN" >/dev/null 2>&1 || true
+elif [ -n "$ORIG_WIN_CLIP" ]; then
+    WIN_RESTORE_B64=$(printf '%s' "$ORIG_WIN_CLIP" | base64 | tr -d '\r\n')
+    ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$txt=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${WIN_RESTORE_B64}')); \$token=(Get-Content -Raw 'C:\\Users\\mango\\AppData\\Local\\tetherly\\api.token').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync -Method Post -Headers \$h -Body (ConvertTo-Json @{text=\$txt}) -ContentType 'application/json' | Out-Null\"" >/dev/null 2>&1 || true
 fi
 
 # 4.3 Passive sync mode guard: forced /api/v1/clip/sync works even when the
@@ -377,7 +388,11 @@ if [ -n "${SMOKE_PROTECT_PROCS:-}" ]; then
     fi
 
     if [ -n "$WIN_WS" ]; then
-        log_pass "Windows Tetherly footprint normal: WorkingSet=${WIN_WS}MB (<200MB)"
+        if awk -v ws="$WIN_WS" 'BEGIN { exit !(ws + 0 > 0 && ws + 0 < 200.0) }'; then
+            log_pass "Windows Tetherly footprint normal: WorkingSet=${WIN_WS}MB (<200MB)"
+        else
+            log_fail "Windows Tetherly WorkingSet exceeds threshold: ${WIN_WS}MB (>=200MB)"
+        fi
     else
         log_warn "Windows Tetherly WorkingSet could not be determined"
     fi

@@ -4,7 +4,9 @@
   import { bytes, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
   import { listenFileDrops } from "../lib/shelf";
+  import { isTauri } from "../lib/transport/tauri";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
+  import FileDropzone from "../lib/ui/FileDropzone.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
@@ -78,6 +80,25 @@
     if (!path || sending) return;
     sending = true;
     await withToast(async () => {
+      if (isTauri()) {
+        const t = (globalThis as { __TAURI__?: { core: { invoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> } } }).__TAURI__;
+        if (t?.core?.invoke) {
+          const staged = await t.core.invoke<Array<{ name: string; staged_rel: string; size: number }>>(
+            "stage_send_files",
+            { paths: [path] },
+          );
+          if (staged.length > 0) {
+            await api.sendClientFile({
+              name: staged[0].name,
+              staged_rel: staged[0].staged_rel,
+              peer: sendPeer || undefined,
+            });
+            sendPath = "";
+            await loadAll();
+            return;
+          }
+        }
+      }
       await api.sendFile({ path, peer: sendPeer || undefined });
       sendPath = "";
       await loadAll();
@@ -94,10 +115,8 @@
     return btoa(bin);
   }
 
-  async function handlePickedFiles(e: Event) {
-    const inputEl = e.currentTarget as HTMLInputElement;
-    const files = inputEl.files;
-    if (!files || files.length === 0) return;
+  async function sendClientFiles(files: File[]) {
+    if (files.length === 0 || sending) return;
     sending = true;
     for (const file of files) {
       if (file.size > 16 * 1024 * 1024) {
@@ -106,16 +125,40 @@
       }
       await withToast(async () => {
         const buf = await file.arrayBuffer();
-        await api.sendFile({
+        await api.sendClientFile({
           name: file.name,
           data_base64: encodeBase64(buf),
           peer: sendPeer || undefined,
         });
       }, `已发送 ${file.name}`);
     }
-    inputEl.value = "";
     sending = false;
     await loadAll();
+  }
+
+  async function batchOffers(accept: boolean) {
+    const list = offers?.offers ?? [];
+    if (list.length === 0) return;
+    await run(accept ? "__batch_acc__" : "__batch_rej__", async () => {
+      for (const o of list) {
+        if (accept) await api.acceptOffer({ id: o.transfer_id });
+        else await api.rejectOffer({ id: o.transfer_id });
+      }
+      await loadAll();
+    }, accept ? `已接收 ${list.length} 个传入文件` : `已拒绝 ${list.length} 个传入文件`);
+  }
+
+  function peerDisplay(id: string): string {
+    const d = devices.find((x) => x.id === id);
+    return d?.alias || d?.name || id;
+  }
+
+  function formatEta(t: { transferred: number; total: number; speed_bps: number; phase: string }): string {
+    if (t.phase !== "transferring" || t.speed_bps <= 0 || t.total <= t.transferred) return "";
+    const secs = Math.max(1, Math.ceil((t.total - t.transferred) / t.speed_bps));
+    if (secs < 60) return ` · 约 ${secs}s`;
+    const mins = Math.floor(secs / 60);
+    return ` · 约 ${mins}m${secs % 60}s`;
   }
 
   const unshare = (it: ShelfItem) =>
@@ -211,15 +254,28 @@
     <button type="submit" class="btn btn-sm btn-primary" disabled={sending || !sendPath.trim()}>
       <Icon name="send" size={12} />发送路径
     </button>
-    <label class="btn btn-sm cursor-pointer">
-      <Icon name="upload" size={12} />选择文件上传
-      <input type="file" multiple class="hidden" disabled={sending} onchange={(e) => void handlePickedFiles(e)} />
-    </label>
   </form>
+  <div class="border-t border-[var(--line-2)] p-3">
+    <FileDropzone
+      maxSizeMb={16}
+      disabled={sending}
+      hint={isTauri() ? "拖拽或点击选择文件（≤ 16 MiB 直传，大文件请填上方本机路径自动分片缓存）" : "拖拽或点击选择文件上传（单文件上限 16 MiB）"}
+      onfiles={(accepted) => void sendClientFiles(accepted)}
+      onreject={(rej) => pushToast(`${rej[0].name} 超过 16 MiB 直传上限`, "warning")}
+    />
+  </div>
 </div>
 
 {#if offers && offers.offers.length > 0}
-  <div class="list-title">待确认的传入文件 <span class="acts dim">{offers.offers.length}</span></div>
+  <div class="list-title">
+    待确认的传入文件 <span class="dim font-normal">{offers.offers.length}</span>
+    {#if offers.offers.length > 1}
+      <span class="acts flex items-center gap-1.5">
+        <button type="button" class="btn btn-sm btn-primary" disabled={busyId === "__batch_acc__"} onclick={() => void batchOffers(true)}>全部接收</button>
+        <button type="button" class="btn btn-sm btn-text btn-danger" disabled={busyId === "__batch_rej__"} onclick={() => void batchOffers(false)}>全部拒绝</button>
+      </span>
+    {/if}
+  </div>
   <div class="list">
     {#each offers.offers as o (o.transfer_id)}
       <div class="row hov flex-wrap">
@@ -305,6 +361,7 @@
           <div class="flex items-center gap-2">
             <span class="name truncate">{t.filename}</span>
             <span class="badge">{dirLabel[t.direction] ?? t.direction}</span>
+            <span class="dim text-[11px] truncate">{peerDisplay(t.peer)}</span>
           </div>
           <div class="mt-1.5">
             <ProgressBar
@@ -312,7 +369,7 @@
               label={`${t.filename} — ${phaseLabel[t.phase] ?? t.phase}`}
               status={barStatus(t.phase)}
             />
-            <div class="sub mono mt-0.5">{bytes(t.transferred)} / {bytes(t.total)}{t.speed_bps > 0 ? ` · ${bytes(t.speed_bps)}/s` : ""}{t.error ? ` · ${t.error}` : ""}</div>
+            <div class="sub mono mt-0.5">{bytes(t.transferred)} / {bytes(t.total)}{t.speed_bps > 0 ? ` · ${bytes(t.speed_bps)}/s` : ""}{formatEta(t)}{t.error ? ` · ${t.error}` : ""}</div>
           </div>
         </div>
         <span class="badge {phaseBadge[t.phase] ?? ''}">{phaseLabel[t.phase] ?? t.phase}</span>

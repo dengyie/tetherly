@@ -19,6 +19,8 @@ mod opener_session;
 #[cfg(windows)]
 pub(crate) use opener_session::open_as_console_user;
 #[cfg(windows)]
+pub(crate) use opener_session::run_command_as_console_user;
+#[cfg(windows)]
 pub(crate) use opener_session::spawn_as_console_user;
 #[cfg(windows)]
 #[allow(unused_imports)]

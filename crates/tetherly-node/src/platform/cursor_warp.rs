@@ -360,21 +360,31 @@ pub fn warp_mouse_position(x: i32, y: i32) {
     unsafe {
         let _ = CGWarpMouseCursorPosition(point);
     }
-    // Deskflow PR #10231 alignment:
-    // A warp sends no event, so WindowServer and the Dock/Menu Bar keep active hover tracking
-    // unless a mouse move event is seen leaving the hot-zone.
-    // We post a synthetic MouseMoved event to SessionEventTap (below HIDEventTap so our own
-    // tap ignores it) to prompt WindowServer to dismiss hover magnification and release cursor ownership.
-    if let Some(event) = objc2_core_graphics::CGEvent::new_mouse_event(
-        None,
-        objc2_core_graphics::CGEventType::MouseMoved,
-        point,
-        objc2_core_graphics::CGMouseButton::Left,
-    ) {
-        objc2_core_graphics::CGEvent::post(
-            objc2_core_graphics::CGEventTapLocation::SessionEventTap,
-            Some(&event),
-        );
+}
+
+/// One-shot park warp when entering a Remote seat: on macOS also posts a
+/// single synthetic `SessionEventTap` `MouseMoved` event so WindowServer/Dock
+/// dismisses hover magnification without flooding `SessionEventTap` during
+/// high-Hz roaming recenters.
+pub fn warp_mouse_position_dismiss_hover(x: i32, y: i32) {
+    warp_mouse_position(x, y);
+    #[cfg(target_os = "macos")]
+    {
+        let point = objc2_core_foundation::CGPoint {
+            x: x as f64,
+            y: y as f64,
+        };
+        if let Some(event) = objc2_core_graphics::CGEvent::new_mouse_event(
+            None,
+            objc2_core_graphics::CGEventType::MouseMoved,
+            point,
+            objc2_core_graphics::CGMouseButton::Left,
+        ) {
+            objc2_core_graphics::CGEvent::post(
+                objc2_core_graphics::CGEventTapLocation::SessionEventTap,
+                Some(&event),
+            );
+        }
     }
 }
 
@@ -686,6 +696,8 @@ pub(crate) mod system_cursor {
         wparam: windows_sys::Win32::Foundation::WPARAM,
         lparam: windows_sys::Win32::Foundation::LPARAM,
     ) -> windows_sys::Win32::Foundation::LRESULT {
+        const WM_DISPLAYCHANGE: u32 = 0x007E;
+        const WM_DPICHANGED: u32 = 0x02E0;
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             DefWindowProcW, SetCursor, HTCLIENT, MA_NOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE,
@@ -701,6 +713,13 @@ pub(crate) mod system_cursor {
                     SetCursor(h as *mut _);
                 }
                 1
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                super::refresh_win_hook_screen_size();
+                if WANT_HIDDEN.load(Ordering::SeqCst) {
+                    sync_shield_window_on_hook_thread(hwnd);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_SHIELD_SYNC => {
                 sync_shield_window_on_hook_thread(hwnd);
@@ -881,14 +900,26 @@ pub(crate) mod system_cursor {
         }
     }
 
+    /// Returns `true` when the Windows hook-thread shield HWND is created.
+    pub fn shield_window_ready() -> bool {
+        #[cfg(windows)]
+        {
+            SHIELD_HWND.load(std::sync::atomic::Ordering::SeqCst) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     /// Show the transparent cursor shield across the virtual desktop. Idempotent.
     #[cfg(windows)]
     pub fn hide() {
         use std::sync::atomic::Ordering;
         if !WANT_HIDDEN.swap(true, Ordering::SeqCst) {
             tracing::debug!("system_cursor: shield shown");
+            request_shield_sync(true);
         }
-        request_shield_sync(true);
     }
 
     /// Hide the transparent cursor shield and hand cursor ownership back to
@@ -898,8 +929,8 @@ pub(crate) mod system_cursor {
         use std::sync::atomic::Ordering;
         if WANT_HIDDEN.swap(false, Ordering::SeqCst) {
             tracing::debug!("system_cursor: shield hidden");
+            request_shield_sync(true);
         }
-        request_shield_sync(true);
     }
 
     /// Non-blocking restore for `WH_KEYBOARD_LL` callbacks, console control
@@ -907,8 +938,9 @@ pub(crate) mod system_cursor {
     #[cfg(windows)]
     pub fn restore_async() {
         use std::sync::atomic::Ordering;
-        WANT_HIDDEN.store(false, Ordering::SeqCst);
-        request_shield_sync(false);
+        if WANT_HIDDEN.swap(false, Ordering::SeqCst) {
+            request_shield_sync(false);
+        }
     }
 
     /// Temporarily hides `TetherlyCursorShield` while Windows `drag-probe`

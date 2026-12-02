@@ -512,9 +512,10 @@ impl Node {
                 .expect("active_input_tunnel");
             // Match BEFORE taking: a stale/foreign release (other peer,
             // other session) must leave the live grant untouched.
-            let matches = guard
-                .as_ref()
-                .is_some_and(|session| session.peer_id == peer_str);
+            let matches = guard.as_ref().is_some_and(|session| {
+                session.peer_id == peer_str
+                    && (frame.session_id.is_empty() || session.session_id == frame.session_id)
+            });
             let role = if matches {
                 guard.take().map(|s| s.role)
             } else {

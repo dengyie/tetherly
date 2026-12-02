@@ -479,15 +479,33 @@ impl Node {
     pub(crate) fn native_drag_cancelled(&self, drag_id: u64, reason: DragCancelReason) -> bool {
         let back = matches!(reason, DragCancelReason::DraggedBackToLocal);
         let hopped = matches!(reason, DragCancelReason::HoppedToAnotherPeer);
-        {
+        let pending_tids: Vec<String> = {
             let now = self.now_ms();
             let mut st = self.shared.native_drag.lock().expect("native_drag");
-            match st.cur.as_mut().filter(|d| d.drag_id == drag_id) {
-                Some(d) => d.cancelled = true,
+            let d = match st.cur.as_mut().filter(|d| d.drag_id == drag_id) {
+                Some(d) => d,
                 None => return false,
-            }
+            };
+            d.cancelled = true;
+            let tids = d
+                .files
+                .iter()
+                .filter(|f| !f.done)
+                .map(|f| f.transfer_id.clone())
+                .collect();
             if back || hopped {
                 st.returned.insert(drag_id, now);
+            }
+            tids
+        };
+        if !pending_tids.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                for tid in pending_tids {
+                    let node = self.clone_handle();
+                    handle.spawn(async move {
+                        let _ = node.cancel_transfer(&tid).await;
+                    });
+                }
             }
         }
         let outcome = if hopped {

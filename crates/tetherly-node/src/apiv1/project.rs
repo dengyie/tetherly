@@ -85,9 +85,15 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
         E::TopologyChanged { .. }
         | E::PeerTopologyUpdated { .. }
         | E::TopologyPolicyChanged { .. } => invalidate(Topic::Layout),
+        E::FileProgress { .. } => {
+            vec![Mark::new(Key::Invalidate(Topic::Transfers), true)]
+        }
+        E::FileDone { .. } => vec![
+            Mark::new(Key::Invalidate(Topic::Transfers), false),
+            Mark::new(Key::Invalidate(Topic::Inbox), false),
+        ],
         E::FileOffered { .. }
         | E::FileRejected { .. }
-        | E::FileDone { .. }
         | E::MultiDispatchCompleted { .. }
         | E::OutboxUpdated { .. }
         | E::OutboxCleared { .. } => invalidate(Topic::Transfers),
@@ -280,7 +286,10 @@ mod tests {
             marks(UiEvent::FileDone {
                 transfer_id: "t".into()
             }),
-            vec![Mark::new(Key::Invalidate(Topic::Transfers), false)]
+            vec![
+                Mark::new(Key::Invalidate(Topic::Transfers), false),
+                Mark::new(Key::Invalidate(Topic::Inbox), false),
+            ]
         );
         assert_eq!(
             marks(UiEvent::InboxCleared {

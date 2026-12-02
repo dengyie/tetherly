@@ -285,11 +285,12 @@ impl tetherly_core::InputSink for SystemInputSink {
             // and plain typed shortcuts alike, arrived flag-less and macOS
             // saw none of them). Single transition rule: compute (flags to
             // post, tracker state to store after the post) in one place.
-            let (post_flags, new_state) = next_injected_flags(
-                INJECTED_MODIFIER_FLAGS.load(std::sync::atomic::Ordering::SeqCst),
+            let (flags_bits, new_keys) = injected_flags_from_held_keys(
+                INJECTED_MODIFIER_KEYS.load(std::sync::atomic::Ordering::SeqCst),
                 code,
                 down,
             );
+            let post_flags = objc2_core_graphics::CGEventFlags::from_bits_truncate(flags_bits);
             if let Some(event) = CGEvent::new_keyboard_event(None, cg_code, down) {
                 CGEvent::set_integer_value_field(
                     Some(&event),
@@ -299,7 +300,7 @@ impl tetherly_core::InputSink for SystemInputSink {
                 CGEvent::set_flags(Some(&event), post_flags);
                 CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
             }
-            INJECTED_MODIFIER_FLAGS.store(new_state, std::sync::atomic::Ordering::SeqCst);
+            INJECTED_MODIFIER_KEYS.store(new_keys, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -355,6 +356,64 @@ pub(super) fn next_injected_buttons(state: u8, mask: u8, down: bool) -> u8 {
 /// process-global too, and `SystemInputSink` is a stateless unit struct
 /// shared by every node in the process.
 #[cfg(target_os = "macos")]
+pub(super) static INJECTED_MODIFIER_KEYS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Pure per-key modifier tracker so releasing Left Shift while Right Shift is
+/// still held preserves `MaskShift` (`1 << 17`), avoiding dual-side clobber.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn injected_flags_from_held_keys(held: u32, code: u16, down: bool) -> (u64, u32) {
+    // Standard CGEventFlags masks (same numeric bits across all macOS SDKs).
+    const MASK_SHIFT: u64 = 1 << 17;
+    const MASK_CTRL: u64 = 1 << 18;
+    const MASK_ALT: u64 = 1 << 19;
+    const MASK_CMD: u64 = 1 << 20;
+
+    let key_bit = match code {
+        0x10 => 1 << 0,
+        0xA0 => 1 << 1,
+        0xA1 => 1 << 2,
+        0x11 => 1 << 3,
+        0xA2 => 1 << 4,
+        0xA3 => 1 << 5,
+        0x12 => 1 << 6,
+        0xA4 => 1 << 7,
+        0xA5 => 1 << 8,
+        0x5B => 1 << 9,
+        0x5C => 1 << 10,
+        _ => 0,
+    };
+    let next_held = if key_bit == 0 {
+        held
+    } else if down {
+        held | key_bit
+    } else {
+        held & !key_bit
+    };
+    // KeyUp still carries the released modifier's mask (matching hardware events).
+    let active_for_post = if key_bit != 0 && !down {
+        held | key_bit
+    } else {
+        next_held
+    };
+    let mut flags = 0u64;
+    if active_for_post & ((1 << 0) | (1 << 1) | (1 << 2)) != 0 {
+        flags |= MASK_SHIFT;
+    }
+    if active_for_post & ((1 << 3) | (1 << 4) | (1 << 5)) != 0 {
+        flags |= MASK_CTRL;
+    }
+    if active_for_post & ((1 << 6) | (1 << 7) | (1 << 8)) != 0 {
+        flags |= MASK_ALT;
+    }
+    if active_for_post & ((1 << 9) | (1 << 10)) != 0 {
+        flags |= MASK_CMD;
+    }
+    (flags, next_held)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub(super) static INJECTED_MODIFIER_FLAGS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 

@@ -72,9 +72,20 @@ pub struct TrayFold {
     /// Device ID -> friendly name map folded from `snapshot` / `device.updated`.
     #[serde(skip)]
     device_names: std::collections::HashMap<String, String>,
+    /// Device ID -> online+trusted status for online peer count.
+    #[serde(skip)]
+    device_online: std::collections::HashMap<String, bool>,
 }
 
 impl TrayFold {
+    fn default_true() -> bool {
+        true
+    }
+
+    pub fn online_peers(&self) -> usize {
+        self.device_online.values().filter(|&&on| on).count()
+    }
+
     /// Fold one envelope frame's bare payload; unknown event types are
     /// ignored (the tray does not need every topic).
     pub fn apply(&mut self, ty: &str, data: &serde_json::Value) {
@@ -88,7 +99,10 @@ impl TrayFold {
                     self.peer = v.input.peer;
                     self.role = v.input.role;
                     self.cursor_here = v.input.cursor_here;
+                    self.device_online.clear();
                     for d in v.devices {
+                        self.device_online
+                            .insert(d.id.clone(), d.online && d.trusted);
                         self.device_names.insert(d.id, d.name);
                     }
                 }
@@ -107,16 +121,21 @@ impl TrayFold {
                 if let Ok(d) = serde_json::from_value::<tetherly_api::Device>(
                     data.get("device").cloned().unwrap_or_else(|| data.clone()),
                 ) {
+                    self.device_online
+                        .insert(d.id.clone(), d.online && d.trusted && !d.blocked);
                     self.device_names.insert(d.id, d.name);
                 } else if let Ok(d) = serde_json::from_value::<DeviceSlice>(
                     data.get("device").cloned().unwrap_or_else(|| data.clone()),
                 ) {
+                    self.device_online
+                        .insert(d.id.clone(), d.online && d.trusted);
                     self.device_names.insert(d.id, d.name);
                 }
             }
             "device.removed" => {
                 if let Some(id) = data.get("id").and_then(|v| v.as_str()) {
                     self.device_names.remove(id);
+                    self.device_online.remove(id);
                 }
             }
             "settings.changed" => {
@@ -182,6 +201,12 @@ impl TrayFold {
                 return format!("Tetherly · 由 {p} 控制本机");
             }
         }
+        if state == TrayState::Local && self.online_peers() > 0 {
+            return format!(
+                "Tetherly · 键鼠在本机（{} 台设备在线）",
+                self.online_peers()
+            );
+        }
         state.tooltip(self.peer_display())
     }
 }
@@ -204,6 +229,10 @@ struct SnapshotSlice {
 struct DeviceSlice {
     id: String,
     name: String,
+    #[serde(default)]
+    online: bool,
+    #[serde(default = "TrayFold::default_true")]
+    trusted: bool,
 }
 
 #[derive(Deserialize)]

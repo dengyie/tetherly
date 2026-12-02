@@ -489,6 +489,14 @@ impl Node {
             .expect("discovered")
             .insert(device_id.to_string(), info);
 
+        if self
+            .trusted()
+            .iter()
+            .any(|t| !t.revoked && t.device_id.as_str() == device_id)
+        {
+            self.shared.reconnect_wake.notify_one();
+        }
+
         if is_new {
             let primary_addr = addrs
                 .first()
@@ -718,6 +726,16 @@ impl Node {
             all_caps.push(tetherly_core::input_units_cap());
             all_caps.push(format!("screenport={}", self.screen_port()));
             all_caps.push("screencodecs=zstd,h264".to_string());
+            let mut lan_ips: Vec<String> = lan_ips()
+                .into_iter()
+                .filter(|ip| !ip.is_loopback())
+                .map(|ip| ip.to_string())
+                .collect();
+            lan_ips.sort();
+            lan_ips.dedup();
+            if !lan_ips.is_empty() {
+                all_caps.push(format!("lanips={}", lan_ips.join(",")));
+            }
             (all_caps, feats)
         };
         LocalCapsReport {
@@ -1464,7 +1482,43 @@ impl Node {
                     if live.iter().any(|l| l.device_id == peer.device_id) {
                         continue;
                     }
-                    let candidates = super::reconnect_candidates(&routes, peer.device_id.as_str());
+                    let default_port = node.control_port();
+                    let mut candidates = Vec::new();
+                    if let Some(disc) = node
+                        .shared
+                        .discovered
+                        .lock()
+                        .expect("discovered")
+                        .get(peer.device_id.as_str())
+                        .cloned()
+                    {
+                        let port = if disc.port == 0 {
+                            default_port
+                        } else {
+                            disc.port
+                        };
+                        for ip_str in disc.addrs {
+                            if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+                                if !ip.is_loopback() {
+                                    let addr = SocketAddr::new(ip, port);
+                                    if !candidates.contains(&addr) {
+                                        candidates.push(addr);
+                                    }
+                                    if port != default_port {
+                                        let fallback = SocketAddr::new(ip, default_port);
+                                        if !candidates.contains(&fallback) {
+                                            candidates.push(fallback);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for addr in super::reconnect_candidates(&routes, peer.device_id.as_str()) {
+                        if !candidates.contains(&addr) {
+                            candidates.push(addr);
+                        }
+                    }
                     if candidates.is_empty() {
                         continue;
                     }

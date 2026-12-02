@@ -471,6 +471,112 @@ impl Node {
         }
     }
 
+    /// Remove stale `.part` / orphaned `.resume.json` files older than 48h in
+    /// `inbox/` and staged client upload files older than 6h in `send/ui/`.
+    pub(super) fn sweep_stale_temp_files(&self) -> usize {
+        use std::time::Duration;
+        let now = std::time::SystemTime::now();
+        let part_max_age = Duration::from_secs(48 * 3600);
+        let staged_max_age = Duration::from_secs(6 * 3600);
+        let mut removed = 0usize;
+
+        let active_ids: std::collections::HashSet<String> = self
+            .shared
+            .active_transfers
+            .lock()
+            .expect("transfers")
+            .iter()
+            .filter(|(_, t)| {
+                t.phase == TransferPhase::Transferring || t.phase == TransferPhase::Verifying
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        let inbox_dir = self.shared.cfg.data_dir.join("inbox");
+        if let Ok(entries) = std::fs::read_dir(&inbox_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let is_part = name.starts_with('.') && name.ends_with(".part");
+                let is_resume = name.starts_with('.') && name.ends_with(".resume.json");
+                if !is_part && !is_resume {
+                    continue;
+                }
+                let transfer_id = name
+                    .strip_prefix('.')
+                    .and_then(|s| {
+                        s.strip_suffix(".part")
+                            .or_else(|| s.strip_suffix(".resume.json"))
+                    })
+                    .unwrap_or("");
+                if active_ids.contains(transfer_id) {
+                    continue;
+                }
+                let expired = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mt| now.duration_since(mt).ok())
+                    .is_some_and(|age| age > part_max_age);
+                if expired && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                    if is_part {
+                        self.clear_resume(transfer_id);
+                    }
+                }
+            }
+        }
+
+        let staged_dir = self.shared.cfg.data_dir.join("send").join("ui");
+        if let Ok(entries) = std::fs::read_dir(&staged_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let expired = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mt| now.duration_since(mt).ok())
+                    .is_some_and(|age| age > staged_max_age);
+                if expired && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+
+        removed
+    }
+
+    pub(super) fn spawn_stale_temp_sweep(&self) {
+        let node = self.clone_handle();
+        tokio::spawn(async move {
+            let _ = node.sweep_stale_temp_files();
+            let mut stop = node.shared.shutdown.subscribe();
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)) => {
+                        if *stop.borrow() {
+                            break;
+                        }
+                        let _ = node.sweep_stale_temp_files();
+                    }
+                }
+            }
+        });
+    }
+
     /// Inspect files in the incoming inbox, optionally filtering by search substring or limiting output count.
     pub fn inbox_report(&self, search: Option<&str>, limit: Option<usize>) -> InboxReport {
         let inbox_dir = self.shared.cfg.data_dir.join("inbox");

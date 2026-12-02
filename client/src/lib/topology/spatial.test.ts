@@ -143,4 +143,25 @@ describe("computeSpatialLayout", () => {
     expect(lap.unplaced).toBe(false);
     expect(lap.x).toBeGreaterThan(1000);
   });
+
+  it("scales dimensions by scale_factor when scaleMode is physical", () => {
+    const localTopology: Topology = {
+      display: { width: 1470, height: 956, scale_factor: 2 },
+      neighbor_edges: [],
+      neighbors: [],
+      config: cfg,
+      peer_count: 0,
+    };
+    const res = computeSpatialLayout({
+      localId: "mac",
+      localName: "mac-local",
+      localPlatform: "macos",
+      topology: localTopology,
+      peerTopologies: [],
+      devices: [],
+      scaleMode: "physical",
+    });
+    expect(res.nodes[0].width).toBe(2940);
+    expect(res.nodes[0].height).toBe(1912);
+  });
 });

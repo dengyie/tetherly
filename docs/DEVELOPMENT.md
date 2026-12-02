@@ -1,8 +1,12 @@
 # Tetherly 开发文档
 
-## 当前接手基线（维护于 2026-12-02）
+## 当前接手基线（维护于 2026-12-03）
 
-- **当前生产发布基线：v0.4.4（2026-12-02，`home-win` 台式机 + `laptop-win` 笔记本 + `mac-local` 三端全部在线 `0.4.4`）**：完成从 macOS↔Windows 到 **Windows↔Windows + Mac 三机网格** 的深度代码审查、架构加固与真机闭环验证（详见 [`releases/v0.4.3.md`](releases/v0.4.3.md)、[`releases/v0.4.4.md`](releases/v0.4.4.md)）：
+- **最新深度迭代基线：v0.4.8（2026-12-03，架构模块化、安全加固、`doctor` 自检与 `awesome-ui` 桌面客户端全面升级）**：
+  1. **API 契约领域拆分与权限安全边界加固（`F-01` / `F-03`）**：`crates/tetherly-api` 拆分为 `common`/`events`/`system`/`devices`/`files`/`input_layout`/`continuity`/`peripherals`/`screen`/`codegen` 10 个领域模块；`action/local*`、`action/policy`、`screen/{recording,playback}/start` 及绝对路径 `screen/recording/replay` 收敛为 `Tier::Admin`，Windows Session-0 本地 Action 通过 `run_command_as_console_user` 降权至交互式控制台会话执行；新增 `POST /api/v1/transfers/client`（`Tier::Write` + `<data_dir>/send/ui/` 重解析点/硬链接隔离）与 `GET /api/v1/doctor` / `tetherly doctor` 本机体检接口。
+  2. **跨端键鼠、拖拽与网络自愈深修**：落实 `allow_keyboard`/`allow_mouse` 客户端开关（保持 `last_seq` 单调）；修复 macOS 紧急脱困按键排空、左右修饰键位图追踪、高刷新率死区回中与触控板亚像素滚轮累加；Windows `TetherlyCursorShield` 响应 `WM_DISPLAYCHANGE`/`WM_DPICHANGED`；原生拖拽落盘加入重试与 Windows 0 字节占位符安全覆写、`native_drag_cancelled` 主动取消 45718 传输、`UiEvent::FileProgress` 节流进度推送；修复 mDNS 发现直连入重连候选、`lanips=` 全量通告、`bound.retain` 与系统睡眠唤醒跳变重连、屏幕帧缓存停流回收及 `NotifyHub` 过期清理。
+  3. **运维脚本防错与 Tauri 2 + Svelte 5 + `awesome-ui` 客户端升级**：`package-macos-app.sh` 打包签名 `tetherly-viewer` 并支持 `/api/v1/health` 失败自动回滚 `$OLD_APP`；`token.rs` 优先 `api.token`、新增 `stage_send_files` IPC 与 `--minimized` 启动；前端接入 `FileDropzone`、`ZoomControlBar`、`SegmentedControl`、`ShortcutsOverlay`、`CodeBlock` 及交互式 2D 拓扑磁吸画布、输入策略面板、`Settings` 免打扰枚举修复（`off`/`silent`/`all`）与 `Diagnostics` `系统自检` 面板。
+- **上一生产发布基线：v0.4.4 / v0.4.7（`home-win` 台式机 + `laptop-win` 笔记本 + `mac-local` 三端全部在线）**：完成从 macOS↔Windows 到 **Windows↔Windows + Mac 三机网格** 的深度代码审查、架构加固与真机闭环验证（详见 [`releases/v0.4.3.md`](releases/v0.4.3.md)、[`releases/v0.4.4.md`](releases/v0.4.4.md)）：
   1. **三节点及以上 `45719` 入站输入通道并存与多邻居动态选路（`v0.4.4`）**：`Shared::input_client_task` 按 `DeviceId` 隔离入站任务句柄（同设备重连仍替换旧句柄，跨设备预武装互不 `abort`），并对未获焦第三节点的 `ClipHint` 探活及无入口坐标预武装做静默隔离；枢纽节点配置多方向拓扑邻居时按 24px 边缘接近带自动切换出站通道与隧道授权，`Enter` 到达受控端自动对齐目标边缘。
   2. **Windows↔Windows 输入、Per-Monitor V2 DPI 与对等拓扑（`v0.4.3`）**：补齐 Windows 控制端漫游键盘吞事件、按键释放表与 `Ctrl+Alt+Esc` / `Ctrl+Win+Esc` / 三击 `Esc` 紧急脱困阀；修复滚轮高 16 位有符号转换并补齐 `XButton1/2` 侧键；启用 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 与 `GetDpiForMonitor` 真实缩放探测（`laptop-win` 实测 `2560×1600@1.5`）；接收对端 `TopologyState` 自动补齐空闲对偶边；Windows 受控端在控制端 Leave 时内缩 16px 解钉。
   3. **动态网络监听、自包含 `SYSTEM` 启动器与 CLI/UI 闭环（`v0.4.3`–`v0.4.4`）**：DHCP / EasyTier 新地址动态补绑 `45717..45720` 并过滤代理虚拟网卡，确定性仲裁双向同时重连；内置 Windows `SYSTEM` Session-0 → 活动控制台会话自举与笔记本电池安全计划任务参数；`tetherly-cli` 全量对齐 `/api/v1/*`，`send` 支持外部路径自动硬链接暂存，桌面壳「设备」页支持主动拨号配对。

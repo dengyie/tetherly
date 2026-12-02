@@ -135,6 +135,11 @@
           {/each}
         {/if}
       </div>
+      <div class="flex items-center justify-end gap-3 px-4 py-2 border-t border-[var(--line-2)] bg-[var(--card-2)] text-[10.5px] text-[var(--muted)]">
+        <span class="flex items-center gap-1"><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd><span>导航</span></span>
+        <span class="flex items-center gap-1"><kbd class="kbd">↵</kbd><span>选择</span></span>
+        <span class="flex items-center gap-1"><kbd class="kbd">esc</kbd><span>关闭</span></span>
+      </div>
     </div>
   </div>
 {/if}

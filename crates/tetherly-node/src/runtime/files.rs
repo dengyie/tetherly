@@ -593,9 +593,21 @@ impl Node {
                                     std::fs::create_dir_all(parent)?;
                                 }
                                 if fixed.is_dir() {
-                                    let _ = std::fs::remove_dir(&fixed);
+                                    if std::fs::remove_dir(&fixed).is_ok() {
+                                        std::fs::rename(&unpack, &fixed)?;
+                                    } else {
+                                        // Empty placeholder dir held open by Explorer/indexer on Windows:
+                                        // move unpacked children directly inside `fixed`.
+                                        for entry in std::fs::read_dir(&unpack)? {
+                                            let entry = entry?;
+                                            let dst = fixed.join(entry.file_name());
+                                            std::fs::rename(entry.path(), &dst)?;
+                                        }
+                                        let _ = std::fs::remove_dir_all(&unpack);
+                                    }
+                                } else {
+                                    std::fs::rename(&unpack, &fixed)?;
                                 }
-                                std::fs::rename(&unpack, &fixed)?;
                                 fixed
                             }
                             None => super::bundle::move_dir_into(&unpack, &inbox, &folder)?,
@@ -651,7 +663,7 @@ impl Node {
         // already published (same volume as the inbox, so a rename).
         let path = match self.native_drag_path(&transfer_id) {
             Some(fixed) => {
-                std::fs::rename(&part, &fixed)?;
+                install_into_drag_placeholder(&part, &fixed)?;
                 fixed
             }
             None => {
@@ -2596,24 +2608,46 @@ impl Node {
     }
 
     pub fn update_transfer_progress(&self, transfer_id: &str, transferred: u64) {
+        static LAST_PROGRESS_EMIT_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
         let now = self.shared.clock.unix_ms();
-        let mut transfers = self.shared.active_transfers.lock().expect("transfers");
-        if let Some(t) = transfers.get_mut(transfer_id) {
-            if t.phase == TransferPhase::Failed {
-                return;
+        let mut emit_progress: Option<u64> = None;
+        {
+            let mut transfers = self.shared.active_transfers.lock().expect("transfers");
+            if let Some(t) = transfers.get_mut(transfer_id) {
+                if t.phase == TransferPhase::Failed {
+                    return;
+                }
+                let delta_bytes = transferred.saturating_sub(t.transferred);
+                let delta_ms = now.saturating_sub(t.updated_ms);
+                if delta_ms > 0 && delta_bytes > 0 {
+                    let inst_speed = (delta_bytes * 1000) / delta_ms;
+                    t.speed_bps = if t.speed_bps == 0 {
+                        inst_speed
+                    } else {
+                        (t.speed_bps * 7 + inst_speed * 3) / 10
+                    };
+                }
+                t.transferred = transferred;
+                t.updated_ms = now;
+                if transferred > 0 && transferred < t.total {
+                    emit_progress = Some(t.total);
+                }
             }
-            let delta_bytes = transferred.saturating_sub(t.transferred);
-            let delta_ms = now.saturating_sub(t.updated_ms);
-            if delta_ms > 0 && delta_bytes > 0 {
-                let inst_speed = (delta_bytes * 1000) / delta_ms;
-                t.speed_bps = if t.speed_bps == 0 {
-                    inst_speed
-                } else {
-                    (t.speed_bps * 7 + inst_speed * 3) / 10
-                };
+        }
+        if let Some(total) = emit_progress {
+            let prev = LAST_PROGRESS_EMIT_MS.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 250
+                && LAST_PROGRESS_EMIT_MS
+                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.emit(UiEvent::FileProgress {
+                    transfer_id: transfer_id.to_string(),
+                    transferred,
+                    total,
+                });
             }
-            t.transferred = transferred;
-            t.updated_ms = now;
         }
     }
 
@@ -2886,6 +2920,12 @@ impl Node {
         if let Ok(frame) = reject_decision.reject_frame() {
             let _ = self.send_to(&peer_to_notify, frame).await;
         }
+        if !is_outbound {
+            self.clear_resume(transfer_id);
+            let part = super::dedupe::inbox_dir(&self.shared.cfg.data_dir)
+                .join(format!(".{transfer_id}.part"));
+            let _ = std::fs::remove_file(part);
+        }
 
         info!(transfer = %transfer_id, "transfer cancelled by user");
         Ok(())
@@ -2969,6 +3009,43 @@ impl Node {
 /// to the completed `.part`; unlike `exists()` followed by `rename()`, another
 /// concurrent receiver cannot select the same destination between the check
 /// and the install. The caller removes the source `.part` after this returns.
+fn install_into_drag_placeholder(
+    part: &std::path::Path,
+    fixed: &std::path::Path,
+) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match std::fs::rename(part, fixed) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(fixed) {
+            if meta.is_file() && meta.len() == 0 {
+                let mut src = std::fs::File::open(part)?;
+                let mut dst = std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(fixed)?;
+                std::io::copy(&mut src, &mut dst)?;
+                dst.sync_all()?;
+                drop(dst);
+                drop(src);
+                let _ = std::fs::remove_file(part);
+                return Ok(());
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 pub(super) fn reserve_inbox_target(
     part: &std::path::Path,
     dir: &std::path::Path,

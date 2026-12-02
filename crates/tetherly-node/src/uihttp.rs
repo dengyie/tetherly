@@ -24,6 +24,7 @@ pub use tetherly_loopback::{
 
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 2 * 1024 * 1024;
+const MAX_CLIENT_UPLOAD_BODY: usize = 24 * 1024 * 1024;
 const RESPONSE_CHUNK: usize = 64 * 1024;
 /// Bound each response write so a client that stops reading cannot retain a
 /// file handle and request task indefinitely.
@@ -285,7 +286,6 @@ async fn handle(
         write_http(&mut stream, 403, "text/plain", b"loopback only").await?;
         return Ok(());
     }
-    hub.legacy.record(method, path, user_agent.as_deref());
     // CSRF / DNS-rebinding gate: a browser page on any other origin cannot
     // forge loopback requests. curl/CLI send no Origin and stay allowed;
     // `Sec-Fetch-Site: cross-site` rejects even Origin-less browser requests.
@@ -311,6 +311,7 @@ async fn handle(
             return Ok(());
         }
     }
+    hub.legacy.record(method, path, user_agent.as_deref());
     if path == tetherly_api::PREFIX || path.starts_with("/api/v1/") || path.starts_with("/api/v1?")
     {
         if let Some(need) = crate::apitoken::v1_required_tier(method, path) {
@@ -346,7 +347,14 @@ async fn handle(
             return v1::events(&mut stream, &node, hub, query, last_event_id).await;
         }
     }
-    if content_len > MAX_BODY {
+    let body_cap = if method == "POST"
+        && path.split_once('?').map_or(path, |(p, _)| p) == "/api/v1/transfers/client"
+    {
+        MAX_CLIENT_UPLOAD_BODY
+    } else {
+        MAX_BODY
+    };
+    if content_len > body_cap {
         write_http(&mut stream, 413, "text/plain", b"too large").await?;
         return Ok(());
     }
@@ -1828,12 +1836,14 @@ mod tests {
         node.emit(crate::events::UiEvent::FileDone {
             transfer_id: "t1".into(),
         });
-        // M2c: transfers now carries full state instead of invalidated.
+        // M2c: FileDone now projects to BOTH Transfers and Inbox.
         let (id2, name, data) = a.next().await;
         assert_eq!((id2, name.as_str()), (id1 + 1, "transfers.changed"));
         assert!(data["data"]["transfers"]["active_count"].is_number());
+        let (id3, name3, _) = a.next().await;
+        assert_eq!((id3, name3.as_str()), (id2 + 1, "inbox.changed"));
 
-        // The filtered stream never saw pairing.changed.
+        // The filtered stream never saw pairing.changed or inbox.changed.
         let (fid, name, _) = filtered.next().await;
         assert_eq!((fid, name.as_str()), (id2, "transfers.changed"));
 
@@ -1846,7 +1856,7 @@ mod tests {
         // A stale id (earlier daemon run) resyncs with a snapshot.
         let mut c = V1Sse::open(port, "/api/v1/events?last_event_id=5", &[&auth]).await;
         let (cid, name, _) = c.next().await;
-        assert_eq!((cid, name.as_str()), (id2, "snapshot"));
+        assert_eq!((cid, name.as_str()), (id3, "snapshot"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2039,5 +2049,48 @@ mod tests {
         assert_eq!(code, 200);
         assert!(String::from_utf8_lossy(&body).contains("sticky_chord"));
         node.shutdown();
+    }
+
+    #[tokio::test]
+    async fn v1_security_doctor_and_client_transfers_gates() {
+        let (node, dir) = temp_test_node("v1_sec_doc_tx");
+        let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
+        let client = crate::apitoken::read_client(&dir).expect("client token minted");
+        let client_auth = format!("Authorization: Bearer {client}");
+
+        // 1. action/local mutation requires Admin — client.token must be rejected (403).
+        let (code, body) = raw_request(
+            port,
+            "POST",
+            "/api/v1/action/local",
+            Some(&client_auth),
+            br#"{"id":"x","name":"x","command":"calc"}"#,
+        )
+        .await;
+        assert_eq!(code, 403, "{}", String::from_utf8_lossy(&body));
+
+        // 2. GET /api/v1/doctor (Read tier) returns typed report with checks.
+        let (_, code, body) =
+            raw_with_head(port, "GET", "/api/v1/doctor", Some(&client_auth)).await;
+        assert_eq!(code, 200, "{body}");
+        assert!(body["checks"].is_array(), "{body}");
+        assert!(
+            !body["checks"].as_array().unwrap().is_empty(),
+            "doctor must emit checks: {body}"
+        );
+
+        // 3. POST /api/v1/transfers/client rejects path traversal in staged_rel with 400.
+        let (code, body) = raw_request(
+            port,
+            "POST",
+            "/api/v1/transfers/client",
+            Some(&client_auth),
+            br#"{"name":"evil.txt","staged_rel":"../evil.txt"}"#,
+        )
+        .await;
+        assert_eq!(code, 400, "{}", String::from_utf8_lossy(&body));
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

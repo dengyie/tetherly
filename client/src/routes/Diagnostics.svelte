@@ -2,11 +2,12 @@
   import { onMount } from "svelte";
   import type { SseEventRecord } from "../App.svelte";
   import type { Api, SysTelemetry } from "../lib/api/client";
-  import type { AuditTrail, Diagnostics, InputTrace, LogTail, TrafficTelemetry } from "../lib/api/gen/api";
+  import type { AuditTrail, Diagnostics, DoctorReport, InputTrace, LogTail, TrafficTelemetry } from "../lib/api/gen/api";
   import type { DevicesState } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
   import { bytes, uptime, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
+  import CodeBlock from "../lib/ui/CodeBlock.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import LiveTailLogConsole, { type LogEntry } from "../lib/ui/LiveTailLogConsole.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
@@ -28,6 +29,7 @@
   let tab = $state("logs");
   let diag = $state<Diagnostics | null>(null);
   let logs = $state<LogTail | null>(null);
+  let doctor = $state<DoctorReport | null>(null);
   let inputTrace = $state<InputTrace | null>(null);
   let sysTel = $state<SysTelemetry | null>(null);
   let traffic = $state<TrafficTelemetry | null>(null);
@@ -61,7 +63,9 @@
     busy = true;
     await withToast(async () => {
       [diag, logs] = await Promise.all([api.diagnostics(), api.logs(300)]);
-      if (tab === "input") {
+      if (tab === "doctor") {
+        doctor = await api.doctor().catch(() => null);
+      } else if (tab === "input") {
         inputTrace = await api.inputTrace().catch(() => null);
       } else if (tab === "telemetry") {
         const [st, tr, au] = await Promise.all([
@@ -124,6 +128,7 @@
   bind:activeId={tab}
   tabs={[
     { id: "logs", label: "实时日志", icon: "terminal", badge: logs?.lines.length || undefined },
+    { id: "doctor", label: "系统自检", icon: "activity", badge: doctor ? (doctor.warn_count + doctor.fail_count) || undefined : undefined },
     { id: "input", label: "键鼠追踪", icon: "cursor" },
     { id: "sse", label: "实时事件流", icon: "bolt", badge: sseEvents.length || undefined },
     { id: "telemetry", label: "审计与系统遥测", icon: "chart-bar" },
@@ -158,6 +163,46 @@
 
   <div class="list-title">日志尾部 <span class="acts dim">{logs?.lines.length ?? 0} 行</span></div>
   <LiveTailLogConsole lines={parsedLogLines} bind:liveTail onrefresh={() => void refresh()} />
+{:else if tab === "doctor"}
+  <div class="list-title">
+    本机健康体检 (tetherly doctor)
+    <span class="acts">
+      <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void refresh()}><Icon name="refresh" size={12} />重新检查</button>
+    </span>
+  </div>
+  {#if !doctor}
+    <div class="list"><EmptyState compact icon="activity" title="正在运行诊断检查…" /></div>
+  {:else}
+    <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div class="list row stat"><span class="k">总体状态</span><span class="v text-[16px] uppercase">{doctor.status}</span></div>
+      <div class="list row stat"><span class="k">通过</span><span class="v text-emerald-500">{doctor.pass_count}</span></div>
+      <div class="list row stat"><span class="k">警告</span><span class="v text-amber-500">{doctor.warn_count}</span></div>
+      <div class="list row stat"><span class="k">失败</span><span class="v text-rose-500">{doctor.fail_count}</span></div>
+    </div>
+    <div class="list">
+      {#each doctor.checks as chk (chk.id)}
+        <div class="row hov flex-wrap">
+          <span class="badge shrink-0 {chk.status === 'pass' ? 'badge-ok' : chk.status === 'warn' ? 'badge-warn' : 'badge-err'}">{chk.status}</span>
+          <div class="main">
+            <div class="flex items-center gap-2">
+              <span class="name">{chk.title}</span>
+              <span class="badge text-[10px]">{chk.category}</span>
+            </div>
+            <div class="sub">{chk.summary}</div>
+            {#if chk.remediation}
+              <div class="mt-1 text-[11px] text-amber-600 dark:text-amber-400">建议：{chk.remediation}</div>
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
+    <CodeBlock
+      filename="doctor-report.json"
+      language="json"
+      code={JSON.stringify(doctor, null, 2)}
+      maxHeight="220px"
+    />
+  {/if}
 {:else if tab === "input"}
   <div class="list-title">
     键鼠追踪环形缓冲

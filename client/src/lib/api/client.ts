@@ -17,12 +17,14 @@ import type {
   ClipStatus,
   ClipSyncReport,
   ClipSyncRequest,
+  ClientTransferRequest,
   ConnectRequest,
   Device,
   DevicePatch,
   Diagnostics,
   DialReport,
   DialRequest,
+  DoctorReport,
   FileDecisionReport,
   FileDecisionRequest,
   FileOffers,
@@ -257,6 +259,9 @@ export class Api {
   sendFile(req: FileSendRequest): Promise<FileSendReport> {
     return this.t.request("POST", "/api/v1/transfers", req);
   }
+  sendClientFile(req: ClientTransferRequest): Promise<FileSendReport> {
+    return this.t.request("POST", "/api/v1/transfers/client", req);
+  }
   cancelTransfer(id: string): Promise<Transfers> {
     return this.t.request("POST", `/api/v1/transfers/${encodeURIComponent(id)}/cancel`);
   }
@@ -410,6 +415,9 @@ export class Api {
 
   diagnostics(): Promise<Diagnostics> {
     return this.t.request("GET", "/api/v1/diagnostics");
+  }
+  doctor(): Promise<DoctorReport> {
+    return this.t.request("GET", "/api/v1/doctor");
   }
   logs(lines = 200): Promise<LogTail> {
     return this.t.request("GET", `/api/v1/diagnostics/logs?lines=${lines}`);

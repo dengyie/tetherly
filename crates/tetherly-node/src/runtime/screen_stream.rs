@@ -2961,9 +2961,32 @@ impl Node {
                     node.shared.clock.unix_us(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                node.reset_screen_frame_buffers();
                 node.emit(UiEvent::screen_state_changed("idle", false, None));
             }
         });
+    }
+
+    /// Release large frame buffers and tile caches held between screen
+    /// streaming / playback sessions so idle memory returns promptly.
+    pub(super) fn reset_screen_frame_buffers(&self) {
+        *self.shared.screen_sender_ltr_canvas.write().unwrap() = None;
+        *self.shared.screen_receiver_ltr_canvas.write().unwrap() = None;
+        *self.shared.screen_sender_t0_canvas.write().unwrap() = None;
+        *self.shared.screen_receiver_t0_canvas.write().unwrap() = None;
+        *self.shared.screen_sender_motion_canvas.write().unwrap() = None;
+        *self.shared.screen_sender_tile_canvas.write().unwrap() = None;
+        *self.shared.screen_receiver_canvas.write().unwrap() = None;
+        *self.shared.screen_receiver_back_buffer.write().unwrap() = None;
+        *self.shared.screen_metric_ref_frame.write().unwrap() = None;
+        *self.shared.screen_prev_frame.lock().expect("prev frame") = None;
+        *self.shared.screen_last_frame.lock().expect("last frame") = None;
+        self.shared.screen_tile_cache_dict.lock().unwrap().clear();
+        self.shared
+            .screen_tile_cache_receiver
+            .lock()
+            .unwrap()
+            .fill(None);
     }
 
     /// Grab one frame from the source and push it toward the visitor. Returns

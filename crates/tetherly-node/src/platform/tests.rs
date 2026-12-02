@@ -944,4 +944,71 @@ mod secure_input_tests {
         assert_eq!(super::xbutton_mask(0), None);
         assert_eq!(super::xbutton_mask(3 << 16), None);
     }
+
+    #[test]
+    fn mac_scroll_accumulator_preserves_subdetent_pixels() {
+        let mut rem = 0i32;
+        assert_eq!(super::hooks_mac::mac_scroll_accumulate(&mut rem, 6), 0);
+        assert_eq!(rem, 6);
+        assert_eq!(super::hooks_mac::mac_scroll_accumulate(&mut rem, 6), 1);
+        assert_eq!(rem, 0);
+        assert_eq!(super::hooks_mac::mac_scroll_accumulate(&mut rem, -18), -1);
+        assert_eq!(rem, -6);
+        assert_eq!(super::hooks_mac::mac_scroll_accumulate(&mut rem, -6), -1);
+        assert_eq!(rem, 0);
+    }
+
+    #[test]
+    fn mac_modifier_device_bits_distinguish_left_and_right() {
+        let mut pressed = std::collections::HashSet::new();
+        // Press Left Shift (0x38, device bit 0x02) + Right Shift (0x3C, device bit 0x04)
+        assert!(super::hooks_mac::mac_modifier_is_down(
+            0x20002,
+            0x38,
+            true,
+            &mut pressed
+        ));
+        assert!(super::hooks_mac::mac_modifier_is_down(
+            0x20006,
+            0x3C,
+            true,
+            &mut pressed
+        ));
+        // Release Left Shift while Right Shift stays held (mask still set, bit 0x02 cleared)
+        assert!(!super::hooks_mac::mac_modifier_is_down(
+            0x20004,
+            0x38,
+            true,
+            &mut pressed
+        ));
+        assert!(pressed.contains(&0x3C));
+        assert!(!pressed.contains(&0x38));
+        // Release Right Shift -> mask drops
+        assert!(!super::hooks_mac::mac_modifier_is_down(
+            0,
+            0x3C,
+            false,
+            &mut pressed
+        ));
+        assert!(pressed.is_empty());
+    }
+
+    #[test]
+    fn injected_modifier_held_keys_preserve_flag_until_both_sides_release() {
+        const MASK_SHIFT: u64 = 1 << 17;
+        // Left Shift down -> MaskShift
+        let (flags, held) = super::input_sink::injected_flags_from_held_keys(0, 0xA0, true);
+        assert_eq!(flags, MASK_SHIFT);
+        // Right Shift down -> still MaskShift
+        let (flags, held) = super::input_sink::injected_flags_from_held_keys(held, 0xA1, true);
+        assert_eq!(flags, MASK_SHIFT);
+        // Release Left Shift while Right Shift stays down -> MaskShift MUST remain set!
+        let (flags, held) = super::input_sink::injected_flags_from_held_keys(held, 0xA0, false);
+        assert_eq!(flags, MASK_SHIFT);
+        assert_ne!(held, 0);
+        // Release Right Shift -> cleared
+        let (flags, held) = super::input_sink::injected_flags_from_held_keys(held, 0xA1, false);
+        assert_eq!(flags, MASK_SHIFT);
+        assert_eq!(held, 0);
+    }
 }

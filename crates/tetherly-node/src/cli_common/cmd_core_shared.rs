@@ -1679,3 +1679,41 @@ pub fn print_system_report(v: &serde_json::Value) {
         cpu_time_ms as f64 / 1000.0
     );
 }
+
+/// `tetherly doctor` — run environment, permissions, listeners and mesh checks.
+pub async fn doctor(json: bool, ui_port: u16) -> Result<()> {
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/doctor")
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                 start one with `tetherly --data-dir <dir> run` first"
+            )
+        })?;
+    if code != 200 {
+        anyhow::bail!(
+            "node doctor query failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    let rep: tetherly_api::DoctorReport =
+        serde_json::from_slice(&resp).map_err(|e| anyhow::anyhow!("bad doctor response: {e}"))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!(
+            "Tetherly Doctor ({}): {} pass, {} warn, {} fail",
+            rep.status, rep.pass_count, rep.warn_count, rep.fail_count
+        );
+        for c in &rep.checks {
+            println!(
+                "  [{:<4}] {} ({}) — {}",
+                c.status, c.title, c.category, c.summary
+            );
+            if let Some(rem) = &c.remediation {
+                println!("         fix: {rem}");
+            }
+        }
+    }
+    Ok(())
+}

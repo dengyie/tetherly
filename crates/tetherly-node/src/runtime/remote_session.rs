@@ -124,16 +124,14 @@ impl Node {
         //    the Enter lands in the grace buffer and the host's focused gate
         //    would drop every frame. Same retry shape as `input_tunnel_attach`:
         //    a takeover's teardown races this dial.
-        if let Err(e) = self.open_input(&peer_id).await {
-            let mut last_err = Some(e);
+        if self.open_input_settled(&peer_id).await.is_err() || !self.input_channel_open_sync() {
+            let mut last_err = Some(tetherly_net::NetError::Handshake);
             for _ in 0..3u8 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                match self.open_input(&peer_id).await {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
-                    Err(e) => last_err = Some(e),
+                if self.open_input_settled(&peer_id).await.is_ok() && self.input_channel_open_sync()
+                {
+                    last_err = None;
+                    break;
                 }
             }
             if let Some(e) = last_err {

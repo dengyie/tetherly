@@ -125,7 +125,17 @@ pub async fn discover(cfg: &OverlayConfig) -> OverlayStatus {
             }
         }
         source = OverlaySource::Rpc;
-    } else if let Some(text) = cli_peer_text(&cfg.cli) {
+    } else if let Some(text) = {
+        let cli_path = cfg.cli.clone();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(OVERLAY_PROBE_MS.max(1500)),
+            tokio::task::spawn_blocking(move || cli_peer_text(&cli_path)),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten()
+    } {
         for ip in overlay_ips_from_json(&text, &cfg.cidrs) {
             if !local_ips.contains(&ip) {
                 peers.insert(ip);

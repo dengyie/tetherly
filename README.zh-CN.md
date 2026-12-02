@@ -7,7 +7,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache_2.0_OR_MIT-blue.svg?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.82+-orange.svg?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Crates](https://img.shields.io/badge/Crates-7%20Modular%20Crates-purple.svg?style=flat-square)](Cargo.toml)
+[![Crates](https://img.shields.io/badge/Crates-8%20Modular%20Crates-purple.svg?style=flat-square)](Cargo.toml)
 [![Security](https://img.shields.io/badge/Crypto-SPAKE2%20%7C%20Noise%20IK-success.svg?style=flat-square)](crates/tetherly-crypto)
 [![Tests](https://img.shields.io/badge/tests-800+%20passed-brightgreen.svg?style=flat-square)]()
 
@@ -92,10 +92,11 @@
 
 ## 工作区 Crate 生态拓扑
 
-代码库由 7 个专职 Crate 与 4 个二进制组成（`tetherly`、`tetherly-viewer`、`tetherly-cli`、`android_probe`），维持严格的分层边界：
+代码库由 7 个专职 Crate 及契约/桌面壳成员（`tetherly-api`、`tetherly-shell`）与核心二进制组成，维持严格的分层边界：
 
 | Crate / 二进制 | 物理目录 | 架构职责与技术细节 |
 | :--- | :--- | :--- |
+| **`tetherly-api`** | `crates/tetherly-api` | 按领域拆分模块化的 `/api/v1/*` 强类型契约 DTO、`Event`/`Topic` taxonomy 与 `ts-rs` TypeScript 绑定生成器。 |
 | **`tetherly-core`** | `crates/tetherly-core` | 零 OS 系统调用依赖的核心协议、帧定义、状态机、验证码启发式解析、令牌桶限流与空间瓦片算法。 |
 | **`tetherly-crypto`** | `crates/tetherly-crypto` | Ed25519 身份密钥、X25519 静态协商、Argon2id 散列、SPAKE2 零知识配对与 Noise IK 状态转换。 |
 | **`tetherly-net`** | `crates/tetherly-net` | TCP 监听套接字、SPAKE2 握手泵、Noise IK 加密会话流、局域网 mDNS 广播以及流式文件传输管道。 |
@@ -209,10 +210,11 @@ FEC 前向纠错与平滑发包看门狗 (消减突发抖动与排队膨胀)
 | 接口端点 | 请求方法 | 功能说明 |
 | :--- | :--- | :--- |
 | `/api/v1/system` | `GET` | 查询节点身份、开机时间、当前活动对端与连接健康度。 |
+| `/api/v1/doctor` | `GET` | 执行本机综合体检（`tetherly doctor`），核验护罩窗口、端口监听、Overlay 侧车、键鼠钩子与暂存目录状态。 |
 | `/api/v1/pairing/pin` | `GET`/`DELETE`，`POST /api/v1/pairing/pin/rotate` | 查询或吊销当前 3 分钟有效期的临时配对 PIN；`rotate` 生成新 PIN。 |
 | `/api/v1/devices` | `GET` | 列出已配对设备、往返延迟 (RTT)、标签与设备档案。 |
 | `/api/v1/clip` | `GET`/`POST` | 读取剪贴板环形历史记录或主动同步一条剪贴板内容。 |
-| `/api/v1/transfers` | `POST` | 向指定对端发起一条大文件断点续传邀请。 |
+| `/api/v1/transfers` | `POST` | 向指定对端发起传输（宿主机本机路径为 `Tier::Admin`；`/api/v1/transfers/client` 为 `Tier::Write`，支持 inline base64 与桌面壳 `send/ui` 暂存文件）。 |
 | `/api/v1/screen/start` | `POST` | 申请对端授权并拉起低延迟屏幕串流服务。 |
 | `/api/v1/ancs` | `GET` | 检查 Apple Notification Center 蓝牙外设的连接状态。 |
 | `/api/v1/events` | `GET` | 订阅全量拓扑变更、验证码提取与剪贴板事件的 SSE 长连接（快照重放 + `Last-Event-ID` 续传）。 |

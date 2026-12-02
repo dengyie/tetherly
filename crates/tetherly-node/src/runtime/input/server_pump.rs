@@ -426,7 +426,19 @@ impl Node {
                             );
                             return;
                         }
-                        if retry_node.open_input(&target_peer).await.is_ok() {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        if tokio::time::timeout(
+                            remaining,
+                            retry_node.open_input_settled(&target_peer),
+                        )
+                        .await
+                        .is_ok_and(|res| res.is_ok())
+                            && retry_node.input_channel_open_sync()
+                        {
                             tracing::info!(peer = %target_peer, "fast input reconnect succeeded");
                             return;
                         }

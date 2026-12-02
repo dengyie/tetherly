@@ -829,9 +829,12 @@ impl Node {
         self.spawn_discovery_browser();
         if self.shared.cfg.overlay.enabled {
             self.spawn_overlay();
+        } else {
+            self.spawn_lan_listener_reconcile();
         }
         self.spawn_reconnect();
         self.spawn_clipboard_auto_sync();
+        self.spawn_stale_temp_sweep();
 
         {
             let mut bound = self
@@ -929,11 +932,14 @@ impl Node {
             if port == 0 {
                 return Vec::new();
             }
-            let bound = self
+            let mut bound = self
                 .shared
                 .bound_listen_addrs
                 .lock()
                 .expect("bound_listen_addrs");
+            bound.retain(|a| {
+                a.ip().is_loopback() || lan_ips.contains(&a.ip()) || overlay_ips.contains(&a.ip())
+            });
             ips.iter()
                 .map(|ip| SocketAddr::new(*ip, port))
                 .filter(|a| !bound.contains(a))
@@ -1591,6 +1597,7 @@ impl Node {
         let keep_node = self.clone_handle();
         let keep_peer = peer.clone();
         tokio::spawn(async move {
+            let mut last_wall_ms = keep_clock.unix_ms();
             loop {
                 let interval_secs = keep_node
                     .shared
@@ -1607,6 +1614,17 @@ impl Node {
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(interval_secs)) => {
                         let now_ms = keep_clock.unix_ms();
+                        let elapsed_wall_ms = now_ms.saturating_sub(last_wall_ms);
+                        last_wall_ms = now_ms;
+                        if elapsed_wall_ms > interval_secs.saturating_mul(1000).saturating_add(10_000) {
+                            tracing::info!(
+                                elapsed_wall_ms,
+                                interval_secs,
+                                "wall clock jump detected (system wake); reconciling listeners and waking reconnect"
+                            );
+                            keep_node.reconcile_listeners().await;
+                            keep_node.shared.reconnect_wake.notify_one();
+                        }
                         let Some(tx) = keep_tx.upgrade() else {
                             break;
                         };

@@ -233,7 +233,7 @@ impl Node {
         }
         tracing::debug!(park_x, park_y, "park warp before remote roaming");
         self.trace_input("park_warp", format!("({park_x},{park_y})"));
-        crate::platform::warp_mouse_position(park_x, park_y);
+        crate::platform::warp_mouse_position_dismiss_hover(park_x, park_y);
         if !hide_first {
             self.trace_input("cursor_hide", "with capture arm");
         }
@@ -405,11 +405,18 @@ impl Node {
                             // Windows hook. Only batches that carried motion
                             // recenter: a zero batch would turn every warp
                             // echo into another warp.
-                            #[cfg(any(windows, target_os = "macos"))]
+                            // On macOS, recenter only when the unassociated pointer
+                            // drifts outside the center deadband (w/4, h/4) so 1000Hz+
+                            // mice do not suffer warp-echo races. On Windows, WH_MOUSE_LL
+                            // returning 1 already pins the physical cursor at park center.
+                            #[cfg(target_os = "macos")]
                             if (dx, dy) != (0, 0) && node.input_engine_seat() == CursorSeat::Remote
                             {
                                 if let Some((rx, ry)) = node.roaming_recenter_target(w, h) {
-                                    crate::platform::warp_mouse_position(rx, ry);
+                                    let (cur_x, cur_y) = crate::platform::cursor_pos();
+                                    if (cur_x - rx).abs() > w / 4 || (cur_y - ry).abs() > h / 4 {
+                                        crate::platform::warp_mouse_position(rx, ry);
+                                    }
                                 }
                                 if let Some(n) = crate::platform::maybe_rehide_captured_cursor() {
                                     node.trace_input("cursor_rehide", format!("count={n}"));

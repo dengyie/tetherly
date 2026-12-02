@@ -888,6 +888,15 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
+    /// Run environment, permission, listener and mesh self-checks.
+    Doctor {
+        /// Output raw JSON report instead of formatted text.
+        #[arg(long)]
+        json: bool,
+        /// UI API port of the running node (loopback only).
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
     /// Stream real-time node events via loopback Server-Sent Events (SSE).
     Events {
         /// Maximum number of events to receive before exiting (0 for unlimited).

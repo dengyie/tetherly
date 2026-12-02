@@ -13,6 +13,11 @@ import SideDrawer from "./SideDrawer.svelte";
 import Tabs from "./Tabs.svelte";
 import AlertBanner from "./AlertBanner.svelte";
 import LiveTailLogConsole from "./LiveTailLogConsole.svelte";
+import FileDropzone from "./FileDropzone.svelte";
+import ZoomControlBar from "./ZoomControlBar.svelte";
+import SegmentedControl from "./SegmentedControl.svelte";
+import ShortcutsOverlay from "./ShortcutsOverlay.svelte";
+import CodeBlock from "./CodeBlock.svelte";
 import { clearToasts, pushToast, toasts, withToast } from "./toast";
 import { applyTheme, resolveTheme } from "./theme";
 import { get } from "svelte/store";
@@ -189,5 +194,41 @@ describe("ConfirmDialog, SideDrawer, Tabs, AlertBanner & LiveTailLogConsole", ()
     await fireEvent.input(screen.getByPlaceholderText("筛选日志关键词…"), { target: { value: "handshake" } });
     expect(screen.queryByText("boot completed")).toBeNull();
     expect(screen.getByText("handshake failed")).toBeTruthy();
+  });
+
+  it("SegmentedControl, ZoomControlBar, CodeBlock, ShortcutsOverlay & FileDropzone work cleanly", async () => {
+    const segChange = vi.fn();
+    render(SegmentedControl, {
+      options: [
+        { value: "logical", label: "逻辑尺寸" },
+        { value: "physical", label: "物理像素" },
+      ],
+      value: "logical",
+      onchange: segChange,
+    });
+    await fireEvent.click(screen.getByRole("radio", { name: "物理像素" }));
+    expect(segChange).toHaveBeenCalledWith("physical");
+
+    const zoomChange = vi.fn();
+    render(ZoomControlBar, { value: 100, onchange: zoomChange });
+    await fireEvent.click(screen.getByRole("button", { name: "放大画布" }));
+    expect(zoomChange).toHaveBeenCalledWith(110);
+
+    render(CodeBlock, { code: "const x = 1;", filename: "demo.ts", language: "ts" });
+    expect(screen.getByText("demo.ts")).toBeTruthy();
+    expect(screen.getByText("const x = 1;")).toBeTruthy();
+
+    const onClose = vi.fn();
+    render(ShortcutsOverlay, {
+      open: true,
+      groups: [{ label: "全局", items: [{ label: "命令面板", keys: ["⌘K"] }] }],
+      onclose: onClose,
+    });
+    expect(screen.getByRole("dialog", { name: "键盘快捷键" })).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "关闭快捷键面板" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    render(FileDropzone, { maxSizeMb: 16 });
+    expect(screen.getByTestId("file-dropzone")).toBeTruthy();
   });
 });

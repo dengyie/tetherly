@@ -180,6 +180,7 @@ impl NotifyHub {
             has_otp = view.has_otp,
             "notify ingested"
         );
+        self.evict_expired(clock);
         self.candidates.insert(id, candidate);
         IngestOutcome::Candidate(view)
     }
@@ -343,11 +344,17 @@ impl NotifyHub {
     /// duplicate quick-reply. Returns false when the text is empty after
     /// trimming (there is nothing to send).
     pub fn ingest_reply(&mut self, source: &DeviceId, reply: NotifyReply) -> bool {
+        const MAX_REPLIES: usize = 256;
         let text = reply.text.trim().to_string();
         if text.is_empty() {
             return false;
         }
         let id = reply_id(source, &reply.app_id, &reply.uid);
+        if !self.replies.contains_key(&id) && self.replies.len() >= MAX_REPLIES {
+            if let Some(evict_id) = self.replies.keys().next().cloned() {
+                self.replies.remove(&evict_id);
+            }
+        }
         self.replies.insert(
             id,
             QueuedReply {

@@ -1337,6 +1337,21 @@ pub struct Node {
     shared: Arc<Shared>,
 }
 
+fn is_fatal_listener_error(err: &std::io::Error) -> bool {
+    if let Some(code) = err.raw_os_error() {
+        // POSIX ENETDOWN/ENETUNREACH/EADDRNOTAVAIL or Windows WSAEADDRNOTAVAIL/WSAENETDOWN/WSAENETUNREACH/WSAECONNRESET/WSAEINVAL
+        #[cfg(unix)]
+        if matches!(code, 19 | 50 | 51 | 49 | 99 | 100 | 101 | 102 | 22) {
+            return true;
+        }
+        #[cfg(windows)]
+        if matches!(code, 10022 | 10049 | 10050 | 10051 | 10052) {
+            return true;
+        }
+    }
+    false
+}
+
 /// One accept loop, shared by every listener (control/file/input/screen, LAN
 /// and overlay). Each accepted stream is handed to `handler` on its own task;
 /// accept errors back off briefly. Ends when the node shuts down.
@@ -1347,6 +1362,7 @@ where
 {
     let mut stop = node.shared.shutdown.subscribe();
     let handler = Arc::new(handler);
+    let local_addr = listener.local_addr().ok();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -1367,6 +1383,17 @@ where
                             });
                         }
                         Err(e) => {
+                            if is_fatal_listener_error(&e) {
+                                debug!(%e, ?local_addr, label, "fatal listener accept error; retiring listener");
+                                if let Some(addr) = local_addr {
+                                    node.shared
+                                        .bound_listen_addrs
+                                        .lock()
+                                        .expect("bound_listen_addrs")
+                                        .remove(&addr);
+                                }
+                                break;
+                            }
                             debug!(%e, label, "accept");
                             tokio::time::sleep(Duration::from_millis(200)).await;
                         }
@@ -1387,6 +1414,7 @@ where
 {
     let mut stop = node.shared.shutdown.subscribe();
     let handler = Arc::new(handler);
+    let local_addr = listener.local_addr().ok();
     tokio::spawn(async move {
         loop {
             if *stop.borrow() {
@@ -1438,6 +1466,17 @@ where
                     });
                 }
                 Err(e) => {
+                    if is_fatal_listener_error(&e) {
+                        debug!(%e, ?local_addr, label, "fatal file listener accept error; retiring listener");
+                        if let Some(addr) = local_addr {
+                            node.shared
+                                .bound_listen_addrs
+                                .lock()
+                                .expect("bound_listen_addrs")
+                                .remove(&addr);
+                        }
+                        break;
+                    }
                     debug!(%e, label, "accept");
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }

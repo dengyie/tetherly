@@ -179,7 +179,7 @@ impl<R: Runtime> TrayUi<R> {
         };
         let _ = self.toggle_item.set_text(toggle_text);
         let _ = self.toggle_item.set_enabled(state != TrayState::Offline);
-        let _ = self.reclaim_item.set_enabled(state != TrayState::Offline);
+        let _ = self.reclaim_item.set_enabled(state == TrayState::Remote);
     }
 }
 

@@ -88,6 +88,9 @@ const ICONS: Record<string, string> = {
   upload: '<path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/><path d="m7 9 5-5 5 5M12 4v12"/>',
   wifi: '<path d="M12 18h.01"/><path d="M9.2 15.2a4 4 0 0 1 5.6 0"/><path d="M6.3 12.3a8 8 0 0 1 11.4 0"/><path d="M3.5 9.5a12 12 0 0 1 17 0"/>',
   windows: '<path d="m17.8 20-12-1.5c-1-.1-1.8-.9-1.8-1.9V7.4c0-1 .8-1.8 1.8-1.9l12-1.5c1.2-.1 2.2.8 2.2 1.9V18c0 1.2-1 2.1-2.2 1.9Z"/><path d="M12 5v14M4 12h16"/>',
+  "zoom-in": '<circle cx="10" cy="10" r="7"/><path d="M10 7v6M7 10h6m8 11-6-6"/>',
+  "zoom-out": '<circle cx="10" cy="10" r="7"/><path d="M7 10h6m8 11-6-6"/>',
+  maximize: '<path d="M4 8V4h4m12 4V4h-4M4 16v4h4m12-4v4h-4"/>',
 };
 
 export type IconName = keyof typeof ICONS | string;

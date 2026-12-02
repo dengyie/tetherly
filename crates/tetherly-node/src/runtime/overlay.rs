@@ -83,6 +83,28 @@ impl Node {
         });
     }
 
+    pub(super) fn spawn_lan_listener_reconcile(&self) {
+        let node = self.clone_handle();
+        tokio::spawn(async move {
+            let mut stop = node.shared.shutdown.subscribe();
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                        if *stop.borrow() {
+                            break;
+                        }
+                        node.reconcile_listeners().await;
+                    }
+                }
+            }
+        });
+    }
+
     pub(super) async fn overlay_scan_loop(&self) {
         let mut stop = self.shared.shutdown.subscribe();
         let mut last_present = false;

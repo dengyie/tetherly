@@ -355,6 +355,71 @@ impl Node {
         }
     }
 
+    fn clear_per_peer_runtime_state(&self, device_id: &DeviceId) {
+        self.shared
+            .link_trackers
+            .lock()
+            .expect("link_trackers")
+            .remove(device_id);
+        let id_str = device_id.as_str();
+        self.shared
+            .peer_media_states
+            .lock()
+            .expect("peer_media_states")
+            .remove(id_str);
+        self.shared
+            .peer_battery_states
+            .lock()
+            .expect("peer_battery_states")
+            .remove(id_str);
+        self.shared
+            .peer_last_locate_req_ms
+            .lock()
+            .expect("peer_last_locate_req_ms")
+            .remove(id_str);
+        self.shared
+            .peer_remote_actions
+            .lock()
+            .expect("peer_remote_actions")
+            .remove(id_str);
+        self.shared
+            .peer_last_action_trigger_ms
+            .lock()
+            .expect("peer_last_action_trigger_ms")
+            .remove(id_str);
+        self.shared
+            .peer_focus_states
+            .lock()
+            .expect("peer_focus_states")
+            .remove(id_str);
+        self.shared
+            .peer_topologies
+            .lock()
+            .expect("peer_topologies")
+            .remove(id_str);
+        {
+            let mut sp = self.shared.screen_peer.lock().expect("screen_peer");
+            if sp.as_ref() == Some(device_id) {
+                *sp = None;
+            }
+        }
+        let held_input = {
+            let mut ip = self.shared.input_peer.lock().expect("input_peer");
+            if ip.as_ref() == Some(device_id) {
+                *ip = None;
+                true
+            } else {
+                false
+            }
+        };
+        if held_input {
+            let mut seat = self.shared.input_seat.lock().expect("seat");
+            if *seat == Some(CursorSeat::Remote) {
+                *seat = Some(CursorSeat::Local);
+            }
+        }
+    }
+
     pub fn forget(&self, device_id: &DeviceId) {
         let mut store = self.shared.trust.lock().expect("trust");
         let _ = store.forget(device_id);
@@ -379,21 +444,7 @@ impl Node {
             .expect("live")
             .remove(device_id)
             .is_some();
-        if *self.shared.input_seat.lock().expect("seat") == Some(CursorSeat::Remote) {
-            *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
-        }
-        {
-            let mut sp = self.shared.screen_peer.lock().expect("screen_peer");
-            if sp.as_ref() == Some(device_id) {
-                *sp = None;
-            }
-        }
-        {
-            let mut ip = self.shared.input_peer.lock().expect("input_peer");
-            if ip.as_ref() == Some(device_id) {
-                *ip = None;
-            }
-        }
+        self.clear_per_peer_runtime_state(device_id);
         if had_session || had_live {
             self.emit(UiEvent::PeerDown {
                 device_id: device_id.to_string(),
@@ -430,21 +481,7 @@ impl Node {
             .expect("live")
             .remove(device_id)
             .is_some();
-        if *self.shared.input_seat.lock().expect("seat") == Some(CursorSeat::Remote) {
-            *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
-        }
-        {
-            let mut sp = self.shared.screen_peer.lock().expect("screen_peer");
-            if sp.as_ref() == Some(device_id) {
-                *sp = None;
-            }
-        }
-        {
-            let mut ip = self.shared.input_peer.lock().expect("input_peer");
-            if ip.as_ref() == Some(device_id) {
-                *ip = None;
-            }
-        }
+        self.clear_per_peer_runtime_state(device_id);
         if had_session || had_live {
             self.emit(UiEvent::PeerDown {
                 device_id: device_id.to_string(),

@@ -44,6 +44,11 @@ pub enum UiEvent {
     FileAutoAcceptChanged {
         enabled: bool,
     },
+    FileProgress {
+        transfer_id: String,
+        transferred: u64,
+        total: u64,
+    },
     FileDone {
         transfer_id: String,
     },
