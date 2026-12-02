@@ -163,20 +163,16 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetCursorPos, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
-        HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
-        MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, HHOOK, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
+        LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     const WM_HOOK_KB_ON: u32 = 0x8000 + 1; // WM_APP + 1
     const WM_HOOK_KB_OFF: u32 = 0x8000 + 2; // WM_APP + 2
-
-    // v0.2.32: a daemon that died mid-roam left the system cursors blank;
-    // a fresh hook start is the one moment we know no seat is remote, so
-    // always reload the scheme here.
-    system_cursor::restore(true);
 
     // Previous physical mouse position + warp gate live in hook_move_state
     // (module level) so the warp-echo/baseline coupling is unit-testable;
@@ -457,6 +453,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                         if is_combo || is_triple_tap {
                             ESC_TAP_COUNT.store(0, Ordering::SeqCst);
                             MOUSE_RELAY.store(false, Ordering::SeqCst);
+                            system_cursor::restore_async();
                             flush_swallowed_keys();
                             push(RawInput::EmergencyEscape);
                             return 1;
@@ -507,6 +504,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 let _ = ready_tx.send(Err("SetWindowsHookExW(mouse) failed".into()));
                 return;
             }
+            let _ = system_cursor::create_shield_window();
             let _ = ready_tx.send(Ok(GetCurrentThreadId()));
 
             let mut msg = MSG {
@@ -521,6 +519,11 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 // 0 = WM_QUIT, -1 = error: both end the pump.
                 if GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) <= 0 {
                     break;
+                }
+                if !msg.hwnd.is_null() {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    continue;
                 }
                 match msg.message {
                     WM_HOOK_KB_ON => {
@@ -554,6 +557,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 }
             }
             flush_swallowed_keys();
+            system_cursor::destroy_shield_window();
             if !keyboard.is_null() {
                 UnhookWindowsHookEx(keyboard);
             }

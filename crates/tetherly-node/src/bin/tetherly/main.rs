@@ -58,6 +58,9 @@ fn main() -> Result<()> {
     }
     tetherly_node::platform::init_process_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--internal-restore-user-cursors") {
+        std::process::exit(tetherly_node::platform::run_restore_user_cursors_helper());
+    }
     let effective_args = if args.len() <= 1 || (args.len() == 2 && args[1].starts_with("-psn_")) {
         vec![args[0].clone(), "run".into()]
     } else {

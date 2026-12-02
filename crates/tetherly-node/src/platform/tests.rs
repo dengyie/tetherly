@@ -104,6 +104,17 @@ mod input_tests {
         );
     }
 
+    #[test]
+    fn shield_visibility_respects_drag_probe_suppression() {
+        use super::cursor_warp::shield_should_be_visible;
+
+        assert!(!shield_should_be_visible(false, 0));
+        assert!(shield_should_be_visible(true, 0));
+        assert!(!shield_should_be_visible(true, 1));
+        assert!(!shield_should_be_visible(true, 2));
+        assert!(!shield_should_be_visible(false, 1));
+    }
+
     /// v0.2.31: an injected move while a button is held must be posted as
     /// the matching *Dragged event, else AppKit never sees a drag (mac
     /// target: no text selection / window drag from the Windows mouse).

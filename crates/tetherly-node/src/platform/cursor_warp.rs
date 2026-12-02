@@ -605,23 +605,34 @@ pub(crate) fn roaming_recenter_target(width: i32, height: i32) -> (i32, i32) {
     ((width.max(1)) / 2, (height.max(1)) / 2)
 }
 
-/// v0.2.32: Windows controller cursor hiding (Deskflow
-/// `MSWindowsScreen::showCursor(false)` idiom). While this node controls a
-/// remote seat the physical cursor is frozen at the recenter point, so
-/// without this the hand "roams" the Mac while a Windows arrow sits parked
-/// at screen center (production symptom 1, v0.2.31 3-minute test). A
-/// process-wide `ShowCursor(FALSE)` only affects windows of the calling
-/// thread, so Deskflow replaces every *system* cursor with a blank one
-/// via `SetSystemCursor(CopyIcon(blank), OCR_*)` and restores the user's
-/// scheme with `SystemParametersInfo(SPI_SETCURSORS)`.
+/// Returns whether the Windows shield window (`TetherlyCursorShield`) should
+/// be visible on screen given the roam hide state and active `drag-probe`
+/// suppression count.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn shield_should_be_visible(want_hidden: bool, probe_suppress_count: usize) -> bool {
+    want_hidden && probe_suppress_count == 0
+}
+
+/// v0.2.32 -> v0.4.7: Windows controller cursor hiding without mutating global
+/// `OCR_*` handles or calling `SPI_SETCURSORS` under `LocalSystem`.
 ///
-/// The id table and the blank planes are plain data kept cross-platform
-/// so the unit test pins them on every host; the Win32 calls live in the
-/// `#[cfg(windows)]` block below.
+/// Historically Tetherly replaced the 14 global `OCR_*` cursors via
+/// `SetSystemCursor(CopyIcon(blank), id)` and called `SPI_SETCURSORS` on startup
+/// (`force = true`). Inside the `SYSTEM` daemon that loaded `HKU\.DEFAULT`
+/// pointers (`32x32` default + monochrome `IBeam`) over the interactive user's
+/// custom large / Ease-of-Access pointers (`CursorBaseSize`, `*_eoa.cur`), and
+/// `CopyIcon` stripped multi-DPI frames / `.ani` animation on every roam.
+///
+/// Instead, the capture hook thread owns a borderless, transparent (`LWA_ALPHA =
+/// 1`), non-activating topmost shield window (`TetherlyCursorShield`) whose class
+/// `hCursor` is a single local transparent `HCURSOR`. Showing it covers the
+/// virtual desktop while `MOUSE_RELAY` already swallows physical pointer/key
+/// input — local cursors and OS settings remain 100% untouched, and any process
+/// exit automatically tears down the window.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod system_cursor {
-    /// Every `OCR_*` id `SetSystemCursor` accepts (WinUser.h). Order is
-    /// irrelevant; the test asserts uniqueness and coverage.
+    /// Every `OCR_*` id kept for cross-platform table invariants.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const SYSTEM_CURSOR_IDS: [u32; 14] = [
         32512, // OCR_NORMAL
         32513, // OCR_IBEAM
@@ -650,162 +661,289 @@ pub(crate) mod system_cursor {
     }
 
     #[cfg(windows)]
-    static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub(in crate::platform) const WM_SHIELD_SYNC: u32 = 0x8000 + 10; // WM_APP + 10
 
     #[cfg(windows)]
-    static SAVED_CURSORS: std::sync::Mutex<[usize; 14]> = std::sync::Mutex::new([0; 14]);
+    static WANT_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    /// Replace every system cursor with a blank one. Idempotent: a second
-    /// call while hidden is a no-op so a re-arm never leaks cursor handles.
-    /// Partial failures are logged and the remaining ids still processed —
-    /// a half-hidden scheme is strictly better than a parked arrow.
-    ///
-    /// Saves `CopyIcon` clones of the live system cursors before replacing
-    /// them so `restore(false)` can reinstate the interactive user's custom
-    /// cursor size/colour even when the daemon runs as `LocalSystem` (where
-    /// `SPI_SETCURSORS` reloads SYSTEM's default HKCU cursor scheme).
+    #[cfg(windows)]
+    static PROBE_SUPPRESS_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(windows)]
+    static SHIELD_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    #[cfg(windows)]
+    static SHIELD_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    #[cfg(windows)]
+    static BLANK_HCURSOR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    #[cfg(windows)]
+    unsafe extern "system" fn shield_wnd_proc(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        msg: u32,
+        wparam: windows_sys::Win32::Foundation::WPARAM,
+        lparam: windows_sys::Win32::Foundation::LPARAM,
+    ) -> windows_sys::Win32::Foundation::LRESULT {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, SetCursor, HTCLIENT, MA_NOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE,
+            WM_NCHITTEST, WM_SETCURSOR,
+        };
+        match msg {
+            WM_NCHITTEST => HTCLIENT as isize,
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+            WM_ERASEBKGND => 1,
+            WM_SETCURSOR => {
+                let h = BLANK_HCURSOR.load(Ordering::SeqCst);
+                if h != 0 {
+                    SetCursor(h as *mut _);
+                }
+                1
+            }
+            WM_SHIELD_SYNC => {
+                sync_shield_window_on_hook_thread(hwnd);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe fn sync_shield_window_on_hook_thread(hwnd: windows_sys::Win32::Foundation::HWND) {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, IsWindowVisible, PostMessageW, SetCursor, SetWindowPos,
+            ShowWindow, WindowFromPoint, HTCLIENT, HWND_TOPMOST, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+            SWP_NOCOPYBITS, SWP_NOSENDCHANGING, SWP_SHOWWINDOW, SW_HIDE, WM_MOUSEMOVE,
+            WM_SETCURSOR,
+        };
+
+        let show = super::shield_should_be_visible(
+            WANT_HIDDEN.load(Ordering::SeqCst),
+            PROBE_SUPPRESS_COUNT.load(Ordering::SeqCst),
+        );
+        if show {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                vx,
+                vy,
+                vw,
+                vh,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS | SWP_NOSENDCHANGING,
+            );
+            let h = BLANK_HCURSOR.load(Ordering::SeqCst);
+            if h != 0 {
+                SetCursor(h as *mut _);
+            }
+        } else if IsWindowVisible(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            // Force the underlying window under the cursor to repaint its native
+            // cursor immediately without injecting any synthetic mouse move.
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                let under = WindowFromPoint(pt);
+                if !under.is_null() && under != hwnd {
+                    let lp = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+                    let _ = PostMessageW(under, WM_SETCURSOR, under as usize, lp);
+                }
+            }
+        }
+    }
+
+    /// Create the hook-thread-owned transparent shield window before the hook
+    /// message loop starts. Returns its `HWND` as `isize` (0 on failure).
+    #[cfg(windows)]
+    pub(in crate::platform) unsafe fn create_shield_window() -> isize {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateCursor, CreateWindowExW, DestroyCursor, RegisterClassW,
+            SetLayeredWindowAttributes, LWA_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        };
+
+        let (and_plane, xor_plane) = blank_cursor_planes();
+        let blank = CreateCursor(
+            std::ptr::null_mut(),
+            0,
+            0,
+            BLANK_CURSOR_SIZE,
+            BLANK_CURSOR_SIZE,
+            and_plane.as_ptr().cast(),
+            xor_plane.as_ptr().cast(),
+        );
+        if blank.is_null() {
+            tracing::warn!("system_cursor: CreateCursor failed; shield disabled");
+            return 0;
+        }
+        let class_name: Vec<u16> = "TetherlyCursorShield\0".encode_utf16().collect();
+        let title: [u16; 1] = [0];
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(shield_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: std::ptr::null_mut(),
+            hIcon: std::ptr::null_mut(),
+            hCursor: blank,
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        let _ = RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            tracing::warn!("system_cursor: CreateWindowExW shield failed");
+            let _ = DestroyCursor(blank);
+            return 0;
+        }
+        // Alpha 1: visually invisible yet still hit-tested by Win32 cursor routing.
+        let _ = SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        BLANK_HCURSOR.store(blank as isize, Ordering::SeqCst);
+        SHIELD_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        SHIELD_HWND.store(hwnd as isize, Ordering::SeqCst);
+        hwnd as isize
+    }
+
+    /// Tear down the hook-thread-owned shield window and its blank `HCURSOR`.
+    #[cfg(windows)]
+    pub(in crate::platform) unsafe fn destroy_shield_window() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyCursor, DestroyWindow};
+
+        SHIELD_THREAD_ID.store(0, Ordering::SeqCst);
+        let hwnd = SHIELD_HWND.swap(0, Ordering::SeqCst);
+        if hwnd != 0 {
+            let _ = DestroyWindow(hwnd as *mut _);
+        }
+        let blank = BLANK_HCURSOR.swap(0, Ordering::SeqCst);
+        if blank != 0 {
+            let _ = DestroyCursor(blank as *mut _);
+        }
+    }
+
+    #[cfg(windows)]
+    fn request_shield_sync(synchronous: bool) {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+        };
+
+        let hwnd = SHIELD_HWND.load(Ordering::SeqCst);
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            if GetCurrentThreadId() == SHIELD_THREAD_ID.load(Ordering::SeqCst) {
+                sync_shield_window_on_hook_thread(hwnd as *mut _);
+                return;
+            }
+            if synchronous {
+                let mut res: usize = 0;
+                if SendMessageTimeoutW(
+                    hwnd as *mut _,
+                    WM_SHIELD_SYNC,
+                    0,
+                    0,
+                    SMTO_NORMAL | SMTO_ABORTIFHUNG,
+                    150,
+                    &mut res,
+                ) == 0
+                {
+                    let _ = PostMessageW(hwnd as *mut _, WM_SHIELD_SYNC, 0, 0);
+                }
+            } else {
+                let _ = PostMessageW(hwnd as *mut _, WM_SHIELD_SYNC, 0, 0);
+            }
+        }
+    }
+
+    /// Show the transparent cursor shield across the virtual desktop. Idempotent.
     #[cfg(windows)]
     pub fn hide() {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CopyIcon, CreateCursor, DestroyCursor, LoadImageW, SetSystemCursor, IMAGE_CURSOR,
-            LR_SHARED,
-        };
-        if HIDDEN.swap(true, Ordering::SeqCst) {
-            return;
+        if !WANT_HIDDEN.swap(true, Ordering::SeqCst) {
+            tracing::debug!("system_cursor: shield shown");
         }
-        let (and_plane, xor_plane) = blank_cursor_planes();
-        // SAFETY: both planes are exactly (32*32/8) bytes as CreateCursor
-        // requires for a 32x32 monochrome cursor; a null HINSTANCE is
-        // permitted for cursors created from raw planes.
-        let blank = unsafe {
-            CreateCursor(
-                std::ptr::null_mut(),
-                0,
-                0,
-                BLANK_CURSOR_SIZE,
-                BLANK_CURSOR_SIZE,
-                and_plane.as_ptr().cast(),
-                xor_plane.as_ptr().cast(),
-            )
-        };
-        if blank.is_null() {
-            HIDDEN.store(false, Ordering::SeqCst);
-            tracing::warn!("system_cursor: CreateCursor failed; Windows cursor stays visible");
-            return;
-        }
-        let mut saved_handles = [0usize; 14];
-        for (idx, id) in SYSTEM_CURSOR_IDS.iter().copied().enumerate() {
-            let shared = unsafe {
-                LoadImageW(
-                    std::ptr::null_mut(),
-                    id as usize as *const u16,
-                    IMAGE_CURSOR,
-                    0,
-                    0,
-                    LR_SHARED,
-                )
-            };
-            if !shared.is_null() {
-                let backup = unsafe { CopyIcon(shared) };
-                if !backup.is_null() {
-                    saved_handles[idx] = backup as usize;
-                }
-            }
-        }
-        if let Ok(mut guard) = SAVED_CURSORS.lock() {
-            for old in guard.iter_mut() {
-                if *old != 0 {
-                    unsafe { DestroyCursor(*old as *mut _) };
-                    *old = 0;
-                }
-            }
-            *guard = saved_handles;
-        }
-        let mut replaced = 0usize;
-        for id in SYSTEM_CURSOR_IDS {
-            // SetSystemCursor destroys the handle it is given, so every id
-            // needs its own copy of the blank cursor.
-            // SAFETY: `blank` is a valid cursor handle owned by this fn.
-            let copy = unsafe { CopyIcon(blank) };
-            if copy.is_null() {
-                tracing::warn!(id, "system_cursor: CopyIcon failed");
-                continue;
-            }
-            // SAFETY: `copy` is a valid cursor handle; ownership transfers
-            // to the system on success (and is destroyed on failure too).
-            if unsafe { SetSystemCursor(copy, id) } == 0 {
-                tracing::warn!(id, "system_cursor: SetSystemCursor failed");
-            } else {
-                replaced += 1;
-            }
-        }
-        // SAFETY: `blank` was never handed to the system; we still own it.
-        unsafe { DestroyCursor(blank) };
-        tracing::info!(
-            replaced,
-            total = SYSTEM_CURSOR_IDS.len(),
-            "system_cursor: hidden"
-        );
+        request_shield_sync(true);
     }
 
-    /// Restore the system cursors (undoes `hide`).
-    /// `force` reloads from the registry via `SPI_SETCURSORS` even when this
-    /// process never hid the cursor — used once at hook start so a previous
-    /// crashed daemon stint can never leave the machine cursorless. When
-    /// restoring from an in-process `hide()`, prefers the saved `CopyIcon`
-    /// handles so custom user cursor size/colour survive under `LocalSystem`.
+    /// Hide the transparent cursor shield and hand cursor ownership back to
+    /// the desktop windows. `_force` is kept for API parity across targets.
     #[cfg(windows)]
-    pub fn restore(force: bool) {
+    pub fn restore(_force: bool) {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            DestroyCursor, SetSystemCursor, SystemParametersInfoW, SPI_SETCURSORS,
-        };
-        let was_hidden = HIDDEN.swap(false, Ordering::SeqCst);
-        if !was_hidden && !force {
-            return;
+        if WANT_HIDDEN.swap(false, Ordering::SeqCst) {
+            tracing::debug!("system_cursor: shield hidden");
         }
-        let mut saved = [0usize; 14];
-        if let Ok(mut guard) = SAVED_CURSORS.lock() {
-            saved = *guard;
-            *guard = [0; 14];
+        request_shield_sync(true);
+    }
+
+    /// Non-blocking restore for `WH_KEYBOARD_LL` callbacks, console control
+    /// handlers, and shutdown paths so callers never block on window sync.
+    #[cfg(windows)]
+    pub fn restore_async() {
+        use std::sync::atomic::Ordering;
+        WANT_HIDDEN.store(false, Ordering::SeqCst);
+        request_shield_sync(false);
+    }
+
+    /// Temporarily hides `TetherlyCursorShield` while Windows `drag-probe`
+    /// runs its own Medium-IL `IDropTarget` window so Explorer `DoDragDrop`
+    /// hits the probe unobstructed; automatically re-arms on drop.
+    #[cfg(windows)]
+    pub(crate) struct DragProbeSuppressionGuard;
+
+    #[cfg(windows)]
+    impl DragProbeSuppressionGuard {
+        pub(crate) fn new() -> Self {
+            use std::sync::atomic::Ordering;
+            PROBE_SUPPRESS_COUNT.fetch_add(1, Ordering::SeqCst);
+            request_shield_sync(true);
+            Self
         }
-        if was_hidden && !force && saved.iter().all(|&h| h != 0) {
-            let mut restored_all = true;
-            for (idx, id) in SYSTEM_CURSOR_IDS.iter().copied().enumerate() {
-                if unsafe { SetSystemCursor(saved[idx] as *mut _, id) } == 0 {
-                    restored_all = false;
-                }
+    }
+
+    #[cfg(windows)]
+    impl Drop for DragProbeSuppressionGuard {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+            if PROBE_SUPPRESS_COUNT.fetch_sub(1, Ordering::SeqCst) == 1 {
+                request_shield_sync(false);
             }
-            if restored_all {
-                tracing::info!("system_cursor: restored from saved handles");
-                return;
-            }
-        } else {
-            for h in saved {
-                if h != 0 {
-                    unsafe { DestroyCursor(h as *mut _) };
-                }
-            }
-        }
-        // SAFETY: SPI_SETCURSORS takes no parameter block; null + 0 is the
-        // documented call shape.
-        let ok = unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0) };
-        if ok == 0 {
-            tracing::warn!("system_cursor: SystemParametersInfoW(SPI_SETCURSORS) failed");
-        } else {
-            tracing::info!(force, "system_cursor: restored");
         }
     }
 }
 
 /// Best-effort emergency cursor restoration for shutdown, panic, and Ctrl+C
-/// handlers so a terminating controller never strands the local desktop with
-/// blank system cursors.
+/// handlers so a terminating controller never leaves a stale shield visible.
 pub fn restore_system_cursor_if_hidden() {
     #[cfg(windows)]
     {
-        system_cursor::restore(false);
+        system_cursor::restore_async();
     }
     #[cfg(target_os = "macos")]
     {
@@ -815,7 +953,7 @@ pub fn restore_system_cursor_if_hidden() {
 
 /// Opt the entire process into Per-Monitor V2 DPI awareness before any window
 /// or input hook thread starts, and register a console control handler that
-/// restores system cursors on Ctrl+C / console close.
+/// hides any active cursor shield on Ctrl+C / console close.
 ///
 /// Without process-wide DPI awareness on Windows, `GetCursorPos`,
 /// `SetCursorPos`, and `GetSystemMetrics` run in virtualized 96-DPI coordinates
@@ -841,9 +979,119 @@ pub fn init_process_dpi_awareness() {
             ) -> i32;
         }
         unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
-            system_cursor::restore(false);
+            system_cursor::restore_async();
             0
         }
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
     }
 }
+
+/// Interactive console-user helper (`tetherly --internal-restore-user-cursors`):
+/// re-applies `HKCU\Control Panel\Cursors` (including `CursorBaseSize` via
+/// Windows' `0x2029` cursor-size reload + `SPI_SETCURSORS`) strictly using
+/// `SPIF_SENDCHANGE` without modifying any registry keys. Refuses to run when
+/// the current token is `NT AUTHORITY\SYSTEM`.
+#[cfg(windows)]
+pub fn run_restore_user_cursors_helper() -> i32 {
+    if crate::cred::process_runs_as_local_system() {
+        return 2;
+    }
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETCURSORS,
+    };
+    const SPI_SETCURSORSIZE: u32 = 0x2029;
+
+    unsafe {
+        let subkey: Vec<u16> = "Control Panel\\Cursors\0".encode_utf16().collect();
+        let val_name: Vec<u16> = "CursorBaseSize\0".encode_utf16().collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
+            == ERROR_SUCCESS
+        {
+            let mut reg_type: u32 = 0;
+            let mut base_size: u32 = 0;
+            let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                &mut base_size as *mut u32 as *mut u8,
+                &mut data_len,
+            );
+            let _ = RegCloseKey(hkey);
+            if rc == ERROR_SUCCESS && reg_type == REG_DWORD && (16..=256).contains(&base_size) {
+                let _ = SystemParametersInfoW(
+                    SPI_SETCURSORSIZE,
+                    0,
+                    base_size as usize as *mut core::ffi::c_void,
+                    SPIF_SENDCHANGE,
+                );
+            }
+        }
+        if SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), SPIF_SENDCHANGE) != 0 {
+            0
+        } else {
+            1
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn run_restore_user_cursors_helper() -> i32 {
+    0
+}
+
+/// One-time post-upgrade healer for Windows hosts previously touched by legacy
+/// `SYSTEM` `SPI_SETCURSORS` / `SetSystemCursor`. Runs in the active console
+/// user's session so `HKCU\Control Panel\Cursors` (large / Ease-of-Access
+/// pointers) is reloaded cleanly once per `data_dir`.
+#[cfg(windows)]
+pub fn heal_user_cursor_scheme_once(data_dir: &std::path::Path) {
+    let marker = data_dir.join("cursor_scheme_healed_v1");
+    if marker.exists() {
+        return;
+    }
+    let exit_code = if crate::cred::process_runs_as_local_system() {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let cmd_line = format!("\"{}\" --internal-restore-user-cursors", exe.display());
+        let Ok(child) = super::spawn_as_console_user(&exe.to_string_lossy(), &cmd_line, &[]) else {
+            tracing::debug!("cursor scheme heal deferred: no interactive console user yet");
+            return;
+        };
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        unsafe {
+            let wait = WaitForSingleObject(child.process, 3_000);
+            let mut exit: u32 = 1;
+            if wait == WAIT_OBJECT_0 {
+                let _ = GetExitCodeProcess(child.process, &mut exit);
+            }
+            let _ = CloseHandle(child.thread);
+            let _ = CloseHandle(child.process);
+            exit as i32
+        }
+    } else {
+        run_restore_user_cursors_helper()
+    };
+    if exit_code == 0 {
+        let _ = std::fs::write(&marker, b"ok\n");
+        tracing::info!(
+            "healed interactive user cursor scheme after legacy SetSystemCursor upgrade"
+        );
+    } else {
+        tracing::warn!(
+            exit_code,
+            "interactive user cursor scheme heal did not succeed"
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn heal_user_cursor_scheme_once(_data_dir: &std::path::Path) {}

@@ -507,6 +507,7 @@ impl Node {
         }
         #[cfg(windows)]
         {
+            let _shield_guard = crate::platform::system_cursor::DragProbeSuppressionGuard::new();
             let (id, rx) = self
                 .shared
                 .drag_handoff

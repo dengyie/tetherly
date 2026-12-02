@@ -281,6 +281,7 @@ pub(crate) async fn run(
     let ui_port = cfg.ui_port;
     let device_name = cfg.name.clone();
     let tray_data_dir = cfg.data_dir.clone();
+    tetherly_node::platform::heal_user_cursor_scheme_once(&tray_data_dir);
     // Input sharing is latency-critical: lift the daemon out of the
     // launcher-inherited BelowNormal class and pin a resident floor before
     // any hook starts (see platform::raise_daemon_responsiveness).
