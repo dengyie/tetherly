@@ -1,6 +1,14 @@
 # Project State
 
-## Release Baseline (2026-11-14)
+## Release Baseline (2026-12-02)
+- **v0.4.4**（2026-12-02 三端 `home-win` / `laptop-win` / `mac-local` 已部署上线）：
+  - **三节点及以上 `45719` 入站输入通道并存防互踢**：`Shared::input_client_task` 由单槽改为按 `DeviceId` 隔离的 `(gen, JoinHandle)` 表，空闲第三节点的 `ClipHint` 探活与无入口坐标后台预武装不再覆盖在途漫游会话的 `input_peer` / `input_seat` / `active_input_tunnel`，彻底消除三机同时在线时的 1–2s 重连风暴与 macOS `Remote` 回中抢跳。
+  - **多邻居拓扑枢纽动态边缘选路**：枢纽节点（如 `home-win` 同时挂载 `right -> laptop-win` 与 `bottom -> mac-local`）在本地座位靠近任一在线邻居 24px 接近带时，自动将预武装出站通道与授权切换至该方向设备；受控端收到 `Enter` 时自动同步对偶边缘以保障反向推边准确回切。
+  - **`tetherly` / `tetherly-cli send` 自动硬链接暂存**：新增 `stage_cli_send_path`，对 `<data_dir>/send/` 外的本地普通文件自动做同卷硬链接（跨卷复制）暂存并保留原文件名，Windows 非提权缺少 `api.token` 时给出明确提示。
+  - **真机验收**：`ci.yml` Run `46773418901` 6/6 全绿，`release.yml` Run `46775058829` 9/9 全绿；`home-win`（PID `4956` SYSTEM Session 1，`1920x1080@1.0`）、`laptop-win`（PID `53104` SYSTEM Session 1，`2560x1600@1.5`）、`mac-local`（`0.4.4`）三机同时在线 20s 观察窗 **0 条断连重拨日志**，`laptop-win -> home-win` 外部路径 `tetherly-cli send` SHA-256 全等，双 Windows 四大受保护进程 PID 100% 未变。
+- **v0.4.3**（2026-12-02 双 Windows 首版全链路加固）：Windows 控制端键盘漫游拦截与 `Ctrl+Alt+Esc` / 三击 `Esc` 紧急脱困阀；鼠标滚轮有符号 `i16` 修复与侧键 `XButton1/2` 支持；Per-Monitor V2 DPI 感知与真实缩放倍率探测（`laptop-win` 实测 `2560x1600@1.5`）；对等拓扑自动补链（`right -> laptop-win` 自动在笔记本落盘 `left -> home-win`）与受控端 Leave 内缩 16px 解钉；Windows 非法文件名/保留设备名清洗、原生拖拽 0 字节占位与降权探测；DHCP / EasyTier 新 IP 动态监听补绑、代理虚拟网卡过滤与 `DeviceId` 确定性重连冲突仲裁；自包含 Windows `SYSTEM` Session-0 → 控制台会话启动器与笔记本电池免停机计划任务；`tetherly-cli` 全量同步 `/api/v1` + 桌面壳主动拨号配对入口（CI `46755867769` 绿 / Release `46758289599` 绿）。
+
+## Historical Baseline (2026-11-14)
 - **v0.2.55**（§125，2026-11-15 双端已部署）：Windows 钩子在非 relay 分支的增量改为 `pt - GetCursorPos()`。原来用相邻两次提议之差，光标贴在被 clamp 的边上时会算出锯齿增量，导致 Mac 进入 Windows 后 Windows 手回切要等 3–4 s。
 - **v0.2.54**（§124，2026-11-15 双端已部署）：深度 review 三项加 §120 P2 十项，§120 路线图全部清零。
   - R1：inbox open 改为被动类型白名单。

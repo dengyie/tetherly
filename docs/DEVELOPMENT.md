@@ -1,7 +1,11 @@
 # Tetherly 开发文档
 
-## 当前接手基线（维护于 2026-11-16）
+## 当前接手基线（维护于 2026-12-02）
 
+- **当前生产发布基线：v0.4.4（2026-12-02，`home-win` 台式机 + `laptop-win` 笔记本 + `mac-local` 三端全部在线 `0.4.4`）**：完成从 macOS↔Windows 到 **Windows↔Windows + Mac 三机网格** 的深度代码审查、架构加固与真机闭环验证（详见 [`releases/v0.4.3.md`](releases/v0.4.3.md)、[`releases/v0.4.4.md`](releases/v0.4.4.md)）：
+  1. **三节点及以上 `45719` 入站输入通道并存与多邻居动态选路（`v0.4.4`）**：`Shared::input_client_task` 按 `DeviceId` 隔离入站任务句柄（同设备重连仍替换旧句柄，跨设备预武装互不 `abort`），并对未获焦第三节点的 `ClipHint` 探活及无入口坐标预武装做静默隔离；枢纽节点配置多方向拓扑邻居时按 24px 边缘接近带自动切换出站通道与隧道授权，`Enter` 到达受控端自动对齐目标边缘。
+  2. **Windows↔Windows 输入、Per-Monitor V2 DPI 与对等拓扑（`v0.4.3`）**：补齐 Windows 控制端漫游键盘吞事件、按键释放表与 `Ctrl+Alt+Esc` / `Ctrl+Win+Esc` / 三击 `Esc` 紧急脱困阀；修复滚轮高 16 位有符号转换并补齐 `XButton1/2` 侧键；启用 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 与 `GetDpiForMonitor` 真实缩放探测（`laptop-win` 实测 `2560×1600@1.5`）；接收对端 `TopologyState` 自动补齐空闲对偶边；Windows 受控端在控制端 Leave 时内缩 16px 解钉。
+  3. **动态网络监听、自包含 `SYSTEM` 启动器与 CLI/UI 闭环（`v0.4.3`–`v0.4.4`）**：DHCP / EasyTier 新地址动态补绑 `45717..45720` 并过滤代理虚拟网卡，确定性仲裁双向同时重连；内置 Windows `SYSTEM` Session-0 → 活动控制台会话自举与笔记本电池安全计划任务参数；`tetherly-cli` 全量对齐 `/api/v1/*`，`send` 支持外部路径自动硬链接暂存，桌面壳「设备」页支持主动拨号配对。
 - **历史接手基线：v0.2.60（tag 发版中，M4 已上线生产 + M5 进行中：`/legacy/` 退役横幅、CLI 六命令迁 `/api/v1`（pin/health/peers/status/sys/config）、契约扩展（Device.group / System.lan_only / Transfers.stats / diagnostics/sys）、spawn_ui per-port token、壳接管链三修复（Live 事件/监听器竞态/ping 喂窗）），最高 ADR-139。** 上一发布基线 v0.2.59（§140，已部署生产，M4 验收窗口 2026-11-17 起算）。 上一发布基线 v0.2.58（§129，未部署）。`Cargo.toml` 与已发布 tag 为版本依据；下文 v1.x / v2.x 是历史设计文档版本，不能作为当前二进制版本。本块下方 2026-11-10 起的逐版本条目保留为历史演进记录，其中"未发布/未提交"措辞均为当时状态，v0.2.8–v0.2.57 已全部经 CI tag 发布并经 `scripts/deploy.sh --target all --tag vX.Y.Z` 部署。
 - **2026-11-19 深度 review freeze：** 当前 workspace/tag 口径为 v0.2.65；详见 [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md)。P1/P2 修复与定向回归未完成前禁止新 tag、release、deploy。本轮只形成文档，未改业务代码、未运行新的代码构建或测试。
 - **ADR-139 控制客户端主线（§126–§142）：** M0 契约 v0.2.56 ✅ → M1 事件流 v0.2.57 ✅ → M2a v1 门面 v0.2.58 ✅ → **M2 门面+Web SPA ✅**（§130–§133，Svelte 5 `/next/` 托管）→ **M3 Tauri 桌面壳 ✅**（§134–§138：托盘真实状态/通知/自启/深链接/tray_owner 接管 + client.token 双 token）→ **M4 切换 ✅**（§139：`/` = 新 SPA、`/legacy/` 旧控制台、托盘优先客户端、popover 退役；验收 = 生产一周无回退）→ **M5 预收敛 ✅**（§141 退役横幅）→ **M5 收敛进行中**（§142 起 CLI 逐波迁 v1；删 `/legacy/` 与 `ui/index.html`、旧 `/api/*` 下线、Android Compose §171 落地）。旧 `/api/*` 自 M1 起冻结。

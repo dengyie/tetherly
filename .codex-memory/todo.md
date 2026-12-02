@@ -1,6 +1,18 @@
 # TODO
 
-## 当前接手基线（截至 2026-11-19）
+## 当前接手基线（截至 2026-12-02）
+
+> **当前生产基线：workspace/tag v0.4.4（`home-win` 左 1920×1080@100% ↔ `laptop-win` 右 2560×1600@150% + `mac-local` 下方三机全量在线 `0.4.4`）。** 见 `docs/releases/v0.4.3.md`、`docs/releases/v0.4.4.md` 与下方 2026-12-02 闭环清单。
+
+## 2026-12-02 双 Windows 深度 Review、全链路优化与三机联调闭环（v0.4.3 – v0.4.4）
+
+- [x] **Batch A · Windows↔Windows 输入、高分屏 DPI、拓扑与拖拽加固（`aa29d16`）**：Windows 控制端键盘漫游拦截 + 按键追踪 + `Ctrl+Alt+Esc` / `Ctrl+Win+Esc` / 三击 `Esc` 紧急逃生；滚轮高 16 位有符号转换 + `XButton1/2` 侧键；`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` + `GetDpiForMonitor` 真实缩放探测 + 退出/信号/panic 光标恢复；对等拓扑自动补链 + Leave 16px 内缩解钉 + 未知平台 `auto` 键位默认 `identity`；Windows 非法文件名/保留名清洗、原生拖拽 0 字节文件/空目录占位、降权探测与剪贴板重试。
+- [x] **Batch B · 动态网络监听与连接仲裁（`aa29d16` + `c4dc8a9`）**：DHCP / EasyTier 新地址动态补绑 `45717..45720`、过滤 `mihomo`/`clash`/`sing-box`/WSL 虚拟网卡；修复入站临时端口致 5s 重复拨号；`DeviceId` 字典序确定性双向重连冲突仲裁；`extra_peers` 保留 PIN 路径；`snow` 升 `0.9.7`（修复 `RUSTSEC-2026-0626`）。
+- [x] **Batch C/D · 自包含 `SYSTEM` 会话启动器、CLI v1 同步与主动配对 UI（`811690f`）**：`maybe_relaunch_system_into_console_session` 零外部脚本自举到活动桌面会话 + 笔记本电池供电计划任务参数 + 局域网/组网防火墙规则；`tetherly-cli` 全量对齐 `/api/v1/*`；`Devices.svelte` 新增主动拨号配对表单；托盘提示区分控制端/受控端。
+- [x] **Batch E · 三节点多控制端 `45719` 静默共存、多邻居动态选路与 CLI 文件自动暂存（`c5b5595` → `v0.4.4`）**：`input_client_task` 改为按 `DeviceId` 隔离，消除 `mac-local` + `laptop-win` 同时连接 `home-win:45719` 时的每秒互踢风暴与 macOS 回中抢跳；枢纽多邻居 24px 接近带自动切换出站通道与授权；`stage_cli_send_path` 支持 `tetherly`/`tetherly-cli send` 自动硬链接暂存外部普通文件。
+- [x] **真机部署与端到端验收（`v0.4.4`）**：CI `46773418901` 6/6 全绿，Release `46775058829` 9/9 全绿；`home-win`（PID `4956`）、`laptop-win`（PID `53104`）、`mac-local` 三机全升 `0.4.4`；左右物理拓扑（左 `home-win` `right` ↔ 右 `laptop-win` `left`，下 `mac-local` `top`）、LAN 直连自动晋升（RTT 1–4ms）、双向消息、双向文件传输（MOTW `ZoneId=3` + SHA-256 全等）、`tetherly-cli send` 外部路径发送、三机 20s 静默观察 **0 断连抖动** 全部实测通过；双机四大受保护进程 PID 100% 未变。
+
+## 历史接手基线（截至 2026-11-19）
 
 > **review 基线：workspace/tag v0.2.65，最高 ADR-139。** 本文件保留历史条目作为证据，不把旧接手版本或历史“未修”描述重新当作当前 TODO。代码存在、测试代码存在、CI 通过与物理真机验收须分开记录。新的深度 review 修复合同见 [`docs/REVIEW_REMEDIATION_PLAN.md`](../docs/REVIEW_REMEDIATION_PLAN.md)。
 
