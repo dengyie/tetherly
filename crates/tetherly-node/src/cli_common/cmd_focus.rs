@@ -88,12 +88,12 @@ pub async fn do_focus_on(
         "reason": reason,
         "broadcast": !no_broadcast,
     });
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/focus/state",
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -134,12 +134,12 @@ pub async fn do_focus_off(ui_port: u16, no_broadcast: bool, json: bool) -> Resul
         "enabled": false,
         "broadcast": !no_broadcast,
     });
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/focus/state",
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -161,12 +161,12 @@ pub async fn do_focus_off(ui_port: u16, no_broadcast: bool, json: bool) -> Resul
 }
 
 pub async fn do_focus_status(ui_port: u16, json: bool) -> Result<()> {
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         "/api/v1/focus/state",
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -225,12 +225,12 @@ pub async fn do_focus_status(ui_port: u16, json: bool) -> Result<()> {
 }
 
 pub async fn do_focus_peers(ui_port: u16, json: bool) -> Result<()> {
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         "/api/v1/focus/peers",
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -276,12 +276,12 @@ pub async fn do_focus_peers(ui_port: u16, json: bool) -> Result<()> {
 }
 
 pub async fn do_focus_sync(ui_port: u16, json: bool) -> Result<()> {
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/focus/sync",
         Some(b"{}".as_slice()),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -371,12 +371,12 @@ pub async fn do_focus_policy(
         }
 
         let body_bytes = serde_json::to_vec(&req)?;
-        let (code, body) = tetherly_node::loopback_request(
+        let (code, body) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/focus/policy",
             Some(&body_bytes),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -396,12 +396,12 @@ pub async fn do_focus_policy(
         println!("Focus Policy Updated Successfully:");
         print_focus_policy_json(&body)?;
     } else {
-        let (code, body) = tetherly_node::loopback_request(
+        let (code, body) = crate::loopback_request(
             ui_port,
             "GET",
             "/api/v1/focus/policy",
             None,
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -504,7 +504,7 @@ pub fn print_focus_policy_json(body: &[u8]) -> Result<()> {
 }
 
 pub async fn do_focus_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(

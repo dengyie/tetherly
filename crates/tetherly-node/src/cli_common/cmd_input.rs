@@ -13,12 +13,12 @@ pub async fn input(action: InputCmd) -> Result<()> {
         } => {
             let payload = serde_json::json!({ "peer": peer });
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "POST",
                 "/api/v1/input/start",
                 Some(&bytes),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -46,12 +46,12 @@ pub async fn input(action: InputCmd) -> Result<()> {
             }
         }
         InputCmd::Stop { json, ui_port } => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "POST",
                 "/api/v1/input/stop",
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -148,12 +148,12 @@ pub async fn input(action: InputCmd) -> Result<()> {
 
 /// `tetherly input trace` -- dump the node's input-engine decision ring.
 pub async fn do_input_trace(ui_port: u16, limit: usize, json: bool) -> Result<()> {
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         "/api/v1/input/trace",
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -225,12 +225,12 @@ pub async fn do_input_attach(
     if let Some(yv) = y {
         req["y"] = serde_json::json!(yv);
     }
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/input/tunnel/attach",
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -269,12 +269,12 @@ pub async fn do_input_release(ui_port: u16, reason: Option<String>, json: bool) 
     if let Some(r) = reason {
         req["reason"] = serde_json::json!(r);
     }
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/input/tunnel/release",
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -293,12 +293,12 @@ pub async fn do_input_release(ui_port: u16, reason: Option<String>, json: bool) 
 }
 
 pub async fn do_input_status(ui_port: u16, json: bool) -> Result<()> {
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         "/api/v1/input/tunnel",
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -492,12 +492,12 @@ pub async fn do_input_policy(
             }
         }
         let body_bytes = serde_json::to_vec(&req)?;
-        let (code, body) = tetherly_node::loopback_request(
+        let (code, body) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/input/policy",
             Some(&body_bytes),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await?;
         if code != 200 {
@@ -511,12 +511,12 @@ pub async fn do_input_policy(
         println!("Successfully updated virtual peripheral sharing policy.");
         print_input_policy_json(&body)?;
     } else {
-        let (code, body) = tetherly_node::loopback_request(
+        let (code, body) = crate::loopback_request(
             ui_port,
             "GET",
             "/api/v1/input/policy",
             None,
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await?;
         if code != 200 {
@@ -612,7 +612,7 @@ pub fn print_input_policy_json(body: &[u8]) -> Result<()> {
 }
 
 pub async fn do_input_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")

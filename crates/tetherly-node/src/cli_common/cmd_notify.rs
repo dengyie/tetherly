@@ -21,7 +21,7 @@ pub async fn notify(
     let bytes = serde_json::to_vec(&payload)?;
     // §161: speaks v1 — POST /api/v1/notify (NotifySendRequest/Report
     // contract, same single-peer ambiguity rules as legacy /api/notify).
-    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/notify", &bytes)
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/notify", &bytes)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -64,14 +64,12 @@ pub async fn candidates(
     if !query.is_empty() {
         path = format!("{path}?{}", query.join("&"));
     }
-    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
             "candidates query failed (HTTP {code}): {}",
@@ -123,15 +121,14 @@ pub async fn otp(id: String, copy: bool, ui_port: u16) -> Result<()> {
     let bytes = serde_json::to_vec(&payload)?;
     if copy {
         // §161: v1 POST /notify/copies (NotifyIdRequest/ActionReport).
-        let (c_code, c_resp) =
-            tetherly_node::loopback_post(ui_port, "/api/v1/notify/copies", &bytes)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+        let (c_code, c_resp) = crate::loopback_post(ui_port, "/api/v1/notify/copies", &bytes)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
         if c_code != 200 {
             anyhow::bail!(
                 "copy OTP failed (HTTP {c_code}): {}",
@@ -140,7 +137,7 @@ pub async fn otp(id: String, copy: bool, ui_port: u16) -> Result<()> {
         }
     }
     // §161: v1 POST /notify/otp (NotifyIdRequest/OtpReport).
-    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/notify/otp", &bytes)
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/notify/otp", &bytes)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -190,7 +187,7 @@ pub async fn dismiss(
     let bytes = serde_json::to_vec(&payload)?;
     // §161: v1 POST /notify/dismissals (NotifyDismissRequest; the folded
     // report keeps both single and batch shapes the human printer reads).
-    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/notify/dismissals", &bytes)
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/notify/dismissals", &bytes)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -233,7 +230,7 @@ pub async fn reply(id: String, text: String, ui_port: u16) -> Result<()> {
     let payload = serde_json::json!({ "id": id, "text": text });
     let bytes = serde_json::to_vec(&payload)?;
     // §161: v1 POST /replies (NotifyReplySendRequest/ActionReport).
-    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/replies", &bytes)
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/replies", &bytes)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -254,7 +251,7 @@ pub async fn reply(id: String, text: String, ui_port: u16) -> Result<()> {
 /// `tetherly replies` -- Replies arm of the top-level dispatch.
 pub async fn replies(json: bool, ui_port: u16) -> Result<()> {
     // §161: v1 GET /notify/replies (NotifyReplies).
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/notify/replies")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/notify/replies")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -296,7 +293,7 @@ pub async fn take_reply(id: String, ui_port: u16) -> Result<()> {
     let bytes = serde_json::to_vec(&payload)?;
     // §161: v1 POST /replies/take (NotifyReplyTakeRequest/Report — the
     // one release point for the reply text).
-    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/replies/take", &bytes)
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/replies/take", &bytes)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -356,17 +353,17 @@ pub async fn banner(action: BannerCmd) -> Result<()> {
                 let bytes = serde_json::to_vec(&payload)?;
                 // §161: v1 PATCH /notify/config (NotifyConfigPatch →
                 // NotifyConfigReportDto).
-                tetherly_node::loopback_request(
+                crate::loopback_request(
                     ui_port,
                     "PATCH",
                     "/api/v1/notify/config",
                     Some(&bytes),
-                    tetherly_node::api_token_for(ui_port).as_deref(),
+                    crate::api_token_for(ui_port).as_deref(),
                 )
                 .await?
             } else {
                 // §161: v1 GET /notify/config (NotifyConfigReportDto).
-                tetherly_node::loopback_get(ui_port, "/api/v1/notify/config").await?
+                crate::loopback_get(ui_port, "/api/v1/notify/config").await?
             };
 
             if code != 200 {
@@ -424,8 +421,7 @@ pub async fn banner(action: BannerCmd) -> Result<()> {
             });
             let bytes = serde_json::to_vec(&payload)?;
             // §161: v1 POST /notify/test (NotifyTestRequestDto/ReportDto).
-            let (code, resp) =
-                tetherly_node::loopback_post(ui_port, "/api/v1/notify/test", &bytes).await?;
+            let (code, resp) = crate::loopback_post(ui_port, "/api/v1/notify/test", &bytes).await?;
             if code != 200 {
                 anyhow::bail!(
                     "notify test failed (HTTP {code}): {}",

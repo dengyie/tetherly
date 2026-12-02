@@ -252,7 +252,7 @@ mod macos {
 
     pub fn install(json: bool) -> Result<()> {
         let exe = daemon_exe()?;
-        let data_dir = tetherly_node::store::default_data_dir();
+        let data_dir = crate::store::default_data_dir();
         std::fs::create_dir_all(&data_dir)?;
         let log_path = data_dir.join("launchd.log");
         let body = render_plist(&exe, &log_path);
@@ -473,7 +473,7 @@ mod windows_impl {
     pub fn install(json: bool) -> Result<()> {
         let exe = daemon_exe()?;
         let exe_str = exe.display().to_string();
-        let script = if tetherly_node::cred::is_process_elevated() {
+        let script = if crate::cred::is_process_elevated() {
             install_elevated_script(&exe_str)
         } else {
             install_script(&exe_str)
@@ -510,7 +510,7 @@ mod windows_impl {
     }
 
     pub fn uninstall(json: bool) -> Result<()> {
-        let script = if tetherly_node::cred::is_process_elevated() {
+        let script = if crate::cred::is_process_elevated() {
             format!(
                 "Unregister-ScheduledTask -TaskName '{SERVICE_TASK_NAME}' -Confirm:$false -ErrorAction SilentlyContinue; \
                  Unregister-ScheduledTask -TaskName '{SYSTEM_LAUNCHER_TASK}' -Confirm:$false -ErrorAction SilentlyContinue; \

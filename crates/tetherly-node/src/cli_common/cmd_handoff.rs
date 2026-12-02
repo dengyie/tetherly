@@ -103,12 +103,12 @@ pub async fn do_handoff_send(
         "auto_open": auto_open,
     });
     let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/handoff/send",
         Some(&bytes),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -170,12 +170,12 @@ pub async fn do_handoff_list(ui_port: u16, status: Option<&str>, json: bool) -> 
     if let Some(s) = status {
         path = format!("{path}?status={}", super::util::url_encode(s));
     }
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -243,12 +243,12 @@ pub async fn do_handoff_list(ui_port: u16, status: Option<&str>, json: bool) -> 
 pub async fn do_handoff_open(ui_port: u16, id: &str, json: bool) -> Result<()> {
     let payload = serde_json::json!({ "id": id });
     let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/handoff/inbox/open",
         Some(&bytes),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -284,12 +284,12 @@ pub async fn do_handoff_open(ui_port: u16, id: &str, json: bool) -> Result<()> {
 pub async fn do_handoff_dismiss(ui_port: u16, id: &str, json: bool) -> Result<()> {
     let payload = serde_json::json!({ "id": id });
     let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/handoff/inbox/dismiss",
         Some(&bytes),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -313,12 +313,12 @@ pub async fn do_handoff_dismiss(ui_port: u16, id: &str, json: bool) -> Result<()
 }
 
 pub async fn do_handoff_clear(ui_port: u16, json: bool) -> Result<()> {
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "DELETE",
         "/api/v1/handoff/inbox",
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -397,12 +397,12 @@ pub async fn do_handoff_policy(
         }
 
         let body = serde_json::to_vec(&payload)?;
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/handoff/policy",
             Some(&body),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -423,12 +423,12 @@ pub async fn do_handoff_policy(
         }
     }
 
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "GET",
         "/api/v1/handoff/policy",
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -497,7 +497,7 @@ pub async fn do_handoff_policy(
 }
 
 pub async fn do_handoff_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(

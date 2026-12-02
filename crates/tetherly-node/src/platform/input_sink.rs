@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
+#[cfg(any(windows, target_os = "macos"))]
 use super::*;
 
 // ---------------------------------------------------------------------------

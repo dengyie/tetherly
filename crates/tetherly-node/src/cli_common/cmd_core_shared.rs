@@ -9,7 +9,7 @@ pub async fn pin(status: bool, clear: bool, json: bool, ui_port: u16) -> Result<
     if clear {
         // §142: v1 pairing/pin — a 204 clears whatever was armed, and unlike
         // the legacy alias it is idempotent (no separate "was one armed?" flag).
-        let (code, resp) = tetherly_node::loopback_delete(ui_port, "/api/v1/pairing/pin")
+        let (code, resp) = crate::loopback_delete(ui_port, "/api/v1/pairing/pin")
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -29,7 +29,7 @@ pub async fn pin(status: bool, clear: bool, json: bool, ui_port: u16) -> Result<
             println!("armed PIN successfully revoked and cleared.");
         }
     } else if status {
-        let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/pairing/pin")
+        let (code, resp) = crate::loopback_get(ui_port, "/api/v1/pairing/pin")
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -67,15 +67,14 @@ pub async fn pin(status: bool, clear: bool, json: bool, ui_port: u16) -> Result<
             println!("Active PIN: {pin} (valid for {expires}s / 180s TTL)");
         }
     } else {
-        let (code, resp) =
-            tetherly_node::loopback_post(ui_port, "/api/v1/pairing/pin/rotate", b"{}")
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+        let (code, resp) = crate::loopback_post(ui_port, "/api/v1/pairing/pin/rotate", b"{}")
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
         if code != 201 {
             anyhow::bail!(
                 "node refused PIN request (HTTP {code}): {}",
@@ -122,12 +121,12 @@ pub async fn dial(
     let body = serde_json::to_vec(&payload)?;
     // §154: speaks v1 — POST /api/v1/pairing/dial (DialRequest/DialReport
     // contract, same pin-then-dial semantics as the legacy /api/dial).
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/pairing/dial",
         Some(&body),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -155,7 +154,7 @@ pub async fn discover(rescan: bool, json: bool, ui_port: u16) -> Result<()> {
     if rescan {
         // §160: rescan posts the v1 discovery action (verb folded into the
         // method; the rescan report's message carries no information).
-        let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/discovery", b"{}")
+        let (code, resp) = crate::loopback_post(ui_port, "/api/v1/discovery", b"{}")
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -170,7 +169,7 @@ pub async fn discover(rescan: bool, json: bool, ui_port: u16) -> Result<()> {
             );
         }
     }
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/discovery")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/discovery")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -228,14 +227,12 @@ pub async fn discover(rescan: bool, json: bool, ui_port: u16) -> Result<()> {
 pub async fn status(watch: bool, interval: u64, json: bool, ui_port: u16) -> Result<()> {
     /// One GET with the standard reachability error text.
     async fn v1_get(ui_port: u16, path: &str) -> Result<serde_json::Value> {
-        let (code, resp) = tetherly_node::loopback_get(ui_port, path)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+        let (code, resp) = crate::loopback_get(ui_port, path).await.map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                              start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            )
+        })?;
         if code != 200 {
             anyhow::bail!(
                 "node refused {path} (HTTP {code}): {}",
@@ -336,7 +333,7 @@ pub async fn sys(watch: bool, interval: u64, json: bool, ui_port: u16) -> Result
         // `device_id`, `process`, `host`, `timestamp_ms`) so both the human
         // printer and `--json` consumers are unchanged.
         let fetch = async {
-            let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/diagnostics/sys")
+            let (code, resp) = crate::loopback_get(ui_port, "/api/v1/diagnostics/sys")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -392,7 +389,7 @@ pub async fn sys(watch: bool, interval: u64, json: bool, ui_port: u16) -> Result
 /// never be anything else since a failing node had no listener to answer).
 pub async fn health(json: bool, ui_port: u16) -> Result<()> {
     let t0 = std::time::Instant::now();
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/health")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/health")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -410,7 +407,7 @@ pub async fn health(json: bool, ui_port: u16) -> Result<()> {
     let basic: tetherly_api::Health = serde_json::from_slice(&resp)?;
     if json {
         // Compose the two v1 resources into the legacy one-shot shape.
-        let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/system")
+        let (code, resp) = crate::loopback_get(ui_port, "/api/v1/system")
             .await
             .map_err(|e| {
                 anyhow::anyhow!("no running node reachable on 127.0.0.1:{ui_port} ({e})")
@@ -438,7 +435,7 @@ pub async fn health(json: bool, ui_port: u16) -> Result<()> {
     } else {
         println!("Node Health Status: ok (200 OK)");
         println!("  Version:          {}", basic.version);
-        let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/system")
+        let (code, resp) = crate::loopback_get(ui_port, "/api/v1/system")
             .await
             .map_err(|e| {
                 anyhow::anyhow!("no running node reachable on 127.0.0.1:{ui_port} ({e})")
@@ -490,12 +487,12 @@ pub async fn config(
             "reconnect": reconnect,
         });
         let bytes = serde_json::to_vec(&body)?;
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/settings",
             Some(&bytes),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -512,14 +509,12 @@ pub async fn config(
         }
     }
     async fn v1_get(ui_port: u16, path: &str) -> Result<serde_json::Value> {
-        let (code, resp) = tetherly_node::loopback_get(ui_port, path)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+        let (code, resp) = crate::loopback_get(ui_port, path).await.map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                      start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            )
+        })?;
         if code != 200 {
             anyhow::bail!(
                 "node config query failed (HTTP {code}): {}",
@@ -611,7 +606,7 @@ pub async fn config(
 /// (browser-safe — never sent to the server), but printing it DOES put the
 /// token on stdout; prefer `--open` in shared shells.
 pub fn dashboard(ui_port: u16, open: bool, next: bool) -> Result<()> {
-    let token = tetherly_node::api_token();
+    let token = crate::api_token();
     if token.is_none() {
         eprintln!(
             "warning: api token not readable (Windows: run elevated); \
@@ -619,9 +614,9 @@ pub fn dashboard(ui_port: u16, open: bool, next: bool) -> Result<()> {
         );
     }
     let url = if next {
-        tetherly_node::apitoken::next_url(ui_port, token.as_deref())
+        crate::apitoken::next_url(ui_port, token.as_deref())
     } else {
-        tetherly_node::apitoken::dashboard_url(ui_port, token.as_deref())
+        crate::apitoken::dashboard_url(ui_port, token.as_deref())
     };
     if !open {
         println!("{url}");
@@ -646,12 +641,12 @@ pub fn dashboard(ui_port: u16, open: bool, next: bool) -> Result<()> {
 pub async fn stop(ui_port: u16) -> Result<()> {
     // §160: v1 Admin-tier shutdown — requires the daemon token (client
     // token answers 403), same as the legacy privileged route.
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/system/shutdown",
         Some(b"{}"),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -684,12 +679,12 @@ pub async fn restart(
         delay_ms: Some(delay_ms),
     };
     let body = serde_json::to_vec(&payload)?;
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/system/restart",
         Some(&body),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -718,7 +713,7 @@ pub async fn restart(
 
 /// `tetherly events` -- Events arm of the top-level dispatch.
 pub async fn events(count: usize, timeout_secs: u64, json: bool, ui_port: u16) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -797,12 +792,12 @@ pub async fn handle_traffic_cmd(reset: bool, json: bool, ui_port: u16) -> anyhow
     if reset {
         let payload = serde_json::json!({ "reset": true });
         let bytes = serde_json::to_vec(&payload)?;
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/diagnostics/metrics",
             Some(&bytes),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -823,7 +818,7 @@ pub async fn handle_traffic_cmd(reset: bool, json: bool, ui_port: u16) -> anyhow
         // fall through to the shared readback printer below.
     }
 
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/diagnostics/metrics")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/diagnostics/metrics")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -942,12 +937,12 @@ pub async fn handle_caps_cmd(
         // §156a: v1 caps PATCH — CapsUpdate body, Write-tier token required
         // (no loopback_patch helper; loopback_request carries the token).
         let bytes = serde_json::to_vec(&req_body).unwrap_or_default();
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/caps",
             Some(&bytes),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -994,14 +989,12 @@ pub async fn handle_caps_cmd(
         // envelope folds into one PeerCaps object (unknown peer → 404 error
         // body instead of an empty array).
         let path = format!("/api/v1/devices/{target}/caps");
-        let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+        let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                      start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            )
+        })?;
         if code != 200 {
             anyhow::bail!(
                 "node returned HTTP {code}: {}",
@@ -1054,15 +1047,16 @@ pub async fn handle_caps_cmd(
 
     // Both local and peers (§156a: v1 caps resources; the peers side is the
     // legacy PeersCapsReport envelope folded to a bare PeerCaps array).
-    let (code_local, resp_local) = tetherly_node::loopback_get(ui_port, "/api/v1/caps")
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code_local, resp_local) =
+        crate::loopback_get(ui_port, "/api/v1/caps")
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
-    let (code_peers, resp_peers) = tetherly_node::loopback_get(ui_port, "/api/v1/caps/peers")
+                )
+            })?;
+    let (code_peers, resp_peers) = crate::loopback_get(ui_port, "/api/v1/caps/peers")
         .await
         .map_err(|e| {
             anyhow::anyhow!(

@@ -65,7 +65,7 @@ pub async fn recommend(peer: Option<String>, json: bool, ui_port: u16) -> Result
 }
 
 pub async fn do_bench_status(ui_port: u16, json: bool) -> Result<()> {
-    let (code, body) = tetherly_node::loopback_get(ui_port, "/api/v1/bench").await?;
+    let (code, body) = crate::loopback_get(ui_port, "/api/v1/bench").await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query link benchmark status (HTTP {code}): {err_msg}");
@@ -151,12 +151,12 @@ pub async fn do_bench_start(
         req["chunk_size"] = serde_json::json!(c);
     }
     // v1 POST needs the explicit token (non-GET, non-ambient method).
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/bench/start",
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -181,12 +181,12 @@ pub async fn do_bench_start(
 
 pub async fn do_bench_stop(ui_port: u16, json: bool) -> Result<()> {
     // v1 POST needs the explicit token (non-GET, non-ambient method).
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/bench/stop",
         Some(&serde_json::to_vec(&serde_json::json!({}))?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -226,7 +226,7 @@ pub async fn do_bench_policy(
                 json: j,
                 ui_port: p,
             } => {
-                let (code, body) = tetherly_node::loopback_get(p, "/api/v1/bench/policy").await?;
+                let (code, body) = crate::loopback_get(p, "/api/v1/bench/policy").await?;
                 if code != 200 {
                     let err_msg = String::from_utf8_lossy(&body);
                     anyhow::bail!("failed to query bench policy (HTTP {code}): {err_msg}");
@@ -290,12 +290,12 @@ pub async fn do_bench_policy(
 
     if update_needed {
         // v1 PATCH needs the explicit token (non-GET, non-ambient method).
-        let (code, body) = tetherly_node::loopback_request(
+        let (code, body) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/bench/policy",
             Some(&serde_json::to_vec(&req)?),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await?;
         if code != 200 {
@@ -308,7 +308,7 @@ pub async fn do_bench_policy(
         }
     }
 
-    let (code, body) = tetherly_node::loopback_get(ui_port, "/api/v1/bench/policy").await?;
+    let (code, body) = crate::loopback_get(ui_port, "/api/v1/bench/policy").await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query bench policy (HTTP {code}): {err_msg}");
@@ -385,7 +385,7 @@ pub fn print_bench_policy_value(body: &[u8]) -> Result<()> {
 }
 
 pub async fn do_bench_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")
@@ -440,7 +440,7 @@ pub async fn do_recommend(ui_port: u16, peer: Option<&str>, json: bool) -> Resul
         Some(p) => format!("/api/v1/recommendation?peer={}", url_encode(p)),
         None => "/api/v1/recommendation".to_string(),
     };
-    let (code, body) = tetherly_node::loopback_get(ui_port, &path).await?;
+    let (code, body) = crate::loopback_get(ui_port, &path).await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query streaming recommendation (HTTP {code}): {err_msg}");

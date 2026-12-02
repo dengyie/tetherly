@@ -7,7 +7,7 @@ use super::*;
 pub async fn clip(action: ClipCmd) -> Result<()> {
     match action {
         ClipCmd::Status { json, ui_port } => {
-            let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/clip/status")
+            let (code, resp) = crate::loopback_get(ui_port, "/api/v1/clip/status")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -59,14 +59,12 @@ pub async fn clip(action: ClipCmd) -> Result<()> {
             } else {
                 "/api/v1/clip/history".to_string()
             };
-            let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                  start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "clipboard history query failed (HTTP {code}): {}",
@@ -104,7 +102,7 @@ pub async fn clip(action: ClipCmd) -> Result<()> {
             }
         }
         ClipCmd::Clear { json, ui_port } => {
-            let (code, resp) = tetherly_node::loopback_delete(ui_port, "/api/v1/clip")
+            let (code, resp) = crate::loopback_delete(ui_port, "/api/v1/clip")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -130,7 +128,7 @@ pub async fn clip(action: ClipCmd) -> Result<()> {
         ClipCmd::Sync { peer, ui_port } => {
             let payload = serde_json::json!({ "peer": peer });
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/clip/sync", &bytes)
+            let (code, resp) = crate::loopback_post(ui_port, "/api/v1/clip/sync", &bytes)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -173,7 +171,7 @@ pub async fn clip(action: ClipCmd) -> Result<()> {
                 "peer": peer,
             });
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/clip/sync", &bytes)
+            let (code, resp) = crate::loopback_post(ui_port, "/api/v1/clip/sync", &bytes)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -196,7 +194,7 @@ pub async fn clip(action: ClipCmd) -> Result<()> {
             println!("sent {bytes} bytes to {sent_peers} peer(s) (sha256:{short_hash}...)");
         }
         ClipCmd::Get { ui_port } => {
-            let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/clip")
+            let (code, resp) = crate::loopback_get(ui_port, "/api/v1/clip")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -322,12 +320,12 @@ pub async fn do_clip_policy(
         }
         let body_bytes = serde_json::to_vec(&payload)?;
         // v1 PATCH needs the explicit token (non-GET, non-ambient method).
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/clip/policy",
             Some(&body_bytes),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -349,7 +347,7 @@ pub async fn do_clip_policy(
             print_clipboard_policy(&v);
         }
     } else {
-        let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/clip/policy")
+        let (code, resp) = crate::loopback_get(ui_port, "/api/v1/clip/policy")
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -445,7 +443,7 @@ pub fn print_clipboard_policy(v: &serde_json::Value) {
 }
 
 pub async fn do_clip_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -511,7 +509,7 @@ pub async fn do_clip_watch(ui_port: u16, json: bool) -> Result<()> {
 }
 
 pub async fn do_clip_poll(ui_port: u16, json: bool) -> Result<()> {
-    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/clip/poll", b"{}")
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/clip/poll", b"{}")
         .await
         .map_err(|e| {
             anyhow::anyhow!(

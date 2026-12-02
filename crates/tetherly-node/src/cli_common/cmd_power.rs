@@ -73,12 +73,12 @@ pub async fn do_power_status(ui_port: u16, peer: Option<&str>, json: bool) -> Re
     if let Some(p) = peer {
         path = format!("{path}?peer={}", super::util::url_encode(p));
     }
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -151,12 +151,12 @@ pub async fn do_power_report(
         payload["health_percent"] = serde_json::json!(hp);
     }
 
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "PATCH",
         "/api/v1/battery/state",
         Some(&serde_json::to_vec(&payload)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -246,12 +246,12 @@ pub async fn do_power_policy(
             payload["clear_filters"] = serde_json::json!(true);
         }
 
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/battery/policy",
             Some(&serde_json::to_vec(&payload)?),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -269,12 +269,12 @@ pub async fn do_power_policy(
         }
     }
 
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "GET",
         "/api/v1/battery/policy",
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -349,7 +349,7 @@ pub async fn do_power_policy(
 }
 
 pub async fn do_power_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(

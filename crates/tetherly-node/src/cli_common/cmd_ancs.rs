@@ -7,12 +7,12 @@ use super::*;
 pub async fn ancs(action: AncsCmd) -> Result<()> {
     match action {
         AncsCmd::Status { json, ui_port } => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "GET",
                 "/api/v1/ancs",
                 None,
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -72,12 +72,12 @@ pub async fn ancs(action: AncsCmd) -> Result<()> {
             }
         }
         AncsCmd::Connect { json, ui_port } => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "POST",
                 "/api/v1/ancs/connect",
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -105,12 +105,12 @@ pub async fn ancs(action: AncsCmd) -> Result<()> {
             }
         }
         AncsCmd::Disconnect { json, ui_port } => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "POST",
                 "/api/v1/ancs/disconnect",
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -146,12 +146,12 @@ pub async fn ancs(action: AncsCmd) -> Result<()> {
                 None => serde_json::json!({ "app_id": app_id }),
             };
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "POST",
                 "/api/v1/ancs/allow",
                 Some(&bytes),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -182,12 +182,12 @@ pub async fn ancs(action: AncsCmd) -> Result<()> {
         } => {
             let payload = serde_json::json!({ "app_id": app_id });
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "DELETE",
                 "/api/v1/ancs/allow",
                 Some(&bytes),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -217,12 +217,12 @@ pub async fn ancs(action: AncsCmd) -> Result<()> {
             }
         }
         AncsCmd::Clear { json, ui_port } => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "POST",
                 "/api/v1/ancs/rules/clear",
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {

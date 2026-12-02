@@ -92,7 +92,7 @@ pub async fn topology(action: TopologyCmd) -> Result<()> {
 pub async fn do_topology_show(ui_port: u16, json: bool) -> Result<()> {
     // §156b: v1 topology resource — the legacy layout report's HashMap
     // becomes parallel neighbors/neighbor_edges vectors, ok/message folded.
-    let (code, body) = tetherly_node::loopback_get(ui_port, "/api/v1/topology").await?;
+    let (code, body) = crate::loopback_get(ui_port, "/api/v1/topology").await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to get topology layout (HTTP {code}): {err_msg}");
@@ -173,7 +173,7 @@ pub async fn do_topology_link(
     if let Some(off) = offset {
         req["offset"] = serde_json::json!(off);
     }
-    let (code, body) = tetherly_node::loopback_post(
+    let (code, body) = crate::loopback_post(
         ui_port,
         "/api/v1/topology/links",
         &serde_json::to_vec(&req)?,
@@ -201,7 +201,7 @@ pub async fn do_topology_link(
 
 pub async fn do_topology_unlink(ui_port: u16, edge: &str, json: bool) -> Result<()> {
     let req = serde_json::json!({ "edge": edge });
-    let (code, body) = tetherly_node::loopback_post(
+    let (code, body) = crate::loopback_post(
         ui_port,
         "/api/v1/topology/unlinks",
         &serde_json::to_vec(&req)?,
@@ -258,12 +258,12 @@ pub async fn do_topology_config(
         return do_topology_show(ui_port, json).await;
     }
 
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "PATCH",
         "/api/v1/topology/config",
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -295,7 +295,7 @@ pub async fn do_topology_config(
 }
 
 pub async fn do_topology_peers(ui_port: u16, json: bool) -> Result<()> {
-    let (code, body) = tetherly_node::loopback_get(ui_port, "/api/v1/topology/peers").await?;
+    let (code, body) = crate::loopback_get(ui_port, "/api/v1/topology/peers").await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to query peer topologies (HTTP {code}): {err_msg}");
@@ -344,8 +344,7 @@ pub async fn do_topology_peers(ui_port: u16, json: bool) -> Result<()> {
 }
 
 pub async fn do_topology_sync(ui_port: u16, json: bool) -> Result<()> {
-    let (code, body) =
-        tetherly_node::loopback_post(ui_port, "/api/v1/topology/sync", b"{}").await?;
+    let (code, body) = crate::loopback_post(ui_port, "/api/v1/topology/sync", b"{}").await?;
     if code != 200 {
         let err_msg = String::from_utf8_lossy(&body);
         anyhow::bail!("failed to dispatch topology sync (HTTP {code}): {err_msg}");
@@ -451,12 +450,12 @@ pub async fn do_topology_policy(
         }
 
         let body_bytes = serde_json::to_vec(&req)?;
-        let (code, body) = tetherly_node::loopback_request(
+        let (code, body) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/topology/policy",
             Some(&body_bytes),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await?;
         if code != 200 {
@@ -470,7 +469,7 @@ pub async fn do_topology_policy(
         println!("Successfully updated topology governance policy.");
         print_topology_policy_json(&body)?;
     } else {
-        let (code, body) = tetherly_node::loopback_get(ui_port, "/api/v1/topology/policy").await?;
+        let (code, body) = crate::loopback_get(ui_port, "/api/v1/topology/policy").await?;
         if code != 200 {
             let err_msg = String::from_utf8_lossy(&body);
             anyhow::bail!("failed to query topology policy (HTTP {code}): {err_msg}");
@@ -561,7 +560,7 @@ pub fn print_topology_policy_json(body: &[u8]) -> Result<()> {
 }
 
 pub async fn do_topology_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")

@@ -316,12 +316,12 @@ pub async fn do_media_command(
     }
 
     let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/media/command",
         Some(&bytes),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -375,12 +375,12 @@ pub async fn do_media_status(ui_port: u16, peer: Option<&str>, json: bool) -> Re
     if let Some(p) = peer {
         path = format!("{path}?peer={}", super::util::url_encode(p));
     }
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -493,12 +493,12 @@ pub async fn do_media_policy(
         }
 
         let body = serde_json::to_vec(&payload)?;
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/media/policy",
             Some(&body),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -519,12 +519,12 @@ pub async fn do_media_policy(
         }
     }
 
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "GET",
         "/api/v1/media/policy",
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -595,7 +595,7 @@ pub async fn do_media_policy(
 }
 
 pub async fn do_media_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(

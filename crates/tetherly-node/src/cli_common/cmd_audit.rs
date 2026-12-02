@@ -131,14 +131,12 @@ pub async fn handle_audit_list(
         format!("?{}", query_params.join("&"))
     };
     let path = format!("/api/v1/audit{qs}");
-    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
             "node refused audit query (HTTP {code}): {}",
@@ -156,7 +154,7 @@ pub async fn handle_audit_list(
 }
 
 pub async fn handle_audit_clear(json: bool, ui_port: u16) -> Result<()> {
-    let (code, resp) = tetherly_node::loopback_delete(ui_port, "/api/v1/audit")
+    let (code, resp) = crate::loopback_delete(ui_port, "/api/v1/audit")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -189,7 +187,7 @@ pub async fn handle_audit_watch(
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(

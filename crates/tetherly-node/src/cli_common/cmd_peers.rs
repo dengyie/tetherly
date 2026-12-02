@@ -8,15 +8,14 @@ use super::*;
 /// `tetherly unpair` -- Unpair arm of the top-level dispatch.
 pub async fn unpair(device_id: String, ui_port: u16) -> Result<()> {
     // §149: v1 device action — 204 forgotten, 404 not paired.
-    let (code, resp) =
-        tetherly_node::loopback_delete(ui_port, &format!("/api/v1/devices/{device_id}"))
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_delete(ui_port, &format!("/api/v1/devices/{device_id}"))
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            )
+        })?;
     if code == 204 {
         println!("unpaired and severed connection with {device_id}");
     } else if code == 404 {
@@ -44,7 +43,7 @@ pub async fn peers(
     }
     // §144: the roster comes from the v1 devices resource — one flat list
     // with online/trusted/blocked flags, from which both views are rebuilt.
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/devices")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/devices")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -157,12 +156,12 @@ pub async fn alias(peer: String, alias: String, ui_port: u16) -> Result<()> {
     // §149: v1 device patch — the daemon resolves id/alias/prefix.
     let payload = serde_json::json!({ "alias": alias });
     let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "PATCH",
         &format!("/api/v1/devices/{peer}"),
         Some(&bytes),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -208,7 +207,7 @@ pub async fn route(action: RouteCmd) -> Result<()> {
                 "addr": addr,
             });
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/routes", &bytes)
+            let (code, resp) = crate::loopback_post(ui_port, "/api/v1/routes", &bytes)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -242,14 +241,12 @@ pub async fn route(action: RouteCmd) -> Result<()> {
             // §156b: v1 route removal — DELETE /api/v1/routes?peer=….
             // §208: encode like every other query caller (peer ids are opaque).
             let path = format!("/api/v1/routes?peer={}", url_encode(peer.trim()));
-            let (code, resp) = tetherly_node::loopback_delete(ui_port, &path)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = crate::loopback_delete(ui_port, &path).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                  start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "route remove failed (HTTP {code}): {}",
@@ -270,7 +267,7 @@ pub async fn route(action: RouteCmd) -> Result<()> {
 /// `tetherly net` -- Net arm of the top-level dispatch.
 pub async fn net(refresh: bool, interfaces: bool, json: bool, ui_port: u16) -> Result<()> {
     if refresh {
-        let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/net/refresh", b"{}")
+        let (code, resp) = crate::loopback_post(ui_port, "/api/v1/net/refresh", b"{}")
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -309,7 +306,7 @@ pub async fn net(refresh: bool, interfaces: bool, json: bool, ui_port: u16) -> R
         return Ok(());
     }
 
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/net")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/net")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -410,7 +407,7 @@ pub async fn ping(peer: Option<String>, count: u32, json: bool, ui_port: u16) ->
         let t0 = std::time::Instant::now();
         // §148: v1 /system carries version+pid+uptime — everything the pong
         // line needs; the latency anchor is the request itself.
-        let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/system")
+        let (code, resp) = crate::loopback_get(ui_port, "/api/v1/system")
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -460,7 +457,7 @@ pub async fn connect(peer: String, addr: Option<String>, json: bool, ui_port: u1
     let payload = serde_json::json!({ "addr": addr });
     let bytes = serde_json::to_vec(&payload)?;
     let (code, resp) =
-        tetherly_node::loopback_post(ui_port, &format!("/api/v1/devices/{peer}/connect"), &bytes)
+        crate::loopback_post(ui_port, &format!("/api/v1/devices/{peer}/connect"), &bytes)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -496,7 +493,7 @@ pub async fn disconnect(peer: String, json: bool, ui_port: u16) -> Result<()> {
     // legacy PeerDisconnectReport carried: `online` is the session state,
     // name/alias the display identity (already_disconnected folds in).
     let (code, resp) =
-        tetherly_node::loopback_post(ui_port, &format!("/api/v1/devices/{peer}/disconnect"), &[])
+        crate::loopback_post(ui_port, &format!("/api/v1/devices/{peer}/disconnect"), &[])
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -532,7 +529,7 @@ pub async fn block(peer: String, reason: Option<String>, json: bool, ui_port: u1
     let payload = serde_json::json!({ "reason": reason });
     let bytes = serde_json::to_vec(&payload)?;
     let (code, resp) =
-        tetherly_node::loopback_post(ui_port, &format!("/api/v1/devices/{peer}/block"), &bytes)
+        crate::loopback_post(ui_port, &format!("/api/v1/devices/{peer}/block"), &bytes)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -571,15 +568,14 @@ pub async fn block(peer: String, reason: Option<String>, json: bool, ui_port: u1
 pub async fn unblock(peer: String, json: bool, ui_port: u16) -> Result<()> {
     // §149: v1 unblock action — 200 unblocked, 404 unknown device; the
     // was_blocked distinction folds into the plain result (documented).
-    let (code, resp) =
-        tetherly_node::loopback_delete(ui_port, &format!("/api/v1/devices/{peer}/block"))
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_delete(ui_port, &format!("/api/v1/devices/{peer}/block"))
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-                )
-            })?;
+            )
+        })?;
     if code == 200 {
         if json {
             println!("{}", String::from_utf8_lossy(&resp).trim());
@@ -611,7 +607,7 @@ pub async fn blocked(json: bool, ui_port: u16) -> Result<()> {
     // §151: the v1 Device row carries the reason (block_reason); the list
     // is the devices view filtered to `blocked == true`. Ordering shifts
     // from insertion order to id order (documented in the map appendix).
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/devices")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/devices")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -664,7 +660,7 @@ pub async fn handle_link_cmd(
     match action {
         None => {
             // §152: v1 link snapshot — same field names.
-            let (code, resp) = tetherly_node::loopback_get(default_ui_port, "/api/v1/link")
+            let (code, resp) = crate::loopback_get(default_ui_port, "/api/v1/link")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -698,7 +694,7 @@ pub async fn handle_link_cmd(
             } else {
                 default_ui_port
             };
-            let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/link")
+            let (code, resp) = crate::loopback_get(ui_port, "/api/v1/link")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -739,14 +735,15 @@ pub async fn handle_link_cmd(
             loop {
                 let first = iteration == 0;
                 let fetch = async {
-                    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/link")
-                        .await
-                        .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+                    let (code, resp) =
+                        crate::loopback_get(ui_port, "/api/v1/link")
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!(
+                                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                  start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+                                )
+                            })?;
                     if code != 200 {
                         anyhow::bail!(
                             "node refused link quality query (HTTP {code}): {}",
@@ -801,7 +798,7 @@ pub async fn handle_link_cmd(
                 "interval_ms": interval_ms,
             });
             let payload = serde_json::to_vec(&body)?;
-            let (code, resp) = tetherly_node::loopback_post(
+            let (code, resp) = crate::loopback_post(
                 ui_port,
                 &format!("/api/v1/devices/{target}/probe"),
                 &payload,
@@ -845,12 +842,12 @@ pub async fn handle_link_cmd(
                     "deadline_secs": deadline,
                 });
                 let payload = serde_json::to_vec(&body)?;
-                let (code, resp) = tetherly_node::loopback_request(
+                let (code, resp) = crate::loopback_request(
                     ui_port,
                     "PATCH",
                     "/api/v1/link/heartbeat",
                     Some(&payload),
-                    tetherly_node::api_token_for(ui_port).as_deref(),
+                    crate::api_token_for(ui_port).as_deref(),
                 )
                 .await
                 .map_err(|e| {
@@ -877,7 +874,7 @@ pub async fn handle_link_cmd(
                     );
                 }
             } else {
-                let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/link/heartbeat")
+                let (code, resp) = crate::loopback_get(ui_port, "/api/v1/link/heartbeat")
                     .await
                     .map_err(|e| {
                         anyhow::anyhow!(
@@ -1002,7 +999,7 @@ pub fn print_link_probe_report(v: &serde_json::Value) {
 /// §152: the legacy ping/probe "no target given" behavior — with exactly
 /// one online peer, target it; otherwise mirror the old guidance.
 async fn auto_target_peer(ui_port: u16) -> anyhow::Result<String> {
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/devices")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/devices")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1051,7 +1048,7 @@ pub async fn do_peer_ping(
     let mut last_rep: Option<serde_json::Value> = None;
     for i in 1..=count {
         let (code, resp) =
-            tetherly_node::loopback_post(ui_port, &format!("/api/v1/devices/{target}/ping"), &[])
+            crate::loopback_post(ui_port, &format!("/api/v1/devices/{target}/ping"), &[])
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -1105,7 +1102,7 @@ pub async fn do_peer_ping(
 }
 
 pub async fn print_routes_list(ui_port: u16, json: bool) -> Result<()> {
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/routes")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/routes")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1183,14 +1180,13 @@ mod disconnect_blocked_v1_tests {
     #[tokio::test]
     async fn disconnect_and_blocked_speak_v1() {
         let (node, dir) = temp_node("roundtrip");
-        let (port, _token) =
-            tetherly_node::uihttp::bind_and_spawn_with_token(node.clone_handle(), 0)
-                .await
-                .unwrap();
-        tetherly_node::set_port_api_token(
+        let (port, _token) = crate::uihttp::bind_and_spawn_with_token(node.clone_handle(), 0)
+            .await
+            .unwrap();
+        crate::set_port_api_token(
             port,
             Some(
-                tetherly_node::apitoken::read(&dir)
+                crate::apitoken::read(&dir)
                     .expect("api.token minted")
                     .to_string(),
             ),
@@ -1200,7 +1196,7 @@ mod disconnect_blocked_v1_tests {
         let _ = disconnect("tdev_nooooooooooooooo".into(), false, port).await;
         blocked(false, port).await.unwrap();
 
-        let (code, resp) = tetherly_node::loopback_get(port, "/api/v1/diagnostics")
+        let (code, resp) = crate::loopback_get(port, "/api/v1/diagnostics")
             .await
             .unwrap();
         assert_eq!(code, 200);
@@ -1214,7 +1210,7 @@ mod disconnect_blocked_v1_tests {
             "disconnect/blocked still hit legacy routes: {hits:?}"
         );
 
-        tetherly_node::set_port_api_token(port, None);
+        crate::set_port_api_token(port, None);
     }
 }
 
@@ -1250,14 +1246,13 @@ mod link_domain_v1_tests {
     #[tokio::test]
     async fn link_domain_round_trips_v1() {
         let (node, dir) = temp_node("roundtrip");
-        let (port, _token) =
-            tetherly_node::uihttp::bind_and_spawn_with_token(node.clone_handle(), 0)
-                .await
-                .unwrap();
-        tetherly_node::set_port_api_token(
+        let (port, _token) = crate::uihttp::bind_and_spawn_with_token(node.clone_handle(), 0)
+            .await
+            .unwrap();
+        crate::set_port_api_token(
             port,
             Some(
-                tetherly_node::apitoken::read(&dir)
+                crate::apitoken::read(&dir)
                     .expect("api.token minted")
                     .to_string(),
             ),
@@ -1296,7 +1291,7 @@ mod link_domain_v1_tests {
         )
         .await;
 
-        let (code, resp) = tetherly_node::loopback_get(port, "/api/v1/diagnostics")
+        let (code, resp) = crate::loopback_get(port, "/api/v1/diagnostics")
             .await
             .unwrap();
         assert_eq!(code, 200);
@@ -1311,12 +1306,12 @@ mod link_domain_v1_tests {
         );
 
         // Heartbeat write/read round trip through the v1 resource.
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             port,
             "PATCH",
             "/api/v1/link/heartbeat",
             Some(br#"{"interval_secs":30}"#),
-            tetherly_node::api_token_for(port).as_deref(),
+            crate::api_token_for(port).as_deref(),
         )
         .await
         .unwrap();
@@ -1325,6 +1320,6 @@ mod link_domain_v1_tests {
         assert_eq!(cfg["interval_secs"], 30);
         assert_eq!(cfg["deadline_secs"], 45);
 
-        tetherly_node::set_port_api_token(port, None);
+        crate::set_port_api_token(port, None);
     }
 }

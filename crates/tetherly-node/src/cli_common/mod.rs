@@ -2,7 +2,6 @@
 //! Shared CLI clap subcommand trees, dispatch handlers, and loopback helpers
 //! reused by both the `tetherly` daemon binary and `tetherly-cli`.
 
-pub(crate) use crate as tetherly_node;
 #[cfg(test)]
 pub use crate::{Node, NodeConfig};
 

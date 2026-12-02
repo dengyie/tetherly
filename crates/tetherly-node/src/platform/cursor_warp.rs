@@ -385,15 +385,15 @@ pub fn warp_mouse_position(x: i32, y: i32) {
 pub(super) fn enable_background_cursor_ops() {
     unsafe {
         if let Ok(key_cstr) = std::ffi::CString::new("SetsCursorInBackground") {
-            let key = CFStringCreateWithCString(
+            let key = super::hooks_mac::CFStringCreateWithCString(
                 std::ptr::null(),
                 key_cstr.as_ptr(),
                 0, // kCFStringEncodingMacRoman
             );
             let cid = _CGSDefaultConnection();
-            let _ = CGSSetConnectionProperty(cid, cid, key, kCFBooleanTrue);
+            let _ = CGSSetConnectionProperty(cid, cid, key, super::hooks_mac::kCFBooleanTrue);
             if !key.is_null() {
-                CFRelease(key);
+                super::hooks_mac::CFRelease(key);
             }
         }
     }

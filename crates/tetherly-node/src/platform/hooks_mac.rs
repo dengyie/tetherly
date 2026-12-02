@@ -6,7 +6,7 @@ use super::*;
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
-    fn CFStringCreateWithCString(
+    pub(super) fn CFStringCreateWithCString(
         alloc: *const std::ffi::c_void,
         c_str: *const std::ffi::c_char,
         encoding: u32,
@@ -19,8 +19,8 @@ extern "C" {
         key_callbacks: *const std::ffi::c_void,
         value_callbacks: *const std::ffi::c_void,
     ) -> *const std::ffi::c_void;
-    fn CFRelease(cf: *const std::ffi::c_void);
-    static kCFBooleanTrue: *const std::ffi::c_void;
+    pub(super) fn CFRelease(cf: *const std::ffi::c_void);
+    pub(super) static kCFBooleanTrue: *const std::ffi::c_void;
     static kCFTypeDictionaryKeyCallBacks: std::ffi::c_void;
     static kCFTypeDictionaryValueCallBacks: std::ffi::c_void;
 }

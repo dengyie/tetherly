@@ -30,7 +30,7 @@ mod input_sink;
 pub use input_sink::*;
 mod cursor_warp;
 pub(crate) use cursor_warp::roaming_recenter_target;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) use cursor_warp::system_cursor;
 #[cfg(any(target_os = "macos", test))]
 #[allow(unused_imports)]
@@ -45,13 +45,13 @@ pub use cursor_warp::*;
 mod keymap_display;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use keymap_display::hook_delta_is_bogus;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) use keymap_display::mouse_data_high_word_signed;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 pub(crate) use keymap_display::tap_reports_button;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) use keymap_display::wheel_accumulate;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) use keymap_display::xbutton_mask;
 #[cfg_attr(not(windows), allow(dead_code))]
 #[allow(unused_imports)]

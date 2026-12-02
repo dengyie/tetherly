@@ -104,12 +104,12 @@ pub async fn do_locate_ring(
     }
 
     let path = "/api/v1/locate/ring".to_string();
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         &path,
         Some(&serde_json::to_vec(&payload)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -170,12 +170,12 @@ pub async fn do_locate_stop(
     }
 
     let path = "/api/v1/locate/stop".to_string();
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         &path,
         Some(&serde_json::to_vec(&payload)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -211,12 +211,12 @@ pub async fn do_locate_stop(
 
 pub async fn do_locate_status(ui_port: u16, json: bool) -> Result<()> {
     let path = "/api/v1/locate/status".to_string();
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -322,12 +322,12 @@ pub async fn do_locate_policy(
         }
 
         let path = "/api/v1/locate/policy".to_string();
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             &path,
             Some(&serde_json::to_vec(&payload)?),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -346,12 +346,12 @@ pub async fn do_locate_policy(
     }
 
     let path = "/api/v1/locate/policy".to_string();
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -423,7 +423,7 @@ pub async fn do_locate_policy(
 }
 
 pub async fn do_locate_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(

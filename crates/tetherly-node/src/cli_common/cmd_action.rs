@@ -94,7 +94,7 @@ pub async fn action(action: ActionCmd) -> Result<()> {
 }
 
 pub async fn do_action_local_list(ui_port: u16, json: bool) -> Result<()> {
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/action/local")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/action/local")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -189,12 +189,12 @@ pub async fn do_action_local_add(
     }
 
     // v1 POST needs the explicit token (non-GET, non-ambient method).
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/action/local",
         Some(&serde_json::to_vec(&payload)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -224,14 +224,12 @@ pub async fn do_action_local_add(
 
 pub async fn do_action_local_remove(ui_port: u16, id: &str, json: bool) -> Result<()> {
     let path = format!("/api/v1/action/local/{}", url_encode(id));
-    let (code, resp) = tetherly_node::loopback_delete(ui_port, &path)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_delete(ui_port, &path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
 
     if code != 200 {
         anyhow::bail!(
@@ -257,12 +255,12 @@ pub async fn do_action_remote_list(
     if refresh {
         let refresh_body = serde_json::to_vec(&serde_json::json!({"peer": peer}))?;
         // v1 POST needs the explicit token (non-GET, non-ambient method).
-        let (rcode, rresp) = tetherly_node::loopback_request(
+        let (rcode, rresp) = crate::loopback_request(
             ui_port,
             "POST",
             "/api/v1/action/remote/refresh",
             Some(&refresh_body),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -280,14 +278,12 @@ pub async fn do_action_remote_list(
     }
 
     let path = format!("/api/v1/action/remote?peer={}", url_encode(peer));
-    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
 
     if code != 200 {
         anyhow::bail!(
@@ -336,12 +332,12 @@ pub async fn do_action_run(ui_port: u16, peer: &str, action_id: &str, json: bool
         "action_id": action_id,
     });
     // v1 POST needs the explicit token (non-GET, non-ambient method).
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/action/trigger",
         Some(&serde_json::to_vec(&payload)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -379,7 +375,7 @@ pub async fn do_action_run(ui_port: u16, peer: &str, action_id: &str, json: bool
 }
 
 pub async fn do_action_history(ui_port: u16, json: bool) -> Result<()> {
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/action/history")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/action/history")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -492,12 +488,12 @@ pub async fn do_action_policy(
         }
 
         // v1 PATCH needs the explicit token (non-GET, non-ambient method).
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/action/policy",
             Some(&serde_json::to_vec(&payload)?),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -524,7 +520,7 @@ pub async fn do_action_policy(
         return Ok(());
     }
 
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/action/policy")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/action/policy")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -611,7 +607,7 @@ pub fn print_action_policy(v: &serde_json::Value) {
 }
 
 pub async fn do_action_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(

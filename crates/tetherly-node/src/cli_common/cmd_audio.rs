@@ -156,12 +156,12 @@ pub async fn audio(action: AudioCmd) -> Result<()> {
 
 pub async fn do_audio_routing_status(ui_port: u16, json: bool) -> Result<()> {
     let path = "/api/v1/audio".to_string();
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -258,12 +258,12 @@ pub async fn do_audio_routing_attach(
         req["gain"] = serde_json::json!(g);
     }
     let path = "/api/v1/audio/attach".to_string();
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         &path,
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -295,12 +295,12 @@ pub async fn do_audio_routing_detach(
         req["reason"] = serde_json::json!(r);
     }
     let path = "/api/v1/audio/detach".to_string();
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         &path,
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -343,12 +343,12 @@ pub async fn do_audio_routing_policy(
                 ui_port: p,
             } => {
                 let path = "/api/v1/audio/policy".to_string();
-                let (code, body) = tetherly_node::loopback_request(
+                let (code, body) = crate::loopback_request(
                     p,
                     "GET",
                     &path,
                     None,
-                    tetherly_node::api_token_for(p).as_deref(),
+                    crate::api_token_for(p).as_deref(),
                 )
                 .await?;
                 if code != 200 {
@@ -427,12 +427,12 @@ pub async fn do_audio_routing_policy(
 
     if update_needed {
         let path = "/api/v1/audio/policy".to_string();
-        let (code, body) = tetherly_node::loopback_request(
+        let (code, body) = crate::loopback_request(
             ui_port,
             "PATCH",
             &path,
             Some(&serde_json::to_vec(&req)?),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await?;
         if code != 200 {
@@ -446,12 +446,12 @@ pub async fn do_audio_routing_policy(
     }
 
     let path = "/api/v1/audio/policy".to_string();
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -534,7 +534,7 @@ pub fn print_audio_routing_policy_value(body: &[u8]) -> Result<()> {
 }
 
 pub async fn do_audio_routing_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")

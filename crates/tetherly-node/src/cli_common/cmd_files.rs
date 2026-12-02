@@ -34,8 +34,8 @@ pub async fn send(
     let is_multi = all || tag.is_some() || group.is_some() || device_type.is_some();
     if is_multi {
         for path in &paths {
-            let (staged_path, staged_name) = tetherly_node::stage_cli_send_path(data_dir, path)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let (staged_path, staged_name) =
+                crate::stage_cli_send_path(data_dir, path).map_err(|e| anyhow::anyhow!("{e}"))?;
             let path_str = staged_path
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("path contains invalid UTF-8"))?;
@@ -51,15 +51,14 @@ pub async fn send(
             });
             let bytes = serde_json::to_vec(&payload)?;
             // §162b: v1 transfers resource — the multi (selector) send.
-            let (code, resp) =
-                tetherly_node::loopback_post(ui_port, "/api/v1/transfers/multi", &bytes)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = crate::loopback_post(ui_port, "/api/v1/transfers/multi", &bytes)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                          start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+                    )
+                })?;
             if code != 200 {
                 anyhow::bail!(
                     "node refused targeted file send (HTTP {code}): {}{}",
@@ -129,8 +128,8 @@ pub async fn send(
     }
     if paths.len() == 1 {
         let path = &paths[0];
-        let (staged_path, staged_name) = tetherly_node::stage_cli_send_path(data_dir, path)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (staged_path, staged_name) =
+            crate::stage_cli_send_path(data_dir, path).map_err(|e| anyhow::anyhow!("{e}"))?;
         let path_str = staged_path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("path contains invalid UTF-8"))?;
@@ -148,7 +147,7 @@ pub async fn send(
         const FILE_SEND_CONNECT: std::time::Duration = std::time::Duration::from_secs(5);
         const FILE_SEND_REQUEST: std::time::Duration = std::time::Duration::from_secs(300);
         // §162b: v1 transfers resource — the single-peer send.
-        let (code, resp) = tetherly_node::loopback_post_with_deadlines(
+        let (code, resp) = crate::loopback_post_with_deadlines(
             ui_port,
             "/api/v1/transfers",
             &bytes,
@@ -188,7 +187,7 @@ pub async fn send(
                 // §148: v1 transfers resource — same `transfers` array and
                 // field names the watch loop reads.
                 let (status_code, state_resp) =
-                    tetherly_node::loopback_get(ui_port, "/api/v1/transfers").await?;
+                    crate::loopback_get(ui_port, "/api/v1/transfers").await?;
                 if status_code != 200 {
                     continue;
                 }
@@ -248,8 +247,8 @@ pub async fn send(
         }
         let mut items = Vec::with_capacity(paths.len());
         for p in &paths {
-            let (staged_path, staged_name) = tetherly_node::stage_cli_send_path(data_dir, p)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let (staged_path, staged_name) =
+                crate::stage_cli_send_path(data_dir, p).map_err(|e| anyhow::anyhow!("{e}"))?;
             items.push(serde_json::json!({
                 "path": staged_path.to_string_lossy().to_string(),
                 "name": staged_name,
@@ -261,7 +260,7 @@ pub async fn send(
         });
         let bytes = serde_json::to_vec(&payload)?;
         // §162b: v1 transfers resource — the batch (one peer, many files).
-        let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/transfers/batch", &bytes)
+        let (code, resp) = crate::loopback_post(ui_port, "/api/v1/transfers/batch", &bytes)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -308,7 +307,7 @@ pub async fn send(
 /// `tetherly resume` -- Resume arm of the top-level dispatch.
 pub async fn resume(json: bool, ui_port: u16) -> Result<()> {
     // §162b: v1 resume-markers resource.
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/resume")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/resume")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -367,7 +366,7 @@ pub async fn resume(json: bool, ui_port: u16) -> Result<()> {
 pub async fn cancel(id: String, ui_port: u16) -> Result<()> {
     // §162a: v1 transfers resource — cancel is a POST action on the item.
     let (code, resp) =
-        tetherly_node::loopback_post(ui_port, &format!("/api/v1/transfers/{id}/cancel"), b"")
+        crate::loopback_post(ui_port, &format!("/api/v1/transfers/{id}/cancel"), b"")
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -403,7 +402,7 @@ pub async fn clear_transfers(ui_port: u16) -> Result<()> {
     // §162a: v1 transfers resource — DELETE drops the terminal entries. The
     // cleared count is the terminal_count read just before the delete (the
     // v1 response is the updated resource, not a count report).
-    let (pre_code, pre_resp) = tetherly_node::loopback_get(ui_port, "/api/v1/transfers")
+    let (pre_code, pre_resp) = crate::loopback_get(ui_port, "/api/v1/transfers")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -419,7 +418,7 @@ pub async fn clear_transfers(ui_port: u16) -> Result<()> {
     } else {
         0
     };
-    let (code, resp) = tetherly_node::loopback_delete(ui_port, "/api/v1/transfers")
+    let (code, resp) = crate::loopback_delete(ui_port, "/api/v1/transfers")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -505,7 +504,7 @@ pub async fn storage(action: StorageCmd) -> Result<()> {
     match action {
         StorageCmd::Status { json, ui_port } => {
             // §162b: v1 storage resource.
-            let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/storage")
+            let (code, resp) = crate::loopback_get(ui_port, "/api/v1/storage")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -548,15 +547,14 @@ pub async fn storage(action: StorageCmd) -> Result<()> {
             let payload = serde_json::json!({ "orphaned_only": !all });
             let bytes = serde_json::to_vec(&payload)?;
             // §162b: v1 storage resource — the clean action.
-            let (code, resp) =
-                tetherly_node::loopback_post(ui_port, "/api/v1/storage/clean", &bytes)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = crate::loopback_post(ui_port, "/api/v1/storage/clean", &bytes)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+                    )
+                })?;
             if code != 200 {
                 anyhow::bail!(
                     "storage clean failed (HTTP {code}): {}",
@@ -598,14 +596,12 @@ pub async fn inbox(action: InboxCmd) -> Result<()> {
                 path.push('?');
                 path.push_str(&query_params.join("&"));
             }
-            let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                  start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "inbox list query failed (HTTP {code}): {}",
@@ -657,7 +653,7 @@ pub async fn inbox(action: InboxCmd) -> Result<()> {
             // the updated resource; the freed size is the file's size read
             // just before the delete.
             let encoded = url_encode(&name);
-            let (pre_code, pre_resp) = tetherly_node::loopback_get(ui_port, "/api/v1/inbox")
+            let (pre_code, pre_resp) = crate::loopback_get(ui_port, "/api/v1/inbox")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -678,15 +674,14 @@ pub async fn inbox(action: InboxCmd) -> Result<()> {
                     }
                 }
             }
-            let (code, resp) =
-                tetherly_node::loopback_delete(ui_port, &format!("/api/v1/inbox/{encoded}"))
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = crate::loopback_delete(ui_port, &format!("/api/v1/inbox/{encoded}"))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+                    )
+                })?;
             if code != 200 {
                 anyhow::bail!(
                     "inbox delete failed (HTTP {code}): {}",
@@ -721,7 +716,7 @@ pub async fn inbox(action: InboxCmd) -> Result<()> {
             // carries the legacy cutoff. The deleted count / freed size are
             // the deltas between the snapshots taken before and after.
             let snapshot = || async {
-                tetherly_node::loopback_get(ui_port, "/api/v1/inbox")
+                crate::loopback_get(ui_port, "/api/v1/inbox")
                     .await
                     .ok()
                     .filter(|(c, _)| *c == 200)
@@ -732,15 +727,14 @@ pub async fn inbox(action: InboxCmd) -> Result<()> {
             if let Some(secs) = before_secs {
                 query = format!("?before={secs}");
             }
-            let (code, resp) =
-                tetherly_node::loopback_delete(ui_port, &format!("/api/v1/inbox{query}"))
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = crate::loopback_delete(ui_port, &format!("/api/v1/inbox{query}"))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                        )
-                    })?;
+                    )
+                })?;
             if code != 200 {
                 anyhow::bail!(
                     "inbox clear failed (HTTP {code}): {}",
@@ -784,14 +778,12 @@ pub async fn inbox(action: InboxCmd) -> Result<()> {
             // §162b: v1 inbox resource — raw bytes at /inbox/{name}/content.
             let encoded_name = url_encode(&name);
             let path = format!("/api/v1/inbox/{encoded_name}/content");
-            let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+            let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                                      start one with `tetherly --data-dir <dir> run` first"
-                    )
-                })?;
+                )
+            })?;
             if code != 200 {
                 anyhow::bail!(
                     "inbox get failed (HTTP {code}): {}",
@@ -834,7 +826,7 @@ pub async fn inbox(action: InboxCmd) -> Result<()> {
                 Some(n) => format!("/api/v1/inbox/{}/open", url_encode(n)),
                 None => "/api/v1/inbox".to_string(),
             };
-            let (code, resp) = tetherly_node::loopback_post(ui_port, &path, b"")
+            let (code, resp) = crate::loopback_post(ui_port, &path, b"")
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -1001,14 +993,12 @@ pub async fn handle_outbox_list(
     };
     // §162b: v1 outbox resource — same peer/status/limit query as legacy.
     let path = format!("/api/v1/outbox{qs}");
-    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
             "failed to query outbox history (HTTP {code}): {}",
@@ -1096,7 +1086,7 @@ pub async fn handle_outbox_clear(
     } else {
         format!("?{}", query_params.join("&"))
     };
-    let (code, resp) = tetherly_node::loopback_delete(ui_port, &format!("/api/v1/outbox{qs}"))
+    let (code, resp) = crate::loopback_delete(ui_port, &format!("/api/v1/outbox{qs}"))
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1125,7 +1115,7 @@ pub async fn handle_outbox_clear(
 
 pub async fn handle_outbox_resend(id: &str, json: bool, ui_port: u16) -> Result<()> {
     // §162b: v1 outbox resource — POST /outbox/{id}/resend.
-    let (code, resp) = tetherly_node::loopback_post(
+    let (code, resp) = crate::loopback_post(
         ui_port,
         &format!("/api/v1/outbox/{}/resend", url_encode(id)),
         b"",
@@ -1160,7 +1150,7 @@ pub async fn handle_outbox_resend(id: &str, json: bool, ui_port: u16) -> Result<
 }
 
 pub async fn handle_outbox_watch(peer: Option<String>, json: bool, ui_port: u16) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1206,7 +1196,7 @@ pub async fn do_transfers(
 ) -> Result<()> {
     // §162a: v1 transfers resource — the filters are view concerns, applied
     // client-side over the full list the resource returns.
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/transfers")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/transfers")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1433,14 +1423,12 @@ pub async fn do_file_offers(
     } else {
         format!("/api/v1/offers?{}", query_params.join("&"))
     };
-    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
                  start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
         if code == 404 {
             if let Some(ref target_id) = id {
@@ -1539,7 +1527,7 @@ pub async fn do_file_accept(
     });
     let body = serde_json::to_vec(&body_json)?;
     // §162b: v1 offers resource — the accept action folds single + batch.
-    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/offers/accept", &body)
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/offers/accept", &body)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1611,7 +1599,7 @@ pub async fn do_file_reject(
     });
     let body = serde_json::to_vec(&body_json)?;
     // §162b: v1 offers resource — the reject action folds single + batch.
-    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/offers/reject", &body)
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/offers/reject", &body)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -1713,12 +1701,12 @@ pub async fn do_file_auto_accept(
         }
         let body = serde_json::to_vec(&serde_json::Value::Object(body_map))?;
         // §162b: v1 policy resource — PATCH /policy/auto-accept.
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/policy/auto-accept",
             Some(&body),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -1785,7 +1773,7 @@ pub async fn do_file_auto_accept(
     }
 
     // §162b: v1 policy resource — GET /policy/auto-accept.
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/policy/auto-accept")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/policy/auto-accept")
         .await
         .map_err(|e| {
             anyhow::anyhow!(

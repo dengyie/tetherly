@@ -95,12 +95,12 @@ pub async fn mic(action: MicCmd) -> Result<()> {
 
 pub async fn do_mic_status(ui_port: u16, json: bool) -> Result<()> {
     let path = "/api/v1/mic".to_string();
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -227,12 +227,12 @@ pub async fn do_mic_attach(
         req["auto_gain"] = serde_json::json!(agc);
     }
     let path = "/api/v1/mic/attach".to_string();
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         &path,
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -262,12 +262,12 @@ pub async fn do_mic_detach(ui_port: u16, reason: Option<String>, json: bool) -> 
         req["reason"] = serde_json::json!(r);
     }
     let path = "/api/v1/mic/detach".to_string();
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         &path,
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -313,12 +313,12 @@ pub async fn do_mic_policy(
                 ui_port: p,
             } => {
                 let path = "/api/v1/mic/policy".to_string();
-                let (code, body) = tetherly_node::loopback_request(
+                let (code, body) = crate::loopback_request(
                     p,
                     "GET",
                     &path,
                     None,
-                    tetherly_node::api_token_for(p).as_deref(),
+                    crate::api_token_for(p).as_deref(),
                 )
                 .await?;
                 if code != 200 {
@@ -414,12 +414,12 @@ pub async fn do_mic_policy(
 
     if update_needed {
         let path = "/api/v1/mic/policy".to_string();
-        let (code, body) = tetherly_node::loopback_request(
+        let (code, body) = crate::loopback_request(
             ui_port,
             "PATCH",
             &path,
             Some(&serde_json::to_vec(&req)?),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await?;
         if code != 200 {
@@ -433,12 +433,12 @@ pub async fn do_mic_policy(
     }
 
     let path = "/api/v1/mic/policy".to_string();
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -530,7 +530,7 @@ pub fn print_mic_policy_value(body: &[u8]) -> Result<()> {
 }
 
 pub async fn do_mic_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")

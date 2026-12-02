@@ -190,7 +190,7 @@ pub async fn handle_message_send(
         let bytes = serde_json::to_vec(&payload)?;
         // §161: v1 POST /messages with selector fields — the response is
         // the MessageDispatchReport (same field names the printer reads).
-        let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/messages", &bytes)
+        let (code, resp) = crate::loopback_post(ui_port, "/api/v1/messages", &bytes)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -263,7 +263,7 @@ pub async fn handle_message_send(
     });
     let bytes = serde_json::to_vec(&payload)?;
     // §161: v1 POST /messages (MessageSendRequest/Report).
-    let (code, resp) = tetherly_node::loopback_post(ui_port, "/api/v1/messages", &bytes)
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/messages", &bytes)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -322,14 +322,12 @@ pub async fn handle_message_history(
     };
     // §161: v1 GET /messages (MessageQuery → MessageHistory).
     let path = format!("/api/v1/messages{qs}");
-    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
             "failed to query message history (HTTP {code}): {}",
@@ -392,7 +390,7 @@ pub fn print_message_history_report(val: &serde_json::Value) {
 pub async fn handle_message_clear(peer: Option<String>, json: bool, ui_port: u16) -> Result<()> {
     // §161: v1 DELETE /messages?peer= (MessageClearReport; the peer moves
     // to the query — DELETE has no body, so the legacy JSON envelope folds).
-    let (code, resp) = tetherly_node::loopback_delete(
+    let (code, resp) = crate::loopback_delete(
         ui_port,
         &format!(
             "/api/v1/messages{}",
@@ -432,7 +430,7 @@ pub async fn handle_message_watch(
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!(

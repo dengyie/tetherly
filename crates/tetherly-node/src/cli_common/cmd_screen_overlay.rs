@@ -44,12 +44,12 @@ pub async fn screen_privacy(
             "lock_input": target_lock_input,
         });
         let body = serde_json::to_vec(&req)?;
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             port,
             "PATCH",
             "/api/v1/screen/privacy",
             Some(&body),
-            tetherly_node::api_token_for(port).as_deref(),
+            crate::api_token_for(port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -92,12 +92,12 @@ pub async fn screen_privacy(
             }
         }
     } else {
-        let (code, resp) = tetherly_node::loopback_request(
+        let (code, resp) = crate::loopback_request(
             port,
             "GET",
             "/api/v1/screen/privacy",
             None,
-            tetherly_node::api_token_for(port).as_deref(),
+            crate::api_token_for(port).as_deref(),
         )
         .await
         .map_err(|e| {
@@ -160,12 +160,12 @@ pub async fn screen_watermark(
 ) -> Result<()> {
     match action {
         Some(ScreenWatermarkSubCmd::Status { json, ui_port }) => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "GET",
                 "/api/v1/screen/watermark",
                 None,
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -211,12 +211,12 @@ pub async fn screen_watermark(
                 payload.insert("pattern".to_string(), serde_json::json!(p));
             }
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "PATCH",
                 "/api/v1/screen/watermark",
                 Some(&bytes),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -241,12 +241,12 @@ pub async fn screen_watermark(
             }
         }
         Some(ScreenWatermarkSubCmd::Disable { json, ui_port }) => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "POST",
                 "/api/v1/screen/watermark/disable",
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -304,12 +304,12 @@ pub async fn screen_watermark(
                 payload.insert("spacing_y".to_string(), serde_json::json!(sy));
             }
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "PATCH",
                 "/api/v1/screen/watermark",
                 Some(&bytes),
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -370,12 +370,12 @@ pub async fn screen_watermark(
                     payload.insert("spacing_y".to_string(), serde_json::json!(sy));
                 }
                 let bytes = serde_json::to_vec(&payload)?;
-                let (code, resp) = tetherly_node::loopback_request(
+                let (code, resp) = crate::loopback_request(
                     ui_port,
                     "PATCH",
                     "/api/v1/screen/watermark",
                     Some(&bytes),
-                    tetherly_node::api_token_for(ui_port).as_deref(),
+                    crate::api_token_for(ui_port).as_deref(),
                 )
                 .await
                 .map_err(|e| {
@@ -398,12 +398,12 @@ pub async fn screen_watermark(
                     print_screen_watermark_report(&rep);
                 }
             } else {
-                let (code, resp) = tetherly_node::loopback_request(
+                let (code, resp) = crate::loopback_request(
                     ui_port,
                     "GET",
                     "/api/v1/screen/watermark",
                     None,
-                    tetherly_node::api_token_for(ui_port).as_deref(),
+                    crate::api_token_for(ui_port).as_deref(),
                 )
                 .await
                 .map_err(|e| {
@@ -444,12 +444,12 @@ pub async fn screen_annotate(
         }) => {
             let is_json = j || json;
             let port = if p != 45716 { p } else { ui_port };
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "GET",
                 "/api/v1/screen/annotation",
                 None,
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -478,12 +478,12 @@ pub async fn screen_annotate(
         }) => {
             let is_json = j || json;
             let port = if p != 45716 { p } else { ui_port };
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "DELETE",
                 "/api/v1/screen/annotation",
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -640,12 +640,12 @@ pub async fn screen_annotate(
                 }
             };
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "POST",
                 "/api/v1/screen/annotation",
                 Some(&bytes),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -673,12 +673,12 @@ pub async fn screen_annotate(
             }
         }
         None => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "GET",
                 "/api/v1/screen/annotation",
                 None,
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -718,12 +718,12 @@ pub async fn screen_whiteboard(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "GET",
                 "/api/v1/screen/annotation",
                 None,
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -761,12 +761,12 @@ pub async fn screen_whiteboard(
             } else {
                 "/api/v1/screen/whiteboard/undo".to_string()
             };
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "POST",
                 &uri,
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -817,12 +817,12 @@ pub async fn screen_whiteboard(
             } else {
                 "/api/v1/screen/whiteboard/redo".to_string()
             };
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "POST",
                 &uri,
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -875,12 +875,12 @@ pub async fn screen_whiteboard(
             } else {
                 ("GET", "/api/v1/screen/whiteboard/export".to_string(), None)
             };
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 method,
                 &uri,
                 body.as_deref(),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -940,12 +940,12 @@ pub async fn screen_whiteboard(
                 "replace": replace
             });
             let bytes = serde_json::to_vec(&payload)?;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "POST",
                 "/api/v1/screen/whiteboard/import",
                 Some(&bytes),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -987,12 +987,12 @@ pub async fn screen_whiteboard(
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
             if read_only.is_none() && allow_clear.is_none() && max_items.is_none() {
-                let (code, resp) = tetherly_node::loopback_request(
+                let (code, resp) = crate::loopback_request(
                     port,
                     "GET",
                     "/api/v1/screen/whiteboard/policy",
                     None,
-                    tetherly_node::api_token_for(port).as_deref(),
+                    crate::api_token_for(port).as_deref(),
                 )
                 .await
                 .map_err(|e| {
@@ -1046,12 +1046,12 @@ pub async fn screen_whiteboard(
                     payload.insert("max_items".to_string(), serde_json::json!(mi));
                 }
                 let bytes = serde_json::to_vec(&payload)?;
-                let (code, resp) = tetherly_node::loopback_request(
+                let (code, resp) = crate::loopback_request(
                     port,
                     "PATCH",
                     "/api/v1/screen/whiteboard/policy",
                     Some(&bytes),
-                    tetherly_node::api_token_for(port).as_deref(),
+                    crate::api_token_for(port).as_deref(),
                 )
                 .await
                 .map_err(|e| {
@@ -1101,12 +1101,12 @@ pub async fn screen_whiteboard(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "POST",
                 "/api/v1/screen/whiteboard/clear",
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1131,12 +1131,12 @@ pub async fn screen_whiteboard(
             }
         }
         None => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "GET",
                 "/api/v1/screen/annotation",
                 None,
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1172,12 +1172,12 @@ pub async fn screen_roi(action: Option<ScreenRoiSubCmd>, json: bool, ui_port: u1
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "GET",
                 "/api/v1/screen/roi",
                 None,
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1218,12 +1218,12 @@ pub async fn screen_roi(action: Option<ScreenRoiSubCmd>, json: bool, ui_port: u1
                 "h": h,
                 "zoom_percent": zoom,
             });
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "PATCH",
                 "/api/v1/screen/roi",
                 Some(&serde_json::to_vec(&payload)?),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1253,12 +1253,12 @@ pub async fn screen_roi(action: Option<ScreenRoiSubCmd>, json: bool, ui_port: u1
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "DELETE",
                 "/api/v1/screen/roi",
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1292,12 +1292,12 @@ pub async fn screen_roi(action: Option<ScreenRoiSubCmd>, json: bool, ui_port: u1
             let payload = serde_json::json!({
                 "zoom_percent": percent,
             });
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "PATCH",
                 "/api/v1/screen/roi",
                 Some(&serde_json::to_vec(&payload)?),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1322,12 +1322,12 @@ pub async fn screen_roi(action: Option<ScreenRoiSubCmd>, json: bool, ui_port: u1
             }
         }
         None => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "GET",
                 "/api/v1/screen/roi",
                 None,
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1367,12 +1367,12 @@ pub async fn screen_color(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "GET",
                 "/api/v1/screen/color",
                 None,
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1407,12 +1407,12 @@ pub async fn screen_color(
                 "mode": mode,
                 "threshold": threshold,
             });
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "PATCH",
                 "/api/v1/screen/color",
                 Some(&serde_json::to_vec(&payload)?),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1442,12 +1442,12 @@ pub async fn screen_color(
         }) => {
             let port = if p != 45716 { p } else { ui_port };
             let is_json = j || json;
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 port,
                 "DELETE",
                 "/api/v1/screen/color",
                 Some(b"{}".as_slice()),
-                tetherly_node::api_token_for(port).as_deref(),
+                crate::api_token_for(port).as_deref(),
             )
             .await
             .map_err(|e| {
@@ -1472,12 +1472,12 @@ pub async fn screen_color(
             }
         }
         None => {
-            let (code, resp) = tetherly_node::loopback_request(
+            let (code, resp) = crate::loopback_request(
                 ui_port,
                 "GET",
                 "/api/v1/screen/color",
                 None,
-                tetherly_node::api_token_for(ui_port).as_deref(),
+                crate::api_token_for(ui_port).as_deref(),
             )
             .await
             .map_err(|e| {

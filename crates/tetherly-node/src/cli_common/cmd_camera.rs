@@ -157,12 +157,12 @@ pub async fn do_camera_status(ui_port: u16, peer: Option<&str>, json: bool) -> R
     if let Some(p) = peer {
         path = format!("/api/v1/camera?peer={}", super::util::url_encode(p));
     }
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         &path,
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -290,12 +290,12 @@ pub async fn do_camera_attach(
     if let Some(z) = zoom {
         req["zoom"] = serde_json::json!(z);
     }
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/camera/attach",
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -324,12 +324,12 @@ pub async fn do_camera_detach(ui_port: u16, reason: Option<String>, json: bool) 
     if let Some(r) = reason {
         req["reason"] = serde_json::json!(r);
     }
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "POST",
         "/api/v1/camera/detach",
         Some(&serde_json::to_vec(&req)?),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -373,12 +373,12 @@ pub async fn do_camera_policy(
                 json: j,
                 ui_port: p,
             } => {
-                let (code, body) = tetherly_node::loopback_request(
+                let (code, body) = crate::loopback_request(
                     p,
                     "GET",
                     "/api/v1/camera/policy",
                     None,
-                    tetherly_node::api_token_for(p).as_deref(),
+                    crate::api_token_for(p).as_deref(),
                 )
                 .await?;
                 if code != 200 {
@@ -469,12 +469,12 @@ pub async fn do_camera_policy(
     }
 
     if update_needed {
-        let (code, body) = tetherly_node::loopback_request(
+        let (code, body) = crate::loopback_request(
             ui_port,
             "PATCH",
             "/api/v1/camera/policy",
             Some(&serde_json::to_vec(&req)?),
-            tetherly_node::api_token_for(ui_port).as_deref(),
+            crate::api_token_for(ui_port).as_deref(),
         )
         .await?;
         if code != 200 {
@@ -487,12 +487,12 @@ pub async fn do_camera_policy(
         }
     }
 
-    let (code, body) = tetherly_node::loopback_request(
+    let (code, body) = crate::loopback_request(
         ui_port,
         "GET",
         "/api/v1/camera/policy",
         None,
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await?;
     if code != 200 {
@@ -583,7 +583,7 @@ pub fn print_camera_policy_value(body: &[u8]) -> Result<()> {
 }
 
 pub async fn do_camera_watch(ui_port: u16, json: bool) -> Result<()> {
-    let mut sse = tetherly_node::loopback_v1_events_connect(ui_port)
+    let mut sse = crate::loopback_v1_events_connect(ui_port)
         .await
         .map_err(|e| {
             anyhow::anyhow!("failed to connect to loopback events stream (is node running?): {e}")

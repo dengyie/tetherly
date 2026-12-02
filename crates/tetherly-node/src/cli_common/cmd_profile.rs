@@ -118,14 +118,12 @@ pub async fn handle_profile_list(
         format!("?{}", query_params.join("&"))
     };
     let path = format!("/api/v1/profiles{qs}");
-    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
             "failed to list profiles (HTTP {code}): {}",
@@ -170,14 +168,12 @@ pub async fn handle_profile_list(
 
 pub async fn handle_profile_get(peer: &str, json: bool, ui_port: u16) -> Result<()> {
     let path = format!("/api/v1/profiles/{peer}");
-    let (code, resp) = tetherly_node::loopback_get(ui_port, &path)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
+    let (code, resp) = crate::loopback_get(ui_port, &path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no running node reachable on 127.0.0.1:{ui_port} ({e}); \
              start one with `tetherly --data-dir <dir> run` first"
-            )
-        })?;
+        )
+    })?;
     if code != 200 {
         anyhow::bail!(
             "failed to get peer profile (HTTP {code}): {}",
@@ -239,12 +235,12 @@ pub async fn handle_profile_set(
         anyhow::bail!("nothing to update: pass --type, --group or --notes");
     }
     let bytes = serde_json::to_vec(&patch)?;
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "PATCH",
         &format!("/api/v1/profiles/{peer}"),
         Some(&bytes),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -282,7 +278,7 @@ pub async fn handle_profile_set(
 /// list only covers live/trusted/discovered/blocked rows, so malformed ids
 /// and truly unknown peers are indistinguishable here — both 404 upstream).
 async fn v1_device_tags(ui_port: u16, peer: &str) -> Result<Option<(String, Vec<String>)>> {
-    let (code, resp) = tetherly_node::loopback_get(ui_port, "/api/v1/devices")
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/devices")
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -337,7 +333,7 @@ async fn v1_patch_tags(
     tag: &str,
     add: bool,
 ) -> Result<(String, Vec<String>)> {
-    use tetherly_node::loopback_request;
+    use crate::loopback_request;
 
     let Some((device_id, current)) = v1_device_tags(ui_port, peer).await? else {
         anyhow::bail!("peer not found: {peer}");
@@ -368,7 +364,7 @@ async fn v1_patch_tags(
         "PATCH",
         &format!("/api/v1/devices/{device_id}"),
         Some(&bytes),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| anyhow::anyhow!("tag write failed on 127.0.0.1:{ui_port}: {e}"))?;
@@ -443,12 +439,12 @@ pub async fn handle_group_set(peer: &str, group: &str, json: bool, ui_port: u16)
     // group (three-state Patch: null clears, absent leaves).
     let payload = serde_json::json!({ "group": group });
     let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "PATCH",
         &format!("/api/v1/profiles/{peer}"),
         Some(&bytes),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -479,12 +475,12 @@ pub async fn handle_group_clear(peer: &str, json: bool, ui_port: u16) -> Result<
     // "leave untouched" state is never sent by the CLI.
     let payload = serde_json::json!({ "group": serde_json::Value::Null });
     let bytes = serde_json::to_vec(&payload)?;
-    let (code, resp) = tetherly_node::loopback_request(
+    let (code, resp) = crate::loopback_request(
         ui_port,
         "PATCH",
         &format!("/api/v1/profiles/{peer}"),
         Some(&bytes),
-        tetherly_node::api_token_for(ui_port).as_deref(),
+        crate::api_token_for(ui_port).as_deref(),
     )
     .await
     .map_err(|e| {
@@ -543,14 +539,13 @@ mod tag_v1_tests {
     #[tokio::test]
     async fn tag_add_remove_round_trip_v1_device_patch() {
         let (node, dir) = temp_node("roundtrip");
-        let (port, _token) =
-            tetherly_node::uihttp::bind_and_spawn_with_token(node.clone_handle(), 0)
-                .await
-                .unwrap();
-        tetherly_node::set_port_api_token(
+        let (port, _token) = crate::uihttp::bind_and_spawn_with_token(node.clone_handle(), 0)
+            .await
+            .unwrap();
+        crate::set_port_api_token(
             port,
             Some(
-                tetherly_node::apitoken::read(&dir)
+                crate::apitoken::read(&dir)
                     .expect("api.token minted")
                     .to_string(),
             ),
@@ -569,7 +564,7 @@ mod tag_v1_tests {
             .unwrap_err();
         assert!(err.to_string().contains("peer not found"), "{err}");
 
-        let (code, resp) = tetherly_node::loopback_get(port, "/api/v1/diagnostics")
+        let (code, resp) = crate::loopback_get(port, "/api/v1/diagnostics")
             .await
             .unwrap();
         assert_eq!(code, 200);
@@ -583,7 +578,7 @@ mod tag_v1_tests {
             "tag commands still hit legacy routes: {hits:?}"
         );
 
-        tetherly_node::set_port_api_token(port, None);
+        crate::set_port_api_token(port, None);
     }
 
     /// §150: happy path — tags round-trip against a trusted peer seeded
@@ -627,14 +622,13 @@ mod tag_v1_tests {
             ..NodeConfig::default()
         })
         .unwrap();
-        let (port, _token) =
-            tetherly_node::uihttp::bind_and_spawn_with_token(node.clone_handle(), 0)
-                .await
-                .unwrap();
-        tetherly_node::set_port_api_token(
+        let (port, _token) = crate::uihttp::bind_and_spawn_with_token(node.clone_handle(), 0)
+            .await
+            .unwrap();
+        crate::set_port_api_token(
             port,
             Some(
-                tetherly_node::apitoken::read(&dir)
+                crate::apitoken::read(&dir)
                     .expect("api.token minted")
                     .to_string(),
             ),
@@ -662,6 +656,6 @@ mod tag_v1_tests {
             .unwrap();
         assert_eq!(tags, vec!["proj".to_string()]);
 
-        tetherly_node::set_port_api_token(port, None);
+        crate::set_port_api_token(port, None);
     }
 }
