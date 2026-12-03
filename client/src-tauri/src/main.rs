@@ -239,7 +239,7 @@ fn run() {
                     let _ = w.hide();
                 }
                 #[cfg(target_os = "macos")]
-                let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
             let handle: AppHandle = app.handle().clone();
             let port = handle.state::<Daemon>().port;
