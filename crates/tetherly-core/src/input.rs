@@ -978,6 +978,15 @@ impl InputServer {
         });
     }
 
+    /// Mirror an absolute remote pointer position (e.g. from an embedded
+    /// remote-desktop canvas) into `rem_x`/`rem_y` so subsequent
+    /// `refresh_remote_session()` calls re-enter at the real cursor position
+    /// instead of snapping back to screen center.
+    pub fn set_remote_position(&mut self, x: i32, y: i32) {
+        self.rem_x = x.clamp(0, SCREEN_UNITS);
+        self.rem_y = y.clamp(0, SCREEN_UNITS);
+    }
+
     /// Re-assert the remote session after a policy change that alters how
     /// key events are interpreted (e.g. keymap profile switch). The client
     /// flushes every held key/button on `Leave` (`release_all_inputs`), then
@@ -3322,5 +3331,25 @@ mod tests {
         assert_eq!(left_ups, 0, "BTN_LEFT must stay down until probe completes");
         assert_eq!(cli.sink().buttons, BTN_LEFT);
         assert!(cli.sink().keys_down.is_empty());
+    }
+
+    #[test]
+    fn refresh_remote_session_preserves_set_remote_position() {
+        let mut srv = InputServer::new(1920, 1080);
+        srv.force_remote_center();
+        let initial = srv.drain();
+        assert_eq!(initial.len(), 2);
+
+        srv.set_remote_position(7500, 7500);
+        srv.refresh_remote_session();
+        let refreshed: Vec<InputKind> = srv.drain().into_iter().map(|ev| ev.kind).collect();
+        assert_eq!(
+            refreshed,
+            vec![
+                InputKind::Leave,
+                InputKind::Enter,
+                InputKind::Move { x: 7500, y: 7500 },
+            ]
+        );
     }
 }

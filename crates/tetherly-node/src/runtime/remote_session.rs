@@ -410,13 +410,12 @@ impl Node {
             for item in events {
                 match *item {
                     tetherly_api::RemoteInputItem::Move { x, y } => {
+                        let cx = x.clamp(0, tetherly_core::SCREEN_UNITS);
+                        let cy = y.clamp(0, tetherly_core::SCREEN_UNITS);
+                        engine.set_remote_position(cx, cy);
                         let seq = engine.next_seq();
                         engine.note_seq(seq);
-                        out.push(tetherly_core::InputEvent::move_to(
-                            seq,
-                            x.clamp(0, tetherly_core::SCREEN_UNITS),
-                            y.clamp(0, tetherly_core::SCREEN_UNITS),
-                        ));
+                        out.push(tetherly_core::InputEvent::move_to(seq, cx, cy));
                     }
                     tetherly_api::RemoteInputItem::Button { mask, down } => {
                         let seq = engine.next_seq();
