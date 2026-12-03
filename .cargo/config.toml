@@ -1,0 +1,8 @@
+# Statically link MSVC CRT on Windows MSVC targets so standalone binaries run
+# on clean Windows 10 VMs without VC++ Redistributable (avoids 0xC0000135 for
+# VCRUNTIME140_1.dll imported by OpenH264 C++ EH).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

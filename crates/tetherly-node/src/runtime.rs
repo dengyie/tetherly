@@ -564,6 +564,11 @@ struct Shared {
     /// Outbound screen codec selector when the operator opted into H.264
     /// (ADR-079); `None` keeps the zstd-only default path.
     screen_encode_codec: Option<Arc<crate::screen::NegotiatedCodec>>,
+    /// Deferred full-frame fallback codec used when `ScaledSource` feeds raw
+    /// pixel frames through the pixel-domain stages (`tile`, `motion`,
+    /// `delta`, `squelch`, `ROI`, `ColorMode`). `None` when a custom
+    /// `screen_source` was injected in tests.
+    screen_full_frame_codec: std::sync::RwLock<Option<Arc<dyn ScreenCodec>>>,
     /// Whether the selector's bitrate follows the ADR-078 profile.
     screen_bitrate_auto: bool,
     /// One-shot per stream: the first streamed frame picks the tier.

@@ -62,8 +62,8 @@ pub use runtime::{
 };
 pub use screen::{
     screen_bitrate_from_profile, screen_fps_from_profile, screen_profile_from_profile,
-    screen_scale_from_profile, AdbSource, EncodedSource, H264Codec, NegotiatedCodec, SystemSink,
-    SystemSource, ZstdCodec,
+    screen_scale_from_profile, AdbSource, EncodedSource, H264Codec, NegotiatedCodec, ScaledSource,
+    SystemSink, SystemSource, ZstdCodec,
 };
 pub use telemetry::{ChannelTrafficDto, ProtocolMessagesDto, TrafficReport, TrafficTelemetry};
 pub use tetherly_core::{

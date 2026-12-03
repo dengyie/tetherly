@@ -187,8 +187,64 @@ jobs:
           ref: ${{ needs.prepare.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: enable static CRT on Windows MSVC
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "${GITHUB_ENV}"
       - name: build release binaries
         run: cargo build --release --locked -p tetherly-node -p tetherly-cli
+      - name: refuse dynamic vcruntime imports on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import struct, sys
+
+          BANNED = {b"vcruntime140.dll", b"vcruntime140_1.dll", b"msvcp140.dll"}
+
+          def pe_imports(path):
+              data = open(path, "rb").read()
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              assert data[pe_off:pe_off+4] == b"PE\0\0"
+              num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+              opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+              opt_off = pe_off + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              dd_off = opt_off + (112 if magic == 0x20B else 96)
+              imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 8)
+              sec_off = opt_off + opt_size
+              sections = []
+              for i in range(num_sec):
+                  s = sec_off + i * 40
+                  vsize, vaddr, rsize, roff = struct.unpack_from("<IIII", data, s + 8)
+                  sections.append((vaddr, max(vsize, rsize), roff))
+              def rva_to_off(rva):
+                  for va, span, ra in sections:
+                      if va <= rva < va + span:
+                          return ra + (rva - va)
+                  return None
+              dlls = []
+              if imp_rva == 0:
+                  return dlls
+              off = rva_to_off(imp_rva)
+              while off is not None:
+                  ilts, ts, fwd, name_rva, iat = struct.unpack_from("<IIIII", data, off)
+                  if name_rva == 0 and iat == 0:
+                      break
+                  noff = rva_to_off(name_rva)
+                  end = data.find(b"\0", noff)
+                  dlls.append(data[noff:end].lower())
+                  off += 20
+              return dlls
+
+          for exe in ["target/release/tetherly.exe", "target/release/tetherly-cli.exe"]:
+              dlls = pe_imports(exe)
+              bad = sorted(d.decode() for d in dlls if d in BANNED)
+              print(f"{exe}: {len(dlls)} DLL imports (banned={bad})")
+              if bad:
+                  print(f"ERROR: {exe} dynamically imports MSVC runtime DLLs: {bad}", file=sys.stderr)
+                  sys.exit(1)
+          PY
       - name: verify binary architecture
         shell: bash
         run: |

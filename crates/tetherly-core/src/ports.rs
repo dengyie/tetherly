@@ -375,6 +375,9 @@ pub trait ScreenCodec: Send + Sync {
 /// Present one screen frame. In-memory fake for CI; the OS path is Manual.
 pub trait ScreenSink: Send + Sync {
     fn present(&self, frame: &crate::screen::ScreenFrame) -> Result<(), CoreError>;
+
+    /// Release any viewer window/subprocess resources held between sessions.
+    fn close(&self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

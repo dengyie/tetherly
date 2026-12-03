@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 pub struct ScreenSender {
     pub(super) next_seq: u64,
     pub(super) state: ScreenState,
+    pub(super) peer_connected: bool,
     pub(super) stats: ScreenStats,
     pub(super) pending: VecDeque<ScreenFrame>,
     /// Track (seq, sent_time_us) of frames in-flight (max SCREEN_IN_FLIGHT_MAX).
@@ -137,6 +138,7 @@ impl ScreenSender {
         Self {
             next_seq: 1,
             state: ScreenState::Idle,
+            peer_connected: false,
             stats,
             pending: VecDeque::new(),
             in_flight_records: VecDeque::new(),
@@ -759,15 +761,20 @@ impl ScreenSender {
 
     /// A trusted peer reached the channel. Idempotent while already past Idle.
     pub fn on_peer_connected(&mut self) {
+        self.peer_connected = true;
         if self.state == ScreenState::Idle {
             self.state = ScreenState::Requested;
         }
     }
 
-    /// Local consent. The ONLY transition into `Allowed`. A peer can never
-    /// drive this.
+    /// Local consent (supports pre-consent from `Idle` as well as consenting
+    /// an active `Requested` visitor). The ONLY transition into `Allowed`; a
+    /// peer can never drive this.
     pub fn allow(&mut self) {
-        if matches!(self.state, ScreenState::Requested | ScreenState::Allowed) {
+        if matches!(
+            self.state,
+            ScreenState::Idle | ScreenState::Requested | ScreenState::Allowed
+        ) {
             self.state = ScreenState::Allowed;
         }
     }
@@ -775,7 +782,8 @@ impl ScreenSender {
     pub fn revoke(&mut self) {
         self.state = match self.state {
             ScreenState::Idle => ScreenState::Idle,
-            _ => ScreenState::Requested,
+            _ if self.peer_connected => ScreenState::Requested,
+            _ => ScreenState::Idle,
         };
         self.pending.clear();
         self.in_flight_records.clear();
@@ -1587,6 +1595,7 @@ impl ScreenSender {
     /// Peer gone: back to Idle, sequence reset so a reconnect starts clean and
     /// cannot replay.
     pub fn on_peer_gone(&mut self) {
+        self.peer_connected = false;
         self.state = ScreenState::Idle;
         self.next_seq = 1;
         self.pending.clear();

@@ -2965,6 +2965,7 @@ impl Node {
                     node.shared.clock.unix_us(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                node.shared.screen_sink.close();
                 node.reset_screen_frame_buffers();
                 node.emit(UiEvent::screen_state_changed("idle", false, None));
             }
@@ -4669,6 +4670,26 @@ impl Node {
             }
         };
 
+        if is_tile || is_tile_cache || is_tile_batch || is_motion {
+            if let Some(sel) = &shared.screen_encode_codec {
+                sel.force_idr();
+            }
+        }
+        let mut frame = frame;
+        let full_frame_codec = shared.screen_full_frame_codec.read().unwrap().clone();
+        if !frame.compressed() {
+            if let Some(codec) = full_frame_codec {
+                let encoded = codec.compress_frame(&frame.bytes, frame.rect.w, frame.rect.h)?;
+                if encoded.len() < frame.bytes.len() {
+                    frame = ScreenFrame {
+                        codec_tag: codec.wire_tag(),
+                        bytes: encoded,
+                        ..frame
+                    };
+                }
+            }
+        }
+
         let effective_dirty = is_dirty
             || is_pir_active
             || is_ltr_recovery
@@ -4679,7 +4700,11 @@ impl Node {
             || is_tile_batch;
         let pushed = engine.push_with_damage_time(frame, effective_dirty, dirty_ratio, now_us);
         if pushed.is_none() {
-            // Suppressed by adaptive squelch due to static screen
+            // Suppressed by adaptive squelch due to static screen; reset H.264
+            // encoder reference if we compressed a frame that got dropped.
+            if let Some(sel) = &shared.screen_encode_codec {
+                sel.force_idr();
+            }
             engine.consume_pacing(now_us);
             return Ok(None);
         }
@@ -4944,6 +4969,11 @@ impl Node {
         self.shared
             .screen_peer_watermark_enforced
             .store(enforced, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn set_screen_full_frame_codec_for_test(&self, codec: Option<Arc<dyn ScreenCodec>>) {
+        *self.shared.screen_full_frame_codec.write().unwrap() = codec;
     }
 
     pub fn screen_state(&self) -> ScreenState {

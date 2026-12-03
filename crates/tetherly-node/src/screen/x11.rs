@@ -486,6 +486,13 @@ pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
         .blit(frame)
 }
 
+/// Destroy the X11 viewer window if currently open.
+pub fn close() {
+    if let Ok(mut guard) = sink_slot().lock() {
+        *guard = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

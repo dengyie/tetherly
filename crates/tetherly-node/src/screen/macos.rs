@@ -269,6 +269,34 @@ pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Close the AppKit viewer subprocess (`tetherly-viewer`), if running, by
+/// closing its stdin (which causes its reader loop to reach EOF and exit) and
+/// reaping/killing on a short background thread so the daemon stays non-blocking.
+pub fn close() {
+    let viewer = {
+        let mut guard = VIEWER.lock().expect("viewer");
+        guard.take()
+    };
+    let Some(mut viewer) = viewer else {
+        return;
+    };
+    // Drop stdin so `tetherly-viewer` observes EOF and tears down cleanly.
+    drop(viewer.child.stdin.take());
+    std::thread::Builder::new()
+        .name("tetherly-viewer-close".into())
+        .spawn(move || {
+            for _ in 0..25 {
+                match viewer.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+            let _ = viewer.child.kill();
+            let _ = viewer.child.wait();
+        })
+        .ok();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -147,6 +147,39 @@ fn leaving_the_channel_resets_the_sequence() {
 }
 
 #[test]
+fn pre_allow_from_idle_accepts_first_peer_start() {
+    let mut s = ScreenSender::new();
+    assert_eq!(s.state(), ScreenState::Idle);
+    s.allow();
+    assert_eq!(s.state(), ScreenState::Allowed);
+    // Still not streaming until a peer connects and sends Start.
+    assert!(s.push(raw_frame(1)).is_none());
+
+    s.on_peer_connected();
+    assert_eq!(s.state(), ScreenState::Allowed);
+    assert_eq!(s.on_control(ControlMsg::Start).unwrap(), None);
+    assert_eq!(s.state(), ScreenState::Streaming);
+    assert_eq!(s.stats().refused, 0);
+    assert_eq!(s.push(raw_frame(1)), Some(1));
+}
+
+#[test]
+fn revoke_pre_allow_without_peer_returns_to_idle() {
+    let mut s = ScreenSender::new();
+    s.allow();
+    assert_eq!(s.state(), ScreenState::Allowed);
+    s.revoke();
+    assert_eq!(s.state(), ScreenState::Idle);
+
+    // With a connected peer, revoke still lands on Requested.
+    s.on_peer_connected();
+    s.allow();
+    assert_eq!(s.state(), ScreenState::Allowed);
+    s.revoke();
+    assert_eq!(s.state(), ScreenState::Requested);
+}
+
+#[test]
 fn receiver_drops_stale_and_counts_the_drop() {
     let mut r = ScreenReceiver::new();
     assert_eq!(r.apply(&raw_frame(1)).unwrap(), Some(1));

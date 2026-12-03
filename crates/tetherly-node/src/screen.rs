@@ -811,16 +811,18 @@ impl ScreenCodecPort for NegotiatedCodec {
 // EncodedSource — encoder as a swappable ScreenSource port
 // ---------------------------------------------------------------------------
 
-/// Wraps a raw capture source so every frame body is losslessly compressed
-/// before it reaches the wire. A frame whose compressed body is not smaller
-/// is emitted raw, so a pathological codec can never inflate the transport.
-pub struct EncodedSource<S> {
+/// Downscale-only source decorator (production path): grabs raw frames,
+/// applies dynamic resolution scaling (`scale_pct < 100`), and leaves them
+/// uncompressed so the pump's pixel-domain pipelines (Damage/Squelch, Motion,
+/// Tile-Grid/Cache, Delta, ROI, ColorMode, LTR, PIR, SVC-T) execute before
+/// full-frame fallback compression runs.
+pub struct ScaledSource<S> {
     inner: S,
     codec: Arc<dyn ScreenCodecPort>,
     scale_pct: std::sync::atomic::AtomicU32,
 }
 
-impl<S> EncodedSource<S> {
+impl<S> ScaledSource<S> {
     pub fn new(inner: S, codec: Arc<dyn ScreenCodecPort>) -> Self {
         Self {
             inner,
@@ -834,7 +836,7 @@ impl<S> EncodedSource<S> {
     }
 }
 
-impl<S: ScreenSource> ScreenSource for EncodedSource<S> {
+impl<S: ScreenSource> ScreenSource for ScaledSource<S> {
     fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
         let Some(frame) = self.inner.grab()? else {
             return Ok(None);
@@ -845,17 +847,7 @@ impl<S: ScreenSource> ScreenSource for EncodedSource<S> {
         } else {
             frame
         };
-        let encoded = self
-            .codec
-            .compress_frame(&frame.bytes, frame.rect.w, frame.rect.h)?;
-        if encoded.len() >= frame.bytes.len() {
-            return Ok(Some(frame));
-        }
-        Ok(Some(ScreenFrame {
-            codec_tag: self.codec.wire_tag(),
-            bytes: encoded,
-            ..frame
-        }))
+        Ok(Some(frame))
     }
 
     fn interrupt(&self) {
@@ -929,6 +921,105 @@ impl<S: ScreenSource> ScreenSource for EncodedSource<S> {
     }
 }
 
+/// Wraps a raw capture source so every frame body is losslessly compressed
+/// before it reaches the wire. A frame whose compressed body is not smaller
+/// is emitted raw, so a pathological codec can never inflate the transport.
+pub struct EncodedSource<S> {
+    scaled: ScaledSource<S>,
+}
+
+impl<S> EncodedSource<S> {
+    pub fn new(inner: S, codec: Arc<dyn ScreenCodecPort>) -> Self {
+        Self {
+            scaled: ScaledSource::new(inner, codec),
+        }
+    }
+
+    pub fn codec(&self) -> &Arc<dyn ScreenCodecPort> {
+        self.scaled.codec()
+    }
+}
+
+impl<S: ScreenSource> ScreenSource for EncodedSource<S> {
+    fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
+        let Some(frame) = self.scaled.grab()? else {
+            return Ok(None);
+        };
+        let encoded =
+            self.scaled
+                .codec()
+                .compress_frame(&frame.bytes, frame.rect.w, frame.rect.h)?;
+        if encoded.len() >= frame.bytes.len() {
+            return Ok(Some(frame));
+        }
+        Ok(Some(ScreenFrame {
+            codec_tag: self.scaled.codec().wire_tag(),
+            bytes: encoded,
+            ..frame
+        }))
+    }
+
+    fn interrupt(&self) {
+        self.scaled.interrupt();
+    }
+
+    fn force_idr(&self) {
+        self.scaled.force_idr();
+    }
+
+    fn set_bitrate_bps(&self, bps: u32) {
+        self.scaled.set_bitrate_bps(bps);
+    }
+
+    fn set_fps(&self, fps: u32) {
+        self.scaled.set_fps(fps);
+    }
+
+    fn fps(&self) -> u32 {
+        self.scaled.fps()
+    }
+
+    fn set_scale_pct(&self, scale_pct: u32) {
+        self.scaled.set_scale_pct(scale_pct);
+    }
+
+    fn scale_pct(&self) -> u32 {
+        self.scaled.scale_pct()
+    }
+
+    fn set_content_profile(&self, profile: tetherly_core::ScreenContentProfile) {
+        self.scaled.set_content_profile(profile);
+    }
+
+    fn content_profile(&self) -> tetherly_core::ScreenContentProfile {
+        self.scaled.content_profile()
+    }
+
+    fn set_qp_range(&self, min_qp: u8, max_qp: u8) {
+        self.scaled.set_qp_range(min_qp, max_qp);
+    }
+
+    fn qp_range(&self) -> (u8, u8) {
+        self.scaled.qp_range()
+    }
+
+    fn displays(&self) -> Vec<tetherly_core::screen::ScreenDisplayInfo> {
+        self.scaled.displays()
+    }
+
+    fn set_displays(&self, displays: Vec<tetherly_core::screen::ScreenDisplayInfo>) {
+        self.scaled.set_displays(displays);
+    }
+
+    fn active_display_id(&self) -> u8 {
+        self.scaled.active_display_id()
+    }
+
+    fn switch_display(&self, display_id: u8) -> Result<(), CoreError> {
+        self.scaled.switch_display(display_id)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DxgiSource — real DXGI Desktop Duplication (Windows-only)
 // ---------------------------------------------------------------------------
@@ -959,8 +1050,9 @@ mod dxgi {
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
         PostMessageW, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, CS_HREDRAW,
-        CS_VREDRAW, CW_USEDEFAULT, MSG, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
-        WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WNDCLASS_STYLES, WS_OVERLAPPEDWINDOW,
+        CS_VREDRAW, CW_USEDEFAULT, MSG, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+        WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
+        WNDCLASS_STYLES, WS_OVERLAPPEDWINDOW,
     };
 
     // -- DXGI capture -----------------------------------------------------------
@@ -1211,6 +1303,8 @@ mod dxgi {
     /// `SetWindowPos` against a window whose thread has no pump silently
     /// fails, so the pump thread does it itself on `WM_APP_RESIZE`.
     const WM_APP_RESIZE: u32 = WM_APP;
+    const WM_APP_HIDE: u32 = WM_APP + 1;
+    const WM_APP_SHOW: u32 = WM_APP + 2;
 
     fn window_start() {
         // The window lives on a dedicated thread with a message pump. The
@@ -1335,6 +1429,14 @@ mod dxgi {
                 );
                 LRESULT(0)
             }
+            WM_APP_HIDE => {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                LRESULT(0)
+            }
+            WM_APP_SHOW => {
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                LRESULT(0)
+            }
             WM_CLOSE | WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -1433,12 +1535,14 @@ mod dxgi {
             // posted to the window's own pump thread.
             if let Some(&hwnd_raw) = PRESENT_HWND.get() {
                 unsafe {
+                    let hwnd_msg = Some(HWND(hwnd_raw as *mut std::ffi::c_void));
                     let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
+                        hwnd_msg,
                         WM_APP_RESIZE,
                         WPARAM(w as usize),
                         LPARAM(h as isize),
                     );
+                    let _ = PostMessageW(hwnd_msg, WM_APP_SHOW, WPARAM(0), LPARAM(0));
                 }
             }
 
@@ -1494,6 +1598,29 @@ mod dxgi {
         }
 
         Ok(())
+    }
+
+    pub fn close() {
+        if let Some(cell) = PRESENT_DATA.get() {
+            if let Ok(mut guard) = cell.lock() {
+                if let Some(old) = guard.take() {
+                    unsafe {
+                        let _ = DeleteDC(old.dc);
+                        let _ = DeleteObject(old.dib.into());
+                    }
+                }
+            }
+        }
+        if let Some(&hwnd_raw) = PRESENT_HWND.get() {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
+                    WM_APP_HIDE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 }
 
@@ -2042,6 +2169,21 @@ impl ScreenSink for SystemSink {
                 .into(),
         ))
     }
+
+    #[cfg(windows)]
+    fn close(&self) {
+        dxgi::close();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn close(&self) {
+        macos::close();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn close(&self) {
+        x11::close();
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -2056,6 +2198,17 @@ mod present_smoke {
         SystemSink::present(&SystemSink, &f).expect("first present");
         let f2 = ScreenFrame::raw(2, rect, PixelFormat::Bgra8, vec![9u8; 64 * 64 * 4]).unwrap();
         SystemSink::present(&SystemSink, &f2).expect("second present");
+    }
+
+    #[test]
+    fn present_close_and_reopen() {
+        let rect = ScreenRect::new(0, 0, 64, 64).unwrap();
+        let f = ScreenFrame::raw(1, rect, PixelFormat::Bgra8, vec![7u8; 64 * 64 * 4]).unwrap();
+        SystemSink::present(&SystemSink, &f).expect("initial present");
+        SystemSink::close(&SystemSink);
+        let f2 = ScreenFrame::raw(2, rect, PixelFormat::Bgra8, vec![11u8; 64 * 64 * 4]).unwrap();
+        SystemSink::present(&SystemSink, &f2).expect("reopen present after close");
+        SystemSink::close(&SystemSink);
     }
 }
 
@@ -2408,5 +2561,26 @@ mod h264_tests {
             .decompress(&compressed, raw.len())
             .expect("decompress");
         assert_eq!(decoded.len(), raw.len());
+    }
+
+    #[test]
+    fn scaled_source_returns_uncompressed_and_downscales_when_configured() {
+        use tetherly_core::MemoryScreenSource;
+
+        let mem = MemoryScreenSource::new(128, 64).expect("memory source");
+        let codec: Arc<dyn ScreenCodecPort> = Arc::new(ZstdCodec::default());
+        let src = ScaledSource::new(mem, codec);
+
+        // 100% scale: returned raw uncompressed BGRA
+        let f1 = src.grab().unwrap().expect("frame 1");
+        assert!(!f1.compressed());
+        assert_eq!((f1.rect.w, f1.rect.h), (128, 64));
+
+        // 50% scale: downscaled yet still raw uncompressed BGRA
+        src.set_scale_pct(50);
+        let f2 = src.grab().unwrap().expect("frame 2");
+        assert!(!f2.compressed());
+        assert_eq!((f2.rect.w, f2.rect.h), (64, 32));
+        assert_eq!(f2.bytes.len(), 64 * 32 * 4);
     }
 }

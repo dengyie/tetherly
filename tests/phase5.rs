@@ -1602,3 +1602,247 @@ async fn m6_6_remote_session_keymap_end_to_end() {
     drop(_ga);
     drop(_gb);
 }
+
+struct CountingSink {
+    inner: tetherly_core::MemoryScreenSink,
+    close_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tetherly_core::ScreenSink for CountingSink {
+    fn present(&self, frame: &tetherly_core::ScreenFrame) -> Result<(), tetherly_core::CoreError> {
+        self.inner.present(frame)
+    }
+
+    fn close(&self) {
+        self.close_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct QueuedScreenSource {
+    frames: std::sync::Mutex<std::collections::VecDeque<tetherly_core::ScreenFrame>>,
+}
+
+impl tetherly_core::ScreenSource for QueuedScreenSource {
+    fn grab(&self) -> Result<Option<tetherly_core::ScreenFrame>, tetherly_core::CoreError> {
+        Ok(self.frames.lock().unwrap().pop_front())
+    }
+}
+
+// --------------------------------------------------------------------------
+// Phase 3 Fix 1 + Fix 2 — Pre-allow from Idle + screen/stop closes sink & 45720 channel
+// --------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_allow_from_idle_and_stop_closes_sink_and_channel() {
+    let (da, ga) = temp_dir("pre-allow-host");
+    let (db, gb) = temp_dir("pre-allow-visitor");
+    let close_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink_mem = tetherly_core::MemoryScreenSink::new();
+    let counting_sink = Arc::new(CountingSink {
+        inner: sink_mem.clone(),
+        close_calls: Arc::clone(&close_calls),
+    });
+
+    let host = Node::start(cfg(da, "host", Some(mem_source()))).unwrap();
+    let mut visitor_cfg = cfg(db, "visitor", None);
+    visitor_cfg.screen_sink = Some(counting_sink);
+    let visitor = Node::start(visitor_cfg).unwrap();
+    host.spawn_listeners().await.unwrap();
+    visitor.spawn_listeners().await.unwrap();
+
+    let pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+    host.set_pin(pin);
+    visitor.set_pin(pin);
+    host.dial(visitor.control_addr()).await.unwrap();
+    wait_live(&host, Duration::from_secs(25)).await;
+    wait_live(&visitor, Duration::from_secs(25)).await;
+    wait_screen_port(
+        &visitor,
+        host.identity().device_id(),
+        Duration::from_secs(3),
+    )
+    .await;
+
+    // Pre-allow while Idle (no 45720 channel opened yet): must transition to Allowed.
+    let allow_rep = host.screen_allow_reported();
+    assert_eq!(allow_rep.state, "allowed");
+    assert!(allow_rep.allowed);
+
+    // Visitor's first screen_start_reported must stream immediately without refusal.
+    let host_id = host.identity().device_id().to_string();
+    visitor
+        .screen_start_reported(Some(&host_id))
+        .await
+        .expect("first start must succeed with pre-allow");
+
+    let start = std::time::Instant::now();
+    while host.screen_state() != ScreenState::Streaming {
+        if start.elapsed() > Duration::from_secs(3) {
+            panic!(
+                "host did not reach Streaming, state={:?}",
+                host.screen_state()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(host.screen_stats().refused, 0);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    host.screen_send_frame().await.unwrap();
+    let start = std::time::Instant::now();
+    while sink_mem.last().is_none() {
+        if start.elapsed() > Duration::from_secs(3) {
+            panic!("visitor never presented frame after pre-allow");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // screen_stop_reported must close viewer sink AND tear down 45720 channel to Idle.
+    let stop_rep = visitor
+        .screen_stop_reported()
+        .await
+        .expect("screen_stop_reported");
+    assert_eq!(stop_rep.state, "idle");
+    assert!(
+        !visitor.screen_channel_open().await,
+        "visitor screen channel must close on screen_stop_reported"
+    );
+    assert!(
+        close_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "viewer ScreenSink::close() must be invoked on screen_stop_reported"
+    );
+
+    let start = std::time::Instant::now();
+    while host.screen_state() != ScreenState::Idle {
+        if start.elapsed() > Duration::from_secs(3) {
+            panic!(
+                "host did not return to Idle after visitor screen_stop_reported, state={:?}",
+                host.screen_state()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    host.shutdown();
+    visitor.shutdown();
+    drop(ga);
+    drop(gb);
+}
+
+// --------------------------------------------------------------------------
+// Phase 3 Fix 3 — ScaledSource + deferred full-frame codec unblocks tile grid
+// --------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread")]
+async fn production_scaled_source_enables_tile_grid_and_zstd_fallback() {
+    let (da, ga) = temp_dir("scaled-tile-host");
+    let (db, gb) = temp_dir("scaled-tile-visitor");
+
+    let rect = tetherly_core::ScreenRect::new(0, 0, 128, 128).unwrap();
+    let f1_bytes = vec![0x10u8; 128 * 128 * 4];
+    let mut f2_bytes = f1_bytes.clone();
+    // Dirty only top-left 64x64 quadrant (1 of 4 64x64 tiles).
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let idx = (y * 128 + x) * 4;
+            f2_bytes[idx..idx + 4].copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+        }
+    }
+    let f1 = tetherly_core::ScreenFrame::raw(0, rect, tetherly_core::PixelFormat::Bgra8, f1_bytes)
+        .unwrap();
+    let f2 = tetherly_core::ScreenFrame::raw(
+        0,
+        rect,
+        tetherly_core::PixelFormat::Bgra8,
+        f2_bytes.clone(),
+    )
+    .unwrap();
+
+    let queued = QueuedScreenSource {
+        frames: std::sync::Mutex::new(std::collections::VecDeque::from([f1, f2])),
+    };
+    let zstd_codec: Arc<dyn tetherly_core::ScreenCodec> =
+        Arc::new(tetherly_node::ZstdCodec::default());
+    let scaled_source: Arc<dyn tetherly_core::ScreenSource> = Arc::new(
+        tetherly_node::ScaledSource::new(queued, Arc::clone(&zstd_codec)),
+    );
+
+    let host = Node::start(cfg(da, "host", Some(scaled_source))).unwrap();
+    host.set_screen_full_frame_codec_for_test(Some(zstd_codec));
+    let sink_mem = tetherly_core::MemoryScreenSink::new();
+    let mut visitor_cfg = cfg(db, "visitor", None);
+    visitor_cfg.screen_sink = Some(Arc::new(sink_mem.clone()));
+    let visitor = Node::start(visitor_cfg).unwrap();
+    host.spawn_listeners().await.unwrap();
+    visitor.spawn_listeners().await.unwrap();
+
+    let pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+    host.set_pin(pin);
+    visitor.set_pin(pin);
+    host.dial(visitor.control_addr()).await.unwrap();
+    wait_live(&host, Duration::from_secs(25)).await;
+    wait_live(&visitor, Duration::from_secs(25)).await;
+    wait_screen_port(
+        &visitor,
+        host.identity().device_id(),
+        Duration::from_secs(3),
+    )
+    .await;
+
+    host.screen_allow();
+    let host_id = host.identity().device_id().to_string();
+    visitor.screen_start_reported(Some(&host_id)).await.unwrap();
+    let start = std::time::Instant::now();
+    while host.screen_state() != ScreenState::Streaming {
+        if start.elapsed() > Duration::from_secs(3) {
+            panic!("host did not start streaming");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    host.screen_set_tile_mode(true, 64).await.unwrap();
+
+    // Frame 1: full-frame fallback (zstd) establishes initial canvas
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(host.screen_send_frame().await.unwrap());
+    let start = std::time::Instant::now();
+    while visitor.screen_rx_stats().received < 1 {
+        if start.elapsed() > Duration::from_secs(3) {
+            panic!("visitor never received frame 1");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Frame 2: only 1 of 4 tiles dirty → emitted via Tile-Grid pipeline
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(host.screen_send_frame().await.unwrap());
+    let start = std::time::Instant::now();
+    while sink_mem.count() < 2 {
+        if start.elapsed() > Duration::from_secs(3) {
+            panic!(
+                "visitor never presented frame 2 (received={}, sink_count={})",
+                visitor.screen_rx_stats().received,
+                sink_mem.count()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let tile_rep = host.screen_tile_report();
+    assert!(tile_rep.enabled);
+    assert!(
+        tile_rep.grid_frames_sent >= 1,
+        "expected tile grid frame, got {tile_rep:?}"
+    );
+    assert_eq!(tile_rep.dirty_tiles_sent, 1);
+    assert_eq!(tile_rep.skipped_tiles_count, 3);
+    assert!(tile_rep.saved_bandwidth_bytes > 0);
+
+    let last = sink_mem.last().expect("visitor last frame");
+    assert_eq!(last.rect, rect);
+    assert_eq!(last.bytes, f2_bytes);
+
+    let _ = visitor.screen_stop_reported().await;
+    host.shutdown();
+    visitor.shutdown();
+    drop(ga);
+    drop(gb);
+}

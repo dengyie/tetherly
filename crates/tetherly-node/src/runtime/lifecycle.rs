@@ -109,19 +109,29 @@ impl Node {
                 sel.set_qp_range(screen_qp_min, screen_qp_max);
             }
         }
-        let screen_source: Arc<dyn ScreenSource> = cfg.screen_source.clone().unwrap_or_else(|| {
-            // Production: real capture → negotiated codec (zstd, or H.264
-            // when opted in and the peer advertised it) → wire. Tests inject
-            // their own source.
-            let codec: Arc<dyn ScreenCodec> = match &screen_encode_codec {
-                Some(sel) => sel.clone(),
-                None => Arc::new(crate::screen::ZstdCodec::default()),
-            };
-            Arc::new(crate::screen::EncodedSource::new(
-                crate::screen::SystemSource::new(),
-                codec,
-            ))
-        });
+        let (screen_source, screen_full_frame_codec): (
+            Arc<dyn ScreenSource>,
+            Option<Arc<dyn ScreenCodec>>,
+        ) = match cfg.screen_source.clone() {
+            Some(src) => (src, None),
+            None => {
+                // Production: real capture → downscale-only `ScaledSource` →
+                // pixel-domain stages (damage/squelch, tile, motion, delta,
+                // ROI, color) → deferred full-frame `screen_full_frame_codec`
+                // fallback when no delta/tile/motion stage encoded the frame.
+                let codec: Arc<dyn ScreenCodec> = match &screen_encode_codec {
+                    Some(sel) => sel.clone(),
+                    None => Arc::new(crate::screen::ZstdCodec::default()),
+                };
+                (
+                    Arc::new(crate::screen::ScaledSource::new(
+                        crate::screen::SystemSource::new(),
+                        codec.clone(),
+                    )),
+                    Some(codec),
+                )
+            }
+        };
         screen_source.set_fps(screen_fps);
         screen_source.set_scale_pct(screen_scale_pct);
         screen_source.set_content_profile(screen_profile);
@@ -290,6 +300,7 @@ impl Node {
             screen_codec,
             screen_codec_h264,
             screen_encode_codec,
+            screen_full_frame_codec: std::sync::RwLock::new(screen_full_frame_codec),
             screen_bitrate_auto,
             screen_bitrate_applied: std::sync::atomic::AtomicBool::new(false),
             screen_fps_auto,

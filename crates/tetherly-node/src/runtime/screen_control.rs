@@ -275,6 +275,7 @@ impl Node {
                 .screen_start_ticket
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        self.shared.screen_sink.close();
         send_result?;
         let peer = self
             .shared
@@ -292,9 +293,32 @@ impl Node {
         Ok(())
     }
 
-    /// Stop remote screen streaming with strongly typed report return.
+    /// Stop remote screen streaming with strongly typed report return, closing
+    /// the local viewer window/subprocess and tearing down the 45720 channel
+    /// once `ControlMsg::Stop` flushes.
     pub async fn screen_stop_reported(&self) -> Result<ScreenControlReport, CoreError> {
         self.screen_stop().await?;
+        let was_client = {
+            let mut ctl = self.shared.screen_ctl.lock().await;
+            ctl.take().is_some()
+        };
+        if !was_client {
+            let mut out = self.shared.screen_out.lock().await;
+            let _ = out.take();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while self
+            .shared
+            .screen_peer
+            .lock()
+            .expect("screen_peer")
+            .is_some()
+        {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let peer = self
             .shared
             .screen_peer
