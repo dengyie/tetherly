@@ -1846,3 +1846,416 @@ async fn production_scaled_source_enables_tile_grid_and_zstd_fallback() {
     drop(ga);
     drop(gb);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_11_embedded_remote_session_preset_and_binary_frame() {
+    let (da, _ga) = temp_dir("m6-11-host");
+    let (db, _gb) = temp_dir("m6-11-visitor");
+
+    let raw_source = MemoryScreenSource::new(128, 96).expect("128x96 source");
+    let zstd_codec: Arc<dyn tetherly_core::ScreenCodec> =
+        Arc::new(tetherly_node::ZstdCodec::default());
+    let scaled_source: Arc<dyn tetherly_core::ScreenSource> = Arc::new(
+        tetherly_node::ScaledSource::new(raw_source, Arc::clone(&zstd_codec)),
+    );
+
+    let host = Node::start(cfg(da, "host", Some(scaled_source))).unwrap();
+    host.set_screen_full_frame_codec_for_test(Some(zstd_codec));
+
+    let sink_mem = tetherly_core::MemoryScreenSink::new();
+    let mut visitor_cfg = cfg(db, "visitor", None);
+    visitor_cfg.screen_sink = Some(Arc::new(sink_mem.clone()));
+    let visitor = Node::start(visitor_cfg).unwrap();
+
+    host.spawn_listeners().await.unwrap();
+    visitor.spawn_listeners().await.unwrap();
+
+    let pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+    host.set_pin(pin);
+    visitor.set_pin(pin);
+    host.dial(visitor.control_addr()).await.unwrap();
+    wait_live(&host, Duration::from_secs(25)).await;
+    wait_live(&visitor, Duration::from_secs(25)).await;
+    wait_screen_port(
+        &visitor,
+        host.identity().device_id(),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let host_id = host.identity().device_id().to_string();
+    let start_rep = visitor
+        .remote_session_start_with_options(
+            &host_id,
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("embedded remote session start");
+    assert!(start_rep.ok);
+    assert!(start_rep.viewer_pid.is_none());
+    assert!(visitor.is_embedded_remote_session());
+    wait_session_controlling(&visitor, Duration::from_secs(10)).await;
+
+    // Host receives SetStreamEncoder(smooth: scale=75, fps=24, bitrate=1000kbps, Manual).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.screen_scale_pct() != 75
+        || host.screen_fps() != 24
+        || host.screen_bitrate_bps() != 1_000_000
+        || host.screen_state() != ScreenState::Streaming
+    {
+        if std::time::Instant::now() > deadline {
+            panic!(
+                "host did not apply smooth preset: scale={} fps={} bps={} state={:?}",
+                host.screen_scale_pct(),
+                host.screen_fps(),
+                host.screen_bitrate_bps(),
+                host.screen_state()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        host.screen_matrix_mode(),
+        tetherly_core::ScreenMatrixMode::Manual
+    );
+
+    // Emit frame -> visitor receives RGBA8 binary frame WITHOUT presenting to native ScreenSink.
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(host.screen_send_frame().await.unwrap());
+    let pkt1 = visitor
+        .wait_screen_frame_rgba(0, Duration::from_secs(3))
+        .await
+        .expect("embedded binary frame 1");
+    assert!(pkt1.len() >= 16);
+    let gen1 = u64::from_le_bytes(pkt1[0..8].try_into().unwrap());
+    let w1 = u32::from_le_bytes(pkt1[8..12].try_into().unwrap());
+    let h1 = u32::from_le_bytes(pkt1[12..16].try_into().unwrap());
+    assert!(gen1 >= 1);
+    assert_eq!((w1, h1), (96, 72));
+    assert_eq!(pkt1.len(), 16 + (w1 as usize * h1 as usize * 4));
+    assert_eq!(
+        sink_mem.count(),
+        0,
+        "embedded session must suppress native ScreenSink::present"
+    );
+
+    // Switch preset dynamically -> ultra_smooth (50% -> 64x48, 20fps, 600kbps).
+    visitor
+        .screen_apply_remote_preset(&tetherly_api::RemoteSessionPresetRequest {
+            preset: Some("ultra_smooth".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("apply ultra_smooth");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.screen_scale_pct() != 50
+        || host.screen_fps() != 20
+        || host.screen_bitrate_bps() != 600_000
+    {
+        if std::time::Instant::now() > deadline {
+            panic!("host did not apply ultra_smooth preset");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    assert!(host.screen_send_frame().await.unwrap());
+    let pkt2 = visitor
+        .wait_screen_frame_rgba(gen1, Duration::from_secs(3))
+        .await
+        .expect("embedded binary frame 2");
+    let gen2 = u64::from_le_bytes(pkt2[0..8].try_into().unwrap());
+    let w2 = u32::from_le_bytes(pkt2[8..12].try_into().unwrap());
+    let h2 = u32::from_le_bytes(pkt2[12..16].try_into().unwrap());
+    assert!(gen2 > gen1);
+    assert_eq!((w2, h2), (64, 48));
+
+    // Inject pointer + wheel + key events through viewer session without local hooks.
+    let sent = visitor
+        .remote_session_inject_input(&[
+            tetherly_api::RemoteInputItem::Move { x: 6250, y: 4800 },
+            tetherly_api::RemoteInputItem::Button {
+                mask: 1,
+                down: true,
+            },
+            tetherly_api::RemoteInputItem::Wheel { dx: 0, dy: -2 },
+            tetherly_api::RemoteInputItem::Key {
+                code: 0x41,
+                down: true,
+                mods: Some(0),
+            },
+            tetherly_api::RemoteInputItem::ReleaseAll,
+        ])
+        .expect("inject embedded remote input");
+    assert!(sent >= 4);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let applied = host.input_sink_snapshot().applied;
+        let has_move = applied
+            .iter()
+            .any(|k| matches!(k, tetherly_core::InputKind::Move { x: 6250, y: 4800 }));
+        let has_wheel = applied
+            .iter()
+            .any(|k| matches!(k, tetherly_core::InputKind::Wheel { dx: 0, dy: -2 }));
+        let has_key = applied.iter().any(|k| {
+            matches!(
+                k,
+                tetherly_core::InputKind::Key {
+                    code: 0x41,
+                    down: true,
+                    ..
+                }
+            )
+        });
+        if has_move && has_wheel && has_key {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("injected embedded input did not arrive on host: {applied:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Stop and restart immediately to prove monotonic `gen` prevents stale-seq stalls.
+    visitor
+        .remote_session_stop("m6_11 restart")
+        .await
+        .expect("stop session 1");
+    assert!(!visitor.is_embedded_remote_session());
+    wait_session_gone(&host, Duration::from_secs(5)).await;
+
+    visitor
+        .remote_session_start_with_options(
+            &host_id,
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("restart session 2");
+    wait_session_controlling(&visitor, Duration::from_secs(10)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.screen_state() != ScreenState::Streaming {
+        if std::time::Instant::now() > deadline {
+            panic!("host did not restart streaming");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(host.screen_send_frame().await.unwrap());
+    let pkt3 = visitor
+        .wait_screen_frame_rgba(gen2, Duration::from_secs(3))
+        .await
+        .expect("reconnected frame must have strictly higher generation");
+    let gen3 = u64::from_le_bytes(pkt3[0..8].try_into().unwrap());
+    assert!(gen3 > gen2, "gen3={gen3} must exceed gen2={gen2}");
+
+    let _ = visitor.remote_session_stop("m6_11 done").await;
+    wait_session_gone(&host, Duration::from_secs(5)).await;
+    host.shutdown();
+    visitor.shutdown();
+}
+
+async fn v1_raw_http(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    json_body: Option<&str>,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let body_bytes = json_body.unwrap_or("").as_bytes();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n"
+    );
+    if json_body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        ));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    if json_body.is_some() {
+        s.write_all(body_bytes).await.unwrap();
+    }
+    s.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head_str = std::str::from_utf8(&raw[..sep]).unwrap();
+    let mut lines = head_str.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let headers = lines
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        })
+        .collect();
+    (status, headers, raw[sep + 4..].to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_12_v1_remote_session_http_and_screen_frame_endpoints() {
+    let (host, visitor, _ga, _gb) = pair_view().await;
+    let host_id = host.identity().device_id().to_string();
+    let ui_port = tetherly_node::uihttp::bind_and_spawn(visitor.clone_handle(), 0)
+        .await
+        .unwrap();
+    let client_token = tetherly_node::apitoken::read_client(visitor.data_dir())
+        .expect("client.token must be minted beside uihttp");
+
+    // 1. Initial status (Write/Read tier via client.token).
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        "/api/v1/remote/session",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let init_status: tetherly_api::RemoteSessionStatus = serde_json::from_slice(&body).unwrap();
+    assert!(!init_status.active);
+
+    // 2. Start embedded remote session via POST /api/v1/remote/session/start using client.token.
+    let start_json = serde_json::json!({
+        "peer": host_id,
+        "preset": "smooth",
+        "embedded_viewer": true
+    })
+    .to_string();
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/remote/session/start",
+        Some(&start_json),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let started: tetherly_api::RemoteSessionStatus = serde_json::from_slice(&body).unwrap();
+    assert!(started.active);
+    assert_eq!(started.preset.as_deref(), Some("smooth"));
+    assert!(started.viewer_pid.is_none());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.screen_state() != ScreenState::Streaming {
+        if std::time::Instant::now() > deadline {
+            panic!("host never started streaming");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 3. Emit a frame and pull it via binary GET /api/v1/screen/frame.
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(host.screen_send_frame().await.unwrap());
+    let (st, hdrs, pkt) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        "/api/v1/screen/frame?after_seq=0&timeout_ms=1000",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let seq_hdr: u64 = hdrs
+        .iter()
+        .find(|(k, _)| k == "x-frame-seq")
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    let w_hdr: u32 = hdrs
+        .iter()
+        .find(|(k, _)| k == "x-frame-width")
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    let h_hdr: u32 = hdrs
+        .iter()
+        .find(|(k, _)| k == "x-frame-height")
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert_eq!(w_hdr, 16);
+    assert_eq!(h_hdr, 16);
+    assert_eq!(pkt.len(), 16 + 16 * 16 * 4);
+    assert_eq!(u64::from_le_bytes(pkt[0..8].try_into().unwrap()), seq_hdr);
+
+    // 4. Subsequent poll with current seq returns 204 No Content.
+    let (st, _, empty_body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        &format!("/api/v1/screen/frame?after_seq={seq_hdr}&timeout_ms=30"),
+        None,
+    )
+    .await;
+    assert_eq!(st, 204);
+    assert!(empty_body.is_empty());
+
+    // 5. Switch preset via PATCH /api/v1/remote/session/preset.
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "PATCH",
+        "/api/v1/remote/session/preset",
+        Some(r#"{"preset":"balanced"}"#),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let patched: tetherly_api::RemoteSessionStatus = serde_json::from_slice(&body).unwrap();
+    assert_eq!(patched.preset.as_deref(), Some("balanced"));
+
+    // 6. Send input via POST /api/v1/remote/session/input.
+    let input_json = serde_json::json!({
+        "events": [
+            { "kind": "move", "x": 6400, "y": 3200 },
+            { "kind": "release_all" }
+        ]
+    })
+    .to_string();
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/remote/session/input",
+        Some(&input_json),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let in_rep: tetherly_api::RemoteSessionInputReport = serde_json::from_slice(&body).unwrap();
+    assert!(in_rep.ok);
+    assert!(in_rep.sent >= 1);
+
+    // 7. Stop session via POST /api/v1/remote/session/stop using client.token.
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/remote/session/stop",
+        Some(r#"{"reason":"v1 test complete"}"#),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let stopped: tetherly_api::RemoteSessionStatus = serde_json::from_slice(&body).unwrap();
+    assert!(!stopped.active);
+
+    wait_session_gone(&host, Duration::from_secs(5)).await;
+    host.shutdown();
+    visitor.shutdown();
+}

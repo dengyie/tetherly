@@ -439,6 +439,13 @@ mod bindings {
             decl::<DoctorCheck>(&cfg),
             decl::<DoctorReport>(&cfg),
             decl::<ClientTransferRequest>(&cfg),
+            decl::<RemoteSessionStartRequest>(&cfg),
+            decl::<RemoteSessionStopRequest>(&cfg),
+            decl::<RemoteSessionPresetRequest>(&cfg),
+            decl::<RemoteInputItem>(&cfg),
+            decl::<RemoteSessionInputRequest>(&cfg),
+            decl::<RemoteSessionInputReport>(&cfg),
+            decl::<RemoteSessionStatus>(&cfg),
         ] {
             out.push_str(&d);
             out.push('\n');

@@ -47,6 +47,7 @@ export function unwrapEventData(type: string, data: unknown): unknown {
 
 export interface Transport {
   request<T>(method: Method, path: string, body?: unknown): Promise<T>;
+  fetchFrame?(afterSeq: number, timeoutMs?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
   subscribe(
     lastSeq: number | null,
     on: (e: ServerEvent) => void,

@@ -35,19 +35,50 @@ pub struct RemoteSessionStartReport {
 }
 
 impl Node {
+    /// True while this node owns an embedded-UI interactive remote desktop session.
+    pub fn is_embedded_remote_session(&self) -> bool {
+        self.shared
+            .remote_session_embedded
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn reset_embedded_session_flags(&self) {
+        self.shared
+            .remote_session_embedded
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.shared
+            .screen_embedded_viewer
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
+        *self.shared.screen_last_frame.lock().expect("last_frame") = None;
+        self.shared
+            .screen_last_rx_codec_tag
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Controller side: open a remote desktop control session to `peer`.
     ///
-    /// Steps (ADR-138 §2.6):
-    /// 1. governance — if this node roams as tunnel Controller, polite-release first;
-    /// 2. signaling — `RemoteSessionRequest` → `RemoteSessionResp` (resolution + keymap);
-    /// 3. screen flow — `open_screen` + `screen_start` (existing path);
-    /// 4. focus — the resp handler sends the Session Enter (`enter_session`);
-    /// 5. viewer — spawn `tetherly-viewer`, its PID goes into the report;
-    /// 6. heartbeat — `TYPE_INPUT_TUNNEL_HEARTBEAT` reuses `idle_timeout_secs`.
+    /// Keeps the original external-viewer behavior (`embedded_viewer = false`)
+    /// for CLI / tests; the SPA and Tauri client call
+    /// [`remote_session_start_with_options`](Self::remote_session_start_with_options)
+    /// with `embedded_viewer = true`.
     pub async fn remote_session_start(
         &self,
         peer_query: &str,
         reason: RemoteSessionReason,
+    ) -> Result<RemoteSessionStartReport, CoreError> {
+        self.remote_session_start_with_options(peer_query, reason, false, None)
+            .await
+    }
+
+    /// Controller side: open a remote desktop control session to `peer`,
+    /// optionally using the embedded UI canvas viewer + H.264 preset.
+    pub async fn remote_session_start_with_options(
+        &self,
+        peer_query: &str,
+        reason: RemoteSessionReason,
+        embedded_viewer: bool,
+        preset: Option<&str>,
     ) -> Result<RemoteSessionStartReport, CoreError> {
         let now_ms = self.shared.clock.unix_ms();
         let peer_id = self.resolve_peer(peer_query)?;
@@ -75,6 +106,26 @@ impl Node {
                 "Released local controller tunnel: remote session requested".to_string(),
                 true,
             );
+        }
+
+        self.shared
+            .remote_session_embedded
+            .store(embedded_viewer, std::sync::atomic::Ordering::Relaxed);
+        self.shared
+            .screen_embedded_viewer
+            .store(embedded_viewer, std::sync::atomic::Ordering::Relaxed);
+        *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
+        *self.shared.screen_last_frame.lock().expect("last_frame") = None;
+        self.shared
+            .screen_last_rx_codec_tag
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        if embedded_viewer {
+            let want_playout = if preset.is_some_and(|p| p.trim().eq_ignore_ascii_case("sharp")) {
+                tetherly_core::ScreenPlayoutMode::Adaptive
+            } else {
+                tetherly_core::ScreenPlayoutMode::ZeroLatency
+            };
+            self.screen_set_playout_mode(want_playout);
         }
 
         // 2. Signaling. Optimistically register as SessionController so a
@@ -106,9 +157,17 @@ impl Node {
             reason,
             timestamp_ms: now_ms,
         };
-        let req_frame: InnerFrame = req.to_frame()?;
+        let req_frame: InnerFrame = match req.to_frame() {
+            Ok(f) => f,
+            Err(e) => {
+                *self.shared.remote_session.lock().expect("remote_session") = None;
+                self.reset_embedded_session_flags();
+                return Err(e);
+            }
+        };
         if let Err(e) = self.send_to(&peer_id, req_frame).await {
             *self.shared.remote_session.lock().expect("remote_session") = None;
+            self.reset_embedded_session_flags();
             // Never leave a stale auto-allow latch from an earlier session
             // latched across unrelated attempts.
             self.shared
@@ -205,12 +264,30 @@ impl Node {
                 }
             }
         }
+        *self.shared.screen_last_frame.lock().expect("last_frame") = None;
+        self.shared
+            .screen_last_rx_codec_tag
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        if embedded_viewer {
+            let preset_req = tetherly_api::RemoteSessionPresetRequest {
+                preset: Some(preset.unwrap_or("smooth").to_string()),
+                ..Default::default()
+            };
+            if let Err(e) = self.screen_apply_remote_preset(&preset_req).await {
+                self.teardown_session_silent(&session_id).await;
+                return Err(e);
+            }
+        }
         if let Err(e) = self.screen_start().await {
             self.teardown_session_silent(&session_id).await;
             return Err(CoreError::InvalidPayload(format!("screen start: {e}")));
         }
 
-        let viewer_pid = self.spawn_session_viewer(&peer_id);
+        let viewer_pid = if embedded_viewer {
+            None
+        } else {
+            self.spawn_session_viewer(&peer_id)
+        };
         self.spawn_session_heartbeat(&session_id);
         Ok(RemoteSessionStartReport {
             ok: true,
@@ -252,6 +329,7 @@ impl Node {
         let peer_id = DeviceId::parse(&state.peer_id).ok();
         *self.shared.remote_session.lock().expect("remote_session") = None;
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+        self.reset_embedded_session_flags();
         self.shared
             .remote_session_auto_allowed
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -290,6 +368,153 @@ impl Node {
             message: format!("remote session stopped: {reason}"),
             timestamp_ms: now_ms,
         })
+    }
+
+    /// Inject viewer-originated pointer/wheel/key events directly into an
+    /// active `SessionController` channel without arming local OS hooks.
+    pub fn remote_session_inject_input(
+        &self,
+        events: &[tetherly_api::RemoteInputItem],
+    ) -> Result<u32, CoreError> {
+        let session_id = {
+            let guard = self.shared.remote_session.lock().expect("remote_session");
+            match guard.as_ref() {
+                Some(s) if s.state.role == CoreRole::SessionController => {
+                    s.state.session_id.clone()
+                }
+                Some(_) => {
+                    return Err(CoreError::InvalidPayload(
+                        "remote session is not in controller role".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(CoreError::InvalidPayload(
+                        "no active remote desktop session".to_string(),
+                    ));
+                }
+            }
+        };
+        if events.is_empty() {
+            return Ok(0);
+        }
+        if events.len() > tetherly_core::input::INPUT_BATCH_MAX {
+            return Err(CoreError::InvalidPayload(format!(
+                "input batch exceeds maximum {} items",
+                tetherly_core::input::INPUT_BATCH_MAX
+            )));
+        }
+
+        let wire_events = {
+            let mut engine = self.shared.input_engine.lock().expect("engine");
+            let mut out = Vec::with_capacity(events.len() + 2);
+            for item in events {
+                match *item {
+                    tetherly_api::RemoteInputItem::Move { x, y } => {
+                        let seq = engine.next_seq();
+                        engine.note_seq(seq);
+                        out.push(tetherly_core::InputEvent::move_to(
+                            seq,
+                            x.clamp(0, tetherly_core::SCREEN_UNITS),
+                            y.clamp(0, tetherly_core::SCREEN_UNITS),
+                        ));
+                    }
+                    tetherly_api::RemoteInputItem::Button { mask, down } => {
+                        let seq = engine.next_seq();
+                        engine.note_seq(seq);
+                        out.push(tetherly_core::InputEvent::button(seq, mask, down));
+                    }
+                    tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
+                        let seq = engine.next_seq();
+                        engine.note_seq(seq);
+                        out.push(tetherly_core::InputEvent::wheel(
+                            seq,
+                            dx.clamp(-20, 20),
+                            dy.clamp(-20, 20),
+                        ));
+                    }
+                    tetherly_api::RemoteInputItem::Key { code, down, mods } => {
+                        let seq = engine.next_seq();
+                        engine.note_seq(seq);
+                        out.push(tetherly_core::InputEvent::key(
+                            seq,
+                            code,
+                            down,
+                            mods.unwrap_or(0),
+                        ));
+                    }
+                    tetherly_api::RemoteInputItem::ReleaseAll => {
+                        engine.refresh_remote_session();
+                        out.extend(engine.drain());
+                    }
+                }
+            }
+            out
+        };
+        let count = wire_events.len() as u32;
+        if !wire_events.is_empty() {
+            self.send_input_events(wire_events, "remote_session_input")?;
+        }
+        self.touch_remote_session(&session_id);
+        Ok(count)
+    }
+
+    /// Rich v1 status snapshot for `GET /api/v1/remote/session`.
+    pub fn remote_session_status_v1(&self) -> tetherly_api::RemoteSessionStatus {
+        let now_ms = self.shared.clock.unix_ms();
+        let rx_stats = self.screen_rx_stats();
+        let preset = self
+            .shared
+            .remote_session_preset
+            .lock()
+            .expect("rs_preset")
+            .clone();
+        let codec_tag = self
+            .shared
+            .screen_last_rx_codec_tag
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let codec = match codec_tag {
+            0 if rx_stats.received == 0 => None,
+            0 => Some("raw".to_string()),
+            t if t == tetherly_core::SCREEN_COMPRESS_ZSTD => Some("zstd".to_string()),
+            t if t == tetherly_core::SCREEN_COMPRESS_H264 => Some("h264".to_string()),
+            t if t == tetherly_core::SCREEN_COMPRESS_TILE_GRID => Some("tile_grid".to_string()),
+            other => Some(format!("tag_{other}")),
+        };
+        let (frame_w, frame_h) = self
+            .shared
+            .screen_last_frame
+            .lock()
+            .expect("last_frame")
+            .as_ref()
+            .map(|f| (Some(f.rect.w as u32), Some(f.rect.h as u32)))
+            .unwrap_or((None, None));
+        let rep = self.remote_session_report();
+        let peer_rtt_ms = rep.peer_id.as_deref().and_then(|pid| {
+            let id = DeviceId::parse(pid).ok()?;
+            self.live_peers()
+                .into_iter()
+                .find(|p| p.device_id == id)
+                .and_then(|p| p.rtt_ms)
+                .map(|ms| ms.min(u32::MAX as u64) as u32)
+        });
+        let rtt_ms = peer_rtt_ms.or_else(|| rx_stats.rtt_latest_us.map(|us| (us / 1000) as u32));
+        tetherly_api::RemoteSessionStatus {
+            ok: true,
+            active: rep.session_id.is_some(),
+            phase: rep.message.clone(),
+            session_id: rep.session_id,
+            peer_id: rep.peer_id,
+            screen_width: rep.screen_width.or(frame_w),
+            screen_height: rep.screen_height.or(frame_h),
+            viewer_pid: rep.viewer_pid,
+            preset,
+            codec,
+            rtt_ms,
+            rx_frames: rx_stats.received,
+            rx_bytes: rx_stats.bytes,
+            message: rep.message,
+            timestamp_ms: now_ms,
+        }
     }
 
     /// Pause/resume the controller-side session heartbeat loop. The heartbeat
@@ -354,6 +579,7 @@ impl Node {
             if state.session_id == session_id {
                 *self.shared.remote_session.lock().expect("remote_session") = None;
                 *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+                self.reset_embedded_session_flags();
                 self.shared
                     .remote_session_auto_allowed
                     .store(false, std::sync::atomic::Ordering::Relaxed);

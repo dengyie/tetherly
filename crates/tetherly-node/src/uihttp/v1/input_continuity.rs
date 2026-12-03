@@ -6,6 +6,65 @@ pub(super) async fn get_input_status(node: &Node) -> Handled {
     Ok(json(200, &crate::apiv1::model::input_status(node).await))
 }
 
+/// `GET /remote/session` (ADR-138): active embedded remote desktop session status.
+pub(super) async fn get_remote_session_status(node: &Node) -> Handled {
+    Ok(json(200, &node.remote_session_status_v1()))
+}
+
+/// `POST /remote/session/start` (ADR-138): start a remote desktop session.
+pub(super) async fn post_remote_session_start(node: &Node, body: &[u8]) -> Handled {
+    let req = parse_body_strict::<RemoteSessionStartRequest>(body)?;
+    if req.peer.trim().is_empty() {
+        return Err(error(ErrorCode::BadRequest, "missing required field: peer"));
+    }
+    let embedded = req.embedded_viewer.unwrap_or(true);
+    match node
+        .remote_session_start_with_options(
+            &req.peer,
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            embedded,
+            req.preset.as_deref(),
+        )
+        .await
+    {
+        Ok(_) => Ok(json(200, &node.remote_session_status_v1())),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+/// `POST /remote/session/stop` (ADR-138): stop the active remote desktop session.
+pub(super) async fn post_remote_session_stop(node: &Node, body: &[u8]) -> Handled {
+    let req = parse_body::<RemoteSessionStopRequest>(body)?;
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("operator stopped");
+    match node.remote_session_stop(reason).await {
+        Ok(_) => Ok(json(200, &node.remote_session_status_v1())),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+/// `PATCH /remote/session/preset` (ADR-138): dynamically update encoder preset / parameters.
+pub(super) async fn patch_remote_session_preset(node: &Node, body: &[u8]) -> Handled {
+    let req = parse_body::<RemoteSessionPresetRequest>(body)?;
+    match node.screen_apply_remote_preset(&req).await {
+        Ok(_) => Ok(json(200, &node.remote_session_status_v1())),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+/// `POST /remote/session/input` (ADR-138): inject pointer/wheel/keyboard events into active session.
+pub(super) async fn post_remote_session_input(node: &Node, body: &[u8]) -> Handled {
+    let req = parse_body_strict::<RemoteSessionInputRequest>(body)?;
+    match node.remote_session_inject_input(&req.events) {
+        Ok(sent) => Ok(json(200, &RemoteSessionInputReport { ok: true, sent })),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
 /// `GET /input/trace` (§165): input-engine decision ring.
 pub(super) async fn get_input_trace(node: &Node) -> Handled {
     Ok(json(200, &crate::apiv1::model::input_trace(node).await))

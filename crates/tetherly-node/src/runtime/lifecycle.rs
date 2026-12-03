@@ -70,13 +70,11 @@ impl Node {
         let bound_ui = AtomicU16::new(0);
         let ancs_source = ancs_source_id(&cfg.ancs_peripheral);
         let ancs = cfg.ancs.clone().map(|t| AncsIngress::new(t, clock.clone()));
-        let screen_encode_codec = cfg.screen_codec_h264.then(|| {
-            Arc::new(crate::screen::NegotiatedCodec::new(
-                true,
-                cfg.screen_bitrate_kbps.saturating_mul(1000),
-                false,
-            ))
-        });
+        let screen_encode_codec = Some(Arc::new(crate::screen::NegotiatedCodec::new(
+            cfg.screen_codec_h264,
+            cfg.screen_bitrate_kbps.saturating_mul(1000),
+            false,
+        )));
         let screen_bitrate_auto = cfg.screen_bitrate_auto;
         let screen_fps = cfg.screen_fps;
         let screen_fps_auto = cfg.screen_fps_auto;
@@ -296,6 +294,10 @@ impl Node {
             }),
             screen_source,
             screen_observer: Mutex::new(screen_observer),
+            screen_embedded_viewer: AtomicBool::new(false),
+            screen_frame_notify: Arc::new(tokio::sync::Notify::new()),
+            screen_frame_gen: AtomicU64::new(0),
+            screen_last_rx_codec_tag: AtomicU8::new(0),
             screen_ctl: AsyncMutex::new(None),
             screen_codec,
             screen_codec_h264,
@@ -674,6 +676,8 @@ impl Node {
             remote_session: Mutex::new(None),
             remote_session_keymap: Mutex::new(None),
             remote_session_auto_allowed: std::sync::atomic::AtomicBool::new(false),
+            remote_session_embedded: std::sync::atomic::AtomicBool::new(false),
+            remote_session_preset: Mutex::new(None),
             session_heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
             gesture_swipe_last_ignored_ms: std::sync::atomic::AtomicU64::new(0),
             gesture_sticky_chord: Mutex::new(

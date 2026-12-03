@@ -10,7 +10,7 @@
   import SegmentedControl from "../lib/ui/SegmentedControl.svelte";
   import StatusIndicator from "../lib/ui/StatusIndicator.svelte";
 
-  let { list, api }: { list: Device[]; api: Api } = $props();
+  let { list, api, onRemote }: { list: Device[]; api: Api; onRemote?: (peerId: string) => void } = $props();
   const trusted = $derived(list.filter((d) => d.trusted && !d.blocked));
   const untrusted = $derived(list.filter((d) => !d.trusted && !d.blocked));
   const blocked = $derived(list.filter((d) => d.blocked));
@@ -229,6 +229,9 @@
           {:else}
             <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => ping(d)}>Ping</button>
             <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => attach(d)}>切入键鼠</button>
+            {#if onRemote}
+              <button type="button" class="btn btn-sm btn-primary" disabled={busyId === d.id} onclick={() => onRemote(d.id)}>远程桌面</button>
+            {/if}
             <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => disconnect(d)}>断开</button>
           {/if}
           <button type="button" class="btn btn-sm" onclick={() => (detailId = d.id)}>详情</button>
@@ -295,9 +298,24 @@
   {#snippet footer()}
     {#if selectedDevice}
       <div class="flex flex-wrap justify-between gap-2">
-        <button type="button" class="btn btn-sm" disabled={busyId === selectedDevice.id || !selectedDevice.online} onclick={() => probe(selectedDevice)}>
-          <Icon name="activity" size={12} />探测链路质量
-        </button>
+        <div class="flex flex-wrap gap-2">
+          {#if selectedDevice.online && onRemote}
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              onclick={() => {
+                const pid = selectedDevice.id;
+                detailId = null;
+                onRemote(pid);
+              }}
+            >
+              <Icon name="desktop" size={12} />远程桌面
+            </button>
+          {/if}
+          <button type="button" class="btn btn-sm" disabled={busyId === selectedDevice.id || !selectedDevice.online} onclick={() => probe(selectedDevice)}>
+            <Icon name="activity" size={12} />探测链路质量
+          </button>
+        </div>
         <button type="button" class="btn btn-sm btn-danger" onclick={() => (confirmForget = selectedDevice)}>
           <Icon name="trash" size={12} />移除设备
         </button>

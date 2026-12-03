@@ -500,3 +500,129 @@ pub struct InputStartRequest {
     #[cfg_attr(test, ts(optional))]
     pub peer: Option<String>,
 }
+
+/// `POST /api/v1/remote/session/start` body.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSessionStartRequest {
+    pub peer: String,
+    #[cfg_attr(test, ts(optional))]
+    pub preset: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub embedded_viewer: Option<bool>,
+}
+
+/// `POST /api/v1/remote/session/stop` body.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSessionStopRequest {
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<String>,
+}
+
+/// `PATCH /api/v1/remote/session/preset` body.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSessionPresetRequest {
+    #[cfg_attr(test, ts(optional))]
+    pub preset: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub codec: Option<String>,
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub scale_pct: Option<u32>,
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub fps: Option<u32>,
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub bitrate_kbps: Option<u32>,
+    #[cfg_attr(test, ts(optional))]
+    pub profile: Option<String>,
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub qp_max: Option<u8>,
+}
+
+/// One input action forwarded over an active remote desktop session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RemoteInputItem {
+    Move {
+        #[cfg_attr(test, ts(type = "number"))]
+        x: i32,
+        #[cfg_attr(test, ts(type = "number"))]
+        y: i32,
+    },
+    Button {
+        mask: u8,
+        down: bool,
+    },
+    Wheel {
+        dx: i16,
+        dy: i16,
+    },
+    Key {
+        code: u16,
+        down: bool,
+        #[cfg_attr(test, ts(optional))]
+        mods: Option<u8>,
+    },
+    ReleaseAll,
+}
+
+/// `POST /api/v1/remote/session/input` body.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSessionInputRequest {
+    pub events: Vec<RemoteInputItem>,
+}
+
+/// `POST /api/v1/remote/session/input` reply.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RemoteSessionInputReport {
+    pub ok: bool,
+    pub sent: u32,
+}
+
+/// `GET/POST /api/v1/remote/session` status & report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RemoteSessionStatus {
+    pub ok: bool,
+    pub active: bool,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub screen_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub screen_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub viewer_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub rtt_ms: Option<u32>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub rx_frames: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub rx_bytes: u64,
+    pub message: String,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub timestamp_ms: u64,
+}

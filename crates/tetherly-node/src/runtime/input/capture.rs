@@ -325,6 +325,12 @@ impl Node {
                 );
             }
             while let Ok(ev) = rx.recv() {
+                if node.is_embedded_remote_session() {
+                    if node.is_keyboard_armed() {
+                        node.disarm_input_capture();
+                    }
+                    continue;
+                }
                 // A failed send means the remote input channel is not open (yet)
                 // or just closed. That is transient, not fatal: keep the hook
                 // alive so a later `open_input` starts delivering again, rather
@@ -479,7 +485,8 @@ impl Node {
                 // The keyboard hook records real keystrokes: arm it only for
                 // the remote seat, disarm the moment the cursor comes home.
                 // Check canonical atomic HookControl state to prevent shadow-variable desync.
-                let remote = node.input_engine_seat() == CursorSeat::Remote;
+                let remote = node.input_engine_seat() == CursorSeat::Remote
+                    && !node.is_embedded_remote_session();
                 let is_armed = node.is_keyboard_armed();
                 if remote != is_armed {
                     if remote {

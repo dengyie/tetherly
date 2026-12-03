@@ -1383,3 +1383,17 @@ status: string, pass_count: number, warn_count: number, fail_count: number, chec
 
 export type ClientTransferRequest = { peer?: string, name?: string, data_base64?: string, staged_rel?: string, };
 
+export type RemoteSessionStartRequest = { peer: string, preset?: string, embedded_viewer?: boolean, };
+
+export type RemoteSessionStopRequest = { reason?: string, };
+
+export type RemoteSessionPresetRequest = { preset?: string, codec?: string, scale_pct?: number, fps?: number, bitrate_kbps?: number, profile?: string, qp_max?: number, };
+
+export type RemoteInputItem = { "kind": "move", x: number, y: number, } | { "kind": "button", mask: number, down: boolean, } | { "kind": "wheel", dx: number, dy: number, } | { "kind": "key", code: number, down: boolean, mods?: number, } | { "kind": "release_all" };
+
+export type RemoteSessionInputRequest = { events: Array<RemoteInputItem>, };
+
+export type RemoteSessionInputReport = { ok: boolean, sent: number, };
+
+export type RemoteSessionStatus = { ok: boolean, active: boolean, phase: string, session_id?: string, peer_id?: string, screen_width?: number, screen_height?: number, viewer_pid?: number, preset?: string, codec?: string, rtt_ms?: number, rx_frames: number, rx_bytes: number, message: string, timestamp_ms: number, };
+

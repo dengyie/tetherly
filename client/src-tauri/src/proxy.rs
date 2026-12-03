@@ -20,6 +20,13 @@ pub struct ProxyReply {
     pub body: serde_json::Value,
 }
 
+/// Raw binary response returned for high-frequency endpoints (`/api/v1/screen/frame`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyBytesReply {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub enum ProxyError {
     /// Daemon unreachable / connection died mid-request.
@@ -67,6 +74,58 @@ pub(crate) async fn request_with_timeouts(
     connect_timeout: std::time::Duration,
     request_timeout: std::time::Duration,
 ) -> Result<ProxyReply, ProxyError> {
+    let body_bytes = body
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(|_| ProxyError::BadResponse("body not serializable"))?;
+    let (status, body_raw) = raw_request_with_timeouts(
+        port,
+        token,
+        method,
+        path,
+        body_bytes.as_deref(),
+        connect_timeout,
+        request_timeout,
+    )
+    .await?;
+    let body = if body_raw.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&body_raw).map_err(|_| ProxyError::BadResponse("body not json"))?
+    };
+    Ok(ProxyReply { status, body })
+}
+
+/// Binary GET request without JSON deserialization overhead.
+pub async fn request_bytes_with_timeouts(
+    port: u16,
+    token: &str,
+    path: &str,
+    connect_timeout: std::time::Duration,
+    request_timeout: std::time::Duration,
+) -> Result<ProxyBytesReply, ProxyError> {
+    let (status, body) = raw_request_with_timeouts(
+        port,
+        token,
+        "GET",
+        path,
+        None,
+        connect_timeout,
+        request_timeout,
+    )
+    .await?;
+    Ok(ProxyBytesReply { status, body })
+}
+
+async fn raw_request_with_timeouts(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body_bytes: Option<&[u8]>,
+    connect_timeout: std::time::Duration,
+    request_timeout: std::time::Duration,
+) -> Result<(u16, Vec<u8>), ProxyError> {
     // Defense in depth: the WebView may only reach the versioned API on the
     // loopback UI port, never arbitrary paths (§5.1 capabilities minimalism).
     if !path.starts_with("/api/v1/") && path != "/api/v1" {
@@ -76,11 +135,6 @@ pub(crate) async fn request_with_timeouts(
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
         return Err(ProxyError::BadResponse("method not allowed"));
     }
-
-    let body_bytes = body
-        .map(serde_json::to_vec)
-        .transpose()
-        .map_err(|_| ProxyError::BadResponse("body not serializable"))?;
 
     let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(("127.0.0.1", port)))
         .await
@@ -99,7 +153,7 @@ pub(crate) async fn request_with_timeouts(
          Tetherly-Client: tauri/1.0.0\r\n\
          Connection: close\r\n"
     );
-    if let Some(b) = &body_bytes {
+    if let Some(b) = body_bytes {
         head.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             b.len()
@@ -109,7 +163,7 @@ pub(crate) async fn request_with_timeouts(
 
     let raw = tokio::time::timeout(request_timeout, async {
         stream.write_all(head.as_bytes()).await?;
-        if let Some(b) = &body_bytes {
+        if let Some(b) = body_bytes {
             stream.write_all(b).await?;
         }
         stream.flush().await?;
@@ -125,11 +179,12 @@ pub(crate) async fn request_with_timeouts(
     })?
     .map_err(ProxyError::Io)?;
 
-    parse_reply(&raw)
+    parse_raw_reply(&raw)
 }
 
-/// Read an HTTP response until `Content-Length` bytes arrive or EOF closes the
-/// stream, so a server omitting `Connection: close` does not stall until timeout.
+/// Read an HTTP response until `Content-Length` bytes arrive, 204 headers
+/// complete, or EOF closes the stream, so a server omitting `Connection: close`
+/// does not stall until timeout.
 async fn read_http_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(16 * 1024);
     let mut buf = [0u8; 8192];
@@ -148,13 +203,18 @@ async fn read_http_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> 
         if expected_total.is_none() {
             if let Some(sep) = find_header_end(&raw) {
                 let head = String::from_utf8_lossy(&raw[..sep]);
-                let cl = head.split("\r\n").find_map(|line| {
+                let mut lines = head.split("\r\n");
+                let status_line = lines.next().unwrap_or("");
+                let is_204 = status_line.split_whitespace().nth(1) == Some("204");
+                let cl = lines.find_map(|line| {
                     let (k, v) = line.split_once(':')?;
                     k.eq_ignore_ascii_case("content-length")
                         .then(|| v.trim().parse::<usize>().ok())?
                 });
                 if let Some(len) = cl {
                     expected_total = Some(sep + 4 + len);
+                } else if is_204 {
+                    expected_total = Some(sep + 4);
                 }
             }
         }
@@ -162,10 +222,7 @@ async fn read_http_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> 
     Ok(raw)
 }
 
-/// Split head/body, find Content-Length and the status code, and parse the
-/// JSON body. The daemon never chunks JSON responses (uihttp
-/// `write_http_response`), so read-to-EOF + Content-Length slice is exact.
-fn parse_reply(raw: &[u8]) -> Result<ProxyReply, ProxyError> {
+fn parse_raw_reply(raw: &[u8]) -> Result<(u16, Vec<u8>), ProxyError> {
     let sep = find_header_end(raw).ok_or(ProxyError::BadResponse("no header terminator"))?;
     let head =
         std::str::from_utf8(&raw[..sep]).map_err(|_| ProxyError::BadResponse("head not utf8"))?;
@@ -195,10 +252,19 @@ fn parse_reply(raw: &[u8]) -> Result<ProxyReply, ProxyError> {
         }
         None => &raw[body_start..],
     };
+    Ok((status, body_raw.to_vec()))
+}
+
+/// Split head/body, find Content-Length and the status code, and parse the
+/// JSON body. The daemon never chunks JSON responses (uihttp
+/// `write_http_response`), so read-to-EOF + Content-Length slice is exact.
+#[cfg(test)]
+fn parse_reply(raw: &[u8]) -> Result<ProxyReply, ProxyError> {
+    let (status, body_raw) = parse_raw_reply(raw)?;
     let body = if body_raw.is_empty() {
         serde_json::Value::Null
     } else {
-        serde_json::from_slice(body_raw).map_err(|_| ProxyError::BadResponse("body not json"))?
+        serde_json::from_slice(&body_raw).map_err(|_| ProxyError::BadResponse("body not json"))?
     };
     Ok(ProxyReply { status, body })
 }
@@ -340,5 +406,60 @@ mod tests {
             Err(ProxyError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
             other => panic!("expected TimedOut error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn binary_frame_request_handles_200_and_204() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            // 1st request -> 200 binary RGBA packet
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await.unwrap();
+            let payload: Vec<u8> = vec![
+                1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 10, 20, 30, 255,
+            ];
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.write_all(&payload).await.unwrap();
+
+            // 2nd request -> 204 No Content
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await.unwrap();
+            s2.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let ok_reply = request_bytes_with_timeouts(
+            port,
+            "tok",
+            "/api/v1/screen/frame?after_seq=0",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_reply.status, 200);
+        assert_eq!(ok_reply.body.len(), 20);
+        assert_eq!(&ok_reply.body[16..20], &[10, 20, 30, 255]);
+
+        let empty_reply = request_bytes_with_timeouts(
+            port,
+            "tok",
+            "/api/v1/screen/frame?after_seq=1",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_reply.status, 204);
+        assert!(empty_reply.body.is_empty());
     }
 }

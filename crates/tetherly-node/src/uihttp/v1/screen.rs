@@ -9,6 +9,43 @@ pub(super) async fn get_screen_status(node: &Node) -> Handled {
     ))
 }
 
+/// `GET /screen/frame` (ADR-138): long-poll for the latest decoded RGBA8 viewer
+/// frame newer than `?after_seq=` (`?timeout_ms=`, max 5000ms).
+///
+/// Body layout when a newer frame is ready (`200 application/octet-stream`):
+/// `[seq: u64 LE][w: u32 LE][h: u32 LE][RGBA8 pixels]`.
+/// Returns `204 No Content` when no newer uncompressed frame arrives before
+/// the deadline.
+pub(super) async fn get_screen_frame(node: &Node, query: Option<&str>) -> Handled {
+    let qmap = query
+        .map(crate::uihttp::parse_query_map)
+        .unwrap_or_default();
+    let after_seq = qmap
+        .get("after_seq")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let timeout_ms = qmap
+        .get("timeout_ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(200)
+        .min(5000);
+    let Some(pkt) = node
+        .wait_screen_frame_rgba(after_seq, std::time::Duration::from_millis(timeout_ms))
+        .await
+    else {
+        return Ok(no_content());
+    };
+    let seq = u64::from_le_bytes(pkt[0..8].try_into().unwrap_or([0; 8]));
+    let width = u32::from_le_bytes(pkt[8..12].try_into().unwrap_or([0; 4]));
+    let height = u32::from_le_bytes(pkt[12..16].try_into().unwrap_or([0; 4]));
+    Ok(versioned(
+        UiResponse::new(200, "application/octet-stream", pkt)
+            .with_header("X-Frame-Seq", seq.to_string())
+            .with_header("X-Frame-Width", width.to_string())
+            .with_header("X-Frame-Height", height.to_string()),
+    ))
+}
+
 // ==== §167: screen streaming handlers ====
 
 /// `POST /screen/start` (§167): body `{peer}` optional.

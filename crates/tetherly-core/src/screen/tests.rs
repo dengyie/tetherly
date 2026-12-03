@@ -78,6 +78,22 @@ fn control_round_trips_and_rejects_a_short_body() {
         ControlMsg::Ack { seq: 9 },
         ControlMsg::KeyframeRequest,
         ControlMsg::SwitchDisplay { display_id: 2 },
+        ControlMsg::SetStreamEncoder {
+            codec: 2,
+            scale_pct: 75,
+            fps: 24,
+            profile: 2,
+            bitrate_kbps: 1000,
+            qp_max: 40,
+        },
+        ControlMsg::SetStreamEncoder {
+            codec: 0,
+            scale_pct: 0,
+            fps: 0,
+            profile: 0,
+            bitrate_kbps: 0,
+            qp_max: 0,
+        },
     ] {
         let wire = msg.to_frame().unwrap();
         assert_eq!(ControlMsg::from_frame(&wire).unwrap(), msg);

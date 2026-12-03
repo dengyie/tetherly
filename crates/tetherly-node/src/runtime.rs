@@ -555,6 +555,15 @@ struct Shared {
     screen_source: Arc<dyn ScreenSource>,
     /// Controller-side trace of presented frames. Clone() shares inner state.
     screen_observer: Mutex<MemoryScreenSink>,
+    /// When true, incoming viewer frames stay in `screen_last_frame` for
+    /// `/api/v1/screen/frame` without opening the native desktop viewer popup.
+    pub(crate) screen_embedded_viewer: AtomicBool,
+    /// Wakes `/api/v1/screen/frame` waiters whenever a decoded viewer frame lands.
+    pub(crate) screen_frame_notify: Arc<tokio::sync::Notify>,
+    /// Monotonic generation counter for `screen_last_frame` (never resets across sessions).
+    pub(crate) screen_frame_gen: AtomicU64,
+    /// Wire codec tag of the most recently decoded viewer frame.
+    pub(crate) screen_last_rx_codec_tag: AtomicU8,
     /// Visitor-side control channel. None until a visitor attaches.
     screen_ctl: AsyncMutex<Option<mpsc::Sender<ControlMsg>>>,
     /// Visitor-side decompressor. Defaults to zstd lossless.
@@ -1020,6 +1029,11 @@ struct Shared {
     /// Allowed|Streaming). On session teardown the auto-grant is revoked —
     /// an explicit operator allow granted before the session survives it.
     pub(crate) remote_session_auto_allowed: std::sync::atomic::AtomicBool,
+    /// True while an interactive embedded-UI remote session owns the session slot;
+    /// local OS hooks must NOT arm or swallow physical input during it.
+    pub(crate) remote_session_embedded: std::sync::atomic::AtomicBool,
+    /// Active remote session quality preset name (e.g. "smooth").
+    pub(crate) remote_session_preset: Mutex<Option<String>>,
     /// Test/operator gate that pauses the controller's session heartbeat
     /// loop (the keepalive that refreshes the host's session slot). Pausing
     /// is how "silence" is simulated now that the heartbeat actually keeps

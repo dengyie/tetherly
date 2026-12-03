@@ -21,6 +21,10 @@ export class MockTransport implements Transport {
     return this.respond(method, path, body) as T;
   }
 
+  async fetchFrame(_afterSeq: number, _timeoutMs = 200, _signal?: AbortSignal): Promise<Uint8Array | null> {
+    return null;
+  }
+
   subscribe(
     _lastSeq: number | null,
     on: (e: ServerEvent) => void,

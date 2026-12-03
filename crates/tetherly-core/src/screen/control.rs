@@ -316,6 +316,21 @@ pub enum ControlMsg {
         fallback_tiles: u64,
         bytes_saved: u64,
     },
+    /// Remote desktop viewer adjusts host encoder codec / scale / fps / profile / bitrate / QP bounds.
+    SetStreamEncoder {
+        /// 0 = keep, 1 = zstd, 2 = h264
+        codec: u8,
+        /// 0 = keep, else 25..=100
+        scale_pct: u8,
+        /// 0 = keep, else 5..=60
+        fps: u8,
+        /// 0 = keep, 1 = text, 2 = motion
+        profile: u8,
+        /// 0 = keep, else kbps (clamped 200..=20000)
+        bitrate_kbps: u16,
+        /// 0 = keep, else max QP (10..=51)
+        qp_max: u8,
+    },
 }
 
 /// Control payload layout: magic(4) | proto(1) | tag(1) | seq(8).
@@ -400,6 +415,7 @@ impl ControlMsg {
             ControlMsg::SetScreenTileMotionMode { .. } => 71,
             ControlMsg::ResetScreenTileMotionMode => 72,
             ControlMsg::TileMotionSync { .. } => 73,
+            ControlMsg::SetStreamEncoder { .. } => 74,
         }
     }
 
@@ -720,6 +736,22 @@ impl ControlMsg {
             ControlMsg::ResetScreenTileMotionMode => out.extend_from_slice(&0u64.to_be_bytes()),
             ControlMsg::TileMotionSync { motion_tiles, .. } => {
                 out.extend_from_slice(&motion_tiles.to_be_bytes())
+            }
+            ControlMsg::SetStreamEncoder {
+                codec,
+                scale_pct,
+                fps,
+                profile,
+                bitrate_kbps,
+                qp_max,
+            } => {
+                let val: u64 = (*codec as u64)
+                    | ((*scale_pct as u64) << 8)
+                    | ((*fps as u64) << 16)
+                    | ((*profile as u64) << 24)
+                    | ((*bitrate_kbps as u64) << 32)
+                    | ((*qp_max as u64) << 48);
+                out.extend_from_slice(&val.to_be_bytes())
             }
             _ => out.extend_from_slice(&0u64.to_be_bytes()),
         }
@@ -1164,6 +1196,39 @@ impl ControlMsg {
                 fallback_tiles: 0,
                 bytes_saved: 0,
             }),
+            74 => {
+                let codec = (seq & 0xFF) as u8;
+                let raw_scale = ((seq >> 8) & 0xFF) as u8;
+                let scale_pct = if raw_scale == 0 {
+                    0
+                } else {
+                    raw_scale.clamp(25, 100)
+                };
+                let raw_fps = ((seq >> 16) & 0xFF) as u8;
+                let fps = if raw_fps == 0 {
+                    0
+                } else {
+                    raw_fps.clamp(5, 60)
+                };
+                let raw_profile = ((seq >> 24) & 0xFF) as u8;
+                let profile = if raw_profile <= 2 { raw_profile } else { 0 };
+                let raw_bitrate = ((seq >> 32) & 0xFFFF) as u16;
+                let bitrate_kbps = if raw_bitrate == 0 {
+                    0
+                } else {
+                    raw_bitrate.clamp(200, 20_000)
+                };
+                let raw_qp = ((seq >> 48) & 0xFF) as u8;
+                let qp_max = if raw_qp == 0 { 0 } else { raw_qp.clamp(10, 51) };
+                Ok(ControlMsg::SetStreamEncoder {
+                    codec: if codec <= 2 { codec } else { 0 },
+                    scale_pct,
+                    fps,
+                    profile,
+                    bitrate_kbps,
+                    qp_max,
+                })
+            }
             _ => Err(CoreError::ScreenFrame),
         }
     }

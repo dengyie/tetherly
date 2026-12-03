@@ -141,53 +141,60 @@ pub struct I420 {
 
 impl I420 {
     /// BT.601 limited-range RGB→YUV, fixed point (16.16). Requires tightly
-    /// packed BGRA input of exactly `w * h * 4` bytes.
+    /// packed BGRA input of exactly `w * h * 4` bytes. Pads odd dimensions to
+    /// even width/height by clamping edge coordinates so OpenH264 never fails.
     pub fn from_bgra(bgra: &[u8], w: usize, h: usize) -> Result<Self, CoreError> {
         if w == 0 || h == 0 || bgra.len() != w * h * 4 {
             return Err(CoreError::ScreenCodec(
                 "bgra buffer does not match dims".into(),
             ));
         }
-        let cw = w.div_ceil(2);
-        let ch = h.div_ceil(2);
-        let mut y = vec![0u8; w * h];
+        let ew = w + (w & 1);
+        let eh = h + (h & 1);
+        let cw = ew / 2;
+        let ch = eh / 2;
+        let mut y = vec![0u8; ew * eh];
         let mut u = vec![0u8; cw * ch];
         let mut v = vec![0u8; cw * ch];
-        for row in 0..h {
-            for col in 0..w {
+        for erow in 0..eh {
+            let row = erow.min(h - 1);
+            for ecol in 0..ew {
+                let col = ecol.min(w - 1);
                 let px = (row * w + col) * 4;
                 let (b, g, r) = (bgra[px] as u32, bgra[px + 1] as u32, bgra[px + 2] as u32);
                 let luma = 16 + (16763 * r + 32909 * g + 6391 * b) / 65536;
-                y[row * w + col] = luma.min(255) as u8;
-                if row % 2 == 0 && col % 2 == 0 {
+                y[erow * ew + ecol] = luma.min(255) as u8;
+                if erow % 2 == 0 && ecol % 2 == 0 {
                     // 2×2 box average of the chroma of the four covering
-                    // pixels (the even pixel plus its right/down neighbours
-                    // where they exist), so odd dims stay defined.
+                    // pixels (clamped at source edges for odd dimensions).
                     let mut us = 0i64;
                     let mut vs = 0i64;
-                    let mut n = 0i64;
                     for dy in 0..2 {
                         for dx in 0..2 {
-                            let (rr, cc) = (row + dy, col + dx);
-                            if rr < h && cc < w {
-                                let q = (rr * w + cc) * 4;
-                                let (bb, gg, rr2) =
-                                    (bgra[q] as i64, bgra[q + 1] as i64, bgra[q + 2] as i64);
-                                us += -9676 * rr2 - 18988 * gg + 28672 * bb;
-                                vs += 28672 * rr2 - 24001 * gg - 4663 * bb;
-                                n += 1;
-                            }
+                            let rr = (erow + dy).min(h - 1);
+                            let cc = (ecol + dx).min(w - 1);
+                            let q = (rr * w + cc) * 4;
+                            let (bb, gg, rr2) =
+                                (bgra[q] as i64, bgra[q + 1] as i64, bgra[q + 2] as i64);
+                            us += -9676 * rr2 - 18988 * gg + 28672 * bb;
+                            vs += 28672 * rr2 - 24001 * gg - 4663 * bb;
                         }
                     }
-                    let cu = 128 + (us / n) / 65536;
-                    let cv = 128 + (vs / n) / 65536;
-                    let idx = (row / 2) * cw + (col / 2);
+                    let cu = 128 + (us / 4) / 65536;
+                    let cv = 128 + (vs / 4) / 65536;
+                    let idx = (erow / 2) * cw + (ecol / 2);
                     u[idx] = cu.clamp(0, 255) as u8;
                     v[idx] = cv.clamp(0, 255) as u8;
                 }
             }
         }
-        Ok(Self { w, h, y, u, v })
+        Ok(Self {
+            w: ew,
+            h: eh,
+            y,
+            u,
+            v,
+        })
     }
 }
 
@@ -538,18 +545,42 @@ impl ScreenCodecPort for H264Codec {
             use openh264::formats::YUVSource as _;
             decoded.dimensions()
         };
-        if (dw, dh) != (w as usize, h as usize) {
-            return Err(CoreError::ScreenCodec(format!(
+        let ew = w as usize + (w as usize & 1);
+        let eh = h as usize + (h as usize & 1);
+        if (dw, dh) == (w as usize, h as usize) {
+            if expected_len != dw * dh * 4 {
+                return Err(CoreError::ScreenCodec(format!(
+                    "expected_len {expected_len} != {}",
+                    dw * dh * 4
+                )));
+            }
+            // `write_rgba8` fills w*h*4 RGBA; swizzle to the BGRA every sink takes.
+            let mut out = vec![0u8; expected_len];
+            decoded.write_rgba8(&mut out);
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Ok(out)
+        } else if (dw, dh) == (ew, eh) {
+            let mut tmp = vec![0u8; dw * dh * 4];
+            decoded.write_rgba8(&mut tmp);
+            let mut out = vec![0u8; expected_len];
+            let row_bytes = w as usize * 4;
+            let src_stride = dw * 4;
+            for r in 0..h as usize {
+                let s_off = r * src_stride;
+                let d_off = r * row_bytes;
+                out[d_off..d_off + row_bytes].copy_from_slice(&tmp[s_off..s_off + row_bytes]);
+                for px in out[d_off..d_off + row_bytes].chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
+            Ok(out)
+        } else {
+            Err(CoreError::ScreenCodec(format!(
                 "h264 frame is {dw}x{dh}, header claims {w}x{h}"
-            )));
+            )))
         }
-        // `write_rgba8` fills w*h*4 RGBA; swizzle to the BGRA every sink takes.
-        let mut out = vec![0u8; expected_len];
-        decoded.write_rgba8(&mut out);
-        for px in out.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
-        Ok(out)
     }
 }
 
@@ -642,7 +673,7 @@ pub fn screen_profile_from_profile(
 /// containing `h264`; otherwise zstd. The decode side is not chosen here —
 /// the receiver dispatches per-frame on the wire tag.
 pub struct NegotiatedCodec {
-    want_h264: bool,
+    want_h264: std::sync::atomic::AtomicBool,
     h264: H264Codec,
     zstd: ZstdCodec,
     peer_h264: std::sync::atomic::AtomicBool,
@@ -653,11 +684,20 @@ impl NegotiatedCodec {
     /// stream start; the atomic keeps that lock-free from the frame pump.
     pub fn new(want_h264: bool, bitrate_bps: u32, peer_supports_h264: bool) -> Self {
         Self {
-            want_h264,
+            want_h264: std::sync::atomic::AtomicBool::new(want_h264),
             h264: H264Codec::new(bitrate_bps),
             zstd: ZstdCodec::default(),
             peer_h264: std::sync::atomic::AtomicBool::new(peer_supports_h264),
         }
+    }
+
+    pub fn set_want_h264(&self, yes: bool) {
+        self.want_h264
+            .store(yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn want_h264(&self) -> bool {
+        self.want_h264.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_peer_supports_h264(&self, yes: bool) {
@@ -724,7 +764,8 @@ impl NegotiatedCodec {
     }
 
     fn use_h264(&self) -> bool {
-        self.want_h264 && self.peer_h264.load(std::sync::atomic::Ordering::Relaxed)
+        self.want_h264.load(std::sync::atomic::Ordering::Relaxed)
+            && self.peer_h264.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The codec name the local UI reports.
@@ -1020,6 +1061,144 @@ impl<S: ScreenSource> ScreenSource for EncodedSource<S> {
     }
 }
 
+/// Composite a Windows DXGI pointer shape onto an uncompressed BGRA8 desktop buffer.
+///
+/// Supports `shape_type` values from `DXGI_OUTDUPL_POINTER_SHAPE_TYPE`:
+/// - `1` (`MONOCHROME`): 1-bpp AND mask followed vertically by 1-bpp XOR mask (`actual_h = shape_h / 2`)
+/// - `2` (`COLOR`): 32-bit BGRA bitmap alpha-blended onto `dst`
+/// - `4` (`MASKED_COLOR`): 32-bit BGR with mask byte (`A == 0` replaces, `A != 0` XORs)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn composite_bgra_cursor(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    pos_x: i32,
+    pos_y: i32,
+    shape_type: u32,
+    shape_w: u32,
+    shape_h: u32,
+    pitch: u32,
+    shape: &[u8],
+) {
+    if dst_w == 0
+        || dst_h == 0
+        || dst.len() < dst_w * dst_h * 4
+        || shape_w == 0
+        || shape_h == 0
+        || pitch == 0
+        || shape.is_empty()
+    {
+        return;
+    }
+    const TYPE_MONOCHROME: u32 = 1;
+    const TYPE_COLOR: u32 = 2;
+    const TYPE_MASKED_COLOR: u32 = 4;
+
+    let actual_h = if shape_type == TYPE_MONOCHROME {
+        (shape_h / 2) as i32
+    } else {
+        shape_h as i32
+    };
+    let w_i = shape_w as i32;
+    let pitch_usize = pitch as usize;
+    if actual_h <= 0 || w_i <= 0 {
+        return;
+    }
+
+    for sy in 0..actual_h {
+        let dy = pos_y + sy;
+        if dy < 0 || dy >= dst_h as i32 {
+            continue;
+        }
+        let dy_u = dy as usize;
+        for sx in 0..w_i {
+            let dx = pos_x + sx;
+            if dx < 0 || dx >= dst_w as i32 {
+                continue;
+            }
+            let d_off = (dy_u * dst_w + dx as usize) * 4;
+            match shape_type {
+                TYPE_COLOR => {
+                    let s_off = (sy as usize) * pitch_usize + (sx as usize) * 4;
+                    if s_off + 3 >= shape.len() {
+                        continue;
+                    }
+                    let a = shape[s_off + 3] as u16;
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 {
+                        dst[d_off] = shape[s_off];
+                        dst[d_off + 1] = shape[s_off + 1];
+                        dst[d_off + 2] = shape[s_off + 2];
+                        dst[d_off + 3] = 255;
+                    } else {
+                        let inv = 255 - a;
+                        dst[d_off] =
+                            ((shape[s_off] as u16 * a + dst[d_off] as u16 * inv + 127) / 255) as u8;
+                        dst[d_off + 1] =
+                            ((shape[s_off + 1] as u16 * a + dst[d_off + 1] as u16 * inv + 127)
+                                / 255) as u8;
+                        dst[d_off + 2] =
+                            ((shape[s_off + 2] as u16 * a + dst[d_off + 2] as u16 * inv + 127)
+                                / 255) as u8;
+                        dst[d_off + 3] = 255;
+                    }
+                }
+                TYPE_MONOCHROME => {
+                    let byte_col = (sx as usize) >> 3;
+                    let bit_mask = 0x80u8 >> ((sx as usize) & 7);
+                    let and_off = (sy as usize) * pitch_usize + byte_col;
+                    let xor_off = ((sy + actual_h) as usize) * pitch_usize + byte_col;
+                    if xor_off >= shape.len() {
+                        continue;
+                    }
+                    let and_bit = (shape[and_off] & bit_mask) != 0;
+                    let xor_bit = (shape[xor_off] & bit_mask) != 0;
+                    match (and_bit, xor_bit) {
+                        (false, false) => {
+                            dst[d_off] = 0;
+                            dst[d_off + 1] = 0;
+                            dst[d_off + 2] = 0;
+                            dst[d_off + 3] = 255;
+                        }
+                        (false, true) => {
+                            dst[d_off] = 255;
+                            dst[d_off + 1] = 255;
+                            dst[d_off + 2] = 255;
+                            dst[d_off + 3] = 255;
+                        }
+                        (true, false) => {}
+                        (true, true) => {
+                            dst[d_off] ^= 0xFF;
+                            dst[d_off + 1] ^= 0xFF;
+                            dst[d_off + 2] ^= 0xFF;
+                            dst[d_off + 3] = 255;
+                        }
+                    }
+                }
+                TYPE_MASKED_COLOR => {
+                    let s_off = (sy as usize) * pitch_usize + (sx as usize) * 4;
+                    if s_off + 3 >= shape.len() {
+                        continue;
+                    }
+                    if shape[s_off + 3] == 0 {
+                        dst[d_off] = shape[s_off];
+                        dst[d_off + 1] = shape[s_off + 1];
+                        dst[d_off + 2] = shape[s_off + 2];
+                    } else {
+                        dst[d_off] ^= shape[s_off];
+                        dst[d_off + 1] ^= shape[s_off + 1];
+                        dst[d_off + 2] ^= shape[s_off + 2];
+                    }
+                    dst[d_off + 3] = 255;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DxgiSource — real DXGI Desktop Duplication (Windows-only)
 // ---------------------------------------------------------------------------
@@ -1038,8 +1217,8 @@ mod dxgi {
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIAdapter1, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_WAIT_TIMEOUT,
-        DXGI_OUTDUPL_FRAME_INFO,
+        IDXGIAdapter1, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST,
+        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
@@ -1084,6 +1263,12 @@ mod dxgi {
         width: u32,
         height: u32,
         staging: Option<(u32, u32, ID3D11Texture2D)>,
+        last_desktop: Vec<u8>,
+        pointer_shape: Vec<u8>,
+        pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+        pointer_x: i32,
+        pointer_y: i32,
+        pointer_visible: bool,
     }
 
     /// D3D11/DXGI objects are COM objects tied to the creating thread; they are
@@ -1150,6 +1335,12 @@ mod dxgi {
             width: w,
             height: h,
             staging: None,
+            last_desktop: Vec::new(),
+            pointer_shape: Vec::new(),
+            pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO::default(),
+            pointer_x: 0,
+            pointer_y: 0,
+            pointer_visible: false,
         })
     }
 
@@ -1165,99 +1356,173 @@ mod dxgi {
     impl ScreenSource for DxgiSource {
         fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
             let mut guard = state()?;
-            let st = guard.as_mut().map_err(|e| e.clone())?;
+            let res = {
+                let st = guard.as_mut().map_err(|e| e.clone())?;
+                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut resource = None;
 
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource = None;
+                match unsafe { st.dup.AcquireNextFrame(0, &mut info, &mut resource) } {
+                    Ok(()) => Ok((info, resource)),
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                    Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => Err(e),
+                    Err(e) => {
+                        return Err(CoreError::ScreenRefused(format!("AcquireNextFrame: {e}")));
+                    }
+                }
+            };
 
-            match unsafe { st.dup.AcquireNextFrame(0, &mut info, &mut resource) } {
-                Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+            let (info, resource) = match res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    *guard = Err(CoreError::ScreenRefused(format!(
+                        "AcquireNextFrame access lost: {e}"
+                    )));
                     return Ok(None);
                 }
-                Err(e) => {
-                    return Err(CoreError::ScreenRefused(format!("AcquireNextFrame: {e}")));
+            };
+
+            let st = guard.as_mut().map_err(|e| e.clone())?;
+
+            if info.LastMouseUpdateTime != 0 {
+                st.pointer_visible = info.PointerPosition.Visible.as_bool();
+                st.pointer_x = info.PointerPosition.Position.x;
+                st.pointer_y = info.PointerPosition.Position.y;
+            }
+            if info.PointerShapeBufferSize > 0 {
+                let need = info.PointerShapeBufferSize as usize;
+                st.pointer_shape.resize(need, 0);
+                let mut req_size = 0u32;
+                let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                let shape_res = unsafe {
+                    st.dup.GetFramePointerShape(
+                        info.PointerShapeBufferSize,
+                        st.pointer_shape.as_mut_ptr() as *mut std::ffi::c_void,
+                        &mut req_size,
+                        &mut shape_info,
+                    )
+                };
+                if shape_res.is_ok() {
+                    st.pointer_shape.truncate(req_size as usize);
+                    st.pointer_info = shape_info;
                 }
             }
-
-            let Some(resource) = resource else {
-                let _ = unsafe { st.dup.ReleaseFrame() };
-                return Ok(None);
-            };
-
-            // Every early return past `AcquireNextFrame` must release the
-            // frame, or the duplication interface wedges: the next acquire
-            // returns DXGI_ERROR_INVALID_CALL forever.
-            let dup_tex: ID3D11Texture2D = match resource.cast::<ID3D11Texture2D>() {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = unsafe { st.dup.ReleaseFrame() };
-                    return Err(CoreError::ScreenRefused(format!("cast tex: {e}")));
-                }
-            };
 
             let w = st.width;
             let h = st.height;
-
-            let reuse_staging = st
-                .staging
-                .as_ref()
-                .is_some_and(|(sw, sh, _)| *sw == w && *sh == h);
-            if !reuse_staging {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut tex = None;
-                if let Err(e) = unsafe { st.dev.CreateTexture2D(&desc, None, Some(&mut tex)) } {
-                    let _ = unsafe { st.dup.ReleaseFrame() };
-                    return Err(CoreError::ScreenRefused(format!(
-                        "CreateTexture2D staging: {e}"
-                    )));
-                }
-                st.staging = Some((w, h, tex.unwrap()));
-            }
-            let staging = &st.staging.as_ref().unwrap().2;
-
-            unsafe { st.ctx.CopyResource(staging, &dup_tex) };
-
-            let mapped = {
-                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                if let Err(e) = unsafe { st.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m)) } {
-                    let _ = unsafe { st.dup.ReleaseFrame() };
-                    return Err(CoreError::ScreenRefused(format!("Map: {e}")));
-                }
-                m
-            };
-
-            let pitch = mapped.RowPitch as usize;
             let row_bytes = w as usize * 4;
-            let mut pixels = vec![0u8; row_bytes * h as usize];
-            let src = mapped.pData as *const u8;
-            if pitch == row_bytes {
-                unsafe { std::ptr::copy_nonoverlapping(src, pixels.as_mut_ptr(), pixels.len()) };
-            } else {
-                for row in 0..h as usize {
-                    let s = unsafe { src.add(row * pitch) };
-                    let d = &mut pixels[row * row_bytes..(row + 1) * row_bytes];
-                    unsafe { std::ptr::copy_nonoverlapping(s, d.as_mut_ptr(), row_bytes) };
+            let expected_len = row_bytes * h as usize;
+            let need_desktop_copy =
+                info.LastPresentTime != 0 || st.last_desktop.len() != expected_len;
+
+            if need_desktop_copy {
+                let Some(resource) = resource else {
+                    let _ = unsafe { st.dup.ReleaseFrame() };
+                    return Ok(None);
+                };
+
+                // Every early return past `AcquireNextFrame` must release the
+                // frame, or the duplication interface wedges: the next acquire
+                // returns DXGI_ERROR_INVALID_CALL forever.
+                let dup_tex: ID3D11Texture2D = match resource.cast::<ID3D11Texture2D>() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = unsafe { st.dup.ReleaseFrame() };
+                        return Err(CoreError::ScreenRefused(format!("cast tex: {e}")));
+                    }
+                };
+
+                let reuse_staging = st
+                    .staging
+                    .as_ref()
+                    .is_some_and(|(sw, sh, _)| *sw == w && *sh == h);
+                if !reuse_staging {
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
+                    let mut tex = None;
+                    if let Err(e) = unsafe { st.dev.CreateTexture2D(&desc, None, Some(&mut tex)) } {
+                        let _ = unsafe { st.dup.ReleaseFrame() };
+                        return Err(CoreError::ScreenRefused(format!(
+                            "CreateTexture2D staging: {e}"
+                        )));
+                    }
+                    st.staging = Some((w, h, tex.unwrap()));
                 }
+                let staging = &st.staging.as_ref().unwrap().2;
+
+                unsafe { st.ctx.CopyResource(staging, &dup_tex) };
+
+                let mapped = {
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    if let Err(e) =
+                        unsafe { st.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m)) }
+                    {
+                        let _ = unsafe { st.dup.ReleaseFrame() };
+                        return Err(CoreError::ScreenRefused(format!("Map: {e}")));
+                    }
+                    m
+                };
+
+                let pitch = mapped.RowPitch as usize;
+                st.last_desktop.resize(expected_len, 0);
+                let src = mapped.pData as *const u8;
+                if pitch == row_bytes {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src,
+                            st.last_desktop.as_mut_ptr(),
+                            expected_len,
+                        )
+                    };
+                } else {
+                    for row in 0..h as usize {
+                        let s = unsafe { src.add(row * pitch) };
+                        let d = &mut st.last_desktop[row * row_bytes..(row + 1) * row_bytes];
+                        unsafe { std::ptr::copy_nonoverlapping(s, d.as_mut_ptr(), row_bytes) };
+                    }
+                }
+
+                unsafe {
+                    st.ctx.Unmap(staging, 0);
+                }
+            } else if info.LastMouseUpdateTime == 0 {
+                let _ = unsafe { st.dup.ReleaseFrame() };
+                return Ok(None);
             }
 
             unsafe {
-                st.ctx.Unmap(staging, 0);
                 let _ = st.dup.ReleaseFrame();
+            }
+
+            if st.last_desktop.len() != expected_len {
+                return Ok(None);
+            }
+            let mut pixels = st.last_desktop.clone();
+            if st.pointer_visible && !st.pointer_shape.is_empty() {
+                super::composite_bgra_cursor(
+                    &mut pixels,
+                    w as usize,
+                    h as usize,
+                    st.pointer_x,
+                    st.pointer_y,
+                    st.pointer_info.Type,
+                    st.pointer_info.Width,
+                    st.pointer_info.Height,
+                    st.pointer_info.Pitch,
+                    &st.pointer_shape,
+                );
             }
 
             let rect = ScreenRect::new(0, 0, w as u16, h as u16)?;
@@ -2582,5 +2847,80 @@ mod h264_tests {
         assert!(!f2.compressed());
         assert_eq!((f2.rect.w, f2.rect.h), (64, 32));
         assert_eq!(f2.bytes.len(), 64 * 32 * 4);
+    }
+
+    #[test]
+    fn h264_roundtrip_handles_odd_dimensions() {
+        let (w, h) = (111, 75);
+        let codec = H264Codec::new(1_500_000);
+        let src = synthetic_frame(w, h, 0);
+        let pkt = codec.compress_frame(&src, w as u16, h as u16).unwrap();
+        let back = codec
+            .decompress_frame(&pkt, w as u16, h as u16, src.len())
+            .unwrap();
+        assert_eq!(back.len(), src.len());
+    }
+
+    #[test]
+    fn negotiated_codec_can_toggle_want_h264_at_runtime() {
+        use tetherly_core::ScreenCodec as _;
+
+        let sel = NegotiatedCodec::new(false, 1_000_000, true);
+        assert_eq!(sel.wire_tag(), tetherly_core::SCREEN_COMPRESS_ZSTD);
+        sel.set_want_h264(true);
+        assert!(sel.want_h264());
+        assert_eq!(sel.wire_tag(), tetherly_core::SCREEN_COMPRESS_H264);
+        sel.set_want_h264(false);
+        assert_eq!(sel.wire_tag(), tetherly_core::SCREEN_COMPRESS_ZSTD);
+    }
+
+    #[test]
+    fn composite_bgra_cursor_handles_color_mono_masked_and_clipping() {
+        // 8x8 white desktop
+        let mut dst = vec![255u8; 8 * 8 * 4];
+        // COLOR cursor (2x2 red with 100% alpha + 0% alpha) placed at (-1, 0)
+        let color_shape = [
+            0, 0, 255, 255, // clipped at x=-1
+            0, 0, 200, 255, // lands at (0, 0)
+            0, 0, 0, 0, // clipped at x=-1
+            0, 255, 0, 128, // 50% green over white at (0, 1)
+        ];
+        super::composite_bgra_cursor(&mut dst, 8, 8, -1, 0, 2, 2, 2, 8, &color_shape);
+        assert_eq!(&dst[0..4], &[0, 0, 200, 255]);
+        // At (0, 1): B=(0*128 + 255*127 + 127)/255 = 127, G=255
+        let p01 = (8 * 4)..(8 * 4 + 4);
+        assert_eq!(dst[p01.start + 1], 255);
+        assert!(dst[p01.start] < 135 && dst[p01.start] > 120);
+
+        // MONOCHROME cursor (2x2 actual -> height=4, pitch=1 byte/row):
+        // row0 AND=0b1100_0000 -> (0)=true, (1)=true
+        // row1 AND=0b0000_0000 -> (0)=false, (1)=false
+        // xor0 = 0b0100_0000 -> (1) inverted, (0) untouched
+        // xor1 = 0b0100_0000 -> (0)=black, (1)=white
+        let mono_shape = [0b1100_0000u8, 0b0000_0000, 0b0100_0000, 0b0100_0000];
+        let mut mono_dst = vec![100u8; 8 * 8 * 4];
+        super::composite_bgra_cursor(&mut mono_dst, 8, 8, 2, 2, 1, 2, 4, 1, &mono_shape);
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 8 + x) * 4;
+            [
+                mono_dst[o],
+                mono_dst[o + 1],
+                mono_dst[o + 2],
+                mono_dst[o + 3],
+            ]
+        };
+        assert_eq!(at(2, 2), [100, 100, 100, 100]); // and=1, xor=0 -> unchanged
+        assert_eq!(at(3, 2), [155, 155, 155, 255]); // and=1, xor=1 -> inverted
+        assert_eq!(at(2, 3), [0, 0, 0, 255]); // and=0, xor=0 -> black
+        assert_eq!(at(3, 3), [255, 255, 255, 255]); // and=0, xor=1 -> white
+
+        // MASKED_COLOR cursor: alpha=0 overwrites BGR, alpha!=0 XORs BGR
+        let masked_shape = [10, 20, 30, 0, 0xFF, 0x00, 0xFF, 0xFF];
+        let mut masked_dst = vec![100u8; 4 * 4 * 4];
+        super::composite_bgra_cursor(&mut masked_dst, 4, 4, 1, 1, 4, 2, 1, 8, &masked_shape);
+        let o0 = (4 + 1) * 4;
+        let o1 = (4 + 2) * 4;
+        assert_eq!(&masked_dst[o0..o0 + 4], &[10, 20, 30, 255]);
+        assert_eq!(&masked_dst[o1..o1 + 4], &[155, 100, 155, 255]);
     }
 }

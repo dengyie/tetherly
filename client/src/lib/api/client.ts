@@ -76,6 +76,12 @@ import type {
   Pairing,
   PeerTopologies,
   PinGrant,
+  RemoteSessionInputReport,
+  RemoteSessionInputRequest,
+  RemoteSessionPresetRequest,
+  RemoteSessionStartRequest,
+  RemoteSessionStatus,
+  RemoteSessionStopRequest,
   Settings,
   SettingsPatch,
   Shelf,
@@ -251,6 +257,25 @@ export class Api {
   }
   patchGestureMap(patch: GestureMapPatch): Promise<GestureMapDto> {
     return this.t.request("PATCH", "/api/v1/input/gesture", patch);
+  }
+
+  remoteSession(): Promise<RemoteSessionStatus> {
+    return this.t.request("GET", "/api/v1/remote/session");
+  }
+  startRemoteSession(req: RemoteSessionStartRequest): Promise<RemoteSessionStatus> {
+    return this.t.request("POST", "/api/v1/remote/session/start", req);
+  }
+  stopRemoteSession(req: RemoteSessionStopRequest = {}): Promise<RemoteSessionStatus> {
+    return this.t.request("POST", "/api/v1/remote/session/stop", req);
+  }
+  patchRemotePreset(req: RemoteSessionPresetRequest): Promise<RemoteSessionStatus> {
+    return this.t.request("PATCH", "/api/v1/remote/session/preset", req);
+  }
+  sendRemoteInput(req: RemoteSessionInputRequest): Promise<RemoteSessionInputReport> {
+    return this.t.request("POST", "/api/v1/remote/session/input", req);
+  }
+  fetchScreenFrame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<Uint8Array | null> {
+    return this.t.fetchFrame ? this.t.fetchFrame(afterSeq, timeoutMs, signal) : Promise.resolve(null);
   }
 
   transfers(): Promise<Transfers> {

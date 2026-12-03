@@ -35,6 +35,28 @@ export class HttpTransport implements Transport {
     return json as T;
   }
 
+  async fetchFrame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<Uint8Array | null> {
+    const headers: Record<string, string> = { "Tetherly-Client": "web/1.0.0" };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const qs = new URLSearchParams({ after_seq: String(afterSeq), timeout_ms: String(timeoutMs) });
+    const resp = await fetch(`/api/v1/screen/frame?${qs.toString()}`, {
+      method: "GET",
+      headers,
+      signal,
+    });
+    if (resp.status === 204) return null;
+    if (!resp.ok) {
+      let err: { code?: string; message?: string } | undefined;
+      try {
+        err = ((await resp.json()) as { error?: { code?: string; message?: string } }).error;
+      } catch {
+        // non-json error body
+      }
+      throw new ApiError(resp.status, err?.code ?? "internal", err?.message ?? resp.statusText);
+    }
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+
   subscribe(
     lastSeq: number | null,
     on: (e: ServerEvent) => void,

@@ -27,6 +27,7 @@
   import { applyTheme, type ThemeMode } from "./lib/ui/theme";
   import Overview from "./routes/Overview.svelte";
   import Devices from "./routes/Devices.svelte";
+  import RemoteDesktop from "./routes/RemoteDesktop.svelte";
   import Diagnostics from "./routes/Diagnostics.svelte";
   import Transfers from "./routes/Transfers.svelte";
   import Inbox from "./routes/Inbox.svelte";
@@ -79,8 +80,9 @@
   let mobileNavOpen = $state(false);
   let bannerDismissed = $state(false);
 
-  type Page = "overview" | "devices" | "transfers" | "inbox" | "activity" | "settings" | "layout" | "diagnostics";
+  type Page = "overview" | "devices" | "remote" | "transfers" | "inbox" | "activity" | "settings" | "layout" | "diagnostics";
   let page: Page = $state("overview");
+  let pendingRemotePeer: string | null = $state(null);
   let paletteOpen = $state(false);
   let shortcutsOpen = $state(false);
 
@@ -109,6 +111,7 @@
       items: [
         { id: "overview", label: "概览", icon: "home", hint: "本机状态、输入归属与配对", group: "使用" },
         { id: "devices", label: "设备", icon: "monitor", hint: "已配对与已屏蔽设备", group: "使用" },
+        { id: "remote", label: "远程桌面", icon: "desktop", hint: "查看并控制远端桌面", group: "使用" },
         { id: "layout", label: "布局", icon: "layout", hint: "2D 屏幕邻接与跨屏参数", group: "使用" },
       ],
     },
@@ -161,13 +164,25 @@
       }
     }
   }
+  function openRemote(peerId: string) {
+    pendingRemotePeer = peerId;
+    page = "remote";
+    mobileNavOpen = false;
+  }
+
   function onShellKey(e: KeyboardEvent) {
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest?.('[data-remote-canvas="1"]') ||
+      (typeof document !== "undefined" && document.activeElement?.closest?.('[data-remote-canvas="1"]'))
+    ) {
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       paletteOpen = !paletteOpen;
       return;
     }
-    const target = e.target as HTMLElement | null;
     const tag = target?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
       return;
@@ -500,7 +515,14 @@
           {#if page === "overview" && api}
             <Overview {devices} {system} {input} {pairing} transfers={transfers.transfers} inbox={inbox.inbox} {api} />
           {:else if page === "devices" && api}
-            <Devices list={[...devices.byId.values()]} {api} />
+            <Devices list={[...devices.byId.values()]} {api} onRemote={openRemote} />
+          {:else if page === "remote" && api}
+            <RemoteDesktop
+              devices={[...devices.byId.values()]}
+              {api}
+              initialPeer={pendingRemotePeer}
+              onPeerConsumed={() => (pendingRemotePeer = null)}
+            />
           {:else if page === "transfers" && api}
             <Transfers data={transfers.transfers} devices={[...devices.byId.values()]} {api} {shelfTick} domainTick={transfersTick} />
           {:else if page === "inbox" && api}

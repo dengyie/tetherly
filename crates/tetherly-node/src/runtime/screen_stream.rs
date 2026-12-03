@@ -866,6 +866,70 @@ impl Node {
                                             node.shared.screen_tile_motion_fallback_tiles_sent.store(*fallback_tiles, std::sync::atomic::Ordering::Relaxed);
                                             node.shared.screen_tile_motion_bytes_saved.store(*bytes_saved, std::sync::atomic::Ordering::Relaxed);
                                         }
+                                        ControlMsg::SetStreamEncoder { codec, scale_pct, fps, profile, bitrate_kbps, qp_max } => {
+                                            let next_h264 = match *codec {
+                                                1 => Some(false),
+                                                2 => Some(true),
+                                                _ => None,
+                                            };
+                                            if let Some(use_h264) = next_h264 {
+                                                if let Some(sel) = &node.shared.screen_encode_codec {
+                                                    sel.set_want_h264(use_h264);
+                                                }
+                                                node.refresh_screen_codec();
+                                                if use_h264 {
+                                                    let mut tile_cfg = node.shared.screen_tile_config.write().unwrap();
+                                                    if tile_cfg.enabled {
+                                                        tile_cfg.enabled = false;
+                                                    }
+                                                }
+                                            }
+                                            {
+                                                let mut engine = node.shared.screen_engine.lock().expect("screen");
+                                                engine.set_matrix_mode(tetherly_core::ScreenMatrixMode::Manual);
+                                                engine.matrix_coordinator_mut().set_auto_fps(false);
+                                                engine.matrix_coordinator_mut().set_auto_scale(false);
+                                                if *scale_pct > 0 {
+                                                    engine.set_scale_pct((*scale_pct).clamp(25, 100) as u32);
+                                                }
+                                                if *fps > 0 {
+                                                    engine.set_fps((*fps).clamp(5, 60) as u32);
+                                                }
+                                                if *bitrate_kbps > 0 {
+                                                    engine.set_bitrate_bps((*bitrate_kbps as u32).clamp(200, 20_000) * 1000);
+                                                }
+                                                let prof_opt = match *profile {
+                                                    1 => Some(tetherly_core::ScreenContentProfile::Text),
+                                                    2 => Some(tetherly_core::ScreenContentProfile::Motion),
+                                                    _ => None,
+                                                };
+                                                if let Some(p) = prof_opt {
+                                                    let actual_prof = engine.set_content_profile(p);
+                                                    if let Some(sel) = &node.shared.screen_encode_codec {
+                                                        sel.set_content_profile(actual_prof);
+                                                    }
+                                                    node.shared.screen_source.set_content_profile(actual_prof);
+                                                }
+                                                if *qp_max > 0 {
+                                                    let max_q = (*qp_max).clamp(10, 51);
+                                                    let min_q = max_q.saturating_sub(18).clamp(10, 32).min(max_q);
+                                                    let (amin, amax) = engine.set_qp_range(min_q, max_q);
+                                                    if let Some(sel) = &node.shared.screen_encode_codec {
+                                                        sel.set_qp_range(amin, amax);
+                                                    }
+                                                    node.shared.screen_source.set_qp_range(amin, amax);
+                                                }
+                                            }
+                                            node.shared.screen_bitrate_applied.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            node.shared.screen_fps_applied.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            node.shared.screen_scale_applied.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            node.shared.screen_profile_applied.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            node.shared.screen_source.force_idr();
+                                            if let Some(sel) = &node.shared.screen_encode_codec {
+                                                sel.force_idr();
+                                            }
+                                            node.shared.screen_pump_wake.notify_one();
+                                        }
                                         _ => {}
                                     }
                                     let (reply, dynamic_bitrate, dynamic_fps, dynamic_scale) = {
@@ -960,6 +1024,9 @@ impl Node {
                     node.shared.clock.unix_us(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                if let Some(sel) = &node.shared.screen_encode_codec {
+                    sel.set_want_h264(node.shared.cfg.screen_codec_h264);
+                }
                 node.reset_screen_frame_buffers();
             }
             let final_state = node.screen_state();
@@ -1124,8 +1191,14 @@ impl Node {
                                     let _ = presented_frame.apply_laser_pointer(laser);
                                 }
                             }
-                            let _ = node.shared.screen_sink.present(&presented_frame);
-                            *node.shared.screen_last_frame.lock().expect("last_frame") = Some(presented_frame.clone());
+                            if !node
+                                .shared
+                                .screen_embedded_viewer
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                let _ = node.shared.screen_sink.present(&presented_frame);
+                            }
+                            node.publish_screen_last_frame(presented_frame.clone());
                             if let Ok(mut slot) = node.shared.screen_recording.try_lock() {
                                 if let Some(sess) = slot.as_mut() {
                                     if sess.writer.is_none() {
@@ -2830,6 +2903,9 @@ impl Node {
                                                 }
                                             }
                                             if let Some(seq) = acked {
+                                                node.shared
+                                                    .screen_last_rx_codec_tag
+                                                    .store(codec_tag, std::sync::atomic::Ordering::Relaxed);
                                                 let arrival_us = node.shared.clock.unix_us();
                                                 receiver.push_playout(present_frame, arrival_us);
                                                 while let ScreenPlayoutAction::Play(ready_frame) = receiver.pop_playout(arrival_us) {
@@ -2863,11 +2939,17 @@ impl Node {
                                                             let _ = presented_frame.apply_laser_pointer(laser);
                                                         }
                                                     }
-                                                    let _ = node
+                                                    if !node
                                                         .shared
-                                                        .screen_sink
-                                                        .present(&presented_frame);
-                                                    *node.shared.screen_last_frame.lock().expect("last_frame") = Some(presented_frame.clone());
+                                                        .screen_embedded_viewer
+                                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                                    {
+                                                        let _ = node
+                                                            .shared
+                                                            .screen_sink
+                                                            .present(&presented_frame);
+                                                    }
+                                                    node.publish_screen_last_frame(presented_frame.clone());
                                                 }
                                                 *node
                                                     .shared
@@ -2986,6 +3068,9 @@ impl Node {
         *self.shared.screen_metric_ref_frame.write().unwrap() = None;
         *self.shared.screen_prev_frame.lock().expect("prev frame") = None;
         *self.shared.screen_last_frame.lock().expect("last frame") = None;
+        self.shared
+            .screen_last_rx_codec_tag
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         self.shared.screen_tile_cache_dict.lock().unwrap().clear();
         self.shared
             .screen_tile_cache_receiver
@@ -3137,7 +3222,7 @@ impl Node {
         };
         let full_w = frame.rect.w;
         let full_h = frame.rect.h;
-        *self.shared.screen_last_frame.lock().expect("last_frame") = Some(frame.clone());
+        self.publish_screen_last_frame(frame.clone());
 
         // ADR-107 / v2.21: Dynamic Region-of-Interest (ROI) viewport cropping
         let mut frame = {
@@ -4961,7 +5046,7 @@ impl Node {
 
     #[cfg(test)]
     pub fn set_screen_last_frame_for_test(&self, frame: ScreenFrame) {
-        *self.shared.screen_last_frame.lock().unwrap() = Some(frame);
+        self.publish_screen_last_frame(frame);
     }
 
     #[cfg(test)]
@@ -5041,6 +5126,162 @@ impl Node {
         let name = std::thread::current().name().unwrap_or("").to_string();
         if let Ok(mut guard) = slot.lock() {
             *guard = format!("{site}:{name}");
+        }
+    }
+
+    /// Resolve a remote desktop preset name (plus optional manual overrides)
+    /// into a `ControlMsg::SetStreamEncoder`, send it over the open screen
+    /// channel (`45720`), update local receiver playout mode, and store the
+    /// active preset name.
+    pub async fn screen_apply_remote_preset(
+        &self,
+        req: &tetherly_api::RemoteSessionPresetRequest,
+    ) -> Result<String, CoreError> {
+        let preset_name = req
+            .preset
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "smooth".to_string());
+
+        let (mut codec, mut scale_pct, mut fps, mut profile, mut bitrate_kbps, mut qp_max) =
+            match preset_name.as_str() {
+                "ultra_smooth" => (2u8, 50u8, 20u8, 2u8, 600u16, 44u8),
+                "smooth" => (2, 75, 24, 2, 1000, 40),
+                "balanced" => (2, 100, 24, 1, 2000, 34),
+                "sharp" => (2, 100, 30, 1, 4500, 26),
+                "lossless" => (1, 100, 24, 1, 0, 0),
+                other => {
+                    return Err(CoreError::InvalidPayload(format!(
+                        "unknown remote preset '{other}' (expected ultra_smooth|smooth|balanced|sharp|lossless)"
+                    )));
+                }
+            };
+
+        if let Some(c) = req.codec.as_deref().map(str::trim) {
+            codec = match c.to_ascii_lowercase().as_str() {
+                "zstd" => 1,
+                "h264" => 2,
+                other => {
+                    return Err(CoreError::InvalidPayload(format!(
+                        "unknown codec '{other}' (expected h264|zstd)"
+                    )));
+                }
+            };
+        }
+        if let Some(s) = req.scale_pct {
+            scale_pct = s.clamp(25, 100) as u8;
+        }
+        if let Some(f) = req.fps {
+            fps = f.clamp(5, 60) as u8;
+        }
+        if let Some(b) = req.bitrate_kbps {
+            bitrate_kbps = b.clamp(200, 20_000) as u16;
+        }
+        if let Some(p) = req.profile.as_deref().map(str::trim) {
+            profile = match p.to_ascii_lowercase().as_str() {
+                "text" => 1,
+                "motion" => 2,
+                other => {
+                    return Err(CoreError::InvalidPayload(format!(
+                        "unknown profile '{other}' (expected text|motion)"
+                    )));
+                }
+            };
+        }
+        if let Some(q) = req.qp_max {
+            qp_max = q.clamp(10, 51);
+        }
+
+        let playout = if preset_name == "sharp" {
+            tetherly_core::ScreenPlayoutMode::Adaptive
+        } else {
+            tetherly_core::ScreenPlayoutMode::ZeroLatency
+        };
+        self.screen_set_playout_mode(playout);
+
+        self.send_screen_control(ControlMsg::SetStreamEncoder {
+            codec,
+            scale_pct,
+            fps,
+            profile,
+            bitrate_kbps,
+            qp_max,
+        })
+        .await?;
+
+        *self.shared.remote_session_preset.lock().expect("rs_preset") = Some(preset_name.clone());
+        Ok(preset_name)
+    }
+
+    /// Publish a decoded frame into `screen_last_frame` with a strictly
+    /// monotonic generation id so reconnects / seq=0 test frames never stall.
+    pub(super) fn publish_screen_last_frame(&self, frame: ScreenFrame) {
+        let mut guard = self.shared.screen_last_frame.lock().expect("last_frame");
+        *guard = Some(frame);
+        self.shared
+            .screen_frame_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(guard);
+        self.shared.screen_frame_notify.notify_waiters();
+    }
+
+    /// Wait up to `timeout` for a viewer-received uncompressed screen frame
+    /// newer than `after_seq`, packing `[gen: u64 LE][w: u32 LE][h: u32 LE][RGBA8]`
+    /// directly for HTTP / Tauri IPC delivery.
+    pub async fn wait_screen_frame_rgba(
+        &self,
+        after_seq: u64,
+        timeout: std::time::Duration,
+    ) -> Option<Vec<u8>> {
+        let pack_if_newer = || -> Option<Vec<u8>> {
+            let guard = self.shared.screen_last_frame.lock().expect("last_frame");
+            let frame_gen = self
+                .shared
+                .screen_frame_gen
+                .load(std::sync::atomic::Ordering::Acquire);
+            let f = guard.as_ref()?;
+            if frame_gen == 0 || frame_gen <= after_seq || f.compressed() {
+                return None;
+            }
+            let w = f.rect.w as usize;
+            let h = f.rect.h as usize;
+            let expected = w.checked_mul(h)?.checked_mul(4)?;
+            if f.bytes.len() != expected {
+                return None;
+            }
+            let mut out = Vec::with_capacity(16 + expected);
+            out.extend_from_slice(&frame_gen.to_le_bytes());
+            out.extend_from_slice(&(f.rect.w as u32).to_le_bytes());
+            out.extend_from_slice(&(f.rect.h as u32).to_le_bytes());
+            if matches!(f.format, tetherly_core::PixelFormat::Bgra8) {
+                for px in f.bytes.chunks_exact(4) {
+                    out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            } else {
+                for px in f.bytes.chunks_exact(4) {
+                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            Some(out)
+        };
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.shared.screen_frame_notify.notified();
+            if let Some(pkt) = pack_if_newer() {
+                return Some(pkt);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            if tokio::time::timeout(deadline - now, notified)
+                .await
+                .is_err()
+            {
+                return pack_if_newer();
+            }
         }
     }
 }

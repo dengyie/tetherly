@@ -71,6 +71,11 @@ pub(super) use tetherly_api::{
     PeerProfileUpdated,
     PinGrant,
     RemoteActionRefreshRequest,
+    RemoteSessionInputReport,
+    RemoteSessionInputRequest,
+    RemoteSessionPresetRequest,
+    RemoteSessionStartRequest,
+    RemoteSessionStopRequest,
     ScreenAnnotationAdded,
     ScreenAnnotationCreateRequest,
     ScreenAnnotations,
@@ -361,6 +366,13 @@ pub(super) fn allowed(path: &str) -> Option<&'static [&'static str]> {
         "/api/v1/input/tunnel/attach" | "/api/v1/input/tunnel/release" => Some(&["POST"]),
         "/api/v1/input/policy" => Some(&["GET", "PATCH"]),
         "/api/v1/input/gesture" => Some(&["GET", "PATCH"]),
+        // ADR-138: embedded remote desktop session & control domain.
+        "/api/v1/remote/session" => Some(&["GET"]),
+        "/api/v1/remote/session/start"
+        | "/api/v1/remote/session/stop"
+        | "/api/v1/remote/session/input" => Some(&["POST"]),
+        "/api/v1/remote/session/preset" => Some(&["PATCH"]),
+        "/api/v1/screen/frame" => Some(&["GET"]),
         // §165: handoff (URL/resource inbox) domain.
         "/api/v1/handoff" | "/api/v1/handoff/inbox" => Some(&["GET", "DELETE"]),
         "/api/v1/handoff/send" | "/api/v1/handoff/send/multi" => Some(&["POST"]),
@@ -951,6 +963,12 @@ pub(super) async fn route(
         ("PATCH", "/api/v1/input/policy") => patch_input_policy(node, query, body).await,
         ("GET", "/api/v1/input/gesture") => Ok(json(200, &crate::apiv1::model::gesture_map(node))),
         ("PATCH", "/api/v1/input/gesture") => patch_input_gesture(node, body).await,
+        // ADR-138: embedded remote desktop session & control domain.
+        ("GET", "/api/v1/remote/session") => get_remote_session_status(node).await,
+        ("POST", "/api/v1/remote/session/start") => post_remote_session_start(node, body).await,
+        ("POST", "/api/v1/remote/session/stop") => post_remote_session_stop(node, body).await,
+        ("POST", "/api/v1/remote/session/input") => post_remote_session_input(node, body).await,
+        ("PATCH", "/api/v1/remote/session/preset") => patch_remote_session_preset(node, body).await,
         // §165: handoff (URL/resource inbox) domain.
         ("POST", "/api/v1/handoff/send") => post_handoff_send(node, query, body).await,
         ("POST", "/api/v1/handoff/send/multi") => post_handoff_send_multi(node, query, body).await,
@@ -1015,6 +1033,7 @@ pub(super) async fn route(
         }
         // §167: screen streaming domain.
         ("GET", "/api/v1/screen") => get_screen_status(node).await,
+        ("GET", "/api/v1/screen/frame") => get_screen_frame(node, query).await,
         ("POST", "/api/v1/screen/allow") => Ok(json(
             200,
             &crate::apiv1::model::screen_control_of(node.screen_allow_reported()),

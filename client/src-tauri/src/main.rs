@@ -94,6 +94,39 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    /// Raw binary GET against the loopback daemon with one 401 token refresh retry.
+    pub async fn request_bytes(
+        &self,
+        path: &str,
+        request_timeout: std::time::Duration,
+    ) -> Result<proxy::ProxyBytesReply, proxy::ProxyError> {
+        let token = self.token();
+        let reply = proxy::request_bytes_with_timeouts(
+            self.port,
+            &token,
+            path,
+            tetherly_loopback::CONNECT_TIMEOUT,
+            request_timeout,
+        )
+        .await?;
+        if reply.status == 401 {
+            let refreshed = self.refresh_token();
+            if refreshed != token {
+                return proxy::request_bytes_with_timeouts(
+                    self.port,
+                    &refreshed,
+                    path,
+                    tetherly_loopback::CONNECT_TIMEOUT,
+                    request_timeout,
+                )
+                .await;
+            }
+        }
+        Ok(reply)
+    }
+}
+
 const BANNER_UNKNOWN: u8 = 0;
 const BANNER_OFF: u8 = 1;
 const BANNER_ON: u8 = 2;
@@ -265,6 +298,32 @@ fn link_state(
     })
 }
 
+#[tauri::command]
+async fn screen_frame(
+    daemon: State<'_, Daemon>,
+    after_seq: u64,
+    timeout_ms: Option<u64>,
+) -> Result<tauri::ipc::Response, String> {
+    let wait_ms = timeout_ms.unwrap_or(200).min(5000);
+    let path = format!("/api/v1/screen/frame?after_seq={after_seq}&timeout_ms={wait_ms}");
+    let req_timeout = std::time::Duration::from_millis((wait_ms + 2500).clamp(3000, 10_000));
+    let reply = daemon
+        .request_bytes(&path, req_timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    if reply.status == 204 {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    }
+    if reply.status >= 400 {
+        let msg = serde_json::from_slice::<serde_json::Value>(&reply.body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(ToString::to_string))
+            .unwrap_or_else(|| format!("HTTP {}", reply.status));
+        return Err(msg);
+    }
+    Ok(tauri::ipc::Response::new(reply.body))
+}
+
 fn run() {
     let shell_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -317,7 +376,12 @@ fn run() {
             false,
         )))
         .manage(BannerSwitchCache::new())
-        .invoke_handler(tauri::generate_handler![api, link_state, stage_send_files])
+        .invoke_handler(tauri::generate_handler![
+            api,
+            link_state,
+            screen_frame,
+            stage_send_files
+        ])
         .setup(|app| {
             let start_minimized =
                 std::env::args().any(|a| a == "--minimized" || a == "--autostart");

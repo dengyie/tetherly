@@ -619,6 +619,31 @@ mod tests {
             v1_required_tier("POST", "/api/v1/transfers/client"),
             Some(Tier::Write)
         );
+        // ADR-138: embedded remote desktop endpoints must remain accessible to `client.token` (Read/Write).
+        assert_eq!(
+            v1_required_tier("GET", "/api/v1/remote/session"),
+            Some(Tier::Read)
+        );
+        assert_eq!(
+            v1_required_tier("GET", "/api/v1/screen/frame"),
+            Some(Tier::Read)
+        );
+        assert_eq!(
+            v1_required_tier("POST", "/api/v1/remote/session/start"),
+            Some(Tier::Write)
+        );
+        assert_eq!(
+            v1_required_tier("POST", "/api/v1/remote/session/stop"),
+            Some(Tier::Write)
+        );
+        assert_eq!(
+            v1_required_tier("POST", "/api/v1/remote/session/input"),
+            Some(Tier::Write)
+        );
+        assert_eq!(
+            v1_required_tier("PATCH", "/api/v1/remote/session/preset"),
+            Some(Tier::Write)
+        );
         assert_eq!(v1_required_tier("GET", "/api/v1/doctor"), Some(Tier::Read));
         assert_eq!(V1_ADMIN_PATHS.len(), 12, "new admin paths extend this pin");
     }

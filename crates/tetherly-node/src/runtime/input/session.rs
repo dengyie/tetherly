@@ -9,6 +9,7 @@ impl Node {
     /// controller's first Move frame re-places it inside the session window.
     /// Nothing here touches edge state — Session mode has no boundaries.
     pub fn enter_session(&self) {
+        let embedded = self.is_embedded_remote_session();
         let events = {
             let mut engine = self.shared.input_engine.lock().expect("engine");
             engine.clear_stale_remote();
@@ -28,8 +29,15 @@ impl Node {
             let (w, h) = crate::platform::screen_size();
             sink.cursor = (w / 2, h / 2);
         }
-        *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Remote);
-        self.emit(UiEvent::input_seat_changed("remote", true, None));
+        if embedded {
+            // Embedded UI remote desktop never traps the local physical cursor
+            // or arms the global keyboard swallow hook; only viewer window events
+            // drive the session.
+            self.disarm_input_capture();
+        } else {
+            *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Remote);
+        }
+        self.emit(UiEvent::input_seat_changed("remote", !embedded, None));
     }
 
     /// Target side: leave Session mode. Flushes every held key/button via the
@@ -346,6 +354,13 @@ impl Node {
         }
         *self.shared.remote_session.lock().expect("remote_session") = None;
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+        *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
+        self.shared
+            .remote_session_embedded
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.shared
+            .screen_embedded_viewer
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // Session-scoped screen consent: the accept path may have auto-allowed
         // streaming — pull it back so the peer cannot re-dial 45720 after the
         // session without a fresh grant. An operator allow granted before the
@@ -445,6 +460,13 @@ impl Node {
             let peer = DeviceId::parse(&s.peer_id).ok();
             *self.shared.remote_session.lock().expect("remote_session") = None;
             *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+            *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
+            self.shared
+                .remote_session_embedded
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.shared
+                .screen_embedded_viewer
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             if self
                 .shared
                 .remote_session_auto_allowed

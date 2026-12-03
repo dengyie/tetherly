@@ -47,6 +47,20 @@ export class TauriTransport implements Transport {
     return reply.body as T;
   }
 
+  async fetchFrame(afterSeq: number, timeoutMs = 200): Promise<Uint8Array | null> {
+    const buf = await tauri().core.invoke<ArrayBuffer | Uint8Array>("screen_frame", {
+      afterSeq,
+      timeoutMs,
+    });
+    const bytes =
+      buf instanceof ArrayBuffer
+        ? new Uint8Array(buf)
+        : ArrayBuffer.isView(buf)
+          ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+          : new Uint8Array(0);
+    return bytes.byteLength === 0 ? null : bytes;
+  }
+
   subscribe(
     _lastSeq: number | null,
     on: (e: ServerEvent) => void,

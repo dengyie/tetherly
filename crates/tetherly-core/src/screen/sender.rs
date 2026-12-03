@@ -1042,7 +1042,8 @@ impl ScreenSender {
             // Tile dynamic local motion vector estimation controls are handled at node runtime level (ADR-126).
             | ControlMsg::SetScreenTileMotionMode { .. }
             | ControlMsg::ResetScreenTileMotionMode
-            | ControlMsg::TileMotionSync { .. } => Ok(None),
+            | ControlMsg::TileMotionSync { .. }
+            | ControlMsg::SetStreamEncoder { .. } => Ok(None),
         }
     }
 
