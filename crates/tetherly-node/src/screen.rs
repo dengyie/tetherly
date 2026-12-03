@@ -392,7 +392,8 @@ impl H264Codec {
             let mut config = openh264::encoder::EncoderConfig::new()
                 .bitrate(openh264::encoder::BitRate::from_bps(state.bitrate_bps))
                 .max_frame_rate(openh264::encoder::FrameRate::from_hz(state.fps as f32))
-                .qp(qp_range);
+                .qp(qp_range)
+                .skip_frames(false);
             if state.profile == tetherly_core::ScreenContentProfile::Motion {
                 config = config.usage_type(openh264::encoder::UsageType::CameraVideoRealTime);
             }
@@ -897,6 +898,7 @@ impl<S: ScreenSource> ScreenSource for ScaledSource<S> {
 
     fn force_idr(&self) {
         self.codec.force_idr();
+        self.inner.force_idr();
     }
 
     fn set_bitrate_bps(&self, bps: u32) {
@@ -1281,6 +1283,7 @@ mod dxgi {
     unsafe impl Sync for DxgiState {}
 
     static COM_INIT: AtomicBool = AtomicBool::new(false);
+    static FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
     static DXGI_STATE: OnceLock<Mutex<Result<DxgiState, CoreError>>> = OnceLock::new();
 
     fn ensure_com() {
@@ -1354,7 +1357,37 @@ mod dxgi {
         }
     }
 
+    fn emit_cached_desktop(st: &DxgiState) -> Result<Option<ScreenFrame>, CoreError> {
+        let w = st.width;
+        let h = st.height;
+        let expected_len = w as usize * h as usize * 4;
+        if st.last_desktop.len() != expected_len {
+            return Ok(None);
+        }
+        let mut pixels = st.last_desktop.clone();
+        if st.pointer_visible && !st.pointer_shape.is_empty() {
+            super::composite_bgra_cursor(
+                &mut pixels,
+                w as usize,
+                h as usize,
+                st.pointer_x,
+                st.pointer_y,
+                st.pointer_info.Type,
+                st.pointer_info.Width,
+                st.pointer_info.Height,
+                st.pointer_info.Pitch,
+                &st.pointer_shape,
+            );
+        }
+        let rect = ScreenRect::new(0, 0, w as u16, h as u16)?;
+        ScreenFrame::raw(0, rect, PixelFormat::Bgra8, pixels).map(Some)
+    }
+
     impl ScreenSource for DxgiSource {
+        fn force_idr(&self) {
+            FORCE_REFRESH.store(true, Ordering::Release);
+        }
+
         fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
             let mut guard = state()?;
             let res = {
@@ -1364,7 +1397,15 @@ mod dxgi {
 
                 match unsafe { st.dup.AcquireNextFrame(0, &mut info, &mut resource) } {
                     Ok(()) => Ok((info, resource)),
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        let expected_len = st.width as usize * st.height as usize * 4;
+                        if st.last_desktop.len() == expected_len
+                            && FORCE_REFRESH.swap(false, Ordering::AcqRel)
+                        {
+                            return emit_cached_desktop(st);
+                        }
+                        return Ok(None);
+                    }
                     Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => Err(e),
                     Err(e) => {
                         return Err(CoreError::ScreenRefused(format!("AcquireNextFrame: {e}")));
@@ -1507,27 +1548,8 @@ mod dxgi {
                 let _ = st.dup.ReleaseFrame();
             }
 
-            if st.last_desktop.len() != expected_len {
-                return Ok(None);
-            }
-            let mut pixels = st.last_desktop.clone();
-            if st.pointer_visible && !st.pointer_shape.is_empty() {
-                super::composite_bgra_cursor(
-                    &mut pixels,
-                    w as usize,
-                    h as usize,
-                    st.pointer_x,
-                    st.pointer_y,
-                    st.pointer_info.Type,
-                    st.pointer_info.Width,
-                    st.pointer_info.Height,
-                    st.pointer_info.Pitch,
-                    &st.pointer_shape,
-                );
-            }
-
-            let rect = ScreenRect::new(0, 0, w as u16, h as u16)?;
-            ScreenFrame::raw(0, rect, PixelFormat::Bgra8, pixels).map(Some)
+            FORCE_REFRESH.store(false, Ordering::Release);
+            emit_cached_desktop(st)
         }
     }
 
@@ -1945,6 +1967,11 @@ impl ScreenSource for SystemSource {
     #[cfg(any(windows, target_os = "macos", unix))]
     fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
         self.inner.grab()
+    }
+
+    #[cfg(any(windows, target_os = "macos", unix))]
+    fn force_idr(&self) {
+        self.inner.force_idr();
     }
 
     #[cfg(not(any(windows, target_os = "macos", unix)))]
@@ -2923,5 +2950,35 @@ mod h264_tests {
         let o1 = (4 + 2) * 4;
         assert_eq!(&masked_dst[o0..o0 + 4], &[10, 20, 30, 255]);
         assert_eq!(&masked_dst[o1..o1 + 4], &[155, 100, 155, 255]);
+    }
+
+    #[test]
+    fn h264_low_bitrate_motion_never_emits_empty_skip_frames() {
+        let codec = H264Codec::new(600_000);
+        codec.set_fps(24);
+        codec.set_content_profile(tetherly_core::ScreenContentProfile::Motion);
+        codec.set_qp_range(26, 44);
+        let (w, h) = (768u16, 576u16);
+        for idx in 0..8usize {
+            let mut bgra = vec![0u8; w as usize * h as usize * 4];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let o = (y * w as usize + x) * 4;
+                    bgra[o] = ((x * 5 + idx * 37) & 0xFF) as u8;
+                    bgra[o + 1] = ((y * 7 + idx * 19) & 0xFF) as u8;
+                    bgra[o + 2] = (((x ^ y) + idx * 53) & 0xFF) as u8;
+                    bgra[o + 3] = 255;
+                }
+            }
+            let enc = codec.compress_frame(&bgra, w, h).expect("h264 encode");
+            assert!(
+                !enc.is_empty(),
+                "openh264 emitted 0-byte skipped frame at index {idx}"
+            );
+            let dec = codec
+                .decompress_frame(&enc, w, h, w as usize * h as usize * 4)
+                .expect("h264 decode");
+            assert_eq!(dec.len(), w as usize * h as usize * 4);
+        }
     }
 }

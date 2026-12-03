@@ -924,6 +924,7 @@ impl Node {
                                             node.shared.screen_fps_applied.store(true, std::sync::atomic::Ordering::Relaxed);
                                             node.shared.screen_scale_applied.store(true, std::sync::atomic::Ordering::Relaxed);
                                             node.shared.screen_profile_applied.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            *node.shared.screen_prev_frame.lock().expect("prev frame") = None;
                                             node.shared.screen_source.force_idr();
                                             if let Some(sel) = &node.shared.screen_encode_codec {
                                                 sel.force_idr();
@@ -932,17 +933,18 @@ impl Node {
                                         }
                                         _ => {}
                                     }
-                                    let (reply, dynamic_bitrate, dynamic_fps, dynamic_scale) = {
+                                    let (prev_state, reply, dynamic_bitrate, dynamic_fps, dynamic_scale) = {
                                         let mut engine = node
                                             .shared
                                             .screen_engine
                                             .lock()
                                             .expect("screen");
+                                        let prev_state = engine.state();
                                         let reply = engine.on_control_with_time(msg, now_us);
                                         let bitrate = engine.bitrate_bps();
                                         let fps = engine.fps_target();
                                         let scale = engine.scale_pct();
-                                        (reply, bitrate, fps, scale)
+                                        (prev_state, reply, bitrate, fps, scale)
                                     };
                                     if let Some(sel) = &node.shared.screen_encode_codec {
                                         if sel.bitrate_bps() != dynamic_bitrate {
@@ -964,6 +966,13 @@ impl Node {
                                         ScreenState::Allowed | ScreenState::Streaming
                                     );
                                     if cur_state.is_streaming() {
+                                        if prev_state != ScreenState::Streaming {
+                                            *node.shared.screen_prev_frame.lock().expect("prev frame") = None;
+                                            node.shared.screen_source.force_idr();
+                                            if let Some(sel) = &node.shared.screen_encode_codec {
+                                                sel.force_idr();
+                                            }
+                                        }
                                         node.shared.screen_pump_wake.notify_one();
                                     }
                                     node.emit(UiEvent::screen_state_changed(
@@ -4765,6 +4774,10 @@ impl Node {
         if !frame.compressed() {
             if let Some(codec) = full_frame_codec {
                 let encoded = codec.compress_frame(&frame.bytes, frame.rect.w, frame.rect.h)?;
+                if encoded.is_empty() {
+                    engine.consume_pacing(now_us);
+                    return Ok(None);
+                }
                 if encoded.len() < frame.bytes.len() {
                     frame = ScreenFrame {
                         codec_tag: codec.wire_tag(),
