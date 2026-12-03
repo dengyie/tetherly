@@ -1067,6 +1067,7 @@ impl<S: ScreenSource> ScreenSource for EncodedSource<S> {
 /// - `1` (`MONOCHROME`): 1-bpp AND mask followed vertically by 1-bpp XOR mask (`actual_h = shape_h / 2`)
 /// - `2` (`COLOR`): 32-bit BGRA bitmap alpha-blended onto `dst`
 /// - `4` (`MASKED_COLOR`): 32-bit BGR with mask byte (`A == 0` replaces, `A != 0` XORs)
+#[cfg(any(windows, test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composite_bgra_cursor(
     dst: &mut [u8],
