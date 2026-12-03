@@ -5,7 +5,7 @@
 use super::coalesce::Coalescer;
 use super::journal::{Frame, Journal};
 use super::model;
-use super::project::{diagnostic_payload, project, Key};
+use super::project::{diagnostic_payload_if_unmapped, project, Key};
 use crate::Node;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use tetherly_api::{Device, Event, Topic};
 use tokio::sync::broadcast;
 
 /// Frames kept for `Last-Event-ID` replay.
-pub const REPLAY_FRAMES: usize = 1_024;
+pub const REPLAY_FRAMES: usize = 128;
 /// Coalescing tick: the latency floor of a pushed change.
 pub const FLUSH_TICK: Duration = Duration::from_millis(100);
 
@@ -87,21 +87,29 @@ pub fn diff_devices(
     current: Vec<Device>,
     only: Option<&str>,
 ) -> Vec<Event> {
+    diff_devices_ref(known, &current, only)
+}
+
+fn diff_devices_ref(
+    known: &mut HashMap<String, Device>,
+    current: &[Device],
+    only: Option<&str>,
+) -> Vec<Event> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::with_capacity(current.len());
     for d in current {
         if only.is_some_and(|id| id != d.id) {
             continue;
         }
-        seen.insert(d.id.clone());
-        if known.get(&d.id) != Some(&d) {
+        seen.insert(d.id.as_str());
+        if known.get(&d.id) != Some(d) {
             known.insert(d.id.clone(), d.clone());
-            out.push(Event::DeviceUpdated { device: d });
+            out.push(Event::DeviceUpdated { device: d.clone() });
         }
     }
     let mut gone: Vec<String> = known
         .keys()
-        .filter(|id| only.is_none_or(|o| o == id.as_str()) && !seen.contains(*id))
+        .filter(|id| only.is_none_or(|o| o == id.as_str()) && !seen.contains(id.as_str()))
         .cloned()
         .collect();
     gone.sort();
@@ -128,6 +136,7 @@ fn mark_everything(c: &mut Coalescer) {
 }
 
 async fn pump(hub: Arc<EventHub>, node: Node) {
+    const FLUSH_TICK_MS: u64 = 100;
     let mut events = node.subscribe();
     let mut stop = node.shutdown_signal();
     let mut known: HashMap<String, Device> = model::devices(&node)
@@ -136,9 +145,15 @@ async fn pump(hub: Arc<EventHub>, node: Node) {
         .collect();
     let mut c = Coalescer::default();
     let start = tokio::time::Instant::now();
-    let mut tick = tokio::time::interval(FLUSH_TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut flush_deadline: Option<tokio::time::Instant> = None;
     loop {
+        if flush_deadline.is_none() && !c.is_empty() {
+            let now_ms = start.elapsed().as_millis() as u64;
+            if let Some(delay_ms) = c.next_wake_delay_ms(now_ms, FLUSH_TICK_MS) {
+                flush_deadline =
+                    Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms));
+            }
+        }
         tokio::select! {
             _ = stop.changed() => {
                 if *stop.borrow() {
@@ -147,10 +162,11 @@ async fn pump(hub: Arc<EventHub>, node: Node) {
             }
             res = events.recv() => match res {
                 Ok(ev) => {
+                    let marks = project(&ev);
                     // §216: telemetry with no resource mark is forwarded
                     // verbatim (uncollided, one frame per event) so CLI
                     // watchers see every diagnostic at full granularity.
-                    if let Some(payload) = diagnostic_payload(&ev) {
+                    if let Some(payload) = diagnostic_payload_if_unmapped(&ev, marks.is_empty()) {
                         let kind = payload
                             .get("kind")
                             .and_then(|k| k.as_str())
@@ -160,17 +176,44 @@ async fn pump(hub: Arc<EventHub>, node: Node) {
                             diagnostic: tetherly_api::DiagnosticFrame { kind, payload },
                         });
                     }
-                    for m in project(&ev) {
+                    let mut saw_urgent = false;
+                    for m in marks {
+                        if !m.noisy {
+                            saw_urgent = true;
+                        }
                         c.mark(m.key, m.noisy);
                     }
+                    if saw_urgent {
+                        let urgent_at = tokio::time::Instant::now() + FLUSH_TICK;
+                        flush_deadline = Some(match flush_deadline {
+                            Some(existing) if existing < urgent_at => existing,
+                            _ => urgent_at,
+                        });
+                    }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => mark_everything(&mut c),
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    mark_everything(&mut c);
+                    flush_deadline = Some(tokio::time::Instant::now() + FLUSH_TICK);
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            _ = tick.tick() => {
-                let due = c.due(start.elapsed().as_millis() as u64);
+            _ = async {
+                if let Some(dl) = flush_deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if flush_deadline.is_some() => {
+                flush_deadline = None;
+                let now_ms = start.elapsed().as_millis() as u64;
+                let due = c.due(now_ms);
                 if !due.is_empty() {
                     resolve(&hub, &node, due, &mut known).await;
+                }
+                if !c.is_empty() {
+                    if let Some(delay_ms) = c.next_wake_delay_ms(now_ms, FLUSH_TICK_MS) {
+                        flush_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms));
+                    }
                 }
             }
         }
@@ -182,14 +225,14 @@ async fn resolve(hub: &EventHub, node: &Node, keys: Vec<Key>, known: &mut HashMa
     for key in keys {
         match key {
             Key::Device(id) => {
-                let all = devices.get_or_insert_with(|| model::devices(node)).clone();
-                for ev in diff_devices(known, all, Some(&id)) {
+                let all = devices.get_or_insert_with(|| model::devices(node));
+                for ev in diff_devices_ref(known, all, Some(&id)) {
                     hub.publish(&ev);
                 }
             }
             Key::Devices => {
-                let all = devices.get_or_insert_with(|| model::devices(node)).clone();
-                for ev in diff_devices(known, all, None) {
+                let all = devices.get_or_insert_with(|| model::devices(node));
+                for ev in diff_devices_ref(known, all, None) {
                     hub.publish(&ev);
                 }
             }

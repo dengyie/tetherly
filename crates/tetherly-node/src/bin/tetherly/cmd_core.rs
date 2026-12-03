@@ -450,13 +450,41 @@ pub(crate) async fn run(
     // every future visitor until process restart.
     let pump = node.clone_handle();
     tokio::spawn(async move {
+        let wake = pump.screen_pump_notify();
+        let mut stop = pump.shutdown_signal();
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(16));
         // A blocking grab overruns the 16ms tick constantly: skip
         // missed ticks instead of bursting catch-up grabs.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut backoff = std::time::Duration::from_millis(250);
         loop {
-            tick.tick().await;
+            if !pump.screen_is_streaming() {
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                if !pump.screen_is_streaming() {
+                    tokio::select! {
+                        _ = stop.changed() => {
+                            if *stop.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ = &mut notified => {}
+                    }
+                }
+                tick.reset();
+            }
+            tokio::select! {
+                _ = stop.changed() => {
+                    if *stop.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {}
+            }
+            if *stop.borrow() {
+                break;
+            }
             if !pump.screen_is_pacing_ready() {
                 continue;
             }
@@ -476,12 +504,12 @@ pub(crate) async fn run(
     // §6.3 tray takeover watchdog: while a shell claims `tray_owner=client`
     // the built-in tray hides; if the shell goes silent past the reclaim
     // window (keepalive fed by the SSE layer per frame + ping), the tray
-    // comes back automatically. Cheap 1s poll; state changes are rare.
+    // comes back automatically. Check every 3s (reclaim timeout is 10s).
     {
         let node = node.clone_handle();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 if node.tray_keepalive_expired()
                     && matches!(
                         node.set_tray_owner(tetherly_api::TrayOwner::Daemon),

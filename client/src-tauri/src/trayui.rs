@@ -11,6 +11,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -31,6 +32,53 @@ pub const TOGGLE_REQUEST: &str = "tetherly://toggle-share";
 /// Payload channel the tray uses to tell the app "user clicked reclaim keyboard/mouse".
 pub const RECLAIM_REQUEST: &str = "tetherly://reclaim-input";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedTray {
+    pub state: TrayState,
+    pub tooltip: String,
+    pub status_text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrayDiff {
+    pub icon: bool,
+    pub tooltip: bool,
+    pub status_text: bool,
+    pub toggle_state: bool,
+    pub reclaim_enabled: bool,
+}
+
+impl TrayDiff {
+    pub fn any(&self) -> bool {
+        self.icon || self.tooltip || self.status_text || self.toggle_state || self.reclaim_enabled
+    }
+}
+
+pub fn tray_render_diff(prev: Option<&RenderedTray>, next: &RenderedTray) -> TrayDiff {
+    match prev {
+        None => TrayDiff {
+            icon: true,
+            tooltip: true,
+            status_text: true,
+            toggle_state: true,
+            reclaim_enabled: true,
+        },
+        Some(p) => TrayDiff {
+            icon: p.state != next.state,
+            tooltip: p.tooltip != next.tooltip,
+            status_text: p.status_text != next.status_text,
+            toggle_state: (p.state == TrayState::Paused) != (next.state == TrayState::Paused)
+                || (p.state == TrayState::Offline) != (next.state == TrayState::Offline),
+            reclaim_enabled: (p.state == TrayState::Remote) != (next.state == TrayState::Remote),
+        },
+    }
+}
+
+struct TrayInner {
+    fold: TrayFold,
+    last_rendered: Option<RenderedTray>,
+}
+
 /// Everything the tray needs to re-render on a state change.
 pub struct TrayUi<R: Runtime> {
     icon_local: tauri::image::Image<'static>,
@@ -41,7 +89,7 @@ pub struct TrayUi<R: Runtime> {
     status_item: MenuItem<R>,
     reclaim_item: MenuItem<R>,
     toggle_item: MenuItem<R>,
-    fold: Mutex<TrayFold>,
+    inner: Mutex<TrayInner>,
 }
 
 impl<R: Runtime> TrayUi<R> {
@@ -127,31 +175,45 @@ impl<R: Runtime> TrayUi<R> {
             status_item: status,
             reclaim_item: reclaim,
             toggle_item: toggle,
-            fold: Mutex::new(TrayFold::default()),
+            inner: Mutex::new(TrayInner {
+                fold: TrayFold::default(),
+                last_rendered: Some(RenderedTray {
+                    state: TrayState::Offline,
+                    tooltip: TrayState::Offline.tooltip(None),
+                    status_text: "daemon 未连接".to_string(),
+                }),
+            }),
         })
     }
 
-    /// Fold one forwarded event frame (bare payload, §4.3) and re-render if
-    /// anything changed. `link_up` comes from the SSE connection state.
-    /// Returns whether the seat WAS remote before this frame — the caller
-    /// needs the old value to classify takeover vs. return notifications.
+    /// Fold one forwarded event frame (bare payload, §4.3) and re-render only
+    /// the OS tray fields that changed. `link_up` comes from the SSE connection
+    /// state. Returns whether the seat WAS remote before this frame.
     pub fn on_event(&self, link_up: bool, ty: &str, data: &serde_json::Value) -> bool {
-        let was_remote = {
-            let fold = self.fold.lock().expect("tray fold");
-            fold.state(link_up) == TrayState::Remote
-        };
-        {
-            let mut fold = self.fold.lock().expect("tray fold");
-            fold.apply(ty, data);
+        let mut inner = self.inner.lock().expect("tray fold");
+        let was_remote = inner.fold.state(link_up) == TrayState::Remote;
+        if !inner.fold.apply(ty, data) {
+            return was_remote;
         }
-        self.render(link_up);
+        let next = RenderedTray {
+            state: inner.fold.state(link_up),
+            tooltip: inner.fold.tooltip_line(link_up),
+            status_text: inner.fold.status_line(link_up),
+        };
+        let diff = tray_render_diff(inner.last_rendered.as_ref(), &next);
+        if !diff.any() {
+            return was_remote;
+        }
+        inner.last_rendered = Some(next.clone());
+        drop(inner);
+        self.apply_diff(&diff, &next);
         was_remote
     }
 
     /// Whether the CURRENT folded state is remote (a peer holds the wheel).
     pub fn is_remote(&self) -> bool {
-        let fold = self.fold.lock().expect("tray fold");
-        fold.state(true) == TrayState::Remote
+        let inner = self.inner.lock().expect("tray fold");
+        inner.fold.state(true) == TrayState::Remote
     }
 
     /// The SSE link changed state; offline masks a stale fold.
@@ -160,28 +222,53 @@ impl<R: Runtime> TrayUi<R> {
     }
 
     fn render(&self, link_up: bool) {
-        let fold = self.fold.lock().expect("tray fold");
-        let state = fold.state(link_up);
-        let tooltip = fold.tooltip_line(link_up);
-        let status_text = fold.status_line(link_up);
-        drop(fold);
-        let icon = match state {
-            TrayState::Local => &self.icon_local,
-            TrayState::Remote => &self.icon_remote,
-            TrayState::Paused => &self.icon_paused,
-            TrayState::Offline => &self.icon_offline,
-        }
-        .clone();
-        let _ = self.icon.set_icon(Some(icon));
-        let _ = self.icon.set_tooltip(Some(tooltip));
-        let _ = self.status_item.set_text(status_text);
-        let toggle_text = match state {
-            TrayState::Paused => "恢复共享",
-            _ => "暂停共享",
+        let mut inner = self.inner.lock().expect("tray fold");
+        let next = RenderedTray {
+            state: inner.fold.state(link_up),
+            tooltip: inner.fold.tooltip_line(link_up),
+            status_text: inner.fold.status_line(link_up),
         };
-        let _ = self.toggle_item.set_text(toggle_text);
-        let _ = self.toggle_item.set_enabled(state != TrayState::Offline);
-        let _ = self.reclaim_item.set_enabled(state == TrayState::Remote);
+        let diff = tray_render_diff(inner.last_rendered.as_ref(), &next);
+        if !diff.any() {
+            return;
+        }
+        inner.last_rendered = Some(next.clone());
+        drop(inner);
+        self.apply_diff(&diff, &next);
+    }
+
+    fn apply_diff(&self, diff: &TrayDiff, next: &RenderedTray) {
+        if diff.icon {
+            let icon = match next.state {
+                TrayState::Local => &self.icon_local,
+                TrayState::Remote => &self.icon_remote,
+                TrayState::Paused => &self.icon_paused,
+                TrayState::Offline => &self.icon_offline,
+            }
+            .clone();
+            let _ = self.icon.set_icon(Some(icon));
+        }
+        if diff.tooltip {
+            let _ = self.icon.set_tooltip(Some(next.tooltip.as_str()));
+        }
+        if diff.status_text {
+            let _ = self.status_item.set_text(next.status_text.as_str());
+        }
+        if diff.toggle_state {
+            let toggle_text = match next.state {
+                TrayState::Paused => "恢复共享",
+                _ => "暂停共享",
+            };
+            let _ = self.toggle_item.set_text(toggle_text);
+            let _ = self
+                .toggle_item
+                .set_enabled(next.state != TrayState::Offline);
+        }
+        if diff.reclaim_enabled {
+            let _ = self
+                .reclaim_item
+                .set_enabled(next.state == TrayState::Remote);
+        }
     }
 }
 
@@ -204,16 +291,47 @@ pub fn hide_instead_of_close(label: &str) -> bool {
     label == MAIN_LABEL
 }
 
-/// Surface the main window, rebuilding it from tauri.conf.json if it was
-/// destroyed (defensive: close is intercepted, but never leave the menu dead).
+/// Reclaim the hidden `"main"` WebView after 45s so closing to tray frees
+/// renderer/GPU RAM instead of keeping a hidden browser process alive 24/7.
+pub const MAIN_IDLE_RECLAIM: Duration = Duration::from_secs(45);
+static MAIN_HIDE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Schedule destruction of the hidden `"main"` window after [`MAIN_IDLE_RECLAIM`].
+/// Calling [`show_main_window`] before the timer fires cancels reclamation.
+pub fn schedule_main_idle_reclaim<R: Runtime>(app: &AppHandle<R>) {
+    let gen_id = MAIN_HIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(MAIN_IDLE_RECLAIM).await;
+        if MAIN_HIDE_GEN.load(Ordering::SeqCst) != gen_id {
+            return;
+        }
+        let inner = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if MAIN_HIDE_GEN.load(Ordering::SeqCst) != gen_id {
+                return;
+            }
+            if let Some(w) = inner.get_webview_window(MAIN_LABEL) {
+                if !w.is_visible().unwrap_or(false) {
+                    tracing::info!("main window: idle reclaim -> destroy");
+                    let _ = w.destroy();
+                }
+            }
+        });
+    });
+}
+
+/// Surface the main window, rebuilding it from tauri.conf.json when lazy-created
+/// or previously reclaimed on idle.
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    MAIN_HIDE_GEN.fetch_add(1, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
 
     let w = match app.get_webview_window(MAIN_LABEL) {
         Some(w) => w,
         None => {
-            tracing::warn!("main window missing; rebuilding from config");
+            tracing::info!("main window: creating from config");
             let Some(cfg) = app
                 .config()
                 .app
@@ -335,6 +453,32 @@ pub const DOUBLE_CLICK_GUARD_MS: u64 = 250;
 
 static LAST_BLUR_HIDE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PANEL_SHOW_MS: AtomicU64 = AtomicU64::new(0);
+static PANEL_HIDE_GEN: AtomicU64 = AtomicU64::new(0);
+static PENDING_PANEL_H: AtomicU64 = AtomicU64::new(0);
+const PANEL_IDLE_RECLAIM: Duration = Duration::from_secs(120);
+
+fn schedule_panel_idle_reclaim<R: Runtime>(app: &AppHandle<R>) {
+    let gen_id = PANEL_HIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(PANEL_IDLE_RECLAIM).await;
+        if PANEL_HIDE_GEN.load(Ordering::SeqCst) != gen_id {
+            return;
+        }
+        let inner = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if PANEL_HIDE_GEN.load(Ordering::SeqCst) != gen_id {
+                return;
+            }
+            if let Some(w) = inner.get_webview_window(TRAY_PANEL_LABEL) {
+                if !w.is_visible().unwrap_or(false) {
+                    tracing::info!("tray panel: idle reclaim -> destroy");
+                    let _ = w.destroy();
+                }
+            }
+        });
+    });
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -438,11 +582,18 @@ fn place_panel<R: Runtime>(
 
 /// Apply a content-reported height to the open panel and re-anchor it so a
 /// bottom-anchored (Windows) panel grows upward instead of under the taskbar.
+/// When hidden, defer the OS resize until the next show.
 pub fn resize_panel<R: Runtime>(app: &AppHandle<R>, height: f64) {
+    let h = height.clamp(PANEL_MIN_H, PANEL_MAX_H);
     let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) else {
+        PENDING_PANEL_H.store(h.to_bits(), Ordering::SeqCst);
         return;
     };
-    let h = height.clamp(PANEL_MIN_H, PANEL_MAX_H);
+    if !panel.is_visible().unwrap_or(false) {
+        PENDING_PANEL_H.store(h.to_bits(), Ordering::SeqCst);
+        return;
+    }
+    PENDING_PANEL_H.store(0, Ordering::SeqCst);
     let _ = panel.set_size(tauri::LogicalSize::new(PANEL_W, h));
     if PANEL_ANCHOR == PanelAnchor::BottomRight {
         place_panel(app, &panel, None, None, PANEL_W, h);
@@ -622,12 +773,14 @@ fn ensure_tray_panel<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::WebviewWin
             #[cfg(windows)]
             configure_windows_tray_panel(&w);
             let wh = w.clone();
+            let app_for_blur = app.clone();
             w.on_window_event(move |e| {
                 if let tauri::WindowEvent::Focused(false) = e {
                     if wh.is_visible().unwrap_or(false) {
                         LAST_BLUR_HIDE_MS.store(now_ms(), Ordering::SeqCst);
                         tracing::info!("tray panel: focus lost -> hide");
                         let _ = wh.hide();
+                        schedule_panel_idle_reclaim(&app_for_blur);
                     }
                 }
             });
@@ -640,26 +793,19 @@ fn ensure_tray_panel<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::WebviewWin
     }
 }
 
-/// Pre-build the hidden tray panel shortly after startup so the first tray
-/// click opens instantaneously without cold-starting the WebView.
-pub fn prewarm_panel<R: Runtime>(app: &AppHandle<R>) {
-    if ensure_tray_panel(app).is_some() {
-        tracing::info!("tray panel pre-warmed");
-    }
-}
-
 /// Explicitly hide the tray popover (SPA close / open-main / Esc actions).
 pub fn hide_tray_panel<R: Runtime>(app: &AppHandle<R>) {
     if let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) {
         if panel.is_visible().unwrap_or(false) {
             LAST_BLUR_HIDE_MS.store(now_ms(), Ordering::SeqCst);
             let _ = panel.hide();
+            schedule_panel_idle_reclaim(app);
         }
     }
 }
 
-/// Toggle the frameless tray panel. It is created lazily (or pre-warmed
-/// hidden), anchored per [`PANEL_ANCHOR`] on the monitor of the click, then
+/// Toggle the frameless tray panel. It is created lazily (and reclaimed after
+/// idle hide), anchored per [`PANEL_ANCHOR`] on the monitor of the click, then
 /// shown/hidden. Focus-out hides it cleanly without close+reopen flicker.
 pub fn toggle_panel<R: Runtime>(
     app: &AppHandle<R>,
@@ -687,8 +833,10 @@ pub fn toggle_panel<R: Runtime>(
         PanelClickDecision::Ignore => {}
         PanelClickDecision::Hide => {
             let _ = panel.hide();
+            schedule_panel_idle_reclaim(app);
         }
         PanelClickDecision::Show => {
+            PANEL_HIDE_GEN.fetch_add(1, Ordering::SeqCst);
             LAST_PANEL_SHOW_MS.store(now, Ordering::SeqCst);
             #[cfg(target_os = "macos")]
             {
@@ -701,14 +849,20 @@ pub fn toggle_panel<R: Runtime>(
                 }
                 configure_macos_tray_panel(&panel);
             }
-            // Re-anchor on every open so multi-monitor moves follow the click.
-            let h = panel
-                .inner_size()
-                .ok()
-                .zip(panel.scale_factor().ok())
-                .map(|(s, k)| f64::from(s.height) / k)
-                .filter(|h| *h > 0.0)
-                .unwrap_or(PANEL_H);
+            let pending_bits = PENDING_PANEL_H.swap(0, Ordering::SeqCst);
+            let h = if pending_bits != 0 {
+                let ph = f64::from_bits(pending_bits).clamp(PANEL_MIN_H, PANEL_MAX_H);
+                let _ = panel.set_size(tauri::LogicalSize::new(PANEL_W, ph));
+                ph
+            } else {
+                panel
+                    .inner_size()
+                    .ok()
+                    .zip(panel.scale_factor().ok())
+                    .map(|(s, k)| f64::from(s.height) / k)
+                    .filter(|h| *h > 0.0)
+                    .unwrap_or(PANEL_H)
+            };
             place_panel(
                 app,
                 &panel,
@@ -950,4 +1104,49 @@ mod main_window_tests {
     }
 
     use super::MAIN_LABEL as MAIN;
+
+    #[test]
+    fn tray_render_diff_skips_unchanged_fields() {
+        use super::{tray_render_diff, RenderedTray, TrayDiff};
+        use crate::tray::TrayState;
+
+        let local = RenderedTray {
+            state: TrayState::Local,
+            tooltip: "Tetherly · 键鼠在本机".into(),
+            status_text: "键鼠在本机".into(),
+        };
+        assert_eq!(tray_render_diff(Some(&local), &local), TrayDiff::default());
+
+        let with_peer_count = RenderedTray {
+            state: TrayState::Local,
+            tooltip: "Tetherly · 键鼠在本机（1 台设备在线）".into(),
+            status_text: "键鼠在本机".into(),
+        };
+        assert_eq!(
+            tray_render_diff(Some(&local), &with_peer_count),
+            TrayDiff {
+                icon: false,
+                tooltip: true,
+                status_text: false,
+                toggle_state: false,
+                reclaim_enabled: false,
+            }
+        );
+
+        let remote = RenderedTray {
+            state: TrayState::Remote,
+            tooltip: "Tetherly · 键鼠在 win".into(),
+            status_text: "键鼠在 win".into(),
+        };
+        assert_eq!(
+            tray_render_diff(Some(&local), &remote),
+            TrayDiff {
+                icon: true,
+                tooltip: true,
+                status_text: true,
+                toggle_state: false,
+                reclaim_enabled: true,
+            }
+        );
+    }
 }

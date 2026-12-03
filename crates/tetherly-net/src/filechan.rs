@@ -18,7 +18,7 @@ use crate::codec::read_len_prefixed;
 use crate::error::NetError;
 use std::time::Duration;
 use tetherly_core::hex_sha256;
-use tetherly_crypto::{aead_open, aead_seal, counter_nonce, file_token};
+use tetherly_crypto::{aead_open, aead_seal, counter_nonce, file_token, FileCipher};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const FILE_MAGIC: [u8; 4] = *b"TFL1";
@@ -84,32 +84,59 @@ async fn timed_write_len_prefixed<W: AsyncWrite + Unpin>(
     timed_flush(w, timeout).await
 }
 
-async fn timed_read_len_prefixed<R: AsyncRead + Unpin>(
+async fn timed_read_len_prefixed_into<R: AsyncRead + Unpin>(
     r: &mut R,
     timeout: Duration,
-) -> Result<Vec<u8>, NetError> {
+    buf: &mut Vec<u8>,
+) -> Result<(), NetError> {
     let mut len_buf = [0u8; 4];
     timed_read_exact(r, &mut len_buf, timeout).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > crate::codec::MAX_OUTER {
         return Err(NetError::TooLarge);
     }
-    let mut buf = vec![0u8; len];
-    timed_read_exact(r, &mut buf, timeout).await?;
-    Ok(buf)
+    buf.resize(len, 0);
+    timed_read_exact(r, buf, timeout).await
+}
+
+fn init_chunk_aad(id: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(id.len() + 8);
+    aad.extend_from_slice(id.as_bytes());
+    aad.resize(id.len() + 8, 0);
+    aad
+}
+
+#[cfg(test)]
+fn aad_for(id: &str, chan_offset: u64) -> Vec<u8> {
+    let mut aad = init_chunk_aad(id);
+    update_chunk_aad(&mut aad, id.len(), chan_offset);
+    aad
+}
+
+fn update_chunk_aad(aad: &mut [u8], id_len: usize, chan_offset: u64) {
+    aad[id_len..].copy_from_slice(&chan_offset.to_le_bytes());
+}
+
+fn pack_sealed_chunk(
+    cipher: &FileCipher,
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plain: &[u8],
+    frame_buf: &mut Vec<u8>,
+) -> Result<(), NetError> {
+    frame_buf.clear();
+    frame_buf.resize(4, 0);
+    cipher.seal_append(nonce, aad, plain, frame_buf)?;
+    let ct_len = frame_buf.len() - 4;
+    if ct_len > crate::codec::MAX_OUTER {
+        return Err(NetError::TooLarge);
+    }
+    frame_buf[..4].copy_from_slice(&(ct_len as u32).to_be_bytes());
+    Ok(())
 }
 
 pub fn token_for(handshake_hash: &[u8; 32], transfer_id: &str) -> [u8; 32] {
     file_token(handshake_hash, transfer_id.as_bytes())
-}
-
-/// `id || chan_offset_le` — the per-chunk AAD. Binds each chunk to its exact
-/// channel position so a chunk cannot be relocated across a resume boundary.
-fn aad_for(id: &str, chan_offset: u64) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(id.len() + 8);
-    aad.extend_from_slice(id.as_bytes());
-    aad.extend_from_slice(&chan_offset.to_le_bytes());
-    aad
 }
 
 /// Send `data[start..]` as encrypted chunks, where `start` is the absolute
@@ -147,15 +174,19 @@ async fn send_chunks_from_inner<W: AsyncWrite + Unpin>(
     timed_write_len_prefixed(w, transfer_id.as_bytes(), FILE_CHUNK_TIMEOUT).await?;
     timed_write_len_prefixed(w, &total.to_be_bytes(), FILE_CHUNK_TIMEOUT).await?;
     timed_write_len_prefixed(w, &start.to_be_bytes(), FILE_CHUNK_TIMEOUT).await?;
+    let cipher = FileCipher::new(token);
+    let mut aad = init_chunk_aad(transfer_id);
+    let id_len = transfer_id.len();
+    let mut frame_buf = Vec::with_capacity(4 + CHUNK + 16);
     let mut off = 0usize;
     while off < data.len() {
         let end = (off + CHUNK).min(data.len());
         let chan_offset = start + off as u64;
         let counter = chan_offset / CHUNK as u64 + 1;
         let nonce = counter_nonce(counter);
-        let aad = aad_for(transfer_id, chan_offset);
-        let ct = aead_seal(token, &nonce, &aad, &data[off..end])?;
-        timed_write_len_prefixed(w, &ct, FILE_CHUNK_TIMEOUT).await?;
+        update_chunk_aad(&mut aad, id_len, chan_offset);
+        pack_sealed_chunk(&cipher, &nonce, &aad, &data[off..end], &mut frame_buf)?;
+        timed_write_all(w, &frame_buf, FILE_CHUNK_TIMEOUT).await?;
         off = end;
     }
     timed_flush(w, FILE_CHUNK_TIMEOUT).await?;
@@ -212,6 +243,10 @@ where
     timed_write_len_prefixed(w, &start.to_be_bytes(), FILE_CHUNK_TIMEOUT).await?;
 
     let mut buf = vec![0u8; CHUNK];
+    let cipher = FileCipher::new(token);
+    let mut aad = init_chunk_aad(transfer_id);
+    let id_len = transfer_id.len();
+    let mut frame_buf = Vec::with_capacity(4 + CHUNK + 16);
     let mut sent = start;
     while sent < total {
         let want = ((total - sent) as usize).min(CHUNK);
@@ -219,9 +254,9 @@ where
         let chan_offset = sent;
         let counter = chan_offset / CHUNK as u64 + 1;
         let nonce = counter_nonce(counter);
-        let aad = aad_for(transfer_id, chan_offset);
-        let ct = aead_seal(token, &nonce, &aad, &buf[..want])?;
-        timed_write_len_prefixed(w, &ct, FILE_CHUNK_TIMEOUT).await?;
+        update_chunk_aad(&mut aad, id_len, chan_offset);
+        pack_sealed_chunk(&cipher, &nonce, &aad, &buf[..want], &mut frame_buf)?;
+        timed_write_all(w, &frame_buf, FILE_CHUNK_TIMEOUT).await?;
         sent += want as u64;
         on_chunk(chan_offset, want)?;
     }
@@ -385,14 +420,19 @@ where
     if start % CHUNK as u64 != 0 || start as usize != out.len() || out.len() as u64 > total {
         return Err(NetError::Handshake);
     }
+    let cipher = FileCipher::new(token);
+    let mut aad = init_chunk_aad(expected_id);
+    let id_len = expected_id.len();
+    let mut ct_buf = Vec::with_capacity(CHUNK + 16);
+    let mut pt_buf = Vec::with_capacity(CHUNK);
     while (out.len() as u64) < total {
-        let ct = timed_read_len_prefixed(r, FILE_CHUNK_TIMEOUT).await?;
+        timed_read_len_prefixed_into(r, FILE_CHUNK_TIMEOUT, &mut ct_buf).await?;
         let chan_offset = out.len() as u64;
         let counter = chan_offset / CHUNK as u64 + 1;
         let nonce = counter_nonce(counter);
-        let aad = aad_for(expected_id, chan_offset);
-        let pt = aead_open(token, &nonce, &aad, &ct)?;
-        out.extend_from_slice(&pt);
+        update_chunk_aad(&mut aad, id_len, chan_offset);
+        cipher.open_into(&nonce, &aad, &ct_buf, &mut pt_buf)?;
+        out.extend_from_slice(&pt_buf);
         if out.len() as u64 > total {
             return Err(NetError::TooLarge);
         }
@@ -469,20 +509,25 @@ where
     if start % CHUNK as u64 != 0 || start > total {
         return Err(NetError::Handshake);
     }
+    let cipher = FileCipher::new(token);
+    let mut aad = init_chunk_aad(expected_id);
+    let id_len = expected_id.len();
+    let mut ct_buf = Vec::with_capacity(CHUNK + 16);
+    let mut pt_buf = Vec::with_capacity(CHUNK);
     let mut received = start;
     while received < total {
-        let ct = timed_read_len_prefixed(r, FILE_CHUNK_TIMEOUT).await?;
+        timed_read_len_prefixed_into(r, FILE_CHUNK_TIMEOUT, &mut ct_buf).await?;
         let chan_offset = received;
         let counter = chan_offset / CHUNK as u64 + 1;
         let nonce = counter_nonce(counter);
-        let aad = aad_for(expected_id, chan_offset);
-        let pt = aead_open(token, &nonce, &aad, &ct)?;
-        let chunk_len = pt.len();
+        update_chunk_aad(&mut aad, id_len, chan_offset);
+        cipher.open_into(&nonce, &aad, &ct_buf, &mut pt_buf)?;
+        let chunk_len = pt_buf.len();
         if received + chunk_len as u64 > total {
             return Err(NetError::TooLarge);
         }
-        hasher.update(&pt);
-        timed_write_all(w, &pt, FILE_CHUNK_TIMEOUT).await?;
+        hasher.update(&pt_buf);
+        timed_write_all(w, &pt_buf, FILE_CHUNK_TIMEOUT).await?;
         received += chunk_len as u64;
         on_chunk(chan_offset, chunk_len)?;
     }
@@ -556,7 +601,8 @@ pub async fn recv_digest_trailer<R: AsyncRead + Unpin>(
     token: &[u8; 32],
     expected_id: &str,
 ) -> Result<[u8; 32], NetError> {
-    let ct = timed_read_len_prefixed(r, FILE_CHUNK_TIMEOUT).await?;
+    let mut ct = Vec::with_capacity(48);
+    timed_read_len_prefixed_into(r, FILE_CHUNK_TIMEOUT, &mut ct).await?;
     let pt = aead_open(
         token,
         &counter_nonce(TRAILER_COUNTER),

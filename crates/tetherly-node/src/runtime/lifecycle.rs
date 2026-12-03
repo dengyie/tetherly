@@ -582,6 +582,8 @@ impl Node {
             heartbeat_config: Mutex::new(HeartbeatConfig::default()),
             link_trackers: Mutex::new(HashMap::new()),
             reconnect_wake: tokio::sync::Notify::new(),
+            screen_pump_wake: Arc::new(tokio::sync::Notify::new()),
+            reverse_dwell_wake: tokio::sync::Notify::new(),
             lan_promotions: Default::default(),
             audit_engine: Mutex::new(AuditEngine::new(500)),
             message_engine: Mutex::new(MessageEngine::new(200)),

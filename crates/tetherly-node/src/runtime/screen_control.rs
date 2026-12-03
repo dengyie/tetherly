@@ -24,6 +24,9 @@ impl Node {
             .as_ref()
             .map(|p| p.to_string());
         let state = self.screen_state();
+        if state.is_streaming() {
+            self.shared.screen_pump_wake.notify_one();
+        }
         let allowed = matches!(state, ScreenState::Allowed | ScreenState::Streaming);
         self.emit(UiEvent::screen_state_changed(state.as_str(), allowed, peer));
     }
@@ -39,6 +42,9 @@ impl Node {
             .as_ref()
             .map(|p| p.to_string());
         let state = self.screen_state();
+        if state.is_streaming() {
+            self.shared.screen_pump_wake.notify_one();
+        }
         let allowed = matches!(state, ScreenState::Allowed | ScreenState::Streaming);
         ScreenControlReport {
             ok: true,
@@ -61,6 +67,9 @@ impl Node {
             .as_ref()
             .map(|p| p.to_string());
         let state = self.screen_state();
+        if state.is_streaming() {
+            self.shared.screen_pump_wake.notify_one();
+        }
         let allowed = matches!(state, ScreenState::Allowed | ScreenState::Streaming);
         self.emit(UiEvent::screen_state_changed(state.as_str(), allowed, peer));
     }
@@ -76,6 +85,9 @@ impl Node {
             .as_ref()
             .map(|p| p.to_string());
         let state = self.screen_state();
+        if state.is_streaming() {
+            self.shared.screen_pump_wake.notify_one();
+        }
         let allowed = matches!(state, ScreenState::Allowed | ScreenState::Streaming);
         ScreenControlReport {
             ok: true,
@@ -162,6 +174,9 @@ impl Node {
             .as_ref()
             .map(|p| p.to_string());
         let state = self.screen_state();
+        if state.is_streaming() {
+            self.shared.screen_pump_wake.notify_one();
+        }
         let allowed = matches!(state, ScreenState::Allowed | ScreenState::Streaming);
         self.emit(UiEvent::screen_state_changed(state.as_str(), allowed, peer));
         outcome
@@ -212,6 +227,9 @@ impl Node {
 
         self.screen_start().await?;
         let state = self.screen_state();
+        if state.is_streaming() {
+            self.shared.screen_pump_wake.notify_one();
+        }
         let allowed = matches!(state, ScreenState::Allowed | ScreenState::Streaming);
         Ok(ScreenControlReport {
             ok: true,
@@ -266,6 +284,9 @@ impl Node {
             .as_ref()
             .map(|p| p.to_string());
         let state = self.screen_state();
+        if state.is_streaming() {
+            self.shared.screen_pump_wake.notify_one();
+        }
         let allowed = matches!(state, ScreenState::Allowed | ScreenState::Streaming);
         self.emit(UiEvent::screen_state_changed(state.as_str(), allowed, peer));
         Ok(())
@@ -282,6 +303,9 @@ impl Node {
             .as_ref()
             .map(|p| p.to_string());
         let state = self.screen_state();
+        if state.is_streaming() {
+            self.shared.screen_pump_wake.notify_one();
+        }
         let allowed = matches!(state, ScreenState::Allowed | ScreenState::Streaming);
         Ok(ScreenControlReport {
             ok: true,
@@ -309,6 +333,9 @@ impl Node {
             .as_ref()
             .map(|p| p.to_string());
         let state = self.screen_state();
+        if state.is_streaming() {
+            self.shared.screen_pump_wake.notify_one();
+        }
         let allowed = matches!(state, ScreenState::Allowed | ScreenState::Streaming);
         Ok(ScreenControlReport {
             ok: true,

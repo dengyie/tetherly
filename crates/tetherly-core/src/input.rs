@@ -131,7 +131,7 @@ impl InputEvent {
     }
 
     pub fn encode_payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16);
+        let mut out = Vec::with_capacity(32);
         out.extend_from_slice(&INPUT_MAGIC);
         out.push(INPUT_PROTO);
         out.extend_from_slice(&self.seq.to_be_bytes());
@@ -453,6 +453,24 @@ impl MemorySink {
             self.applied.pop_front();
         }
         self.applied.push_back(kind);
+    }
+
+    /// Mirror scalar sink state + append a single applied entry without cloning
+    /// the entire 256-entry `applied` ring buffer.
+    pub fn sync_from_kind(
+        &mut self,
+        cursor: (i32, i32),
+        buttons: u8,
+        keys_down: &[u16],
+        kind: InputKind,
+    ) {
+        self.cursor = cursor;
+        self.buttons = buttons;
+        if self.keys_down != keys_down {
+            self.keys_down.clear();
+            self.keys_down.extend_from_slice(keys_down);
+        }
+        self.record(kind);
     }
 }
 

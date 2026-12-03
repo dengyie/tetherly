@@ -24,6 +24,36 @@ impl Coalescer {
         *urgent |= !noisy;
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Next wake delay (ms) for an event-driven flush loop: `None` when idle,
+    /// `flush_tick_ms` if any mark is ready now (or urgent), else the earliest
+    /// noisy-cooldown deadline (at least `flush_tick_ms`).
+    pub fn next_wake_delay_ms(&self, now_ms: u64, flush_tick_ms: u64) -> Option<u64> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let mut earliest_ms = u64::MAX;
+        for (key, urgent) in &self.pending {
+            if *urgent {
+                return Some(flush_tick_ms);
+            }
+            match self.last_sent.get(key) {
+                None => return Some(flush_tick_ms),
+                Some(&sent) => {
+                    let elapsed = now_ms.saturating_sub(sent);
+                    if elapsed >= NOISY_INTERVAL_MS {
+                        return Some(flush_tick_ms);
+                    }
+                    earliest_ms = earliest_ms.min(NOISY_INTERVAL_MS - elapsed);
+                }
+            }
+        }
+        Some(earliest_ms.max(flush_tick_ms))
+    }
+
     /// Keys to resolve and publish now, in key order.
     pub fn due(&mut self, now_ms: u64) -> Vec<Key> {
         self.last_sent
@@ -108,5 +138,27 @@ mod tests {
         assert_eq!(c.due(0).len(), 100);
         c.due(NOISY_INTERVAL_MS * 2);
         assert_eq!(c.tracked(), 0);
+    }
+
+    #[test]
+    fn next_wake_delay_parks_when_empty_and_respects_noisy_cooldown() {
+        let mut c = Coalescer::default();
+        assert!(c.is_empty());
+        assert_eq!(c.next_wake_delay_ms(0, 100), None);
+
+        c.mark(dev("a"), true);
+        assert_eq!(c.next_wake_delay_ms(100, 100), Some(100));
+        assert_eq!(c.due(100), vec![dev("a")]);
+        assert!(c.is_empty());
+
+        c.mark(dev("a"), true);
+        assert_eq!(
+            c.next_wake_delay_ms(200, 100),
+            Some(NOISY_INTERVAL_MS - 100)
+        );
+
+        // Urgent mark tightens deadline back to flush tick.
+        c.mark(Key::System, false);
+        assert_eq!(c.next_wake_delay_ms(200, 100), Some(100));
     }
 }

@@ -467,27 +467,32 @@ impl Node {
         if device_id == self.shared.identity.device_id().as_str() {
             return;
         }
+        const MAX_DISCOVERED_PEERS: usize = 256;
         let now = self.shared.clock.unix_ms();
-        let is_new = !self
-            .shared
-            .discovered
-            .lock()
-            .expect("discovered")
-            .contains_key(device_id);
-        let info = DiscoveredPeerInfo {
-            device_id: device_id.to_string(),
-            name: name.to_string(),
-            addrs: addrs.iter().map(|s| s.to_string()).collect(),
-            port,
-            fp: fp.map(ToString::to_string),
-            caps: caps.iter().map(|s| s.to_string()).collect(),
-            last_seen_ms: now,
+        let is_new = {
+            let mut disc = self.shared.discovered.lock().expect("discovered");
+            let is_new = !disc.contains_key(device_id);
+            if is_new && disc.len() >= MAX_DISCOVERED_PEERS {
+                if let Some(oldest_id) = disc
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_seen_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    disc.remove(&oldest_id);
+                }
+            }
+            let info = DiscoveredPeerInfo {
+                device_id: device_id.to_string(),
+                name: name.to_string(),
+                addrs: addrs.iter().map(|s| s.to_string()).collect(),
+                port,
+                fp: fp.map(ToString::to_string),
+                caps: caps.iter().map(|s| s.to_string()).collect(),
+                last_seen_ms: now,
+            };
+            disc.insert(device_id.to_string(), info);
+            is_new
         };
-        self.shared
-            .discovered
-            .lock()
-            .expect("discovered")
-            .insert(device_id.to_string(), info);
 
         if self
             .trusted()
@@ -1472,16 +1477,30 @@ impl Node {
                 }
                 let trusted = node.trusted();
                 let live = node.live_peers();
+                let offline_peers: Vec<_> = trusted
+                    .into_iter()
+                    .filter(|peer| {
+                        !peer.revoked
+                            && !node.is_blocked(peer.device_id.as_str())
+                            && !live.iter().any(|l| l.device_id == peer.device_id)
+                    })
+                    .collect();
+                if offline_peers.is_empty() {
+                    tokio::select! {
+                        _ = stop.changed() => {
+                            if *stop.borrow() {
+                                break;
+                            }
+                        }
+                        _ = node.shared.reconnect_wake.notified() => backoff.on_wake(),
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                    continue;
+                }
                 let routes = crate::store::load_routes(&node.shared.cfg.data_dir);
                 let mut dialed = 0usize;
                 let mut any_ok = false;
-                for peer in trusted {
-                    if peer.revoked || node.is_blocked(peer.device_id.as_str()) {
-                        continue;
-                    }
-                    if live.iter().any(|l| l.device_id == peer.device_id) {
-                        continue;
-                    }
+                for peer in offline_peers {
                     let default_port = node.control_port();
                     let mut candidates = Vec::new();
                     if let Some(disc) = node

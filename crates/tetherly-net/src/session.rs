@@ -21,7 +21,7 @@ use tetherly_crypto::identity::Identity;
 use tetherly_crypto::noise::{prologue, NoiseHandshake, NoiseTransport};
 use tetherly_crypto::pairbind::{decrypt_pairbind, encrypt_pairbind, PairBind, PairBindRole};
 use tetherly_crypto::spake::SpakeRole;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
@@ -46,7 +46,7 @@ pub struct ActiveSession {
     pub peer_id: DeviceId,
     pub peer_hello: Hello,
     pub peer_addr: SocketAddr,
-    reader: OwnedReadHalf,
+    reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
     tagged_reader: TaggedReader,
     transport: NoiseTransport,
@@ -110,7 +110,9 @@ impl ActiveSession {
     }
 
     pub async fn send_inner(&mut self, mut frame: InnerFrame) -> Result<(), NetError> {
-        self.flush_outbox_bounded().await?;
+        if !self.outbox.is_empty() {
+            self.flush_outbox_bounded().await?;
+        }
         if self.rekey_due(unix_now()) {
             self.drive_rekey().await?;
         }
@@ -185,7 +187,9 @@ impl ActiveSession {
     pub async fn recv_inner(&mut self) -> Result<InnerFrame, NetError> {
         // Bytes a cancelled send (or a rekey `m2`) committed must reach the
         // peer even if this side only ever receives from now on.
-        self.flush_outbox_bounded().await?;
+        if !self.outbox.is_empty() {
+            self.flush_outbox_bounded().await?;
+        }
         if self.rekey_due(unix_now()) {
             self.drive_rekey().await?;
         }
@@ -721,7 +725,7 @@ async fn finish_noise(
         peer_id: remote_hello.device_id.clone(),
         peer_hello: remote_hello.clone(),
         peer_addr,
-        reader,
+        reader: BufReader::with_capacity(8192, reader),
         writer,
         tagged_reader: TaggedReader::new(),
         transport,

@@ -120,6 +120,13 @@ impl SysProbe for PlatformSysProbe {
                     sample.virt_bytes = info.virtual_size;
                 }
 
+                extern "C" {
+                    fn mach_port_deallocate(
+                        task: libc::mach_port_t,
+                        name: libc::mach_port_t,
+                    ) -> libc::kern_return_t;
+                }
+
                 let mut thread_list: libc::thread_act_array_t = std::ptr::null_mut();
                 let mut thread_count_mach: libc::mach_msg_type_number_t = 0;
                 if libc::task_threads(
@@ -129,6 +136,9 @@ impl SysProbe for PlatformSysProbe {
                 ) == libc::KERN_SUCCESS
                 {
                     sample.thread_count = thread_count_mach as u32;
+                    for i in 0..thread_count_mach as usize {
+                        mach_port_deallocate(libc::mach_task_self(), *thread_list.add(i));
+                    }
                     libc::vm_deallocate(
                         libc::mach_task_self(),
                         thread_list as libc::vm_address_t,

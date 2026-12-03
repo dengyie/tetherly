@@ -542,6 +542,8 @@ impl Node {
                             .expect("reverse_pinned");
                         if pinned.is_none() {
                             *pinned = Some((now, x, y));
+                            drop(pinned);
+                            self.shared.reverse_dwell_wake.notify_one();
                         }
                     }
                     false
@@ -555,6 +557,7 @@ impl Node {
                             .reverse_pinned_touch
                             .lock()
                             .expect("reverse_pinned") = Some((now, x, y));
+                        self.shared.reverse_dwell_wake.notify_one();
                     }
                     false
                 }
@@ -571,6 +574,7 @@ impl Node {
                         .reverse_pinned_touch
                         .lock()
                         .expect("reverse_pinned") = Some((now, x, y));
+                    self.shared.reverse_dwell_wake.notify_one();
                 }
                 *arm = Some(now);
                 *last_tick = Some(now);
@@ -599,8 +603,46 @@ impl Node {
         const PUSH_ABANDON_MS: u64 = 3000;
         let node = self.clone_handle();
         tokio::spawn(async move {
+            let mut stop = node.shared.shutdown.subscribe();
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(HEARTBEAT_PERIOD_MS)).await;
+                if node
+                    .shared
+                    .reverse_pinned_touch
+                    .lock()
+                    .expect("reverse_pinned")
+                    .is_none()
+                {
+                    let notified = node.shared.reverse_dwell_wake.notified();
+                    tokio::pin!(notified);
+                    if node
+                        .shared
+                        .reverse_pinned_touch
+                        .lock()
+                        .expect("reverse_pinned")
+                        .is_none()
+                    {
+                        tokio::select! {
+                            _ = stop.changed() => {
+                                if *stop.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ = &mut notified => {}
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(HEARTBEAT_PERIOD_MS)) => {}
+                }
+                if *stop.borrow() {
+                    break;
+                }
                 let now = std::time::Instant::now();
                 // Feed only while an anchor exists and is fresh enough to
                 // still plausibly represent "the hand is holding the push".

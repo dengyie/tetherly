@@ -173,6 +173,19 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
     }
 }
 
+/// §216: variant of [`diagnostic_payload`] that reuses an already-computed
+/// `project(ev).is_empty()` check so hot loops never run `project` twice.
+pub fn diagnostic_payload_if_unmapped(
+    ev: &UiEvent,
+    is_unmapped: bool,
+) -> Option<serde_json::Value> {
+    if is_unmapped && !matches!(ev, UiEvent::V1 { .. }) {
+        serde_json::to_value(ev).ok()
+    } else {
+        None
+    }
+}
+
 /// §216: the diagnostics-and-telemetry variants that `project` maps to no
 /// resource mark are forwarded verbatim on `/api/v1/events` as
 /// `Event::Diagnostic`. Serializing the `UiEvent` keeps its snake_case
@@ -181,11 +194,10 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
 pub fn diagnostic_payload(ev: &UiEvent) -> Option<serde_json::Value> {
     // Empty marks + not already a v1 envelope == pure telemetry: exactly the
     // variants routed to the catch-all `Vec::new()` arm of `project`.
-    if !matches!(ev, UiEvent::V1 { .. }) && project(ev).is_empty() {
-        serde_json::to_value(ev).ok()
-    } else {
-        None
-    }
+    diagnostic_payload_if_unmapped(
+        ev,
+        !matches!(ev, UiEvent::V1 { .. }) && project(ev).is_empty(),
+    )
 }
 
 #[cfg(test)]

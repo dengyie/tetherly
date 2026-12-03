@@ -313,15 +313,14 @@ pub fn cursor_pos() -> (i32, i32) {
     (0, 0)
 }
 
-/// Primary-monitor size in pixels, for the controller's edge state machine.
 #[cfg(windows)]
-pub fn screen_size() -> (i32, i32) {
+fn screen_size_uncached() -> (i32, i32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
 #[cfg(target_os = "macos")]
-pub fn screen_size() -> (i32, i32) {
+fn screen_size_uncached() -> (i32, i32) {
     let main_id = objc2_core_graphics::CGMainDisplayID();
     let bounds = objc2_core_graphics::CGDisplayBounds(main_id);
     let w = bounds.size.width as i32;
@@ -330,8 +329,28 @@ pub fn screen_size() -> (i32, i32) {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn screen_size() -> (i32, i32) {
+fn screen_size_uncached() -> (i32, i32) {
     (1920, 1080)
+}
+
+/// Primary-monitor size in pixels, cached briefly (2s TTL) so 1000 Hz mouse
+/// capture/inject loops do not execute `GetSystemMetrics` / `CGDisplayBounds`
+/// thousands of times per second.
+pub fn screen_size() -> (i32, i32) {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(2);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<((i32, i32), std::time::Instant)>> =
+        std::sync::OnceLock::new();
+    let cell = CACHE
+        .get_or_init(|| std::sync::Mutex::new((screen_size_uncached(), std::time::Instant::now())));
+    if let Ok(mut guard) = cell.lock() {
+        let now = std::time::Instant::now();
+        if now.duration_since(guard.1) >= TTL || guard.0 .0 <= 0 || guard.0 .1 <= 0 {
+            let fresh = screen_size_uncached();
+            *guard = (fresh, now);
+        }
+        return guard.0;
+    }
+    screen_size_uncached()
 }
 
 /// Primary-display geometry for the spatial topology (§221): logical

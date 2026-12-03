@@ -199,11 +199,16 @@ impl Node {
                                     // of heap allocs under the sink lock, so only
                                     // the cursor scalars are synced; the trace is
                                     // refreshed on every other event kind.
-                                    let pol = node.input_policy();
-                                    client.set_allow_keyboard(pol.allow_keyboard);
-                                    client.set_allow_mouse(pol.allow_mouse);
+                                    let (_, allow_keyboard, allow_mouse) = node.input_policy_flags();
+                                    client.set_allow_keyboard(allow_keyboard);
+                                    client.set_allow_mouse(allow_mouse);
                                     let is_move = matches!(ev.kind, InputKind::Move { .. });
                                     let is_leave = matches!(ev.kind, InputKind::Leave);
+                                    let ev_kind_clone = if !is_move && !is_leave {
+                                        Some(ev.kind)
+                                    } else {
+                                        None
+                                    };
                                     // v0.2.89 / v0.4.5: if LMB is held on `Leave`, hold off releasing
                                     // physical LMB and probe the OS drag in a DETACHED task so a quick
                                     // reconnect/pre-arm on `45719` (`input_client_task` abort) cannot
@@ -344,6 +349,26 @@ impl Node {
                                             sink.applied.push_back(
                                                 tetherly_core::InputKind::Move { x, y },
                                             );
+                                        } else if let Some(kind) = ev_kind_clone {
+                                            if matches!(
+                                                kind,
+                                                InputKind::Button { .. }
+                                                    | InputKind::Wheel { .. }
+                                                    | InputKind::Key { .. }
+                                            ) {
+                                                let mem = client.sink().memory();
+                                                let mut sink =
+                                                    node.shared.input_sink.lock().expect("sink");
+                                                sink.sync_from_kind(
+                                                    mem.cursor,
+                                                    mem.buttons,
+                                                    &mem.keys_down,
+                                                    kind,
+                                                );
+                                            } else {
+                                                *node.shared.input_sink.lock().expect("sink") =
+                                                    client.sink().memory().clone();
+                                            }
                                         } else {
                                             *node.shared.input_sink.lock().expect("sink") =
                                                 client.sink().memory().clone();

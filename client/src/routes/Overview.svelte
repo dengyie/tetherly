@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from "svelte";
   import type { DevicesState } from "../lib/stores/devices";
   import type { SystemState } from "../lib/stores/system";
   import type { InputState } from "../lib/stores/input";
@@ -70,11 +69,11 @@
     }
   });
 
-  onMount(() => {
+  const countingDown = $derived(pinActive && remainingSecs > 0);
+  $effect(() => {
+    if (!countingDown) return;
     const id = setInterval(() => {
-      if (pinActive && remainingSecs > 0) {
-        remainingSecs = Math.max(0, remainingSecs - 1);
-      }
+      remainingSecs = Math.max(0, remainingSecs - 1);
     }, 1000);
     return () => clearInterval(id);
   });

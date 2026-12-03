@@ -32,20 +32,90 @@ pub fn tray_icon_rgba() -> &'static [u8] {
     &tray::GLYPH
 }
 
-/// State handed to the `api` command: daemon port + token. The token is
-/// re-read from disk on every use ([`token::fresh_or`]) because the daemon
-/// rotates it on restart; the startup copy is only the fallback. It lives
-/// here only; the WebView cannot read app state.
+/// State handed to the `api` command: daemon port + in-memory cached token.
+/// The token is refreshed on SSE reconnect, on HTTP 401 retry, or when cache is
+/// empty — avoiding synchronous disk reads on every IPC/REST call while still
+/// following daemon restart rotation (§4.4).
 #[derive(Debug)]
 pub struct Daemon {
     pub port: u16,
-    startup_token: String,
+    cached_token: std::sync::RwLock<String>,
 }
 
 impl Daemon {
-    /// Current daemon token (follows restart rotation).
+    pub fn new(port: u16, initial_token: String) -> Self {
+        Self {
+            port,
+            cached_token: std::sync::RwLock::new(initial_token),
+        }
+    }
+
+    /// Cached daemon token (re-reads disk only if empty or invalidated).
     pub fn token(&self) -> String {
-        token::fresh_or(&self.startup_token)
+        if let Ok(guard) = self.cached_token.read() {
+            if !guard.is_empty() {
+                return guard.clone();
+            }
+        }
+        self.refresh_token()
+    }
+
+    /// Force-refresh the cached token from env / disk (SSE reconnect & 401 retry).
+    pub fn refresh_token(&self) -> String {
+        let fallback = self
+            .cached_token
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let fresh = token::fresh_or(&fallback);
+        if let Ok(mut guard) = self.cached_token.write() {
+            *guard = fresh.clone();
+        }
+        fresh
+    }
+
+    /// Execute a loopback proxy request using the cached token, retrying once
+    /// with a refreshed token if the daemon restarted and answered `401`.
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<proxy::ProxyReply, proxy::ProxyError> {
+        let tok = self.token();
+        let reply = proxy::request(self.port, &tok, method, path, body).await?;
+        if reply.status == 401 {
+            let refreshed = self.refresh_token();
+            if refreshed != tok && !refreshed.is_empty() {
+                return proxy::request(self.port, &refreshed, method, path, body).await;
+            }
+        }
+        Ok(reply)
+    }
+}
+
+const BANNER_UNKNOWN: u8 = 0;
+const BANNER_OFF: u8 = 1;
+const BANNER_ON: u8 = 2;
+
+struct BannerSwitchCache(std::sync::atomic::AtomicU8);
+
+impl BannerSwitchCache {
+    fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(BANNER_UNKNOWN))
+    }
+    fn get(&self) -> u8 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn set(&self, enabled: bool) {
+        self.0.store(
+            if enabled { BANNER_ON } else { BANNER_OFF },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    fn invalidate(&self) {
+        self.0
+            .store(BANNER_UNKNOWN, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -140,12 +210,12 @@ pub async fn stage_send_files_into(
 pub fn build_daemon_state() -> Daemon {
     // Empty fallback: until the daemon mints a token, every loopback call
     // 401s/REFUSES and the UI shows the existing offline state; nothing to
-    // recover manually — `fresh_or` picks up the real token on the next
+    // recover manually — `refresh_token` picks up the real token on the next
     // backoff attempt.
-    Daemon {
-        port: token::ui_port(),
-        startup_token: token::read_api_token().unwrap_or_default(),
-    }
+    Daemon::new(
+        token::ui_port(),
+        token::read_api_token().unwrap_or_default(),
+    )
 }
 
 /// The one custom command the WebView may call: `invoke("api", {method,
@@ -159,7 +229,8 @@ async fn api(
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<proxy::ProxyReply, String> {
-    proxy::request(daemon.port, &daemon.token(), &method, &path, body.as_ref())
+    daemon
+        .request(&method, &path, body.as_ref())
         .await
         .map_err(|e| e.to_string())
 }
@@ -195,6 +266,14 @@ fn link_state(
 }
 
 fn run() {
+    let shell_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .expect("build shell tokio runtime");
+    tauri::async_runtime::set(shell_rt.handle().clone());
+
     let daemon = build_daemon_state();
     tracing::info!(port = daemon.port, "shell starting against loopback daemon");
 
@@ -205,12 +284,16 @@ fn run() {
         // instance — the deep-link feature re-emits it to on_open_url — and
         // exits, so the click always surfaces the one running client.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if !args.iter().any(|a| a == "--minimized" || a == "--autostart") {
+            if !args
+                .iter()
+                .any(|a| a == "--minimized" || a == "--autostart")
+            {
                 trayui::show_main_window(app);
             }
         }))
-        // §239: closing the main window hides it (tray app) so 打开主窗口
-        // can bring it back; destroying it left the menu item dead.
+        // §239: closing the main window hides it immediately (instant reopen)
+        // and schedules idle WebView destruction after 45s so background RAM
+        // drops to zero instead of holding a renderer/GPU process open 24/7.
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if trayui::hide_instead_of_close(window.label()) {
@@ -220,6 +303,7 @@ fn run() {
                     let _ = window
                         .app_handle()
                         .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    trayui::schedule_main_idle_reclaim(window.app_handle());
                     tracing::info!("main window: close -> hide");
                 }
             }
@@ -232,104 +316,26 @@ fn run() {
         .manage(trayowner::Claimed(std::sync::atomic::AtomicBool::new(
             false,
         )))
+        .manage(BannerSwitchCache::new())
         .invoke_handler(tauri::generate_handler![api, link_state, stage_send_files])
         .setup(|app| {
-            if std::env::args().any(|a| a == "--minimized" || a == "--autostart") {
-                if let Some(w) = app.get_webview_window(trayui::MAIN_LABEL) {
-                    let _ = w.hide();
-                }
+            let start_minimized =
+                std::env::args().any(|a| a == "--minimized" || a == "--autostart");
+            let handle: AppHandle = app.handle().clone();
+            if start_minimized {
                 #[cfg(target_os = "macos")]
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            } else {
+                trayui::show_main_window(&handle);
             }
-            let handle: AppHandle = app.handle().clone();
             let port = handle.state::<Daemon>().port;
-            let token = handle.state::<Daemon>().token();
-            // The single SSE connection for every window (main + tray panel).
-            // §147: BOTH channel listeners register BEFORE the SSE task
-            // spawns. The loopback handshake completes in milliseconds —
-            // with listeners registered after the spawn, the first
-            // `Live`/snapshot lands in the void and (because a healthy
-            // connection never reconnects) the shell would never claim the
-            // tray (production 2026-11-17).
-            let fwd = handle.clone();
-            // §177: identity dedup for activity notifications — the daemon
-            // republishes the full Activity section on every related change,
-            // so the seen-set must live ACROSS frames (owned by this
-            // listener), not inside notice_for.
             let notice_seen = std::sync::Mutex::new(tray::NoticeSeen::new());
-            handle.listen(events::EVENT_CHANNEL, move |ev| {
-                if let Ok(frame) = serde_json::from_str::<events::WireEvent>(ev.payload()) {
-                    if let Some(carry) = dragbadge::carry_from_frame(&frame.ty, &frame.data) {
-                        dragbadge::apply(&fwd, carry);
-                        return;
-                    }
-                    // Desktop notifications (§6.2): seat takeover/return and
-                    // unread activity. `was_remote` is the fold state BEFORE
-                    // this frame so repeated remote frames stay silent.
-                    let was_remote = fwd
-                        .try_state::<TrayUi<tauri::Wry>>()
-                        .map(|ui| ui.on_event(true, &frame.ty, &frame.data))
-                        .unwrap_or(false);
-                    let notice = notice_seen
-                        .lock()
-                        .map(|mut seen| {
-                            tray::notice_for(was_remote, &frame.ty, &frame.data, &mut seen)
-                        })
-                        .unwrap_or_else(|_| {
-                            tray::notice_for(
-                                was_remote,
-                                &frame.ty,
-                                &frame.data,
-                                &mut tray::NoticeSeen::new(),
-                            )
-                        });
-                    if let Some(notice) = notice {
-                        // §234: desktop notifications are opt-in. The daemon's
-                        // banner switch (default OFF) is the single source of
-                        // truth — read it per notice so a settings change
-                        // applies at once without a cache to invalidate.
-                        let app = fwd.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let d = app.state::<Daemon>();
-                            let enabled = matches!(
-                                proxy::request(d.port, &d.token(), "GET", "/api/v1/notify/config", None).await,
-                                Ok(r) if r.status == 200 && tray::notices_enabled(&r.body)
-                            );
-                            if enabled {
-                                use tauri_plugin_notification::NotificationExt;
-                                let _ = app
-                                    .notification()
-                                    .builder()
-                                    .title(notice.title)
-                                    .body(notice.body)
-                                    .show();
-                            }
-                        });
-                    }
-                }
-            });
-            let fwd = handle.clone();
-            handle.listen(events::LINK_CHANNEL, move |ev| {
-                let up = matches!(
-                    serde_json::from_str::<events::LinkState>(ev.payload()),
-                    Ok(events::LinkState::Live | events::LinkState::Resyncing)
-                );
-                if let Some(ui) = fwd.try_state::<TrayUi<tauri::Wry>>() {
-                    ui.on_link(up);
-                }
-                // §6.3 tray takeover: every down→up edge (re)claims the
-                // surface — a restarted daemon or a watchdog reclaim resets
-                // the owner, so a once-per-process claim left two icons.
-                if fwd.state::<trayowner::Claimed>().on_link(up) {
-                    let d = fwd.state::<Daemon>();
-                    let (port, token) = (d.port, d.token());
-                    tauri::async_runtime::spawn(async move {
-                        trayowner::claim(port, &token).await;
-                    });
-                }
-            });
-            // §6.3: watchdog reclaims without a link drop (sleep/wake) are
-            // invisible to the edge claim above — poll while linked.
+
+            let tray = TrayUi::build(&handle).map_err(|e| format!("tray init: {e}"))?;
+            handle.manage(tray);
+
+            // §6.3: watchdog reclaims without a link drop (sleep/wake) fallback
+            // poll while linked (steady-state reclaim is driven by SSE).
             let rc = handle.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -349,48 +355,133 @@ fn run() {
                 .state::<std::sync::Arc<events::LinkStateCell>>()
                 .inner()
                 .clone();
-            tauri::async_runtime::spawn(events::run(handle.clone(), port, token, cell));
+            let sse_app = handle.clone();
+            tauri::async_runtime::spawn(events::run(
+                sse_app.clone(),
+                port,
+                {
+                    let tok_app = sse_app.clone();
+                    move || tok_app.state::<Daemon>().refresh_token()
+                },
+                cell,
+                move |app, link| {
+                    let up = matches!(link, events::LinkState::Live | events::LinkState::Resyncing);
+                    if let Some(ui) = app.try_state::<TrayUi<tauri::Wry>>() {
+                        ui.on_link(up);
+                    }
+                    // §6.3 tray takeover: every down→up edge (re)claims the surface.
+                    if app.state::<trayowner::Claimed>().on_link(up) {
+                        let app_claim = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let d = app_claim.state::<Daemon>();
+                            trayowner::claim(d.port, &d.token()).await;
+                        });
+                    }
+                },
+                move |app, frame| {
+                    if let Some(carry) = dragbadge::carry_from_frame(&frame.ty, &frame.data) {
+                        dragbadge::apply(app, carry);
+                        return false;
+                    }
+                    if frame.ty == "settings.changed" {
+                        app.state::<BannerSwitchCache>().invalidate();
+                        if trayowner::needs_reclaim(&frame.data)
+                            && app
+                                .state::<trayowner::Claimed>()
+                                .0
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            let app_claim = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let d = app_claim.state::<Daemon>();
+                                trayowner::claim(d.port, &d.token()).await;
+                            });
+                        }
+                    } else if frame.ty == "invalidated"
+                        && matches!(
+                            frame.data.get("topic").and_then(|v| v.as_str()),
+                            Some("settings" | "notify")
+                        )
+                    {
+                        app.state::<BannerSwitchCache>().invalidate();
+                    }
+                    // Desktop notifications (§6.2): seat takeover/return and unread activity.
+                    let was_remote = app
+                        .try_state::<TrayUi<tauri::Wry>>()
+                        .map(|ui| ui.on_event(true, &frame.ty, &frame.data))
+                        .unwrap_or(false);
+                    let notice = notice_seen
+                        .lock()
+                        .map(|mut seen| {
+                            tray::notice_for(was_remote, &frame.ty, &frame.data, &mut seen)
+                        })
+                        .unwrap_or_else(|_| {
+                            tray::notice_for(
+                                was_remote,
+                                &frame.ty,
+                                &frame.data,
+                                &mut tray::NoticeSeen::new(),
+                            )
+                        });
+                    if let Some(notice) = notice {
+                        let cached = app.state::<BannerSwitchCache>().get();
+                        match cached {
+                            BANNER_OFF => {}
+                            BANNER_ON => {
+                                use tauri_plugin_notification::NotificationExt;
+                                let _ = app
+                                    .notification()
+                                    .builder()
+                                    .title(notice.title)
+                                    .body(notice.body)
+                                    .show();
+                            }
+                            _ => {
+                                let notify_app = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let d = notify_app.state::<Daemon>();
+                                    let enabled = matches!(
+                                        d.request("GET", "/api/v1/notify/config", None).await,
+                                        Ok(r) if r.status == 200 && tray::notices_enabled(&r.body)
+                                    );
+                                    notify_app.state::<BannerSwitchCache>().set(enabled);
+                                    if enabled {
+                                        use tauri_plugin_notification::NotificationExt;
+                                        let _ = notify_app
+                                            .notification()
+                                            .builder()
+                                            .title(notice.title)
+                                            .body(notice.body)
+                                            .show();
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    true
+                },
+            ));
 
-            // Tray: real-state sync (§6.2). The SSE task forwards frames to
-            // the tray through app events; the tray answers menu actions the
-            // same way so no shared state crosses the runtime boundary.
-            let tray = TrayUi::build(&handle).map_err(|e| format!("tray init: {e}"))?;
-            handle.manage(tray);
             // Menu action: the share pause switch is settings.general.advertise
-            // (PATCH /api/v1/settings) — the same switch the SPA settings page
-            // exposes. Read-modify-write so the patch always sets a field.
             let act = handle.clone();
             handle.listen(trayui::TOGGLE_REQUEST, move |_| {
                 let app = act.clone();
                 tauri::async_runtime::spawn(async move {
                     let d = app.state::<Daemon>();
-                    let current =
-                        match proxy::request(d.port, &d.token(), "GET", "/api/v1/settings", None)
-                            .await
-                        {
-                            Ok(r) if r.status == 200 => r.body,
-                            Ok(r) => {
-                                tracing::warn!("tray toggle: settings read {} ", r.status);
-                                return;
-                            }
-                            Err(e) => {
-                                tracing::warn!("tray toggle failed: {e}");
-                                return;
-                            }
-                        };
+                    let current = match d.request("GET", "/api/v1/settings", None).await {
+                        Ok(r) if r.status == 200 => r.body,
+                        Ok(r) => {
+                            tracing::warn!("tray toggle: settings read {} ", r.status);
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!("tray toggle failed: {e}");
+                            return;
+                        }
+                    };
                     let on = current["general"]["advertise"].as_bool().unwrap_or(true);
-                    // SettingsPatch is FLAT (deny_unknown_fields): the old
-                    // nested `{"general": {...}}` body parsed as a 400.
                     let patch = serde_json::json!({"advertise": !on});
-                    match proxy::request(
-                        d.port,
-                        &d.token(),
-                        "PATCH",
-                        "/api/v1/settings",
-                        Some(&patch),
-                    )
-                    .await
-                    {
+                    match d.request("PATCH", "/api/v1/settings", Some(&patch)).await {
                         Ok(_) => tracing::info!("tray toggle: advertise -> {}", !on),
                         Err(e) => tracing::warn!("tray toggle failed: {e}"),
                     }
@@ -401,14 +492,13 @@ fn run() {
                 let app = reclaim_act.clone();
                 tauri::async_runtime::spawn(async move {
                     let d = app.state::<Daemon>();
-                    match proxy::request(
-                        d.port,
-                        &d.token(),
-                        "POST",
-                        "/api/v1/input/release",
-                        Some(&serde_json::json!({})),
-                    )
-                    .await
+                    match d
+                        .request(
+                            "POST",
+                            "/api/v1/input/release",
+                            Some(&serde_json::json!({})),
+                        )
+                        .await
                     {
                         Ok(r) if r.status < 300 => tracing::info!("tray reclaim: released input"),
                         Ok(r) => tracing::warn!("tray reclaim: HTTP {}", r.status),
@@ -416,10 +506,7 @@ fn run() {
                     }
                 });
             });
-            // Tray panel SPA actions (§6.3/§225): 打开主窗口 shows the main
-            // shell and hides the popover; 关闭 only hides; 退出 ends the
-            // shell. Toggles/errors are already reflected via the
-            // settings.changed event loop, so they need no hook here.
+            // Tray panel SPA actions (§6.3/§225)
             let act = handle.clone();
             handle.listen(traybridge::TRAY_ACTION_CHANNEL, move |ev| {
                 if let Ok(payload) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
@@ -439,18 +526,7 @@ fn run() {
                     }
                 }
             });
-            // Pre-warm the tray popover hidden off the critical startup path so
-            // the first status-bar / tray click opens immediately.
-            let prewarm_app = handle.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                let inner = prewarm_app.clone();
-                let _ = prewarm_app.run_on_main_thread(move || trayui::prewarm_panel(&inner));
-            });
-            // 深链接 (§6.3): tetherly://open (any tetherly:// url) opens the
-            // main window — covers cold start via get_current + runtime via
-            // on_open_url. Scheme comes from plugins.deep-link.desktop in
-            // tauri.conf.json; the bundler registers it per-platform.
+            // 深链接 (§6.3): tetherly://open opens the main window.
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 let dl = handle.clone();
@@ -466,21 +542,20 @@ fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tetherly shell")
         .run(|app, event| {
-            // §6.3 tray takeover: clean exit releases the claim so the
-            // built-in tray returns immediately, not after the daemon's
-            // 10s reclaim window. Best-effort: the watchdog covers crashes.
-            // §239: Dock icon click with the main window hidden reopens it.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
                 trayui::show_main_window(app);
                 return;
             }
-            if let tauri::RunEvent::ExitRequested { .. } = event {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                // Destroying the last idle WebView must keep the tray shell alive!
+                if code.is_none() {
+                    api.prevent_exit();
+                    return;
+                }
                 let d = app.state::<Daemon>();
                 let once = app.state::<trayowner::Claimed>();
                 if once.0.load(std::sync::atomic::Ordering::SeqCst) {
-                    // Synchronous best-effort on a fresh runtime; the
-                    // process is exiting, so a short deadline is plenty.
                     let port = d.port;
                     let token = d.token();
                     if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -499,6 +574,7 @@ fn run() {
                 }
             }
         });
+    drop(shell_rt);
 }
 
 fn main() {
@@ -604,5 +680,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_caches_token_until_explicit_refresh() {
+        let _guard = token::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("tetherly-cache-tok-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("api.token"), "tok-1\n").unwrap();
+        unsafe {
+            std::env::remove_var("TETHERLY_API_TOKEN");
+            std::env::set_var("TETHERLY_DATA_DIR", &dir);
+        }
+        let d = build_daemon_state();
+        assert_eq!(d.token(), "tok-1");
+        std::fs::write(dir.join("api.token"), "tok-2\n").unwrap();
+        // Steady-state calls return cached token with zero disk read.
+        assert_eq!(d.token(), "tok-1");
+        // Explicit refresh picks up daemon rotation.
+        assert_eq!(d.refresh_token(), "tok-2");
+        assert_eq!(d.token(), "tok-2");
+        unsafe { std::env::remove_var("TETHERLY_DATA_DIR") };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

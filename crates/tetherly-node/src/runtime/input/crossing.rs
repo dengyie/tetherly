@@ -44,8 +44,7 @@ impl Node {
         }
         let live = self.shared.live.lock().expect("live");
         let policy_edge = self
-            .input_policy()
-            .edge
+            .policy_edge_str()
             .as_deref()
             .and_then(|e| e.parse::<tetherly_core::DisplayEdge>().ok());
         {
@@ -120,46 +119,77 @@ impl Node {
     /// return edge maps back onto (`local_return_edges`), and `target_peer`'s
     /// display size.
     pub(super) fn remote_topology_masks(&self, target_peer: &DeviceId) -> RemoteTopologyMasks {
-        let my_id = self.shared.identity.device_id().to_string();
-        let policy = self.input_policy();
-        let peer_topo = self
-            .shared
-            .peer_topologies
-            .lock()
-            .expect("peer_topologies")
-            .get(target_peer.as_str())
-            .cloned();
-        let tunnel_screen = self
-            .shared
-            .active_input_tunnel
-            .lock()
-            .expect("active_input_tunnel")
-            .as_ref()
-            .filter(|s| s.peer_id == target_peer.as_str())
-            .and_then(|s| s.capture_width.zip(s.capture_height))
-            .map(|(w, h)| (w.max(1) as i32, h.max(1) as i32));
+        let my_id = self.shared.identity.device_id().as_str();
+        let (policy_enabled, _, _) = self.input_policy_flags();
         let mut return_mask = 0u8;
         let mut hop_mask = 0u8;
         let mut local_return_edges = [None; 4];
-
-        if let Some(ref pt) = peer_topo {
-            let live = self.shared.live.lock().expect("live");
-            for (edge, n) in &pt.neighbors {
-                let se: ScreenEdge = (*edge).into();
-                if n.peer_id == my_id {
-                    return_mask |= se.bit();
-                    local_return_edges[se.index()] = Some(n.peer_edge.into());
-                } else if policy.enabled && !self.is_blocked(&n.peer_id) {
-                    if let Ok(nid) = DeviceId::parse(&n.peer_id) {
-                        if live.contains_key(&nid)
-                            && policy.is_peer_eligible(&self.peer_profile(&nid))
-                        {
-                            hop_mask |= se.bit();
+        let mut hop_candidates: [Option<(ScreenEdge, String)>; 4] = [None, None, None, None];
+        let mut hop_len = 0usize;
+        let screen_from_topo = {
+            let topos = self.shared.peer_topologies.lock().expect("peer_topologies");
+            if let Some(pt) = topos.get(target_peer.as_str()) {
+                for (edge, n) in &pt.neighbors {
+                    let se: ScreenEdge = (*edge).into();
+                    if n.peer_id == my_id {
+                        return_mask |= se.bit();
+                        local_return_edges[se.index()] = Some(n.peer_edge.into());
+                    } else if policy_enabled && hop_len < 4 {
+                        hop_candidates[hop_len] = Some((se, n.peer_id.clone()));
+                        hop_len += 1;
+                    }
+                }
+                Some((
+                    pt.display.width.max(1) as i32,
+                    pt.display.height.max(1) as i32,
+                ))
+            } else {
+                None
+            }
+        };
+        if hop_len > 0 {
+            let mut live_ids: [Option<(ScreenEdge, DeviceId)>; 4] = [None, None, None, None];
+            let mut live_len = 0usize;
+            {
+                let live = self.shared.live.lock().expect("live");
+                for slot in &mut hop_candidates[..hop_len] {
+                    if let Some((se, nid_str)) = slot.take() {
+                        if !self.is_blocked(&nid_str) {
+                            if let Ok(nid) = DeviceId::parse(&nid_str) {
+                                if live.contains_key(&nid) {
+                                    live_ids[live_len] = Some((se, nid));
+                                    live_len += 1;
+                                }
+                            }
                         }
                     }
                 }
             }
+            for slot in &mut live_ids[..live_len] {
+                if let Some((se, nid)) = slot.take() {
+                    if self.input_policy_allows_peer(&nid) {
+                        hop_mask |= se.bit();
+                    }
+                }
+            }
         }
+        self.remote_topology_masks_finish(
+            target_peer,
+            return_mask,
+            hop_mask,
+            local_return_edges,
+            screen_from_topo,
+        )
+    }
+
+    fn remote_topology_masks_finish(
+        &self,
+        target_peer: &DeviceId,
+        mut return_mask: u8,
+        hop_mask: u8,
+        mut local_return_edges: [Option<ScreenEdge>; 4],
+        screen_from_topo: Option<(i32, i32)>,
+    ) -> RemoteTopologyMasks {
         // Fallback if peer's reciprocal neighbor frame hasn't synced yet: check our own layout.
         if return_mask == 0 {
             let layout = self.shared.topology_layout.lock().expect("topology_layout");
@@ -171,14 +201,16 @@ impl Node {
                 }
             }
         }
-        let screen = peer_topo
-            .map(|p| {
-                (
-                    p.display.width.max(1) as i32,
-                    p.display.height.max(1) as i32,
-                )
-            })
-            .or(tunnel_screen);
+        let screen = screen_from_topo.or_else(|| {
+            self.shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel")
+                .as_ref()
+                .filter(|s| s.peer_id == target_peer.as_str())
+                .and_then(|s| s.capture_width.zip(s.capture_height))
+                .map(|(w, h)| (w.max(1) as i32, h.max(1) as i32))
+        });
         (return_mask, hop_mask, local_return_edges, screen)
     }
 

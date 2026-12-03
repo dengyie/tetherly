@@ -154,7 +154,12 @@ fn main() -> Result<()> {
         let device_name = cli.name.clone().unwrap_or_else(|| "Tetherly".into());
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
 
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4);
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .max_blocking_threads(16)
             .enable_all()
             // §218: every runtime worker gets the userInitiated lift — the
             // screen pump runs its zstd/OpenH264 encode inline on these
@@ -225,7 +230,12 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
         .enable_all()
         // §218: same per-worker lift as the tray daemon arm (see above).
         .on_thread_start(tetherly_node::platform::lift_current_thread_user_initiated)

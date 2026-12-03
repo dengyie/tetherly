@@ -899,6 +899,9 @@ impl Node {
                                         cur_state,
                                         ScreenState::Allowed | ScreenState::Streaming
                                     );
+                                    if cur_state.is_streaming() {
+                                        node.shared.screen_pump_wake.notify_one();
+                                    }
                                     node.emit(UiEvent::screen_state_changed(
                                         cur_state.as_str(),
                                         cur_allowed,
@@ -957,6 +960,7 @@ impl Node {
                     node.shared.clock.unix_us(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                node.reset_screen_frame_buffers();
             }
             let final_state = node.screen_state();
             let final_allowed =
@@ -2987,6 +2991,11 @@ impl Node {
             .lock()
             .unwrap()
             .fill(None);
+        self.shared
+            .screen_tile_resend_buffer
+            .write()
+            .unwrap()
+            .clear();
     }
 
     /// Grab one frame from the source and push it toward the visitor. Returns
@@ -4898,6 +4907,21 @@ impl Node {
             };
         }
         Err(CoreError::Json("screen channel closed".into()))
+    }
+
+    /// Notification signal fired whenever the outbound screen state enters Streaming.
+    pub fn screen_pump_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.shared.screen_pump_wake.clone()
+    }
+
+    /// True while a screen stream is actively emitting frames.
+    pub fn screen_is_streaming(&self) -> bool {
+        self.shared
+            .screen_engine
+            .lock()
+            .expect("screen")
+            .state()
+            .is_streaming()
     }
 
     /// Check if target frame pacing interval has elapsed for the outbound screen pump (ADR-083).

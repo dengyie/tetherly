@@ -24,6 +24,13 @@
   let copied = $state(false);
   let timer: ReturnType<typeof setTimeout> | null = null;
 
+  $effect(() => () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  });
+
   async function copyCode() {
     if (typeof navigator === "undefined" || !navigator.clipboard) return;
     try {

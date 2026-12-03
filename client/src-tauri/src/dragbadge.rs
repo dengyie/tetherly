@@ -21,6 +21,9 @@ const OFFSET: (f64, f64) = (18.0, 22.0);
 const FOLLOW_EVERY: Duration = Duration::from_millis(16);
 /// Safety net: a lost "inactive" frame must not leave the badge up forever.
 const MAX_SHOWN: Duration = Duration::from_secs(60);
+/// Destroy idle badge WebView after 30s hidden so one drag doesn't leak a
+/// third WebView renderer process forever.
+const BADGE_IDLE_RECLAIM: Duration = Duration::from_secs(30);
 
 /// What the daemon said about the carried drag.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +96,27 @@ fn query_encode(s: &str) -> String {
 /// Each show bumps the generation; a follow loop stops once it is stale.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+fn schedule_badge_reclaim<R: Runtime>(app: AppHandle<R>, generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(BADGE_IDLE_RECLAIM).await;
+        if GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let inner = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if let Some(w) = inner.get_webview_window(LABEL) {
+                if !w.is_visible().unwrap_or(false) {
+                    tracing::info!("drag badge: idle reclaim -> destroy");
+                    let _ = w.destroy();
+                }
+            }
+        });
+    });
+}
+
 /// Apply one carry update.
 pub fn apply<R: Runtime>(app: &AppHandle<R>, carry: Carry) {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -100,6 +124,7 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, carry: Carry) {
         Carry::Inactive => {
             if let Some(w) = app.get_webview_window(LABEL) {
                 let _ = w.hide();
+                schedule_badge_reclaim(app.clone(), generation);
             }
         }
         Carry::Active {
@@ -119,6 +144,7 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, carry: Carry) {
                     if started.elapsed() >= MAX_SHOWN {
                         tracing::info!("drag badge: safety timeout -> hide");
                         let _ = w.hide();
+                        schedule_badge_reclaim(app.clone(), generation);
                         break;
                     }
                     last = place(&app, &w, last);

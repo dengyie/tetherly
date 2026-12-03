@@ -42,31 +42,80 @@
     if (!targetPeer && onlinePeers.length > 0) targetPeer = onlinePeers[0].id;
   });
 
+  let secondaryBusy = false;
+  let secondaryQueued = false;
+  let dirtyWhileHidden = false;
+  let secondaryTimer: ReturnType<typeof setTimeout> | null = null;
+
   async function refreshSecondary() {
     if (!api || tab === "all") return;
-    if (tab === "clipboard") {
-      const [cs, cc, ch] = await Promise.all([
-        api.clipStatus().catch(() => null),
-        api.clip().catch(() => null),
-        api.clipHistory().catch(() => null),
-      ]);
-      if (cs) clipStatus = cs;
-      if (cc) clipContent = cc;
-      if (ch) clipHistory = ch;
-    } else if (tab === "comms") {
-      const [mh, hi] = await Promise.all([api.messages().catch(() => null), api.handoffInbox().catch(() => null)]);
-      if (mh) msgHistory = mh;
-      if (hi) handoffInbox = hi;
-    } else if (tab === "notify") {
-      const nc = await api.notifyCandidates().catch(() => null);
-      if (nc) notifyCandidates = nc;
+    if (secondaryBusy) {
+      secondaryQueued = true;
+      return;
     }
+    secondaryBusy = true;
+    try {
+      if (tab === "clipboard") {
+        const [cs, cc, ch] = await Promise.all([
+          api.clipStatus().catch(() => null),
+          api.clip().catch(() => null),
+          api.clipHistory().catch(() => null),
+        ]);
+        if (cs) clipStatus = cs;
+        if (cc) clipContent = cc;
+        if (ch) clipHistory = ch;
+      } else if (tab === "comms") {
+        const [mh, hi] = await Promise.all([api.messages().catch(() => null), api.handoffInbox().catch(() => null)]);
+        if (mh) msgHistory = mh;
+        if (hi) handoffInbox = hi;
+      } else if (tab === "notify") {
+        const nc = await api.notifyCandidates().catch(() => null);
+        if (nc) notifyCandidates = nc;
+      }
+    } finally {
+      secondaryBusy = false;
+      if (secondaryQueued) {
+        secondaryQueued = false;
+        scheduleSecondary();
+      }
+    }
+  }
+
+  function scheduleSecondary() {
+    if (!api || tab === "all") return;
+    if (typeof document !== "undefined" && document.hidden) {
+      dirtyWhileHidden = true;
+      return;
+    }
+    if (secondaryTimer) clearTimeout(secondaryTimer);
+    secondaryTimer = setTimeout(() => {
+      secondaryTimer = null;
+      void refreshSecondary();
+    }, 250);
   }
 
   $effect(() => {
     void tab;
     void domainTick;
-    void refreshSecondary();
+    scheduleSecondary();
+  });
+
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => {
+      if (!document.hidden && dirtyWhileHidden) {
+        dirtyWhileHidden = false;
+        scheduleSecondary();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      if (secondaryTimer) {
+        clearTimeout(secondaryTimer);
+        secondaryTimer = null;
+      }
+    };
   });
 
   async function syncClip(customText?: string) {

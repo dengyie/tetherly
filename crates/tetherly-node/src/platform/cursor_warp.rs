@@ -99,6 +99,10 @@ pub(super) static CURSOR_OWNERS: std::sync::Mutex<DeskflowCursorOwners> =
     });
 
 #[cfg(target_os = "macos")]
+static IDLE_CURSOR_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
 pub(super) fn cursor_owners() -> std::sync::MutexGuard<'static, DeskflowCursorOwners> {
     CURSOR_OWNERS
         .lock()
@@ -482,6 +486,7 @@ pub fn set_mouse_cursor_associated(associated: bool) {
             let newly = !owners.holds(CursorHideOwner::Capture);
             let op = owners.acquire(CursorHideOwner::Capture);
             let _ = owners.release(CursorHideOwner::Idle);
+            IDLE_CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
             (op, newly)
         };
         apply_cursor_op(op);
@@ -518,6 +523,7 @@ pub fn set_mouse_cursor_associated(associated: bool) {
             let mut owners = cursor_owners();
             let was = owners.holds(CursorHideOwner::Capture);
             let _ = owners.release(CursorHideOwner::Idle);
+            IDLE_CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
             (owners.release(CursorHideOwner::Capture), was)
         };
         apply_cursor_op(op);
@@ -545,15 +551,28 @@ pub fn set_mouse_cursor_associated(_associated: bool) {}
 /// capture already holds the cursor hidden.
 #[cfg(target_os = "macos")]
 pub fn hide_cursor_until_local_motion() {
-    let op = cursor_owners().acquire(CursorHideOwner::Idle);
+    let op = {
+        let mut owners = cursor_owners();
+        let op = owners.acquire(CursorHideOwner::Idle);
+        IDLE_CURSOR_HIDDEN.store(true, std::sync::atomic::Ordering::Release);
+        op
+    };
     apply_cursor_op(op);
 }
 
 /// Undo `hide_cursor_until_local_motion` — Deskflow OSXScreen::enter on a
-/// secondary screen. Idempotent.
+/// secondary screen. Idempotent; lock-free fast path when not idle-hidden.
 #[cfg(target_os = "macos")]
 pub fn reveal_idle_hidden_cursor() {
-    let op = cursor_owners().release(CursorHideOwner::Idle);
+    if !IDLE_CURSOR_HIDDEN.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let op = {
+        let mut owners = cursor_owners();
+        let op = owners.release(CursorHideOwner::Idle);
+        IDLE_CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
+        op
+    };
     apply_cursor_op(op);
 }
 
@@ -737,8 +756,8 @@ pub(crate) mod system_cursor {
             GetCursorPos, GetSystemMetrics, IsWindowVisible, PostMessageW, SetCursor, SetWindowPos,
             ShowWindow, WindowFromPoint, HTCLIENT, HWND_TOPMOST, SM_CXVIRTUALSCREEN,
             SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
-            SWP_NOCOPYBITS, SWP_NOSENDCHANGING, SWP_SHOWWINDOW, SW_HIDE, WM_MOUSEMOVE,
-            WM_SETCURSOR,
+            SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+            WM_MOUSEMOVE, WM_SETCURSOR,
         };
 
         let show = super::shield_should_be_visible(
@@ -765,6 +784,16 @@ pub(crate) mod system_cursor {
             }
         } else if IsWindowVisible(hwnd) != 0 {
             let _ = ShowWindow(hwnd, SW_HIDE);
+            // Release DWM's full-virtual-desktop redirection backing store while local.
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                1,
+                1,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSENDCHANGING,
+            );
             // Force the underlying window under the cursor to repaint its native
             // cursor immediately without injecting any synthetic mouse move.
             let mut pt = POINT { x: 0, y: 0 };

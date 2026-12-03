@@ -124,6 +124,7 @@
   let footEl = $state<HTMLElement | null>(null);
   let lastHeight = 0;
   function reportHeight() {
+    if (typeof document !== "undefined" && document.hidden) return;
     if (!topEl || !viewEl || !stackEl || !footEl) return;
     const cs = getComputedStyle(viewEl);
     const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
@@ -138,9 +139,20 @@
         emitter.send("tray-action", { action: "close" });
       }
     };
+    const onWake = () => {
+      if (typeof document === "undefined" || !document.hidden) reportHeight();
+    };
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("focus", onWake);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onWake);
+    }
     if (typeof ResizeObserver === "undefined") {
-      return () => window.removeEventListener("keydown", onKeyDown);
+      return () => {
+        window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("focus", onWake);
+        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);
+      };
     }
     const ro = new ResizeObserver(() => reportHeight());
     for (const el of [topEl, stackEl, footEl]) if (el) ro.observe(el);
@@ -148,6 +160,8 @@
     return () => {
       ro.disconnect();
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("focus", onWake);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);
     };
   });
 </script>

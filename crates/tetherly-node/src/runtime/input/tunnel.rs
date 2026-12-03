@@ -1135,6 +1135,20 @@ impl Node {
             .clone()
     }
 
+    pub(super) fn input_policy_flags(&self) -> (bool, bool, bool) {
+        let p = self.shared.input_policy.lock().expect("input_policy");
+        (p.enabled, p.allow_keyboard, p.allow_mouse)
+    }
+
+    pub(super) fn input_policy_allows_peer(&self, peer_id: &DeviceId) -> bool {
+        let profile = self.peer_profile(peer_id);
+        self.shared
+            .input_policy
+            .lock()
+            .expect("input_policy")
+            .is_peer_eligible(&profile)
+    }
+
     /// Status and configuration report for input policy.
     pub fn input_policy_report(&self) -> InputTunnelPolicyReport {
         InputTunnelPolicyReport {

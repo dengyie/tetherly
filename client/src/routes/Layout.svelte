@@ -47,7 +47,17 @@
   let scaleMode = $state<ScaleMode>("logical");
   let zoomPct = $state(100);
 
+  let spatialBusy = false;
+  let spatialQueued = false;
+  let spatialDirtyHidden = false;
+  let spatialTimer: ReturnType<typeof setTimeout> | null = null;
+
   async function refreshSpatial() {
+    if (spatialBusy) {
+      spatialQueued = true;
+      return;
+    }
+    spatialBusy = true;
     try {
       const [t, pt, tp, ip] = await Promise.all([
         api.topology().catch(() => null),
@@ -61,15 +71,51 @@
       if (ip && typeof ip.allow_keyboard === "boolean") inputPol = ip;
     } catch {
       // Fallback gracefully to store-fed Layout slice in minimal mocks.
+    } finally {
+      spatialBusy = false;
+      if (spatialQueued) {
+        spatialQueued = false;
+        scheduleRefreshSpatial();
+      }
     }
+  }
+
+  function scheduleRefreshSpatial() {
+    if (typeof document !== "undefined" && document.hidden) {
+      spatialDirtyHidden = true;
+      return;
+    }
+    if (spatialTimer) clearTimeout(spatialTimer);
+    spatialTimer = setTimeout(() => {
+      spatialTimer = null;
+      void refreshSpatial();
+    }, 250);
   }
 
   $effect(() => {
     void data;
     void domainTick;
     if (system !== undefined) {
-      void refreshSpatial();
+      scheduleRefreshSpatial();
     }
+  });
+
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => {
+      if (!document.hidden && spatialDirtyHidden) {
+        spatialDirtyHidden = false;
+        scheduleRefreshSpatial();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      if (spatialTimer) {
+        clearTimeout(spatialTimer);
+        spatialTimer = null;
+      }
+    };
   });
 
   // Merge store `Layout` (authoritative for immediate SSE `layout.changed`) with richer
@@ -183,6 +229,9 @@
     return m;
   });
 
+  let dragRaf = 0;
+  let pendingClientPt = { x: 0, y: 0 };
+
   function startCanvasDrag(e: PointerEvent, n: SpatialNode) {
     if (n.isLocal || busy) return;
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
@@ -199,30 +248,45 @@
 
   function moveCanvasDrag(e: PointerEvent) {
     if (!draggingNode) return;
-    const curNode = spatial.nodes.find((x) => x.id === draggingNode!.id);
-    const localNode = spatial.nodes.find((x) => x.isLocal);
-    if (!curNode || !localNode) return;
-    const dx = e.clientX - draggingNode.startX;
-    const dy = e.clientY - draggingNode.startY;
-    const rPeer = stageRect(curNode);
-    const rLocal = stageRect(localNode);
-    const pcx = rPeer.left + rPeer.width / 2 + dx;
-    const pcy = rPeer.top + rPeer.height / 2 + dy;
-    const lcx = rLocal.left + rLocal.width / 2;
-    const lcy = rLocal.top + rLocal.height / 2;
-    const vx = pcx - lcx;
-    const vy = pcy - lcy;
-    const snapEdge: EdgeName =
-      Math.abs(vx) >= Math.abs(vy) ? (vx >= 0 ? "right" : "left") : vy >= 0 ? "bottom" : "top";
-    const s = Math.max(0.01, stageScale);
-    const snapOffset =
-      snapEdge === "left" || snapEdge === "right"
-        ? Math.round((pcy - lcy) / s)
-        : Math.round((pcx - lcx) / s);
-    draggingNode = { ...draggingNode, dx, dy, snapEdge, snapOffset };
+    pendingClientPt.x = e.clientX;
+    pendingClientPt.y = e.clientY;
+    if (dragRaf) return;
+    const commit = () => {
+      dragRaf = 0;
+      if (!draggingNode) return;
+      const localNode = spatial.nodes.find((x) => x.isLocal);
+      const rPeer = stageRectMap.get(draggingNode.id);
+      const rLocal = localNode ? stageRectMap.get(localNode.id) : undefined;
+      if (!rPeer || !rLocal) return;
+      const dx = pendingClientPt.x - draggingNode.startX;
+      const dy = pendingClientPt.y - draggingNode.startY;
+      const pcx = rPeer.left + rPeer.width / 2 + dx;
+      const pcy = rPeer.top + rPeer.height / 2 + dy;
+      const lcx = rLocal.left + rLocal.width / 2;
+      const lcy = rLocal.top + rLocal.height / 2;
+      const vx = pcx - lcx;
+      const vy = pcy - lcy;
+      const snapEdge: EdgeName =
+        Math.abs(vx) >= Math.abs(vy) ? (vx >= 0 ? "right" : "left") : vy >= 0 ? "bottom" : "top";
+      const s = Math.max(0.01, stageScale);
+      const snapOffset =
+        snapEdge === "left" || snapEdge === "right"
+          ? Math.round((pcy - lcy) / s)
+          : Math.round((pcx - lcx) / s);
+      draggingNode = { ...draggingNode, dx, dy, snapEdge, snapOffset };
+    };
+    if (typeof requestAnimationFrame === "function") {
+      dragRaf = requestAnimationFrame(commit);
+    } else {
+      commit();
+    }
   }
 
   function endCanvasDrag() {
+    if (dragRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+    }
     if (!draggingNode) return;
     const d = draggingNode;
     draggingNode = null;

@@ -61,6 +61,24 @@ describe("hydrateSections", () => {
     expect(warn).toHaveBeenCalledTimes(2);
     warn.mockRestore();
   });
+
+  it("hydrates only requested subset when sections scope is given (#tray fast path)", async () => {
+    const events: ServerEvent[] = [];
+    const layoutSpy = vi.fn(async () => layout);
+    const inboxSpy = vi.fn(async () => inbox);
+    const activitySpy = vi.fn(async () => activity);
+    const applied = await hydrateSections(
+      api({ layout: layoutSpy, inbox: inboxSpy, activity: activitySpy }),
+      () => false,
+      (e) => events.push(e),
+      9,
+      ["settings", "transfers"],
+    );
+    expect(applied.sort()).toEqual(["settings", "transfers"]);
+    expect(layoutSpy).not.toHaveBeenCalled();
+    expect(inboxSpy).not.toHaveBeenCalled();
+    expect(activitySpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("sectionOf", () => {

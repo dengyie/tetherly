@@ -2,11 +2,12 @@
 //! EasyTier sidecar discovery. Never links easytier*. Unicast overlay IPv4.
 //! mDNS stays on Phase 1 LAN addresses only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tetherly_core::{
     default_overlay_cidrs, in_overlay, overlay_ips_from_json, parse_cidr, DEFAULT_RPC_PORT,
     OVERLAY_PROBE_MS,
@@ -171,7 +172,45 @@ pub async fn discover(cfg: &OverlayConfig) -> OverlayStatus {
     }
 }
 
+const MISSING_CLI_TTL: Duration = Duration::from_secs(300);
+
+fn missing_cli_cache() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cli_is_cached_missing(cli: &std::path::Path) -> bool {
+    let mut guard = missing_cli_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(until) = guard.get(cli) {
+        if now < *until {
+            return true;
+        }
+        guard.remove(cli);
+    }
+    false
+}
+
+fn mark_cli_missing(cli: &std::path::Path) {
+    let mut guard = missing_cli_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    guard.retain(|_, until| now < *until);
+    if guard.len() >= 16 {
+        if let Some(k) = guard.keys().next().cloned() {
+            guard.remove(&k);
+        }
+    }
+    guard.insert(cli.to_path_buf(), now + MISSING_CLI_TTL);
+}
+
 fn cli_peer_text(cli: &PathBuf) -> Option<String> {
+    if cli_is_cached_missing(cli) {
+        return None;
+    }
     let mut cmd = Command::new(cli);
     cmd.arg("-o")
         .arg("json")
@@ -186,7 +225,14 @@ fn cli_peer_text(cli: &PathBuf) -> Option<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd.output().ok()?;
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            mark_cli_missing(cli);
+            return None;
+        }
+        Err(_) => return None,
+    };
     if !out.status.success() && out.stdout.is_empty() {
         let mut cmd = Command::new(cli);
         cmd.arg("peer")

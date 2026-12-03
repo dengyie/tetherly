@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   // Ported from awesome-ui/vanilla/AnimatedCounter.js: eases from the last
   // shown value to `target` whenever target changes (store-driven stats).
   let {
@@ -15,7 +16,7 @@
 
   $effect(() => {
     const to = Number.isFinite(target) ? target : 0;
-    const from = shown;
+    const from = untrack(() => shown);
     if (typeof requestAnimationFrame !== "function" || duration <= 0 || from === to) {
       shown = to;
       return;

@@ -15,7 +15,7 @@ pub mod spake;
 #[cfg(test)]
 pub mod vectors;
 
-pub use aead::{aead_open, aead_seal, counter_nonce};
+pub use aead::{aead_open, aead_seal, counter_nonce, FileCipher};
 pub use error::CryptoError;
 pub use identity::Identity;
 pub use kdf::{argon2id_pin, derive_pair_password, file_token};

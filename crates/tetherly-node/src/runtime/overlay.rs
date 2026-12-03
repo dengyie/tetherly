@@ -106,8 +106,10 @@ impl Node {
     }
 
     pub(super) async fn overlay_scan_loop(&self) {
+        const MAX_OVERLAY_PEER_CACHE: usize = 256;
         let mut stop = self.shared.shutdown.subscribe();
         let mut last_present = false;
+        let mut last_peers: Vec<std::net::Ipv4Addr> = Vec::new();
         loop {
             if *stop.borrow() {
                 break;
@@ -118,6 +120,7 @@ impl Node {
             {
                 *self.shared.overlay.lock().expect("overlay") = st.clone();
             }
+            let state_changed = present != last_present || st.peers != last_peers;
             if present != last_present {
                 last_present = present;
                 self.emit(UiEvent::Overlay {
@@ -136,12 +139,14 @@ impl Node {
                     info!(peers = st.peers.len(), "overlay peers");
                 }
             }
+            last_peers.clone_from(&st.peers);
             let live = self.live_peers();
             let live_ips: Vec<IpAddr> = live.iter().map(|p| p.addr.ip()).collect();
             let live_ids: std::collections::HashSet<tetherly_core::DeviceId> =
                 live.iter().map(|p| p.device_id.clone()).collect();
             let port = self.control_port();
             let now = std::time::Instant::now();
+            let mut probed_any = false;
 
             // 1. Explicit configured overlay targets (tests / static overrides):
             //    operator-supplied unicast targets honor armed pairing PINs and skip backoff.
@@ -149,6 +154,7 @@ impl Node {
                 if self.already_live_on_ip(addr) {
                     continue;
                 }
+                probed_any = true;
                 if let Err(e) = self.dial(addr).await {
                     debug!(%e, %addr, "overlay extra_peer dial");
                 }
@@ -181,13 +187,27 @@ impl Node {
                 if self.already_live_on_ip(addr) {
                     continue;
                 }
+                probed_any = true;
                 match self.dial_overlay_probe(addr).await {
                     Ok(Some(peer_id)) => {
-                        self.shared
+                        let mut cache = self
+                            .shared
                             .overlay_peer_cache
                             .lock()
-                            .expect("overlay_peer_cache")
-                            .insert(*ip, super::OverlayPeerScanEntry::KnownPeer(peer_id));
+                            .expect("overlay_peer_cache");
+                        if !cache.contains_key(ip) && cache.len() >= MAX_OVERLAY_PEER_CACHE {
+                            if let Some(evict) = cache
+                                .iter()
+                                .find(|(_, v)| {
+                                    matches!(v, super::OverlayPeerScanEntry::Backoff { .. })
+                                })
+                                .or_else(|| cache.iter().next())
+                                .map(|(k, _)| *k)
+                            {
+                                cache.remove(&evict);
+                            }
+                        }
+                        cache.insert(*ip, super::OverlayPeerScanEntry::KnownPeer(peer_id));
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -205,6 +225,18 @@ impl Node {
                             }
                             None => 0,
                         };
+                        if !cache.contains_key(ip) && cache.len() >= MAX_OVERLAY_PEER_CACHE {
+                            if let Some(evict) = cache
+                                .iter()
+                                .find(|(_, v)| {
+                                    matches!(v, super::OverlayPeerScanEntry::Backoff { .. })
+                                })
+                                .or_else(|| cache.iter().next())
+                                .map(|(k, _)| *k)
+                            {
+                                cache.remove(&evict);
+                            }
+                        }
                         let fails = prev_fails.saturating_add(1).min(4);
                         let secs = (10u64 << (fails - 1)).min(60);
                         cache.insert(
@@ -217,13 +249,19 @@ impl Node {
                     }
                 }
             }
+            let base_ms = OVERLAY_PROBE_MS.max(5_000);
+            let wait_ms = if !state_changed && !probed_any {
+                base_ms.max(20_000)
+            } else {
+                base_ms
+            };
             tokio::select! {
                 _ = stop.changed() => {
                     if *stop.borrow() {
                         break;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(OVERLAY_PROBE_MS.max(5_000))) => {}
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
             }
         }
     }

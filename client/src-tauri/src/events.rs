@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -84,7 +84,7 @@ pub fn parse_frame(lines: &[&str]) -> Option<WireEvent> {
     if data.is_empty() {
         return None;
     }
-    let parsed: serde_json::Value = serde_json::from_str(&data).ok()?;
+    let mut parsed: serde_json::Value = serde_json::from_str(&data).ok()?;
     // v1 envelopes repeat the SSE id in `seq`; reject mismatches so the
     // reconnect cursor can never advance past an event that was not delivered.
     let is_v1_envelope = parsed.is_object() && parsed.get("seq").is_some();
@@ -95,7 +95,10 @@ pub fn parse_frame(lines: &[&str]) -> Option<WireEvent> {
         {
             return None;
         }
-        parsed["data"].clone()
+        parsed
+            .as_object_mut()
+            .and_then(|obj| obj.remove("data"))
+            .unwrap_or(serde_json::Value::Null)
     } else {
         // Legacy event streams carry bare JSON payloads; retain that shape.
         parsed
@@ -138,10 +141,30 @@ const BACKOFF_MS: [u64; 4] = [1000, 2000, 5000, 10000];
 const SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Run the single connection for the life of the app. `mutate` events drive
-/// `tetherly://event`; connection transitions drive `tetherly://link` (and
-/// update `cell` for the SPA's pull-on-subscribe).
-pub async fn run(app: AppHandle, port: u16, token: String, cell: std::sync::Arc<LinkStateCell>) {
+fn emit_to_visible<S: Serialize + Clone>(app: &AppHandle, channel: &str, payload: &S) {
+    for (label, win) in app.webview_windows() {
+        if label != "drag-badge" && win.is_visible().unwrap_or(false) {
+            let _ = app.emit_to(&label, channel, payload.clone());
+        }
+    }
+}
+
+/// Run the single connection for the life of the app. `on_link` and `on_frame`
+/// dispatch directly in Rust (tray state, notifications, drag badge) without
+/// double-JSON round-trips; events are only forwarded to currently visible
+/// WebView windows.
+pub async fn run<T, L, F>(
+    app: AppHandle,
+    port: u16,
+    mut get_token: T,
+    cell: std::sync::Arc<LinkStateCell>,
+    mut on_link: L,
+    mut on_frame: F,
+) where
+    T: FnMut() -> String + Send,
+    L: FnMut(&AppHandle, LinkState) + Send,
+    F: FnMut(&AppHandle, &WireEvent) -> bool + Send,
+{
     let mut last_seq: Option<u64> = None;
     let mut attempt: usize = 0;
     loop {
@@ -152,14 +175,27 @@ pub async fn run(app: AppHandle, port: u16, token: String, cell: std::sync::Arc<
             LinkState::Connecting
         };
         cell.set(state);
-        let _ = app.emit(LINK_CHANNEL, state);
+        on_link(&app, state);
+        emit_to_visible(&app, LINK_CHANNEL, &state);
         // Re-read per attempt: a restarted daemon rotated the token.
-        let token = crate::token::fresh_or(&token);
-        match connect(&app, port, &token, &mut last_seq, &mut attempt, &cell).await {
+        let token = get_token();
+        match connect(
+            &app,
+            port,
+            &token,
+            &mut last_seq,
+            &mut attempt,
+            &cell,
+            &mut on_link,
+            &mut on_frame,
+        )
+        .await
+        {
             // Ok is Infallible: connect only returns via StreamEnd::Refused.
             Err(StreamEnd::Refused) => {
                 cell.set(LinkState::Offline);
-                let _ = app.emit(LINK_CHANNEL, LinkState::Offline);
+                on_link(&app, LinkState::Offline);
+                emit_to_visible(&app, LINK_CHANNEL, &LinkState::Offline);
                 let delay = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
                 attempt += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -235,15 +271,19 @@ where
     }
 }
 
-async fn read_sse_line<R>(reader: &mut BufReader<R>, idle: Duration) -> Result<String, StreamEnd>
+async fn read_sse_line_into<R>(
+    reader: &mut BufReader<R>,
+    idle: Duration,
+    line: &mut String,
+) -> Result<(), StreamEnd>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     tokio::time::timeout(idle, async {
-        let mut line = String::new();
-        match reader.read_line(&mut line).await {
+        line.clear();
+        match reader.read_line(line).await {
             Ok(0) => Err(StreamEnd::Refused),
-            Ok(_) => Ok(line),
+            Ok(_) => Ok(()),
             Err(_) => Err(StreamEnd::Refused),
         }
     })
@@ -315,9 +355,10 @@ where
     // validated. A legal stream may be idle before its first application frame.
     frame_sink(SinkEvent::Established);
     let mut frame_lines: Vec<String> = Vec::new();
+    let mut line = String::with_capacity(256);
     loop {
-        let line = read_sse_line(&mut reader, idle_timeout).await?;
-        let trimmed = line.trim_end_matches(['\n', '\r']).to_string();
+        read_sse_line_into(&mut reader, idle_timeout, &mut line).await?;
+        let trimmed = line.trim_end_matches(['\n', '\r']);
         if trimmed.is_empty() {
             if frame_lines.is_empty() {
                 continue;
@@ -333,7 +374,7 @@ where
             }
             frame_lines.clear();
         } else {
-            frame_lines.push(trimmed);
+            frame_lines.push(trimmed.to_string());
         }
     }
 }
@@ -345,22 +386,32 @@ fn sse_response(body: &str) -> String {
     )
 }
 
-async fn connect(
+#[allow(clippy::too_many_arguments)]
+async fn connect<L, F>(
     app: &AppHandle,
     port: u16,
     token: &str,
     last_seq: &mut Option<u64>,
     attempt: &mut usize,
     cell: &std::sync::Arc<LinkStateCell>,
-) -> Result<std::convert::Infallible, StreamEnd> {
+    on_link: &mut L,
+    on_frame: &mut F,
+) -> Result<std::convert::Infallible, StreamEnd>
+where
+    L: FnMut(&AppHandle, LinkState),
+    F: FnMut(&AppHandle, &WireEvent) -> bool,
+{
     connect_with(port, token, last_seq, |ev| match ev {
         SinkEvent::Established => {
             *attempt = 0;
             cell.set(LinkState::Live);
-            let _ = app.emit(LINK_CHANNEL, LinkState::Live);
+            on_link(app, LinkState::Live);
+            emit_to_visible(app, LINK_CHANNEL, &LinkState::Live);
         }
         SinkEvent::Frame(ev) => {
-            let _ = app.emit(EVENT_CHANNEL, &ev);
+            if on_frame(app, &ev) {
+                emit_to_visible(app, EVENT_CHANNEL, &ev);
+            }
         }
     })
     .await

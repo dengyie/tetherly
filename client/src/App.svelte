@@ -36,6 +36,7 @@
   import Tray from "./routes/Tray.svelte";
 
   export type SseEventRecord = {
+    uid: number;
     id: number;
     type: string;
     tsMs: number;
@@ -60,20 +61,20 @@
 
   let { transport = null }: { transport?: Transport | null } = $props();
 
-  let devices: DevicesState = $state(initialDevices());
-  let system: SystemState = $state(initialSystem());
-  let pairing: PairingState = $state(initialPairing());
-  let input: InputState = $state(initialInput());
-  let transfers: TransfersState = $state(initialTransfers());
+  let devices: DevicesState = $state.raw(initialDevices());
+  let system: SystemState = $state.raw(initialSystem());
+  let pairing: PairingState = $state.raw(initialPairing());
+  let input: InputState = $state.raw(initialInput());
+  let transfers: TransfersState = $state.raw(initialTransfers());
   let shelfTick = $state(0);
   let transfersTick = $state(0);
   let activityTick = $state(0);
   let layoutTick = $state(0);
-  let inbox: InboxState = $state(initialInbox());
-  let layout: LayoutState = $state(initialLayout());
-  let settings: SettingsState = $state(initialSettings());
-  let activity: ActivityState = $state(initialActivity());
-  let sseEvents = $state<SseEventRecord[]>([]);
+  let inbox: InboxState = $state.raw(initialInbox());
+  let layout: LayoutState = $state.raw(initialLayout());
+  let settings: SettingsState = $state.raw(initialSettings());
+  let activity: ActivityState = $state.raw(initialActivity());
+  let sseEvents = $state.raw<SseEventRecord[]>([]);
   let api = $state<Api | null>(null);
   let mobileNavOpen = $state(false);
   let bannerDismissed = $state(false);
@@ -241,24 +242,36 @@
     let sawRealSnapshot = false;
     let hydratedOnce = false;
     let coreHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastSectionsHydrateMs = 0;
+    let nextSseUid = 0;
+    let lastTransferSig = "";
+    const targetSections: readonly HydratedSection[] | undefined = isTrayPanel
+      ? (["settings", "transfers"] as const)
+      : undefined;
 
-    const triggerHydration = (seq: number, needCore: boolean) => {
+    const triggerHydration = (seq: number, needCore: boolean, force = false) => {
       const before = { ...changed };
       if (needCore && coreHydrateTimer === null) {
         // Yield briefly so an opening SSE `snapshot` arriving right after `live`
         // (live daemon burst & test harnesses) wins with zero redundant REST calls.
         coreHydrateTimer = setTimeout(() => {
           coreHydrateTimer = null;
-          if (!stopped && !sawRealSnapshot) {
-            void hydrateCoreSnapshot(client, () => stopped || sawRealSnapshot, apply, seq);
+          if (!stopped && (!sawRealSnapshot || force)) {
+            void hydrateCoreSnapshot(client, () => stopped || (sawRealSnapshot && !force), apply, seq);
           }
         }, 120);
       }
+      const now = Date.now();
+      if (!force && now - lastSectionsHydrateMs < 800) {
+        return;
+      }
+      lastSectionsHydrateMs = now;
       void hydrateSections(
         client,
         (section) => stopped || changed[section] !== before[section],
         apply,
         seq,
+        targetSections,
       );
     };
 
@@ -268,10 +281,34 @@
         lastSeq.set(ev.id);
         const sec = sectionOf(ev.type);
         if (sec) changed[sec] += 1;
+
+        let deviceTopoChanged = false;
+        if (ev.type === "device.updated" && ev.data && typeof ev.data === "object") {
+          const raw = ev.data as Record<string, unknown>;
+          const dev = (raw.device as Record<string, unknown> | undefined) ?? raw;
+          const devId = typeof dev.id === "string" ? dev.id : "";
+          const prev = devId ? d.byId.get(devId) : undefined;
+          deviceTopoChanged =
+            !prev ||
+            prev.online !== Boolean(dev.online) ||
+            prev.trusted !== Boolean(dev.trusted) ||
+            prev.blocked !== Boolean(dev.blocked) ||
+            prev.name !== String(dev.name ?? "");
+        }
+
         apply(ev);
         if (isShelfInvalidation(ev)) shelfTick += 1;
         if (ev.type === "snapshot" || sec === "transfers" || ev.type === "transfers.changed") {
-          transfersTick += 1;
+          if (ev.type === "transfers.changed") {
+            const list = tr.transfers?.transfers ?? [];
+            const sig = `${tr.transfers?.active_count ?? 0}:${tr.transfers?.terminal_count ?? 0}:${list.map((x) => `${x.transfer_id}:${x.phase}`).join(",")}`;
+            if (sig !== lastTransferSig) {
+              lastTransferSig = sig;
+              transfersTick += 1;
+            }
+          } else {
+            transfersTick += 1;
+          }
         }
         if (ev.type === "snapshot" || sec === "activity" || ev.type === "activity.changed") {
           activityTick += 1;
@@ -280,15 +317,18 @@
           ev.type === "snapshot" ||
           sec === "layout" ||
           ev.type === "layout.changed" ||
-          ev.type === "device.updated" ||
+          deviceTopoChanged ||
           ev.type === "device.removed"
         ) {
           layoutTick += 1;
         }
-        sseEvents = [
-          { id: ev.id, type: ev.type, tsMs: Date.now(), summary: summarizeEvent(ev.type, ev.data) },
-          ...sseEvents.slice(0, 199),
-        ];
+        if (!isTrayPanel) {
+          nextSseUid += 1;
+          sseEvents = [
+            { uid: nextSseUid, id: ev.id, type: ev.type, tsMs: Date.now(), summary: summarizeEvent(ev.type, ev.data) },
+            ...sseEvents.slice(0, 199),
+          ];
+        }
         if (ev.type === "snapshot") {
           sawRealSnapshot = true;
           if (coreHydrateTimer !== null) {
@@ -309,9 +349,26 @@
       },
     );
 
+    let hiddenSinceMs = 0;
+    const onVisChange = () => {
+      if (typeof document === "undefined") return;
+      if (document.hidden) {
+        hiddenSinceMs = Date.now();
+      } else if (hiddenSinceMs > 0 && Date.now() - hiddenSinceMs > 250) {
+        hiddenSinceMs = 0;
+        triggerHydration(0, true, true);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisChange);
+    }
+
     return () => {
       stopped = true;
       if (coreHydrateTimer !== null) clearTimeout(coreHydrateTimer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisChange);
+      }
       unsubscribe();
     };
   });

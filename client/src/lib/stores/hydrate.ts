@@ -97,10 +97,11 @@ export async function hydrateSections(
   isStale: (section: HydratedSection) => boolean,
   apply: (ev: ServerEvent) => void,
   seq: number,
+  sections: readonly HydratedSection[] = HYDRATED_SECTIONS,
 ): Promise<HydratedSection[]> {
   const applied: HydratedSection[] = [];
   await Promise.all(
-    HYDRATED_SECTIONS.map(async (section) => {
+    sections.map(async (section) => {
       let data: unknown;
       try {
         data = await api[section]();

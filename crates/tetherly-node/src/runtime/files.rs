@@ -2437,8 +2437,10 @@ impl Node {
                                 Ok(Ok(mut stream)) => {
                                     let node_prog = node.clone_handle();
                                     let tid_prog = tid.clone();
+                                    let mut file_reader =
+                                        tokio::io::BufReader::with_capacity(256 * 1024, f);
                                     tetherly_net::filechan::send_stream_from_with_progress(
-                                        &mut f,
+                                        &mut file_reader,
                                         &mut stream,
                                         &token,
                                         &tid,

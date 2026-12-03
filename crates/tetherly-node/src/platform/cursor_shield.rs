@@ -37,6 +37,7 @@ mod macos_impl {
     // 1000-level transparent window permanently intercepting macOS mouse clicks.
     static SHIELDS_ACTIVE: AtomicBool = AtomicBool::new(false);
     static SHIELD_EPOCH: AtomicU64 = AtomicU64::new(0);
+    static FOCUS_CLAIM_PENDING: AtomicBool = AtomicBool::new(false);
     // Process that was frontmost when entering Remote seat, restored on return to Local.
     static PREV_FRONT_PID: AtomicI32 = AtomicI32::new(0);
 
@@ -133,14 +134,22 @@ mod macos_impl {
     /// frontmost Mac app holding `EnableSecureEventInput()` (e.g. ZCode, password fields)
     /// receives `applicationDidResignActive:` and releases `SecureEventInput`, AND any stray
     /// non-tapped keys land harmlessly in `TetherlyFocusSinkView` instead of Mac apps.
-    fn claim_shield_key_focus(mtm: MainThreadMarker, epoch: u64, allow_synthetic_click: bool) {
+    fn claim_shield_key_focus(
+        mtm: MainThreadMarker,
+        epoch: u64,
+        allow_synthetic_click: bool,
+        retries_left: u8,
+    ) {
         if !SHIELDS_ACTIVE.load(Ordering::SeqCst) || SHIELD_EPOCH.load(Ordering::SeqCst) != epoch {
             return;
         }
         // Never steal focus or inject a synthetic click while a physical button is held
-        // (e.g. Finder cross-screen file drag). Retry briefly after the gesture settles.
+        // (e.g. Finder cross-screen file drag). Retry briefly after the gesture settles,
+        // capped cleanly so long drags never spawn unbounded OS threads.
         if NSEvent::pressedMouseButtons() != 0 {
-            schedule_focus_claim(epoch, 200, allow_synthetic_click);
+            if retries_left > 0 {
+                schedule_focus_claim(epoch, 200, allow_synthetic_click, retries_left - 1);
+            }
             return;
         }
         let primary_ptr = SHIELD_WINDOWS
@@ -169,7 +178,18 @@ mod macos_impl {
         }
     }
 
-    fn schedule_focus_claim(epoch: u64, delay_ms: u64, allow_synthetic_click: bool) {
+    fn schedule_focus_claim(
+        epoch: u64,
+        delay_ms: u64,
+        allow_synthetic_click: bool,
+        retries_left: u8,
+    ) {
+        if FOCUS_CLAIM_PENDING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
         std::thread::Builder::new()
             .name("shield-focus".into())
             .spawn(move || {
@@ -177,22 +197,33 @@ mod macos_impl {
                 if !SHIELDS_ACTIVE.load(Ordering::SeqCst)
                     || SHIELD_EPOCH.load(Ordering::SeqCst) != epoch
                 {
+                    FOCUS_CLAIM_PENDING.store(false, Ordering::SeqCst);
                     return;
                 }
                 DispatchQueue::main().exec_async(move || {
+                    FOCUS_CLAIM_PENDING.store(false, Ordering::SeqCst);
                     if let Some(mtm) = MainThreadMarker::new() {
-                        claim_shield_key_focus(mtm, epoch, allow_synthetic_click);
+                        claim_shield_key_focus(mtm, epoch, allow_synthetic_click, retries_left);
                     }
                 });
             })
+            .map_err(|_| FOCUS_CLAIM_PENDING.store(false, Ordering::SeqCst))
             .ok();
     }
 
     fn set_blank_cursor_main(mtm: MainThreadMarker) {
-        let blank_img = NSImage::initWithSize(mtm.alloc(), NSSize::new(16.0, 16.0));
-        let blank_cursor =
-            NSCursor::initWithImage_hotSpot(mtm.alloc(), &blank_img, NSPoint::new(0.0, 0.0));
-        blank_cursor.set();
+        thread_local! {
+            static BLANK_CURSOR: std::cell::RefCell<Option<Retained<NSCursor>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        BLANK_CURSOR.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let cursor = slot.get_or_insert_with(|| {
+                let blank_img = NSImage::initWithSize(mtm.alloc(), NSSize::new(16.0, 16.0));
+                NSCursor::initWithImage_hotSpot(mtm.alloc(), &blank_img, NSPoint::new(0.0, 0.0))
+            });
+            cursor.set();
+        });
     }
 
     /// Sets blank cursor immediately if already on the main thread, or asynchronously on the main queue.
@@ -379,8 +410,8 @@ mod macos_impl {
                 let mut guard = SHIELD_WINDOWS.lock().expect("lock");
                 *guard = new_shields;
             }
-            claim_shield_key_focus(mtm, epoch, false);
-            schedule_focus_claim(epoch, 30, true);
+            claim_shield_key_focus(mtm, epoch, false, 15);
+            schedule_focus_claim(epoch, 30, true, 15);
         });
     }
 
@@ -388,6 +419,7 @@ mod macos_impl {
     pub fn hide_cursor_shields() {
         SHIELDS_ACTIVE.store(false, Ordering::SeqCst);
         SHIELD_EPOCH.fetch_add(1, Ordering::SeqCst);
+        FOCUS_CLAIM_PENDING.store(false, Ordering::SeqCst);
         if let Some(mtm) = MainThreadMarker::new() {
             remove_cursor_shields_main(mtm);
         } else {

@@ -44,23 +44,71 @@
     if (!sendPeer && onlinePeers.length > 0) sendPeer = onlinePeers[0].id;
   });
 
+  let loading = false;
+  let queued = false;
+  let dirtyWhileHidden = false;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
   async function loadAll() {
-    const [sh, of, ob, aa] = await Promise.all([
-      api.shelf().catch(() => null),
-      api.offers().catch(() => null),
-      api.outbox().catch(() => null),
-      api.autoAcceptPolicy().catch(() => null),
-    ]);
-    if (sh && Array.isArray(sh.mine)) shelf = sh;
-    if (of && Array.isArray(of.offers)) offers = of;
-    if (ob && Array.isArray(ob.entries)) outbox = ob;
-    if (aa && typeof aa.enabled === "boolean") autoAccept = aa;
+    if (loading) {
+      queued = true;
+      return;
+    }
+    loading = true;
+    try {
+      const [sh, of, ob, aa] = await Promise.all([
+        api.shelf().catch(() => null),
+        api.offers().catch(() => null),
+        api.outbox().catch(() => null),
+        api.autoAcceptPolicy().catch(() => null),
+      ]);
+      if (sh && Array.isArray(sh.mine)) shelf = sh;
+      if (of && Array.isArray(of.offers)) offers = of;
+      if (ob && Array.isArray(ob.entries)) outbox = ob;
+      if (aa && typeof aa.enabled === "boolean") autoAccept = aa;
+    } finally {
+      loading = false;
+      if (queued) {
+        queued = false;
+        scheduleLoad();
+      }
+    }
+  }
+
+  function scheduleLoad() {
+    if (typeof document !== "undefined" && document.hidden) {
+      dirtyWhileHidden = true;
+      return;
+    }
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void loadAll();
+    }, 250);
   }
 
   $effect(() => {
     void shelfTick;
     void domainTick;
-    void loadAll();
+    scheduleLoad();
+  });
+
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => {
+      if (!document.hidden && dirtyWhileHidden) {
+        dirtyWhileHidden = false;
+        scheduleLoad();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+    };
   });
 
   async function addPaths(paths: string[]) {

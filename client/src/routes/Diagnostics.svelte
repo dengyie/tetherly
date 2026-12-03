@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from "svelte";
   import type { SseEventRecord } from "../App.svelte";
   import type { Api, SysTelemetry } from "../lib/api/client";
   import type { AuditTrail, Diagnostics, DoctorReport, InputTrace, LogTail, TrafficTelemetry } from "../lib/api/gen/api";
@@ -54,6 +53,7 @@
   }
 
   const parsedLogLines = $derived((logs?.lines ?? []).map(parseTracingLine));
+  const reversedInputTrace = $derived(inputTrace ? inputTrace.entries.slice().reverse() : []);
   const filteredSse = $derived.by(() => {
     const q = sseTopicFilter.trim().toLowerCase();
     return q ? sseEvents.filter((e) => e.type.toLowerCase().includes(q) || e.summary.toLowerCase().includes(q)) : sseEvents;
@@ -62,17 +62,20 @@
   async function refresh() {
     busy = true;
     await withToast(async () => {
-      [diag, logs] = await Promise.all([api.diagnostics(), api.logs(300)]);
-      if (tab === "doctor") {
+      if (tab === "logs") {
+        [diag, logs] = await Promise.all([api.diagnostics(), api.logs(300)]);
+      } else if (tab === "doctor") {
         doctor = await api.doctor().catch(() => null);
       } else if (tab === "input") {
         inputTrace = await api.inputTrace().catch(() => null);
       } else if (tab === "telemetry") {
-        const [st, tr, au] = await Promise.all([
+        const [d, st, tr, au] = await Promise.all([
+          diag ? Promise.resolve(diag) : api.diagnostics().catch(() => null),
           api.sysTelemetry().catch(() => null),
           api.trafficMetrics().catch(() => null),
           api.audit(100).catch(() => null),
         ]);
+        if (d) diag = d;
         if (st) sysTel = st;
         if (tr) traffic = tr;
         if (au) audit = au;
@@ -113,10 +116,6 @@
     }, null, 2);
     void navigator.clipboard.writeText(payload).then(() => pushToast("已复制诊断报告 JSON", "success"));
   }
-
-  onMount(() => {
-    void refresh();
-  });
 </script>
 
 <PageHeader subtitle="实时日志追踪、键鼠引擎轨迹、SSE 事件流与系统遥测">
@@ -215,7 +214,7 @@
       <EmptyState compact icon="cursor" title="等待键鼠轨迹数据…" />
     {:else}
       <div class="row compact"><div class="main name">当前 seat / 控制通道</div><span class="val mono">{inputTrace.seat} · {inputTrace.channel_open ? "开启" : "空闲"}</span></div>
-      {#each inputTrace.entries.slice().reverse() as ent, idx (idx)}
+      {#each reversedInputTrace as ent, idx (idx)}
         <div class="row compact hov">
           <span class="badge mono shrink-0">{ent.kind}</span>
           <div class="main mono text-[11.5px] break-all">{ent.detail}</div>
@@ -234,7 +233,7 @@
     {#if filteredSse.length === 0}
       <EmptyState compact icon="bolt" title="暂无匹配的 SSE 事件" />
     {:else}
-      {#each filteredSse as ev, i (`${ev.id}-${i}`)}
+      {#each filteredSse as ev (ev.uid)}
         <div class="row compact hov">
           <span class="badge mono shrink-0">#{ev.id}</span>
           <span class="badge badge-accent shrink-0">{ev.type}</span>

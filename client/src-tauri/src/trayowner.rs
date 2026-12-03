@@ -48,9 +48,9 @@ pub fn needs_reclaim(settings: &serde_json::Value) -> bool {
         == Some("daemon")
 }
 
-/// While the link is up, re-assert the claim if the daemon reclaimed it.
-/// Cheap loopback GET every [`RECHECK`]; steady state sends no PATCH.
-pub const RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
+/// While the link is up, fallback safety-net check if the daemon reclaimed the
+/// tray during a sleep/wake gap (steady-state reclaim is driven by SSE `settings.changed`).
+pub const RECHECK: std::time::Duration = std::time::Duration::from_secs(180);
 
 pub async fn recheck(port: u16, token: &str) {
     if let Ok(r) = proxy::request(port, token, "GET", "/api/v1/settings", None).await {

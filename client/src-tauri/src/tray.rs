@@ -87,11 +87,12 @@ impl TrayFold {
     }
 
     /// Fold one envelope frame's bare payload; unknown event types are
-    /// ignored (the tray does not need every topic).
-    pub fn apply(&mut self, ty: &str, data: &serde_json::Value) {
+    /// ignored (the tray does not need every topic). Returns `true` when the
+    /// frame belonged to a tray-tracked topic and was successfully folded.
+    pub fn apply(&mut self, ty: &str, data: &serde_json::Value) -> bool {
         match ty {
             "snapshot" => {
-                if let Ok(v) = serde_json::from_value::<SnapshotSlice>(data.clone()) {
+                if let Ok(v) = <SnapshotSlice as Deserialize>::deserialize(data) {
                     self.seat = Some(v.input.seat);
                     if let Some(g) = v.general {
                         self.advertise = Some(g.advertise);
@@ -105,45 +106,53 @@ impl TrayFold {
                             .insert(d.id.clone(), d.online && d.trusted);
                         self.device_names.insert(d.id, d.name);
                     }
+                    return true;
                 }
+                false
             }
             "input.changed" => {
-                if let Ok(v) = serde_json::from_value::<InputSlice>(data.clone()) {
+                if let Ok(v) = <InputSlice as Deserialize>::deserialize(data) {
                     self.seat = Some(v.seat);
                     self.peer = v.peer;
                     self.role = v.role;
                     self.cursor_here = v.cursor_here;
+                    return true;
                 }
+                false
             }
             "device.updated" => {
                 // Wire `Event::DeviceUpdated` sends `{"device": Device}` while
                 // simplified test fixtures may pass `{id, name}` flat.
-                if let Ok(d) = serde_json::from_value::<tetherly_api::Device>(
-                    data.get("device").cloned().unwrap_or_else(|| data.clone()),
-                ) {
+                let src = data.get("device").unwrap_or(data);
+                if let Ok(d) = <tetherly_api::Device as Deserialize>::deserialize(src) {
                     self.device_online
                         .insert(d.id.clone(), d.online && d.trusted && !d.blocked);
                     self.device_names.insert(d.id, d.name);
-                } else if let Ok(d) = serde_json::from_value::<DeviceSlice>(
-                    data.get("device").cloned().unwrap_or_else(|| data.clone()),
-                ) {
+                    return true;
+                } else if let Ok(d) = <DeviceSlice as Deserialize>::deserialize(src) {
                     self.device_online
                         .insert(d.id.clone(), d.online && d.trusted);
                     self.device_names.insert(d.id, d.name);
+                    return true;
                 }
+                false
             }
             "device.removed" => {
                 if let Some(id) = data.get("id").and_then(|v| v.as_str()) {
                     self.device_names.remove(id);
                     self.device_online.remove(id);
+                    return true;
                 }
+                false
             }
             "settings.changed" => {
-                if let Ok(v) = serde_json::from_value::<SettingsSlice>(data.clone()) {
+                if let Ok(v) = <SettingsSlice as Deserialize>::deserialize(data) {
                     self.advertise = Some(v.general.advertise);
+                    return true;
                 }
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -321,6 +330,10 @@ pub struct Notice {
     pub body: String,
 }
 
+/// Bounded capacity for [`NoticeSeen`] so long-running sessions never grow
+/// unboundedly.
+pub const MAX_NOTICE_SEEN: usize = 1024;
+
 /// Identity-based notification dedup for `activity.changed` (§177).
 ///
 /// The daemon publishes the FULL Activity resource on every Activity-topic
@@ -333,11 +346,33 @@ pub struct Notice {
 #[derive(Debug, Default)]
 pub struct NoticeSeen {
     seen: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
 }
 
 impl NoticeSeen {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn insert(&mut self, key: String) -> bool {
+        if !self.seen.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > MAX_NOTICE_SEEN {
+            if let Some(old) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
     }
 }
 
@@ -345,7 +380,7 @@ impl NoticeSeen {
 /// allows desktop notifications. Anything unreadable counts as OFF (§234:
 /// notifications are opt-in on every platform).
 pub fn notices_enabled(config: &serde_json::Value) -> bool {
-    if let Ok(cfg) = serde_json::from_value::<tetherly_api::NotifyConfigDto>(config.clone()) {
+    if let Ok(cfg) = <tetherly_api::NotifyConfigDto as Deserialize>::deserialize(config) {
         return cfg.banners_enabled;
     }
     config["config"]["banners_enabled"]
@@ -400,7 +435,7 @@ pub fn notice_for(
             {
                 if m["read"] == false {
                     let key = id_of(m, "msg");
-                    if seen.seen.insert(key) {
+                    if seen.insert(key) {
                         fresh_msgs.push(m);
                     }
                 }
@@ -413,7 +448,7 @@ pub fn notice_for(
             {
                 if h["opened_ms"].is_null() {
                     let key = id_of(h, "hand");
-                    if seen.seen.insert(key) {
+                    if seen.insert(key) {
                         fresh_handoffs.push(h);
                     }
                 }
@@ -779,5 +814,18 @@ mod tests {
         let n = notice_for(false, "activity.changed", &new_hand, &mut seen)
             .expect("new handoff notifies");
         assert_eq!(n.body, "1 个待打开的接续");
+    }
+
+    #[test]
+    fn notice_seen_evicts_oldest_above_capacity() {
+        let mut seen = NoticeSeen::new();
+        for i in 0..(MAX_NOTICE_SEEN + 10) {
+            assert!(seen.insert(format!("msg:m{i}")));
+        }
+        assert_eq!(seen.len(), MAX_NOTICE_SEEN);
+        // Oldest keys were evicted, newest remain deduplicated.
+        assert!(!seen.insert(format!("msg:m{}", MAX_NOTICE_SEEN + 9)));
+        assert!(seen.insert("msg:m0".to_string()));
+        assert_eq!(seen.len(), MAX_NOTICE_SEEN);
     }
 }

@@ -946,6 +946,10 @@ struct Shared {
     /// Raised when a live session ends so the reconnect loop redials now
     /// instead of finishing a backoff sleep left over from earlier failures.
     reconnect_wake: tokio::sync::Notify,
+    /// Wakes the idle 62.5 Hz screen frame pump as soon as streaming starts.
+    screen_pump_wake: Arc<tokio::sync::Notify>,
+    /// Wakes the 33 Hz reverse-dwell heartbeat when an edge push pins.
+    reverse_dwell_wake: tokio::sync::Notify,
     /// Peers with an overlay→LAN promotion probe in flight.
     lan_promotions: InflightSet,
     audit_engine: Mutex<AuditEngine>,

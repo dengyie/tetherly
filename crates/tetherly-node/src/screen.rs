@@ -57,7 +57,7 @@ fn zstd_compress_bound(src: usize) -> usize {
 pub struct ZstdCodec {
     level: i32,
     comp: Mutex<Option<zstd::bulk::Compressor<'static>>>,
-    decomp: Mutex<zstd::bulk::Decompressor<'static>>,
+    decomp: Mutex<Option<zstd::bulk::Decompressor<'static>>>,
 }
 
 impl std::fmt::Debug for ZstdCodec {
@@ -73,7 +73,7 @@ impl ZstdCodec {
         Self {
             level,
             comp: Mutex::new(None),
-            decomp: Mutex::new(zstd::bulk::Decompressor::new().expect("zstd decompressor")),
+            decomp: Mutex::new(None),
         }
     }
 }
@@ -98,14 +98,20 @@ impl ScreenCodecPort for ZstdCodec {
         let n = comp
             .compress_to_buffer(raw, &mut buf)
             .map_err(|e| CoreError::ScreenCodec(e.to_string()))?;
-        buf.truncate(n);
-        Ok(buf)
+        Ok(buf[..n].to_vec())
     }
 
     fn decompress(&self, compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreError> {
         let mut guard = self.decomp.lock().expect("zstd decomp");
+        let decomp = match guard.as_mut() {
+            Some(d) => d,
+            None => guard.insert(
+                zstd::bulk::Decompressor::new()
+                    .map_err(|e| CoreError::ScreenCodec(e.to_string()))?,
+            ),
+        };
         let mut out = vec![0u8; expected_len];
-        let n = guard
+        let n = decomp
             .decompress_to_buffer(compressed, &mut out)
             .map_err(|e| CoreError::ScreenCodec(e.to_string()))?;
         if n != expected_len {
@@ -945,9 +951,9 @@ mod dxgi {
         DXGI_OUTDUPL_FRAME_INFO,
     };
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-        RGBQUAD, SRCCOPY,
+        BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+        GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, RGBQUAD, SRCCOPY,
     };
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -985,6 +991,7 @@ mod dxgi {
         dup: IDXGIOutputDuplication,
         width: u32,
         height: u32,
+        staging: Option<(u32, u32, ID3D11Texture2D)>,
     }
 
     /// D3D11/DXGI objects are COM objects tied to the creating thread; they are
@@ -1050,6 +1057,7 @@ mod dxgi {
             dup,
             width: w,
             height: h,
+            staging: None,
         })
     }
 
@@ -1099,23 +1107,26 @@ mod dxgi {
             let w = st.width;
             let h = st.height;
 
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-
-            let staging = {
+            let reuse_staging = st
+                .staging
+                .as_ref()
+                .is_some_and(|(sw, sh, _)| *sw == w && *sh == h);
+            if !reuse_staging {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
                 let mut tex = None;
                 if let Err(e) = unsafe { st.dev.CreateTexture2D(&desc, None, Some(&mut tex)) } {
                     let _ = unsafe { st.dup.ReleaseFrame() };
@@ -1123,15 +1134,15 @@ mod dxgi {
                         "CreateTexture2D staging: {e}"
                     )));
                 }
-                tex.unwrap()
-            };
+                st.staging = Some((w, h, tex.unwrap()));
+            }
+            let staging = &st.staging.as_ref().unwrap().2;
 
-            unsafe { st.ctx.CopyResource(&staging, &dup_tex) };
+            unsafe { st.ctx.CopyResource(staging, &dup_tex) };
 
             let mapped = {
                 let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                if let Err(e) = unsafe { st.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)) }
-                {
+                if let Err(e) = unsafe { st.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m)) } {
                     let _ = unsafe { st.dup.ReleaseFrame() };
                     return Err(CoreError::ScreenRefused(format!("Map: {e}")));
                 }
@@ -1153,7 +1164,7 @@ mod dxgi {
             }
 
             unsafe {
-                st.ctx.Unmap(&staging, 0);
+                st.ctx.Unmap(staging, 0);
                 let _ = st.dup.ReleaseFrame();
             }
 
@@ -1277,10 +1288,11 @@ mod dxgi {
     ) -> LRESULT {
         match msg {
             WM_PAINT => {
-                let guard = PRESENT_DATA.get().unwrap().lock().unwrap();
-                if let Some(ref pd) = *guard {
-                    let dc = unsafe { GetDC(Some(hwnd)) };
-                    if !dc.is_invalid() {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+                if !dc.is_invalid() {
+                    let guard = PRESENT_DATA.get().unwrap().lock().unwrap();
+                    if let Some(ref pd) = *guard {
                         let _ = unsafe {
                             BitBlt(
                                 dc,
@@ -1294,7 +1306,9 @@ mod dxgi {
                                 SRCCOPY,
                             )
                         };
-                        unsafe { ReleaseDC(Some(hwnd), dc) };
+                    }
+                    unsafe {
+                        let _ = EndPaint(hwnd, &ps);
                     }
                 }
                 LRESULT(0)
@@ -2375,5 +2389,24 @@ mod h264_tests {
             5,
             "profile change forces a fresh IDR keyframe"
         );
+    }
+
+    #[test]
+    fn zstd_compress_does_not_retain_oversized_allocation_capacity() {
+        let codec = ZstdCodec::default();
+        // Repeated zeroed frame compresses tightly (~100 bytes) from a multi-MB source.
+        let raw = vec![0u8; 4 * 1024 * 1024];
+        let compressed = codec.compress(&raw).expect("compress");
+        assert!(compressed.len() < 8 * 1024);
+        assert!(
+            compressed.capacity() <= compressed.len() * 2 + 64,
+            "compressed vec retained huge capacity: {} vs len {}",
+            compressed.capacity(),
+            compressed.len()
+        );
+        let decoded = codec
+            .decompress(&compressed, raw.len())
+            .expect("decompress");
+        assert_eq!(decoded.len(), raw.len());
     }
 }

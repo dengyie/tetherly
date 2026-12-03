@@ -534,23 +534,6 @@ mod macos_tray {
         state
     }
 
-    /// §232: pre-warm the panel shortly after the status item appears so the
-    /// click only has to order an already-rendered window front. Skipped
-    /// while the client owns the tray (the built-in item is hidden then).
-    fn prewarm_panel(ui_port: u16, mtm: MainThreadMarker) {
-        if !super::tray_visible() {
-            return;
-        }
-        let started = std::time::Instant::now();
-        PANEL.with(|slot| {
-            ensure_panel_loaded(&mut slot.borrow_mut(), ui_port, mtm);
-        });
-        tracing::info!(
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "tray panel pre-warmed"
-        );
-    }
-
     fn toggle_panel(button: &NSStatusBarButton, ui_port: u16, mtm: MainThreadMarker) {
         let now = now_ms();
         PANEL.with(|slot| {
@@ -624,13 +607,6 @@ mod macos_tray {
             #[unsafe(method(quitTetherly:))]
             fn quit_tetherly(&self, _sender: &NSMenuItem) {
                 std::process::exit(0);
-            }
-
-            /// §232: one-shot timer shortly after launch — build and load
-            /// the panel off the click path.
-            #[unsafe(method(prewarmPanel:))]
-            fn prewarm_panel_tick(&self, _timer: &objc2_foundation::NSTimer) {
-                prewarm_panel(self.ivars().ui_port, self.mtm());
             }
 
             /// §6.3 tray takeover: run-loop timer tick — fold the shared
@@ -845,18 +821,6 @@ mod macos_tray {
                 );
             objc2_foundation::NSRunLoop::currentRunLoop()
                 .addTimer_forMode(&timer, objc2_foundation::NSRunLoopCommonModes);
-            // §232: pre-warm the panel once the run loop is up (1.5 s keeps
-            // it off the daemon's own startup path).
-            let warm =
-                objc2_foundation::NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-                    1.5,
-                    &target,
-                    sel!(prewarmPanel:),
-                    None,
-                    false,
-                );
-            objc2_foundation::NSRunLoop::currentRunLoop()
-                .addTimer_forMode(&warm, objc2_foundation::NSRunLoopCommonModes);
         }
 
         // The status item and target must outlive `app.run()` (which never
