@@ -568,6 +568,7 @@ mod macos_tray {
                 .panel
                 .setFrame_display(anchored_frame(button, state.height, mtm), false);
             state.panel.makeKeyAndOrderFront(None);
+            state.panel.orderFrontRegardless();
         });
     }
 

@@ -16,13 +16,19 @@
 mod macos_impl {
     use dispatch2::DispatchQueue;
     use objc2::rc::Retained;
-    use objc2::MainThreadMarker;
+    use objc2::{define_class, msg_send, sel, MainThreadOnly};
     use objc2_app_kit::{
-        NSBackingStoreType, NSColor, NSCursor, NSImage, NSScreen, NSScreenSaverWindowLevel,
-        NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSColor, NSCursor,
+        NSEvent, NSImage, NSResponder, NSRunningApplication, NSScreen, NSScreenSaverWindowLevel,
+        NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
     };
-    use objc2_foundation::{NSPoint, NSSize};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use objc2_core_foundation::CGPoint;
+    use objc2_core_graphics::{
+        CGDisplayBounds, CGEvent, CGEventField, CGEventTapLocation, CGEventType, CGMainDisplayID,
+        CGMouseButton,
+    };
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSSize};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
     use std::sync::Mutex;
 
     // Desired display state of the cursor shield overlay.
@@ -30,10 +36,157 @@ mod macos_impl {
     // an asynchronously queued show_cursor_shields() executes, which would leave a
     // 1000-level transparent window permanently intercepting macOS mouse clicks.
     static SHIELDS_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SHIELD_EPOCH: AtomicU64 = AtomicU64::new(0);
+    // Process that was frontmost when entering Remote seat, restored on return to Local.
+    static PREV_FRONT_PID: AtomicI32 = AtomicI32::new(0);
 
     // Raw pointers to active NSWindow instances (stored as usize) so they can be held across threads,
     // while all creation, presentation, and destruction are strictly dispatched to macOS's main queue.
     static SHIELD_WINDOWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    define_class!(
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "TetherlyFocusSinkView"]
+        struct TetherlyFocusSinkView;
+
+        impl TetherlyFocusSinkView {
+            #[unsafe(method(acceptsFirstResponder))]
+            fn accepts_first_responder(&self) -> bool {
+                true
+            }
+
+            #[unsafe(method(keyDown:))]
+            fn key_down(&self, _event: &NSEvent) {}
+
+            #[unsafe(method(keyUp:))]
+            fn key_up(&self, _event: &NSEvent) {}
+
+            #[unsafe(method(flagsChanged:))]
+            fn flags_changed(&self, _event: &NSEvent) {}
+
+            #[unsafe(method(performKeyEquivalent:))]
+            fn perform_key_equivalent(&self, _event: &NSEvent) -> bool {
+                true
+            }
+
+            #[unsafe(method(mouseDown:))]
+            fn mouse_down(&self, _event: &NSEvent) {
+                set_blank_cursor_main(self.mtm());
+            }
+
+            #[unsafe(method(mouseUp:))]
+            fn mouse_up(&self, _event: &NSEvent) {
+                set_blank_cursor_main(self.mtm());
+            }
+        }
+    );
+
+    define_class!(
+        #[unsafe(super(NSWindow))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "TetherlyShieldWindow"]
+        struct TetherlyShieldWindow;
+
+        impl TetherlyShieldWindow {
+            #[unsafe(method(canBecomeKeyWindow))]
+            fn can_become_key_window(&self) -> bool {
+                true
+            }
+
+            #[unsafe(method(canBecomeMainWindow))]
+            fn can_become_main_window(&self) -> bool {
+                false
+            }
+        }
+    );
+
+    fn activate_ns_app(app: &NSApplication) {
+        let has_activate: bool = unsafe { msg_send![app, respondsToSelector: sel!(activate)] };
+        if has_activate {
+            app.activate();
+        } else {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+    }
+
+    fn post_shield_focus_click() {
+        let bounds = CGDisplayBounds(CGMainDisplayID());
+        let center = CGPoint::new(
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        );
+        for ty in [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
+            if let Some(ev) = CGEvent::new_mouse_event(None, ty, center, CGMouseButton::Left) {
+                CGEvent::set_integer_value_field(
+                    Some(&ev),
+                    CGEventField::EventSourceUserData,
+                    crate::platform::TETHERLY_INJECTED_MAGIC,
+                );
+                CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&ev));
+            }
+        }
+    }
+
+    /// Claim AppKit key focus onto the primary shield window while in `Remote` seat so any
+    /// frontmost Mac app holding `EnableSecureEventInput()` (e.g. ZCode, password fields)
+    /// receives `applicationDidResignActive:` and releases `SecureEventInput`, AND any stray
+    /// non-tapped keys land harmlessly in `TetherlyFocusSinkView` instead of Mac apps.
+    fn claim_shield_key_focus(mtm: MainThreadMarker, epoch: u64, allow_synthetic_click: bool) {
+        if !SHIELDS_ACTIVE.load(Ordering::SeqCst) || SHIELD_EPOCH.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        // Never steal focus or inject a synthetic click while a physical button is held
+        // (e.g. Finder cross-screen file drag). Retry briefly after the gesture settles.
+        if NSEvent::pressedMouseButtons() != 0 {
+            schedule_focus_claim(epoch, 200, allow_synthetic_click);
+            return;
+        }
+        let primary_ptr = SHIELD_WINDOWS
+            .lock()
+            .expect("lock")
+            .first()
+            .copied()
+            .unwrap_or(0);
+        if primary_ptr == 0 {
+            return;
+        }
+        let Some(primary) = (unsafe { Retained::retain(primary_ptr as *mut NSWindow) }) else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        activate_ns_app(&app);
+        primary.makeKeyAndOrderFront(None);
+        if allow_synthetic_click && !app.isActive() {
+            // macOS 14/15/26 cooperative activation ignores `[NSApp activate]` when an
+            // Accessory app steals from an unyielding frontmost app; clicking our level-1000
+            // transparent shield causes WindowServer to transfer focus directly to us.
+            post_shield_focus_click();
+            activate_ns_app(&app);
+            primary.makeKeyAndOrderFront(None);
+            set_blank_cursor_main(mtm);
+        }
+    }
+
+    fn schedule_focus_claim(epoch: u64, delay_ms: u64, allow_synthetic_click: bool) {
+        std::thread::Builder::new()
+            .name("shield-focus".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if !SHIELDS_ACTIVE.load(Ordering::SeqCst)
+                    || SHIELD_EPOCH.load(Ordering::SeqCst) != epoch
+                {
+                    return;
+                }
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        claim_shield_key_focus(mtm, epoch, allow_synthetic_click);
+                    }
+                });
+            })
+            .ok();
+    }
 
     fn set_blank_cursor_main(mtm: MainThreadMarker) {
         let blank_img = NSImage::initWithSize(mtm.alloc(), NSSize::new(16.0, 16.0));
@@ -93,8 +246,9 @@ mod macos_impl {
         }
     }
 
-    /// Destroys and removes any active shield windows (strictly on the main thread).
-    fn remove_cursor_shields_main(_mtm: MainThreadMarker) {
+    /// Destroys and removes any active shield windows (strictly on the main thread),
+    /// and yields focus back to whichever Mac application was frontmost on entry.
+    fn remove_cursor_shields_main(mtm: MainThreadMarker) {
         let mut shields = SHIELD_WINDOWS.lock().expect("lock");
         for &ptr in shields.iter() {
             if ptr != 0 {
@@ -105,14 +259,43 @@ mod macos_impl {
             }
         }
         shields.clear();
+        drop(shields);
+
+        let prev_pid = PREV_FRONT_PID.swap(0, Ordering::SeqCst);
+        if prev_pid > 0 && prev_pid != unsafe { libc::getpid() } {
+            let app = NSApplication::sharedApplication(mtm);
+            if app.isActive() {
+                if let Some(prev) =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(prev_pid)
+                {
+                    if !prev.isTerminated() {
+                        let has_yield: bool = unsafe {
+                            msg_send![&*app, respondsToSelector: sel!(yieldActivationToApplication:)]
+                        };
+                        if has_yield {
+                            app.yieldActivationToApplication(&prev);
+                        }
+                        if !prev.activateWithOptions(NSApplicationActivationOptions::empty()) {
+                            #[allow(deprecated)]
+                            let _ = prev.activateWithOptions(
+                                NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Creates and orders front full-screen borderless transparent shield windows on all displays at NSScreenSaverWindowLevel.
     pub fn show_cursor_shields() {
         SHIELDS_ACTIVE.store(true, Ordering::SeqCst);
-        DispatchQueue::main().exec_async(|| {
+        let epoch = SHIELD_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+        DispatchQueue::main().exec_async(move || {
             // If hide was requested in the interim, abort immediately without creating windows
-            if !SHIELDS_ACTIVE.load(Ordering::SeqCst) {
+            if !SHIELDS_ACTIVE.load(Ordering::SeqCst)
+                || SHIELD_EPOCH.load(Ordering::SeqCst) != epoch
+            {
                 if let Some(mtm) = MainThreadMarker::new() {
                     remove_cursor_shields_main(mtm);
                 }
@@ -124,19 +307,26 @@ mod macos_impl {
             };
             remove_cursor_shields_main(mtm);
 
+            if let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() {
+                let pid = front.processIdentifier();
+                if pid > 0 && pid != unsafe { libc::getpid() } {
+                    PREV_FRONT_PID.store(pid, Ordering::SeqCst);
+                }
+            }
+
             let screens = NSScreen::screens(mtm);
             let mut new_shields = Vec::with_capacity(screens.len());
 
-            for screen in screens.iter() {
+            for (idx, screen) in screens.iter().enumerate() {
                 let frame = screen.frame();
-                let shield: Retained<NSWindow> = unsafe {
-                    NSWindow::initWithContentRect_styleMask_backing_defer(
-                        mtm.alloc(),
-                        frame,
-                        NSWindowStyleMask::Borderless,
-                        NSBackingStoreType::Buffered,
-                        false,
-                    )
+                let shield: Retained<TetherlyShieldWindow> = unsafe {
+                    msg_send![
+                        TetherlyShieldWindow::alloc(mtm),
+                        initWithContentRect: frame,
+                        styleMask: NSWindowStyleMask::Borderless,
+                        backing: NSBackingStoreType::Buffered,
+                        defer: false,
+                    ]
                 };
                 unsafe {
                     shield.setReleasedWhenClosed(false);
@@ -152,15 +342,27 @@ mod macos_impl {
                         | NSWindowCollectionBehavior::FullScreenAuxiliary
                         | NSWindowCollectionBehavior::IgnoresCycle,
                 );
+                if idx == 0 {
+                    let local_rect =
+                        objc2_foundation::NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
+                    let sink: Retained<TetherlyFocusSinkView> = unsafe {
+                        msg_send![TetherlyFocusSinkView::alloc(mtm), initWithFrame: local_rect]
+                    };
+                    shield.setContentView(Some(&sink));
+                    let resp: &NSResponder = &sink;
+                    let _ = shield.makeFirstResponder(Some(resp));
+                }
                 shield.setFrame_display(frame, false);
                 shield.orderFrontRegardless();
 
-                let raw = Retained::into_raw(shield) as usize;
+                let raw = Retained::into_raw(shield.into_super()) as usize;
                 new_shields.push(raw);
             }
 
             // Check again before committing to storage: if hide was called while creating windows, tear down immediately
-            if !SHIELDS_ACTIVE.load(Ordering::SeqCst) {
+            if !SHIELDS_ACTIVE.load(Ordering::SeqCst)
+                || SHIELD_EPOCH.load(Ordering::SeqCst) != epoch
+            {
                 for &ptr in &new_shields {
                     if ptr != 0 {
                         if let Some(window) = unsafe { Retained::from_raw(ptr as *mut NSWindow) } {
@@ -173,14 +375,19 @@ mod macos_impl {
 
             set_blank_cursor_main(mtm);
 
-            let mut guard = SHIELD_WINDOWS.lock().expect("lock");
-            *guard = new_shields;
+            {
+                let mut guard = SHIELD_WINDOWS.lock().expect("lock");
+                *guard = new_shields;
+            }
+            claim_shield_key_focus(mtm, epoch, false);
+            schedule_focus_claim(epoch, 30, true);
         });
     }
 
     /// Hides and destroys all cursor shield windows, restoring underlying app interaction.
     pub fn hide_cursor_shields() {
         SHIELDS_ACTIVE.store(false, Ordering::SeqCst);
+        SHIELD_EPOCH.fetch_add(1, Ordering::SeqCst);
         if let Some(mtm) = MainThreadMarker::new() {
             remove_cursor_shields_main(mtm);
         } else {

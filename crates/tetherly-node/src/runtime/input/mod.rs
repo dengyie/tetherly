@@ -360,8 +360,26 @@ impl Node {
 
     /// macOS Secure Event Input withholds keyboard events from every event
     /// tap while the mouse keeps flowing: the peer's cursor moves but each
-    /// keystroke lands in the Mac's frontmost app. It cannot be bypassed, so
-    /// name the holder (log + banner) on entering the remote seat.
+    /// keystroke lands in the Mac's frontmost app. Run asynchronously after a
+    /// brief focus-handoff settle window so the focus sink can release
+    /// frontmost-held Secure Event Input before checking; if a background
+    /// holder still locks it, warn via log, trace, and system toast.
+    pub(super) fn schedule_keyboard_blocked_check(&self) {
+        if cfg!(test) || !cfg!(target_os = "macos") {
+            return;
+        }
+        let node = self.clone_handle();
+        std::thread::Builder::new()
+            .name("secure-input-check".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if node.input_engine_seat() == CursorSeat::Remote && node.is_keyboard_armed() {
+                    node.warn_if_keyboard_blocked();
+                }
+            })
+            .ok();
+    }
+
     pub(super) fn warn_if_keyboard_blocked(&self) {
         // Unit tests enter the remote seat on a real Mac; never query or
         // raise a banner there.
@@ -393,7 +411,9 @@ impl Node {
             "secure_input",
             format!("pid={} app={}", holder.pid, holder.name),
         );
-        if fire && self.notify_config().banners_enabled {
+        // Always raise a rate-limited system toast even if routine desktop banners
+        // are disabled: silent loss of keyboard forwarding is a critical fault.
+        if fire {
             crate::platform::show_system_toast(
                 "Tetherly：键盘无法转发",
                 &secure_input_banner_body(&holder.name),

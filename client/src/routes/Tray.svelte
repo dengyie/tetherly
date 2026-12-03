@@ -133,11 +133,22 @@
     emitter.send("tray-action", { action: "resize", height: h });
   }
   onMount(() => {
-    if (typeof ResizeObserver === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        emitter.send("tray-action", { action: "close" });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    if (typeof ResizeObserver === "undefined") {
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }
     const ro = new ResizeObserver(() => reportHeight());
     for (const el of [topEl, stackEl, footEl]) if (el) ro.observe(el);
     reportHeight();
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("keydown", onKeyDown);
+    };
   });
 </script>
 
@@ -230,6 +241,7 @@
     font-size: 13px;
     border-radius: 12px;
     overflow: hidden;
+    box-shadow: inset 0 0 0 1px var(--line-2);
   }
   :global(html.dark) .tp {
     --card-edge: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
@@ -239,11 +251,10 @@
     align-items: center;
     min-height: 46px;
     padding: 6px 6px 4px 12px;
-    -webkit-app-region: drag;
   }
   .tp-brand { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; }
   .tp-brand img { border-radius: 5px; }
-  .tp-actions { margin-left: auto; display: flex; align-items: center; gap: 2px; -webkit-app-region: no-drag; }
+  .tp-actions { margin-left: auto; display: flex; align-items: center; gap: 2px; }
   .tp-ic {
     width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center;
     border: 0; border-radius: 7px; background: transparent; color: var(--muted); cursor: pointer;

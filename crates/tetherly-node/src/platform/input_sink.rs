@@ -154,7 +154,7 @@ impl tetherly_core::InputSink for SystemInputSink {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) const TETHERLY_INJECTED_MAGIC: i64 = 0x5445_5448_4552_4C59; // "TETHERLY" in ASCII
+pub(crate) const TETHERLY_INJECTED_MAGIC: i64 = 0x5445_5448_4552_4C59; // "TETHERLY" in ASCII
 
 #[cfg(target_os = "macos")]
 impl tetherly_core::InputSink for SystemInputSink {

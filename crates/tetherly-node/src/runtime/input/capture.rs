@@ -238,7 +238,7 @@ impl Node {
             self.trace_input("cursor_hide", "with capture arm");
         }
         self.arm_input_capture();
-        self.warn_if_keyboard_blocked();
+        self.schedule_keyboard_blocked_check();
     }
 
     /// Seat returned to Local: disarm capture and put the cursor back at

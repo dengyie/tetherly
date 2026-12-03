@@ -2955,6 +2955,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -5041,7 +5042,7 @@ dependencies = [
 
 [[package]]
 name = "tetherly"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
@@ -5057,7 +5058,7 @@ dependencies = [
 
 [[package]]
 name = "tetherly-android"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "jni",
  "serde_json",
@@ -5071,7 +5072,7 @@ dependencies = [
 
 [[package]]
 name = "tetherly-api"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -5080,7 +5081,7 @@ dependencies = [
 
 [[package]]
 name = "tetherly-cli"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -5099,7 +5100,7 @@ dependencies = [
 
 [[package]]
 name = "tetherly-core"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "base64 0.22.1",
  "data-encoding",
@@ -5113,7 +5114,7 @@ dependencies = [
 
 [[package]]
 name = "tetherly-crypto"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -5131,7 +5132,7 @@ dependencies = [
 
 [[package]]
 name = "tetherly-loopback"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "serde_json",
  "tokio",
@@ -5139,7 +5140,7 @@ dependencies = [
 
 [[package]]
 name = "tetherly-net"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "mdns-sd",
  "proptest",
@@ -5154,7 +5155,7 @@ dependencies = [
 
 [[package]]
 name = "tetherly-node"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5200,8 +5201,11 @@ dependencies = [
 
 [[package]]
 name = "tetherly-shell"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",

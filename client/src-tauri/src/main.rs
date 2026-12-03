@@ -216,6 +216,10 @@ fn run() {
                 if trayui::hide_instead_of_close(window.label()) {
                     api.prevent_close();
                     let _ = window.hide();
+                    #[cfg(target_os = "macos")]
+                    let _ = window
+                        .app_handle()
+                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
                     tracing::info!("main window: close -> hide");
                 }
             }
@@ -234,6 +238,8 @@ fn run() {
                 if let Some(w) = app.get_webview_window(trayui::MAIN_LABEL) {
                     let _ = w.hide();
                 }
+                #[cfg(target_os = "macos")]
+                let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
             let handle: AppHandle = app.handle().clone();
             let port = handle.state::<Daemon>().port;
@@ -417,17 +423,12 @@ fn run() {
             let act = handle.clone();
             handle.listen(traybridge::TRAY_ACTION_CHANNEL, move |ev| {
                 if let Ok(payload) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
-                    let hide_panel = || {
-                        if let Some(panel) = act.get_webview_window("tray-panel") {
-                            let _ = panel.hide();
-                        }
-                    };
                     match payload["action"].as_str().unwrap_or_default() {
                         "open-main" => {
                             trayui::show_main_window(&act);
-                            hide_panel();
+                            trayui::hide_tray_panel(&act);
                         }
-                        "close" => hide_panel(),
+                        "close" => trayui::hide_tray_panel(&act),
                         "quit" => act.exit(0),
                         "resize" => {
                             if let Some(h) = payload["height"].as_f64() {
@@ -437,6 +438,14 @@ fn run() {
                         _ => {}
                     }
                 }
+            });
+            // Pre-warm the tray popover hidden off the critical startup path so
+            // the first status-bar / tray click opens immediately.
+            let prewarm_app = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                let inner = prewarm_app.clone();
+                let _ = prewarm_app.run_on_main_thread(move || trayui::prewarm_panel(&inner));
             });
             // 深链接 (§6.3): tetherly://open (any tetherly:// url) opens the
             // main window — covers cold start via get_current + runtime via

@@ -9,6 +9,7 @@
 //! macOS note: the template icon variant is used so the system renders it
 //! correctly on light and dark menu bars.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use tauri::{
@@ -102,6 +103,7 @@ impl<R: Runtime> TrayUi<R> {
                     button,
                     button_state,
                     position,
+                    rect,
                     ..
                 } = event
                 {
@@ -110,7 +112,7 @@ impl<R: Runtime> TrayUi<R> {
                     {
                         // Left click toggles the panel popover (§6.3); the
                         // main window stays behind the 打开主窗口 menu item.
-                        toggle_panel(tray.app_handle(), &position);
+                        toggle_panel(tray.app_handle(), &position, Some(&rect));
                     }
                 }
             })
@@ -205,6 +207,9 @@ pub fn hide_instead_of_close(label: &str) -> bool {
 /// Surface the main window, rebuilding it from tauri.conf.json if it was
 /// destroyed (defensive: close is intercepted, but never leave the menu dead).
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+
     let w = match app.get_webview_window(MAIN_LABEL) {
         Some(w) => w,
         None => {
@@ -233,6 +238,8 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     let _ = w.show();
     let _ = w.unminimize();
     let _ = w.set_focus();
+    #[cfg(target_os = "macos")]
+    macos_activate_window(&w);
 }
 
 /// Flip the OS autostart entry and rewrite the menu label from the NEW state.
@@ -316,18 +323,77 @@ pub fn panel_origin(
     }
 }
 
+/// Label of the frameless tray status popover window.
+pub const TRAY_PANEL_LABEL: &str = "tray-panel";
+
+/// Swallows a click that lands immediately after `Focused(false)` hid the
+/// popover (e.g. clicking the tray icon while open causes Windows taskbar /
+/// macOS NSStatusBarButton activation to blur+hide first, then fire `Click::Up`).
+pub const RETOGGLE_GUARD_MS: u64 = 300;
+/// Debounces accidental rapid double-clicks on the tray icon right after open.
+pub const DOUBLE_CLICK_GUARD_MS: u64 = 250;
+
+static LAST_BLUR_HIDE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PANEL_SHOW_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// True when `pt` lies inside a monitor's physical bounding rectangle.
+///
+/// Using physical bounds directly from `available_monitors()` avoids
+/// `AppHandle::monitor_from_point`, whose macOS implementation interprets inputs
+/// as logical points while `TrayIconEvent::Click::position` is physical px.
+pub fn monitor_contains_physical_point(
+    mon_pos: (i32, i32),
+    mon_size: (u32, u32),
+    pt: (f64, f64),
+) -> bool {
+    let x0 = f64::from(mon_pos.0);
+    let y0 = f64::from(mon_pos.1);
+    let x1 = x0 + f64::from(mon_size.0);
+    let y1 = y0 + f64::from(mon_size.1);
+    pt.0 >= x0 && pt.0 < x1 && pt.1 >= y0 && pt.1 < y1
+}
+
+/// Center horizontally on the tray icon's bounding rectangle when available
+/// (matching Magpie's menubar anchor) and use its bottom edge as the vertical
+/// anchor; falls back to `cursor` when `icon_rect` has zero extent.
+pub fn resolve_tray_anchor_px(cursor: (f64, f64), icon_rect: Option<PxRect>) -> (f64, f64) {
+    match icon_rect {
+        Some(r) if r.w > 0.0 && r.h > 0.0 => (r.x + r.w / 2.0, r.y + r.h),
+        _ => cursor,
+    }
+}
+
+fn find_monitor_for_physical_point<R: Runtime>(
+    app: &AppHandle<R>,
+    pt: (f64, f64),
+) -> Option<tauri::Monitor> {
+    app.available_monitors().ok()?.into_iter().find(|m| {
+        let p = m.position();
+        let s = m.size();
+        monitor_contains_physical_point((p.x, p.y), (s.width, s.height), pt)
+    })
+}
+
 /// Position `panel` (logical size `w`×`h`) for a tray click at `cursor`
-/// (physical) on the monitor that contains the click — falling back to the
-/// panel's current, then the primary monitor.
+/// (physical) and optional `icon_rect` on the monitor that contains the click
+/// — falling back to the panel's current, then the primary monitor.
 fn place_panel<R: Runtime>(
     app: &AppHandle<R>,
     panel: &tauri::WebviewWindow<R>,
     cursor: Option<(f64, f64)>,
+    icon_rect: Option<&tauri::Rect>,
     w: f64,
     h: f64,
 ) {
     let monitor = cursor
-        .and_then(|(x, y)| app.monitor_from_point(x, y).ok().flatten())
+        .and_then(|pt| find_monitor_for_physical_point(app, pt))
         .or_else(|| panel.current_monitor().ok().flatten())
         .or_else(|| app.primary_monitor().ok().flatten());
     let Some(m) = monitor else { return };
@@ -339,16 +405,27 @@ fn place_panel<R: Runtime>(
         w: f64::from(wa.size.width),
         h: f64::from(wa.size.height),
     };
+    let rect_px = icon_rect.map(|r| {
+        let pos = r.position.to_physical::<f64>(scale);
+        let size = r.size.to_physical::<f64>(scale);
+        PxRect {
+            x: pos.x,
+            y: pos.y,
+            w: size.width,
+            h: size.height,
+        }
+    });
     // No click (resize re-anchor): keep the current horizontal anchor.
-    let cursor = cursor.unwrap_or_else(|| {
+    let raw_anchor = cursor.unwrap_or_else(|| {
         panel
             .outer_position()
             .map(|p| (f64::from(p.x) + w * scale / 2.0, f64::from(p.y) - 6.0))
             .unwrap_or((work.x + work.w, work.y))
     });
+    let anchor = resolve_tray_anchor_px(raw_anchor, rect_px);
     let (x, y) = panel_origin(
         PANEL_ANCHOR,
-        cursor,
+        anchor,
         work,
         (w * scale, h * scale),
         PANEL_GAP * scale,
@@ -362,13 +439,13 @@ fn place_panel<R: Runtime>(
 /// Apply a content-reported height to the open panel and re-anchor it so a
 /// bottom-anchored (Windows) panel grows upward instead of under the taskbar.
 pub fn resize_panel<R: Runtime>(app: &AppHandle<R>, height: f64) {
-    let Some(panel) = app.get_webview_window("tray-panel") else {
+    let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) else {
         return;
     };
     let h = height.clamp(PANEL_MIN_H, PANEL_MAX_H);
     let _ = panel.set_size(tauri::LogicalSize::new(PANEL_W, h));
     if PANEL_ANCHOR == PanelAnchor::BottomRight {
-        place_panel(app, &panel, None, PANEL_W, h);
+        place_panel(app, &panel, None, None, PANEL_W, h);
     }
 }
 
@@ -391,76 +468,263 @@ pub fn panel_click_action(visible: bool, focused: bool) -> PanelAction {
     }
 }
 
-/// Toggle the frameless tray panel. It is created lazily (hidden), anchored
-/// per [`PANEL_ANCHOR`] on the monitor of the click, then shown/hidden.
-/// Focus-out hides it (the window-event hook installs once at creation).
-pub fn toggle_panel<R: Runtime>(app: &AppHandle<R>, cursor: &tauri::PhysicalPosition<f64>) {
-    const LABEL: &str = "tray-panel";
-    let panel = match app.get_webview_window(LABEL) {
-        Some(w) => w,
-        None => {
-            let b = tauri::WebviewWindowBuilder::new(
-                app,
-                LABEL,
-                tauri::WebviewUrl::App("#tray".into()),
-            )
-            .title("Tetherly")
-            .decorations(false)
-            .resizable(false)
-            .skip_taskbar(true)
-            .shadow(true)
-            .always_on_top(true)
-            // §238: follow the user onto any Space (fullscreen apps live in
-            // their own Spaces) instead of opening off-screen.
-            .visible_on_all_workspaces(true)
-            .visible(false)
-            .inner_size(PANEL_W, PANEL_H);
-            match b.build() {
-                Ok(w) => {
-                    let wh = w.clone();
-                    w.on_window_event(move |e| {
-                        if let tauri::WindowEvent::Focused(false) = e {
-                            tracing::info!("tray panel: focus lost -> hide");
-                            let _ = wh.hide();
-                        }
-                    });
-                    w
-                }
-                Err(e) => {
-                    tracing::warn!("tray panel build failed: {e}");
-                    return;
-                }
+/// Time-aware tray left-click state machine guarding against both the
+/// blur-before-click reopen loop (`RETOGGLE_GUARD_MS`) and accidental Windows
+/// double-clicks immediately after open (`DOUBLE_CLICK_GUARD_MS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelClickDecision {
+    Show,
+    Hide,
+    Ignore,
+}
+
+pub fn decide_panel_click(
+    visible: bool,
+    focused: bool,
+    now: u64,
+    last_show_ms: u64,
+    last_blur_hide_ms: u64,
+) -> PanelClickDecision {
+    if visible && last_show_ms > 0 && now.saturating_sub(last_show_ms) < DOUBLE_CLICK_GUARD_MS {
+        return PanelClickDecision::Ignore;
+    }
+    let recent_blur =
+        last_blur_hide_ms > 0 && now.saturating_sub(last_blur_hide_ms) < RETOGGLE_GUARD_MS;
+    if !visible && recent_blur {
+        return PanelClickDecision::Ignore;
+    }
+    if visible && (focused || recent_blur) {
+        return PanelClickDecision::Hide;
+    }
+    match panel_click_action(visible, focused) {
+        PanelAction::Hide => PanelClickDecision::Hide,
+        PanelAction::Show => PanelClickDecision::Show,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_activate_ns_app(app: &objc2_app_kit::NSApplication) {
+    use objc2::{msg_send, sel};
+    let has_activate: bool = unsafe { msg_send![app, respondsToSelector: sel!(activate)] };
+    if has_activate {
+        app.activate();
+    } else {
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_tray_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>) {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSColor, NSPopUpMenuWindowLevel, NSWindow, NSWindowCollectionBehavior};
+
+    let Ok(raw) = panel.ns_window() else {
+        return;
+    };
+    let Some(ns_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
+        return;
+    };
+    ns_win.setLevel(NSPopUpMenuWindowLevel);
+    ns_win.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Transient
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    ns_win.setMovable(false);
+    ns_win.setHidesOnDeactivate(false);
+    ns_win.setOpaque(false);
+    ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
+    ns_win.setHasShadow(true);
+    if let Some(content) = ns_win.contentView() {
+        content.setWantsLayer(true);
+        unsafe {
+            let layer: Option<Retained<objc2::runtime::AnyObject>> = msg_send![&*content, layer];
+            if let Some(layer) = layer {
+                let _: () = msg_send![&*layer, setCornerRadius: 12.0f64];
+                let _: () = msg_send![&*layer, setMasksToBounds: true];
             }
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_activate_window<R: Runtime>(window: &tauri::WebviewWindow<R>) {
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSApplication, NSWindow};
+    use objc2_foundation::MainThreadMarker;
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        let ns_app = NSApplication::sharedApplication(mtm);
+        macos_activate_ns_app(&ns_app);
+    }
+    if let Ok(raw) = window.ns_window() {
+        if let Some(ns_win) = unsafe { Retained::retain(raw as *mut NSWindow) } {
+            ns_win.makeKeyAndOrderFront(None);
+            ns_win.orderFrontRegardless();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn configure_windows_tray_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut std::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    if let Ok(hwnd) = panel.hwnd() {
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd.0,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&DWMWCP_ROUND as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+fn ensure_tray_panel<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::WebviewWindow<R>> {
+    if let Some(w) = app.get_webview_window(TRAY_PANEL_LABEL) {
+        #[cfg(target_os = "macos")]
+        configure_macos_tray_panel(&w);
+        return Some(w);
+    }
+    let b = tauri::WebviewWindowBuilder::new(
+        app,
+        TRAY_PANEL_LABEL,
+        tauri::WebviewUrl::App("#tray".into()),
+    )
+    .title("Tetherly")
+    .decorations(false)
+    .resizable(false)
+    .skip_taskbar(true)
+    .shadow(true)
+    .always_on_top(true)
+    // §238: follow the user onto any Space (fullscreen apps live in
+    // their own Spaces) instead of opening off-screen.
+    .visible_on_all_workspaces(true)
+    .visible(false)
+    .inner_size(PANEL_W, PANEL_H);
+    match b.build() {
+        Ok(w) => {
+            #[cfg(target_os = "macos")]
+            configure_macos_tray_panel(&w);
+            #[cfg(windows)]
+            configure_windows_tray_panel(&w);
+            let wh = w.clone();
+            w.on_window_event(move |e| {
+                if let tauri::WindowEvent::Focused(false) = e {
+                    if wh.is_visible().unwrap_or(false) {
+                        LAST_BLUR_HIDE_MS.store(now_ms(), Ordering::SeqCst);
+                        tracing::info!("tray panel: focus lost -> hide");
+                        let _ = wh.hide();
+                    }
+                }
+            });
+            Some(w)
+        }
+        Err(e) => {
+            tracing::warn!("tray panel build failed: {e}");
+            None
+        }
+    }
+}
+
+/// Pre-build the hidden tray panel shortly after startup so the first tray
+/// click opens instantaneously without cold-starting the WebView.
+pub fn prewarm_panel<R: Runtime>(app: &AppHandle<R>) {
+    if ensure_tray_panel(app).is_some() {
+        tracing::info!("tray panel pre-warmed");
+    }
+}
+
+/// Explicitly hide the tray popover (SPA close / open-main / Esc actions).
+pub fn hide_tray_panel<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) {
+        if panel.is_visible().unwrap_or(false) {
+            LAST_BLUR_HIDE_MS.store(now_ms(), Ordering::SeqCst);
+            let _ = panel.hide();
+        }
+    }
+}
+
+/// Toggle the frameless tray panel. It is created lazily (or pre-warmed
+/// hidden), anchored per [`PANEL_ANCHOR`] on the monitor of the click, then
+/// shown/hidden. Focus-out hides it cleanly without close+reopen flicker.
+pub fn toggle_panel<R: Runtime>(
+    app: &AppHandle<R>,
+    cursor: &tauri::PhysicalPosition<f64>,
+    icon_rect: Option<&tauri::Rect>,
+) {
+    let Some(panel) = ensure_tray_panel(app) else {
+        return;
     };
+    let now = now_ms();
     let visible = panel.is_visible().unwrap_or(false);
     let focused = panel.is_focused().unwrap_or(false);
-    let action = panel_click_action(visible, focused);
+    let last_show = LAST_PANEL_SHOW_MS.load(Ordering::SeqCst);
+    let last_blur_hide = LAST_BLUR_HIDE_MS.load(Ordering::SeqCst);
+    let decision = decide_panel_click(visible, focused, now, last_show, last_blur_hide);
     tracing::info!(
         visible,
         focused,
-        ?action,
+        ?decision,
         x = cursor.x,
         y = cursor.y,
         "tray panel: click"
     );
-    if action == PanelAction::Hide {
-        let _ = panel.hide();
-    } else {
-        // Re-anchor on every open so multi-monitor moves follow the click.
-        let h = panel
-            .inner_size()
-            .ok()
-            .zip(panel.scale_factor().ok())
-            .map(|(s, k)| f64::from(s.height) / k)
-            .filter(|h| *h > 0.0)
-            .unwrap_or(PANEL_H);
-        place_panel(app, &panel, Some((cursor.x, cursor.y)), PANEL_W, h);
-        if let Err(e) = panel.show() {
-            tracing::warn!("tray panel show failed: {e}");
+    match decision {
+        PanelClickDecision::Ignore => {}
+        PanelClickDecision::Hide => {
+            let _ = panel.hide();
         }
-        if let Err(e) = panel.set_focus() {
-            tracing::warn!("tray panel focus failed: {e}");
+        PanelClickDecision::Show => {
+            LAST_PANEL_SHOW_MS.store(now, Ordering::SeqCst);
+            #[cfg(target_os = "macos")]
+            {
+                let main_visible = app
+                    .get_webview_window(MAIN_LABEL)
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                if !main_visible {
+                    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
+                configure_macos_tray_panel(&panel);
+            }
+            // Re-anchor on every open so multi-monitor moves follow the click.
+            let h = panel
+                .inner_size()
+                .ok()
+                .zip(panel.scale_factor().ok())
+                .map(|(s, k)| f64::from(s.height) / k)
+                .filter(|h| *h > 0.0)
+                .unwrap_or(PANEL_H);
+            place_panel(
+                app,
+                &panel,
+                Some((cursor.x, cursor.y)),
+                icon_rect,
+                PANEL_W,
+                h,
+            );
+            if let Err(e) = panel.show() {
+                tracing::warn!("tray panel show failed: {e}");
+            }
+            if let Err(e) = panel.set_focus() {
+                tracing::warn!("tray panel focus failed: {e}");
+            }
+            #[cfg(target_os = "macos")]
+            macos_activate_window(&panel);
         }
     }
 }
@@ -581,6 +845,91 @@ mod toggle_tests {
     fn click_on_a_hidden_panel_shows_it() {
         assert_eq!(panel_click_action(false, false), PanelAction::Show);
         assert_eq!(panel_click_action(false, true), PanelAction::Show);
+    }
+
+    #[test]
+    fn decide_panel_click_guards_blur_reopen_and_double_click() {
+        use super::{
+            decide_panel_click, monitor_contains_physical_point, resolve_tray_anchor_px,
+            PanelClickDecision, PxRect, DOUBLE_CLICK_GUARD_MS, RETOGGLE_GUARD_MS,
+        };
+        // Normal open when hidden and no recent blur-hide
+        assert_eq!(
+            decide_panel_click(false, false, 10_000, 0, 0),
+            PanelClickDecision::Show
+        );
+        // Double-click within DOUBLE_CLICK_GUARD_MS right after open is ignored
+        assert_eq!(
+            decide_panel_click(true, true, 10_000 + DOUBLE_CLICK_GUARD_MS - 10, 10_000, 0),
+            PanelClickDecision::Ignore
+        );
+        // Click once settled hides an open focused panel
+        assert_eq!(
+            decide_panel_click(true, true, 10_000 + DOUBLE_CLICK_GUARD_MS + 50, 10_000, 0),
+            PanelClickDecision::Hide
+        );
+        // Blur-before-click race: Windows/macOS focus-out hid panel 80ms before Click::Up -> Ignore!
+        assert_eq!(
+            decide_panel_click(false, false, 15_080, 10_000, 15_000),
+            PanelClickDecision::Ignore
+        );
+        // Click AFTER RETOGGLE_GUARD_MS cleanly reopens
+        assert_eq!(
+            decide_panel_click(false, false, 15_000 + RETOGGLE_GUARD_MS + 1, 10_000, 15_000),
+            PanelClickDecision::Show
+        );
+        // Unfocused visible panel without recent blur re-shows/focuses; with recent blur hides
+        assert_eq!(
+            decide_panel_click(true, false, 20_000, 10_000, 0),
+            PanelClickDecision::Show
+        );
+        assert_eq!(
+            decide_panel_click(true, false, 15_100, 10_000, 15_000),
+            PanelClickDecision::Hide
+        );
+
+        // Physical monitor hit-testing handles macOS Retina & secondary offsets
+        assert!(monitor_contains_physical_point(
+            (0, 0),
+            (2940, 1912),
+            (1926.91, 38.82)
+        ));
+        assert!(!monitor_contains_physical_point(
+            (0, 0),
+            (2940, 1912),
+            (2940.0, 38.82)
+        ));
+        assert!(monitor_contains_physical_point(
+            (2940, 0),
+            (1920, 1080),
+            (2940.0, 38.82)
+        ));
+
+        // Icon-rect anchoring centers beneath the status bar icon; zero rect falls back to cursor
+        assert_eq!(
+            resolve_tray_anchor_px(
+                (1940.0, 40.0),
+                Some(PxRect {
+                    x: 1910.0,
+                    y: 0.0,
+                    w: 44.0,
+                    h: 48.0,
+                }),
+            ),
+            (1932.0, 48.0)
+        );
+        assert_eq!(
+            resolve_tray_anchor_px(
+                (1940.0, 40.0),
+                Some(PxRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                }),
+            ),
+            (1940.0, 40.0)
+        );
     }
 }
 
