@@ -145,7 +145,7 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeDeviceId<'local>(
 /// Local Ed25519 public key (32 bytes), or an empty array before `nativeAttach`.
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeIdPk<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JByteArray<'local> {
     let pk = LOCAL_ID
