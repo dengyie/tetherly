@@ -80,10 +80,7 @@ class ForegroundKeep : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        if (stopRequested.get() || !lifecycle.markCreated()) {
-            stopSelf()
-            return
-        }
+        val earlyExit = stopRequested.get() || !lifecycle.markCreated()
         try {
             val nm = getSystemService(NotificationManager::class.java)
             if (Build.VERSION.SDK_INT >= 26) {
@@ -106,6 +103,11 @@ class ForegroundKeep : Service() {
                 startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
                 startForeground(NOTIFICATION_ID, n)
+            }
+            if (earlyExit) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
             }
         } catch (_: Throwable) {
             lifecycle.markFailed()
@@ -189,7 +191,6 @@ class ForegroundKeep : Service() {
                 val i = Intent(ctx, ForegroundKeep::class.java)
                 if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
             } catch (_: Throwable) {
-                TetherlyApp.instance.session.stop()
                 lifecycle.markFailed()
             }
         }

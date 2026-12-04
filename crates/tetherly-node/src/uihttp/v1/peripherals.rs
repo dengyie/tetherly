@@ -170,7 +170,10 @@ pub(super) async fn patch_camera_policy(node: &Node, query: Option<&str>, body: 
     }
     let from_query = !qmap.is_empty();
     if let Some(mut g) = patch.allowed_groups {
-        if from_query && !policy.allowed_groups.contains(&g[0]) {
+        if from_query
+            && g.first()
+                .is_some_and(|first| !policy.allowed_groups.contains(first))
+        {
             g.append(&mut policy.allowed_groups);
             g.sort();
             g.dedup();
@@ -178,7 +181,10 @@ pub(super) async fn patch_camera_policy(node: &Node, query: Option<&str>, body: 
         policy.allowed_groups = g;
     }
     if let Some(mut t) = patch.allowed_tags {
-        if from_query && !policy.allowed_tags.contains(&t[0]) {
+        if from_query
+            && t.first()
+                .is_some_and(|first| !policy.allowed_tags.contains(first))
+        {
             t.append(&mut policy.allowed_tags);
             t.sort();
             t.dedup();
@@ -300,7 +306,10 @@ pub(super) async fn patch_audio_policy(node: &Node, query: Option<&str>, body: &
     }
     let from_query = !qmap.is_empty();
     if let Some(mut g) = patch.allowed_groups {
-        if from_query && !policy.allowed_groups.contains(&g[0]) {
+        if from_query
+            && g.first()
+                .is_some_and(|first| !policy.allowed_groups.contains(first))
+        {
             g.append(&mut policy.allowed_groups);
             g.sort();
             g.dedup();
@@ -308,7 +317,10 @@ pub(super) async fn patch_audio_policy(node: &Node, query: Option<&str>, body: &
         policy.allowed_groups = g;
     }
     if let Some(mut t) = patch.allowed_tags {
-        if from_query && !policy.allowed_tags.contains(&t[0]) {
+        if from_query
+            && t.first()
+                .is_some_and(|first| !policy.allowed_tags.contains(first))
+        {
             t.append(&mut policy.allowed_tags);
             t.sort();
             t.dedup();
@@ -671,7 +683,10 @@ pub(super) async fn patch_locate_policy(node: &Node, query: Option<&str>, body: 
     }
     let from_query = !qmap.is_empty();
     if let Some(mut g) = patch.allowed_groups {
-        if from_query && !policy.allowed_groups.contains(&g[0]) {
+        if from_query
+            && g.first()
+                .is_some_and(|first| !policy.allowed_groups.contains(first))
+        {
             g.append(&mut policy.allowed_groups);
             g.sort();
             g.dedup();
@@ -679,7 +694,10 @@ pub(super) async fn patch_locate_policy(node: &Node, query: Option<&str>, body: 
         policy.allowed_groups = g;
     }
     if let Some(mut t) = patch.allowed_tags {
-        if from_query && !policy.allowed_tags.contains(&t[0]) {
+        if from_query
+            && t.first()
+                .is_some_and(|first| !policy.allowed_tags.contains(first))
+        {
             t.append(&mut policy.allowed_tags);
             t.sort();
             t.dedup();
@@ -870,7 +888,10 @@ pub(super) async fn patch_display_policy(node: &Node, query: Option<&str>, body:
     }
     let from_query = !qmap.is_empty();
     if let Some(mut g) = patch.allowed_groups {
-        if from_query && !policy.allowed_groups.contains(&g[0]) {
+        if from_query
+            && g.first()
+                .is_some_and(|first| !policy.allowed_groups.contains(first))
+        {
             g.append(&mut policy.allowed_groups);
             g.sort();
             g.dedup();
@@ -878,7 +899,10 @@ pub(super) async fn patch_display_policy(node: &Node, query: Option<&str>, body:
         policy.allowed_groups = g;
     }
     if let Some(mut t) = patch.allowed_tags {
-        if from_query && !policy.allowed_tags.contains(&t[0]) {
+        if from_query
+            && t.first()
+                .is_some_and(|first| !policy.allowed_tags.contains(first))
+        {
             t.append(&mut policy.allowed_tags);
             t.sort();
             t.dedup();
@@ -1024,7 +1048,10 @@ pub(super) async fn patch_mic_policy(node: &Node, query: Option<&str>, body: &[u
     }
     let from_query = !qmap.is_empty();
     if let Some(mut g) = patch.allowed_groups {
-        if from_query && !policy.allowed_groups.contains(&g[0]) {
+        if from_query
+            && g.first()
+                .is_some_and(|first| !policy.allowed_groups.contains(first))
+        {
             g.append(&mut policy.allowed_groups);
             g.sort();
             g.dedup();
@@ -1032,7 +1059,10 @@ pub(super) async fn patch_mic_policy(node: &Node, query: Option<&str>, body: &[u
         policy.allowed_groups = g;
     }
     if let Some(mut t) = patch.allowed_tags {
-        if from_query && !policy.allowed_tags.contains(&t[0]) {
+        if from_query
+            && t.first()
+                .is_some_and(|first| !policy.allowed_tags.contains(first))
+        {
             t.append(&mut policy.allowed_tags);
             t.sort();
             t.dedup();

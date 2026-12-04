@@ -263,23 +263,30 @@ fn grab_shm(x11: &X11) -> Result<Option<ScreenFrame>, CoreError> {
     };
 
     let seg = ShmSegment::map(&segment.shm_fd, size)?;
-    let image = x11
-        .conn
-        .shm_get_image(
-            root,
-            0,
-            0,
-            w,
-            h,
-            u32::MAX,
-            u8::from(ImageFormat::Z_PIXMAP),
-            shmseg,
-            0,
-        )
-        .map_err(|e| CoreError::ScreenRefused(format!("shm_get_image: {e}")))?;
-    let reply = image
-        .reply()
-        .map_err(|e| CoreError::ScreenRefused(format!("shm_get_image: {e}")))?;
+    let image = x11.conn.shm_get_image(
+        root,
+        0,
+        0,
+        w,
+        h,
+        u32::MAX,
+        u8::from(ImageFormat::Z_PIXMAP),
+        shmseg,
+        0,
+    );
+    let reply = match image {
+        Ok(cookie) => match cookie.reply() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = x11.conn.shm_detach(shmseg);
+                return Err(CoreError::ScreenRefused(format!("shm_get_image: {e}")));
+            }
+        },
+        Err(e) => {
+            let _ = x11.conn.shm_detach(shmseg);
+            return Err(CoreError::ScreenRefused(format!("shm_get_image: {e}")));
+        }
+    };
     // The server keeps a reference to the segment until it detaches, so this
     // must happen before the fd and the mapping go away.
     let _ = x11.conn.shm_detach(shmseg);
@@ -347,10 +354,15 @@ impl ScreenSource for X11Source {
         let x11 = guard
             .as_ref()
             .ok_or_else(|| CoreError::ScreenRefused("no x11 connection".into()))?;
-        match grab_shm(x11)? {
-            Some(frame) => Ok(Some(frame)),
-            None => grab_plain(x11),
+        let res = match grab_shm(x11) {
+            Ok(Some(frame)) => Ok(Some(frame)),
+            Ok(None) => grab_plain(x11),
+            Err(e) => Err(e),
+        };
+        if res.is_err() {
+            *guard = None;
         }
+        res
     }
 }
 
@@ -480,10 +492,14 @@ pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
     if reopen {
         *guard = Some(Sink::open(frame.rect.w, frame.rect.h)?);
     }
-    guard
+    let res = guard
         .as_ref()
         .ok_or_else(|| CoreError::ScreenRefused("no x11 sink".into()))?
-        .blit(frame)
+        .blit(frame);
+    if res.is_err() {
+        *guard = None;
+    }
+    res
 }
 
 /// Destroy the X11 viewer window if currently open.

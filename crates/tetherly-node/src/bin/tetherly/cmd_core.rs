@@ -461,6 +461,7 @@ pub(crate) async fn run(
             if !pump.screen_is_streaming() {
                 let notified = wake.notified();
                 tokio::pin!(notified);
+                notified.as_mut().enable();
                 if !pump.screen_is_streaming() {
                     tokio::select! {
                         _ = stop.changed() => {

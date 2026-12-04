@@ -389,14 +389,17 @@ impl H264Codec {
             // Geometry, bitrate, fps, profile, QP change, or on-demand IDR request: a fresh encoder emits SPS/PPS + IDR
             // for the new parameters, and P-frames never reference the old one.
             let qp_range = openh264::encoder::QpRange::new(state.min_qp, state.max_qp);
-            let mut config = openh264::encoder::EncoderConfig::new()
+            let config = openh264::encoder::EncoderConfig::new()
                 .bitrate(openh264::encoder::BitRate::from_bps(state.bitrate_bps))
                 .max_frame_rate(openh264::encoder::FrameRate::from_hz(state.fps as f32))
                 .qp(qp_range)
                 .skip_frames(false);
-            if state.profile == tetherly_core::ScreenContentProfile::Motion {
-                config = config.usage_type(openh264::encoder::UsageType::CameraVideoRealTime);
-            }
+            // Note: OpenH264's `ScreenContentRealTime` overrides
+            // `bEnableSceneChangeDetect` back to `true`, turning full-screen
+            // shifts/scrolls into IDR keyframes; keep `CameraVideoRealTime`
+            // so smooth P-frame delta coding and explicit IDRs stay intact.
+            let _ = state.profile;
+            let config = config.usage_type(openh264::encoder::UsageType::CameraVideoRealTime);
             state.encoder = openh264::encoder::Encoder::with_api_config(
                 openh264::OpenH264API::from_source(),
                 config,
@@ -563,6 +566,12 @@ impl ScreenCodecPort for H264Codec {
             }
             Ok(out)
         } else if (dw, dh) == (ew, eh) {
+            let need = w as usize * h as usize * 4;
+            if expected_len != need {
+                return Err(CoreError::ScreenCodec(format!(
+                    "expected_len {expected_len} != {need}"
+                )));
+            }
             let mut tmp = vec![0u8; dw * dh * 4];
             decoded.write_rgba8(&mut tmp);
             let mut out = vec![0u8; expected_len];
@@ -1725,7 +1734,11 @@ mod dxgi {
                 let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                 LRESULT(0)
             }
-            WM_CLOSE | WM_DESTROY => {
+            WM_CLOSE => {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                LRESULT(0)
+            }
+            WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -2368,6 +2381,11 @@ impl ScreenSource for AdbSource {
     fn interrupt(&self) {
         // Killing the child EOFs the pipe and unblocks any read in flight.
         self.kill_child();
+    }
+
+    fn force_idr(&self) {
+        *self.last_png.lock().expect("adb last png") = None;
+        *self.last_raw.lock().expect("adb last frame") = None;
     }
 }
 

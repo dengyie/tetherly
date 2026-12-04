@@ -42,7 +42,7 @@ impl Node {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn reset_embedded_session_flags(&self) {
+    pub(super) fn reset_embedded_session_flags(&self) {
         self.shared
             .remote_session_embedded
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -85,11 +85,42 @@ impl Node {
         let peer_str = peer_id.to_string();
 
         // Single-session invariant: one session per node, either side.
-        if self.remote_session_active() {
+        if self
+            .shared
+            .remote_session_starting
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+            || self.remote_session_active()
+        {
             return Err(CoreError::InvalidPayload(
                 "a remote desktop session is already active".to_string(),
             ));
         }
+
+        struct SessionStartGuard<'a> {
+            node: &'a Node,
+            committed: bool,
+        }
+        impl Drop for SessionStartGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    self.node.reset_embedded_session_flags();
+                }
+                self.node
+                    .shared
+                    .remote_session_starting
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mut _start_guard = SessionStartGuard {
+            node: self,
+            committed: false,
+        };
 
         // 1. Polite takeover (ADR-136 invariant): never hold two outbound
         //    input channels. A target role is untouched — the session will
@@ -220,6 +251,7 @@ impl Node {
                 .map(|s| (s.state.clone(), s.machine.phase));
             match snap {
                 None => {
+                    self.reset_embedded_session_flags();
                     return Err(CoreError::InvalidPayload(format!(
                         "remote session rejected or closed by peer {peer_str}"
                     )));
@@ -282,6 +314,7 @@ impl Node {
             self.teardown_session_silent(&session_id).await;
             return Err(CoreError::InvalidPayload(format!("screen start: {e}")));
         }
+        _start_guard.committed = true;
 
         let viewer_pid = if embedded_viewer {
             None
@@ -349,6 +382,9 @@ impl Node {
         // exit_session.
         let _ = self.screen_stop().await;
         let _ = self.input_stop().await;
+        if state.state.role != CoreRole::SessionController {
+            self.reset_screen_encoder_to_cfg();
+        }
 
         self.record_audit(
             AuditCategory::Security,

@@ -356,6 +356,7 @@ impl Node {
                                         node.shared.screen_privacy_lock_input.store(false, std::sync::atomic::Ordering::Relaxed);
                                         node.shared.screen_privacy_last_change_us.store(now_us, std::sync::atomic::Ordering::Relaxed);
                                         node.shared.screen_peer_watermark_enforced.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        node.reset_screen_encoder_to_cfg();
                                     }
                                     if let ControlMsg::SetWatermarkState { enabled, host_enforced } = msg {
                                         let mut cfg = node.shared.screen_watermark.write().unwrap();
@@ -1033,9 +1034,7 @@ impl Node {
                     node.shared.clock.unix_us(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
-                if let Some(sel) = &node.shared.screen_encode_codec {
-                    sel.set_want_h264(node.shared.cfg.screen_codec_h264);
-                }
+                node.reset_screen_encoder_to_cfg();
                 node.reset_screen_frame_buffers();
             }
             let final_state = node.screen_state();
@@ -1110,6 +1109,7 @@ impl Node {
         let initial_tuning_mode = *self.shared.screen_tuning_mode.lock().expect("tuning mode");
         receiver.set_tuning_mode(initial_tuning_mode);
         let mut assembler = ScreenAssembler::new();
+        let mut incomplete_since: Option<(u64, bool)> = None;
         let mut stop = self.shared.shutdown.subscribe();
         let node = self.clone_handle();
         let mut playout_ticker = tokio::time::interval(std::time::Duration::from_millis(5));
@@ -1156,6 +1156,33 @@ impl Node {
                         }
                         *node.shared.screen_tuning_stats.lock().expect("tuning stats") = receiver.tuning_report();
                         let now_us = node.shared.clock.unix_us();
+                        if let Some((since_us, is_fec)) = incomplete_since {
+                            let rtt_estimate_us = node
+                                .shared
+                                .screen_engine
+                                .lock()
+                                .map(|e| e.stats().rtt_latest_us.unwrap_or(20_000))
+                                .unwrap_or(20_000);
+                            let stall_us = rtt_estimate_us.clamp(20_000, 100_000);
+                            if now_us.saturating_sub(since_us) >= stall_us {
+                                let nack_opt = if is_fec {
+                                    receiver.generate_nack_on_fec(now_us, rtt_estimate_us)
+                                } else {
+                                    receiver.generate_nack_on_frag(&assembler, now_us, rtt_estimate_us)
+                                };
+                                if let Some(nack) = nack_opt {
+                                    *node.shared.screen_rx_stats.lock().expect("screen rx") =
+                                        receiver.stats();
+                                    if let Ok(nack_frame) = nack.to_inner() {
+                                        let n_len = (nack_frame.payload.len() + 12) as u64;
+                                        if sess.send_bounded(nack_frame).await.is_ok() {
+                                            node.shared.telemetry.record_screen_tx(n_len);
+                                        }
+                                    }
+                                    incomplete_since = Some((now_us, is_fec));
+                                }
+                            }
+                        }
                         if let Some(twcc_fb) = receiver.generate_twcc_feedback(now_us) {
                             *node.shared.screen_rx_stats.lock().expect("screen rx") = receiver.stats();
                             *node.shared.screen_seq_trace.lock().expect("seq trace") = receiver.trace_pairs();
@@ -1957,29 +1984,14 @@ impl Node {
                                     }
                                 }
                                 if assembled_opt.is_none() {
-                                    let rtt_estimate_us = node
-                                        .shared
-                                        .screen_engine
-                                        .lock()
-                                        .map(|e| e.stats().rtt_latest_us.unwrap_or(20_000))
-                                        .unwrap_or(20_000);
-                                    let nack_opt = if frame.ty == TYPE_SCREEN_FEC {
-                                        receiver.generate_nack_on_fec(now_us, rtt_estimate_us)
-                                    } else {
-                                        receiver.generate_nack_on_frag(&assembler, now_us, rtt_estimate_us)
-                                    };
-                                    if let Some(nack) = nack_opt {
-                                        *node.shared.screen_rx_stats.lock().expect("screen rx") =
-                                            receiver.stats();
-                                        if let Ok(nack_frame) = nack.to_inner() {
-                                            let n_len = (nack_frame.payload.len() + 12) as u64;
-                                            if sess.send_bounded(nack_frame).await.is_ok() {
-                                                node.shared.telemetry.record_screen_tx(n_len);
-                                            }
-                                        }
+                                    let is_fec = frame.ty == TYPE_SCREEN_FEC;
+                                    match &mut incomplete_since {
+                                        Some((_, prev_fec)) => *prev_fec = is_fec,
+                                        None => incomplete_since = Some((now_us, is_fec)),
                                     }
                                 }
                                 if let Some(sf) = assembled_opt {
+                                    incomplete_since = None;
                                     if receiver.harq_stats().nacks_sent > 0 {
                                         receiver.record_recovered_frame();
                                         *node.shared.screen_rx_stats.lock().expect("screen rx") =
@@ -4893,6 +4905,7 @@ impl Node {
             // stall the pump or grow memory without bound. A partial frame is
             // never queued, so the peer's assembler is never left mid-frame.
             if tx.capacity() < frags.len() {
+                let can_fit_when_empty = frags.len() <= tx.max_capacity();
                 let now_us = self.shared.clock.unix_us();
                 let (new_rate, new_fps, new_scale) = {
                     let mut engine = self.shared.screen_engine.lock().expect("screen");
@@ -4903,9 +4916,13 @@ impl Node {
                         engine.scale_pct(),
                     )
                 };
-                self.shared.screen_source.force_idr();
+                if can_fit_when_empty {
+                    self.shared.screen_source.force_idr();
+                }
                 if let Some(sel) = &self.shared.screen_encode_codec {
-                    sel.force_idr();
+                    if can_fit_when_empty {
+                        sel.force_idr();
+                    }
                     sel.set_bitrate_bps(new_rate);
                     sel.set_fps(new_fps);
                     sel.set_scale_pct(new_scale);
@@ -4916,10 +4933,11 @@ impl Node {
                 warn!(
                     need = frags.len(),
                     have = tx.capacity(),
+                    max = tx.max_capacity(),
                     bitrate_bps = new_rate,
                     fps_target = new_fps,
                     scale_pct = new_scale,
-                    "screen queue full; dropping frame; flagged IDR and adapted 4D matrix"
+                    "screen queue full; dropping frame and adapted 4D matrix"
                 );
                 continue;
             }
@@ -4932,8 +4950,15 @@ impl Node {
                     }
                     prev_delay = delay_us;
                 }
-                if tx.try_send(frag).is_err() {
-                    return Err(CoreError::Json("screen peer gone".into()));
+                match tx.try_send(frag) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        warn!("screen queue saturated mid-frame; dropping tail fragments");
+                        break;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        return Err(CoreError::Json("screen peer gone".into()));
+                    }
                 }
             }
         }
@@ -5282,6 +5307,8 @@ impl Node {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.shared.screen_frame_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(pkt) = pack_if_newer() {
                 return Some(pkt);
             }
@@ -5289,12 +5316,66 @@ impl Node {
             if now >= deadline {
                 return None;
             }
-            if tokio::time::timeout(deadline - now, notified)
+            if tokio::time::timeout(deadline - now, &mut notified)
                 .await
                 .is_err()
             {
                 return pack_if_newer();
             }
         }
+    }
+
+    /// Restore encoder & quality settings mutated by per-session `SetStreamEncoder`
+    /// back to configured defaults once the screen server session tears down.
+    pub fn reset_screen_encoder_to_cfg(&self) {
+        use std::sync::atomic::Ordering;
+        let cfg = &self.shared.cfg;
+        let default_bps = cfg.screen_bitrate_kbps.saturating_mul(1000);
+        if let Some(sel) = &self.shared.screen_encode_codec {
+            sel.set_want_h264(cfg.screen_codec_h264);
+            sel.set_fps(cfg.screen_fps);
+            sel.set_scale_pct(cfg.screen_scale_pct);
+            sel.set_bitrate_bps(default_bps);
+            sel.set_content_profile(cfg.screen_profile);
+            sel.set_qp_range(cfg.screen_qp_min, cfg.screen_qp_max);
+        }
+        self.shared.screen_source.set_fps(cfg.screen_fps);
+        self.shared
+            .screen_source
+            .set_scale_pct(cfg.screen_scale_pct);
+        self.shared.screen_source.set_bitrate_bps(default_bps);
+        self.shared
+            .screen_source
+            .set_content_profile(cfg.screen_profile);
+        self.shared
+            .screen_source
+            .set_qp_range(cfg.screen_qp_min, cfg.screen_qp_max);
+        {
+            let mut engine = self.shared.screen_engine.lock().expect("screen");
+            engine.set_matrix_mode(cfg.screen_matrix_mode);
+            engine
+                .matrix_coordinator_mut()
+                .set_auto_fps(cfg.screen_fps_auto);
+            engine
+                .matrix_coordinator_mut()
+                .set_auto_scale(cfg.screen_scale_auto);
+            engine.set_fps(cfg.screen_fps);
+            engine.set_scale_pct(cfg.screen_scale_pct);
+            engine.set_bitrate_bps(default_bps);
+            engine.set_content_profile(cfg.screen_profile);
+            engine.set_qp_range(cfg.screen_qp_min, cfg.screen_qp_max);
+        }
+        self.shared
+            .screen_bitrate_applied
+            .store(false, Ordering::Relaxed);
+        self.shared
+            .screen_fps_applied
+            .store(false, Ordering::Relaxed);
+        self.shared
+            .screen_scale_applied
+            .store(false, Ordering::Relaxed);
+        self.shared
+            .screen_profile_applied
+            .store(false, Ordering::Relaxed);
     }
 }

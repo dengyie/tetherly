@@ -589,12 +589,26 @@ pub(super) fn patch_auto_accept_policy(node: &Node, body: &[u8]) -> Handled {
 /// type (§162b, legacy `/api/file/inbox/download` route shape).
 pub(super) fn get_inbox_content(node: &Node, name: &str) -> Handled {
     match node.open_inbox_download(name) {
-        Ok(download) => Ok(
-            UiResponse::from_file(200, download.mime, download.file, download.size).with_header(
-                "Content-Disposition",
-                format!("attachment; filename=\"{}\"", download.name),
-            ),
-        ),
+        Ok(download) => {
+            let safe_name: String = download
+                .name
+                .chars()
+                .map(|c| {
+                    if matches!(c, '"' | '\\' | '/' | '\r' | '\n') || c.is_control() {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            Ok(
+                UiResponse::from_file(200, download.mime, download.file, download.size)
+                    .with_header(
+                        "Content-Disposition",
+                        format!("attachment; filename=\"{safe_name}\""),
+                    ),
+            )
+        }
         Err(e) => Err(core_error(e)),
     }
 }

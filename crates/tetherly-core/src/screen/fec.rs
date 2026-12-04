@@ -584,6 +584,7 @@ pub struct ScreenFecAssembler {
     pub(super) current_seq: u64,
     pub(super) current_block_id: u16,
     pub(super) received_shards: Vec<ScreenFecShard>,
+    pub(super) delivered: Option<(u64, u16)>,
     pub(super) recovered_shards_total: u64,
     pub(super) unrecoverable_blocks_total: u64,
 }
@@ -594,6 +595,9 @@ impl ScreenFecAssembler {
     }
 
     pub fn push_shard(&mut self, shard: ScreenFecShard) -> Result<Option<ScreenFrame>, CoreError> {
+        if self.delivered == Some((shard.frame_seq, shard.block_id)) {
+            return Ok(None);
+        }
         // Stream rollover or new frame sequence
         if shard.frame_seq != self.current_seq || shard.block_id != self.current_block_id {
             if self.current_seq != 0 && !self.received_shards.is_empty() {
@@ -623,6 +627,7 @@ impl ScreenFecAssembler {
                     self.recovered_shards_total =
                         self.recovered_shards_total.saturating_add(recovered as u64);
                 }
+                self.delivered = Some((self.current_seq, self.current_block_id));
                 self.received_shards.clear();
 
                 // Concatenate data buffers
@@ -694,5 +699,32 @@ impl ScreenFecAssembler {
         self.current_seq = 0;
         self.current_block_id = 0;
         self.received_shards.clear();
+        self.delivered = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailing_parity_shard_after_complete_decode_does_not_reemit() {
+        let rect = ScreenRect::new(0, 0, 8, 8).unwrap();
+        let frame = ScreenFrame::raw(11, rect, PixelFormat::Rgba8, vec![7u8; 8 * 8 * 4]).unwrap();
+        let payload = frame.encode_payload().unwrap();
+        let mid = payload.len() / 2;
+        let parts = vec![payload[..mid].to_vec(), payload[mid..].to_vec()];
+        let shards = ScreenFecEncoder::encode_block(11, 0, &parts, 2).unwrap();
+        assert_eq!(shards.len(), 4); // 2 data + 2 parity
+
+        let mut asm = ScreenFecAssembler::new();
+        assert!(asm.push_shard(shards[0].clone()).unwrap().is_none());
+        let decoded = asm.push_shard(shards[1].clone()).unwrap();
+        assert!(decoded.is_some());
+        assert_eq!(decoded.unwrap().seq, 11);
+
+        // Trailing parity shards for the already-delivered block must be ignored.
+        assert!(asm.push_shard(shards[2].clone()).unwrap().is_none());
+        assert!(asm.push_shard(shards[3].clone()).unwrap().is_none());
     }
 }

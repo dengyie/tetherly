@@ -179,7 +179,7 @@ async fn raw_request_with_timeouts(
     })?
     .map_err(ProxyError::Io)?;
 
-    parse_raw_reply(&raw)
+    parse_raw_reply_owned(raw)
 }
 
 /// Read an HTTP response until `Content-Length` bytes arrive, 204 headers
@@ -213,6 +213,12 @@ async fn read_http_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> 
                 });
                 if let Some(len) = cl {
                     expected_total = Some(sep + 4 + len);
+                    let extra = (sep + 4 + len)
+                        .saturating_sub(raw.len())
+                        .min(32 * 1024 * 1024);
+                    if extra > 0 {
+                        raw.reserve(extra);
+                    }
                 } else if is_204 {
                     expected_total = Some(sep + 4);
                 }
@@ -222,37 +228,48 @@ async fn read_http_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> 
     Ok(raw)
 }
 
-fn parse_raw_reply(raw: &[u8]) -> Result<(u16, Vec<u8>), ProxyError> {
-    let sep = find_header_end(raw).ok_or(ProxyError::BadResponse("no header terminator"))?;
-    let head =
-        std::str::from_utf8(&raw[..sep]).map_err(|_| ProxyError::BadResponse("head not utf8"))?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or(ProxyError::BadResponse("empty response"))?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or(ProxyError::BadResponse("no status code"))?;
+fn parse_raw_reply_owned(mut raw: Vec<u8>) -> Result<(u16, Vec<u8>), ProxyError> {
+    let sep = find_header_end(&raw).ok_or(ProxyError::BadResponse("no header terminator"))?;
+    let (status, content_length) = {
+        let head = std::str::from_utf8(&raw[..sep])
+            .map_err(|_| ProxyError::BadResponse("head not utf8"))?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines
+            .next()
+            .ok_or(ProxyError::BadResponse("empty response"))?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or(ProxyError::BadResponse("no status code"))?;
 
-    let mut content_length: Option<usize> = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().ok();
+        let mut content_length: Option<usize> = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().ok();
+                }
             }
         }
-    }
-    let body_start = sep + 4;
-    let body_raw = match content_length {
-        Some(n) => {
-            let end = (body_start + n).min(raw.len());
-            &raw[body_start..end]
-        }
-        None => &raw[body_start..],
+        (status, content_length)
     };
-    Ok((status, body_raw.to_vec()))
+    let body_start = sep + 4;
+    if let Some(n) = content_length {
+        let need = body_start
+            .checked_add(n)
+            .ok_or(ProxyError::BadResponse("truncated body"))?;
+        if raw.len() < need {
+            return Err(ProxyError::BadResponse("truncated body"));
+        }
+        raw.truncate(need);
+    }
+    raw.drain(..body_start);
+    Ok((status, raw))
+}
+
+#[cfg(test)]
+fn parse_raw_reply(raw: &[u8]) -> Result<(u16, Vec<u8>), ProxyError> {
+    parse_raw_reply_owned(raw.to_vec())
 }
 
 /// Split head/body, find Content-Length and the status code, and parse the
@@ -280,7 +297,7 @@ mod tests {
 
     #[test]
     fn parse_reply_reads_status_and_json_body() {
-        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
         let r = parse_reply(raw).unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(r.body["ok"], true);
@@ -461,5 +478,12 @@ mod tests {
         .unwrap();
         assert_eq!(empty_reply.status, 204);
         assert!(empty_reply.body.is_empty());
+    }
+
+    #[test]
+    fn parse_reply_rejects_truncated_content_length_body() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort";
+        let err = parse_raw_reply(raw).unwrap_err();
+        assert!(matches!(err, ProxyError::BadResponse("truncated body")));
     }
 }

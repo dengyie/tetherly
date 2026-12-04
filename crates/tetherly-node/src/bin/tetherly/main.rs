@@ -152,7 +152,7 @@ fn main() -> Result<()> {
             _ => 45716,
         };
         let device_name = cli.name.clone().unwrap_or_else(|| "Tetherly".into());
-        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<i32>();
 
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 4))
@@ -176,11 +176,14 @@ fn main() -> Result<()> {
             .build()?;
 
         std::thread::spawn(move || {
-            let res = rt.block_on(async move { dispatch(cli).await });
-            let _ = shutdown_tx.send(());
-            if let Err(e) = res {
-                eprintln!("tetherly runtime error: {e}");
-            }
+            let code = match rt.block_on(async move { dispatch(cli).await }) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("tetherly runtime error: {e}");
+                    1
+                }
+            };
+            let _ = shutdown_tx.send(code);
         });
 
         tetherly_node::platform::tray::run_macos_tray_on_main_thread(

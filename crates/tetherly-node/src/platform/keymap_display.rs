@@ -333,24 +333,51 @@ fn screen_size_uncached() -> (i32, i32) {
     (1920, 1080)
 }
 
+static CACHED_SCREEN_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static CACHED_SCREEN_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Lock-free read of the last cached primary-monitor `(width, height)`,
+/// falling back to `screen_size()` before the cache has been populated.
+/// Safe inside real-time input callbacks such as macOS `CGEventTap`.
+pub fn cached_screen_size() -> (i32, i32) {
+    use std::sync::atomic::Ordering;
+    let w = CACHED_SCREEN_W.load(Ordering::Relaxed);
+    let h = CACHED_SCREEN_H.load(Ordering::Relaxed);
+    if w > 0 && h > 0 {
+        (w, h)
+    } else {
+        screen_size()
+    }
+}
+
 /// Primary-monitor size in pixels, cached briefly (2s TTL) so 1000 Hz mouse
 /// capture/inject loops do not execute `GetSystemMetrics` / `CGDisplayBounds`
 /// thousands of times per second.
 pub fn screen_size() -> (i32, i32) {
+    use std::sync::atomic::Ordering;
     const TTL: std::time::Duration = std::time::Duration::from_secs(2);
     static CACHE: std::sync::OnceLock<std::sync::Mutex<((i32, i32), std::time::Instant)>> =
         std::sync::OnceLock::new();
-    let cell = CACHE
-        .get_or_init(|| std::sync::Mutex::new((screen_size_uncached(), std::time::Instant::now())));
+    let cell = CACHE.get_or_init(|| {
+        let initial = screen_size_uncached();
+        CACHED_SCREEN_W.store(initial.0, Ordering::Relaxed);
+        CACHED_SCREEN_H.store(initial.1, Ordering::Relaxed);
+        std::sync::Mutex::new((initial, std::time::Instant::now()))
+    });
     if let Ok(mut guard) = cell.lock() {
         let now = std::time::Instant::now();
         if now.duration_since(guard.1) >= TTL || guard.0 .0 <= 0 || guard.0 .1 <= 0 {
             let fresh = screen_size_uncached();
+            CACHED_SCREEN_W.store(fresh.0, Ordering::Relaxed);
+            CACHED_SCREEN_H.store(fresh.1, Ordering::Relaxed);
             *guard = (fresh, now);
         }
         return guard.0;
     }
-    screen_size_uncached()
+    let fresh = screen_size_uncached();
+    CACHED_SCREEN_W.store(fresh.0, Ordering::Relaxed);
+    CACHED_SCREEN_H.store(fresh.1, Ordering::Relaxed);
+    fresh
 }
 
 /// Primary-display geometry for the spatial topology (§221): logical

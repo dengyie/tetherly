@@ -49,6 +49,7 @@ mod v1;
 // plain `use super::*;`.
 use dto::*;
 pub use dto::{DaemonRestartBody, DaemonRestartReport};
+pub(crate) use util::percent_decode;
 pub use util::urlencode_path;
 use util::*;
 
@@ -505,6 +506,9 @@ async fn write_http_response(stream: &mut TcpStream, resp: &UiResponse) -> std::
         )
     };
     for (k, v) in &resp.headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            continue;
+        }
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
@@ -2089,6 +2093,82 @@ mod tests {
         )
         .await;
         assert_eq!(code, 400, "{}", String::from_utf8_lossy(&body));
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v1_duplicate_path_header_sanitization_and_empty_policy_arrays() {
+        let (node, dir) = temp_test_node("v1_sec_hardening");
+        let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
+        let token =
+            crate::apitoken::read(&dir).unwrap_or_else(|| crate::apitoken::issue(&dir).unwrap());
+        let auth = format!("Authorization: Bearer {token}");
+
+        // 1. Duplicate `path=` query params on recording replay/snapshot return 400.
+        let (code, _) = raw_request(
+            port,
+            "GET",
+            "/api/v1/screen/recording/replay?path=a.mp4&path=b.mp4",
+            Some(&auth),
+            b"",
+        )
+        .await;
+        assert_eq!(code, 400);
+        let (code, _) = raw_request(
+            port,
+            "GET",
+            "/api/v1/screen/recording/snapshot?path=a.mp4&path=b.mp4",
+            Some(&auth),
+            b"",
+        )
+        .await;
+        assert_eq!(code, 400);
+
+        // 2. Empty arrays in continuity/peripherals policy PATCH do not panic.
+        for path in [
+            "/api/v1/focus/policy",
+            "/api/v1/handoff/policy",
+            "/api/v1/camera/policy",
+            "/api/v1/mic/policy",
+            "/api/v1/audio/policy",
+            "/api/v1/locate/policy",
+            "/api/v1/display/virtual/policy",
+        ] {
+            let (code, _) = raw_request(
+                port,
+                "PATCH",
+                path,
+                Some(&auth),
+                br#"{"groups":[],"targets":[],"auto_switch":true}"#,
+            )
+            .await;
+            assert!(
+                code == 200 || code == 400,
+                "{path} unexpectedly returned {code}"
+            );
+        }
+
+        // 3. sanitize_file_name rejects control chars and Content-Disposition stays single-line.
+        assert!(tetherly_core::sanitize_file_name("report\r\nbar.txt").is_err());
+        assert!(tetherly_core::sanitize_file_name("report\x00bar.txt").is_err());
+        let inbox_dir = dir.join("inbox");
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+        let safe_name = tetherly_core::sanitize_file_name("report.txt").unwrap();
+        std::fs::write(inbox_dir.join(&safe_name), b"hello").unwrap();
+        let (head, code, _) = raw_with_head(
+            port,
+            "GET",
+            &format!("/api/v1/inbox/{safe_name}/content"),
+            Some(&auth),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(head
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("content-disposition:"))
+            .all(|l| !l.contains('\n') && !l.contains('\r')));
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

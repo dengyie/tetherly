@@ -155,8 +155,8 @@ pub(super) fn mark_pending_warp(x: i32, y: i32) {
     use std::sync::atomic::Ordering;
     PENDING_WARP_X.store(x, Ordering::SeqCst);
     PENDING_WARP_Y.store(y, Ordering::SeqCst);
-    PENDING_WARP_VALID.store(true, Ordering::SeqCst);
     WARP_MARKED_AT_MS.store(now_mono_ms(), Ordering::SeqCst);
+    PENDING_WARP_VALID.store(true, Ordering::SeqCst);
 }
 
 #[cfg(any(windows, target_os = "macos"))]

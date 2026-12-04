@@ -94,7 +94,7 @@ jobs:
         run: pnpm install --frozen-lockfile && pnpm build:ci
       - uses: actions/upload-artifact@v7
         with:
-          name: tetherly-frontend-dist
+          name: frontend-dist-internal
           path: client/dist
           if-no-files-found: error
 
@@ -254,10 +254,14 @@ jobs:
           ext=""
           if [ "${RUNNER_OS}" = "Windows" ]; then ext=".exe"; fi
           file "target/release/tetherly${ext}"
+          file "target/release/tetherly-cli${ext}"
           if [ "${RUNNER_OS}" = "macOS" ]; then
             file "target/release/tetherly" | grep -qE 'arm64|aarch64'
+            file "target/release/tetherly-cli" | grep -qE 'arm64|aarch64'
+            file "target/release/tetherly-viewer" | grep -qE 'arm64|aarch64'
           else
             file "target/release/tetherly${ext}" | grep -qE 'x86-64'
+            file "target/release/tetherly-cli${ext}" | grep -qE 'x86-64'
           fi
       - name: stage artifacts
         shell: bash
@@ -304,7 +308,7 @@ jobs:
           ref: ${{ needs.prepare.outputs.tag }}
       - uses: actions/download-artifact@v8
         with:
-          name: tetherly-frontend-dist
+          name: frontend-dist-internal
           path: client/dist
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -433,17 +437,18 @@ jobs:
           ref: ${{ needs.prepare.outputs.tag }}
       - uses: actions/download-artifact@v8
         with:
+          pattern: tetherly-*
           path: dist
           merge-multiple: true
       - name: drop frontend-dist helper files from the release set
         run: |
           set -euo pipefail
           test -d dist
-          # The frontend artifact carries index.html + assets/ for the Tauri
-          # bundler; the dist is committed in-repo and embedded into the
-          # binaries, so it is not a release asset and `gh release create
-          # dist/*` cannot take directories anyway.
-          rm -rf dist/assets dist/index.html
+          # Filter out any non-release web assets or stray drag-badge bundles
+          # before generating SHA256SUMS and publishing the GitHub Release.
+          rm -rf dist/assets dist/index.html dist/drag-badge.*
+          test ! -e dist/index.html
+          ! ls dist/drag-badge.* >/dev/null 2>&1
       - name: create digest manifest
         run: |
           set -euo pipefail

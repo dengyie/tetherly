@@ -46,16 +46,34 @@ fn restrict(_path: &Path, _mode: u32) {}
 
 /// Temp file + rename, then narrow permissions. Never logs secret bytes.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tetherly");
+    let tmp_name = format!("{name}.tmp.{}.{seq}", std::process::id());
+    let tmp = path
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     restrict(path, 0o600);
     Ok(())
 }
@@ -122,6 +140,24 @@ mod tests {
         let back = load_trust(&dir);
         assert_eq!(back.all().len(), 1);
         assert_eq!(back.all()[0].n_pk, *a.n_pk());
+
+        // Concurrent atomic_write calls on the same target must never collide on temp file.
+        let target = dir.join("concurrent.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = target.clone();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        atomic_write(&p, format!(r#"{{"i":{i},"j":{j}}}"#).as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_bytes = fs::read(&target).unwrap();
+        let _: serde_json::Value = serde_json::from_slice(&final_bytes).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

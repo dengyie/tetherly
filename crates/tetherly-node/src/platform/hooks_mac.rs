@@ -207,12 +207,6 @@ pub(super) struct MacTapContext {
     keyboard_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pressed_modifiers: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u16>>>,
     tap_port: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// Logical screen size, snapshotted at tap install for the
-    /// `hook_delta_is_bogus` filter (v0.2.26): a display change only
-    /// loosens/tightens the bogus zone by the size delta, same trade the
-    /// Windows hook makes with its `SCREEN_W`/`SCREEN_H` snapshot.
-    screen_w: i32,
-    screen_h: i32,
     _retained_port: std::sync::Mutex<
         Option<objc2_core_foundation::CFRetained<objc2_core_foundation::CFMachPort>>,
     >,
@@ -584,24 +578,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     let tap_port = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pressed_modifiers =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-
-    // Dock-swipe tap (session level): intercepts the private type-30
-    // kIOHIDEventTypeDockSwipe stream BEFORE the Dock sees it. While this
-    // node controls a remote desktop the horizontal swipe is suppressed
-    // locally (no macOS Spaces switch) and forwarded as the remote app
-    // switch; vertical gestures and everything else pass through.
-    {
-        let armed = std::sync::Arc::clone(&keyboard_armed);
-        let tx = tx.clone();
-        std::thread::Builder::new()
-            .name("dock-swipe-tap".into())
-            .spawn(move || {
-                if let Err(e) = start_dock_swipe_tap(armed, tx) {
-                    tracing::warn!("dock-swipe tap unavailable: {e}");
-                }
-            })
-            .ok();
-    }
+    let tx_swipe = tx.clone();
 
     let control = HookControl {
         keyboard_armed: std::sync::Arc::clone(&keyboard_armed),
@@ -696,12 +673,13 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 let hdy =
                     CGEvent::integer_value_field(Some(cg_event), CGEventField::MouseEventDeltaY)
                         as i32;
-                let mut dx = clamped_axis_delta(x, pdx, hdx, ctx.screen_w);
-                let mut dy = clamped_axis_delta(y, pdy, hdy, ctx.screen_h);
+                let (screen_w, screen_h) = cached_screen_size();
+                let mut dx = clamped_axis_delta(x, pdx, hdx, screen_w);
+                let mut dy = clamped_axis_delta(y, pdy, hdy, screen_h);
                 // v0.2.26: Deskflow bogus-motion filter. A pre-warp event
                 // consumed after the anchor spans the teleport (hundreds of
                 // px); a real hand cannot cover center-to-edge in one event.
-                if hook_delta_is_bogus(dx, dy, ctx.screen_w, ctx.screen_h) {
+                if hook_delta_is_bogus(dx, dy, screen_w, screen_h) {
                     dx = 0;
                     dy = 0;
                 }
@@ -1056,7 +1034,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("tetherly-input-tap".into())
         .spawn(move || {
             // §218: the tap callback runs synchronously on WindowServer's
@@ -1067,14 +1045,12 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
             if !qos_lifted {
                 tracing::debug!("input tap thread: QoS lift declined; running at inherited class");
             }
-            let (ctx_w, ctx_h) = screen_size();
+            let _ = screen_size();
             let ctx = Box::new(MacTapContext {
                 tx,
                 keyboard_armed: keyboard_armed_thread,
                 pressed_modifiers: pressed_modifiers_thread,
                 tap_port: tap_port_thread,
-                screen_w: ctx_w,
-                screen_h: ctx_h,
                 _retained_port: std::sync::Mutex::new(None),
             });
 
@@ -1147,12 +1123,38 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 let _ = ready_tx.send(Err("CFRunLoopGetCurrent returned null".into()));
             }
         })
-        .map_err(|e| CoreError::Json(format!("spawn input tap thread: {e}")))?;
+    {
+        HOOKS_STARTED.store(false, Ordering::SeqCst);
+        return Err(CoreError::Json(format!("spawn input tap thread: {e}")));
+    }
 
-    ready_rx
-        .recv()
-        .map_err(|e| CoreError::Json(format!("input hook ready channel: {e}")))?
-        .map_err(CoreError::Json)?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => {
+            HOOKS_STARTED.store(false, Ordering::SeqCst);
+            return Err(CoreError::Json(msg));
+        }
+        Err(e) => {
+            HOOKS_STARTED.store(false, Ordering::SeqCst);
+            return Err(CoreError::Json(format!("input hook ready channel: {e}")));
+        }
+    }
+
+    // Dock-swipe tap (session level): intercepts the private type-30
+    // kIOHIDEventTypeDockSwipe stream BEFORE the Dock sees it. Spawned only
+    // after the primary tap succeeds so a failed Accessibility/tap start does
+    // not leave an orphan session tap.
+    {
+        let armed = std::sync::Arc::clone(&keyboard_armed);
+        std::thread::Builder::new()
+            .name("dock-swipe-tap".into())
+            .spawn(move || {
+                if let Err(e) = start_dock_swipe_tap(armed, tx_swipe) {
+                    tracing::warn!("dock-swipe tap unavailable: {e}");
+                }
+            })
+            .ok();
+    }
 
     Ok(control)
 }

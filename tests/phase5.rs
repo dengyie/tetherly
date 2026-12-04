@@ -2259,3 +2259,108 @@ async fn m6_12_v1_remote_session_http_and_screen_frame_endpoints() {
     host.shutdown();
     visitor.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_13_session_symmetry_cursor_move_and_encoder_cfg_reset() {
+    let (host, visitor, _ga, _gb) = pair_view().await;
+    let host_id = host.identity().device_id().to_string();
+
+    // 1. Failed embedded session start against unknown peer leaves no leaked flags.
+    let err = visitor
+        .remote_session_start_with_options(
+            "00000000000000000000000000000000",
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await;
+    assert!(err.is_err());
+    assert!(!visitor.is_embedded_remote_session());
+    assert!(visitor.remote_session_status().is_none());
+
+    let orig_scale = host.screen_scale_pct();
+    let orig_fps = host.screen_fps();
+    let orig_bps = host.screen_bitrate_bps();
+
+    // 2. Start embedded session with ultra_smooth preset, verify Move after ReleaseAll works.
+    let start_rep = visitor
+        .remote_session_start_with_options(
+            &host_id,
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("ultra_smooth"),
+        )
+        .await
+        .expect("embedded start");
+    assert!(start_rep.ok);
+    wait_session_controlling(&visitor, Duration::from_secs(10)).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.screen_scale_pct() != 50
+        || host.screen_fps() != 20
+        || host.screen_bitrate_bps() != 600_000
+    {
+        if std::time::Instant::now() > deadline {
+            panic!("host did not apply ultra_smooth preset");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    visitor
+        .remote_session_inject_input(&[
+            tetherly_api::RemoteInputItem::Move { x: 2500, y: 2500 },
+            tetherly_api::RemoteInputItem::ReleaseAll,
+            tetherly_api::RemoteInputItem::Move { x: 7200, y: 4100 },
+        ])
+        .expect("inject move after release_all");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let applied = host.input_sink_snapshot().applied;
+        if applied
+            .iter()
+            .any(|k| matches!(k, tetherly_core::InputKind::Move { x: 7200, y: 4100 }))
+        {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("cursor move after release_all did not arrive: {applied:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 3. Stopping from host cleanly clears visitor embedded/session state too.
+    host.remote_session_stop("host closed")
+        .await
+        .expect("host stops session");
+    wait_session_gone(&host, Duration::from_secs(5)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while visitor.remote_session_status().is_some() || visitor.is_embedded_remote_session() {
+        if std::time::Instant::now() > deadline {
+            panic!("visitor did not clear session state after host close");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 4. Starting a fresh session without overrides restores host cfg encoder parameters.
+    visitor
+        .remote_session_start(&host_id, tetherly_core::RemoteSessionReason::UserInitiated)
+        .await
+        .expect("plain remote session restart");
+    wait_session_controlling(&visitor, Duration::from_secs(10)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.screen_state() != ScreenState::Streaming {
+        if std::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(host.screen_scale_pct(), orig_scale);
+    assert_eq!(host.screen_fps(), orig_fps);
+    assert_eq!(host.screen_bitrate_bps(), orig_bps);
+
+    let _ = visitor.remote_session_stop("m6_13 done").await;
+    wait_session_gone(&host, Duration::from_secs(5)).await;
+    host.shutdown();
+    visitor.shutdown();
+}

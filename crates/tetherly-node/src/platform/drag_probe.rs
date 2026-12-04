@@ -436,7 +436,20 @@ mod win {
             Ok(m) => m,
             Err(_) => return Vec::new(),
         };
-        let hdrop = HDROP(unsafe { medium.u.hGlobal }.0);
+        if medium.tymed != 1 {
+            unsafe {
+                ReleaseStgMedium(&medium as *const _ as *mut _);
+            }
+            return Vec::new();
+        }
+        let hglobal = unsafe { medium.u.hGlobal };
+        if hglobal.0.is_null() {
+            unsafe {
+                ReleaseStgMedium(&medium as *const _ as *mut _);
+            }
+            return Vec::new();
+        }
+        let hdrop = HDROP(hglobal.0);
         let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
         let mut paths = Vec::with_capacity(count.min(1024) as usize);
         for i in 0..count {

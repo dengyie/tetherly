@@ -163,7 +163,7 @@ impl Node {
         let is_remote =
             self.shared.input_engine.lock().expect("engine").seat() == CursorSeat::Remote;
 
-        if was_in_grace || is_remote {
+        if is_remote {
             // Drain buffered frames FIRST so multi-hop `[Enter, Move]` or earlier-seq
             // events never trail behind higher-seq `resume_remote` frames (which
             // caused `InputClient` to drop buffered frames due to `ev.seq <= last_seq`).
@@ -225,6 +225,12 @@ impl Node {
                 }
             }
             tracing::info!(peer = %peer_id, buf_count, has_buffered_enter, "input session resumed; flushed buffered frames");
+        } else {
+            self.shared
+                .input_buffered_frames
+                .lock()
+                .expect("buffered")
+                .clear();
         }
 
         let channel_gen = INPUT_CHANNEL_SEQ.fetch_add(1, Ordering::SeqCst);

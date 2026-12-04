@@ -149,6 +149,14 @@ fn emit_to_visible<S: Serialize + Clone>(app: &AppHandle, channel: &str, payload
     }
 }
 
+fn emit_to_all_windows<S: Serialize + Clone>(app: &AppHandle, channel: &str, payload: &S) {
+    for label in app.webview_windows().keys() {
+        if label != "drag-badge" {
+            let _ = app.emit_to(label, channel, payload.clone());
+        }
+    }
+}
+
 /// Run the single connection for the life of the app. `on_link` and `on_frame`
 /// dispatch directly in Rust (tray state, notifications, drag badge) without
 /// double-JSON round-trips; events are only forwarded to currently visible
@@ -176,7 +184,7 @@ pub async fn run<T, L, F>(
         };
         cell.set(state);
         on_link(&app, state);
-        emit_to_visible(&app, LINK_CHANNEL, &state);
+        emit_to_all_windows(&app, LINK_CHANNEL, &state);
         // Re-read per attempt: a restarted daemon rotated the token.
         let token = get_token();
         match connect(
@@ -195,7 +203,7 @@ pub async fn run<T, L, F>(
             Err(StreamEnd::Refused) => {
                 cell.set(LinkState::Offline);
                 on_link(&app, LinkState::Offline);
-                emit_to_visible(&app, LINK_CHANNEL, &LinkState::Offline);
+                emit_to_all_windows(&app, LINK_CHANNEL, &LinkState::Offline);
                 let delay = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
                 attempt += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -406,7 +414,7 @@ where
             *attempt = 0;
             cell.set(LinkState::Live);
             on_link(app, LinkState::Live);
-            emit_to_visible(app, LINK_CHANNEL, &LinkState::Live);
+            emit_to_all_windows(app, LINK_CHANNEL, &LinkState::Live);
         }
         SinkEvent::Frame(ev) => {
             if on_frame(app, &ev) {

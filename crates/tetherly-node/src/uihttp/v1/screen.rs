@@ -101,6 +101,12 @@ pub(super) async fn post_screen_recording_start(node: &Node, body: &[u8]) -> Han
 
 /// `GET /screen/recording/replay` (§167): `?path=` required, `limit` default 32.
 pub(super) async fn get_screen_recording_replay(node: &Node, query: Option<&str>) -> Handled {
+    if query.is_some_and(|q| crate::uihttp::query_has_duplicate_key(q, "path")) {
+        return Err(error(
+            ErrorCode::BadRequest,
+            "duplicate recording path query parameter",
+        ));
+    }
     let qmap = query
         .map(crate::uihttp::parse_query_map)
         .unwrap_or_default();
@@ -131,6 +137,12 @@ pub(super) async fn screen_recording_snapshot(
     body: &[u8],
     allow_output: bool,
 ) -> Handled {
+    if query.is_some_and(|q| crate::uihttp::query_has_duplicate_key(q, "path")) {
+        return Err(error(
+            ErrorCode::BadRequest,
+            "duplicate recording path query parameter",
+        ));
+    }
     let qmap = query
         .map(crate::uihttp::parse_query_map)
         .unwrap_or_default();
@@ -612,12 +624,46 @@ pub(super) async fn post_screen_whiteboard_import(node: &Node, body: &[u8]) -> H
             total_added_counter: 0,
         }
     } else if let Some(file) = req.file {
-        // Validate BEFORE reading: an absolute path or traversal must never
-        // touch the filesystem (a prior version read first and checked after).
-        if file.contains("..") || std::path::Path::new(&file).is_absolute() {
+        // Validate BEFORE reading: reject traversal, absolute paths, and
+        // Windows rooted (`\...`) / drive-relative (`C:...`) paths, then
+        // confine resolved imports to the daemon's `data_dir`.
+        let p = std::path::Path::new(&file);
+        if file.contains("..")
+            || p.is_absolute()
+            || file.starts_with('/')
+            || file.starts_with('\\')
+            || file.contains(':')
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
             return Err(error(ErrorCode::BadRequest, "path traversal rejected"));
         }
-        let raw = std::fs::read(&file)
+        let base_canon = node
+            .data_dir()
+            .canonicalize()
+            .map_err(|e| error(ErrorCode::Internal, format!("cannot resolve data dir: {e}")))?;
+        let candidate = base_canon.join(p);
+        let resolved = candidate
+            .canonicalize()
+            .map_err(|_| error(ErrorCode::BadRequest, "path traversal rejected"))?;
+        if !resolved.starts_with(&base_canon) {
+            return Err(error(ErrorCode::BadRequest, "path traversal rejected"));
+        }
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|e| error(ErrorCode::BadRequest, format!("failed to read {file}: {e}")))?;
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            return Err(error(
+                ErrorCode::BadRequest,
+                "whiteboard import file must be a regular file <= 1 MiB",
+            ));
+        }
+        let raw = std::fs::read(&resolved)
             .map_err(|e| error(ErrorCode::BadRequest, format!("failed to read {file}: {e}")))?;
         let dto: tetherly_api::WhiteboardSnapshotDto = serde_json::from_slice(&raw)
             .map_err(|e| error(ErrorCode::BadRequest, format!("bad snapshot json: {e}")))?;

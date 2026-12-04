@@ -464,6 +464,19 @@ impl Node {
             let reason = frame
                 .reject_reason
                 .unwrap_or_else(|| "rejected by peer".to_string());
+            *self
+                .shared
+                .input_reconnect_deadline
+                .lock()
+                .expect("deadline") = None;
+            self.shared
+                .input_buffered_frames
+                .lock()
+                .expect("buffered")
+                .clear();
+            if self.input_engine_seat() == CursorSeat::Remote {
+                self.rescue_seat_to_local(false);
+            }
             *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
             self.emit(UiEvent::input_seat_changed(
                 "local",

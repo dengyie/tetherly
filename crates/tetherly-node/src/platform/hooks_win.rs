@@ -118,6 +118,7 @@ impl HookControl {
             .keyboard_armed
             .swap(on, std::sync::atomic::Ordering::SeqCst);
         if on {
+            let _ = screen_size();
             // Proactively ensure the event tap is enabled in WindowServer whenever arming
             let port_addr = self.tap_port.load(std::sync::atomic::Ordering::SeqCst);
             if port_addr != 0 {
@@ -190,15 +191,26 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     const WM_HOOK_KB_ON: u32 = 0x8000 + 1; // WM_APP + 1
     const WM_HOOK_KB_OFF: u32 = 0x8000 + 2; // WM_APP + 2
 
+    use std::sync::atomic::Ordering;
+
+    // Process-level single-start guard that releases on startup failure or pump
+    // exit, so retries (or unit harnesses) never strand hooks permanently locked.
+    static HOOKS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if HOOKS_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(CoreError::Json("input hooks already started".into()));
+    }
+
     // Previous physical mouse position + warp gate live in hook_move_state
     // (module level) so the warp-echo/baseline coupling is unit-testable;
-    // LL hooks deliver every event on one thread, so thread-local state
-    // there is safe.
-    static SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<RawInput>> =
-        std::sync::OnceLock::new();
-    SENDER
-        .set(tx)
-        .map_err(|_| CoreError::Json("input hooks already started".into()))?;
+    // LL hooks deliver every event on `"tetherly-input-hooks"`, so thread-local
+    // channel state is both lock-free and cleaned up on exit.
+    std::thread_local! {
+        static HOOK_TX: std::cell::RefCell<Option<std::sync::mpsc::Sender<RawInput>>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     // Tracks which VK codes had their KEYDOWN swallowed while MOUSE_RELAY was
     // armed so only matching KEYUPs are swallowed (a key pressed locally
@@ -206,7 +218,6 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     // flushed as remote KEYUPs when returning home.
     static SWALLOWED_KEYS: [std::sync::atomic::AtomicBool; 256] =
         [const { std::sync::atomic::AtomicBool::new(false) }; 256];
-    use std::sync::atomic::Ordering;
     refresh_win_hook_screen_size();
 
     // WM_MOUSEMOVE plus the button/wheel events the roaming engine relays:
@@ -230,11 +241,13 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     }
 
     unsafe fn push(ev: RawInput) {
-        if let Some(tx) = SENDER.get() {
-            // Best effort under a stalled consumer: the system unhooks a slow
-            // low-level hook anyway, so never block the callback.
-            let _ = tx.send(ev);
-        }
+        HOOK_TX.with(|cell| {
+            if let Some(tx) = cell.borrow().as_ref() {
+                // Best effort under a stalled consumer: the system unhooks a slow
+                // low-level hook anyway, so never block the callback.
+                let _ = tx.send(ev);
+            }
+        });
     }
 
     unsafe fn flush_swallowed_keys() {
@@ -497,9 +510,12 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     }
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("tetherly-input-hooks".into())
         .spawn(move || unsafe {
+            HOOK_TX.with(|cell| {
+                *cell.borrow_mut() = Some(tx);
+            });
             // §231: the LL hook callbacks are on the system's input path;
             // starving them under CPU load stutters every pointer motion.
             if !set_current_thread_user_interactive() {
@@ -510,6 +526,10 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
             let mouse = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc_fn, std::ptr::null_mut(), 0);
             let mut keyboard: HHOOK = std::ptr::null_mut();
             if mouse.is_null() {
+                HOOK_TX.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                HOOKS_ACTIVE.store(false, Ordering::SeqCst);
                 let _ = ready_tx.send(Err("SetWindowsHookExW(mouse) failed".into()));
                 return;
             }
@@ -571,12 +591,26 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 UnhookWindowsHookEx(keyboard);
             }
             UnhookWindowsHookEx(mouse);
+            HOOK_TX.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            HOOKS_ACTIVE.store(false, Ordering::SeqCst);
         })
-        .map_err(|e| CoreError::Json(format!("spawn input hooks: {e}")))?;
+    {
+        HOOKS_ACTIVE.store(false, Ordering::SeqCst);
+        return Err(CoreError::Json(format!("spawn input hooks: {e}")));
+    }
 
-    let thread_id = ready_rx
-        .recv()
-        .map_err(|e| CoreError::Json(format!("input hook thread: {e}")))?
-        .map_err(CoreError::Json)?;
+    let thread_id = match ready_rx.recv() {
+        Ok(Ok(id)) => id,
+        Ok(Err(msg)) => {
+            HOOKS_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(CoreError::Json(msg));
+        }
+        Err(e) => {
+            HOOKS_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(CoreError::Json(format!("input hook thread: {e}")));
+        }
+    };
     Ok(HookControl { thread_id })
 }

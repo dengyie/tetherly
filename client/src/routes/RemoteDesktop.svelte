@@ -1,7 +1,13 @@
 <script lang="ts">
   import type { Device, RemoteInputItem, RemoteSessionStatus } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
-  import { domCodeToWinVk, domEventMods, mapClientPointToRemote, parseBinaryFrame } from "../lib/remote/keymap";
+  import {
+    computeContainRect,
+    domCodeToWinVk,
+    domEventMods,
+    mapClientPointToRemote,
+    parseBinaryFrame,
+  } from "../lib/remote/keymap";
   import EmptyState from "../lib/ui/EmptyState.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
@@ -43,6 +49,8 @@
   let busy = $state(false);
   let canvasFocused = $state(false);
   let isFullscreen = $state(false);
+  let pageHidden = $state(typeof document !== "undefined" ? document.hidden : false);
+  let sessionEpoch = 0;
 
   let frameSeq = $state(0);
   let frameWidth = $state(0);
@@ -94,10 +102,11 @@
   // Sync existing active session on page mount.
   $effect(() => {
     let alive = true;
+    const epoch = sessionEpoch;
     void api
       .remoteSession()
       .then((s) => {
-        if (!alive) return;
+        if (!alive || epoch !== sessionEpoch) return;
         status = s;
         if (s.active && s.peer_id) {
           selectedPeer = s.peer_id;
@@ -125,10 +134,11 @@
 
     const id = setInterval(() => {
       if (stopped) return;
+      const epoch = sessionEpoch;
       void api
         .remoteSession()
         .then((next) => {
-          if (stopped) return;
+          if (stopped || epoch !== sessionEpoch) return;
           const now = performance.now();
           const dt = (now - prevTime) / 1000;
           if (dt > 0.2 && next.rx_bytes >= prevBytes) {
@@ -156,10 +166,10 @@
 
   // High-frequency binary frame loop (`GET /api/v1/screen/frame` / Tauri IPC).
   $effect(() => {
-    if (!active) return;
+    if (!active || pageHidden) return;
     const ctrl = new AbortController();
     let cancelled = false;
-    let cursorSeq = 0;
+    let cursorSeq = frameSeq;
     let windowCount = 0;
     let windowStart = performance.now();
 
@@ -207,22 +217,30 @@
     };
   });
 
-  // Track browser / Tauri fullscreen changes cleanly + release stuck keys on tab hide.
+  // Track browser / Tauri fullscreen changes cleanly + release stuck keys on hide/blur.
   $effect(() => {
     if (typeof document === "undefined") return;
     const onFs = () => {
       isFullscreen = Boolean(document.fullscreenElement);
     };
     const onVis = () => {
+      pageHidden = document.hidden;
       if (document.hidden && active) {
+        sendImmediate([{ kind: "release_all" }]);
+      }
+    };
+    const onWindowBlur = () => {
+      if (active) {
         sendImmediate([{ kind: "release_all" }]);
       }
     };
     document.addEventListener("fullscreenchange", onFs);
     document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       document.removeEventListener("fullscreenchange", onFs);
       document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("blur", onWindowBlur);
     };
   });
 
@@ -286,17 +304,33 @@
     return null;
   }
 
+  function canvasContentRect() {
+    if (!canvasEl) return null;
+    const rect = canvasEl.getBoundingClientRect();
+    if (fitToContainer && frameWidth > 0 && frameHeight > 0) {
+      return computeContainRect(rect, frameWidth, frameHeight);
+    }
+    return rect;
+  }
+
   function onPointerMove(e: PointerEvent) {
     if (!active || !canvasEl) return;
-    const pt = mapClientPointToRemote(e.clientX, e.clientY, canvasEl.getBoundingClientRect());
+    const rect = canvasContentRect();
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
     if (pt) scheduleMove(pt.x, pt.y);
   }
 
   function onPointerDown(e: PointerEvent) {
     if (!active || !canvasEl) return;
     canvasEl.focus();
+    try {
+      canvasEl.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events without active pointer capture
+    }
     const mask = buttonMaskOf(e.button);
-    const pt = mapClientPointToRemote(e.clientX, e.clientY, canvasEl.getBoundingClientRect());
+    const rect = canvasContentRect();
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
     const batch: RemoteInputItem[] = [];
     if (pt) batch.push({ kind: "move", x: pt.x, y: pt.y });
     if (mask !== null) {
@@ -308,8 +342,16 @@
 
   function onPointerUp(e: PointerEvent) {
     if (!active || !canvasEl) return;
+    try {
+      if (canvasEl.hasPointerCapture(e.pointerId)) {
+        canvasEl.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
     const mask = buttonMaskOf(e.button);
-    const pt = mapClientPointToRemote(e.clientX, e.clientY, canvasEl.getBoundingClientRect());
+    const rect = canvasContentRect();
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
     const batch: RemoteInputItem[] = [];
     if (pt) batch.push({ kind: "move", x: pt.x, y: pt.y });
     if (mask !== null) {
@@ -317,6 +359,20 @@
       batch.push({ kind: "button", mask, down: false });
     }
     sendImmediate(batch);
+  }
+
+  function onPointerCancel(e: PointerEvent) {
+    if (!canvasEl) return;
+    try {
+      if (canvasEl.hasPointerCapture(e.pointerId)) {
+        canvasEl.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    if (active) {
+      sendImmediate([{ kind: "release_all" }]);
+    }
   }
 
   function onWheel(e: WheelEvent) {
@@ -332,6 +388,7 @@
 
   function onKeyEvent(e: KeyboardEvent, down: boolean) {
     if (!active || !keyboardEnabled) return;
+    if (e.isComposing || e.keyCode === 229) return;
     const vk = domCodeToWinVk(e.code);
     if (vk === null) return;
     e.preventDefault();
@@ -343,11 +400,13 @@
     const peer = peerOverride || selectedPeer;
     if (!peer || busy) return;
     busy = true;
+    sessionEpoch += 1;
     frameSeq = 0;
     frameWidth = 0;
     frameHeight = 0;
     try {
       const next = await api.startRemoteSession({ peer, preset, embedded_viewer: true });
+      sessionEpoch += 1;
       status = next;
       if (next.preset) preset = next.preset;
       pushToast(`已连接到 ${activeDeviceName}`, "success");
@@ -362,8 +421,11 @@
   async function stopSession() {
     if (busy) return;
     busy = true;
+    sessionEpoch += 1;
     try {
-      status = await api.stopRemoteSession({ reason: "user disconnected" });
+      const next = await api.stopRemoteSession({ reason: "user disconnected" });
+      sessionEpoch += 1;
+      status = next;
       frameSeq = 0;
       frameWidth = 0;
       frameHeight = 0;
@@ -547,6 +609,7 @@
       onpointermove={onPointerMove}
       onpointerdown={onPointerDown}
       onpointerup={onPointerUp}
+      onpointercancel={onPointerCancel}
       onwheel={onWheel}
       oncontextmenu={(e) => e.preventDefault()}
       onkeydown={(e) => onKeyEvent(e, true)}

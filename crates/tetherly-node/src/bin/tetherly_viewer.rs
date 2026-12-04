@@ -47,7 +47,10 @@ fn parse_frame(buf: &[u8]) -> Option<(Frame, usize)> {
     // 8 MiB is the whole-frame budget on the wire (§9.7); anything larger is
     // a corrupt stream, not a bigger screen.
     let budget = 8 * 1024 * 1024;
-    if w == 0 || h == 0 || len > budget || len != w as usize * h as usize * 4 {
+    let expected_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4));
+    if w == 0 || h == 0 || len > budget || expected_len != Some(len) {
         return None;
     }
     if buf.len() < HDR + len {

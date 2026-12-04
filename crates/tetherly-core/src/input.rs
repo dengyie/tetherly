@@ -600,6 +600,9 @@ pub struct InputServer {
     /// Remote delta multiplier in percent (100 = 1:1 against the peer
     /// screen); clamped to `REMOTE_SPEED_PERCENT_RANGE`.
     remote_speed_percent: u32,
+    /// True when the remote seat entered via explicit `force_remote_center`
+    /// (ADR-138 Session mode): suppresses edge-crossing return/hop exits.
+    session_mode: bool,
     /// Deepest interior travel of the current Remote stint (units).
     remote_peak_depth: i32,
     /// Stroke balance of the current Remote stint (see [`ReturnDiag`]).
@@ -647,6 +650,7 @@ impl InputServer {
             remote_entered_at: None,
             remote_screen: None,
             remote_speed_percent: 100,
+            session_mode: false,
             remote_peak_depth: 0,
             stint_away_px: 0,
             stint_toward_px: 0,
@@ -833,6 +837,7 @@ impl InputServer {
     /// hook-observed x/y are kept so the next physical edge push crosses
     /// fresh with a proportional rem.
     pub fn clear_stale_remote(&mut self) {
+        self.session_mode = false;
         if self.seat == CursorSeat::Remote {
             self.seat = CursorSeat::Local;
             self.remote_interior = false;
@@ -850,6 +855,7 @@ impl InputServer {
 
     /// Forcefully disarm remote roaming and restore the cursor seat to Local.
     pub fn force_local(&mut self) {
+        self.session_mode = false;
         self.buttons_down = 0;
         if self.seat == CursorSeat::Remote {
             self.seat = CursorSeat::Local;
@@ -954,6 +960,7 @@ impl InputServer {
     /// the caller has already validated the transition.
     pub fn force_remote_center(&mut self) {
         self.seat = CursorSeat::Remote;
+        self.session_mode = true;
         self.remote_entered_at = Some(std::time::Instant::now());
         self.remote_interior = false;
         self.buttons_down = 0;
@@ -1013,6 +1020,9 @@ impl InputServer {
         hop_mask: u8,
         local_return_edges: [Option<ScreenEdge>; 4],
     ) {
+        if self.session_mode {
+            return;
+        }
         if let Some(entry) = entry_edge {
             self.remote_entry_edge = entry;
         }
@@ -1282,6 +1292,17 @@ impl InputServer {
             // or multi-hop edge on the remote screen that receives an
             // accumulated push of FAR_PUSH_RETURN_PX (or entry ramp on
             // `entry_edge`) exits that edge cleanly.
+            if self.session_mode {
+                self.rem_x = next_rem_x;
+                self.rem_y = next_rem_y;
+                self.push(InputKind::Move {
+                    x: next_rem_x,
+                    y: next_rem_y,
+                });
+                self.x = x_clamped;
+                self.y = y_clamped;
+                return None;
+            }
             let active_mask = {
                 let m = self.remote_return_edges | self.remote_hop_edges;
                 if m == 0 {
@@ -1559,6 +1580,7 @@ impl InputServer {
 
     /// Peer input session died: keyboard/mouse return here (M3.2).
     pub fn on_peer_gone(&mut self) {
+        self.session_mode = false;
         self.pending.clear();
         self.seat = CursorSeat::Local;
         self.remote_interior = false;

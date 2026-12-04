@@ -101,19 +101,29 @@ pub fn v1_required_tier(method: &str, path: &str) -> Option<Tier> {
         {
             return Some(Tier::Admin);
         }
-        // Absolute paths during replay probe arbitrary locations outside data_dir and
-        // require Admin tier; relative data_dir paths stay Read-tier (traversal guarded in handler).
-        if path_only == "/api/v1/screen/recording/replay" {
-            if let Some(val) = query_param("path") {
-                let lower = val.to_ascii_lowercase();
-                let is_abs = val.starts_with('/')
-                    || val.starts_with('\\')
-                    || lower.starts_with("%2f")
-                    || lower.starts_with("%5c")
-                    || val.contains(':')
-                    || lower.contains("%3a");
-                if is_abs {
-                    return Some(Tier::Admin);
+        // Inspect every decoded, trimmed `path=` occurrence consistently with
+        // `parse_query_map`: duplicate keys, traversal components, or paths
+        // outside `data_dir` on recording replay/snapshot require Admin tier.
+        if matches!(
+            path_only,
+            "/api/v1/screen/recording/replay" | "/api/v1/screen/recording/snapshot"
+        ) {
+            if let Some(q) = query {
+                let mut path_count = 0usize;
+                for part in q.split('&').filter(|p| !p.is_empty()) {
+                    let (raw_k, raw_v) = part.split_once('=').unwrap_or((part, ""));
+                    if raw_k == "path" || crate::uihttp::percent_decode(raw_k) == "path" {
+                        path_count += 1;
+                        let decoded = crate::uihttp::percent_decode(raw_v);
+                        let trimmed = decoded.trim();
+                        let is_abs_or_rooted = trimmed.starts_with('/')
+                            || trimmed.starts_with('\\')
+                            || trimmed.contains(':')
+                            || std::path::Path::new(trimmed).is_absolute();
+                        if path_count > 1 || is_abs_or_rooted {
+                            return Some(Tier::Admin);
+                        }
+                    }
                 }
             }
         }
@@ -646,6 +656,34 @@ mod tests {
         );
         assert_eq!(v1_required_tier("GET", "/api/v1/doctor"), Some(Tier::Read));
         assert_eq!(V1_ADMIN_PATHS.len(), 12, "new admin paths extend this pin");
+        // Security hardening: duplicate path=, Windows rooted/drive-relative paths,
+        // and /api/v1/screen/recording/snapshot require Admin tier.
+        assert_eq!(
+            v1_required_tier(
+                "GET",
+                "/api/v1/screen/recording/replay?path=foo.mp4&path=/etc/passwd"
+            ),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier(
+                "GET",
+                "/api/v1/screen/recording/replay?path=\\Windows\\win.ini"
+            ),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("GET", "/api/v1/screen/recording/replay?path=C:secret.mp4"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("GET", "/api/v1/screen/recording/snapshot?path=/tmp/x.mp4"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("GET", "/api/v1/screen/recording/snapshot?path=ok.mp4"),
+            Some(Tier::Read)
+        );
     }
 
     #[test]

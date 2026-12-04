@@ -24,7 +24,27 @@ static SESSION: Mutex<Option<SessionHandle>> = Mutex::new(None);
 static LOCAL_ID: Mutex<Option<(String, [u8; 32])>> = Mutex::new(None);
 
 fn read(env: &mut JNIEnv<'_>, s: &JString<'_>) -> String {
-    env.get_string(s).map(|j| j.into()).unwrap_or_default()
+    match env.get_string(s) {
+        Ok(j) => j.into(),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            String::new()
+        }
+    }
+}
+
+fn new_jstring<'local>(env: &mut JNIEnv<'local>, s: &str) -> JString<'local> {
+    match env.new_string(s) {
+        Ok(js) => js,
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            JString::default()
+        }
+    }
 }
 
 fn attach_inner(
@@ -44,16 +64,16 @@ fn attach_inner(
     let client = AndroidClient::load_or_create(data_dir, "Android").map_err(|e| e.to_string())?;
     let device_id = client.device_id().as_str().to_string();
     let id_pk = client.id_pk();
+    if let Some(old) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        old.stop();
+    }
     let handle = client.start(addr, pin_digits, false);
     {
-        let mut slot = SESSION.lock().map_err(|_| "session lock poisoned")?;
-        if let Some(old) = slot.take() {
-            old.stop();
-        }
+        let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(handle);
     }
     {
-        let mut id = LOCAL_ID.lock().map_err(|_| "id lock poisoned")?;
+        let mut id = LOCAL_ID.lock().unwrap_or_else(|e| e.into_inner());
         *id = Some((device_id.clone(), id_pk));
     }
     Ok((device_id, id_pk))
@@ -78,7 +98,7 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeAttach<'local>(
         Ok(_) => String::new(),
         Err(e) => e,
     };
-    env.new_string(msg).unwrap_or_default()
+    new_jstring(&mut env, &msg)
 }
 
 /// Queue one notification. Ignored when no session is connected.
@@ -102,39 +122,47 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeSendNotify<'local>(
         ts: ts.max(0) as u64,
         actions: vec!["copy".into(), "dismiss".into()],
     };
-    if let Ok(slot) = SESSION.lock() {
-        if let Some(handle) = slot.as_ref() {
-            let _ = handle.notify(push);
-        }
+    if let Some(handle) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = handle.notify(push);
     }
 }
 
 /// Local device_id, or empty before `nativeAttach`.
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeDeviceId<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
     let id = LOCAL_ID
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|(d, _)| d.clone()))
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(d, _)| d.clone())
         .unwrap_or_default();
-    env.new_string(id).unwrap_or_default()
+    new_jstring(&mut env, &id)
 }
 
 /// Local Ed25519 public key (32 bytes), or an empty array before `nativeAttach`.
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeIdPk<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JByteArray<'local> {
     let pk = LOCAL_ID
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|(_, pk)| pk.to_vec()))
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(_, pk)| pk.to_vec())
         .unwrap_or_default();
-    env.byte_array_from_slice(&pk).unwrap_or_default()
+    match env.byte_array_from_slice(&pk) {
+        Ok(arr) => arr,
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            JByteArray::default()
+        }
+    }
 }
 
 /// Connection state code (0 idle, 1 connecting, 2 connected, 3 error).
@@ -145,23 +173,25 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeState(
 ) -> jint {
     SESSION
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|h| h.state_code()))
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|h| h.state_code())
         .unwrap_or(crate::client::STATE_IDLE)
 }
 
 /// Last connection error, or empty. Never contains secret material.
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeLastError<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
     let e = SESSION
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|h| h.last_error()))
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|h| h.last_error())
         .unwrap_or_default();
-    env.new_string(e).unwrap_or_default()
+    new_jstring(&mut env, &e)
 }
 
 /// Stop the session and clear the handle.
@@ -170,10 +200,8 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeStop(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    if let Ok(mut slot) = SESSION.lock() {
-        if let Some(handle) = slot.take() {
-            handle.stop();
-        }
+    if let Some(handle) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        handle.stop();
     }
 }
 
@@ -183,18 +211,19 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeStop(
 /// caller must not write it to logs. Never returns secret material.
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeTakeReplies<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
     let replies = SESSION
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|h| h.take_replies()))
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|h| h.take_replies())
         .unwrap_or_default();
     let json = if replies.is_empty() {
         String::new()
     } else {
         serde_json::to_string(&replies).unwrap_or_default()
     };
-    env.new_string(json).unwrap_or_default()
+    new_jstring(&mut env, &json)
 }

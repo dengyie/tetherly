@@ -760,11 +760,15 @@ mod macos_tray {
     pub fn run_macos_tray_on_main_thread(
         ui_port: u16,
         device_alias: String,
-        rx: std::sync::mpsc::Receiver<()>,
+        rx: std::sync::mpsc::Receiver<i32>,
     ) {
         let Some(mtm) = MainThreadMarker::new() else {
             tracing::warn!("macos_tray: main thread marker unavailable; running headless");
-            let _ = rx.recv();
+            let code = rx.recv().unwrap_or(0);
+            crate::platform::restore_system_cursor_if_hidden();
+            if code != 0 {
+                std::process::exit(code);
+            }
             return;
         };
         let app = NSApplication::sharedApplication(mtm);
@@ -829,8 +833,9 @@ mod macos_tray {
         std::mem::forget(target);
 
         std::thread::spawn(move || {
-            let _ = rx.recv();
-            std::process::exit(0);
+            let code = rx.recv().unwrap_or(0);
+            crate::platform::restore_system_cursor_if_hidden();
+            std::process::exit(code);
         });
 
         app.run();
@@ -1179,6 +1184,11 @@ mod windows_tray {
                 0
             }
             WM_CLOSE => {
+                let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = TRAY_ICON_ID;
+                Shell_NotifyIconW(NIM_DELETE, &nid);
                 DestroyWindow(hwnd);
                 0
             }
@@ -1268,6 +1278,10 @@ mod windows_tray {
             );
 
             if hwnd.is_null() {
+                let prev = CURRENT_ICON.swap(0, Ordering::SeqCst) as HICON;
+                if !prev.is_null() {
+                    DestroyIcon(prev);
+                }
                 return;
             }
 
@@ -1275,7 +1289,7 @@ mod windows_tray {
             // files stream to the connected peer through the loopback drag
             // REST chain. Best-effort: a failed registration leaves a working
             // (non-droppable) tray.
-            drop_target::register_tray_drop_target(hwnd, ui_port);
+            let drop_cleanup = drop_target::register_tray_drop_target(hwnd, ui_port);
 
             let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -1309,6 +1323,13 @@ mod windows_tray {
             }
 
             Shell_NotifyIconW(NIM_DELETE, &nid);
+            if let Some(cleanup) = drop_cleanup {
+                cleanup();
+            }
+            let prev = CURRENT_ICON.swap(0, Ordering::SeqCst) as HICON;
+            if !prev.is_null() {
+                DestroyIcon(prev);
+            }
         }
     }
 
@@ -1319,12 +1340,10 @@ mod windows_tray {
     mod drop_target {
         use windows::core::implement;
         use windows::Win32::Foundation::POINTL;
-        use windows::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, IDataObject, COINIT_APARTMENTTHREADED, FORMATETC,
-        };
+        use windows::Win32::System::Com::{IDataObject, FORMATETC};
         use windows::Win32::System::Ole::{
-            IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
-            DROPEFFECT,
+            IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
+            ReleaseStgMedium, RevokeDragDrop, DROPEFFECT,
         };
         use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
         use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
@@ -1351,7 +1370,20 @@ mod windows_tray {
                 Ok(m) => m,
                 Err(_) => return Vec::new(),
             };
-            let hdrop = HDROP(unsafe { medium.u.hGlobal }.0);
+            if medium.tymed != 1 {
+                unsafe {
+                    ReleaseStgMedium(&medium as *const _ as *mut _);
+                }
+                return Vec::new();
+            }
+            let hglobal = unsafe { medium.u.hGlobal };
+            if hglobal.0.is_null() {
+                unsafe {
+                    ReleaseStgMedium(&medium as *const _ as *mut _);
+                }
+                return Vec::new();
+            }
+            let hdrop = HDROP(hglobal.0);
             // u32::MAX asks for the item count; a null buffer asks for a name length.
             let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
             let mut paths = Vec::with_capacity(count.min(1024) as usize);
@@ -1488,18 +1520,19 @@ mod windows_tray {
             // STA is mandatory for OLE drag-and-drop; the tray thread runs a
             // message pump for its whole lifetime, satisfying the STA
             // requirements.
-            if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+            if unsafe { OleInitialize(None) }.is_err() {
                 return None;
             }
             // windows-sys HWND is a bare pointer; the windows crate wraps it.
             let hwnd_win = windows::Win32::Foundation::HWND(hwnd);
             let target: IDropTarget = TrayDropTarget { ui_port }.into();
-            unsafe {
-                RegisterDragDrop(hwnd_win, &target).ok()?;
+            if unsafe { RegisterDragDrop(hwnd_win, &target) }.is_err() {
+                unsafe { OleUninitialize() };
+                return None;
             }
             Some(move || unsafe {
                 let _ = RevokeDragDrop(hwnd_win);
-                CoUninitialize();
+                OleUninitialize();
             })
         }
     }

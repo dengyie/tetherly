@@ -135,7 +135,12 @@ install_client_mac() {
     local ver="${TAG#v}" dmg mnt app dest="/Applications/Tetherly Client.app" was_running=""
     dmg="$TMP_DIR/Tetherly_${ver}_aarch64.dmg"
     echo "==> Installing desktop client ${TAG} to ${dest}..."
-    gh release download "$TAG" -p "$(basename "$dmg")" -p "SHA256SUMS" -D "$TMP_DIR" --skip-existing || return 1
+    if [ -n "$STAGING_DIR" ] && [ -f "$STAGING_DIR/$(basename "$dmg")" ]; then
+        cp "$STAGING_DIR/$(basename "$dmg")" "$dmg"
+        [ -f "$STAGING_DIR/SHA256SUMS" ] && cp "$STAGING_DIR/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
+    else
+        gh release download "$TAG" -p "$(basename "$dmg")" -p "SHA256SUMS" -D "$TMP_DIR" --skip-existing || return 1
+    fi
     verify_release_digest "$dmg" || { echo "digest mismatch for $(basename "$dmg")" >&2; return 1; }
     mnt=$(mktemp -d "$TMP_DIR/dmg-XXXXXX")
     hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null || return 1
@@ -272,7 +277,13 @@ deploy_mac() {
 
     MAC_BIN="$TMP_DIR/tetherly-macos-arm64"
     MAC_VIEWER="$TMP_DIR/tetherly-viewer-macos-arm64"
-    if [ -n "$RUN_ID" ]; then
+    if [ -n "$STAGING_DIR" ]; then
+        echo "==> Using pre-staged macOS assets from ${STAGING_DIR}..."
+        cp "$STAGING_DIR"/tetherly-macos-arm64 "$MAC_BIN"
+        [ -f "$STAGING_DIR/tetherly-viewer-macos-arm64" ] && \
+            cp "$STAGING_DIR"/tetherly-viewer-macos-arm64 "$MAC_VIEWER"
+        cp "$STAGING_DIR"/SHA256SUMS "$TMP_DIR/SHA256SUMS"
+    elif [ -n "$RUN_ID" ]; then
         echo "==> Fetching macOS binary from GitHub Actions run ${RUN_ID}..."
         gh run download "$RUN_ID" -n "tetherly-macos-arm64" -D "$TMP_DIR" --skip-existing
         gh run download "$RUN_ID" -n "tetherly-viewer-macos-arm64" -D "$TMP_DIR" --skip-existing || true
@@ -372,7 +383,7 @@ deploy_windows() {
     echo "==> Cleaning Windows memory before deploy (stale ssh sessions + working-set trim)..."
     scp -q "$SCRIPT_DIR/win_memory_cleanup.ps1" "${REMOTE_HOST}:${SCP_UPDATES_DIR}/tetherly_win_memory_cleanup.ps1"
     set +e
-    win_ps "& '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Require '${ALIVE_BEFORE}'; \$rc=\$LASTEXITCODE; Remove-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Force -ErrorAction SilentlyContinue; exit \$rc"
+    win_ps "& '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Require '${ALIVE_BEFORE:-NONE}'; \$rc=\$LASTEXITCODE; Remove-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Force -ErrorAction SilentlyContinue; exit \$rc"
     CLEAN_RC=$?
     set -e
     if [ "$CLEAN_RC" -eq 2 ]; then
@@ -476,6 +487,19 @@ deploy_windows() {
                 echo "FATAL: automatic rollback command failed; old binary backup may need operator restoration." >&2
                 exit 4
             }
+            ROLLBACK_OK=false
+            for _ in $(seq 1 20); do
+                if win_ps "try { \$h = Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop; if (\$h.ok) { 'ok' } } catch {}" | grep -qx 'ok'; then
+                    ROLLBACK_OK=true
+                    break
+                fi
+                sleep 0.5
+            done
+            if [ "$ROLLBACK_OK" != "true" ]; then
+                echo "FATAL: rollback binary restored and task started, but daemon health did not recover within 10s." >&2
+                exit 4
+            fi
+            echo "Rollback verified: previous daemon binary restored and healthy." >&2
             exit 3
         fi
     else

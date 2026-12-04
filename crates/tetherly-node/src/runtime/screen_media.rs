@@ -625,11 +625,23 @@ impl Node {
             || raw_path
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
+            || (!raw_path.is_absolute()
+                && raw_path.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::RootDir | std::path::Component::Prefix(_)
+                    )
+                }))
         {
             return Err(CoreError::UnsafeFileName);
         }
+        let resolved = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            self.shared.cfg.data_dir.join(&raw_path)
+        };
 
-        let file = std::fs::File::open(&raw_path).map_err(|e| {
+        let file = std::fs::File::open(&resolved).map_err(|e| {
             CoreError::InvalidConfig(format!("failed to open recording file {trimmed_path}: {e}"))
         })?;
         let mut reader = ScreenRecordingReader::new(std::io::BufReader::new(file))?;

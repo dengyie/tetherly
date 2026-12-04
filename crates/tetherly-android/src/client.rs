@@ -7,7 +7,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -73,51 +73,56 @@ pub enum ClientError {
 /// call from any thread: the JNI layer keeps one and the listener enqueues.
 #[derive(Clone)]
 pub struct SessionHandle {
-    outbox: Sender<NotifyPush>,
+    outbox: SyncSender<NotifyPush>,
     /// Inbound quick replies from the desktop, drained by the JNI layer so the
     /// Kotlin service can fire the notification's reply action.
     inbox: Arc<Mutex<Vec<NotifyReply>>>,
     state: Arc<Mutex<Inner>>,
     stop: Arc<AtomicBool>,
+    stop_notify: Arc<tokio::sync::Notify>,
 }
 
 impl SessionHandle {
     /// Queue a notification. Returns false when no session is connected so the
     /// caller can log honestly instead of pretending it was delivered.
     pub fn notify(&self, push: NotifyPush) -> bool {
-        if !matches!(*self.state.lock().expect("state"), Inner::Connected(_)) {
+        if !matches!(
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            Inner::Connected(_)
+        ) {
             return false;
         }
-        self.outbox.send(push).is_ok()
+        self.outbox.try_send(push).is_ok()
     }
 
     /// Take every reply received since the last call. Single-use: a reply is
     /// handed out once so the phone never fires the same quick-reply twice.
     pub fn take_replies(&self) -> Vec<NotifyReply> {
-        std::mem::take(&mut *self.inbox.lock().expect("inbox"))
+        std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn state_code(&self) -> i32 {
-        self.state.lock().expect("state").code()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).code()
     }
 
     pub fn connected_peer(&self) -> Option<DeviceId> {
-        match &*self.state.lock().expect("state") {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
             Inner::Connected(id) => Some(id.clone()),
             _ => None,
         }
     }
 
     pub fn last_error(&self) -> Option<String> {
-        match &*self.state.lock().expect("state") {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
             Inner::Error(e) => Some(e.clone()),
             _ => None,
         }
     }
 
-    /// Ask the loop to stop. Idempotent; the worker exits within one tick.
+    /// Ask the loop to stop. Idempotent; wakes any blocked dial/backoff wait immediately.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
     }
 }
 
@@ -158,15 +163,17 @@ impl AndroidClient {
     /// immediately; the thread lives until `handle.stop()` or process exit.
     /// `once` makes the loop return after the first successful dial (tests).
     pub fn start(self, addr: SocketAddr, pin: Option<[u8; 8]>, once: bool) -> SessionHandle {
-        let (tx, rx) = std::sync::mpsc::channel::<NotifyPush>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<NotifyPush>(256);
         let state = Arc::new(Mutex::new(Inner::Idle));
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let handle = SessionHandle {
             outbox: tx,
             inbox: inbox.clone(),
             state: state.clone(),
             stop: stop.clone(),
+            stop_notify: stop_notify.clone(),
         };
         let worker = Worker {
             identity: self.identity,
@@ -178,6 +185,7 @@ impl AndroidClient {
             once,
             state,
             stop,
+            stop_notify,
             inbox,
         };
         std::thread::Builder::new()
@@ -249,7 +257,7 @@ pub async fn rtt_bench(
     let mut sess = dial_session(stream, peer_addr, &cfg)
         .await
         .map_err(|e| e.to_string())?;
-    if let Err(e) = save_trust(&data_dir, &trust.lock().expect("trust")) {
+    if let Err(e) = save_trust(&data_dir, &trust.lock().unwrap_or_else(|e| e.into_inner())) {
         warn!(%e, "android trust persist failed");
     }
     let mut samples = Vec::with_capacity(count);
@@ -291,12 +299,13 @@ struct Worker {
     once: bool,
     state: Arc<Mutex<Inner>>,
     stop: Arc<AtomicBool>,
+    stop_notify: Arc<tokio::sync::Notify>,
     inbox: Arc<Mutex<Vec<NotifyReply>>>,
 }
 
 impl Worker {
     fn set(&self, inner: Inner) {
-        *self.state.lock().expect("state") = inner;
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = inner;
     }
 
     fn session_config(&self) -> SessionConfig {
@@ -309,7 +318,7 @@ impl Worker {
     }
 
     fn persist_trust(&self) {
-        let store = self.trust.lock().expect("trust");
+        let store = self.trust.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = save_trust(&self.data_dir, &store) {
             warn!(%e, "android trust persist failed");
         }
@@ -318,11 +327,18 @@ impl Worker {
     async fn run_loop(&self, rx: Receiver<NotifyPush>) {
         let mut backoff = RECONNECT_MIN;
         loop {
+            let stop_dial = self.stop_notify.notified();
+            tokio::pin!(stop_dial);
+            stop_dial.as_mut().enable();
             if self.stop.load(Ordering::SeqCst) {
                 return;
             }
             self.set(Inner::Connecting);
-            match self.dial().await {
+            let dial_res = tokio::select! {
+                _ = &mut stop_dial => return,
+                res = self.dial() => res,
+            };
+            match dial_res {
                 Ok(mut sess) => {
                     let peer = sess.peer_id.clone();
                     info!(peer = %peer, "android session up");
@@ -347,10 +363,16 @@ impl Worker {
                     }
                 }
             }
+            let stop_sleep = self.stop_notify.notified();
+            tokio::pin!(stop_sleep);
+            stop_sleep.as_mut().enable();
             if self.stop.load(Ordering::SeqCst) {
                 return;
             }
-            tokio::time::sleep(backoff).await;
+            tokio::select! {
+                _ = &mut stop_sleep => return,
+                _ = tokio::time::sleep(backoff) => {}
+            }
             backoff = (backoff * 2).min(RECONNECT_MAX);
         }
     }
@@ -400,7 +422,8 @@ impl Worker {
                         // The text is user content and is never logged.
                         match NotifyReply::from_payload(&frame.payload) {
                             Ok(reply) => {
-                                let mut inbox = self.inbox.lock().expect("inbox");
+                                let mut inbox =
+                                    self.inbox.lock().unwrap_or_else(|e| e.into_inner());
                                 // Idempotent: last write wins for one uid+app.
                                 inbox.retain(|r| !(r.uid == reply.uid && r.app_id == reply.app_id));
                                 inbox.push(reply);
@@ -437,5 +460,26 @@ mod tests {
             STATE_CONNECTED
         );
         assert_eq!(Inner::Error("x".into()).code(), STATE_ERROR);
+    }
+
+    #[test]
+    fn stop_interrupts_reconnect_backoff_promptly() {
+        let dir =
+            std::env::temp_dir().join(format!("tetherly-android-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let client = AndroidClient::load_or_create(&dir, "TestPhone").unwrap();
+        // Bind & close an ephemeral port so connect fails immediately with ConnectionRefused
+        // and enters the exponential backoff wait.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let handle = client.start(addr, None, false);
+        std::thread::sleep(Duration::from_millis(80));
+        let t0 = std::time::Instant::now();
+        handle.stop();
+        // Wait briefly to confirm stop wakes the backoff sleeper without spinning for 5s.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

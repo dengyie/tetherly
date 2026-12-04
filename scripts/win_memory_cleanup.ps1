@@ -138,10 +138,15 @@ Write-Output ("after:  " + (Get-MemSummary))
 # legitimately run in two sessions (Session 0 service + Session 1 tray), so
 # an instance count (4) would never equal the name count (3) and abort every
 # deploy on a healthy host. What matters is that each name is still alive.
-$requiredList = @($Require | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-$requiredNames = if ($requiredList.Count -gt 0) { $requiredList } else { $protectedNames }
-$alive = @(Get-Process $requiredNames -ErrorAction SilentlyContinue |
-    Select-Object -ExpandProperty ProcessName -Unique).Count
+$requiredList = @($Require | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'NONE' })
+$noneRequired = ($Require | Where-Object { $_.Trim() -eq 'NONE' }).Count -gt 0 -and $requiredList.Count -eq 0
+$requiredNames = if ($noneRequired) { @() } elseif ($requiredList.Count -gt 0) { $requiredList } else { $protectedNames }
+$alive = if ($requiredNames.Count -gt 0) {
+    @(Get-Process $requiredNames -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty ProcessName -Unique).Count
+} else {
+    0
+}
 Write-Output ("protected processes alive: {0}/{1}; stale processes killed: {2}" -f $alive, $requiredNames.Count, $killed)
 if ($alive -ne $requiredNames.Count) { exit 2 }
 exit 0

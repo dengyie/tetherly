@@ -536,6 +536,16 @@ impl Node {
         // The engine guard must be dropped before the release: it relocks
         // the engine (`set_remote_screen(None)`) and a std Mutex relock on
         // the same thread deadlocks the watcher (v0.2.48).
+        *self
+            .shared
+            .input_reconnect_deadline
+            .lock()
+            .expect("deadline") = None;
+        self.shared
+            .input_buffered_frames
+            .lock()
+            .expect("buffered")
+            .clear();
         let (cx, cy) = {
             let mut engine = self.shared.input_engine.lock().expect("engine");
             engine.force_local();

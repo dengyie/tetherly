@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  computeContainRect,
   domCodeToWinVk,
   domEventMods,
   mapClientPointToRemote,
@@ -65,5 +66,28 @@ describe("remote desktop keymap and frame helpers", () => {
 
     expect(parseBinaryFrame(pkt.subarray(0, 12))).toBeNull();
     expect(parseBinaryFrame(pkt.subarray(0, 18))).toBeNull();
+  });
+
+  it("computes exact object-fit contain content rect across aspect ratios", () => {
+    const stage = { left: 10, top: 20, width: 1000, height: 500 };
+    // Exact aspect (2:1)
+    expect(computeContainRect(stage, 1600, 800)).toEqual(stage);
+    // Pillarbox (square content inside wide container)
+    expect(computeContainRect(stage, 1000, 1000)).toEqual({
+      left: 260,
+      top: 20,
+      width: 500,
+      height: 500,
+    });
+    // Letterbox (ultra-wide content inside taller container)
+    const square = { left: 0, top: 0, width: 400, height: 400 };
+    expect(computeContainRect(square, 800, 200)).toEqual({
+      left: 0,
+      top: 150,
+      width: 400,
+      height: 100,
+    });
+    // Zero-dimension fallback returns container untouched
+    expect(computeContainRect(stage, 0, 1080)).toEqual(stage);
   });
 });

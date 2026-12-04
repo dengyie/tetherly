@@ -40,19 +40,41 @@ impl Node {
         self.emit(UiEvent::input_seat_changed("remote", !embedded, None));
     }
 
-    /// Target side: leave Session mode. Flushes every held key/button via the
-    /// engine's Leave frame (client `release_all_inputs`), restores Local seat.
-    pub fn exit_session(&self) {
-        let events = {
-            let mut engine = self.shared.input_engine.lock().expect("engine");
-            engine.force_local();
-            engine.drain()
-        };
-        if let Err(e) = self.send_input_events(events, "remote_session_exit") {
-            warn!(%e, "remote session: failed to send Leave frame");
+    /// Target side: leave Session mode. Aborts the peer's inbound
+    /// `input_client_task` (triggering `InputClient::drop` -> `release_all_inputs`),
+    /// clears `input_sink` fallback held state, and restores `Local` seat
+    /// without touching outbound `input_engine`/`input_out`.
+    pub fn exit_session_for_peer(&self, peer: Option<&DeviceId>) {
+        {
+            let mut tasks = self
+                .shared
+                .input_client_task
+                .lock()
+                .expect("input_client_task");
+            if let Some(p) = peer {
+                if let Some((_, task)) = tasks.remove(p) {
+                    task.abort();
+                }
+            } else {
+                for (_, (_, task)) in tasks.drain() {
+                    task.abort();
+                }
+            }
         }
-        *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+        {
+            let mut sink = self.shared.input_sink.lock().expect("sink");
+            sink.buttons = 0;
+            sink.keys_down.clear();
+        }
+        if peer.is_none() || self.shared.input_peer.lock().expect("input_peer").as_ref() == peer {
+            *self.shared.input_peer.lock().expect("input_peer") = None;
+            *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+        }
         self.emit(UiEvent::input_seat_changed("local", false, None));
+    }
+
+    pub fn exit_session(&self) {
+        self.exit_session_for_peer(None);
     }
 
     /// Host side of an ADR-138 session request. Validate-first: a malformed
@@ -158,6 +180,14 @@ impl Node {
             return;
         }
 
+        // Ensure we are not simultaneously acting as a roaming controller before
+        // accepting inbound remote-session control.
+        if self.active_tunnel_role() == Some(InputTunnelRole::Controller)
+            || self.input_engine_seat() == CursorSeat::Remote
+        {
+            let _ = self.input_stop().await;
+        }
+
         // Accept: register as SessionTarget, then answer with this machine's
         // physical resolution and suggested keymap preset.
         let (width, height) = {
@@ -255,6 +285,7 @@ impl Node {
                 .unwrap_or_else(|| "unspecified".to_string());
             *self.shared.remote_session.lock().expect("remote_session") = None;
             *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+            self.reset_embedded_session_flags();
             // Controller-side reject: if a *previous* session on this node had
             // left the auto-allow latch set (crash race), clear it — the
             // reject path itself never granted consent.
@@ -393,10 +424,11 @@ impl Node {
             self.emit(UiEvent::screen_state_changed(state.as_str(), allowed, peer));
         }
         if state.role.is_receiving() {
-            self.exit_session();
+            self.exit_session_for_peer(Some(peer));
         } else {
-            // Controller side: drop the screen channel with the session.
+            // Controller side: drop both the screen and input channels with the session.
             self.screen_stop().await.ok();
+            self.input_stop().await.ok();
         }
         let alias = self.peer_alias(peer).unwrap_or_else(|| peer_str.clone());
         self.emit(UiEvent::input_tunnel_session_closed(
@@ -492,7 +524,13 @@ impl Node {
                 ));
             }
             if s.role.is_receiving() {
-                self.exit_session();
+                self.exit_session_for_peer(peer.as_ref());
+            } else {
+                let node = self.clone_handle();
+                tokio::spawn(async move {
+                    let _ = node.screen_stop().await;
+                    let _ = node.input_stop().await;
+                });
             }
             if let Some(peer) = peer {
                 let close = RemoteSessionCloseFrame {

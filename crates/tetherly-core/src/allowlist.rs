@@ -88,7 +88,12 @@ pub fn sanitize_file_name(name: &str) -> Result<String, CoreError> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or(CoreError::UnsafeFileName)?;
-    if base.is_empty() || base == "." || base == ".." || base.contains('\0') {
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.contains('\0')
+        || base.chars().any(|c| c.is_control())
+    {
         return Err(CoreError::UnsafeFileName);
     }
     for c in Path::new(base).components() {

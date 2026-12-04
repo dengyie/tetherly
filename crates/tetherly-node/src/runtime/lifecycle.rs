@@ -49,6 +49,7 @@ impl Node {
         // File-send sources are daemon-owned inputs. Create and permission the
         // staging root before serving any UI or file listener.
         crate::store::ensure_private_dir(&crate::store::send_staging_dir(&cfg.data_dir))?;
+        crate::store::ensure_private_dir(&cfg.data_dir.join("updates"))?;
         let trust = load_trust(&cfg.data_dir)?;
         let (events, _) = broadcast::channel(64);
         let (shutdown, _) = watch::channel(false);
@@ -677,6 +678,7 @@ impl Node {
             remote_session_keymap: Mutex::new(None),
             remote_session_auto_allowed: std::sync::atomic::AtomicBool::new(false),
             remote_session_embedded: std::sync::atomic::AtomicBool::new(false),
+            remote_session_starting: std::sync::atomic::AtomicBool::new(false),
             remote_session_preset: Mutex::new(None),
             session_heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
             gesture_swipe_last_ignored_ms: std::sync::atomic::AtomicU64::new(0),
@@ -1166,7 +1168,7 @@ impl Node {
             // own update staging directory. A loopback HTTP caller must never
             // be able to point the daemon at an arbitrary executable on disk
             // and have it replace (and run as) the daemon binary.
-            let staging = update_staging_dir(&self.shared.cfg.data_dir);
+            let staging = update_staging_dir(&self.shared.cfg.data_dir)?;
             let canonical = rep_path
                 .canonicalize()
                 .map_err(|e| format!("cannot resolve replacement path {rep_path:?}: {e}"))?;
@@ -1329,71 +1331,74 @@ impl Node {
                 }
             }
             let incoming = path_kind(addr, &self.shared.cfg.overlay.cidrs);
-            let carried = {
-                let sessions = self.shared.sessions.lock().await;
-                let live = self.shared.live.lock().expect("live");
-                if let Some(cur) = live.get(&peer_id) {
-                    if cur.path == PathKind::Lan && incoming == PathKind::Overlay {
-                        debug!(peer = %peer_id, %addr, "keep LAN; drop overlay attach");
-                        return false;
-                    }
-                    let channel_alive = sessions.get(&peer_id).is_some_and(|tx| !tx.is_closed());
-                    if channel_alive && cur.path == incoming {
-                        let meta = self
-                            .shared
-                            .session_meta
-                            .lock()
-                            .expect("session_meta")
-                            .get(&peer_id)
-                            .copied();
-                        // Simultaneous-dial glare tie-breaker: when Inbound and
-                        // Outbound sessions cross in flight (<2s), the connection
-                        // initiated by the lexicographically smaller DeviceId wins
-                        // on BOTH peers so neither mutually kills the survivor.
-                        if let Some((cur_dir, est_ms)) = meta {
-                            if cur_dir != direction && now_ms.saturating_sub(est_ms) < 2_000 {
-                                let my_id = self.shared.identity.device_id();
-                                let incoming_wins = match direction {
-                                    super::SessionDirection::Outbound => {
-                                        my_id.as_str() < peer_id.as_str()
+            let (tx, mut rx) = mpsc::channel::<InnerFrame>(SESSION_QUEUE_DEPTH);
+            let replaced = {
+                let mut sessions = self.shared.sessions.lock().await;
+                let carried = {
+                    let live = self.shared.live.lock().expect("live");
+                    if let Some(cur) = live.get(&peer_id) {
+                        if cur.path == PathKind::Lan && incoming == PathKind::Overlay {
+                            debug!(peer = %peer_id, %addr, "keep LAN; drop overlay attach");
+                            return false;
+                        }
+                        let channel_alive =
+                            sessions.get(&peer_id).is_some_and(|tx| !tx.is_closed());
+                        if channel_alive && cur.path == incoming {
+                            let meta = self
+                                .shared
+                                .session_meta
+                                .lock()
+                                .expect("session_meta")
+                                .get(&peer_id)
+                                .copied();
+                            // Simultaneous-dial glare tie-breaker: when Inbound and
+                            // Outbound sessions cross in flight (<2s), the connection
+                            // initiated by the lexicographically smaller DeviceId wins
+                            // on BOTH peers so neither mutually kills the survivor.
+                            if let Some((cur_dir, est_ms)) = meta {
+                                if cur_dir != direction && now_ms.saturating_sub(est_ms) < 2_000 {
+                                    let my_id = self.shared.identity.device_id();
+                                    let incoming_wins = match direction {
+                                        super::SessionDirection::Outbound => {
+                                            my_id.as_str() < peer_id.as_str()
+                                        }
+                                        super::SessionDirection::Inbound => {
+                                            peer_id.as_str() < my_id.as_str()
+                                        }
+                                    };
+                                    if !incoming_wins {
+                                        debug!(
+                                            peer = %peer_id,
+                                            %addr,
+                                            ?direction,
+                                            "simultaneous dial glare lost tie-breaker; keeping existing session"
+                                        );
+                                        return false;
                                     }
-                                    super::SessionDirection::Inbound => {
-                                        peer_id.as_str() < my_id.as_str()
-                                    }
-                                };
-                                if !incoming_wins {
-                                    debug!(
-                                        peer = %peer_id,
-                                        %addr,
-                                        ?direction,
-                                        "simultaneous dial glare lost tie-breaker; keeping existing session"
-                                    );
-                                    return false;
                                 }
                             }
                         }
+                        Some((
+                            cur.file_port,
+                            cur.input_port,
+                            cur.screen_port,
+                            cur.caps.clone(),
+                            cur.rtt_ms,
+                        ))
+                    } else {
+                        None
                     }
-                    Some((
-                        cur.file_port,
-                        cur.input_port,
-                        cur.screen_port,
-                        cur.caps.clone(),
-                        cur.rtt_ms,
-                    ))
-                } else {
-                    None
-                }
-            };
-            let (prev_file, prev_input, prev_screen, prev_caps, prev_rtt) =
-                carried.unwrap_or((None, None, None, Vec::new(), None));
-            let (tx, mut rx) = mpsc::channel::<InnerFrame>(SESSION_QUEUE_DEPTH);
-            self.shared
-                .session_meta
-                .lock()
-                .expect("session_meta")
-                .insert(peer_id.clone(), (direction, now_ms));
-            let replaced = self
-                .register_session(
+                };
+                let (prev_file, prev_input, prev_screen, prev_caps, prev_rtt) =
+                    carried.unwrap_or((None, None, None, Vec::new(), None));
+                self.shared
+                    .session_meta
+                    .lock()
+                    .expect("session_meta")
+                    .insert(peer_id.clone(), (direction, now_ms));
+                let old = sessions.insert(peer_id.clone(), tx.clone());
+                self.shared.live.lock().expect("live").insert(
+                    peer_id.clone(),
                     LivePeer {
                         device_id: peer_id.clone(),
                         name: name.clone(),
@@ -1408,9 +1413,9 @@ impl Node {
                         rtt_ms: prev_rtt,
                         last_seen_ms: now_ms,
                     },
-                    tx.clone(),
-                )
-                .await;
+                );
+                old
+            };
             if let Some(old) = replaced {
                 // Close the superseded session after a short grace instead of
                 // leaving it alive forever: the peer gets time to attach the
@@ -1557,8 +1562,9 @@ impl Node {
         })
     }
 
-    /// Install a freshly attached control session as the peer's current one.
-    /// Returns the sender of the session it replaced, if any.
+    /// Install a freshly attached control session as the peer's current one
+    /// (test helper; production paths hold the lock inline in `attach_with_direction`).
+    #[cfg(test)]
     pub(super) async fn register_session(
         &self,
         peer: LivePeer,
@@ -1584,8 +1590,8 @@ impl Node {
     ) -> bool {
         // Ownership is channel identity, not peer address: a re-dial through
         // the same NAT mapping reuses the address. Checked and released under
-        // the `sessions` lock, which `register_session` also holds while it
-        // writes both maps, so the two maps always change together.
+        // the `sessions` lock, which `attach_with_direction` also holds while
+        // it writes both maps, so the two maps always change together.
         let mut sessions = self.shared.sessions.lock().await;
         let still_mine = match (mine.upgrade(), sessions.get(peer)) {
             (Some(me), Some(cur)) => me.same_channel(cur),
@@ -2458,10 +2464,10 @@ static RESTART_IN_PROGRESS: std::sync::atomic::AtomicBool =
 /// under the daemon's data dir, so planting a file there requires the same
 /// privilege the daemon already has — a loopback HTTP caller (browser
 /// context) can name the path but cannot create the file.
-fn update_staging_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+fn update_staging_dir(data_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let dir = data_dir.join("updates");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.canonicalize().unwrap_or(dir)
+    crate::store::ensure_private_dir(&dir)
+        .map_err(|e| format!("cannot secure update staging directory {dir:?}: {e}"))
 }
 
 /// Restore the previous binary after a failed hot replacement: drop the

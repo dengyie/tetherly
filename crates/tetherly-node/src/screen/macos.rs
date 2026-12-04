@@ -247,6 +247,8 @@ pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
     }
     let viewer = guard.as_mut().expect("just inserted");
     let Some(stdin) = viewer.child.stdin.as_mut() else {
+        let _ = viewer.child.kill();
+        let _ = viewer.child.wait();
         *guard = None;
         return Err(CoreError::ScreenRefused(
             "viewer stdin vanished; restarting on the next frame".into(),
@@ -259,8 +261,9 @@ pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
     msg.extend_from_slice(&(frame.bytes.len() as u32).to_be_bytes());
     msg.extend_from_slice(&frame.bytes);
     if stdin.write_all(&msg).is_err() {
-        // Dead viewer (window closed): drop it so the next frame respawns.
+        // Dead viewer (window closed): kill and reap so no `<defunct>` child remains.
         let _ = viewer.child.kill();
+        let _ = viewer.child.wait();
         *guard = None;
         return Err(CoreError::ScreenRefused(
             "tetherly-viewer went away; it will restart on the next frame".into(),

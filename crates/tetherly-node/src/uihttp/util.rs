@@ -2,7 +2,7 @@
 //! Percent-encoding/decoding and query-string parsing shared by the router and
 //! the loopback client helpers.
 
-pub(super) fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let mut bytes = Vec::with_capacity(s.len());
     let src = s.as_bytes();
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
@@ -44,7 +44,7 @@ pub fn urlencode_path(p: &str) -> String {
     out
 }
 
-pub(super) fn parse_query_map(q: &str) -> std::collections::HashMap<String, String> {
+pub(crate) fn parse_query_map(q: &str) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
     for pair in q.split('&') {
         if pair.is_empty() {
@@ -57,6 +57,23 @@ pub(super) fn parse_query_map(q: &str) -> std::collections::HashMap<String, Stri
         }
     }
     map
+}
+
+pub(crate) fn query_has_duplicate_key(q: &str, name: &str) -> bool {
+    let mut count = 0usize;
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if key == name || percent_decode(key) == name {
+            count += 1;
+            if count > 1 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

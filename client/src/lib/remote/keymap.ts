@@ -105,6 +105,30 @@ export function domEventMods(ev: {
 }
 
 /**
+ * Compute the rendered pixel rectangle of a `width`×`height` content bitmap
+ * inside `container` using `object-fit: contain` aspect-ratio fitting. Falls
+ * back to `container` if any dimension is non-positive.
+ */
+export function computeContainRect(
+  container: { left: number; top: number; width: number; height: number },
+  contentW: number,
+  contentH: number,
+): { left: number; top: number; width: number; height: number } {
+  if (!(container.width > 0) || !(container.height > 0) || !(contentW > 0) || !(contentH > 0)) {
+    return container;
+  }
+  const scale = Math.min(container.width / contentW, container.height / contentH);
+  const w = contentW * scale;
+  const h = contentH * scale;
+  return {
+    left: container.left + (container.width - w) / 2,
+    top: container.top + (container.height - h) / 2,
+    width: w,
+    height: h,
+  };
+}
+
+/**
  * Project DOM pointer coordinates inside `rect` onto normalized [0, 10000]
  * virtual screen coordinates, returning `null` if `rect` has non-positive size.
  */

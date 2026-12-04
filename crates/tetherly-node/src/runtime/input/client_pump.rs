@@ -74,6 +74,16 @@ impl Node {
                                             .store(client.applied(), Ordering::SeqCst);
                                         continue;
                                     }
+                                    let foreign_remote_session = node
+                                        .shared
+                                        .remote_session
+                                        .lock()
+                                        .expect("remote_session")
+                                        .as_ref()
+                                        .is_some_and(|s| {
+                                            !s.role.is_receiving()
+                                                || s.peer_id != peer_id.as_str()
+                                        });
                                     let controlling_someone =
                                         node.active_tunnel_role() == Some(InputTunnelRole::Controller);
                                     let another_peer_focused =
@@ -85,6 +95,14 @@ impl Node {
                                                 .expect("input_peer")
                                                 .as_ref()
                                                 .is_some_and(|p| p != &peer_id);
+                                    if foreign_remote_session {
+                                        tracing::debug!(
+                                            peer = %peer_id,
+                                            kind = ?ev.kind,
+                                            "ignoring 45719 input event from non-session peer during active remote session"
+                                        );
+                                        continue;
+                                    }
                                     if matches!(ev.kind, InputKind::Enter) {
                                         // Guard against two physical mice fighting
                                         // simultaneously: ignore a competing Enter if
