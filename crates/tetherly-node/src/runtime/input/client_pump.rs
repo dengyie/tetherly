@@ -81,8 +81,9 @@ impl Node {
                                         .expect("remote_session")
                                         .as_ref()
                                         .is_some_and(|s| {
-                                            !s.role.is_receiving()
-                                                || s.peer_id != peer_id.as_str()
+                                            !s.embedded
+                                                && (!s.role.is_receiving()
+                                                    || s.peer_id != peer_id.as_str())
                                         });
                                     let controlling_someone =
                                         node.active_tunnel_role() == Some(InputTunnelRole::Controller);

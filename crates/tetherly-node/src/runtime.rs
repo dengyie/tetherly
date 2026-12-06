@@ -131,9 +131,9 @@ const SESSION_QUEUE_DEPTH: usize = 256;
 /// that the old connection does not linger as a zombie.
 const SUPERSEDED_SESSION_GRACE: Duration = Duration::from_secs(2);
 
-/// Capacity covers a maximum wire frame (`SCREEN_PAYLOAD_MAX` = 8 MiB -> 128
-/// fragments) plus RS FEC parity shards so `lossless` keyframes do not self-drop.
-const SCREEN_QUEUE_DEPTH: usize = 192;
+/// Capacity covers a maximum wire frame (`SCREEN_PAYLOAD_MAX` = 16 MiB -> 257
+/// fragments) plus RS FEC parity shards so `lossless` 2560x1600+ keyframes do not self-drop.
+const SCREEN_QUEUE_DEPTH: usize = 384;
 
 /// Process-wide cap for file-channel handlers. LAN and overlay listeners use
 /// the same semaphore so alternate paths cannot multiply pre-auth sockets.
@@ -1029,14 +1029,19 @@ struct Shared {
     /// Allowed|Streaming). On session teardown the auto-grant is revoked —
     /// an explicit operator allow granted before the session survives it.
     pub(crate) remote_session_auto_allowed: std::sync::atomic::AtomicBool,
-    /// True while an interactive embedded-UI remote session owns the session slot;
-    /// local OS hooks must NOT arm or swallow physical input during it.
-    pub(crate) remote_session_embedded: std::sync::atomic::AtomicBool,
+    /// Dedicated outbound 45719 input channel for an active embedded Remote
+    /// Desktop session (`embedded = true`). Kept separate from physical
+    /// roaming's `input_out` / `active_input_tunnel` / `input_engine` so opening,
+    /// driving, or closing embedded RD never disrupts neighbor roaming.
+    pub(crate) remote_session_input:
+        Mutex<Option<crate::runtime::input::RemoteSessionInputChannel>>,
     /// Single-flight gate preventing concurrent `remote_session_start` calls
     /// from racing across `.await` points.
     pub(crate) remote_session_starting: std::sync::atomic::AtomicBool,
     /// Active remote session quality preset name (e.g. "smooth").
     pub(crate) remote_session_preset: Mutex<Option<String>>,
+    /// Most recent fatal/active screen stream error message surfaced to remote status callers.
+    pub(crate) screen_last_error: Mutex<Option<String>>,
     /// Test/operator gate that pauses the controller's session heartbeat
     /// loop (the keepalive that refreshes the host's session slot). Pausing
     /// is how "silence" is simulated now that the heartbeat actually keeps

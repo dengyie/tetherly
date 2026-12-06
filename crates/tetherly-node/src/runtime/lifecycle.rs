@@ -677,9 +677,10 @@ impl Node {
             remote_session: Mutex::new(None),
             remote_session_keymap: Mutex::new(None),
             remote_session_auto_allowed: std::sync::atomic::AtomicBool::new(false),
-            remote_session_embedded: std::sync::atomic::AtomicBool::new(false),
+            remote_session_input: Mutex::new(None),
             remote_session_starting: std::sync::atomic::AtomicBool::new(false),
             remote_session_preset: Mutex::new(None),
+            screen_last_error: Mutex::new(None),
             session_heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
             gesture_swipe_last_ignored_ms: std::sync::atomic::AtomicU64::new(0),
             gesture_sticky_chord: Mutex::new(

@@ -2364,3 +2364,464 @@ async fn m6_13_session_symmetry_cursor_move_and_encoder_cfg_reset() {
     host.shutdown();
     visitor.shutdown();
 }
+
+async fn wait_input_port(node: &Node, peer: &tetherly_core::DeviceId, timeout: Duration) {
+    let start = std::time::Instant::now();
+    loop {
+        if node
+            .live_peers()
+            .iter()
+            .any(|p| &p.device_id == peer && p.input_port.is_some())
+        {
+            return;
+        }
+        if start.elapsed() > timeout {
+            panic!("inputport= never advertised for {peer}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn spawn_trio_mesh() -> (Node, Node, Node, DirGuard, DirGuard, DirGuard) {
+    let (da, ga) = temp_dir("m6-viewer");
+    let (db, gb) = temp_dir("m6-rd-host");
+    let (dc, gc) = temp_dir("m6-roam-peer");
+
+    let viewer = Node::start(cfg(da, "viewer", None)).unwrap();
+    let rd_host = Node::start(cfg(db, "rd-host", Some(mem_source()))).unwrap();
+    let roam_peer = Node::start(cfg(dc, "roam-peer", None)).unwrap();
+
+    viewer.spawn_listeners().await.unwrap();
+    rd_host.spawn_listeners().await.unwrap();
+    roam_peer.spawn_listeners().await.unwrap();
+
+    let pin_ab = tetherly_core::pin::parse_pin("25170394").unwrap();
+    viewer.set_pin(pin_ab);
+    rd_host.set_pin(pin_ab);
+    viewer.dial(rd_host.control_addr()).await.unwrap();
+
+    let pin_ac = tetherly_core::pin::parse_pin("36281405").unwrap();
+    viewer.set_pin(pin_ac);
+    roam_peer.set_pin(pin_ac);
+    viewer.dial(roam_peer.control_addr()).await.unwrap();
+
+    let rd_id = rd_host.identity().device_id().clone();
+    let roam_id = roam_peer.identity().device_id().clone();
+    let viewer_id = viewer.identity().device_id().clone();
+
+    wait_screen_port(&viewer, &rd_id, Duration::from_secs(5)).await;
+    wait_input_port(&viewer, &rd_id, Duration::from_secs(5)).await;
+    wait_input_port(&viewer, &roam_id, Duration::from_secs(5)).await;
+    wait_input_port(&roam_peer, &viewer_id, Duration::from_secs(5)).await;
+    wait_input_port(&rd_host, &viewer_id, Duration::from_secs(5)).await;
+
+    (viewer, rd_host, roam_peer, ga, gb, gc)
+}
+
+/// m6_14 — Embedded Remote Desktop must NOT lock physical cross-screen roaming
+/// or reject inbound/outbound neighbor switches.
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_14_embedded_rd_does_not_lock_roaming_or_reject_neighbor_switch() {
+    let (viewer, rd_host, roam_peer, _ga, _gb, _gc) = spawn_trio_mesh().await;
+    let rd_id = rd_host.identity().device_id().clone();
+    let roam_id = roam_peer.identity().device_id().clone();
+    let viewer_id = viewer.identity().device_id().clone();
+
+    // Configure topology between viewer (Right) <-> roam_peer (Left).
+    viewer
+        .topology_link_neighbor(
+            tetherly_core::DisplayEdge::Right,
+            &roam_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Left),
+            None,
+        )
+        .await
+        .unwrap();
+    roam_peer
+        .topology_link_neighbor(
+            tetherly_core::DisplayEdge::Left,
+            &viewer_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Right),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Open embedded RD session to rd_host.
+    let rep = viewer
+        .remote_session_start_with_options(
+            &rd_id.to_string(),
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("embedded RD start");
+    assert!(rep.ok);
+    assert!(viewer.is_embedded_remote_session());
+    assert!(
+        !viewer.remote_session_locks_local_roaming(),
+        "embedded RD must not lock local roaming"
+    );
+    wait_session_controlling(&viewer, Duration::from_secs(10)).await;
+
+    // 1. Neighbor roam_peer can attach inbound roaming onto viewer while embedded RD is open.
+    roam_peer
+        .input_tunnel_attach(
+            &viewer_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Left),
+            None,
+            None,
+        )
+        .await
+        .expect("roam_peer attach to viewer during embedded RD");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while viewer.active_tunnel_role() != Some(tetherly_core::InputTunnelRole::Target) {
+        if std::time::Instant::now() > deadline {
+            panic!("viewer rejected or missed inbound roaming tunnel during embedded RD");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let roam_crossed = roam_peer
+        .drive_input_delta(0, 540, -10, 0, 1920, 1080)
+        .expect("roam_peer crosses Left edge onto viewer");
+    assert_eq!(roam_crossed, Some(tetherly_core::ScreenEdge::Left));
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while viewer.input_seat() != Some(tetherly_core::CursorSeat::Remote) {
+        if std::time::Instant::now() > deadline {
+            panic!("viewer dropped inbound roaming frames during embedded RD");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    roam_peer.input_stop().await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while viewer.active_tunnel_role().is_some() {
+        if std::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 2. Viewer can still cross edge outward onto roam_peer while embedded RD is open.
+    viewer
+        .input_tunnel_attach(
+            &roam_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Right),
+            None,
+            None,
+        )
+        .await
+        .expect("viewer attach to roam_peer during embedded RD");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while roam_peer.active_tunnel_role() != Some(tetherly_core::InputTunnelRole::Target) {
+        if std::time::Instant::now() > deadline {
+            panic!("roam_peer did not accept viewer roaming tunnel");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let crossed = viewer
+        .drive_input_delta(1920, 540, 10, 0, 1920, 1080)
+        .expect("physical crossing to neighbor");
+    assert_eq!(crossed, Some(tetherly_core::ScreenEdge::Right));
+    assert_eq!(
+        viewer.input_engine_seat(),
+        tetherly_core::CursorSeat::Remote
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while roam_peer.input_seat() != Some(tetherly_core::CursorSeat::Remote) {
+        if std::time::Instant::now() > deadline {
+            panic!("roam_peer never entered Remote seat from viewer crossing");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let _ = viewer.remote_session_stop("m6_14 done").await;
+    let _ = viewer.input_stop().await;
+    wait_session_gone(&rd_host, Duration::from_secs(5)).await;
+    viewer.shutdown();
+    rd_host.shutdown();
+    roam_peer.shutdown();
+}
+
+/// m6_15 — Opening and closing an embedded RD session while physical roaming is
+/// active to another peer leaves the roaming tunnel, channel, and Remote seat intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_15_embedded_rd_preserves_active_roaming_on_open_and_close() {
+    let (viewer, rd_host, roam_peer, _ga, _gb, _gc) = spawn_trio_mesh().await;
+    let rd_id = rd_host.identity().device_id().clone();
+    let roam_id = roam_peer.identity().device_id().clone();
+
+    // Start active physical roaming viewer -> roam_peer first.
+    viewer
+        .input_tunnel_attach(
+            &roam_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Right),
+            None,
+            None,
+        )
+        .await
+        .expect("attach roaming to roam_peer");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while roam_peer.active_tunnel_role() != Some(tetherly_core::InputTunnelRole::Target) {
+        if std::time::Instant::now() > deadline {
+            panic!("roam_peer never accepted roaming");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let crossed = viewer
+        .drive_input_delta(1920, 540, 10, 0, 1920, 1080)
+        .expect("enter roam_peer");
+    assert_eq!(crossed, Some(tetherly_core::ScreenEdge::Right));
+    assert_eq!(
+        viewer.input_engine_seat(),
+        tetherly_core::CursorSeat::Remote
+    );
+
+    let orig_tunnel = viewer
+        .input_tunnel_status()
+        .session
+        .expect("active roaming tunnel before RD");
+    assert_eq!(orig_tunnel.peer_id, roam_id.to_string());
+
+    // Open embedded RD to rd_host while roaming to roam_peer is active.
+    viewer
+        .remote_session_start_with_options(
+            &rd_id.to_string(),
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("start embedded RD");
+    wait_session_controlling(&viewer, Duration::from_secs(10)).await;
+
+    let during_tunnel = viewer
+        .input_tunnel_status()
+        .session
+        .expect("roaming tunnel must remain active while embedded RD is open");
+    assert_eq!(during_tunnel.session_id, orig_tunnel.session_id);
+    assert_eq!(during_tunnel.peer_id, roam_id.to_string());
+    assert_eq!(
+        viewer.input_engine_seat(),
+        tetherly_core::CursorSeat::Remote
+    );
+    assert!(viewer.input_channel_open_sync());
+
+    // Close embedded RD and confirm physical roaming to roam_peer is completely untouched.
+    viewer
+        .remote_session_stop("m6_15 close RD")
+        .await
+        .expect("stop embedded RD");
+    wait_session_gone(&rd_host, Duration::from_secs(5)).await;
+    assert!(!viewer.is_embedded_remote_session());
+
+    let after_tunnel = viewer
+        .input_tunnel_status()
+        .session
+        .expect("roaming tunnel must remain active after embedded RD closes");
+    assert_eq!(after_tunnel.session_id, orig_tunnel.session_id);
+    assert_eq!(after_tunnel.peer_id, roam_id.to_string());
+    assert_eq!(
+        viewer.input_engine_seat(),
+        tetherly_core::CursorSeat::Remote
+    );
+    assert!(viewer.input_channel_open_sync());
+
+    // Confirm roaming channel still delivers keys to roam_peer.
+    viewer
+        .drive_input_key(0x43, true)
+        .expect("roaming key after embedded RD stop");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let applied = roam_peer.input_sink_snapshot().applied;
+        if applied.iter().any(|k| {
+            matches!(
+                k,
+                tetherly_core::InputKind::Key {
+                    code: 0x43,
+                    down: true,
+                    ..
+                }
+            )
+        }) {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("roaming key did not reach roam_peer after embedded RD stop: {applied:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let _ = viewer.input_stop().await;
+    viewer.shutdown();
+    rd_host.shutdown();
+    roam_peer.shutdown();
+}
+
+/// m6_16 — Embedded RD WebView input delivers strictly to the RD host via the
+/// isolated `RemoteSessionInputChannel` without corrupting physical roaming state
+/// or keymap on a neighboring roaming peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_16_embedded_rd_webview_input_delivers_to_target_without_corrupting_roaming() {
+    let (viewer, rd_host, roam_peer, _ga, _gb, _gc) = spawn_trio_mesh().await;
+    let rd_id = rd_host.identity().device_id().clone();
+    let roam_id = roam_peer.identity().device_id().clone();
+
+    // Viewer local policy is identity; RD host suggests mac_to_windows.
+    let mut vp = viewer.input_policy();
+    vp.keymap = Some("identity".to_string());
+    viewer.set_input_policy(vp).unwrap();
+
+    let mut rdp = rd_host.input_policy();
+    rdp.keymap = Some("mac_to_windows".to_string());
+    rd_host.set_input_policy(rdp).unwrap();
+
+    // Establish active roaming viewer -> roam_peer.
+    viewer
+        .input_tunnel_attach(
+            &roam_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Right),
+            None,
+            None,
+        )
+        .await
+        .expect("attach roaming");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while roam_peer.active_tunnel_role() != Some(tetherly_core::InputTunnelRole::Target) {
+        if std::time::Instant::now() > deadline {
+            panic!("roam_peer never accepted roaming");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        viewer
+            .drive_input_delta(1920, 540, 10, 0, 1920, 1080)
+            .unwrap(),
+        Some(tetherly_core::ScreenEdge::Right)
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while roam_peer.input_seat() != Some(tetherly_core::CursorSeat::Remote) {
+        if std::time::Instant::now() > deadline {
+            panic!("roam_peer never entered Remote seat");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Start embedded RD to rd_host.
+    viewer
+        .remote_session_start_with_options(
+            &rd_id.to_string(),
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("start embedded RD");
+    wait_session_controlling(&viewer, Duration::from_secs(10)).await;
+
+    // Inject WebView DOM events into embedded RD session.
+    let sent = viewer
+        .remote_session_inject_input(&[
+            tetherly_api::RemoteInputItem::Move { x: 6100, y: 4200 },
+            tetherly_api::RemoteInputItem::Button {
+                mask: 1,
+                down: true,
+            },
+            tetherly_api::RemoteInputItem::Wheel { dx: 0, dy: -3 },
+            tetherly_api::RemoteInputItem::Key {
+                code: 0x42,
+                down: true,
+                mods: Some(0),
+            },
+            tetherly_api::RemoteInputItem::ReleaseAll,
+            tetherly_api::RemoteInputItem::Move { x: 7300, y: 5100 },
+        ])
+        .expect("inject embedded RD input");
+    assert!(sent >= 6);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let applied = rd_host.input_sink_snapshot().applied;
+        let has_move1 = applied
+            .iter()
+            .any(|k| matches!(k, tetherly_core::InputKind::Move { x: 6100, y: 4200 }));
+        let has_wheel = applied
+            .iter()
+            .any(|k| matches!(k, tetherly_core::InputKind::Wheel { dx: 0, dy: -3 }));
+        let has_key = applied.iter().any(|k| {
+            matches!(
+                k,
+                tetherly_core::InputKind::Key {
+                    code: 0x42,
+                    down: true,
+                    ..
+                }
+            )
+        });
+        let has_move2 = applied
+            .iter()
+            .any(|k| matches!(k, tetherly_core::InputKind::Move { x: 7300, y: 5100 }));
+        if has_move1 && has_wheel && has_key && has_move2 {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("embedded RD events did not reach rd_host: {applied:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Physical roaming key (VK_LWIN) to roam_peer must still use identity keymap (not RD host's mac_to_windows)
+    // and must never leak onto rd_host.
+    const VK_LWIN: u16 = 0x5B;
+    viewer
+        .drive_input_key(VK_LWIN, true)
+        .expect("physical roaming key");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let applied = roam_peer.input_sink_snapshot().applied;
+        if applied.iter().any(|k| {
+            matches!(
+                k,
+                tetherly_core::InputKind::Key {
+                    code: VK_LWIN,
+                    down: true,
+                    ..
+                }
+            )
+        }) {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("roam_peer did not receive unremapped VK_LWIN: {applied:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let roam_applied = roam_peer.input_sink_snapshot().applied;
+    assert!(
+        !roam_applied
+            .iter()
+            .any(|k| matches!(k, tetherly_core::InputKind::Move { x: 6100, y: 4200 })),
+        "embedded RD input must not leak to roaming peer"
+    );
+    let rd_applied = rd_host.input_sink_snapshot().applied;
+    assert!(
+        !rd_applied
+            .iter()
+            .any(|k| matches!(k, tetherly_core::InputKind::Key { code: VK_LWIN, .. })),
+        "physical roaming key must not leak to embedded RD host"
+    );
+
+    viewer.remote_session_stop("m6_16 done").await.unwrap();
+    wait_session_gone(&rd_host, Duration::from_secs(5)).await;
+    assert_eq!(
+        viewer.input_engine_seat(),
+        tetherly_core::CursorSeat::Remote
+    );
+
+    let _ = viewer.input_stop().await;
+    viewer.shutdown();
+    rd_host.shutdown();
+    roam_peer.shutdown();
+}

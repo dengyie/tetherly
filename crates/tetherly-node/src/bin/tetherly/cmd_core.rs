@@ -337,23 +337,20 @@ pub(crate) async fn run(
             //    re-attach as controller — the two watchers would otherwise
             //    capture the direction back and forth every second, leaving
             //    both cursors driven and reverse control unusable.
-            //    ADR-138: an active remote desktop session suppresses the
-            //    watcher entirely — the session owns the input channel and
-            //    the edge-push takeover arm, on both controller and target
-            //    sides, until it closes.
+            //    ADR-138: a non-embedded full-grab remote desktop session (or host
+            //    SessionTarget) suppresses the watcher until it closes; embedded
+            //    WebView sessions run independently and never pause roaming.
             let policy = link_watcher.input_policy();
             let status = link_watcher.input_tunnel_status();
-            let session_active = link_watcher.remote_session_active();
-            let being_controlled = session_active
-                || link_watcher
-                    .active_tunnel_role()
-                    .is_some_and(|r| r.is_receiving());
-
-            // Idle-timeout sweep for ADR-138 sessions (host and viewer side).
-            if session_active {
+            if link_watcher.remote_session_active() {
                 link_watcher.remote_session_idle_check();
+            }
+            if link_watcher.remote_session_locks_local_roaming() {
                 continue;
             }
+            let being_controlled = link_watcher
+                .active_tunnel_role()
+                .is_some_and(|r| r.is_receiving());
 
             // 2b. Stranded remote seat reconciliation: the drive path can
             // cross into Remote with no viable outbound channel (reverse-roam

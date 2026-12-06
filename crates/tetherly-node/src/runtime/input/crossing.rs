@@ -31,6 +31,7 @@ impl Node {
     /// legacy `input_policy.edge` -> `topology_layout.neighbors` (live peer)
     /// -> single live peer fallback.
     pub fn configured_roaming_target(&self) -> Option<(DeviceId, Option<DisplayEdge>)> {
+        let embedded_rd_peer = self.embedded_remote_session_peer();
         if let Some(s) = self
             .shared
             .active_input_tunnel
@@ -38,8 +39,10 @@ impl Node {
             .expect("active_input_tunnel")
             .as_ref()
         {
-            if let Ok(id) = DeviceId::parse(&s.peer_id) {
-                return Some((id, s.requested_edge));
+            if embedded_rd_peer.as_deref() != Some(s.peer_id.as_str()) {
+                if let Ok(id) = DeviceId::parse(&s.peer_id) {
+                    return Some((id, s.requested_edge));
+                }
             }
         }
         let live = self.shared.live.lock().expect("live");
@@ -51,9 +54,11 @@ impl Node {
             let layout = self.shared.topology_layout.lock().expect("topology_layout");
             if let Some(edge) = policy_edge {
                 if let Some(n) = layout.neighbors.get(&edge) {
-                    if let Ok(id) = DeviceId::parse(&n.peer_id) {
-                        if live.contains_key(&id) {
-                            return Some((id, Some(edge)));
+                    if embedded_rd_peer.as_deref() != Some(n.peer_id.as_str()) {
+                        if let Ok(id) = DeviceId::parse(&n.peer_id) {
+                            if live.contains_key(&id) {
+                                return Some((id, Some(edge)));
+                            }
                         }
                     }
                 }
@@ -65,10 +70,11 @@ impl Node {
                 .expect("preferred_roam_target")
                 .clone()
             {
-                if layout
-                    .neighbors
-                    .get(&pref_edge)
-                    .is_some_and(|n| n.peer_id == pref_id.as_str())
+                if embedded_rd_peer.as_deref() != Some(pref_id.as_str())
+                    && layout
+                        .neighbors
+                        .get(&pref_edge)
+                        .is_some_and(|n| n.peer_id == pref_id.as_str())
                     && live.contains_key(&pref_id)
                 {
                     return Some((pref_id, Some(pref_edge)));
@@ -81,15 +87,21 @@ impl Node {
                 DisplayEdge::Bottom,
             ] {
                 if let Some(n) = layout.neighbors.get(&edge) {
-                    if let Ok(id) = DeviceId::parse(&n.peer_id) {
-                        if live.contains_key(&id) {
-                            return Some((id, Some(edge)));
+                    if embedded_rd_peer.as_deref() != Some(n.peer_id.as_str()) {
+                        if let Ok(id) = DeviceId::parse(&n.peer_id) {
+                            if live.contains_key(&id) {
+                                return Some((id, Some(edge)));
+                            }
                         }
                     }
                 }
             }
         }
-        let mut peers: Vec<String> = live.keys().map(|d| d.to_string()).collect();
+        let mut peers: Vec<String> = live
+            .keys()
+            .map(|d| d.to_string())
+            .filter(|id| embedded_rd_peer.as_deref() != Some(id.as_str()))
+            .collect();
         peers.sort();
         if peers.len() == 1 {
             DeviceId::parse(&peers.pop().expect("single peer"))
@@ -148,13 +160,16 @@ impl Node {
             }
         };
         if hop_len > 0 {
+            let embedded_rd_peer = self.embedded_remote_session_peer();
             let mut live_ids: [Option<(ScreenEdge, DeviceId)>; 4] = [None, None, None, None];
             let mut live_len = 0usize;
             {
                 let live = self.shared.live.lock().expect("live");
                 for slot in &mut hop_candidates[..hop_len] {
                     if let Some((se, nid_str)) = slot.take() {
-                        if !self.is_blocked(&nid_str) {
+                        if !self.is_blocked(&nid_str)
+                            && embedded_rd_peer.as_deref() != Some(nid_str.as_str())
+                        {
                             if let Ok(nid) = DeviceId::parse(&nid_str) {
                                 if live.contains_key(&nid) {
                                     live_ids[live_len] = Some((se, nid));
@@ -503,13 +518,16 @@ impl Node {
                 .expect("deadline");
             dl.map(|d| std::time::Instant::now() < d).unwrap_or(false)
         };
+        // Only a legacy non-embedded full-grab SessionController drives physical
+        // roaming; embedded RD uses DOM events on `remote_session_input` and
+        // never blocks multi-neighbor switching or bypasses the ghost-roam guard.
         let session_drives_this_node_ctrl = self
             .shared
             .remote_session
             .lock()
             .expect("remote_session")
             .as_ref()
-            .is_some_and(|s| !s.role.is_receiving());
+            .is_some_and(|s| !s.embedded && !s.role.is_receiving());
         // Multi-neighbor topology hub: while in the Local seat with no legacy
         // single-edge override, switch the pre-armed outbound channel/grant to
         // whichever live neighbor edge `(x, y)` is approaching.
@@ -706,6 +724,7 @@ impl Node {
         }
 
         let current_peer = self.shared.input_peer.lock().expect("input_peer").clone();
+        let embedded_rd_peer = self.embedded_remote_session_peer();
         let current_remote_masks = if self.input_engine_seat() == CursorSeat::Remote {
             current_peer.as_ref().map(|p| self.remote_topology_masks(p))
         } else {
@@ -715,9 +734,22 @@ impl Node {
         let (edge, remote_hop, mut events, current_seat, local_pos, lmb_down, _active_edge) = {
             let mut server = self.shared.input_engine.lock().expect("engine");
             server.resize(width, height);
-            let active_edge = if let Some(e) = self.policy_edge_str().as_deref() {
-                e.parse::<tetherly_core::ScreenEdge>()
-                    .unwrap_or(tetherly_core::ScreenEdge::Right)
+            let policy_edge_opt = self.policy_edge_str().and_then(|e| {
+                let se = e.parse::<tetherly_core::ScreenEdge>().ok()?;
+                let de: DisplayEdge = se.into();
+                let layout = self.shared.topology_layout.lock().expect("topology_layout");
+                if layout
+                    .neighbors
+                    .get(&de)
+                    .is_some_and(|n| embedded_rd_peer.as_deref() == Some(n.peer_id.as_str()))
+                {
+                    None
+                } else {
+                    Some(se)
+                }
+            });
+            let active_edge = if let Some(se) = policy_edge_opt {
+                se
             } else {
                 let layout = self.shared.topology_layout.lock().expect("topology_layout");
                 current_peer
@@ -740,7 +772,11 @@ impl Node {
                             DisplayEdge::Bottom,
                         ]
                         .into_iter()
-                        .find(|e| layout.neighbors.contains_key(e))
+                        .find(|e| {
+                            layout.neighbors.get(e).is_some_and(|n| {
+                                embedded_rd_peer.as_deref() != Some(n.peer_id.as_str())
+                            })
+                        })
                         .map(Into::into)
                     })
                     .unwrap_or(tetherly_core::ScreenEdge::Right)

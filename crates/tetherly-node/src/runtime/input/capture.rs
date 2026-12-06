@@ -31,6 +31,9 @@ impl Node {
 
     /// Open the resume-only input channel. Pairing on 45719 is refused.
     pub async fn open_input(&self, peer: &DeviceId) -> Result<(), tetherly_net::NetError> {
+        if self.embedded_remote_session_peer().as_deref() == Some(peer.as_str()) {
+            return Err(tetherly_net::NetError::Handshake);
+        }
         // Single dialer: concurrent callers (link watcher tick, takeover
         // attach, UI) must not open competing connections to the same peer —
         // the loser's session becomes a zombie and its eventual teardown
@@ -129,6 +132,9 @@ impl Node {
             }
         };
         self.admit_channel(&sess, Some(peer), "input")?;
+        if self.embedded_remote_session_peer().as_deref() == Some(peer.to_string().as_str()) {
+            return Ok(());
+        }
         self.attach_input_server(sess);
         Ok(())
     }
@@ -325,12 +331,6 @@ impl Node {
                 );
             }
             while let Ok(ev) = rx.recv() {
-                if node.is_embedded_remote_session() {
-                    if node.is_keyboard_armed() {
-                        node.disarm_input_capture();
-                    }
-                    continue;
-                }
                 // A failed send means the remote input channel is not open (yet)
                 // or just closed. That is transient, not fatal: keep the hook
                 // alive so a later `open_input` starts delivering again, rather
@@ -485,8 +485,7 @@ impl Node {
                 // The keyboard hook records real keystrokes: arm it only for
                 // the remote seat, disarm the moment the cursor comes home.
                 // Check canonical atomic HookControl state to prevent shadow-variable desync.
-                let remote = node.input_engine_seat() == CursorSeat::Remote
-                    && !node.is_embedded_remote_session();
+                let remote = node.input_engine_seat() == CursorSeat::Remote;
                 let is_armed = node.is_keyboard_armed();
                 if remote != is_armed {
                     if remote {
@@ -532,7 +531,7 @@ impl Node {
     /// The drive-path rescues must keep a pending takeover's pre-armed grant
     /// alive — the peer's late ACCEPT still matches it (CI m3_11); releasing
     /// there dead-ends the takeover.
-    pub(super) fn rescue_seat_to_local(&self, release_grant: bool) -> (i32, i32) {
+    pub(crate) fn rescue_seat_to_local(&self, release_grant: bool) -> (i32, i32) {
         // The engine guard must be dropped before the release: it relocks
         // the engine (`set_remote_screen(None)`) and a std Mutex relock on
         // the same thread deadlocks the watcher (v0.2.48).
@@ -604,7 +603,7 @@ impl Node {
         if in_grace {
             return false;
         }
-        if self.remote_session_active()
+        if self.remote_session_locks_local_roaming()
             || self.active_tunnel_role().is_some_and(|r| r.is_receiving())
         {
             return false;

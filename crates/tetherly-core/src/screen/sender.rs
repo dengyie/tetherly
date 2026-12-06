@@ -17,6 +17,8 @@ pub struct ScreenSender {
     pub(super) pending: VecDeque<ScreenFrame>,
     /// Track (seq, sent_time_us) of frames in-flight (max SCREEN_IN_FLIGHT_MAX).
     pub(super) in_flight_records: VecDeque<(u64, u64)>,
+    /// Monotonic timestamp (us) of the most recent Ack or channel start.
+    pub(super) last_ack_us: u64,
     pub(super) rtt_tracker: ScreenRttTracker,
     pub(super) rate_controller: ScreenRateController,
     pub(super) fps_pacer: ScreenFpsPacer,
@@ -142,6 +144,7 @@ impl ScreenSender {
             stats,
             pending: VecDeque::new(),
             in_flight_records: VecDeque::new(),
+            last_ack_us: 0,
             rtt_tracker: ScreenRttTracker::new(SCREEN_IN_FLIGHT_MAX),
             rate_controller,
             fps_pacer,
@@ -759,6 +762,66 @@ impl ScreenSender {
         self.stats.in_flight
     }
 
+    /// Clear all in-flight frame tracking and latest RTT sample (e.g. on
+    /// channel open or stall recovery) so stale measurements cannot lock congestion.
+    pub fn reset_in_flight(&mut self) {
+        self.in_flight_records.clear();
+        self.stats.in_flight = 0;
+        self.stats.rtt_latest_us = None;
+        self.last_ack_us = 0;
+    }
+
+    /// Roll back in-flight tracking for a frame `seq` that was dropped or
+    /// failed to enqueue onto the transport before hitting the wire.
+    pub fn rollback_in_flight(&mut self, seq: u64) {
+        self.in_flight_records.retain(|&(f_seq, _)| f_seq != seq);
+        self.stats.in_flight = self.in_flight_records.len() as u64;
+    }
+
+    /// Evict in-flight records past the 5s TTL and detect an Ack stall (>2s
+    /// without Ack while frames remain in-flight). Returns `true` when a stall
+    /// triggered a full in-flight reset + IDR wakeup.
+    pub fn reap_stale_in_flight(&mut self, now_us: u64) -> bool {
+        if now_us == 0 || self.in_flight_records.is_empty() {
+            return false;
+        }
+        while let Some(&(_, sent_us)) = self.in_flight_records.front() {
+            if sent_us > 0 && now_us.saturating_sub(sent_us) >= SCREEN_IN_FLIGHT_TTL_US {
+                self.in_flight_records.pop_front();
+            } else {
+                break;
+            }
+        }
+        let stalled = if let Some(&(_, oldest_sent_us)) = self.in_flight_records.front() {
+            let oldest_age = if oldest_sent_us > 0 {
+                now_us.saturating_sub(oldest_sent_us)
+            } else {
+                0
+            };
+            let since_ack = if self.last_ack_us == 0 {
+                oldest_age
+            } else {
+                now_us.saturating_sub(self.last_ack_us)
+            };
+            oldest_age >= SCREEN_IN_FLIGHT_STALL_TIMEOUT_US
+                && since_ack >= SCREEN_IN_FLIGHT_STALL_TIMEOUT_US
+        } else {
+            false
+        };
+        if stalled {
+            self.in_flight_records.clear();
+            self.stats.in_flight = 0;
+            self.stats.rtt_latest_us = None;
+            self.last_ack_us = now_us;
+            self.squelch_controller.force_wake(now_us);
+            self.stats.is_squelched = false;
+            self.stats.keyframes_requested = self.stats.keyframes_requested.saturating_add(1);
+            return true;
+        }
+        self.stats.in_flight = self.in_flight_records.len() as u64;
+        false
+    }
+
     /// A trusted peer reached the channel. Idempotent while already past Idle.
     pub fn on_peer_connected(&mut self) {
         self.peer_connected = true;
@@ -789,6 +852,9 @@ impl ScreenSender {
         self.in_flight_records.clear();
         self.rtt_tracker.clear();
         self.stats.in_flight = 0;
+        self.stats.rtt_latest_us = None;
+        self.stats.rtt_p95_us = None;
+        self.last_ack_us = 0;
         self.fps_pacer.reset();
     }
 
@@ -814,6 +880,10 @@ impl ScreenSender {
                     // receiver treats an unsolicited Stop reply as a refusal.
                     return Ok(Some(ControlMsg::Stop));
                 }
+                if self.state != ScreenState::Streaming {
+                    self.reset_in_flight();
+                    self.last_ack_us = now_us;
+                }
                 self.state = ScreenState::Streaming;
                 Ok(None)
             }
@@ -825,6 +895,8 @@ impl ScreenSender {
                 self.pending.clear();
                 self.in_flight_records.clear();
                 self.stats.in_flight = 0;
+                self.stats.rtt_latest_us = None;
+                self.last_ack_us = 0;
                 self.fps_pacer.reset();
                 self.privacy_enabled = false;
                 self.privacy_lock_input = false;
@@ -838,6 +910,9 @@ impl ScreenSender {
                     self.stats.last_acked_seq = seq;
                 }
                 self.stats.acked = self.stats.acked.saturating_add(1);
+                if now_us > 0 {
+                    self.last_ack_us = now_us;
+                }
 
                 // Drain acknowledged frames up to `seq` and calculate RTT if timestamps exist
                 let mut matched_rtt = None;
@@ -1128,6 +1203,9 @@ impl ScreenSender {
     pub fn push_with_time(&mut self, frame: ScreenFrame, now_us: u64) -> Option<u64> {
         if self.state != ScreenState::Streaming {
             return None;
+        }
+        if now_us > 0 {
+            let _ = self.reap_stale_in_flight(now_us);
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
@@ -1603,6 +1681,9 @@ impl ScreenSender {
         self.in_flight_records.clear();
         self.rtt_tracker.clear();
         self.stats.in_flight = 0;
+        self.stats.rtt_latest_us = None;
+        self.stats.rtt_p95_us = None;
+        self.last_ack_us = 0;
         self.fps_pacer.reset();
         self.cursor_controller.reset();
         self.squelch_controller = ScreenSquelchController::new(self.squelch_controller.mode());

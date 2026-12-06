@@ -44,9 +44,9 @@ fn parse_frame(buf: &[u8]) -> Option<(Frame, usize)> {
     let w = u32::from_be_bytes(buf[0..4].try_into().unwrap());
     let h = u32::from_be_bytes(buf[4..8].try_into().unwrap());
     let len = u32::from_be_bytes(buf[8..12].try_into().unwrap()) as usize;
-    // 8 MiB is the whole-frame budget on the wire (§9.7); anything larger is
-    // a corrupt stream, not a bigger screen.
-    let budget = 8 * 1024 * 1024;
+    // Up to 64 MiB uncompressed BGRA (supports 2560x1600, 4K, 5K); anything
+    // larger is a corrupt stream, not a bigger screen.
+    let budget = tetherly_core::screen::SCREEN_DECODED_BYTES_MAX;
     let expected_len = (w as usize)
         .checked_mul(h as usize)
         .and_then(|px| px.checked_mul(4));
@@ -93,7 +93,8 @@ mod viewer {
     /// Reader thread: stdin → frames → channel. `done` flips on EOF or a
     /// malformed stream; either way the main loop winds down.
     fn reader(tx: SyncSender<Frame>, done: &'static AtomicBool) {
-        let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024 * 1024 + 12);
+        let max_buf = tetherly_core::screen::SCREEN_DECODED_BYTES_MAX + 12;
+        let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024 * 1024 + 12);
         let mut chunk = [0u8; 64 * 1024];
         let mut stdin = std::io::stdin().lock();
         loop {
@@ -108,7 +109,7 @@ mod viewer {
                             return;
                         }
                     }
-                    if buf.len() > 8 * 1024 * 1024 + 12 {
+                    if buf.len() > max_buf {
                         // No complete frame inside the budget: corrupt stream.
                         break;
                     }
@@ -281,9 +282,9 @@ mod tests {
         // zero dims
         let zero = wire(0, 4, &[0u8; 4]);
         assert!(parse_frame(&zero).is_none());
-        // over the 8 MiB budget
-        let huge = wire(4096, 4096, &[0u8; 4]);
-        // (w*h*4 fits u32 here exactly; body_len 4 ≠ expected → rejected)
+        // over the 64 MiB decoded budget
+        let huge = wire(5000, 5000, &[0u8; 4]);
+        // (w*h*4 > 64 MiB; body_len 4 ≠ expected → rejected)
         assert!(parse_frame(&huge).is_none());
     }
 }

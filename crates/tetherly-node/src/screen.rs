@@ -413,11 +413,89 @@ impl H264Codec {
             state.built_min_qp = state.min_qp;
             state.built_max_qp = state.max_qp;
         }
-        state
-            .encoder
-            .encode(yuv)
-            .map(|stream| stream.to_vec())
-            .map_err(|e| CoreError::ScreenCodec(format!("openh264 encode: {e}")))
+        match state.encoder.encode(yuv) {
+            Ok(stream) => Ok(stream.to_vec()),
+            Err(e) => Err(CoreError::ScreenCodec(format!("openh264 encode: {e}"))),
+        }
+    }
+
+    /// Decode one H.264 Annex-B access unit into tightly packed BGRA8 pixels.
+    ///
+    /// Returns `Ok(None)` when the decoder is buffering initial SPS/PPS or
+    /// reference frames without emitting a picture yet. On genuine decode
+    /// errors the decoder context is reset so a corrupt/missing-reference
+    /// packet cannot poison subsequent IDR recovery.
+    pub fn decompress_frame_opt(
+        &self,
+        body: &[u8],
+        w: u16,
+        h: u16,
+        expected_len: usize,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        let mut guard = self.dec.lock().expect("h264 dec");
+        if guard.is_none() {
+            let decoder = openh264::decoder::Decoder::new()
+                .map_err(|e| CoreError::ScreenCodec(format!("openh264 decoder: {e}")))?;
+            *guard = Some(decoder);
+        }
+        let decoder = guard.as_mut().expect("decoder just inserted");
+        let decoded = match decoder.decode(body) {
+            Ok(Some(yuv)) => yuv,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                *guard = None;
+                return Err(CoreError::ScreenCodec(format!("openh264 decode: {e}")));
+            }
+        };
+        let (dw, dh) = {
+            use openh264::formats::YUVSource as _;
+            decoded.dimensions()
+        };
+        let ew = w as usize + (w as usize & 1);
+        let eh = h as usize + (h as usize & 1);
+        if (dw, dh) == (w as usize, h as usize) {
+            if expected_len != dw * dh * 4 {
+                *guard = None;
+                return Err(CoreError::ScreenCodec(format!(
+                    "expected_len {expected_len} != {}",
+                    dw * dh * 4
+                )));
+            }
+            // `write_rgba8` fills w*h*4 RGBA; swizzle to the BGRA every sink takes.
+            let mut out = vec![0u8; expected_len];
+            decoded.write_rgba8(&mut out);
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Ok(Some(out))
+        } else if (dw, dh) == (ew, eh) {
+            let need = w as usize * h as usize * 4;
+            if expected_len != need {
+                *guard = None;
+                return Err(CoreError::ScreenCodec(format!(
+                    "expected_len {expected_len} != {need}"
+                )));
+            }
+            let mut tmp = vec![0u8; dw * dh * 4];
+            decoded.write_rgba8(&mut tmp);
+            let mut out = vec![0u8; expected_len];
+            let row_bytes = w as usize * 4;
+            let src_stride = dw * 4;
+            for r in 0..h as usize {
+                let s_off = r * src_stride;
+                let d_off = r * row_bytes;
+                out[d_off..d_off + row_bytes].copy_from_slice(&tmp[s_off..s_off + row_bytes]);
+                for px in out[d_off..d_off + row_bytes].chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
+            Ok(Some(out))
+        } else {
+            *guard = None;
+            Err(CoreError::ScreenCodec(format!(
+                "h264 frame is {dw}x{dh}, header claims {w}x{h}"
+            )))
+        }
     }
 }
 
@@ -524,7 +602,11 @@ impl ScreenCodecPort for H264Codec {
         let (min_qp, max_qp) = self.qp_range();
         state.min_qp = min_qp;
         state.max_qp = max_qp;
-        Self::encode_with(state, &yuv, need_idr)
+        let res = Self::encode_with(state, &yuv, need_idr);
+        if res.is_err() {
+            *guard = None;
+        }
+        res
     }
 
     fn decompress_frame(
@@ -534,62 +616,11 @@ impl ScreenCodecPort for H264Codec {
         h: u16,
         expected_len: usize,
     ) -> Result<Vec<u8>, CoreError> {
-        let mut guard = self.dec.lock().expect("h264 dec");
-        if guard.is_none() {
-            let decoder = openh264::decoder::Decoder::new()
-                .map_err(|e| CoreError::ScreenCodec(format!("openh264 decoder: {e}")))?;
-            *guard = Some(decoder);
-        }
-        let decoder = guard.as_mut().expect("decoder just inserted");
-        let decoded = decoder
-            .decode(body)
-            .map_err(|e| CoreError::ScreenCodec(format!("openh264 decode: {e}")))?
-            .ok_or_else(|| CoreError::ScreenCodec("openh264 decoder buffered a frame".into()))?;
-        let (dw, dh) = {
-            use openh264::formats::YUVSource as _;
-            decoded.dimensions()
-        };
-        let ew = w as usize + (w as usize & 1);
-        let eh = h as usize + (h as usize & 1);
-        if (dw, dh) == (w as usize, h as usize) {
-            if expected_len != dw * dh * 4 {
-                return Err(CoreError::ScreenCodec(format!(
-                    "expected_len {expected_len} != {}",
-                    dw * dh * 4
-                )));
-            }
-            // `write_rgba8` fills w*h*4 RGBA; swizzle to the BGRA every sink takes.
-            let mut out = vec![0u8; expected_len];
-            decoded.write_rgba8(&mut out);
-            for px in out.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
-            Ok(out)
-        } else if (dw, dh) == (ew, eh) {
-            let need = w as usize * h as usize * 4;
-            if expected_len != need {
-                return Err(CoreError::ScreenCodec(format!(
-                    "expected_len {expected_len} != {need}"
-                )));
-            }
-            let mut tmp = vec![0u8; dw * dh * 4];
-            decoded.write_rgba8(&mut tmp);
-            let mut out = vec![0u8; expected_len];
-            let row_bytes = w as usize * 4;
-            let src_stride = dw * 4;
-            for r in 0..h as usize {
-                let s_off = r * src_stride;
-                let d_off = r * row_bytes;
-                out[d_off..d_off + row_bytes].copy_from_slice(&tmp[s_off..s_off + row_bytes]);
-                for px in out[d_off..d_off + row_bytes].chunks_exact_mut(4) {
-                    px.swap(0, 2);
-                }
-            }
-            Ok(out)
-        } else {
-            Err(CoreError::ScreenCodec(format!(
-                "h264 frame is {dw}x{dh}, header claims {w}x{h}"
-            )))
+        match self.decompress_frame_opt(body, w, h, expected_len)? {
+            Some(bgra) => Ok(bgra),
+            // Empty Vec signals "decoder buffered frame (Ok(None)), no output yet"
+            // across the non-optional ScreenCodec trait boundary (expected_len > 0).
+            None => Ok(Vec::new()),
         }
     }
 }
@@ -1211,61 +1242,422 @@ pub(crate) fn composite_bgra_cursor(
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DxgiPixelFormat {
+    Bgra8,
+    Bgrx8,
+    Rgba8,
+    R10G10B10A2,
+    R16G16B16A16Float,
+}
+
+#[cfg(any(windows, test))]
+impl DxgiPixelFormat {
+    pub(crate) fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::R16G16B16A16Float => 8,
+            _ => 4,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DxgiRotation {
+    Identity,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = (bits >> 10) & 0x1F;
+    let frac = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal: normalize mantissa
+        let mut e = -14i32;
+        let mut m = frac;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f32_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f32_exp | (m << 13));
+    }
+    if exp == 31 {
+        let f32_exp = 0xFFu32 << 23;
+        return f32::from_bits(sign | f32_exp | (frac << 13));
+    }
+    let f32_exp = ((exp as u32) + (127 - 15)) << 23;
+    f32::from_bits(sign | f32_exp | (frac << 13))
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn dxgi_linear_to_srgb_u8(v: f32) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    let clamped = v.min(1.0);
+    let srgb = if clamped <= 0.0031308 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Convert raw DXGI staging surface bytes (with arbitrary `pitch` and pixel
+/// format) into tightly packed BGRA8 bytes (`w * h * 4`).
+#[cfg(any(windows, test))]
+pub(crate) fn convert_dxgi_rows_to_bgra(
+    src: &[u8],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    fmt: DxgiPixelFormat,
+) -> Result<Vec<u8>, CoreError> {
+    let src_bpp = fmt.bytes_per_pixel();
+    let src_row_bytes = w
+        .checked_mul(src_bpp)
+        .ok_or_else(|| CoreError::ScreenRefused("dxgi row overflow".into()))?;
+    if w == 0 || h == 0 || pitch < src_row_bytes {
+        return Err(CoreError::ScreenRefused(format!(
+            "invalid dxgi surface geometry {w}x{h} pitch={pitch}"
+        )));
+    }
+    let needed = pitch
+        .checked_mul(h - 1)
+        .and_then(|v| v.checked_add(src_row_bytes))
+        .ok_or_else(|| CoreError::ScreenRefused("dxgi surface size overflow".into()))?;
+    if src.len() < needed {
+        return Err(CoreError::ScreenRefused(format!(
+            "dxgi surface buffer too short: {} < {needed}",
+            src.len()
+        )));
+    }
+    let dst_row_bytes = w * 4;
+    let mut dst = vec![0u8; dst_row_bytes * h];
+    match fmt {
+        DxgiPixelFormat::Bgra8 => {
+            for row in 0..h {
+                let s = row * pitch;
+                let d = row * dst_row_bytes;
+                dst[d..d + dst_row_bytes].copy_from_slice(&src[s..s + dst_row_bytes]);
+            }
+        }
+        DxgiPixelFormat::Bgrx8 => {
+            for row in 0..h {
+                let s = row * pitch;
+                let d = row * dst_row_bytes;
+                dst[d..d + dst_row_bytes].copy_from_slice(&src[s..s + dst_row_bytes]);
+                for px in dst[d..d + dst_row_bytes].chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+        DxgiPixelFormat::Rgba8 => {
+            for row in 0..h {
+                let s = row * pitch;
+                let d = row * dst_row_bytes;
+                for (src_px, dst_px) in src[s..s + src_row_bytes]
+                    .chunks_exact(4)
+                    .zip(dst[d..d + dst_row_bytes].chunks_exact_mut(4))
+                {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = src_px[3];
+                }
+            }
+        }
+        DxgiPixelFormat::R10G10B10A2 => {
+            for row in 0..h {
+                let s = row * pitch;
+                let d = row * dst_row_bytes;
+                for (src_px, dst_px) in src[s..s + src_row_bytes]
+                    .chunks_exact(4)
+                    .zip(dst[d..d + dst_row_bytes].chunks_exact_mut(4))
+                {
+                    let packed = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
+                    let r = ((packed & 0x3FF) >> 2) as u8;
+                    let g = (((packed >> 10) & 0x3FF) >> 2) as u8;
+                    let b = (((packed >> 20) & 0x3FF) >> 2) as u8;
+                    dst_px[0] = b;
+                    dst_px[1] = g;
+                    dst_px[2] = r;
+                    dst_px[3] = 255;
+                }
+            }
+        }
+        DxgiPixelFormat::R16G16B16A16Float => {
+            for row in 0..h {
+                let s = row * pitch;
+                let d = row * dst_row_bytes;
+                for (src_px, dst_px) in src[s..s + src_row_bytes]
+                    .chunks_exact(8)
+                    .zip(dst[d..d + dst_row_bytes].chunks_exact_mut(4))
+                {
+                    let r = f16_to_f32(u16::from_le_bytes([src_px[0], src_px[1]]));
+                    let g = f16_to_f32(u16::from_le_bytes([src_px[2], src_px[3]]));
+                    let b = f16_to_f32(u16::from_le_bytes([src_px[4], src_px[5]]));
+                    dst_px[0] = dxgi_linear_to_srgb_u8(b);
+                    dst_px[1] = dxgi_linear_to_srgb_u8(g);
+                    dst_px[2] = dxgi_linear_to_srgb_u8(r);
+                    dst_px[3] = 255;
+                }
+            }
+        }
+    }
+    Ok(dst)
+}
+
+/// Rotate tightly packed BGRA8 pixels from DXGI scanout coordinates into
+/// upright desktop coordinates.
+#[cfg(any(windows, test))]
+pub(crate) fn rotate_bgra(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    rot: DxgiRotation,
+) -> (usize, usize, Vec<u8>) {
+    match rot {
+        DxgiRotation::Identity => (w, h, src.to_vec()),
+        DxgiRotation::Rotate90 => {
+            let (dw, dh) = (h, w);
+            let mut out = vec![0u8; dw * dh * 4];
+            for dy in 0..dh {
+                for dx in 0..dw {
+                    let sx = dy;
+                    let sy = h - 1 - dx;
+                    let s_off = (sy * w + sx) * 4;
+                    let d_off = (dy * dw + dx) * 4;
+                    out[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+                }
+            }
+            (dw, dh, out)
+        }
+        DxgiRotation::Rotate180 => {
+            let (dw, dh) = (w, h);
+            let mut out = vec![0u8; dw * dh * 4];
+            for dy in 0..dh {
+                for dx in 0..dw {
+                    let sx = w - 1 - dx;
+                    let sy = h - 1 - dy;
+                    let s_off = (sy * w + sx) * 4;
+                    let d_off = (dy * dw + dx) * 4;
+                    out[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+                }
+            }
+            (dw, dh, out)
+        }
+        DxgiRotation::Rotate270 => {
+            let (dw, dh) = (h, w);
+            let mut out = vec![0u8; dw * dh * 4];
+            for dy in 0..dh {
+                for dx in 0..dw {
+                    let sx = w - 1 - dy;
+                    let sy = dx;
+                    let s_off = (sy * w + sx) * 4;
+                    let d_off = (dy * dw + dx) * 4;
+                    out[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+                }
+            }
+            (dw, dh, out)
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn is_all_zero_bytes(buf: &[u8]) -> bool {
+    let (prefix, aligned, suffix) = unsafe { buf.align_to::<u64>() };
+    prefix.iter().all(|&b| b == 0)
+        && aligned.iter().all(|&w| w == 0)
+        && suffix.iter().all(|&b| b == 0)
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn count_nonzero_pixels(bgra: &[u8]) -> usize {
+    bgra.chunks_exact(4)
+        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+        .count()
+}
+
 // ---------------------------------------------------------------------------
-// DxgiSource — real DXGI Desktop Duplication (Windows-only)
+// DxgiSource — real DXGI Desktop Duplication + GDI fallback (Windows-only)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 mod dxgi {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use super::{
+        convert_dxgi_rows_to_bgra, count_nonzero_pixels, is_all_zero_bytes, rotate_bgra,
+        DxgiPixelFormat, DxgiRotation,
+    };
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::{Mutex, OnceLock};
+    use tetherly_core::screen::ScreenDisplayInfo;
     use tetherly_core::{CoreError, PixelFormat, ScreenFrame, ScreenRect, ScreenSource};
     use windows::core::{Interface, PCWSTR};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{E_ACCESSDENIED, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
-        ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE180,
+        DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90, DXGI_SAMPLE_DESC,
+    };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIAdapter1, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST,
-        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+        IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-        GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, RGBQUAD, SRCCOPY,
+        GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
+        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, RGBQUAD, ROP_CODE, SRCCOPY,
     };
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-        PostMessageW, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, CS_HREDRAW,
-        CS_VREDRAW, CW_USEDEFAULT, MSG, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-        WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
-        WNDCLASS_STYLES, WS_OVERLAPPEDWINDOW,
+        AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, DrawIconEx,
+        GetCursorInfo, GetMessageW, GetSystemMetrics, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, CURSORINFO,
+        CURSOR_SHOWING, CW_USEDEFAULT, DI_NORMAL, MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+        SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOZORDER,
+        SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
+        WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WNDCLASS_STYLES, WS_OVERLAPPEDWINDOW,
     };
 
-    // -- DXGI capture -----------------------------------------------------------
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenInputDesktop(
+            dw_flags: u32,
+            f_inherit: i32,
+            dw_desired_access: u32,
+        ) -> *mut core::ffi::c_void;
+        fn SetThreadDesktop(h_desktop: *mut core::ffi::c_void) -> i32;
+        fn CloseDesktop(h_desktop: *mut core::ffi::c_void) -> i32;
+    }
 
-    fn init_device() -> Result<(ID3D11Device, ID3D11DeviceContext), CoreError> {
-        let mut dev = None;
-        let mut ctx = None;
-        unsafe {
-            windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
-                None,
-                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(), // software HMODULE
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None, // feature levels
-                D3D11_SDK_VERSION,
-                Some(&mut dev),
-                None,
-                Some(&mut ctx),
-            )
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
+    const DESKTOP_ENUMERATE: u32 = 0x0040;
+    const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+
+    struct OwnedDesktop(*mut core::ffi::c_void);
+
+    impl Drop for OwnedDesktop {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseDesktop(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
         }
-        .map_err(|e| CoreError::ScreenRefused(format!("D3D11CreateDevice: {e}")))?;
-        Ok((dev.unwrap(), ctx.unwrap()))
+    }
+
+    thread_local! {
+        static THREAD_COM_INIT: Cell<bool> = const { Cell::new(false) };
+        static THREAD_DESKTOP: RefCell<Option<OwnedDesktop>> = const { RefCell::new(None) };
+    }
+
+    fn ensure_com() {
+        THREAD_COM_INIT.with(|init| {
+            if !init.get() {
+                unsafe {
+                    let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    // S_OK, S_FALSE, or RPC_E_CHANGED_MODE (0x80010106) all mean
+                    // COM is initialized on this thread.
+                    if hr.is_ok() || hr.0 as u32 == 0x8001_0106 {
+                        init.set(true);
+                    }
+                }
+            }
+        });
+    }
+
+    fn attach_input_desktop(force: bool) {
+        if !force && THREAD_DESKTOP.with(|slot| slot.borrow().is_some()) {
+            return;
+        }
+        unsafe {
+            let desk = OpenInputDesktop(
+                0,
+                0,
+                DESKTOP_READOBJECTS
+                    | DESKTOP_WRITEOBJECTS
+                    | DESKTOP_ENUMERATE
+                    | DESKTOP_SWITCHDESKTOP,
+            );
+            if desk.is_null() {
+                return;
+            }
+            if SetThreadDesktop(desk) != 0 {
+                THREAD_DESKTOP.with(|slot| {
+                    *slot.borrow_mut() = Some(OwnedDesktop(desk));
+                });
+            } else {
+                let _ = CloseDesktop(desk);
+            }
+        }
+    }
+
+    fn map_dxgi_format(fmt: DXGI_FORMAT) -> Option<DxgiPixelFormat> {
+        if fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
+            Some(DxgiPixelFormat::Bgra8)
+        } else if fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB {
+            Some(DxgiPixelFormat::Bgrx8)
+        } else if fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB {
+            Some(DxgiPixelFormat::Rgba8)
+        } else if fmt == DXGI_FORMAT_R10G10B10A2_UNORM {
+            Some(DxgiPixelFormat::R10G10B10A2)
+        } else if fmt == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            Some(DxgiPixelFormat::R16G16B16A16Float)
+        } else {
+            None
+        }
+    }
+
+    fn map_dxgi_rotation(rot: DXGI_MODE_ROTATION) -> DxgiRotation {
+        if rot == DXGI_MODE_ROTATION_ROTATE90 {
+            DxgiRotation::Rotate90
+        } else if rot == DXGI_MODE_ROTATION_ROTATE180 {
+            DxgiRotation::Rotate180
+        } else if rot == DXGI_MODE_ROTATION_ROTATE270 {
+            DxgiRotation::Rotate270
+        } else {
+            DxgiRotation::Identity
+        }
+    }
+
+    #[derive(Clone)]
+    struct OutputCandidate {
+        adapter: IDXGIAdapter1,
+        output: IDXGIOutput1,
+        display_id: u8,
+        adapter_idx: u32,
+        output_idx: u32,
+        is_primary: bool,
+        rect: RECT,
+        rotation: DxgiRotation,
+        name: String,
     }
 
     struct DxgiState {
@@ -1274,87 +1666,454 @@ mod dxgi {
         dup: IDXGIOutputDuplication,
         width: u32,
         height: u32,
-        staging: Option<(u32, u32, ID3D11Texture2D)>,
+        desktop_w: u32,
+        desktop_h: u32,
+        rotation: DxgiRotation,
+        staging: Option<(u32, u32, DXGI_FORMAT, ID3D11Texture2D)>,
         last_desktop: Vec<u8>,
         pointer_shape: Vec<u8>,
         pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
         pointer_x: i32,
         pointer_y: i32,
         pointer_visible: bool,
+        wait_timeouts_before_first: u32,
     }
 
-    /// D3D11/DXGI objects are COM objects tied to the creating thread; they are
-    /// not `Send` by default. The pump task is the single caller, so we move the
-    /// guard between threads on the same task — the underlying COM state stays
-    /// on whichever OS thread the pump runs on at the time. This is the
-    /// well-known single-threaded D3D11 pattern.
-    unsafe impl Send for DxgiState {}
-    unsafe impl Sync for DxgiState {}
+    struct GdiState {
+        w: u32,
+        h: u32,
+        left: i32,
+        top: i32,
+        mem_dc: HDC,
+        dib: HBITMAP,
+        prev_obj: HGDIOBJ,
+        bits: *mut u8,
+        last_desktop: Vec<u8>,
+    }
 
-    static COM_INIT: AtomicBool = AtomicBool::new(false);
-    static FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
-    static DXGI_STATE: OnceLock<Mutex<Result<DxgiState, CoreError>>> = OnceLock::new();
-
-    fn ensure_com() {
-        if !COM_INIT.swap(true, Ordering::SeqCst) {
+    impl Drop for GdiState {
+        fn drop(&mut self) {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                if !self.prev_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.prev_obj);
+                }
+                let _ = DeleteObject(self.dib.into());
+                let _ = DeleteDC(self.mem_dc);
             }
         }
     }
 
-    /// Lock the DXGI state, lazily creating it on first grab. The returned
-    /// guard borrows from the static, so each grab serializes on one thread at
-    /// a time (D3D11 immediate context is not thread-safe by design).
-    fn state() -> Result<std::sync::MutexGuard<'static, Result<DxgiState, CoreError>>, CoreError> {
-        let slot = DXGI_STATE.get_or_init(|| Mutex::new(try_init()));
-        let mut guard = slot
-            .lock()
-            .map_err(|e| CoreError::ScreenRefused(format!("mutex poisoned: {e}")))?;
-        if guard.is_err() {
-            // A prior init failed (no output at boot under a headless/remote
-            // session, a mode change mid-duplication). Re-attempt rather than
-            // caching the failure for the process life, or capture stays dead
-            // until restart. Grabs are paced by the pump's backoff, so this
-            // cannot spin.
-            *guard = try_init();
-        }
-        Ok(guard)
+    enum CaptureBackend {
+        Dxgi(DxgiState),
+        Gdi(GdiState),
     }
 
-    fn try_init() -> Result<DxgiState, CoreError> {
-        ensure_com();
-        let (dev, ctx) = init_device()?;
-        let dxgi_dev: IDXGIDevice = dev
-            .cast::<IDXGIDevice>()
-            .map_err(|e| CoreError::ScreenRefused(format!("cast IDXGIDevice: {e}")))?;
-        let adapter: IDXGIAdapter1 = unsafe { dxgi_dev.GetAdapter() }
-            .map_err(|e| CoreError::ScreenRefused(format!("GetAdapter: {e}")))?
-            .cast::<IDXGIAdapter1>()
-            .map_err(|e| CoreError::ScreenRefused(format!("cast IDXGIAdapter1: {e}")))?;
-        let output: IDXGIOutput1 = unsafe { adapter.EnumOutputs(0) }
-            .map_err(|e| CoreError::ScreenRefused(format!("EnumOutputs: {e}")))?
-            .cast::<IDXGIOutput1>()
-            .map_err(|e| CoreError::ScreenRefused(format!("cast IDXGIOutput1: {e}")))?;
-        let dup = unsafe { output.DuplicateOutput(&dev) }
-            .map_err(|e| CoreError::ScreenRefused(format!("DuplicateOutput: {e}")))?;
-        let desc = unsafe { dup.GetDesc() };
-        let w = desc.ModeDesc.Width;
-        let h = desc.ModeDesc.Height;
-        Ok(DxgiState {
-            dev,
-            ctx,
-            dup,
-            width: w,
-            height: h,
-            staging: None,
-            last_desktop: Vec::new(),
-            pointer_shape: Vec::new(),
-            pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO::default(),
-            pointer_x: 0,
-            pointer_y: 0,
-            pointer_visible: false,
-        })
+    struct CaptureManager {
+        backend: Option<CaptureBackend>,
+        use_gdi: bool,
+        dxgi_consecutive_errors: u32,
+        dxgi_zero_frames: u32,
+        first_frame_logged: bool,
+        preferred_rect: Option<RECT>,
+        displays: Vec<ScreenDisplayInfo>,
+    }
+
+    impl CaptureManager {
+        fn new() -> Self {
+            Self {
+                backend: None,
+                use_gdi: false,
+                dxgi_consecutive_errors: 0,
+                dxgi_zero_frames: 0,
+                first_frame_logged: false,
+                preferred_rect: None,
+                displays: Vec::new(),
+            }
+        }
+    }
+
+    /// D3D11/DXGI/GDI objects are COM/GDI handles accessed only under `CAPTURE_MANAGER`
+    /// mutex serialization by the capture pump.
+    unsafe impl Send for DxgiState {}
+    unsafe impl Sync for DxgiState {}
+    unsafe impl Send for GdiState {}
+    unsafe impl Sync for GdiState {}
+
+    static FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
+    static ACTIVE_DISPLAY_ID: AtomicU8 = AtomicU8::new(0);
+    static CAPTURE_MANAGER: OnceLock<Mutex<CaptureManager>> = OnceLock::new();
+
+    fn manager_lock() -> Result<std::sync::MutexGuard<'static, CaptureManager>, CoreError> {
+        let cell = CAPTURE_MANAGER.get_or_init(|| Mutex::new(CaptureManager::new()));
+        cell.lock()
+            .map_err(|e| CoreError::ScreenRefused(format!("capture mutex poisoned: {e}")))
+    }
+
+    fn enumerate_outputs() -> Result<(Vec<OutputCandidate>, Vec<ScreenDisplayInfo>), CoreError> {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+            .map_err(|e| CoreError::ScreenRefused(format!("CreateDXGIFactory1: {e}")))?;
+
+        let mut candidates = Vec::new();
+        let mut display_infos = Vec::new();
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+            let mut output_idx = 0u32;
+            while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+                if let Ok(desc) = unsafe { output.GetDesc() } {
+                    let attached = desc.AttachedToDesktop.as_bool();
+                    let rect = desc.DesktopCoordinates;
+                    let w = rect.right - rect.left;
+                    let h = rect.bottom - rect.top;
+                    if attached && w > 0 && h > 0 && w <= u16::MAX as i32 && h <= u16::MAX as i32 {
+                        if let Ok(output1) = output.cast::<IDXGIOutput1>() {
+                            let end = desc
+                                .DeviceName
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(desc.DeviceName.len());
+                            let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                            let is_primary = rect.left == 0 && rect.top == 0;
+                            let id = display_infos.len().min(255) as u8;
+                            display_infos.push(ScreenDisplayInfo {
+                                display_id: id,
+                                title: if name.is_empty() {
+                                    format!("Display {}", id + 1)
+                                } else {
+                                    name.clone()
+                                },
+                                width: w as u32,
+                                height: h as u32,
+                                scale_factor_pct: 100,
+                                is_primary,
+                                is_virtual: false,
+                            });
+                            candidates.push(OutputCandidate {
+                                adapter: adapter.clone(),
+                                output: output1,
+                                display_id: id,
+                                adapter_idx,
+                                output_idx,
+                                is_primary,
+                                rect,
+                                rotation: map_dxgi_rotation(desc.Rotation),
+                                name,
+                            });
+                        }
+                    }
+                }
+                output_idx += 1;
+            }
+            adapter_idx += 1;
+        }
+        Ok((candidates, display_infos))
+    }
+
+    fn try_init_dxgi(
+        requested_display: u8,
+        mgr: &mut CaptureManager,
+    ) -> Result<DxgiState, CoreError> {
+        let (candidates, infos) = enumerate_outputs()?;
+        if !infos.is_empty() {
+            mgr.displays = infos;
+        }
+        if candidates.is_empty() {
+            return Err(CoreError::ScreenRefused(
+                "no attached DXGI output with non-zero desktop bounds".into(),
+            ));
+        }
+
+        // Order candidates: exact requested display_id first, then primary monitor, then others.
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by_key(|&i| {
+            let c = &candidates[i];
+            (c.display_id != requested_display, !c.is_primary, i)
+        });
+        mgr.preferred_rect = Some(candidates[order[0]].rect);
+
+        let mut last_err = CoreError::ScreenRefused("no DXGI candidate initialized".into());
+        for idx in order {
+            let cand = &candidates[idx];
+            let adapter_base: IDXGIAdapter = match cand.adapter.cast::<IDXGIAdapter>() {
+                Ok(a) => a,
+                Err(e) => {
+                    last_err = CoreError::ScreenRefused(format!("cast IDXGIAdapter: {e}"));
+                    continue;
+                }
+            };
+            let mut dev = None;
+            let mut ctx = None;
+            if let Err(e) = unsafe {
+                D3D11CreateDevice(
+                    Some(&adapter_base),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+            } {
+                last_err = CoreError::ScreenRefused(format!(
+                    "D3D11CreateDevice adapter {}: {e}",
+                    cand.adapter_idx
+                ));
+                continue;
+            }
+            let dev = dev.unwrap();
+            let ctx = ctx.unwrap();
+            match unsafe { cand.output.DuplicateOutput(&dev) } {
+                Ok(dup) => {
+                    let dup_desc = unsafe { dup.GetDesc() };
+                    let desktop_w = (cand.rect.right - cand.rect.left) as u32;
+                    let desktop_h = (cand.rect.bottom - cand.rect.top) as u32;
+                    let rot = match map_dxgi_rotation(dup_desc.Rotation) {
+                        DxgiRotation::Identity => cand.rotation,
+                        other => other,
+                    };
+                    mgr.preferred_rect = Some(cand.rect);
+                    tracing::info!(
+                        backend = "dxgi",
+                        adapter_idx = cand.adapter_idx,
+                        output_idx = cand.output_idx,
+                        output_name = %cand.name,
+                        w = desktop_w,
+                        h = desktop_h,
+                        mode_w = dup_desc.ModeDesc.Width,
+                        mode_h = dup_desc.ModeDesc.Height,
+                        rotation = ?rot,
+                        "windows screen capture initialized"
+                    );
+                    return Ok(DxgiState {
+                        dev,
+                        ctx,
+                        dup,
+                        width: desktop_w,
+                        height: desktop_h,
+                        desktop_w,
+                        desktop_h,
+                        rotation: rot,
+                        staging: None,
+                        last_desktop: Vec::new(),
+                        pointer_shape: Vec::new(),
+                        pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO::default(),
+                        pointer_x: 0,
+                        pointer_y: 0,
+                        pointer_visible: false,
+                        wait_timeouts_before_first: 0,
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        adapter_idx = cand.adapter_idx,
+                        output_idx = cand.output_idx,
+                        output_name = %cand.name,
+                        %e,
+                        "DXGI DuplicateOutput failed on output candidate; trying next"
+                    );
+                    last_err = CoreError::ScreenRefused(format!("DuplicateOutput: {e}"));
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn resolve_gdi_rect(preferred: Option<RECT>) -> Result<(i32, i32, u32, u32), CoreError> {
+        if let Some(r) = preferred {
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w > 0 && h > 0 && w <= u16::MAX as i32 && h <= u16::MAX as i32 {
+                return Ok((r.left, r.top, w as u32, h as u32));
+            }
+        }
+        let pw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let ph = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        if pw > 0 && ph > 0 && pw <= u16::MAX as i32 && ph <= u16::MAX as i32 {
+            return Ok((0, 0, pw as u32, ph as u32));
+        }
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if vw > 0 && vh > 0 && vw <= u16::MAX as i32 && vh <= u16::MAX as i32 {
+            return Ok((vx, vy, vw as u32, vh as u32));
+        }
+        Err(CoreError::ScreenRefused(
+            "GDI screen capture found no active monitor bounds".into(),
+        ))
+    }
+
+    fn grab_gdi(mgr: &mut CaptureManager) -> Result<Option<ScreenFrame>, CoreError> {
+        attach_input_desktop(false);
+        let (left, top, w, h) = resolve_gdi_rect(mgr.preferred_rect)?;
+
+        let needs_reinit = match &mgr.backend {
+            Some(CaptureBackend::Gdi(gs)) => {
+                gs.w != w || gs.h != h || gs.left != left || gs.top != top
+            }
+            _ => true,
+        };
+        if needs_reinit {
+            mgr.backend = None;
+            let screen_dc = unsafe { GetDC(None) };
+            if screen_dc.is_invalid() {
+                return Err(CoreError::ScreenRefused("GDI GetDC(NULL) failed".into()));
+            }
+            let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+            if mem_dc.is_invalid() {
+                unsafe { ReleaseDC(None, screen_dc) };
+                return Err(CoreError::ScreenRefused(
+                    "GDI CreateCompatibleDC failed".into(),
+                ));
+            }
+            let bih = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: w.saturating_mul(h).saturating_mul(4),
+                ..Default::default()
+            };
+            let bi = BITMAPINFO {
+                bmiHeader: bih,
+                bmiColors: [RGBQUAD::default(); 1],
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let dib = match unsafe {
+                CreateDIBSection(Some(mem_dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0)
+            } {
+                Ok(d) => d,
+                Err(e) => {
+                    unsafe {
+                        let _ = DeleteDC(mem_dc);
+                        let _ = ReleaseDC(None, screen_dc);
+                    }
+                    return Err(CoreError::ScreenRefused(format!(
+                        "GDI CreateDIBSection: {e}"
+                    )));
+                }
+            };
+            let prev_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(dib.0)) };
+            if prev_obj.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(dib.into());
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                }
+                return Err(CoreError::ScreenRefused("GDI SelectObject failed".into()));
+            }
+            unsafe { ReleaseDC(None, screen_dc) };
+            tracing::info!(
+                backend = "gdi",
+                left,
+                top,
+                w,
+                h,
+                "windows GDI BitBlt capturer initialized"
+            );
+            mgr.backend = Some(CaptureBackend::Gdi(GdiState {
+                w,
+                h,
+                left,
+                top,
+                mem_dc,
+                dib,
+                prev_obj,
+                bits: bits as *mut u8,
+                last_desktop: Vec::new(),
+            }));
+        }
+
+        let Some(CaptureBackend::Gdi(ref mut gs)) = mgr.backend else {
+            return Err(CoreError::ScreenRefused("missing GDI capture state".into()));
+        };
+        if gs.bits.is_null() {
+            return Err(CoreError::ScreenRefused(
+                "GDI DIB bits pointer is null".into(),
+            ));
+        }
+
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return Err(CoreError::ScreenRefused("GDI GetDC(NULL) failed".into()));
+        }
+        let blt_res = unsafe {
+            BitBlt(
+                gs.mem_dc,
+                0,
+                0,
+                gs.w as i32,
+                gs.h as i32,
+                Some(screen_dc),
+                gs.left,
+                gs.top,
+                ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
+            )
+        };
+        unsafe { ReleaseDC(None, screen_dc) };
+        if let Err(e) = blt_res {
+            attach_input_desktop(true);
+            return Err(CoreError::ScreenRefused(format!("GDI BitBlt failed: {e}")));
+        }
+
+        // Best-effort hardware cursor composite onto the captured mem_dc.
+        unsafe {
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorInfo(&mut ci).is_ok()
+                && (ci.flags.0 & CURSOR_SHOWING.0) != 0
+                && !ci.hCursor.is_invalid()
+            {
+                let cx = ci.ptScreenPos.x - gs.left;
+                let cy = ci.ptScreenPos.y - gs.top;
+                if cx >= -64 && cy >= -64 && cx < gs.w as i32 + 64 && cy < gs.h as i32 + 64 {
+                    let _ = DrawIconEx(
+                        gs.mem_dc,
+                        cx,
+                        cy,
+                        ci.hCursor.into(),
+                        0,
+                        0,
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                }
+            }
+        }
+
+        let expected_len = gs.w as usize * gs.h as usize * 4;
+        let mut pixels = vec![0u8; expected_len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(gs.bits, pixels.as_mut_ptr(), expected_len);
+        }
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        let force = FORCE_REFRESH.swap(false, Ordering::AcqRel);
+        if !force && gs.last_desktop.len() == expected_len && gs.last_desktop == pixels {
+            return Ok(None);
+        }
+        gs.last_desktop = pixels.clone();
+        if !mgr.first_frame_logged {
+            mgr.first_frame_logged = true;
+            let nz = count_nonzero_pixels(&pixels);
+            tracing::info!(
+                backend = "gdi",
+                w = gs.w,
+                h = gs.h,
+                non_zero_pixels = nz,
+                "first screen frame captured"
+            );
+        }
+        let rect = ScreenRect::new(0, 0, gs.w as u16, gs.h as u16)?;
+        ScreenFrame::raw(0, rect, PixelFormat::Bgra8, pixels).map(Some)
     }
 
     #[derive(Debug, Clone, Default)]
@@ -1397,168 +2156,392 @@ mod dxgi {
             FORCE_REFRESH.store(true, Ordering::Release);
         }
 
-        fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
-            let mut guard = state()?;
-            let res = {
-                let st = guard.as_mut().map_err(|e| e.clone())?;
-                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                let mut resource = None;
+        fn displays(&self) -> Vec<ScreenDisplayInfo> {
+            ensure_com();
+            if let Ok(mut mgr) = manager_lock() {
+                if mgr.displays.is_empty() {
+                    if let Ok((_, infos)) = enumerate_outputs() {
+                        if !infos.is_empty() {
+                            mgr.displays = infos;
+                        }
+                    }
+                }
+                if !mgr.displays.is_empty() {
+                    return mgr.displays.clone();
+                }
+            }
+            vec![ScreenDisplayInfo::primary_default()]
+        }
 
-                match unsafe { st.dup.AcquireNextFrame(0, &mut info, &mut resource) } {
-                    Ok(()) => Ok((info, resource)),
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        let expected_len = st.width as usize * st.height as usize * 4;
-                        if st.last_desktop.len() == expected_len
-                            && FORCE_REFRESH.swap(false, Ordering::AcqRel)
+        fn active_display_id(&self) -> u8 {
+            ACTIVE_DISPLAY_ID.load(Ordering::Relaxed)
+        }
+
+        fn switch_display(&self, display_id: u8) -> Result<(), CoreError> {
+            ACTIVE_DISPLAY_ID.store(display_id, Ordering::Relaxed);
+            if let Ok(mut mgr) = manager_lock() {
+                mgr.backend = None;
+                mgr.use_gdi = false;
+                mgr.dxgi_consecutive_errors = 0;
+                mgr.dxgi_zero_frames = 0;
+                mgr.first_frame_logged = false;
+            }
+            FORCE_REFRESH.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
+            ensure_com();
+            attach_input_desktop(false);
+            let mut mgr = manager_lock()?;
+
+            if !mgr.use_gdi {
+                if mgr.backend.is_none() {
+                    let req_id = ACTIVE_DISPLAY_ID.load(Ordering::Relaxed);
+                    match try_init_dxgi(req_id, &mut mgr) {
+                        Ok(st) => {
+                            mgr.backend = Some(CaptureBackend::Dxgi(st));
+                        }
+                        Err(e) => {
+                            attach_input_desktop(true);
+                            tracing::warn!(%e, "DXGI capture unavailable; switching to GDI BitBlt fallback");
+                            mgr.use_gdi = true;
+                        }
+                    }
+                }
+
+                enum DxgiStep {
+                    Emit(Option<ScreenFrame>),
+                    FallbackGdi,
+                    RetryLater,
+                    AccessLost,
+                    Error(CoreError),
+                }
+
+                let step = if let Some(CaptureBackend::Dxgi(ref mut st)) = mgr.backend {
+                    let initial_empty = st.last_desktop.is_empty();
+                    let timeout_ms = if initial_empty { 100 } else { 0 };
+                    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    let mut resource = None;
+
+                    match unsafe {
+                        st.dup
+                            .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
+                    } {
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                            if !initial_empty && FORCE_REFRESH.swap(false, Ordering::AcqRel) {
+                                DxgiStep::Emit(emit_cached_desktop(st)?)
+                            } else if initial_empty {
+                                st.wait_timeouts_before_first += 1;
+                                if st.wait_timeouts_before_first >= 5 {
+                                    tracing::warn!(
+                                        timeouts = st.wait_timeouts_before_first,
+                                        "DXGI timed out waiting for initial desktop frame; falling back to GDI BitBlt"
+                                    );
+                                    DxgiStep::FallbackGdi
+                                } else {
+                                    DxgiStep::Emit(None)
+                                }
+                            } else {
+                                DxgiStep::Emit(None)
+                            }
+                        }
+                        Err(e)
+                            if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == E_ACCESSDENIED =>
                         {
-                            return emit_cached_desktop(st);
+                            tracing::warn!(%e, "DXGI AcquireNextFrame access lost/denied; reattaching input desktop");
+                            attach_input_desktop(true);
+                            DxgiStep::AccessLost
+                        }
+                        Err(e) => DxgiStep::Error(CoreError::ScreenRefused(format!(
+                            "AcquireNextFrame: {e}"
+                        ))),
+                        Ok(()) => {
+                            if info.LastMouseUpdateTime != 0 {
+                                st.pointer_visible = info.PointerPosition.Visible.as_bool();
+                                st.pointer_x = info.PointerPosition.Position.x;
+                                st.pointer_y = info.PointerPosition.Position.y;
+                            }
+                            if info.PointerShapeBufferSize > 0 {
+                                let need = info.PointerShapeBufferSize as usize;
+                                st.pointer_shape.resize(need, 0);
+                                let mut req_size = 0u32;
+                                let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                                let shape_res = unsafe {
+                                    st.dup.GetFramePointerShape(
+                                        info.PointerShapeBufferSize,
+                                        st.pointer_shape.as_mut_ptr() as *mut std::ffi::c_void,
+                                        &mut req_size,
+                                        &mut shape_info,
+                                    )
+                                };
+                                if shape_res.is_ok() {
+                                    st.pointer_shape.truncate(req_size as usize);
+                                    st.pointer_info = shape_info;
+                                }
+                            }
+
+                            // Guard against all-zero uninitialized frames: never copy the
+                            // DXGI texture unless an actual desktop update occurred.
+                            let has_desktop_update =
+                                info.LastPresentTime != 0 || info.AccumulatedFrames > 0;
+
+                            if !has_desktop_update {
+                                unsafe {
+                                    let _ = st.dup.ReleaseFrame();
+                                }
+                                if !st.last_desktop.is_empty()
+                                    && (info.LastMouseUpdateTime != 0
+                                        || FORCE_REFRESH.swap(false, Ordering::AcqRel))
+                                {
+                                    DxgiStep::Emit(emit_cached_desktop(st)?)
+                                } else {
+                                    if st.last_desktop.is_empty() {
+                                        st.wait_timeouts_before_first += 1;
+                                        if st.wait_timeouts_before_first >= 5 {
+                                            tracing::warn!(
+                                                "DXGI yielded only metadata frames without desktop image; falling back to GDI BitBlt"
+                                            );
+                                            DxgiStep::FallbackGdi
+                                        } else {
+                                            DxgiStep::Emit(None)
+                                        }
+                                    } else {
+                                        DxgiStep::Emit(None)
+                                    }
+                                }
+                            } else if let Some(resource) = resource {
+                                // Every early return past `AcquireNextFrame` must release the
+                                // frame, or the duplication interface wedges permanently.
+                                let dup_tex: ID3D11Texture2D =
+                                    match resource.cast::<ID3D11Texture2D>() {
+                                        Ok(t) => t,
+                                        Err(e) => {
+                                            let _ = unsafe { st.dup.ReleaseFrame() };
+                                            return Err(CoreError::ScreenRefused(format!(
+                                                "cast tex: {e}"
+                                            )));
+                                        }
+                                    };
+                                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                                unsafe { dup_tex.GetDesc(&mut src_desc) };
+                                let Some(pix_fmt) = map_dxgi_format(src_desc.Format) else {
+                                    let _ = unsafe { st.dup.ReleaseFrame() };
+                                    tracing::warn!(
+                                        dxgi_format = src_desc.Format.0,
+                                        "unsupported DXGI surface format; falling back to GDI BitBlt"
+                                    );
+                                    return {
+                                        mgr.use_gdi = true;
+                                        mgr.backend = None;
+                                        grab_gdi(&mut mgr)
+                                    };
+                                };
+                                let tw = src_desc.Width;
+                                let th = src_desc.Height;
+                                if tw == 0 || th == 0 {
+                                    let _ = unsafe { st.dup.ReleaseFrame() };
+                                    DxgiStep::Emit(None)
+                                } else {
+                                    let reuse_staging =
+                                        st.staging.as_ref().is_some_and(|(sw, sh, sf, _)| {
+                                            *sw == tw && *sh == th && *sf == src_desc.Format
+                                        });
+                                    if !reuse_staging {
+                                        let desc = D3D11_TEXTURE2D_DESC {
+                                            Width: tw,
+                                            Height: th,
+                                            MipLevels: 1,
+                                            ArraySize: 1,
+                                            Format: src_desc.Format,
+                                            SampleDesc: DXGI_SAMPLE_DESC {
+                                                Count: 1,
+                                                Quality: 0,
+                                            },
+                                            Usage: D3D11_USAGE_STAGING,
+                                            BindFlags: 0,
+                                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                            MiscFlags: 0,
+                                        };
+                                        let mut tex = None;
+                                        if let Err(e) = unsafe {
+                                            st.dev.CreateTexture2D(&desc, None, Some(&mut tex))
+                                        } {
+                                            let _ = unsafe { st.dup.ReleaseFrame() };
+                                            return Err(CoreError::ScreenRefused(format!(
+                                                "CreateTexture2D staging: {e}"
+                                            )));
+                                        }
+                                        st.staging = Some((tw, th, src_desc.Format, tex.unwrap()));
+                                    }
+                                    let staging = &st.staging.as_ref().unwrap().3;
+                                    unsafe { st.ctx.CopyResource(staging, &dup_tex) };
+
+                                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                                    if let Err(e) = unsafe {
+                                        st.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                                    } {
+                                        let _ = unsafe { st.dup.ReleaseFrame() };
+                                        return Err(CoreError::ScreenRefused(format!("Map: {e}")));
+                                    }
+
+                                    let pitch = m.RowPitch as usize;
+                                    if m.pData.is_null() || pitch == 0 {
+                                        unsafe {
+                                            st.ctx.Unmap(staging, 0);
+                                            let _ = st.dup.ReleaseFrame();
+                                        }
+                                        return Err(CoreError::ScreenRefused(
+                                            "DXGI Map returned null pointer or zero pitch".into(),
+                                        ));
+                                    }
+                                    let mapped_bytes = pitch.saturating_mul(th as usize);
+                                    let raw_slice = unsafe {
+                                        std::slice::from_raw_parts(
+                                            m.pData as *const u8,
+                                            mapped_bytes,
+                                        )
+                                    };
+                                    let conv_res = convert_dxgi_rows_to_bgra(
+                                        raw_slice,
+                                        pitch,
+                                        tw as usize,
+                                        th as usize,
+                                        pix_fmt,
+                                    );
+                                    unsafe {
+                                        st.ctx.Unmap(staging, 0);
+                                        let _ = st.dup.ReleaseFrame();
+                                    }
+
+                                    let converted = conv_res?;
+                                    let apply_rot = match st.rotation {
+                                        DxgiRotation::Rotate90 | DxgiRotation::Rotate270 => {
+                                            if tw == st.desktop_h && th == st.desktop_w {
+                                                st.rotation
+                                            } else {
+                                                DxgiRotation::Identity
+                                            }
+                                        }
+                                        other => other,
+                                    };
+                                    let (uw, uh, upright) = rotate_bgra(
+                                        &converted,
+                                        tw as usize,
+                                        th as usize,
+                                        apply_rot,
+                                    );
+
+                                    if st.last_desktop.is_empty() && is_all_zero_bytes(&upright) {
+                                        tracing::warn!(
+                                            w = uw,
+                                            h = uh,
+                                            "DXGI initial frame was all-zero; discarding instead of caching black"
+                                        );
+                                        DxgiStep::RetryLater
+                                    } else {
+                                        st.width = uw as u32;
+                                        st.height = uh as u32;
+                                        st.last_desktop = upright;
+                                        st.wait_timeouts_before_first = 0;
+                                        FORCE_REFRESH.store(false, Ordering::Release);
+                                        DxgiStep::Emit(emit_cached_desktop(st)?)
+                                    }
+                                }
+                            } else {
+                                unsafe {
+                                    let _ = st.dup.ReleaseFrame();
+                                }
+                                DxgiStep::Emit(None)
+                            }
+                        }
+                    }
+                } else {
+                    DxgiStep::FallbackGdi
+                };
+
+                match step {
+                    DxgiStep::Emit(frame_opt) => {
+                        mgr.dxgi_consecutive_errors = 0;
+                        if let Some(ref f) = frame_opt {
+                            mgr.dxgi_zero_frames = 0;
+                            if !mgr.first_frame_logged {
+                                mgr.first_frame_logged = true;
+                                let nz = count_nonzero_pixels(&f.bytes);
+                                tracing::info!(
+                                    backend = "dxgi",
+                                    w = f.rect.w,
+                                    h = f.rect.h,
+                                    non_zero_pixels = nz,
+                                    "first screen frame captured"
+                                );
+                            }
+                        }
+                        return Ok(frame_opt);
+                    }
+                    DxgiStep::RetryLater => {
+                        if let Some(CaptureBackend::Dxgi(ref st)) = mgr.backend {
+                            if st.last_desktop.is_empty() {
+                                mgr.dxgi_zero_frames += 1;
+                                if mgr.dxgi_zero_frames >= 5 {
+                                    tracing::warn!(
+                                        zero_frames = mgr.dxgi_zero_frames,
+                                        "DXGI failed to yield non-zero initial frame; switching to GDI BitBlt fallback"
+                                    );
+                                    mgr.use_gdi = true;
+                                    mgr.backend = None;
+                                    return grab_gdi(&mut mgr);
+                                }
+                                return Ok(None);
+                            }
+                        }
+                        mgr.backend = None;
+                        mgr.dxgi_consecutive_errors += 1;
+                        if mgr.dxgi_consecutive_errors >= 3 {
+                            tracing::warn!(
+                                errors = mgr.dxgi_consecutive_errors,
+                                "DXGI repeated access loss; switching to GDI BitBlt fallback"
+                            );
+                            mgr.use_gdi = true;
+                            return grab_gdi(&mut mgr);
                         }
                         return Ok(None);
                     }
-                    Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => Err(e),
-                    Err(e) => {
-                        return Err(CoreError::ScreenRefused(format!("AcquireNextFrame: {e}")));
+                    DxgiStep::AccessLost => {
+                        mgr.backend = None;
+                        mgr.dxgi_consecutive_errors += 1;
+                        if mgr.dxgi_consecutive_errors >= 3 {
+                            tracing::warn!(
+                                errors = mgr.dxgi_consecutive_errors,
+                                "DXGI repeated access loss; switching to GDI BitBlt fallback"
+                            );
+                            mgr.use_gdi = true;
+                            return grab_gdi(&mut mgr);
+                        }
+                        return Ok(None);
                     }
-                }
-            };
-
-            let (info, resource) = match res {
-                Ok(pair) => pair,
-                Err(e) => {
-                    *guard = Err(CoreError::ScreenRefused(format!(
-                        "AcquireNextFrame access lost: {e}"
-                    )));
-                    return Ok(None);
-                }
-            };
-
-            let st = guard.as_mut().map_err(|e| e.clone())?;
-
-            if info.LastMouseUpdateTime != 0 {
-                st.pointer_visible = info.PointerPosition.Visible.as_bool();
-                st.pointer_x = info.PointerPosition.Position.x;
-                st.pointer_y = info.PointerPosition.Position.y;
-            }
-            if info.PointerShapeBufferSize > 0 {
-                let need = info.PointerShapeBufferSize as usize;
-                st.pointer_shape.resize(need, 0);
-                let mut req_size = 0u32;
-                let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
-                let shape_res = unsafe {
-                    st.dup.GetFramePointerShape(
-                        info.PointerShapeBufferSize,
-                        st.pointer_shape.as_mut_ptr() as *mut std::ffi::c_void,
-                        &mut req_size,
-                        &mut shape_info,
-                    )
-                };
-                if shape_res.is_ok() {
-                    st.pointer_shape.truncate(req_size as usize);
-                    st.pointer_info = shape_info;
+                    DxgiStep::FallbackGdi => {
+                        mgr.use_gdi = true;
+                        mgr.backend = None;
+                    }
+                    DxgiStep::Error(e) => {
+                        mgr.backend = None;
+                        mgr.dxgi_consecutive_errors += 1;
+                        if mgr.dxgi_consecutive_errors >= 3 {
+                            tracing::warn!(
+                                %e,
+                                errors = mgr.dxgi_consecutive_errors,
+                                "DXGI repeated errors; switching to GDI BitBlt fallback"
+                            );
+                            mgr.use_gdi = true;
+                            return grab_gdi(&mut mgr);
+                        }
+                        return Err(e);
+                    }
                 }
             }
 
-            let w = st.width;
-            let h = st.height;
-            let row_bytes = w as usize * 4;
-            let expected_len = row_bytes * h as usize;
-            let need_desktop_copy =
-                info.LastPresentTime != 0 || st.last_desktop.len() != expected_len;
-
-            if need_desktop_copy {
-                let Some(resource) = resource else {
-                    let _ = unsafe { st.dup.ReleaseFrame() };
-                    return Ok(None);
-                };
-
-                // Every early return past `AcquireNextFrame` must release the
-                // frame, or the duplication interface wedges: the next acquire
-                // returns DXGI_ERROR_INVALID_CALL forever.
-                let dup_tex: ID3D11Texture2D = match resource.cast::<ID3D11Texture2D>() {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let _ = unsafe { st.dup.ReleaseFrame() };
-                        return Err(CoreError::ScreenRefused(format!("cast tex: {e}")));
-                    }
-                };
-
-                let reuse_staging = st
-                    .staging
-                    .as_ref()
-                    .is_some_and(|(sw, sh, _)| *sw == w && *sh == h);
-                if !reuse_staging {
-                    let desc = D3D11_TEXTURE2D_DESC {
-                        Width: w,
-                        Height: h,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Usage: D3D11_USAGE_STAGING,
-                        BindFlags: 0,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                        MiscFlags: 0,
-                    };
-                    let mut tex = None;
-                    if let Err(e) = unsafe { st.dev.CreateTexture2D(&desc, None, Some(&mut tex)) } {
-                        let _ = unsafe { st.dup.ReleaseFrame() };
-                        return Err(CoreError::ScreenRefused(format!(
-                            "CreateTexture2D staging: {e}"
-                        )));
-                    }
-                    st.staging = Some((w, h, tex.unwrap()));
-                }
-                let staging = &st.staging.as_ref().unwrap().2;
-
-                unsafe { st.ctx.CopyResource(staging, &dup_tex) };
-
-                let mapped = {
-                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                    if let Err(e) =
-                        unsafe { st.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m)) }
-                    {
-                        let _ = unsafe { st.dup.ReleaseFrame() };
-                        return Err(CoreError::ScreenRefused(format!("Map: {e}")));
-                    }
-                    m
-                };
-
-                let pitch = mapped.RowPitch as usize;
-                st.last_desktop.resize(expected_len, 0);
-                let src = mapped.pData as *const u8;
-                if pitch == row_bytes {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src,
-                            st.last_desktop.as_mut_ptr(),
-                            expected_len,
-                        )
-                    };
-                } else {
-                    for row in 0..h as usize {
-                        let s = unsafe { src.add(row * pitch) };
-                        let d = &mut st.last_desktop[row * row_bytes..(row + 1) * row_bytes];
-                        unsafe { std::ptr::copy_nonoverlapping(s, d.as_mut_ptr(), row_bytes) };
-                    }
-                }
-
-                unsafe {
-                    st.ctx.Unmap(staging, 0);
-                }
-            } else if info.LastMouseUpdateTime == 0 {
-                let _ = unsafe { st.dup.ReleaseFrame() };
-                return Ok(None);
-            }
-
-            unsafe {
-                let _ = st.dup.ReleaseFrame();
-            }
-
-            FORCE_REFRESH.store(false, Ordering::Release);
-            emit_cached_desktop(st)
+            grab_gdi(&mut mgr)
         }
     }
 
@@ -1985,6 +2968,21 @@ impl ScreenSource for SystemSource {
     #[cfg(any(windows, target_os = "macos", unix))]
     fn force_idr(&self) {
         self.inner.force_idr();
+    }
+
+    #[cfg(windows)]
+    fn displays(&self) -> Vec<tetherly_core::screen::ScreenDisplayInfo> {
+        self.inner.displays()
+    }
+
+    #[cfg(windows)]
+    fn active_display_id(&self) -> u8 {
+        self.inner.active_display_id()
+    }
+
+    #[cfg(windows)]
+    fn switch_display(&self, display_id: u8) -> Result<(), CoreError> {
+        self.inner.switch_display(display_id)
     }
 
     #[cfg(not(any(windows, target_os = "macos", unix)))]
@@ -2998,5 +3996,105 @@ mod h264_tests {
                 .expect("h264 decode");
             assert_eq!(dec.len(), w as usize * h as usize * 4);
         }
+    }
+
+    #[test]
+    fn h264_buffering_returns_none_without_error_and_recovers_after_corrupt_packet() {
+        let codec = H264Codec::new(1_000_000);
+        let (w, h) = (64u16, 64u16);
+        let src = synthetic_frame(w as usize, h as usize, 0);
+        let idr = codec.compress_frame(&src, w, h).unwrap();
+
+        // Feed only an SPS NAL (type 7) without slice data: OpenH264 returns Ok(None).
+        let mut sps_only = Vec::new();
+        let mut i = 0;
+        while i + 4 < idr.len() {
+            if idr[i..].starts_with(&[0, 0, 0, 1]) {
+                let nalu_type = idr[i + 4] & 0x1F;
+                if nalu_type == 7 {
+                    let mut j = i + 4;
+                    while j + 4 <= idr.len() && !idr[j..].starts_with(&[0, 0, 0, 1]) {
+                        j += 1;
+                    }
+                    sps_only.extend_from_slice(&idr[i..j]);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        assert!(!sps_only.is_empty(), "IDR must include an SPS NAL");
+        assert_eq!(
+            codec
+                .decompress_frame_opt(&sps_only, w, h, src.len())
+                .unwrap(),
+            None
+        );
+        assert!(codec
+            .decompress_frame(&sps_only, w, h, src.len())
+            .unwrap()
+            .is_empty());
+
+        // Corrupt packet errors, resets decoder state, and subsequent IDR decodes cleanly.
+        assert!(codec
+            .decompress_frame_opt(&[0, 0, 0, 1, 0x25, 0xFF, 0x00, 0x11], w, h, src.len())
+            .is_err());
+        let recovered = codec
+            .decompress_frame_opt(&idr, w, h, src.len())
+            .unwrap()
+            .expect("fresh IDR after decoder reset must decode");
+        assert_eq!(recovered.len(), src.len());
+    }
+
+    #[test]
+    fn dxgi_format_conversion_rotation_and_zero_guard() {
+        use super::{
+            convert_dxgi_rows_to_bgra, count_nonzero_pixels, is_all_zero_bytes, rotate_bgra,
+            DxgiPixelFormat, DxgiRotation,
+        };
+
+        // 2x1 RGBA8 with 12-byte pitch -> tightly packed BGRA8
+        let rgba_pitched = [
+            10, 20, 30, 255, 40, 50, 60, 255, 0, 0, 0, 0, // row 0 + 4B pad
+        ];
+        let bgra = convert_dxgi_rows_to_bgra(&rgba_pitched, 12, 2, 1, DxgiPixelFormat::Rgba8)
+            .expect("rgba8 convert");
+        assert_eq!(bgra, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+
+        // R10G10B10A2: r=1023 (0xFF), g=512 (0x80), b=0, a=3
+        let p10 = 1023u32 | (512u32 << 10) | (3u32 << 30);
+        let bgra10 =
+            convert_dxgi_rows_to_bgra(&p10.to_le_bytes(), 4, 1, 1, DxgiPixelFormat::R10G10B10A2)
+                .expect("10bit convert");
+        assert_eq!(bgra10, vec![0, 128, 255, 255]);
+
+        // R16G16B16A16_FLOAT: (1.0, 0.0, 0.0, 1.0) -> (B=0, G=0, R=255, A=255)
+        let f16_one: u16 = 0x3C00;
+        let f16_zero: u16 = 0x0000;
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&f16_one.to_le_bytes());
+        hdr.extend_from_slice(&f16_zero.to_le_bytes());
+        hdr.extend_from_slice(&f16_zero.to_le_bytes());
+        hdr.extend_from_slice(&f16_one.to_le_bytes());
+        let bgra_hdr = convert_dxgi_rows_to_bgra(&hdr, 8, 1, 1, DxgiPixelFormat::R16G16B16A16Float)
+            .expect("f16 hdr convert");
+        assert_eq!(bgra_hdr, vec![0, 0, 255, 255]);
+
+        // Rotation 90° CW + 270° CW roundtrip on 2x3 image
+        let src = [
+            1, 0, 0, 255, 2, 0, 0, 255, // row 0
+            3, 0, 0, 255, 4, 0, 0, 255, // row 1
+            5, 0, 0, 255, 6, 0, 0, 255, // row 2
+        ];
+        let (w90, h90, r90) = rotate_bgra(&src, 2, 3, DxgiRotation::Rotate90);
+        assert_eq!((w90, h90), (3, 2));
+        let (w_back, h_back, back) = rotate_bgra(&r90, w90, h90, DxgiRotation::Rotate270);
+        assert_eq!((w_back, h_back), (2, 3));
+        assert_eq!(back, src);
+
+        // Zero guard & non-zero pixel count
+        assert!(is_all_zero_bytes(&[0u8; 64]));
+        assert!(!is_all_zero_bytes(&bgra));
+        assert_eq!(count_nonzero_pixels(&[0u8; 16]), 0);
+        assert_eq!(count_nonzero_pixels(&bgra), 2);
     }
 }

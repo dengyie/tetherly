@@ -2,7 +2,7 @@
 //! Windows-native WebView2 & Win32 helpers ported from Magpie (`webview2.go`,
 //! `memtarget_windows.go`, `webviewmend_windows.go`, `lightweight_rule.go`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
 };
 use webview2_com::ProcessFailedEventHandler;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
@@ -25,12 +25,14 @@ use windows::Win32::System::Registry::{
     REG_VALUE_TYPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetForegroundWindow, GetWindowLongPtrW, IsChild, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+    AllowSetForegroundWindow, EndMenu, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+    IsChild, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TrackPopupMenu, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, HMENU, HWND_TOPMOST,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_SYSMENU,
+    SW_HIDE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_NULL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_SYSMENU,
 };
-use windows_core::{w, Interface, PCWSTR};
+use windows_core::{w, Interface, BOOL, PCWSTR};
 
 use crate::traystate::monotonic_now_ms;
 
@@ -121,6 +123,50 @@ pub fn configure_windows_tray_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>)
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+    warm_windows_tray_webview(panel);
+}
+
+/// Keep `"tray-panel"`'s WebView2 warm (visible controller, normal memory target)
+/// so hiding never tears down the DirectComposition swapchain or shrinks the renderer.
+pub fn warm_windows_tray_webview<R: Runtime>(win: &tauri::WebviewWindow<R>) {
+    let _ = win.with_webview(|wv| {
+        let ctrl = wv.controller();
+        unsafe {
+            if let Ok(core) = ctrl.CoreWebView2() {
+                if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = wv19
+                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                }
+            }
+            let mut visible = BOOL(0);
+            if ctrl.IsVisible(&mut visible).is_err() || !visible.as_bool() {
+                let _ = ctrl.SetIsVisible(true);
+            }
+        }
+    });
+}
+
+/// Focus `"tray-panel"`'s WebView2 controller without toggling `SetIsVisible(false)`
+/// or re-setting memory target on every hide/show cycle.
+pub fn focus_windows_tray_webview<R: Runtime>(win: &tauri::WebviewWindow<R>) {
+    let _ = win.with_webview(|wv| {
+        let ctrl = wv.controller();
+        unsafe {
+            let mut visible = BOOL(0);
+            if ctrl.IsVisible(&mut visible).is_err() || !visible.as_bool() {
+                let _ = ctrl.SetIsVisible(true);
+            }
+            let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+    });
+}
+
+/// True when `win`'s underlying Win32 HWND is currently visible (`IsWindowVisible`).
+pub fn is_windows_window_visible<R: Runtime>(win: &tauri::WebviewWindow<R>) -> bool {
+    let Ok(raw) = win.hwnd() else {
+        return false;
+    };
+    unsafe { IsWindowVisible(HWND(raw.0)).as_bool() }
 }
 
 /// Sync WebView2 `IsVisible` and `MemoryUsageTargetLevel` (`NORMAL` when
@@ -201,7 +247,9 @@ pub fn install_webview2_recovery<R: Runtime>(app: &AppHandle<R>, win: &tauri::We
                             let label_i = label_r.clone();
                             move || {
                                 if let Some(w) = app_i.get_webview_window(&label_i) {
-                                    if w.is_visible().unwrap_or(false) {
+                                    if label_i == crate::trayui::TRAY_PANEL_LABEL {
+                                        warm_windows_tray_webview(&w);
+                                    } else if is_windows_window_visible(&w) {
                                         set_webview2_state(&w, true);
                                     }
                                 }
@@ -222,7 +270,8 @@ pub fn install_webview2_recovery<R: Runtime>(app: &AppHandle<R>, win: &tauri::We
 }
 
 /// Atomically position, resize, show, and focus the tray panel on Windows
-/// without invoking tao's synthetic `SendInput(VK_LMENU)` fallback.
+/// without invoking tao's synthetic `SendInput(VK_LMENU)` fallback or `panel.show()`
+/// (`apply_diff` clobbers `WS_EX_TOOLWINDOW` and `~WS_SYSMENU`).
 pub fn show_windows_panel<R: Runtime>(
     panel: &tauri::WebviewWindow<R>,
     x: i32,
@@ -233,8 +282,17 @@ pub fn show_windows_panel<R: Runtime>(
     if let Ok(raw) = panel.hwnd() {
         let hwnd = HWND(raw.0);
         unsafe {
+            let _ = EndMenu();
             let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
             let _ = SetForegroundWindow(hwnd);
         }
     } else {
@@ -242,7 +300,7 @@ pub fn show_windows_panel<R: Runtime>(
         let _ = panel.set_size(tauri::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
         let _ = panel.show();
     }
-    set_webview2_state(panel, true);
+    focus_windows_tray_webview(panel);
 }
 
 /// Atomically move & resize an already visible tray panel without stealing focus.
@@ -272,9 +330,82 @@ pub fn resize_windows_panel_atomic<R: Runtime>(
     }
 }
 
+/// Hide `"tray-panel"` directly via Win32 `ShowWindow(hwnd, SW_HIDE)`.
+///
+/// `tao::Window::hide()` early-returns when `WindowFlags::VISIBLE` is `false`
+/// (which happens whenever the window was shown via `SetWindowPos(..., SWP_SHOWWINDOW)`),
+/// leaving a dead dark topmost HWND stuck on screen. This also keeps WebView2
+/// warm (no `SetIsVisible(false)` / `LOW` memory target on hide).
+pub fn hide_windows_tray_panel<R: Runtime>(win: &tauri::WebviewWindow<R>) -> bool {
+    let Ok(raw) = win.hwnd() else {
+        return false;
+    };
+    let hwnd = HWND(raw.0);
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub fn hide_windows_window<R: Runtime>(win: &tauri::WebviewWindow<R>) {
     set_webview2_state(win, false);
     let _ = win.hide();
+}
+
+static TRAY_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct TrayMenuGuard;
+
+impl Drop for TrayMenuGuard {
+    fn drop(&mut self) {
+        TRAY_MENU_OPEN.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Show the native Win32 tray context menu safely: cancels any prior menu and
+/// prevents re-entrant nested `TrackPopupMenu` stacking.
+pub fn show_windows_tray_context_menu(
+    tray_hwnd: isize,
+    hmenu: isize,
+    fallback_x: i32,
+    fallback_y: i32,
+) {
+    if tray_hwnd == 0 || hmenu == 0 {
+        return;
+    }
+    if TRAY_MENU_OPEN.swap(true, Ordering::SeqCst) {
+        unsafe {
+            let _ = EndMenu();
+        }
+        return;
+    }
+    let _guard = TrayMenuGuard;
+
+    let hwnd = HWND(tray_hwnd as *mut core::ffi::c_void);
+    let menu = HMENU(hmenu as *mut core::ffi::c_void);
+    let mut pt = POINT {
+        x: fallback_x,
+        y: fallback_y,
+    };
+    unsafe {
+        let _ = EndMenu();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
 }
 
 /// True if the foreground HWND belongs to `win` or one of its child WebView2

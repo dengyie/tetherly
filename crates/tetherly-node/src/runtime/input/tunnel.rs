@@ -29,11 +29,11 @@ impl Node {
             Some("inbound input control rejected by target policy".to_string())
         } else if !policy.is_peer_eligible(&profile) {
             Some("peer ineligible under input policy filters".to_string())
-        } else if self.remote_session_active() {
-            // ADR-138 §2.7 single-session invariant, inbound half: an active
-            // remote desktop session owns the seat, so a roaming tunnel
-            // request (from a third node or the session peer) must not stack
-            // a second controller on the same desktop.
+        } else if self.remote_session_locks_local_roaming() {
+            // ADR-138 §2.7 single-session invariant, inbound half: a non-embedded
+            // remote desktop session (or host SessionTarget) owns the seat, so a
+            // roaming tunnel request must not stack a second controller. Embedded
+            // viewer sessions are decoupled and allow inbound roaming freely.
             Some("remote desktop session active".to_string())
         } else {
             None
@@ -803,6 +803,12 @@ impl Node {
         let peer_id = self.resolve_peer(peer_query)?;
         let peer_str = peer_id.to_string();
 
+        if self.embedded_remote_session_peer().as_deref() == Some(peer_str.as_str()) {
+            return Err(CoreError::InvalidPayload(
+                "peer is currently in an embedded remote desktop session".to_string(),
+            ));
+        }
+
         let policy = self.input_policy();
         if !policy.enabled {
             return Err(CoreError::InvalidPayload(
@@ -939,7 +945,7 @@ impl Node {
                 info!(%peer_id, "tunnel attach: cleared stale remote seat; next edge push crosses fresh");
             }
         }
-        if let Err(e) = self.open_input(&peer_id).await {
+        if let Err(e) = self.open_input_settled(&peer_id).await {
             // A takeover demotes the peer right as this dial races its
             // teardown; a single failure would leave a LIVE session with a
             // DEAD channel until the next watcher tick — every edge push in
@@ -949,7 +955,7 @@ impl Node {
             let mut last_err = Some(e);
             for _ in 0..3u8 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                match self.open_input(&peer_id).await {
+                match self.open_input_settled(&peer_id).await {
                     Ok(()) => {
                         last_err = None;
                         break;
@@ -1311,7 +1317,7 @@ impl Node {
     /// `InputKind::Enter` arrives over a persistent `45719` channel (e.g. when
     /// another idle peer's pre-arm had last written `active_input_tunnel`).
     pub(super) fn sync_target_tunnel_on_enter(&self, peer: &DeviceId) {
-        if self.remote_session_active() {
+        if self.remote_session_locks_local_roaming() {
             return;
         }
         let peer_str = peer.to_string();

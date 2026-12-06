@@ -1745,6 +1745,7 @@ mod tests {
                 last_activity_ms: now,
             },
             machine: sm,
+            embedded: false,
         });
 
         node.drive_gesture_swipe(-1)
@@ -3243,6 +3244,7 @@ mod tests {
                 last_activity_ms: 0,
             },
             machine: sm,
+            embedded: false,
         });
         let stranger = DeviceId::parse("tdev_bbbbbbbbbbbbbbbb").unwrap();
         node.receive_remote_session_close(
@@ -4099,5 +4101,199 @@ mod multi_peer_coexistence_tests {
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(d_hub);
         let _ = std::fs::remove_dir_all(d_ctrl);
+    }
+
+    #[test]
+    fn embedded_remote_session_does_not_lock_local_roaming_or_override_keymap() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("embedded-roam-lock");
+        let mut policy = node.input_policy();
+        policy.keymap = Some("windows_to_mac".to_string());
+        node.set_input_policy(policy).unwrap();
+
+        assert!(!node.remote_session_locks_local_roaming());
+        assert!(!node.is_embedded_remote_session());
+        assert_eq!(node.embedded_remote_session_peer(), None);
+        assert_eq!(node.policy_keymap_name().as_deref(), Some("windows_to_mac"));
+
+        let mut sm = RemoteSessionStateMachine::new();
+        let _ = sm.request_sent();
+        let _ = sm.accepted();
+        let _ = sm.input_enabled();
+
+        *node.shared.remote_session_keymap.lock().unwrap() = Some("mac_to_windows".to_string());
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_emb".into(),
+                peer_id: "tdev_rd_host".into(),
+                role: InputTunnelRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        assert!(node.is_embedded_remote_session());
+        assert!(
+            !node.remote_session_locks_local_roaming(),
+            "embedded RD must not lock local physical roaming"
+        );
+        assert_eq!(
+            node.embedded_remote_session_peer().as_deref(),
+            Some("tdev_rd_host")
+        );
+        assert_eq!(
+            node.policy_keymap_name().as_deref(),
+            Some("windows_to_mac"),
+            "embedded RD must not override physical roaming keymap"
+        );
+
+        // Non-embedded legacy full-grab SessionController DOES lock roaming & override keymap.
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_legacy".into(),
+                peer_id: "tdev_rd_host".into(),
+                role: InputTunnelRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 2,
+                last_activity_ms: 2,
+            },
+            machine: sm,
+            embedded: false,
+        });
+        assert!(!node.is_embedded_remote_session());
+        assert!(node.remote_session_locks_local_roaming());
+        assert_eq!(node.embedded_remote_session_peer(), None);
+        assert_eq!(node.policy_keymap_name().as_deref(), Some("mac_to_windows"));
+
+        // Host SessionTarget also locks roaming.
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_target".into(),
+                peer_id: "tdev_rd_viewer".into(),
+                role: InputTunnelRole::SessionTarget,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 3,
+                last_activity_ms: 3,
+            },
+            machine: sm,
+            embedded: false,
+        });
+        assert!(node.remote_session_locks_local_roaming());
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn embedded_remote_session_keeps_neighbor_roaming_and_excludes_rd_target() {
+        let (hub, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("embedded-neighbor");
+        let peer_b = DeviceId::from_id_pk(&[71u8; 32]);
+        let peer_c = DeviceId::from_id_pk(&[72u8; 32]);
+
+        {
+            let mut live = hub.shared.live.lock().unwrap();
+            live.insert(peer_b.clone(), dummy_live_peer(&peer_b));
+            live.insert(peer_c.clone(), dummy_live_peer(&peer_c));
+        }
+        {
+            let mut layout = hub.shared.topology_layout.lock().unwrap();
+            layout.neighbors.insert(
+                DisplayEdge::Right,
+                EdgeNeighbor {
+                    peer_id: peer_b.to_string(),
+                    peer_edge: DisplayEdge::Left,
+                    offset: 0,
+                },
+            );
+            layout.neighbors.insert(
+                DisplayEdge::Bottom,
+                EdgeNeighbor {
+                    peer_id: peer_c.to_string(),
+                    peer_edge: DisplayEdge::Top,
+                    offset: 0,
+                },
+            );
+        }
+
+        // Open roaming tunnel & channel to peer_c while embedded RD targets peer_b.
+        let (tx_c, _rx_c) = tokio::sync::mpsc::channel::<InnerFrame>(64);
+        *hub.shared.input_out.lock().unwrap() = Some((1, tx_c));
+        *hub.shared.input_out_peer.lock().unwrap() = Some(peer_c.clone());
+        *hub.shared.input_peer.lock().unwrap() = Some(peer_c.clone());
+        *hub.shared.active_input_tunnel.lock().unwrap() = Some(ActiveInputTunnelSession {
+            session_id: "tun_c".into(),
+            peer_id: peer_c.to_string(),
+            role: InputTunnelRole::Controller,
+            requested_edge: Some(DisplayEdge::Bottom),
+            entry_x: None,
+            entry_y: None,
+            capture_width: Some(1920),
+            capture_height: Some(1080),
+            started_at_ms: 1,
+            last_activity_ms: 1,
+            pre_arm_epoch: next_pre_arm_epoch(),
+        });
+
+        let mut sm = RemoteSessionStateMachine::new();
+        let _ = sm.request_sent();
+        let _ = sm.accepted();
+        let _ = sm.input_enabled();
+        *hub.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_b".into(),
+                peer_id: peer_b.to_string(),
+                role: InputTunnelRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        // RD peer_b is excluded from roaming targets/approaches/dials while peer_c remains active.
+        assert_eq!(
+            hub.configured_roaming_target(),
+            Some((peer_c.clone(), Some(DisplayEdge::Bottom)))
+        );
+        assert_eq!(
+            hub.approaching_topology_neighbor(1918, 540, 4, 0, 1920, 1080),
+            None,
+            "direct neighbor hosting embedded RD must not be approached for roaming"
+        );
+        assert_eq!(
+            hub.approaching_topology_neighbor(960, 1078, 0, 4, 1920, 1080),
+            Some((DisplayEdge::Bottom, peer_c.clone()))
+        );
+        assert!(
+            hub.open_input(&peer_b).await.is_err(),
+            "open_input must refuse dialing the active embedded RD peer"
+        );
+        assert!(
+            hub.input_tunnel_attach(&peer_b.to_string(), Some(DisplayEdge::Right), None, None)
+                .await
+                .is_err(),
+            "input_tunnel_attach must refuse attaching roaming to the active embedded RD peer"
+        );
+
+        // Physical edge crossing toward peer_c must succeed even while embedded RD to peer_b is open.
+        let crossed = hub
+            .drive_input_delta(960, 1080, 0, 10, 1920, 1080)
+            .expect("crossing to peer_c must succeed during embedded RD");
+        assert_eq!(crossed, Some(ScreenEdge::Bottom));
+        assert_eq!(hub.input_engine_seat(), CursorSeat::Remote);
+        assert!(hub.shared.active_input_tunnel.lock().unwrap().is_some());
+        assert!(hub.input_channel_open_sync());
+
+        hub.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,4 +1,109 @@
+<script module lang="ts">
+  import type { DecodedBinaryFrame } from "../lib/remote/keymap";
+
+  export const STREAM_STALL_MS = 6000;
+
+  export type RemoteErrorBanner = {
+    title: string;
+    detail: string;
+    peerId: string;
+  };
+
+  /**
+   * Decide whether a user-facing diagnostic error banner with a Reconnect
+   * action should be shown over/above the remote desktop stage.
+   */
+  export function deriveRemoteErrorBanner(params: {
+    active: boolean;
+    busy: boolean;
+    streamError?: string | null;
+    stalled: boolean;
+    unexpectedDisconnect: boolean;
+    peerId: string;
+  }): RemoteErrorBanner | null {
+    if (params.busy) return null;
+    const trimmed = params.streamError?.trim() ?? "";
+    if (trimmed) {
+      return {
+        title: params.active ? "远程画面流异常" : "远程桌面会话已中断",
+        detail: trimmed,
+        peerId: params.peerId,
+      };
+    }
+    if (params.active && params.stalled) {
+      return {
+        title: "暂未收到远端画面",
+        detail: "已连接会话但长时间未收到视频帧，可尝试重新连接。",
+        peerId: params.peerId,
+      };
+    }
+    if (!params.active && params.unexpectedDisconnect) {
+      return {
+        title: "远程桌面连接意外断开",
+        detail: "与远端主机的画面会话已结束，可点击重新连接恢复。",
+        peerId: params.peerId,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Drive the binary frame pump loop. Always paints the decoded frame BEFORE
+   * advancing `cursorSeq` or reporting updated `seq` / FPS counters.
+   */
+  export async function runScreenFramePump(opts: {
+    initialSeq: number;
+    fetchFrame: (afterSeq: number, timeoutMs: number, signal?: AbortSignal) => Promise<Uint8Array | null>;
+    parseFrame: (bytes: Uint8Array) => DecodedBinaryFrame | null;
+    paintFrame: (decoded: DecodedBinaryFrame) => boolean;
+    onPainted: (decoded: DecodedBinaryFrame, fps: number | null) => void;
+    isCancelled: () => boolean;
+    signal: AbortSignal;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  }): Promise<void> {
+    const now = opts.now ?? (() => performance.now());
+    const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    let cursorSeq = opts.initialSeq;
+    let windowCount = 0;
+    let windowStart = now();
+
+    while (!opts.isCancelled() && !opts.signal.aborted) {
+      try {
+        const pkt = await opts.fetchFrame(cursorSeq, 250, opts.signal);
+        if (opts.isCancelled() || opts.signal.aborted) break;
+        if (!pkt) continue;
+        const decoded = opts.parseFrame(pkt);
+        if (!decoded) continue;
+
+        // Paint before updating reactive seq/FPS counters so UI never claims
+        // a frame is displayed before putImageData actually ran.
+        if (!opts.paintFrame(decoded)) {
+          await sleep(16);
+          continue;
+        }
+
+        cursorSeq = decoded.seq;
+        windowCount += 1;
+        const t = now();
+        let fps: number | null = null;
+        if (t - windowStart >= 1000) {
+          fps = Math.round((windowCount * 1000) / (t - windowStart));
+          windowCount = 0;
+          windowStart = t;
+        }
+        opts.onPainted(decoded, fps);
+      } catch (err) {
+        if (opts.isCancelled() || opts.signal.aborted) break;
+        if (err instanceof DOMException && err.name === "AbortError") break;
+        await sleep(150);
+      }
+    }
+  }
+</script>
+
 <script lang="ts">
+  import { untrack } from "svelte";
   import type { Device, RemoteInputItem, RemoteSessionStatus } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import {
@@ -8,6 +113,7 @@
     mapClientPointToRemote,
     parseBinaryFrame,
   } from "../lib/remote/keymap";
+  import AlertBanner from "../lib/ui/AlertBanner.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
@@ -51,12 +157,17 @@
   let isFullscreen = $state(false);
   let pageHidden = $state(typeof document !== "undefined" ? document.hidden : false);
   let sessionEpoch = 0;
+  let sessionGen = $state(0);
 
   let frameSeq = $state(0);
   let frameWidth = $state(0);
   let frameHeight = $state(0);
   let measuredFps = $state(0);
   let measuredKbps = $state(0);
+  let streamStalled = $state(false);
+  let unexpectedDisconnect = $state(false);
+  let lastStreamError = $state<string | null>(null);
+  let lastErrorPeer = $state("");
 
   let stageEl = $state<HTMLDivElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
@@ -69,17 +180,33 @@
   let queuedEvents: RemoteInputItem[] = [];
 
   const active = $derived(Boolean(status?.active));
+  const activePeerId = $derived(status?.active ? (status.peer_id || selectedPeer) : "");
+  const activeSessionId = $derived(status?.active ? (status.session_id ?? "") : "");
+  const hasFirstFrame = $derived(frameSeq > 0);
+  const errorBanner = $derived(
+    deriveRemoteErrorBanner({
+      active,
+      busy,
+      streamError: status?.stream_error ?? lastStreamError,
+      stalled: streamStalled,
+      unexpectedDisconnect,
+      peerId: activePeerId || lastErrorPeer || selectedPeer,
+    }),
+  );
 
   const sessionIndicator = $derived.by((): { tone: Status; label: string } => {
     if (busy) return { tone: "connecting", label: "连接中…" };
     if (active) {
+      if (status?.stream_error?.trim()) return { tone: "error", label: "画面流异常" };
+      if (streamStalled && !hasFirstFrame) return { tone: "error", label: "画面响应超时" };
       return frameWidth > 0 ? { tone: "online", label: "实时控制中" } : { tone: "connecting", label: "等待首帧…" };
     }
+    if (errorBanner) return { tone: "error", label: "连接异常" };
     return { tone: "offline", label: "未连接" };
   });
 
   const activeDeviceName = $derived.by(() => {
-    const pid = status?.peer_id || selectedPeer;
+    const pid = status?.peer_id || lastErrorPeer || selectedPeer;
     const match = devices.find((d) => d.id === pid);
     return match ? match.alias || match.name : pid || "远端主机";
   });
@@ -89,7 +216,7 @@
     if (initialPeer) {
       selectedPeer = initialPeer;
       onPeerConsumed?.();
-      if (!active && !busy) {
+      if (!untrack(() => active) && !untrack(() => busy)) {
         void startSession(initialPeer);
       }
       return;
@@ -122,14 +249,19 @@
   });
 
   // Poll session status every 1500ms while active for RTT / throughput / disconnect detection.
+  // Keyed strictly on connection identity (`active`, `activePeerId`, `activeSessionId`), never `status`.
   $effect(() => {
-    if (!active) {
+    const isActive = active;
+    const peerId = activePeerId;
+    const sid = activeSessionId;
+    void sid;
+    if (!isActive || !peerId) {
       measuredFps = 0;
       measuredKbps = 0;
       return;
     }
     let stopped = false;
-    let prevBytes = status?.rx_bytes ?? 0;
+    let prevBytes = untrack(() => status?.rx_bytes ?? 0);
     let prevTime = performance.now();
 
     const id = setInterval(() => {
@@ -152,6 +284,10 @@
             frameSeq = 0;
             frameWidth = 0;
             frameHeight = 0;
+            streamStalled = false;
+            unexpectedDisconnect = true;
+            lastErrorPeer = peerId;
+            lastStreamError = next.stream_error?.trim() || null;
             pushToast("远端桌面会话已断开", "warning");
           }
         })
@@ -164,45 +300,53 @@
     };
   });
 
-  // High-frequency binary frame loop (`GET /api/v1/screen/frame` / Tauri IPC).
+  // Detect stalled startup (active session with zero frames for > STREAM_STALL_MS).
   $effect(() => {
-    if (!active || pageHidden) return;
+    if (!active || pageHidden || hasFirstFrame) {
+      streamStalled = false;
+      return;
+    }
+    const timer = setTimeout(() => {
+      streamStalled = true;
+    }, STREAM_STALL_MS);
+    return () => clearTimeout(timer);
+  });
+
+  // High-frequency binary frame loop (`GET /api/v1/screen/frame` / Tauri IPC).
+  // Keyed strictly on connection identity (`active`, `activePeerId`, `activeSessionId`, `sessionGen`, `pageHidden`),
+  // never on `frameSeq`, so receiving a frame never tears down and restarts the pump.
+  $effect(() => {
+    const isActive = active;
+    const peerId = activePeerId;
+    const sid = activeSessionId;
+    const gen = sessionGen;
+    const hidden = pageHidden;
+    if (!isActive || !peerId || hidden) return;
+    void sid;
+    void gen;
+
     const ctrl = new AbortController();
     let cancelled = false;
-    let cursorSeq = frameSeq;
-    let windowCount = 0;
-    let windowStart = performance.now();
+    const initialSeq = untrack(() => frameSeq);
 
-    const pump = async () => {
-      while (!cancelled && !ctrl.signal.aborted) {
-        try {
-          const pkt = await api.fetchScreenFrame(cursorSeq, 250, ctrl.signal);
-          if (cancelled) break;
-          if (!pkt) continue;
-          const decoded = parseBinaryFrame(pkt);
-          if (!decoded) continue;
-          cursorSeq = decoded.seq;
-          frameSeq = decoded.seq;
-          frameWidth = decoded.width;
-          frameHeight = decoded.height;
-          paintFrame(decoded.width, decoded.height, decoded.rgba);
-
-          windowCount += 1;
-          const now = performance.now();
-          if (now - windowStart >= 1000) {
-            measuredFps = Math.round((windowCount * 1000) / (now - windowStart));
-            windowCount = 0;
-            windowStart = now;
-          }
-        } catch (err) {
-          if (cancelled || ctrl.signal.aborted) break;
-          if (err instanceof DOMException && err.name === "AbortError") break;
-          await new Promise((r) => setTimeout(r, 150));
+    void runScreenFramePump({
+      initialSeq,
+      fetchFrame: (afterSeq, timeoutMs, signal) => api.fetchScreenFrame(afterSeq, timeoutMs, signal),
+      parseFrame: parseBinaryFrame,
+      paintFrame: (decoded) => paintFrame(decoded.width, decoded.height, decoded.rgba),
+      onPainted: (decoded, fps) => {
+        frameSeq = decoded.seq;
+        frameWidth = decoded.width;
+        frameHeight = decoded.height;
+        streamStalled = false;
+        if (fps !== null) {
+          measuredFps = fps;
         }
-      }
-    };
+      },
+      isCancelled: () => cancelled,
+      signal: ctrl.signal,
+    });
 
-    void pump();
     return () => {
       cancelled = true;
       ctrl.abort();
@@ -244,21 +388,22 @@
     };
   });
 
-  function paintFrame(width: number, height: number, rgba: Uint8ClampedArray<ArrayBuffer>) {
+  function paintFrame(width: number, height: number, rgba: Uint8ClampedArray<ArrayBuffer>): boolean {
     const el = canvasEl;
-    if (!el) return;
+    if (!el) return false;
     if (el.width !== width || el.height !== height) {
       el.width = width;
       el.height = height;
       imageDataCache = null;
     }
     const ctx = el.getContext("2d", { alpha: false });
-    if (!ctx) return;
+    if (!ctx) return false;
     if (!imageDataCache || imageDataCache.w !== width || imageDataCache.h !== height) {
       imageDataCache = { w: width, h: height, img: ctx.createImageData(width, height) };
     }
     imageDataCache.img.data.set(rgba);
     ctx.putImageData(imageDataCache.img, 0, 0);
+    return true;
   }
 
   async function flushInputQueue() {
@@ -396,32 +541,66 @@
     sendImmediate([{ kind: "key", code: vk, down, mods: domEventMods(e) }]);
   }
 
-  async function startSession(peerOverride?: string) {
-    const peer = peerOverride || selectedPeer;
-    if (!peer || busy) return;
+  async function doStartSession(peer: string) {
     busy = true;
     sessionEpoch += 1;
+    sessionGen += 1;
     frameSeq = 0;
     frameWidth = 0;
     frameHeight = 0;
+    streamStalled = false;
+    unexpectedDisconnect = false;
+    lastStreamError = null;
     try {
       const next = await api.startRemoteSession({ peer, preset, embedded_viewer: true });
       sessionEpoch += 1;
       status = next;
       if (next.preset) preset = next.preset;
-      pushToast(`已连接到 ${activeDeviceName}`, "success");
-      queueMicrotask(() => canvasEl?.focus());
+      if (next.active) {
+        pushToast(`已连接到 ${activeDeviceName}`, "success");
+        queueMicrotask(() => canvasEl?.focus());
+      } else if (next.stream_error?.trim()) {
+        lastErrorPeer = peer;
+        lastStreamError = next.stream_error.trim();
+      }
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error", 6000);
+      lastErrorPeer = peer;
+      lastStreamError = err instanceof Error ? err.message : String(err);
+      pushToast(lastStreamError, "error", 6000);
     } finally {
       busy = false;
     }
+  }
+
+  async function startSession(peerOverride?: string) {
+    const peer = peerOverride || selectedPeer;
+    if (!peer || busy) return;
+    await doStartSession(peer);
+  }
+
+  async function reconnectSession() {
+    const peer = errorBanner?.peerId || status?.peer_id || lastErrorPeer || selectedPeer;
+    if (!peer || busy) return;
+    busy = true;
+    sessionEpoch += 1;
+    if (active) {
+      try {
+        await api.stopRemoteSession({ reason: "user reconnect" });
+      } catch {
+        // best-effort teardown before re-establishing the stream
+      }
+    }
+    await doStartSession(peer);
   }
 
   async function stopSession() {
     if (busy) return;
     busy = true;
     sessionEpoch += 1;
+    sessionGen += 1;
+    unexpectedDisconnect = false;
+    streamStalled = false;
+    lastStreamError = null;
     try {
       const next = await api.stopRemoteSession({ reason: "user disconnected" });
       sessionEpoch += 1;
@@ -564,8 +743,26 @@
 
 <div
   bind:this={stageEl}
-  class="panel relative flex min-h-[440px] flex-1 items-center justify-center overflow-auto bg-[#0b0e14] p-2"
+  data-remote-stage="1"
+  class="panel relative flex w-full flex-1 flex-col items-center justify-center overflow-auto bg-[#0b0e14] p-2 {isFullscreen
+    ? 'h-full min-h-full'
+    : 'min-h-[440px] h-[clamp(440px,calc(100vh-240px),860px)]'}"
 >
+  {#if errorBanner}
+    <div
+      data-testid="remote-error-banner"
+      class="{active ? 'absolute inset-x-3 top-3 z-20' : 'mb-3 w-full max-w-[680px] z-20'} shadow-lg"
+    >
+      <AlertBanner
+        tone="danger"
+        title={errorBanner.title}
+        description={errorBanner.detail}
+        actionText={errorBanner.peerId ? "重新连接" : ""}
+        onaction={() => void reconnectSession()}
+      />
+    </div>
+  {/if}
+
   {#if !active}
     <EmptyState
       icon="desktop"
@@ -576,7 +773,7 @@
     >
     </EmptyState>
     {#if onlineTrusted.length > 0}
-      <div class="absolute bottom-5 flex flex-wrap justify-center gap-2">
+      <div class="mt-3 flex flex-wrap justify-center gap-2">
         {#each onlineTrusted as d (d.id)}
           <button
             type="button"
@@ -621,7 +818,7 @@
       }}
     ></canvas>
 
-    {#if frameSeq === 0}
+    {#if frameSeq === 0 && !errorBanner}
       <div class="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55 text-xs text-white/80">
         正在请求 {activeDeviceName} 的 H.264 画面…
       </div>

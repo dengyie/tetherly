@@ -143,7 +143,12 @@ const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn emit_to_visible<S: Serialize + Clone>(app: &AppHandle, channel: &str, payload: &S) {
     for label in app.webview_windows().keys() {
-        if label != "drag-badge" && crate::trayui::is_window_visible_cached(label) {
+        // Keep the lightweight `"tray-panel"` subscribed to SSE even while
+        // hidden so opening it does not trigger a 7-request HTTP hydration stampede.
+        if label != "drag-badge"
+            && (label == crate::trayui::TRAY_PANEL_LABEL
+                || crate::trayui::is_window_visible_cached(label))
+        {
             let _ = app.emit_to(label, channel, payload.clone());
         }
     }

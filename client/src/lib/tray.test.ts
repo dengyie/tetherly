@@ -2,8 +2,9 @@
 // frameless window. The shell opens it with the #tray fragment; these tests
 // mount App with that fragment pre-set and drive the MockTransport seam.
 import { render, screen, waitFor } from "@testing-library/svelte";
-import { afterEach, describe, expect, it } from "vitest";
-import App from "../App.svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import App, { shouldWakeHydrate, WAKE_HYDRATE_STALE_MS } from "../App.svelte";
+import { createTrayResizeCoalescer } from "../routes/Tray.svelte";
 import { MockTransport } from "../lib/transport/mock";
 import type { Device, Input, Snapshot, Transfer, Transfers } from "../lib/api/gen/api";
 import type { TauriBridge } from "../lib/transport/tauri";
@@ -293,7 +294,7 @@ describe("tray panel compact route", () => {
     });
   });
 
-  it("isTauri window-visibility triggers re-hydration and navigate opens RemoteDesktop", async () => {
+  it("isTauri window-visibility skips redundant hydration while SSE is live and re-hydrates when resyncing", async () => {
     const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
     const apiCalls: Array<{ method: string; path: string; body: unknown }> = [];
     const snap = snapshot([device("d1", "DESKTOP")]);
@@ -336,6 +337,15 @@ describe("tray panel compact route", () => {
     render(App);
     await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/system")).toHaveLength(1));
 
+    // SSE is live and freshly synced: tray/window open must NOT re-fire 7 hydration GETs.
+    const countBeforeWake = apiCalls.length;
+    emit("tetherly://window-visibility", { visible: true });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(apiCalls.length).toBe(countBeforeWake);
+    expect(apiCalls.filter((c) => c.path === "/api/v1/system")).toHaveLength(1);
+
+    // When SSE is not live (e.g. resyncing), window-visibility DOES trigger re-hydration.
+    emit("tetherly://link", "resyncing");
     emit("tetherly://window-visibility", { visible: true });
     await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/system")).toHaveLength(2));
 
@@ -348,5 +358,85 @@ describe("tray panel compact route", () => {
         body: { peer: "d1", preset: "smooth", embedded_viewer: true },
       }),
     );
+  });
+
+  it("shouldWakeHydrate skips when SSE is live and fresh, and hydrates when disconnected or stale", () => {
+    const base = {
+      linkState: "live" as const,
+      hydratedOnce: true,
+      lastSyncMs: 10_000,
+      lastWakeMs: 0,
+    };
+
+    // Live and within 15s -> skip redundant fetch.
+    expect(shouldWakeHydrate({ ...base, nowMs: 15_000 })).toBe(false);
+    expect(shouldWakeHydrate({ ...base, nowMs: 10_000 + WAKE_HYDRATE_STALE_MS })).toBe(false);
+
+    // Stale (>15s since last sync) -> hydrate.
+    expect(shouldWakeHydrate({ ...base, nowMs: 10_000 + WAKE_HYDRATE_STALE_MS + 1 })).toBe(true);
+
+    // Disconnected / resyncing -> hydrate even if recent.
+    expect(shouldWakeHydrate({ ...base, linkState: "offline", nowMs: 11_000 })).toBe(true);
+    expect(shouldWakeHydrate({ ...base, linkState: "resyncing", nowMs: 11_000 })).toBe(true);
+
+    // Never hydrated yet -> hydrate.
+    expect(shouldWakeHydrate({ ...base, hydratedOnce: false, nowMs: 11_000 })).toBe(true);
+
+    // Debounced within 250ms -> skip.
+    expect(shouldWakeHydrate({ ...base, linkState: "offline", lastWakeMs: 10_900, nowMs: 11_000 })).toBe(false);
+  });
+
+  it("createTrayResizeCoalescer batches rAF callbacks and suppresses duplicate / <=1px jitter", () => {
+    const queued: Array<() => void> = [];
+    const canceled: number[] = [];
+    let nextId = 1;
+    let currentSize = { width: 380, height: 320 };
+    const emitted: number[] = [];
+
+    const coalescer = createTrayResizeCoalescer({
+      measure: () => currentSize,
+      emit: (h) => emitted.push(h),
+      scheduleFrame: (cb) => {
+        queued.push(cb);
+        return nextId++;
+      },
+      cancelFrame: (id) => {
+        canceled.push(id);
+      },
+    });
+
+    // Multiple ResizeObserver notifications in the same frame coalesce to 1 rAF.
+    coalescer.schedule();
+    coalescer.schedule();
+    coalescer.schedule();
+    expect(queued).toHaveLength(1);
+    queued.shift()!();
+    expect(emitted).toEqual([320]);
+
+    // Identical size -> suppressed.
+    coalescer.schedule();
+    queued.shift()!();
+    expect(emitted).toEqual([320]);
+
+    // Sub-pixel / 1px jitter -> suppressed.
+    currentSize = { width: 380, height: 321 };
+    coalescer.schedule();
+    queued.shift()!();
+    expect(emitted).toEqual([320]);
+
+    // Meaningful height change (>1px) -> emitted once.
+    currentSize = { width: 380, height: 368 };
+    coalescer.schedule();
+    queued.shift()!();
+    expect(emitted).toEqual([320, 368]);
+
+    // Dispose cancels any pending frame and blocks further emission.
+    coalescer.schedule();
+    expect(queued).toHaveLength(1);
+    coalescer.dispose();
+    expect(canceled).toEqual([5]);
+    vi.fn();
+    queued.shift()!();
+    expect(emitted).toEqual([320, 368]);
   });
 });

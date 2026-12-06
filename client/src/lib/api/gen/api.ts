@@ -1395,5 +1395,5 @@ export type RemoteSessionInputRequest = { events: Array<RemoteInputItem>, };
 
 export type RemoteSessionInputReport = { ok: boolean, sent: number, };
 
-export type RemoteSessionStatus = { ok: boolean, active: boolean, phase: string, session_id?: string, peer_id?: string, screen_width?: number, screen_height?: number, viewer_pid?: number, preset?: string, codec?: string, rtt_ms?: number, rx_frames: number, rx_bytes: number, message: string, timestamp_ms: number, };
+export type RemoteSessionStatus = { ok: boolean, active: boolean, phase: string, session_id?: string, peer_id?: string, screen_width?: number, screen_height?: number, viewer_pid?: number, preset?: string, codec?: string, rtt_ms?: number, rx_frames: number, rx_bytes: number, stream_error?: string, message: string, timestamp_ms: number, };
 

@@ -622,6 +622,9 @@ pub struct RemoteSessionStatus {
     pub rx_frames: u64,
     #[cfg_attr(test, ts(type = "number"))]
     pub rx_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "string"))]
+    pub stream_error: Option<String>,
     pub message: String,
     #[cfg_attr(test, ts(type = "number"))]
     pub timestamp_ms: u64,

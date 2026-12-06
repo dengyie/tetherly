@@ -1,3 +1,33 @@
+<script module lang="ts">
+  import type { LinkState } from "./lib/transport/transport";
+
+  export const WAKE_HYDRATE_STALE_MS = 15_000;
+  export const WAKE_HYDRATE_DEBOUNCE_MS = 250;
+
+  /**
+   * Decide whether a window-visibility / focus wake should fire REST hydration.
+   * When SSE is live and recently synced, cached store state is already fresh
+   * and tray/window opens can render in 0ms without firing redundant requests.
+   */
+  export function shouldWakeHydrate(opts: {
+    linkState: LinkState;
+    hydratedOnce: boolean;
+    lastSyncMs: number;
+    lastWakeMs: number;
+    nowMs: number;
+    staleMs?: number;
+    debounceMs?: number;
+  }): boolean {
+    const staleMs = opts.staleMs ?? WAKE_HYDRATE_STALE_MS;
+    const debounceMs = opts.debounceMs ?? WAKE_HYDRATE_DEBOUNCE_MS;
+    if (opts.nowMs - opts.lastWakeMs < debounceMs) return false;
+    if (!opts.hydratedOnce) return true;
+    if (opts.linkState !== "live") return true;
+    if (opts.lastSyncMs <= 0) return true;
+    return opts.nowMs - opts.lastSyncMs > staleMs;
+  }
+</script>
+
 <script lang="ts">
   import { isShelfInvalidation } from "./lib/shelf";
   import { onMount } from "svelte";
@@ -226,7 +256,12 @@
     let ac = initialActivity();
     const changed: Record<HydratedSection, number> = { layout: 0, settings: 0, transfers: 0, inbox: 0, activity: 0 };
 
+    let currentLinkState: LinkState = "connecting";
+    let lastSyncMs = 0;
+    let hydrationInFlight = 0;
+
     const apply = (ev: { id: number; type: string; data: unknown }) => {
+      lastSyncMs = Date.now();
       if (ev.type === "snapshot") {
         const snap = ev.data as Snapshot;
         d = applySnapshot(d, snap);
@@ -271,7 +306,10 @@
       if (needCore && coreHydrateTimer === null) {
         const runCore = () => {
           if (!stopped && (!sawRealSnapshot || force)) {
-            void hydrateCoreSnapshot(client, () => stopped || (sawRealSnapshot && !force), apply, seq);
+            hydrationInFlight += 1;
+            void hydrateCoreSnapshot(client, () => stopped || (sawRealSnapshot && !force), apply, seq).finally(() => {
+              hydrationInFlight = Math.max(0, hydrationInFlight - 1);
+            });
           }
         };
         if (isTauri()) {
@@ -290,13 +328,16 @@
         return;
       }
       lastSectionsHydrateMs = now;
+      hydrationInFlight += 1;
       void hydrateSections(
         client,
         (section) => stopped || changed[section] !== before[section],
         apply,
         seq,
         targetSections,
-      );
+      ).finally(() => {
+        hydrationInFlight = Math.max(0, hydrationInFlight - 1);
+      });
     };
     refreshImpl = () => triggerHydration(0, true, true);
 
@@ -365,6 +406,7 @@
         }
       },
       (st) => {
+        currentLinkState = st;
         linkState.set(st);
         if (st === "live") bannerDismissed = false;
         if ((st === "live" || st === "resyncing") && !hydratedOnce) {
@@ -378,7 +420,18 @@
     let lastWakeHydrateMs = 0;
     const wakeHydrate = () => {
       const now = Date.now();
-      if (now - lastWakeHydrateMs < 250) return;
+      if (
+        !shouldWakeHydrate({
+          linkState: currentLinkState,
+          hydratedOnce,
+          lastSyncMs,
+          lastWakeMs: lastWakeHydrateMs,
+          nowMs: now,
+        })
+      ) {
+        return;
+      }
+      if (currentLinkState === "live" && hydrationInFlight > 0) return;
       lastWakeHydrateMs = now;
       triggerHydration(0, true, true);
     };

@@ -47,13 +47,17 @@ use webview2_com::{
 };
 use windows062::core::{Interface, PCWSTR, PWSTR};
 use windows062::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, S_OK, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    RECT, S_OK, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -62,12 +66,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowRect, IsWindowVisible, KillTimer, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW,
+    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, MSG, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use super::windows_tray::{to_wide, PANEL_H, PANEL_MAX_H, PANEL_MIN_H, PANEL_W, TRAY_ICON_ID};
@@ -76,6 +81,56 @@ use super::windows_tray::{to_wide, PANEL_H, PANEL_MAX_H, PANEL_MIN_H, PANEL_W, T
 const PANEL_GAP: f64 = 8.0;
 /// Panel window class; the daemon finds the child's window by it.
 const CLASS_NAME: &str = "TetherlyTrayPanel";
+/// Legacy/alternate daemon panel class name checked when sweeping stray popups.
+const CLASS_NAME_ALT: &str = "TetherlyDaemonTrayPanel";
+/// Per-session named mutex preventing stacked duplicate daemon tray panels.
+const PANEL_MUTEX_NAME: &str = "Local\\TetherlyDaemonTrayPanelSingleInstance";
+
+fn is_panel_window_match(class_name: &str, title: &str) -> bool {
+    class_name == CLASS_NAME
+        || class_name == CLASS_NAME_ALT
+        || (class_name.starts_with("TetherlyTray") && title == "Tetherly")
+}
+
+unsafe extern "system" fn enum_panel_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut class_buf = [0u16; 128];
+    let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+    if class_len <= 0 {
+        return 1;
+    }
+    let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+    let mut title_buf = [0u16; 128];
+    let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+    let title = if title_len > 0 {
+        String::from_utf16_lossy(&title_buf[..title_len as usize])
+    } else {
+        String::new()
+    };
+    if is_panel_window_match(&class_name, &title) {
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        if lparam != 0 {
+            let count = unsafe { &mut *(lparam as *mut usize) };
+            *count += 1;
+        }
+    }
+    1
+}
+
+/// Enumerate and hide/close ALL `TetherlyTrayPanel` / `TetherlyDaemonTrayPanel`
+/// windows across any stray child processes so popups can never stack.
+fn close_all_existing_panel_windows() -> usize {
+    let mut closed = 0usize;
+    unsafe {
+        EnumWindows(
+            Some(enum_panel_windows_proc),
+            (&mut closed as *mut usize) as LPARAM,
+        );
+    }
+    closed
+}
 /// Window backdrop behind the (93%-opaque) page surface — matches the SPA's
 /// dark `--bg` so the 7% bleed reads as depth, not as a white halo.
 const BACKDROP_BGR: u32 = 0x001C_1714;
@@ -119,12 +174,10 @@ pub(super) mod launcher {
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowW, PostMessageW, WM_CLOSE,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-    use super::super::windows_tray::{to_wide, RETOGGLE_GUARD_MS};
-    use super::{icon_anchor, CLASS_NAME};
+    use super::super::windows_tray::RETOGGLE_GUARD_MS;
+    use super::{close_all_existing_panel_windows, icon_anchor};
 
     struct Child {
         process: HANDLE,
@@ -217,18 +270,14 @@ pub(super) mod launcher {
         spawn(tray_hwnd, ui_port)
     }
 
-    /// Ask a live child to close (it exits on `WM_CLOSE`); a child that has
-    /// not even created its window yet is terminated instead.
+    /// Ask any live/stray panel windows to hide and close (`EnumWindows`); a
+    /// tracked child that has not created its window yet is terminated instead.
     pub(in super::super) fn hide() {
+        let closed = close_all_existing_panel_windows();
         if !is_running() {
             return;
         }
-        let class = to_wide(CLASS_NAME);
-        let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
-        if !hwnd.is_null() {
-            unsafe {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
+        if closed > 0 {
             return;
         }
         CHILD.with(|slot| {
@@ -283,6 +332,11 @@ pub(super) mod launcher {
     }
 
     fn spawn(tray_hwnd: windows_sys::Win32::Foundation::HWND, ui_port: u16) -> bool {
+        if is_running() {
+            hide();
+        } else {
+            let _ = close_all_existing_panel_windows();
+        }
         // Drop the previous (exited) child's handle before replacing it.
         CHILD.with(|slot| slot.borrow_mut().take());
 
@@ -432,6 +486,26 @@ pub(super) mod launcher {
             tetherly_loopback::set_port_api_token(port, None);
             let _ = std::fs::remove_dir_all(&dir);
         }
+
+        #[test]
+        fn panel_window_matcher_targets_only_daemon_tray_panel_classes() {
+            assert!(super::super::is_panel_window_match(
+                "TetherlyTrayPanel",
+                "Tetherly"
+            ));
+            assert!(super::super::is_panel_window_match(
+                "TetherlyDaemonTrayPanel",
+                ""
+            ));
+            assert!(!super::super::is_panel_window_match(
+                "WRY_WEBVIEW",
+                "Tetherly"
+            ));
+            assert!(!super::super::is_panel_window_match(
+                "Chrome_WidgetWin_1",
+                "Tetherly"
+            ));
+        }
     }
 }
 
@@ -463,6 +537,38 @@ thread_local! {
     static EXIT_CODE: Cell<i32> = const { Cell::new(EXIT_OK) };
 }
 
+struct SingleInstanceMutex(HANDLE);
+
+impl SingleInstanceMutex {
+    fn acquire() -> Option<Self> {
+        let name = to_wide(PANEL_MUTEX_NAME);
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+        if handle.is_null() {
+            return None;
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let _ = close_all_existing_panel_windows();
+            let wait = unsafe { WaitForSingleObject(handle, 1200) };
+            if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return None;
+            }
+        }
+        Some(Self(handle))
+    }
+}
+
+impl Drop for SingleInstanceMutex {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
 /// Child entry (`tetherly tray-panel`): show the panel anchored at the
 /// daemon's tray icon and pump messages until it hides. Returns the process
 /// exit code. Runs on the calling thread, which becomes the STA.
@@ -472,6 +578,16 @@ pub fn run_tray_panel_process(
     anchor_x: i32,
     anchor_y: i32,
 ) -> i32 {
+    let Some(_instance_guard) = SingleInstanceMutex::acquire() else {
+        tracing::info!(
+            ui_port,
+            pid = std::process::id(),
+            "tray panel: another instance already active, exiting"
+        );
+        return EXIT_OK;
+    };
+    let _ = close_all_existing_panel_windows();
+
     unsafe {
         // The panel sizes itself from `GetDpiForWindow`, which only reports
         // the real monitor DPI on a per-monitor-aware thread; the daemon exe

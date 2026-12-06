@@ -134,16 +134,30 @@ pub const SCREEN_DAMAGE_BLOCK_SIZE: usize = 32;
 /// Same shape as the input window: the wire is a live stream, not a log.
 pub const SCREEN_SEQ_WINDOW: u64 = 65_536;
 
-/// Payload bytes accepted for one screen frame. The Noise inner frame caps at
-/// `INNER_PAYLOAD_MAX` per fragment, so a full-resolution frame travels as
-/// several inner frames (see `SCREEN_FRAG_MAGIC` and `ScreenFrame::to_frames`);
-/// this is the hard ceiling the codec enforces on the concatenated pixel body.
-/// 8 MiB fits one 1920x1080 BGRA frame worst case even uncompressed; any
-/// realistic zstd-compressed frame sits far below it.
-pub const SCREEN_PAYLOAD_MAX: usize = 8 * 1024 * 1024;
+/// Payload bytes accepted on the wire for one assembled screen frame
+/// (31-byte `TMV1` header + body). The Noise inner frame caps at
+/// `INNER_PAYLOAD_MAX` per fragment, so a large frame travels as several
+/// `TMF1` fragments (<= 257 chunks at ~64 KiB; see `ScreenFrame::to_frames`).
+/// 16 MiB comfortably fits a raw 2560x1600x4 frame (16.38 MB) or any
+/// compressed 4K keyframe while bounding memory per assembled wire frame.
+pub const SCREEN_PAYLOAD_MAX: usize = 16 * 1024 * 1024;
+
+/// Maximum uncompressed decoded pixel buffer accepted for a single screen
+/// frame (`w * h * bpp`). Decoupled from `SCREEN_PAYLOAD_MAX` so compressed
+/// 4K frames (`3840x2160x4 = 33.18 MB`) and 5K frames are accepted up to 64 MiB
+/// while still blocking hostile peer rects (which can reach ~17 GB at u16::MAX).
+pub const SCREEN_DECODED_BYTES_MAX: usize = 64 * 1024 * 1024;
 
 /// Maximum in-flight frame tracking entries kept by ScreenSender.
 pub const SCREEN_IN_FLIGHT_MAX: usize = 64;
+
+/// Time-to-live for an unacknowledged in-flight entry in microseconds (5s).
+/// Entries older than this are reaped so lost Acks never wedge congestion.
+pub const SCREEN_IN_FLIGHT_TTL_US: u64 = 5_000_000;
+
+/// Stall timeout in microseconds (2s): if frames remain in-flight without
+/// any Ack for this duration, in-flight state is reset and IDR is requested.
+pub const SCREEN_IN_FLIGHT_STALL_TIMEOUT_US: u64 = 2_000_000;
 
 /// In-flight frame count threshold indicating link congestion (v1.93 / ADR-080).
 /// At 30fps pacing, 8 unacked frames equals ~267ms of queued video latency.
@@ -1757,7 +1771,11 @@ impl ScreenFrame {
     }
 
     pub fn encode_payload(&self) -> Result<Vec<u8>, CoreError> {
-        if self.bytes.len() > SCREEN_PAYLOAD_MAX {
+        const HEADER: usize = 31;
+        if self.rect.pixel_bytes(self.format) > SCREEN_DECODED_BYTES_MAX {
+            return Err(CoreError::ScreenTooLarge);
+        }
+        if HEADER.saturating_add(self.bytes.len()) > SCREEN_PAYLOAD_MAX {
             return Err(CoreError::ScreenTooLarge);
         }
         let header = self.encode_header();
@@ -1867,18 +1885,19 @@ impl ScreenFrame {
         let stride = u32::from_be_bytes(payload[27..31].try_into().unwrap());
         let rect = ScreenRect::new(x, y, w, h)?;
         // The decoded body is `w*h*bpp`; `w,h` are peer-controlled u16, so this
-        // can reach ~17 GB. Cap it here (the whole-frame payload cap does not
-        // cover the *decoded* size) so a small compressed frame cannot drive an
-        // unbounded allocation in the decoder that follows.
-        if rect.pixel_bytes(format) > SCREEN_PAYLOAD_MAX {
+        // can reach ~17 GB. Cap decoded size against `SCREEN_DECODED_BYTES_MAX`
+        // independently of the compressed wire budget `SCREEN_PAYLOAD_MAX` so
+        // compressed 2560x1600 / 4K frames are accepted without allowing an
+        // unbounded allocation in the decoder.
+        if rect.pixel_bytes(format) > SCREEN_DECODED_BYTES_MAX {
+            return Err(CoreError::ScreenTooLarge);
+        }
+        if payload.len() > SCREEN_PAYLOAD_MAX {
             return Err(CoreError::ScreenTooLarge);
         }
         let bytes = payload[HEADER..].to_vec();
         if bytes.is_empty() {
             return Err(CoreError::ScreenFrame);
-        }
-        if bytes.len() > SCREEN_PAYLOAD_MAX {
-            return Err(CoreError::ScreenTooLarge);
         }
         // A packed raw frame must be exact. A compressed frame may shrink, but
         // the caller must never claim a raw body larger than the rect allows.

@@ -65,7 +65,8 @@ pub fn needs_reclaim(settings: &serde_json::Value) -> bool {
 
 /// While the link is up, fallback safety-net check if the daemon reclaimed the
 /// tray during a sleep/wake gap (steady-state reclaim is driven by SSE `settings.changed`).
-pub const RECHECK: Duration = Duration::from_secs(30);
+/// Matches `tetherly_api::TRAY_TAKEOVER_RECLAIM_MS` (10_000 ms).
+pub const RECHECK: Duration = Duration::from_secs(10);
 
 pub async fn recheck(daemon: &Daemon) -> bool {
     if let Ok(r) = daemon.request("GET", "/api/v1/settings", None).await {

@@ -113,6 +113,23 @@ pub struct ActiveRemoteSessionState {
 pub struct RemoteSessionState {
     pub state: ActiveRemoteSessionState,
     pub machine: RemoteSessionStateMachine,
+    /// True when the controller is an embedded WebView window (input comes from
+    /// DOM events via `remote_session_input`, decoupled from physical roaming).
+    pub embedded: bool,
+}
+
+/// Dedicated outbound `45719` channel and sequence state for an embedded Remote
+/// Desktop session (`embedded = true`), completely isolated from physical
+/// edge-roaming (`input_out`, `active_input_tunnel`, `input_engine`).
+pub(crate) struct RemoteSessionInputChannel {
+    pub(crate) gen_id: u64,
+    pub(crate) peer_id: DeviceId,
+    #[allow(dead_code)]
+    pub(crate) peer_addr: SocketAddr,
+    pub(crate) tx: mpsc::Sender<InnerFrame>,
+    pub(crate) next_seq: u64,
+    pub(crate) rem_x: i32,
+    pub(crate) rem_y: i32,
 }
 
 impl std::ops::Deref for RemoteSessionState {
@@ -328,10 +345,11 @@ mod tunnel;
 
 impl Node {
     pub(super) fn policy_keymap_name(&self) -> Option<String> {
-        // ADR-138: while a remote session is active on the controller side,
-        // the host's suggested preset (from the session resp) wins over the
-        // local operator policy — the target decided how its keys translate.
-        if self.remote_session_active() {
+        // ADR-138: while a non-embedded full-grab remote session owns physical
+        // input on the controller side, the host's suggested preset wins over
+        // the local operator policy. Embedded RD uses its own DOM input stream
+        // and must never alter physical roaming keymaps.
+        if self.remote_session_locks_local_roaming() {
             if let Some(km) = self
                 .shared
                 .remote_session_keymap
@@ -459,6 +477,7 @@ impl Node {
         if width <= 0 || height <= 0 {
             return None;
         }
+        let embedded_rd_peer = self.embedded_remote_session_peer();
         let layout = self.shared.topology_layout.lock().expect("topology_layout");
         if layout.neighbors.is_empty() {
             return None;
@@ -490,6 +509,9 @@ impl Node {
             let Some(n) = layout.neighbors.get(&edge) else {
                 continue;
             };
+            if embedded_rd_peer.as_deref() == Some(n.peer_id.as_str()) {
+                continue;
+            }
             let Ok(id) = DeviceId::parse(&n.peer_id) else {
                 continue;
             };

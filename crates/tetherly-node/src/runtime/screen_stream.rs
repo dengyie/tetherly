@@ -56,11 +56,24 @@ impl Node {
         SocketAddr::from(([127, 0, 0, 1], self.screen_port()))
     }
 
+    pub(super) fn clear_screen_last_error(&self) {
+        if let Ok(mut guard) = self.shared.screen_last_error.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(super) fn set_screen_last_error(&self, msg: impl Into<String>) {
+        if let Ok(mut guard) = self.shared.screen_last_error.lock() {
+            *guard = Some(msg.into());
+        }
+    }
+
     /// Open the resume-only screen channel 45720 as the **visitor**: this node
     /// dials a trusted peer to view its screen. Pairing on 45720 is refused.
     /// Frames only start flowing after the host calls `allow()` locally and the
     /// host responds to our `Start`. Real capture is Manual-required.
     pub async fn open_screen(&self, peer: &DeviceId) -> Result<(), tetherly_net::NetError> {
+        self.clear_screen_last_error();
         let addr = {
             let live = self.shared.live.lock().expect("live");
             let p = live
@@ -69,7 +82,14 @@ impl Node {
             let port = p.screen_port.ok_or(tetherly_net::NetError::Handshake)?;
             SocketAddr::new(p.addr.ip(), port)
         };
-        let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
+        let stream = match super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_screen_last_error(format!("screen channel connect failed: {e}"));
+                return Err(e.into());
+            }
+        };
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.screen_only = true;
@@ -77,10 +97,14 @@ impl Node {
             Ok(s) => s,
             Err(e) => {
                 self.shared.telemetry.record_handshake_failed();
+                self.set_screen_last_error(format!("screen channel handshake failed: {e}"));
                 return Err(e);
             }
         };
-        self.admit_channel(&sess, Some(peer), "screen")?;
+        if let Err(e) = self.admit_channel(&sess, Some(peer), "screen") {
+            self.set_screen_last_error(format!("screen channel admit failed: {e}"));
+            return Err(e);
+        }
         self.attach_screen_client(sess).await;
         Ok(())
     }
@@ -113,7 +137,10 @@ impl Node {
     /// at its own cadence (CLI loop on real hardware).
     pub(super) async fn attach_screen_server(&self, mut sess: ActiveSession) {
         let peer_id = sess.peer_id.clone();
-        let (tx, mut rx) = mpsc::channel::<InnerFrame>(SCREEN_QUEUE_DEPTH);
+        self.clear_screen_last_error();
+        // Capacity >= 384 covers a full 16 MiB `SCREEN_PAYLOAD_MAX` frame
+        // (up to 257 TMF1 fragments) plus RS FEC parity shards.
+        let (tx, mut rx) = mpsc::channel::<InnerFrame>(SCREEN_QUEUE_DEPTH.max(384));
         // Claim one generation for every screen role. Registration and the
         // generation claim are serialized with teardown so an old pump cannot
         // check ownership, yield, and clear a replacement's state.
@@ -133,13 +160,42 @@ impl Node {
                 if !displays.is_empty() {
                     engine.set_displays(displays);
                 }
+                engine.reset_in_flight();
                 engine.on_peer_connected();
             }
             *self.shared.screen_out.lock().await = Some(tx.clone());
             *self.shared.screen_peer.lock().expect("screen_peer") = Some(peer_id.clone());
             gen
         };
+        self.shared.screen_source.force_idr();
+        if let Some(sel) = &self.shared.screen_encode_codec {
+            sel.force_idr();
+        }
         self.refresh_screen_codec();
+        {
+            let codec_name = self
+                .shared
+                .screen_encode_codec
+                .as_ref()
+                .map(|c| c.active_name())
+                .unwrap_or("zstd");
+            let (fps, scale_pct, bitrate_kbps) = {
+                let engine = self.shared.screen_engine.lock().expect("screen");
+                (
+                    engine.fps_target(),
+                    engine.scale_pct(),
+                    engine.bitrate_bps() / 1000,
+                )
+            };
+            tracing::info!(
+                peer = %peer_id,
+                codec = codec_name,
+                fps,
+                scale_pct,
+                bitrate_kbps,
+                "screen host session attached"
+            );
+        }
         // A new screen session re-evaluates every ADR-083/084/085 bandwidth
         // tier from scratch — not just bitrate. The fps/scale/profile flags
         // gate first-frame tier selection too; leaving them set would pin a
@@ -169,10 +225,12 @@ impl Node {
         // engine. The session's send/recv is the wire; the pump task below
         // produces frames on the timer.
         tokio::spawn(async move {
+            let close_reason: &'static str;
             loop {
                 tokio::select! {
                     _ = stop.changed() => {
                         if *stop.borrow() {
+                            close_reason = "shutdown";
                             break;
                         }
                     }
@@ -181,11 +239,15 @@ impl Node {
                             Some(frame) => {
                                 let f_len = (frame.payload.len() + 12) as u64;
                                 if sess.send_bounded(frame).await.is_err() {
+                                    close_reason = "send_error";
                                     break;
                                 }
                                 node.shared.telemetry.record_screen_tx(f_len);
                             }
-                            None => break,
+                            None => {
+                                close_reason = "outbound_closed";
+                                break;
+                            }
                         }
                     }
                     inbound = sess.recv_inner() => {
@@ -991,11 +1053,16 @@ impl Node {
                                     }
                                 }
                             }
-                            Err(_) => break,
+                            Err(e) => {
+                                tracing::info!(peer = %peer_id, %e, "screen host session recv ended");
+                                close_reason = "recv_error";
+                                break;
+                            }
                         }
                     }
                 }
             }
+            tracing::info!(peer = %peer_id, reason = close_reason, "screen host session closed");
             // Session-owned teardown: registration lock covers the generation
             // check and every session-scoped slot/state mutation. No await is
             // allowed while ownership is being decided or state is cleared.
@@ -1055,6 +1122,7 @@ impl Node {
     /// sink, and acks the sequence it accepted.
     pub(super) async fn attach_screen_client(&self, mut sess: ActiveSession) {
         let peer_id = sess.peer_id.clone();
+        self.clear_screen_last_error();
         // Claim the shared ownership token before publishing any client slot.
         // This serializes replacement with both server and client teardown.
         let (my_client_gen, mut ctl_rx, mut client_frame_rx) = {
@@ -1110,14 +1178,22 @@ impl Node {
         receiver.set_tuning_mode(initial_tuning_mode);
         let mut assembler = ScreenAssembler::new();
         let mut incomplete_since: Option<(u64, bool)> = None;
+        tracing::info!(
+            peer = %peer_id,
+            playout = ?initial_playout_mode,
+            "screen viewer session attached"
+        );
         let mut stop = self.shared.shutdown.subscribe();
         let node = self.clone_handle();
         let mut playout_ticker = tokio::time::interval(std::time::Duration::from_millis(5));
         tokio::spawn(async move {
+            let mut first_frame_logged = false;
+            let close_reason: &'static str;
             loop {
                 tokio::select! {
                     _ = stop.changed() => {
                         if *stop.borrow() {
+                            close_reason = "shutdown";
                             break;
                         }
                     }
@@ -1234,6 +1310,22 @@ impl Node {
                             {
                                 let _ = node.shared.screen_sink.present(&presented_frame);
                             }
+                            node.clear_screen_last_error();
+                            if !first_frame_logged {
+                                first_frame_logged = true;
+                                let has_nonzero = presented_frame
+                                    .bytes
+                                    .chunks_exact(4)
+                                    .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+                                tracing::info!(
+                                    seq = presented_frame.seq,
+                                    codec_tag = presented_frame.codec_tag,
+                                    w = presented_frame.rect.w,
+                                    h = presented_frame.rect.h,
+                                    non_zero = has_nonzero,
+                                    "first screen frame decoded and presented"
+                                );
+                            }
                             node.publish_screen_last_frame(presented_frame.clone());
                             if let Ok(mut slot) = node.shared.screen_recording.try_lock() {
                                 if let Some(sess) = slot.as_mut() {
@@ -1301,6 +1393,10 @@ impl Node {
                                     Ok(f) => {
                                         let f_len = (f.payload.len() + 12) as u64;
                                         if sess.send_bounded(f).await.is_err() {
+                                            node.set_screen_last_error(
+                                                "screen control send failed (connection closed)",
+                                            );
+                                            close_reason = "ctl_send_error";
                                             break;
                                         }
                                         node.shared.telemetry.record_screen_tx(f_len);
@@ -1308,7 +1404,10 @@ impl Node {
                                     Err(_) => continue,
                                 }
                             }
-                            None => break,
+                            None => {
+                                close_reason = "ctl_closed";
+                                break;
+                            }
                         }
                     }
                     client_frame = client_frame_rx.recv() => {
@@ -1316,11 +1415,18 @@ impl Node {
                             Some(f) => {
                                 let f_len = (f.payload.len() + 12) as u64;
                                 if sess.send_bounded(f).await.is_err() {
+                                    node.set_screen_last_error(
+                                        "screen channel send failed (connection closed)",
+                                    );
+                                    close_reason = "frame_send_error";
                                     break;
                                 }
                                 node.shared.telemetry.record_screen_tx(f_len);
                             }
-                            None => break,
+                            None => {
+                                close_reason = "frame_closed";
+                                break;
+                            }
                         }
                     }
                     inbound = sess.recv_inner() => {
@@ -1955,6 +2061,10 @@ impl Node {
                                             }
                                             Err(e) => {
                                                 tracing::warn!(%e, "screen fec assembler error; closing viewer");
+                                                node.set_screen_last_error(format!(
+                                                    "screen FEC assembler error: {e}"
+                                                ));
+                                                close_reason = "fec_error";
                                                 break;
                                             }
                                         },
@@ -1968,6 +2078,10 @@ impl Node {
                                         Ok(opt) => opt,
                                         Err(e) => {
                                             tracing::warn!(%e, "screen assembler error; closing viewer");
+                                            node.set_screen_last_error(format!(
+                                                "screen frame assembler error: {e}"
+                                            ));
+                                            close_reason = "assembler_error";
                                             break;
                                         }
                                     }
@@ -2038,6 +2152,27 @@ impl Node {
                                             sf.rect.h,
                                             sf.raw_len(),
                                         ) {
+                                            Ok(raw) if raw.is_empty() => {
+                                                // Decoder buffered SPS/PPS or reference frame (Ok(None));
+                                                // ACK the sequence so sender in_flight never leaks.
+                                                tracing::debug!(
+                                                    seq = sf.seq,
+                                                    codec_tag,
+                                                    "screen decoder buffered frame without output; acknowledging"
+                                                );
+                                                if let Ok(Some(ack_seq)) = receiver.apply(&sf) {
+                                                    *node.shared.screen_rx_stats.lock().expect("screen rx") =
+                                                        receiver.stats();
+                                                    let ack = ControlMsg::Ack { seq: ack_seq };
+                                                    if let Ok(f) = ack.to_frame() {
+                                                        let a_len = (f.payload.len() + 12) as u64;
+                                                        if sess.send_bounded(f).await.is_ok() {
+                                                            node.shared.telemetry.record_screen_tx(a_len);
+                                                        }
+                                                    }
+                                                }
+                                                continue;
+                                            }
                                             Ok(raw) => ScreenFrame {
                                                 bytes: raw,
                                                 codec_tag: tetherly_core::SCREEN_COMPRESS_NONE,
@@ -2045,6 +2180,21 @@ impl Node {
                                             },
                                             Err(e) => {
                                                 tracing::warn!(%e, seq = sf.seq, "screen decompress failed; requesting keyframe recovery");
+                                                node.set_screen_last_error(format!(
+                                                    "screen decode error on seq {}: {e}",
+                                                    sf.seq
+                                                ));
+                                                if let Ok(Some(ack_seq)) = receiver.apply(&sf) {
+                                                    *node.shared.screen_rx_stats.lock().expect("screen rx") =
+                                                        receiver.stats();
+                                                    let ack = ControlMsg::Ack { seq: ack_seq };
+                                                    if let Ok(f) = ack.to_frame() {
+                                                        let a_len = (f.payload.len() + 12) as u64;
+                                                        if sess.send_bounded(f).await.is_ok() {
+                                                            node.shared.telemetry.record_screen_tx(a_len);
+                                                        }
+                                                    }
+                                                }
                                                 let req = ControlMsg::KeyframeRequest;
                                                 if let Ok(f) = req.to_frame() {
                                                     let r_len = (f.payload.len() + 12) as u64;
@@ -2970,6 +3120,22 @@ impl Node {
                                                             .screen_sink
                                                             .present(&presented_frame);
                                                     }
+                                                    node.clear_screen_last_error();
+                                                    if !first_frame_logged {
+                                                        first_frame_logged = true;
+                                                        let has_nonzero = presented_frame
+                                                            .bytes
+                                                            .chunks_exact(4)
+                                                            .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+                                                        tracing::info!(
+                                                            seq = presented_frame.seq,
+                                                            codec_tag,
+                                                            w = presented_frame.rect.w,
+                                                            h = presented_frame.rect.h,
+                                                            non_zero = has_nonzero,
+                                                            "first screen frame decoded and presented"
+                                                        );
+                                                    }
                                                     node.publish_screen_last_frame(presented_frame.clone());
                                                 }
                                                 *node
@@ -2990,6 +3156,10 @@ impl Node {
                                         }
                                         Err(e) => {
                                             tracing::warn!(%e, "screen receiver rejected frame; closing viewer");
+                                            node.set_screen_last_error(format!(
+                                                "screen receiver rejected frame: {e}"
+                                            ));
+                                            close_reason = "receiver_error";
                                             break;
                                         }
                                     }
@@ -2997,6 +3167,12 @@ impl Node {
                             }
                             Err(e) => {
                                 tracing::warn!(%e, "screen session recv ended; closing viewer");
+                                if node.remote_session_active() && !*stop.borrow() {
+                                    node.set_screen_last_error(format!(
+                                        "screen channel 45720 disconnected: {e}"
+                                    ));
+                                }
+                                close_reason = "recv_error";
                                 break;
                             }
                         }
@@ -3007,6 +3183,12 @@ impl Node {
             let final_playout_stats = receiver.playout_stats();
             let final_cursor_stats = receiver.cursor_stats();
             let final_rx_stats = receiver.stats();
+            tracing::info!(
+                peer = %peer_id,
+                reason = close_reason,
+                frames_received = final_rx_stats.received,
+                "screen viewer session closed"
+            );
             let final_seq_trace = receiver.trace_pairs();
             let final_sync_stats = receiver.sync_stats();
             // Receiver state is session-owned too: a stale client must not
@@ -3227,20 +3409,34 @@ impl Node {
         let grab_task = source.clone();
         let grab = tokio::task::spawn_blocking(move || grab_task.grab());
         let frame = match tokio::time::timeout(SCREEN_GRAB_TIMEOUT, grab).await {
-            Ok(Ok(inner)) => inner?,
+            Ok(Ok(Ok(inner))) => inner,
+            Ok(Ok(Err(e))) => {
+                self.set_screen_last_error(format!("screen capture failed: {e}"));
+                return Err(e);
+            }
             Ok(Err(join)) => {
-                return Err(CoreError::ScreenRefused(format!(
-                    "screen grab task: {join}"
-                )));
+                let err = CoreError::ScreenRefused(format!("screen grab task: {join}"));
+                self.set_screen_last_error(format!("screen capture failed: {err}"));
+                return Err(err);
             }
             Err(_) => {
                 source.interrupt();
-                return Err(CoreError::ScreenRefused("screen grab timed out".into()));
+                let err = CoreError::ScreenRefused("screen grab timed out".into());
+                self.set_screen_last_error(format!("screen capture failed: {err}"));
+                return Err(err);
             }
         };
         let Some(frame) = frame else {
             return Ok(false);
         };
+        if let Ok(mut guard) = self.shared.screen_last_error.lock() {
+            if guard
+                .as_deref()
+                .is_some_and(|m| m.starts_with("screen capture failed:"))
+            {
+                *guard = None;
+            }
+        }
         let full_w = frame.rect.w;
         let full_h = frame.rect.h;
         self.publish_screen_last_frame(frame.clone());
@@ -3361,6 +3557,15 @@ impl Node {
         Self::record_encode_thread("pump", &shared.screen_encode_thread);
         let mut engine = shared.screen_engine.lock().expect("screen");
         let now_us = shared.clock.unix_us();
+        if engine.reap_stale_in_flight(now_us) {
+            shared.screen_source.force_idr();
+            if let Some(sel) = &shared.screen_encode_codec {
+                sel.force_idr();
+            }
+            warn!(
+                "screen in-flight stall detected (>2s without ack); reset in_flight and requested IDR"
+            );
+        }
         // Congestion control / adaptive backpressure (ADR-080 / ADR-082):
         // When link is congested (in_flight >= 4 or RTT >= 250ms), drop non-initial frames
         // to eliminate bufferbloat and socket stall while maintaining presentation continuity.
@@ -4799,6 +5004,37 @@ impl Node {
                 }
             }
         }
+        // Guard against any single frame exceeding the compressed wire budget
+        // (`SCREEN_PAYLOAD_MAX`) before queuing or advancing `in_flight`.
+        const SCREEN_FRAME_HEADER_LEN: usize = 31;
+        if SCREEN_FRAME_HEADER_LEN.saturating_add(frame.bytes.len())
+            > tetherly_core::screen::SCREEN_PAYLOAD_MAX
+        {
+            engine.record_drop_with_time(now_us);
+            engine.consume_pacing(now_us);
+            let new_rate = engine.bitrate_bps();
+            let new_fps = engine.fps_target();
+            let new_scale = engine.scale_pct();
+            shared.screen_source.force_idr();
+            if let Some(sel) = &shared.screen_encode_codec {
+                sel.force_idr();
+                sel.set_bitrate_bps(new_rate);
+                sel.set_fps(new_fps);
+                sel.set_scale_pct(new_scale);
+            }
+            shared.screen_source.set_bitrate_bps(new_rate);
+            shared.screen_source.set_fps(new_fps);
+            shared.screen_source.set_scale_pct(new_scale);
+            warn!(
+                payload_bytes = SCREEN_FRAME_HEADER_LEN + frame.bytes.len(),
+                budget = tetherly_core::screen::SCREEN_PAYLOAD_MAX,
+                w = frame.rect.w,
+                h = frame.rect.h,
+                new_scale,
+                "screen frame exceeds SCREEN_PAYLOAD_MAX wire budget; dropping and adapting scale/bitrate"
+            );
+            return Ok(None);
+        }
 
         let effective_dirty = is_dirty
             || is_pir_active
@@ -4808,6 +5044,10 @@ impl Node {
             || is_tile
             || is_tile_cache
             || is_tile_batch;
+        let log_codec_tag = frame.codec_tag;
+        let log_w = frame.rect.w;
+        let log_h = frame.rect.h;
+        let log_wire_bytes = frame.bytes.len();
         let pushed = engine.push_with_damage_time(frame, effective_dirty, dirty_ratio, now_us);
         if pushed.is_none() {
             // Suppressed by adaptive squelch due to static screen; reset H.264
@@ -4819,6 +5059,16 @@ impl Node {
             return Ok(None);
         }
         if let Some(pseq) = pushed {
+            if engine.stats().sent == 1 {
+                tracing::info!(
+                    seq = pseq,
+                    codec_tag = log_codec_tag,
+                    w = log_w,
+                    h = log_h,
+                    wire_bytes = log_wire_bytes,
+                    "first screen frame encoded for wire"
+                );
+            }
             if let Some((orig_seq, tiles)) = &tile_resend_entry {
                 let mut buf = shared.screen_tile_resend_buffer.write().unwrap();
                 buf.push_frame(pseq as u32, tiles.clone());
@@ -4847,20 +5097,22 @@ impl Node {
         &self,
         frames: Vec<ScreenFrame>,
     ) -> Result<(), CoreError> {
-        let tx = self
-            .shared
-            .screen_out
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| CoreError::Json("screen channel closed".into()))?;
+        let Some(tx) = self.shared.screen_out.lock().await.clone() else {
+            let mut engine = self.shared.screen_engine.lock().expect("screen");
+            for f in &frames {
+                engine.rollback_in_flight(f.seq);
+            }
+            return Err(CoreError::Json("screen channel closed".into()));
+        };
         let pacing_us = self
             .shared
             .screen_tile_batch_config
             .read()
             .unwrap()
             .pacing_interval_us;
+        let remaining_seqs: Vec<u64> = frames.iter().map(|f| f.seq).collect();
         for (f_idx, f) in frames.into_iter().enumerate() {
+            let frame_seq = f.seq;
             if f_idx > 0
                 && f.codec_tag == tetherly_core::SCREEN_COMPRESS_TILE_BATCH
                 && pacing_us > 0
@@ -4870,7 +5122,7 @@ impl Node {
                     .screen_tile_batch_pacing_pauses
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let (frags, delays_us) = {
+            let fec_res = {
                 // §218-d: FEC shard encode (Reed-Solomon matrix math) must run
                 // on the blocking pool, not the scheduler workers — the pump
                 // task that awaits this is the very worker whose starvation
@@ -4878,7 +5130,7 @@ impl Node {
                 // touched here is std-sync (screen_engine, clock), so the
                 // closure is Send and blocking-pool safe.
                 let shared = Arc::clone(&self.shared);
-                let fec = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     // Executing means we are on the blocking pool by tokio's
                     // spawn_blocking contract (worker/blocking threads share
                     // a name, so the pool identity comes from this closure,
@@ -4898,8 +5150,47 @@ impl Node {
                     Ok::<_, CoreError>((frags, delays))
                 })
                 .await
-                .map_err(|join| CoreError::ScreenRefused(format!("fec encode task: {join}")))??;
-                fec
+                .map_err(|join| CoreError::ScreenRefused(format!("fec encode task: {join}")))
+            };
+            let (frags, delays_us) = match fec_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(CoreError::ScreenTooLarge)) => {
+                    let now_us = self.shared.clock.unix_us();
+                    let (new_rate, new_fps, new_scale) = {
+                        let mut engine = self.shared.screen_engine.lock().expect("screen");
+                        engine.rollback_in_flight(frame_seq);
+                        engine.record_drop_with_time(now_us);
+                        (
+                            engine.bitrate_bps(),
+                            engine.fps_target(),
+                            engine.scale_pct(),
+                        )
+                    };
+                    self.shared.screen_source.force_idr();
+                    if let Some(sel) = &self.shared.screen_encode_codec {
+                        sel.force_idr();
+                        sel.set_bitrate_bps(new_rate);
+                        sel.set_fps(new_fps);
+                        sel.set_scale_pct(new_scale);
+                    }
+                    self.shared.screen_source.set_bitrate_bps(new_rate);
+                    self.shared.screen_source.set_fps(new_fps);
+                    self.shared.screen_source.set_scale_pct(new_scale);
+                    warn!(
+                        seq = frame_seq,
+                        new_scale,
+                        bitrate_bps = new_rate,
+                        "screen frame exceeded wire budget during packetization; dropped and rolled back in_flight"
+                    );
+                    continue;
+                }
+                Ok(Err(e)) | Err(e) => {
+                    let mut engine = self.shared.screen_engine.lock().expect("screen");
+                    for &s in &remaining_seqs[f_idx..] {
+                        engine.rollback_in_flight(s);
+                    }
+                    return Err(e);
+                }
             };
             // Live video: under backpressure drop the whole frame rather than
             // stall the pump or grow memory without bound. A partial frame is
@@ -4909,6 +5200,7 @@ impl Node {
                 let now_us = self.shared.clock.unix_us();
                 let (new_rate, new_fps, new_scale) = {
                     let mut engine = self.shared.screen_engine.lock().expect("screen");
+                    engine.rollback_in_flight(frame_seq);
                     engine.record_drop_with_time(now_us);
                     (
                         engine.bitrate_bps(),
@@ -4953,10 +5245,16 @@ impl Node {
                 match tx.try_send(frag) {
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        let mut engine = self.shared.screen_engine.lock().expect("screen");
+                        engine.rollback_in_flight(frame_seq);
                         warn!("screen queue saturated mid-frame; dropping tail fragments");
                         break;
                     }
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        let mut engine = self.shared.screen_engine.lock().expect("screen");
+                        for &s in &remaining_seqs[f_idx..] {
+                            engine.rollback_in_flight(s);
+                        }
                         return Err(CoreError::Json("screen peer gone".into()));
                     }
                 }

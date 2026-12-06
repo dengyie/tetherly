@@ -1,3 +1,71 @@
+<script module lang="ts">
+  export const TRAY_RESIZE_EPSILON_PX = 1;
+
+  export type TraySize = { width: number; height: number };
+
+  /**
+   * Coalesce ResizeObserver / wake resize checks into one requestAnimationFrame
+   * per frame and suppress redundant IPC emissions when (width, height) change
+   * is within `epsilonPx` (preventing Win32 SetWindowPos / Tauri IPC storms).
+   */
+  export function createTrayResizeCoalescer(opts: {
+    measure: () => TraySize | null;
+    emit: (height: number) => void;
+    scheduleFrame?: (cb: () => void) => number;
+    cancelFrame?: (id: number) => void;
+    epsilonPx?: number;
+  }) {
+    const epsilon = Math.max(1, opts.epsilonPx ?? TRAY_RESIZE_EPSILON_PX);
+    const scheduleFrame =
+      opts.scheduleFrame ??
+      ((cb: () => void) =>
+        typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame(cb)
+          : (setTimeout(cb, 16) as unknown as number));
+    const cancelFrame =
+      opts.cancelFrame ??
+      ((id: number) => {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
+        else clearTimeout(id);
+      });
+
+    let rafId: number | null = null;
+    let lastSent: TraySize | null = null;
+    let disposed = false;
+
+    const flush = () => {
+      rafId = null;
+      if (disposed) return;
+      const next = opts.measure();
+      if (!next || next.height <= 0) return;
+      if (
+        lastSent !== null &&
+        Math.abs(next.width - lastSent.width) <= epsilon &&
+        Math.abs(next.height - lastSent.height) <= epsilon
+      ) {
+        return;
+      }
+      lastSent = { width: next.width, height: next.height };
+      opts.emit(next.height);
+    };
+
+    const schedule = () => {
+      if (disposed || rafId !== null) return;
+      rafId = scheduleFrame(flush);
+    };
+
+    const dispose = () => {
+      disposed = true;
+      if (rafId !== null) {
+        cancelFrame(rafId);
+        rafId = null;
+      }
+    };
+
+    return { schedule, flush, dispose };
+  }
+</script>
+
 <script lang="ts">
   // Menubar panel (§6.3 / §225): frameless 380-wide popover in Tauri / daemon NSPanel.
   import type { DevicesState } from "../lib/stores/devices";
@@ -131,22 +199,30 @@
     }
   };
 
+  let panelEl = $state<HTMLElement | null>(null);
   let topEl = $state<HTMLElement | null>(null);
   let viewEl = $state<HTMLElement | null>(null);
   let stackEl = $state<HTMLElement | null>(null);
   let footEl = $state<HTMLElement | null>(null);
-  let lastHeight = 0;
+  let scheduleResize: (() => void) | null = null;
   function reportHeight() {
-    if (typeof document !== "undefined" && document.hidden) return;
-    if (!topEl || !viewEl || !stackEl || !footEl) return;
+    scheduleResize?.();
+  }
+  function measureTraySize(): TraySize | null {
+    if (typeof document !== "undefined" && document.hidden) return null;
+    if (!topEl || !viewEl || !stackEl || !footEl) return null;
     const cs = getComputedStyle(viewEl);
     const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
-    const h = Math.ceil(topEl.offsetHeight + stackEl.offsetHeight + pad + footEl.offsetHeight);
-    if (h <= 0 || h === lastHeight) return;
-    lastHeight = h;
-    emitter.send("tray-action", { action: "resize", height: h });
+    const height = Math.ceil(topEl.offsetHeight + stackEl.offsetHeight + pad + footEl.offsetHeight);
+    const width = Math.ceil(panelEl?.offsetWidth ?? viewEl.offsetWidth ?? 0);
+    return { width, height };
   }
   onMount(() => {
+    const coalescer = createTrayResizeCoalescer({
+      measure: measureTraySize,
+      emit: (height) => emitter.send("tray-action", { action: "resize", height }),
+    });
+    scheduleResize = coalescer.schedule;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         emitter.send("tray-action", { action: "close" });
@@ -171,6 +247,8 @@
       reportHeight();
     }
     return () => {
+      scheduleResize = null;
+      coalescer.dispose();
       ro?.disconnect();
       unsubVis?.();
       window.removeEventListener("keydown", onKeyDown);
@@ -180,7 +258,7 @@
   });
 </script>
 
-<div class="tp" data-testid="tray-panel">
+<div class="tp" bind:this={panelEl} data-testid="tray-panel">
   <header class="tp-top" bind:this={topEl}>
     <div class="tp-brand">
       <img src={brandLogo} alt="" width="18" height="18" draggable="false" />
@@ -278,6 +356,7 @@
     font-size: 13px;
     border-radius: 12px;
     overflow: hidden;
+    contain: layout style;
     box-shadow: inset 0 0 0 1px var(--line-2);
   }
   :global(html.dark) .tp {

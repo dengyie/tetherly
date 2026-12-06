@@ -1852,13 +1852,35 @@ mod tests {
         src_node
             .receive_drag_relay(&ctrl_peer, DragRelayAction::Release)
             .await;
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
         let mut mid_msgs = Vec::new();
-        while let Ok(f) = rx_mid.try_recv() {
-            if let Ok(m) = DragControlMsg::from_payload(&f.payload) {
-                mid_msgs.push(m);
+        let mut ctrl_msgs = Vec::new();
+        for _ in 0..200 {
+            while let Ok(f) = rx_mid.try_recv() {
+                if let Ok(m) = DragControlMsg::from_payload(&f.payload) {
+                    mid_msgs.push(m);
+                }
             }
+            while let Ok(f) = rx_ctrl.try_recv() {
+                if let Ok(m) = DragControlMsg::from_payload(&f.payload) {
+                    ctrl_msgs.push(m);
+                }
+            }
+            if mid_msgs.iter().any(|m| {
+                matches!(
+                    m,
+                    DragControlMsg::RemoteDragCancel {
+                        reason: DragCancelReason::HoppedToAnotherPeer,
+                        ..
+                    }
+                )
+            }) && ctrl_msgs
+                .iter()
+                .any(|m| matches!(m, DragControlMsg::RemoteDropConfirm { .. }))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(mid_msgs.iter().any(|m| matches!(
             m,
@@ -1867,13 +1889,6 @@ mod tests {
                 ..
             }
         )));
-
-        let mut ctrl_msgs = Vec::new();
-        while let Ok(f) = rx_ctrl.try_recv() {
-            if let Ok(m) = DragControlMsg::from_payload(&f.payload) {
-                ctrl_msgs.push(m);
-            }
-        }
         assert!(ctrl_msgs
             .iter()
             .any(|m| matches!(m, DragControlMsg::RemoteDropConfirm { .. })));

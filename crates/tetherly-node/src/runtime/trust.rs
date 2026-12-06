@@ -418,6 +418,16 @@ impl Node {
                 *seat = Some(CursorSeat::Local);
             }
         }
+        {
+            let mut rsi = self
+                .shared
+                .remote_session_input
+                .lock()
+                .expect("remote_session_input");
+            if rsi.as_ref().is_some_and(|c| &c.peer_id == device_id) {
+                *rsi = None;
+            }
+        }
     }
 
     pub fn forget(&self, device_id: &DeviceId) {
@@ -645,6 +655,16 @@ impl Node {
                 *ip = None;
             }
         }
+        {
+            let mut rsi = self
+                .shared
+                .remote_session_input
+                .lock()
+                .expect("remote_session_input");
+            if rsi.as_ref().is_some_and(|c| c.peer_id == target_id) {
+                *rsi = None;
+            }
+        }
 
         if had_session || had_live {
             self.emit(UiEvent::PeerDown {
@@ -820,6 +840,16 @@ impl Node {
             self.shared.input_peer.lock().expect("input_peer").as_ref() == Some(&target_id);
         if input_to_target {
             let _ = self.input_stop().await;
+        }
+        {
+            let mut rsi = self
+                .shared
+                .remote_session_input
+                .lock()
+                .expect("remote_session_input");
+            if rsi.as_ref().is_some_and(|c| c.peer_id == target_id) {
+                *rsi = None;
+            }
         }
         let screen_to_target = self
             .shared

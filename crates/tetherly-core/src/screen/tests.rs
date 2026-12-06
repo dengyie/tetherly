@@ -1958,3 +1958,132 @@ fn screen_trendline_filter_bufferbloat_detection_and_modes() {
         ScreenBandwidthUsageState::Normal.tag()
     );
 }
+
+#[test]
+fn large_2560x1600_frame_round_trips_through_assembler_and_decode_payload() {
+    let rect = ScreenRect::new(0, 0, 2560, 1600).unwrap();
+    let expected_len = rect.pixel_bytes(PixelFormat::Bgra8);
+    assert_eq!(expected_len, 2560 * 1600 * 4);
+    let mut pixels = vec![0x42u8; expected_len];
+    pixels[0] = 0x11;
+    pixels[expected_len - 1] = 0x99;
+
+    let frame = ScreenFrame::raw(7, rect, PixelFormat::Bgra8, pixels).unwrap();
+    let encoded = frame
+        .encode_payload()
+        .expect("2560x1600 raw fits 16 MiB wire budget");
+    assert!(encoded.len() <= SCREEN_PAYLOAD_MAX);
+    assert_eq!(ScreenFrame::decode_payload(&encoded).unwrap(), frame);
+
+    let frags = frame.to_frames().expect("2560x1600 fragments");
+    assert!(frags.len() > 200 && frags.len() <= 257);
+    let mut asm = ScreenAssembler::new();
+    let mut assembled = None;
+    for frag in &frags {
+        assert!(frag.payload.len() <= INNER_PAYLOAD_MAX);
+        if let Some(done) = asm.push(frag).unwrap() {
+            assembled = Some(done);
+        }
+    }
+    assert_eq!(assembled, Some(frame));
+}
+
+#[test]
+fn decoded_bytes_guard_allows_4k_compressed_and_rejects_oversized_rect() {
+    // 4K RGBA (33.18 MB decoded) compressed under 16 MiB wire budget must succeed.
+    let rect_4k = ScreenRect::new(0, 0, 3840, 2160).unwrap();
+    assert_eq!(rect_4k.pixel_bytes(PixelFormat::Rgba8), 3840 * 2160 * 4);
+    let compressed_4k = ScreenFrame {
+        seq: 11,
+        rect: rect_4k,
+        format: PixelFormat::Rgba8,
+        codec_tag: SCREEN_COMPRESS_ZSTD,
+        stride: 0,
+        bytes: vec![0xAA; 64 * 1024],
+    };
+    let wire = compressed_4k.encode_payload().unwrap();
+    assert_eq!(ScreenFrame::decode_payload(&wire).unwrap(), compressed_4k);
+    let frags = compressed_4k.to_frames().unwrap();
+    let mut asm = ScreenAssembler::new();
+    let mut out = None;
+    for f in &frags {
+        if let Some(done) = asm.push(f).unwrap() {
+            out = Some(done);
+        }
+    }
+    assert_eq!(out, Some(compressed_4k));
+
+    // 5000x5000 RGBA (100 MB > SCREEN_DECODED_BYTES_MAX) must be rejected.
+    let huge_rect = ScreenRect::new(0, 0, 5000, 5000).unwrap();
+    assert!(huge_rect.pixel_bytes(PixelFormat::Bgra8) > SCREEN_DECODED_BYTES_MAX);
+    let huge_compressed = ScreenFrame {
+        seq: 12,
+        rect: huge_rect,
+        format: PixelFormat::Bgra8,
+        codec_tag: SCREEN_COMPRESS_ZSTD,
+        stride: 0,
+        bytes: vec![0xBB; 1024],
+    };
+    assert_eq!(
+        huge_compressed.encode_payload().unwrap_err(),
+        CoreError::ScreenTooLarge
+    );
+    let mut bad_wire = huge_compressed.encode_header();
+    bad_wire.extend_from_slice(&huge_compressed.bytes);
+    assert_eq!(
+        ScreenFrame::decode_payload(&bad_wire).unwrap_err(),
+        CoreError::ScreenTooLarge
+    );
+}
+
+#[test]
+fn sender_reaps_stalled_in_flight_and_rolls_back_dropped_frames() {
+    let mut s = ScreenSender::new();
+    s.on_peer_connected();
+    s.allow();
+    s.on_control_with_time(ControlMsg::Start, 1_000_000)
+        .unwrap();
+
+    // Seed a high RTT sample (>250ms) and leave 1 frame unacked, simulating the
+    // cucloud-win `in_flight=1 rtt_latest=Some(1177110)` deadlock condition.
+    let seq1 = s.push_with_time(raw_frame(1), 1_000_000).unwrap();
+    s.on_control_with_time(ControlMsg::Ack { seq: seq1 }, 2_177_110)
+        .unwrap();
+    assert!(!s.is_congested());
+
+    let seq2 = s.push_with_time(raw_frame(2), 2_200_000).unwrap();
+    assert_eq!(s.in_flight_count(), 1);
+    assert!(s.is_congested());
+
+    // Rollback recovers immediately when send drops the frame.
+    s.rollback_in_flight(seq2);
+    assert_eq!(s.in_flight_count(), 0);
+    assert!(!s.is_congested());
+
+    // Push frame 3 and never Ack it; >2s stall timeout clears in_flight and congestion.
+    let _seq3 = s.push_with_time(raw_frame(3), 2_300_000).unwrap();
+    assert!(s.is_congested());
+    assert!(!s.reap_stale_in_flight(4_000_000)); // 1.7s < 2s stall
+    assert!(s.is_congested());
+    assert!(s.reap_stale_in_flight(4_400_000)); // 2.1s >= 2s stall
+    assert_eq!(s.in_flight_count(), 0);
+    assert!(!s.is_congested());
+    assert_eq!(s.stats().keyframes_requested, 1);
+
+    // 5s TTL evicts individual ancient records even if recent acks keep stall inactive.
+    let seq4 = s.push_with_time(raw_frame(4), 5_000_000).unwrap();
+    // Simulate a recent Ack (for an older seq) at 6.5s and 8.5s keeping last_ack_us < 2s
+    // before seq5 is pushed at 9.5s, then 10.1s triggers the 5s TTL on seq4.
+    s.on_control_with_time(ControlMsg::Ack { seq: seq4 - 1 }, 6_500_000)
+        .unwrap();
+    s.on_control_with_time(ControlMsg::Ack { seq: seq4 - 1 }, 8_200_000)
+        .unwrap();
+    let seq5 = s.push_with_time(raw_frame(5), 9_500_000).unwrap();
+    assert_eq!(s.in_flight_count(), 2);
+    s.on_control_with_time(ControlMsg::Ack { seq: seq4 - 1 }, 9_900_000)
+        .unwrap();
+    assert!(!s.reap_stale_in_flight(10_100_000));
+    assert_eq!(s.in_flight_count(), 1);
+    s.rollback_in_flight(seq5);
+    assert_eq!(s.in_flight_count(), 0);
+}

@@ -4,12 +4,313 @@
 use super::*;
 
 impl Node {
+    /// True while a dedicated embedded remote-session outbound channel is attached.
+    #[inline]
+    pub(crate) fn remote_session_input_open_sync(&self) -> bool {
+        self.shared
+            .remote_session_input
+            .lock()
+            .expect("remote_session_input")
+            .is_some()
+    }
+
+    /// Close and drop the dedicated embedded remote-session outbound channel
+    /// without touching physical roaming state (`input_out`, `input_engine`,
+    /// `active_input_tunnel`, or `input_hook_control`).
+    pub(crate) fn close_remote_session_input(&self) {
+        *self
+            .shared
+            .remote_session_input
+            .lock()
+            .expect("remote_session_input") = None;
+    }
+
+    /// Dial a dedicated `45719` input channel for an embedded remote desktop
+    /// session (`embedded = true`), keeping `input_out` / `active_input_tunnel`
+    /// reserved exclusively for physical edge roaming.
+    pub(crate) async fn open_remote_session_input(
+        &self,
+        peer: &DeviceId,
+    ) -> Result<(), tetherly_net::NetError> {
+        {
+            let mut slot = self
+                .shared
+                .remote_session_input
+                .lock()
+                .expect("remote_session_input");
+            if let Some(ch) = slot.as_mut() {
+                if &ch.peer_id == peer {
+                    let seq = ch.next_seq;
+                    ch.next_seq = ch.next_seq.saturating_add(1);
+                    if let Ok(frame) = InputEvent::clip_hint(seq).to_frame() {
+                        if !matches!(
+                            ch.tx.try_send(frame),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                }
+                *slot = None;
+            }
+        }
+
+        let addr = {
+            let live = self.shared.live.lock().expect("live");
+            let p = live
+                .get(peer)
+                .ok_or(tetherly_net::NetError::InputRequiresTrust)?;
+            let port = p.input_port.ok_or(tetherly_net::NetError::Handshake)?;
+            SocketAddr::new(p.addr.ip(), port)
+        };
+        let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
+        let _ = stream.set_nodelay(true);
+        let mut cfg = self.session_config_inner(true);
+        cfg.pin = None;
+        cfg.handshake_timeout = super::RECONNECT_CONNECT_TIMEOUT;
+        let sess = match dial_session(stream, addr, &cfg).await {
+            Ok(s) => s,
+            Err(e) => {
+                self.shared.telemetry.record_handshake_failed();
+                return Err(e);
+            }
+        };
+        self.admit_channel(&sess, Some(peer), "input")?;
+        self.attach_remote_session_input(sess, addr);
+        Ok(())
+    }
+
+    /// Spawn the outbound pump for an embedded remote desktop session's
+    /// dedicated `45719` channel.
+    fn attach_remote_session_input(&self, mut sess: ActiveSession, addr: SocketAddr) {
+        let peer_id = sess.peer_id.clone();
+        let (tx, mut rx) = mpsc::channel::<InnerFrame>(SESSION_QUEUE_DEPTH);
+        let gen_id = INPUT_CHANNEL_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        *self
+            .shared
+            .remote_session_input
+            .lock()
+            .expect("remote_session_input") = Some(RemoteSessionInputChannel {
+            gen_id,
+            peer_id: peer_id.clone(),
+            peer_addr: addr,
+            tx,
+            next_seq: 1,
+            rem_x: tetherly_core::SCREEN_UNITS / 2,
+            rem_y: tetherly_core::SCREEN_UNITS / 2,
+        });
+
+        let mut stop = self.shared.shutdown.subscribe();
+        let node = self.clone_handle();
+        let mut fine_ok = node.peer_supports_fine_input(&peer_id);
+        let mut fine_probe_at = std::time::Instant::now();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
+                            break;
+                        }
+                    }
+                    outbound = rx.recv() => {
+                        match outbound {
+                            Some(mut frame) => {
+                                if frame.ty == tetherly_core::TYPE_INPUT_MOVE_FINE && !fine_ok {
+                                    if fine_probe_at.elapsed() >= std::time::Duration::from_secs(1) {
+                                        fine_probe_at = std::time::Instant::now();
+                                        fine_ok = node.peer_supports_fine_input(&peer_id);
+                                    }
+                                    if !fine_ok {
+                                        frame = tetherly_core::legacy_compat_frame(frame);
+                                    }
+                                }
+                                let f_len = (frame.payload.len() + 12) as u64;
+                                if sess.send_bounded(frame).await.is_err() {
+                                    tracing::warn!(peer = %peer_id, "remote session input pump: peer send failed; closing");
+                                    break;
+                                }
+                                node.shared.telemetry.record_input_tx(f_len);
+                            }
+                            None => break,
+                        }
+                    }
+                    inbound = sess.recv_inner() => {
+                        match inbound {
+                            Ok(frame) => {
+                                let f_len = (frame.payload.len() + 12) as u64;
+                                node.shared.telemetry.record_input_rx(f_len);
+                            }
+                            Err(e) => {
+                                tracing::debug!(peer = %peer_id, %e, "remote session input pump: session recv ended");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut slot = node
+                .shared
+                .remote_session_input
+                .lock()
+                .expect("remote_session_input");
+            if slot.as_ref().is_some_and(|c| c.gen_id == gen_id) {
+                *slot = None;
+            }
+        });
+    }
+
+    /// Atomically reserve and send an ordered batch of `InputEvent`s on `tx`,
+    /// shedding `Move` frames under queue pressure so key/button releases are
+    /// never split.
+    fn send_remote_session_frames(
+        tx: &mpsc::Sender<InnerFrame>,
+        events: &[InputEvent],
+    ) -> Result<(), CoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let is_move = |ev: &InputEvent| matches!(ev.kind, tetherly_core::InputKind::Move { .. });
+        let frames = events
+            .iter()
+            .map(|ev| Ok((is_move(ev), ev.to_frame()?)))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let essential = frames.iter().filter(|(mv, _)| !mv).count();
+        let reserved = match tx.try_reserve_many(frames.len()) {
+            Ok(p) => Ok((p, false)),
+            Err(mpsc::error::TrySendError::Full(())) if essential < frames.len() => {
+                if essential == 0 {
+                    return Ok(());
+                }
+                tx.try_reserve_many(essential).map(|p| (p, true))
+            }
+            Err(e) => Err(e),
+        };
+        match reserved {
+            Ok((mut permits, shed_moves)) => {
+                for (mv, frame) in frames {
+                    if shed_moves && mv {
+                        continue;
+                    }
+                    if let Some(p) = permits.next() {
+                        p.send(frame);
+                    }
+                }
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                Err(CoreError::Json("input queue full; peer too slow".into()))
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                Err(CoreError::Json("input channel closed".into()))
+            }
+        }
+    }
+
+    /// Send initial `[Enter, Move(center)]` over the dedicated embedded RD
+    /// channel without touching physical roaming state.
+    pub(crate) fn send_remote_session_enter(&self) -> Result<(), CoreError> {
+        let (tx, events) = {
+            let mut slot = self
+                .shared
+                .remote_session_input
+                .lock()
+                .expect("remote_session_input");
+            let ch = slot
+                .as_mut()
+                .ok_or_else(|| CoreError::Json("input channel closed".into()))?;
+            let cx = tetherly_core::SCREEN_UNITS / 2;
+            let cy = tetherly_core::SCREEN_UNITS / 2;
+            ch.rem_x = cx;
+            ch.rem_y = cy;
+            let s1 = ch.next_seq;
+            ch.next_seq = ch.next_seq.saturating_add(1);
+            let s2 = ch.next_seq;
+            ch.next_seq = ch.next_seq.saturating_add(1);
+            (
+                ch.tx.clone(),
+                vec![InputEvent::enter(s1), InputEvent::move_to(s2, cx, cy)],
+            )
+        };
+        Self::send_remote_session_frames(&tx, &events)
+    }
+
+    /// Translate WebView DOM `RemoteInputItem`s into wire frames on the
+    /// dedicated embedded RD channel without touching `input_engine` or
+    /// physical roaming's `input_out`.
+    pub(crate) fn send_remote_session_input_items(
+        &self,
+        events: &[tetherly_api::RemoteInputItem],
+    ) -> Result<u32, CoreError> {
+        let (tx, wire_events) = {
+            let mut slot = self
+                .shared
+                .remote_session_input
+                .lock()
+                .expect("remote_session_input");
+            let ch = slot
+                .as_mut()
+                .ok_or_else(|| CoreError::Json("input channel closed".into()))?;
+            let mut out = Vec::with_capacity(events.len() + 2);
+            for item in events {
+                match *item {
+                    tetherly_api::RemoteInputItem::Move { x, y } => {
+                        let cx = x.clamp(0, tetherly_core::SCREEN_UNITS);
+                        let cy = y.clamp(0, tetherly_core::SCREEN_UNITS);
+                        ch.rem_x = cx;
+                        ch.rem_y = cy;
+                        let seq = ch.next_seq;
+                        ch.next_seq = ch.next_seq.saturating_add(1);
+                        out.push(InputEvent::move_to(seq, cx, cy));
+                    }
+                    tetherly_api::RemoteInputItem::Button { mask, down } => {
+                        let seq = ch.next_seq;
+                        ch.next_seq = ch.next_seq.saturating_add(1);
+                        out.push(InputEvent::button(seq, mask, down));
+                    }
+                    tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
+                        let seq = ch.next_seq;
+                        ch.next_seq = ch.next_seq.saturating_add(1);
+                        out.push(InputEvent::wheel(seq, dx.clamp(-20, 20), dy.clamp(-20, 20)));
+                    }
+                    tetherly_api::RemoteInputItem::Key { code, down, mods } => {
+                        let seq = ch.next_seq;
+                        ch.next_seq = ch.next_seq.saturating_add(1);
+                        out.push(InputEvent::key(seq, code, down, mods.unwrap_or(0)));
+                    }
+                    tetherly_api::RemoteInputItem::ReleaseAll => {
+                        let s1 = ch.next_seq;
+                        ch.next_seq = ch.next_seq.saturating_add(1);
+                        let s2 = ch.next_seq;
+                        ch.next_seq = ch.next_seq.saturating_add(1);
+                        let s3 = ch.next_seq;
+                        ch.next_seq = ch.next_seq.saturating_add(1);
+                        out.push(InputEvent::leave(s1));
+                        out.push(InputEvent::enter(s2));
+                        out.push(InputEvent::move_to(s3, ch.rem_x, ch.rem_y));
+                    }
+                }
+            }
+            (ch.tx.clone(), out)
+        };
+        let count = wire_events.len() as u32;
+        Self::send_remote_session_frames(&tx, &wire_events)?;
+        Ok(count)
+    }
+
     /// Target side: enter Session mode. A single permanent Enter puts the
     /// client in focus and parks the cursor at the host screen center; the
     /// controller's first Move frame re-places it inside the session window.
     /// Nothing here touches edge state — Session mode has no boundaries.
     pub fn enter_session(&self) {
-        let embedded = self.is_embedded_remote_session();
+        if self.is_embedded_remote_session() {
+            // Embedded UI remote desktop sends its permanent Enter strictly
+            // over `remote_session_input` and never touches `input_engine`,
+            // `input_out`, `input_seat`, or local capture hooks.
+            if let Err(e) = self.send_remote_session_enter() {
+                warn!(%e, "embedded remote session: failed to send Enter frames");
+            }
+            return;
+        }
         let events = {
             let mut engine = self.shared.input_engine.lock().expect("engine");
             engine.clear_stale_remote();
@@ -29,15 +330,8 @@ impl Node {
             let (w, h) = crate::platform::screen_size();
             sink.cursor = (w / 2, h / 2);
         }
-        if embedded {
-            // Embedded UI remote desktop never traps the local physical cursor
-            // or arms the global keyboard swallow hook; only viewer window events
-            // drive the session.
-            self.disarm_input_capture();
-        } else {
-            *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Remote);
-        }
-        self.emit(UiEvent::input_seat_changed("remote", !embedded, None));
+        *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Remote);
+        self.emit(UiEvent::input_seat_changed("remote", true, None));
     }
 
     /// Target side: leave Session mode. Aborts the peer's inbound
@@ -108,8 +402,25 @@ impl Node {
         let policy = self.input_policy();
         let profile = self.peer_profile(peer);
 
+        let (width, height) = {
+            let layout = self.shared.topology_layout.lock().expect("topology_layout");
+            (layout.display.width, layout.display.height)
+        };
+        let state = ActiveRemoteSessionState {
+            session_id: frame.session_id.clone(),
+            peer_id: peer_str.clone(),
+            role: InputTunnelRole::SessionTarget,
+            screen_width: width,
+            screen_height: height,
+            started_at_ms: now_ms,
+            last_activity_ms: now_ms,
+        };
+        let mut sm = RemoteSessionStateMachine::new();
+        let _ = sm.request_received();
+        let _ = sm.accepted();
+
         let (accept, reject_reason) = {
-            let guard = self.shared.remote_session.lock().expect("remote_session");
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
             if guard.is_some() {
                 (false, Some(RemoteSessionRejectReason::Busy))
             } else if !policy.enabled
@@ -117,35 +428,28 @@ impl Node {
                 || !policy.is_peer_eligible(&profile)
             {
                 (false, Some(RemoteSessionRejectReason::PolicyDisabled))
-            } else if !matches!(
-                self.screen_state(),
-                ScreenState::Allowed | ScreenState::Streaming
-            ) {
-                // ADR-138 §2.4: a host that never allowed screen streaming
-                // auto-allows for the session — the user explicitly chose to
-                // be controlled via the session handshake. Policy gating
-                // happened above. `Requested` (a 45720 dial that raced this
-                // handler) counts as never-allowed; `Idle/Requested` →
-                // allow. An explicit prior `Allowed`/`Streaming` is kept.
-                // `allow()` only transitions from `Requested|Allowed`, so
-                // mark the imminent 45720 dial first (idempotent with the
-                // real dial's on_peer_connected) — from Idle the allow
-                // would be a silent no-op and the later Start would be
-                // refused at Requested (trace: refused=1, state wedged at
-                // Requested, screen never streams).
-                self.shared
-                    .screen_engine
-                    .lock()
-                    .expect("screen")
-                    .on_peer_connected();
-                self.screen_allow();
-                // Mark the consent as session-scoped so teardown revokes it;
-                // an operator's pre-existing Allowed|Streaming must survive.
-                self.shared
-                    .remote_session_auto_allowed
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                (true, None)
             } else {
+                if !matches!(
+                    self.screen_state(),
+                    ScreenState::Allowed | ScreenState::Streaming
+                ) {
+                    // ADR-138 §2.4: auto-allow for an accepted session, marked
+                    // session-scoped so teardown revokes it.
+                    self.shared
+                        .screen_engine
+                        .lock()
+                        .expect("screen")
+                        .on_peer_connected();
+                    self.screen_allow();
+                    self.shared
+                        .remote_session_auto_allowed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                *guard = Some(RemoteSessionState {
+                    state: state.clone(),
+                    machine: sm,
+                    embedded: false,
+                });
                 (true, None)
             }
         };
@@ -188,28 +492,7 @@ impl Node {
             let _ = self.input_stop().await;
         }
 
-        // Accept: register as SessionTarget, then answer with this machine's
-        // physical resolution and suggested keymap preset.
-        let (width, height) = {
-            let layout = self.shared.topology_layout.lock().expect("topology_layout");
-            (layout.display.width, layout.display.height)
-        };
-        let state = ActiveRemoteSessionState {
-            session_id: frame.session_id.clone(),
-            peer_id: peer_str.clone(),
-            role: InputTunnelRole::SessionTarget,
-            screen_width: width,
-            screen_height: height,
-            started_at_ms: now_ms,
-            last_activity_ms: now_ms,
-        };
-        let mut sm = RemoteSessionStateMachine::new();
-        let _ = sm.request_received();
-        let _ = sm.accepted();
-        *self.shared.remote_session.lock().expect("remote_session") = Some(RemoteSessionState {
-            state: state.clone(),
-            machine: sm,
-        });
+        // Registered optimistically under `remote_session` above before `.await`.
 
         // Screen flow gate: consent is already open (or auto-allowed above);
         // the controller drives Start via the existing screen control path.
@@ -286,6 +569,9 @@ impl Node {
             *self.shared.remote_session.lock().expect("remote_session") = None;
             *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
             self.reset_embedded_session_flags();
+            if state.embedded {
+                self.close_remote_session_input();
+            }
             // Controller-side reject: if a *previous* session on this node had
             // left the auto-allow latch set (crash race), clear it — the
             // reject path itself never granted consent.
@@ -328,13 +614,16 @@ impl Node {
                 s.state.last_activity_ms = now_ms;
             }
         }
-        // Session-scoped keymap: the host's suggested preset drives how this
-        // controller's keystrokes are remapped for the lifetime of the
-        // session (cleared on close). The operator's own policy stays intact.
-        if let Some(profile) = frame.keymap_profile.as_deref() {
-            if tetherly_core::KeyMapProfile::from_preset(profile).is_some() {
-                *self.shared.remote_session_keymap.lock().expect("rs_keymap") =
-                    Some(profile.to_string());
+        // Session-scoped keymap: for legacy full-grab sessions, the host's
+        // suggested preset drives how this controller's keystrokes are
+        // remapped for the lifetime of the session (cleared on close). Embedded
+        // sessions never alter physical roaming keymaps.
+        if !state.embedded {
+            if let Some(profile) = frame.keymap_profile.as_deref() {
+                if tetherly_core::KeyMapProfile::from_preset(profile).is_some() {
+                    *self.shared.remote_session_keymap.lock().expect("rs_keymap") =
+                        Some(profile.to_string());
+                }
             }
         }
         self.enter_session();
@@ -385,13 +674,10 @@ impl Node {
         }
         *self.shared.remote_session.lock().expect("remote_session") = None;
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
-        *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
-        self.shared
-            .remote_session_embedded
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        self.shared
-            .screen_embedded_viewer
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.reset_embedded_session_flags();
+        if InputTunnelValidator::sanitize_reason(&frame.reason) == "operator" {
+            self.clear_screen_last_error();
+        }
         // Session-scoped screen consent: the accept path may have auto-allowed
         // streaming — pull it back so the peer cannot re-dial 45720 after the
         // session without a fresh grant. An operator allow granted before the
@@ -425,8 +711,13 @@ impl Node {
         }
         if state.role.is_receiving() {
             self.exit_session_for_peer(Some(peer));
+        } else if state.embedded {
+            // Embedded controller side: drop only the RD screen + RD input
+            // channels so active physical roaming stays untouched.
+            self.screen_stop().await.ok();
+            self.close_remote_session_input();
         } else {
-            // Controller side: drop both the screen and input channels with the session.
+            // Legacy full-grab controller side: drop both the screen and input channels with the session.
             self.screen_stop().await.ok();
             self.input_stop().await.ok();
         }
@@ -492,13 +783,7 @@ impl Node {
             let peer = DeviceId::parse(&s.peer_id).ok();
             *self.shared.remote_session.lock().expect("remote_session") = None;
             *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
-            *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
-            self.shared
-                .remote_session_embedded
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            self.shared
-                .screen_embedded_viewer
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.reset_embedded_session_flags();
             if self
                 .shared
                 .remote_session_auto_allowed
@@ -525,6 +810,12 @@ impl Node {
             }
             if s.role.is_receiving() {
                 self.exit_session_for_peer(peer.as_ref());
+            } else if s.embedded {
+                self.close_remote_session_input();
+                let node = self.clone_handle();
+                tokio::spawn(async move {
+                    let _ = node.screen_stop().await;
+                });
             } else {
                 let node = self.clone_handle();
                 tokio::spawn(async move {

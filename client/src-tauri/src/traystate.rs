@@ -91,6 +91,13 @@ pub fn should_hide_on_blur(visible: bool, now_ms: u64, last_show_ms: u64, grace_
     true
 }
 
+/// Delay until the end of the settle-grace window plus a 20ms buffer so a
+/// suppressed early blur is always rechecked once grace expires.
+pub fn settle_grace_recheck_delay_ms(now_ms: u64, last_show_ms: u64, grace_ms: u64) -> u64 {
+    let elapsed = now_ms.saturating_sub(last_show_ms);
+    grace_ms.saturating_sub(elapsed).saturating_add(20)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelAction {
     Hide,
@@ -233,6 +240,81 @@ pub struct MonitorGeometry {
     pub monitor: PxRect,
     pub work: PxRect,
     pub scale: f64,
+}
+
+/// Cached monitor entry used to avoid redundant `available_monitors()` calls on
+/// every tray open/reposition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CachedMonitor {
+    pub geom: MonitorGeometry,
+    pub is_primary: bool,
+}
+
+const MONITOR_CACHE_TTL_MS: u64 = 5_000;
+
+#[derive(Debug, Default)]
+struct MonitorCacheInner {
+    updated_ms: u64,
+    monitors: Vec<CachedMonitor>,
+}
+
+/// Short-TTL cache of monitor geometry so tray clicks don't re-enumerate displays
+/// redundantly within a single open or rapid consecutive opens.
+#[derive(Debug, Default)]
+pub struct MonitorCache {
+    inner: std::sync::Mutex<MonitorCacheInner>,
+}
+
+impl MonitorCache {
+    pub const fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(MonitorCacheInner {
+                updated_ms: 0,
+                monitors: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn lookup(&self, now_ms: u64, pt: Option<(f64, f64)>) -> Option<MonitorGeometry> {
+        let guard = self.inner.lock().ok()?;
+        if guard.monitors.is_empty()
+            || guard.updated_ms == 0
+            || now_ms.saturating_sub(guard.updated_ms) >= MONITOR_CACHE_TTL_MS
+        {
+            return None;
+        }
+        if let Some(p) = pt {
+            // Only satisfy point lookups from cache if the point actually lies in a cached monitor.
+            return guard
+                .monitors
+                .iter()
+                .find(|m| {
+                    let r = m.geom.monitor;
+                    p.0 >= r.x && p.0 < r.x + r.w && p.1 >= r.y && p.1 < r.y + r.h
+                })
+                .map(|m| m.geom);
+        }
+        guard
+            .monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| guard.monitors.first())
+            .map(|m| m.geom)
+    }
+
+    pub fn store(&self, now_ms: u64, monitors: Vec<CachedMonitor>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.updated_ms = now_ms;
+            guard.monitors = monitors;
+        }
+    }
+
+    pub fn invalidate(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.updated_ms = 0;
+            guard.monitors.clear();
+        }
+    }
 }
 
 /// Compute top-left physical coordinates for the tray panel inside `geom.work`.
@@ -656,5 +738,41 @@ mod tests {
         std::fs::write(&path, "{broken").expect("corrupt write");
         assert_eq!(load_shell_prefs(&path), ShellPrefs::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_grace_recheck_delay_includes_buffer() {
+        assert_eq!(settle_grace_recheck_delay_ms(1100, 1000, 450), 370);
+        assert_eq!(settle_grace_recheck_delay_ms(1450, 1000, 450), 20);
+        assert_eq!(settle_grace_recheck_delay_ms(2000, 1000, 450), 20);
+    }
+
+    #[test]
+    fn monitor_cache_serves_hits_and_expires_after_ttl() {
+        let cache = MonitorCache::new();
+        assert_eq!(cache.lookup(1000, Some((100.0, 100.0))), None);
+
+        let geom = MonitorGeometry {
+            monitor: WIN_MON,
+            work: WIN_WORK,
+            scale: 1.0,
+        };
+        cache.store(
+            1000,
+            vec![CachedMonitor {
+                geom,
+                is_primary: true,
+            }],
+        );
+        assert_eq!(cache.lookup(1500, Some((100.0, 100.0))), Some(geom));
+        assert_eq!(cache.lookup(1500, None), Some(geom));
+        assert_eq!(cache.lookup(1500, Some((3000.0, 100.0))), None);
+        assert_eq!(
+            cache.lookup(1000 + MONITOR_CACHE_TTL_MS, Some((100.0, 100.0))),
+            None
+        );
+
+        cache.invalidate();
+        assert_eq!(cache.lookup(1500, None), None);
     }
 }

@@ -38,14 +38,37 @@ impl Node {
     /// True while this node owns an embedded-UI interactive remote desktop session.
     pub fn is_embedded_remote_session(&self) -> bool {
         self.shared
-            .remote_session_embedded
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .remote_session
+            .lock()
+            .expect("remote_session")
+            .as_ref()
+            .is_some_and(|s| s.embedded)
+    }
+
+    /// True ONLY when a non-embedded legacy full-grab remote desktop session
+    /// (controller or target) is active and locks physical mouse/keyboard
+    /// roaming. Returns `false` when idle or while an embedded-UI session runs.
+    pub fn remote_session_locks_local_roaming(&self) -> bool {
+        self.shared
+            .remote_session
+            .lock()
+            .expect("remote_session")
+            .as_ref()
+            .is_some_and(|s| !s.embedded)
+    }
+
+    /// Target `peer_id` of an active embedded-UI remote desktop session, or `None`.
+    pub fn embedded_remote_session_peer(&self) -> Option<String> {
+        self.shared
+            .remote_session
+            .lock()
+            .expect("remote_session")
+            .as_ref()
+            .filter(|s| s.embedded)
+            .map(|s| s.state.peer_id.clone())
     }
 
     pub(super) fn reset_embedded_session_flags(&self) {
-        self.shared
-            .remote_session_embedded
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.shared
             .screen_embedded_viewer
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -109,6 +132,12 @@ impl Node {
         impl Drop for SessionStartGuard<'_> {
             fn drop(&mut self) {
                 if !self.committed {
+                    *self
+                        .node
+                        .shared
+                        .remote_session
+                        .lock()
+                        .expect("remote_session") = None;
                     self.node.reset_embedded_session_flags();
                 }
                 self.node
@@ -122,46 +151,9 @@ impl Node {
             committed: false,
         };
 
-        // 1. Polite takeover (ADR-136 invariant): never hold two outbound
-        //    input channels. A target role is untouched — the session will
-        //    replace it on the peer's accept via close.
-        if self.active_tunnel_role() == Some(CoreRole::Controller) {
-            let _ = self
-                .input_tunnel_release(Some("remote session taking over"))
-                .await;
-            self.record_audit(
-                AuditCategory::Config,
-                AuditSeverity::Info,
-                "remote_session_takeover_released",
-                Some(peer_str.clone()),
-                "Released local controller tunnel: remote session requested".to_string(),
-                true,
-            );
-        }
-
-        self.shared
-            .remote_session_embedded
-            .store(embedded_viewer, std::sync::atomic::Ordering::Relaxed);
-        self.shared
-            .screen_embedded_viewer
-            .store(embedded_viewer, std::sync::atomic::Ordering::Relaxed);
-        *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
-        *self.shared.screen_last_frame.lock().expect("last_frame") = None;
-        self.shared
-            .screen_last_rx_codec_tag
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        if embedded_viewer {
-            let want_playout = if preset.is_some_and(|p| p.trim().eq_ignore_ascii_case("sharp")) {
-                tetherly_core::ScreenPlayoutMode::Adaptive
-            } else {
-                tetherly_core::ScreenPlayoutMode::ZeroLatency
-            };
-            self.screen_set_playout_mode(want_playout);
-        }
-
-        // 2. Signaling. Optimistically register as SessionController so a
-        //    racing request from the peer sees Busy; the resp or the close
-        //    path clears the slot.
+        // Optimistically register as SessionController BEFORE releasing any
+        // same-peer roaming tunnel across `.await` so racing peers see Busy and
+        // `embedded_remote_session_peer()` blocks concurrent roaming dials to `peer_id`.
         let session_id = format!("rs_{}", now_ms);
         let my_id = self.shared.identity.device_id().to_string();
         {
@@ -180,8 +172,96 @@ impl Node {
                         last_activity_ms: now_ms,
                     },
                     machine: sm,
+                    embedded: embedded_viewer,
                 });
         }
+
+        // 1. Channel isolation / polite takeover:
+        //    - Legacy non-embedded full-grab sessions take over the single
+        //      roaming channel and release any existing Controller tunnel.
+        //    - Embedded WebView sessions use a dedicated `RemoteSessionInputChannel`
+        //      and NEVER touch physical roaming with other neighbors; only if a
+        //      roaming tunnel or bare 45719 channel points to the SAME target peer
+        //      `peer_id` do we release/drop that same-peer roaming link so `45719`
+        //      `input_client_task` on the host does not collide.
+        if !embedded_viewer {
+            if self.active_tunnel_role() == Some(CoreRole::Controller) {
+                let _ = self
+                    .input_tunnel_release(Some("remote session taking over"))
+                    .await;
+                self.record_audit(
+                    AuditCategory::Config,
+                    AuditSeverity::Info,
+                    "remote_session_takeover_released",
+                    Some(peer_str.clone()),
+                    "Released local controller tunnel: remote session requested".to_string(),
+                    true,
+                );
+            }
+        } else {
+            let same_tunnel = self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel")
+                .as_ref()
+                .is_some_and(|s| s.peer_id == peer_str);
+            let same_out_peer = self
+                .shared
+                .input_out_peer
+                .lock()
+                .expect("input_out_peer")
+                .as_ref()
+                .is_some_and(|p| p == &peer_id);
+            if same_tunnel {
+                let _ = self
+                    .input_tunnel_release(Some("embedded remote session targeting same peer"))
+                    .await;
+            }
+            if same_tunnel || same_out_peer {
+                if self.input_engine_seat() == tetherly_core::CursorSeat::Remote
+                    && self.shared.input_peer.lock().expect("input_peer").as_ref() == Some(&peer_id)
+                {
+                    self.rescue_seat_to_local(false);
+                }
+                {
+                    let mut ip = self.shared.input_peer.lock().expect("input_peer");
+                    if ip.as_ref() == Some(&peer_id) {
+                        *ip = None;
+                    }
+                }
+                if self
+                    .shared
+                    .input_out_peer
+                    .lock()
+                    .expect("input_out_peer")
+                    .as_ref()
+                    == Some(&peer_id)
+                {
+                    *self.shared.input_out.lock().expect("input_out") = None;
+                    *self.shared.input_out_peer.lock().expect("input_out_peer") = None;
+                }
+            }
+        }
+
+        self.shared
+            .screen_embedded_viewer
+            .store(embedded_viewer, std::sync::atomic::Ordering::Relaxed);
+        *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
+        *self.shared.screen_last_frame.lock().expect("last_frame") = None;
+        self.shared
+            .screen_last_rx_codec_tag
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        if embedded_viewer {
+            let want_playout = if preset.is_some_and(|p| p.trim().eq_ignore_ascii_case("sharp")) {
+                tetherly_core::ScreenPlayoutMode::Adaptive
+            } else {
+                tetherly_core::ScreenPlayoutMode::ZeroLatency
+            };
+            self.screen_set_playout_mode(want_playout);
+        }
+
+        // 2. Signaling (`remote_session` already reserved above before `.await`).
         let req = RemoteSessionRequestFrame {
             session_id: session_id.clone(),
             client_device_id: my_id,
@@ -199,6 +279,9 @@ impl Node {
         if let Err(e) = self.send_to(&peer_id, req_frame).await {
             *self.shared.remote_session.lock().expect("remote_session") = None;
             self.reset_embedded_session_flags();
+            if embedded_viewer {
+                self.close_remote_session_input();
+            }
             // Never leave a stale auto-allow latch from an earlier session
             // latched across unrelated attempts.
             self.shared
@@ -209,12 +292,33 @@ impl Node {
             )));
         }
 
-        // 3. Input channel. The session Enter (step 4, sent by the resp
-        //    handler) rides the existing 45719 wire; without a live channel
-        //    the Enter lands in the grace buffer and the host's focused gate
-        //    would drop every frame. Same retry shape as `input_tunnel_attach`:
-        //    a takeover's teardown races this dial.
-        if self.open_input_settled(&peer_id).await.is_err() || !self.input_channel_open_sync() {
+        // 3. Input channel. Embedded sessions open a dedicated
+        //    `RemoteSessionInputChannel` on 45719 completely separate from
+        //    roaming `input_out`; legacy full-grab sessions reuse `open_input_settled`.
+        if embedded_viewer {
+            if self.open_remote_session_input(&peer_id).await.is_err()
+                || !self.remote_session_input_open_sync()
+            {
+                let mut last_err = Some(tetherly_net::NetError::Handshake);
+                for _ in 0..3u8 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    if self.open_remote_session_input(&peer_id).await.is_ok()
+                        && self.remote_session_input_open_sync()
+                    {
+                        last_err = None;
+                        break;
+                    }
+                }
+                if let Some(e) = last_err {
+                    self.teardown_session_silent(&session_id).await;
+                    return Err(CoreError::InvalidPayload(format!(
+                        "input channel open for session failed: {e}"
+                    )));
+                }
+            }
+        } else if self.open_input_settled(&peer_id).await.is_err()
+            || !self.input_channel_open_sync()
+        {
             let mut last_err = Some(tetherly_net::NetError::Handshake);
             for _ in 0..3u8 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -363,25 +467,33 @@ impl Node {
         *self.shared.remote_session.lock().expect("remote_session") = None;
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
         self.reset_embedded_session_flags();
+        self.clear_screen_last_error();
         self.shared
             .remote_session_auto_allowed
             .store(false, std::sync::atomic::Ordering::Relaxed);
 
-        if let Some(peer) = peer_id {
+        if let Some(ref peer) = peer_id {
             let close = tetherly_core::RemoteSessionCloseFrame {
                 session_id: state.session_id.clone(),
                 reason: reason.to_string(),
                 timestamp_ms: now_ms,
             };
             if let Ok(inner) = close.to_frame() {
-                let _ = self.send_to(&peer, inner).await;
+                let _ = self.send_to(peer, inner).await;
             }
         }
-        // Controller side: stop the screen flow and the session's 45719
-        // channel; the peer's close handler flushed its held inputs via
-        // exit_session.
+        // Stop the screen flow and ONLY this session's input transport:
+        // embedded sessions tear down `remote_session_input` and leave active
+        // physical roaming untouched; target sessions exit only the peer's
+        // inbound pump; legacy full-grab sessions tear down `input_stop`.
         let _ = self.screen_stop().await;
-        let _ = self.input_stop().await;
+        if state.state.role.is_receiving() {
+            self.exit_session_for_peer(peer_id.as_ref());
+        } else if state.embedded {
+            self.close_remote_session_input();
+        } else {
+            let _ = self.input_stop().await;
+        }
         if state.state.role != CoreRole::SessionController {
             self.reset_screen_encoder_to_cfg();
         }
@@ -412,11 +524,11 @@ impl Node {
         &self,
         events: &[tetherly_api::RemoteInputItem],
     ) -> Result<u32, CoreError> {
-        let session_id = {
+        let (session_id, embedded) = {
             let guard = self.shared.remote_session.lock().expect("remote_session");
             match guard.as_ref() {
                 Some(s) if s.state.role == CoreRole::SessionController => {
-                    s.state.session_id.clone()
+                    (s.state.session_id.clone(), s.embedded)
                 }
                 Some(_) => {
                     return Err(CoreError::InvalidPayload(
@@ -440,55 +552,60 @@ impl Node {
             )));
         }
 
-        let wire_events = {
-            let mut engine = self.shared.input_engine.lock().expect("engine");
-            let mut out = Vec::with_capacity(events.len() + 2);
-            for item in events {
-                match *item {
-                    tetherly_api::RemoteInputItem::Move { x, y } => {
-                        let cx = x.clamp(0, tetherly_core::SCREEN_UNITS);
-                        let cy = y.clamp(0, tetherly_core::SCREEN_UNITS);
-                        engine.set_remote_position(cx, cy);
-                        let seq = engine.next_seq();
-                        engine.note_seq(seq);
-                        out.push(tetherly_core::InputEvent::move_to(seq, cx, cy));
-                    }
-                    tetherly_api::RemoteInputItem::Button { mask, down } => {
-                        let seq = engine.next_seq();
-                        engine.note_seq(seq);
-                        out.push(tetherly_core::InputEvent::button(seq, mask, down));
-                    }
-                    tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
-                        let seq = engine.next_seq();
-                        engine.note_seq(seq);
-                        out.push(tetherly_core::InputEvent::wheel(
-                            seq,
-                            dx.clamp(-20, 20),
-                            dy.clamp(-20, 20),
-                        ));
-                    }
-                    tetherly_api::RemoteInputItem::Key { code, down, mods } => {
-                        let seq = engine.next_seq();
-                        engine.note_seq(seq);
-                        out.push(tetherly_core::InputEvent::key(
-                            seq,
-                            code,
-                            down,
-                            mods.unwrap_or(0),
-                        ));
-                    }
-                    tetherly_api::RemoteInputItem::ReleaseAll => {
-                        engine.refresh_remote_session();
-                        out.extend(engine.drain());
+        let count = if embedded {
+            self.send_remote_session_input_items(events)?
+        } else {
+            let wire_events = {
+                let mut engine = self.shared.input_engine.lock().expect("engine");
+                let mut out = Vec::with_capacity(events.len() + 2);
+                for item in events {
+                    match *item {
+                        tetherly_api::RemoteInputItem::Move { x, y } => {
+                            let cx = x.clamp(0, tetherly_core::SCREEN_UNITS);
+                            let cy = y.clamp(0, tetherly_core::SCREEN_UNITS);
+                            engine.set_remote_position(cx, cy);
+                            let seq = engine.next_seq();
+                            engine.note_seq(seq);
+                            out.push(tetherly_core::InputEvent::move_to(seq, cx, cy));
+                        }
+                        tetherly_api::RemoteInputItem::Button { mask, down } => {
+                            let seq = engine.next_seq();
+                            engine.note_seq(seq);
+                            out.push(tetherly_core::InputEvent::button(seq, mask, down));
+                        }
+                        tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
+                            let seq = engine.next_seq();
+                            engine.note_seq(seq);
+                            out.push(tetherly_core::InputEvent::wheel(
+                                seq,
+                                dx.clamp(-20, 20),
+                                dy.clamp(-20, 20),
+                            ));
+                        }
+                        tetherly_api::RemoteInputItem::Key { code, down, mods } => {
+                            let seq = engine.next_seq();
+                            engine.note_seq(seq);
+                            out.push(tetherly_core::InputEvent::key(
+                                seq,
+                                code,
+                                down,
+                                mods.unwrap_or(0),
+                            ));
+                        }
+                        tetherly_api::RemoteInputItem::ReleaseAll => {
+                            engine.refresh_remote_session();
+                            out.extend(engine.drain());
+                        }
                     }
                 }
+                out
+            };
+            let count = wire_events.len() as u32;
+            if !wire_events.is_empty() {
+                self.send_input_events(wire_events, "remote_session_input")?;
             }
-            out
+            count
         };
-        let count = wire_events.len() as u32;
-        if !wire_events.is_empty() {
-            self.send_input_events(wire_events, "remote_session_input")?;
-        }
         self.touch_remote_session(&session_id);
         Ok(count)
     }
@@ -547,6 +664,12 @@ impl Node {
             rtt_ms,
             rx_frames: rx_stats.received,
             rx_bytes: rx_stats.bytes,
+            stream_error: self
+                .shared
+                .screen_last_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone()),
             message: rep.message,
             timestamp_ms: now_ms,
         }
@@ -629,7 +752,11 @@ impl Node {
                     }
                 }
                 let _ = self.screen_stop().await;
-                let _ = self.input_stop().await;
+                if state.embedded {
+                    self.close_remote_session_input();
+                } else {
+                    let _ = self.input_stop().await;
+                }
             }
         }
     }
