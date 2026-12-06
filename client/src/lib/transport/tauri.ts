@@ -29,6 +29,51 @@ export function isTauri(): boolean {
   return (globalThis as { __TAURI__?: unknown }).__TAURI__ !== undefined;
 }
 
+export type TrayClickAction = "panel" | "window";
+export type ShellPrefs = { tray_click: TrayClickAction };
+export type NavigatePayload = { route: string; peer?: string };
+
+function listenChannel<T>(channel: string, parse: (raw: unknown) => T | null, cb: (val: T) => void): () => void {
+  const unsub = tauri().event.listen(channel, (e) => {
+    const parsed = parse(e.payload);
+    if (parsed !== null) cb(parsed);
+  });
+  return () => {
+    void unsub.then((u) => u()).catch(() => {});
+  };
+}
+
+export function listenWindowVisibility(cb: (visible: boolean) => void): () => void {
+  return listenChannel(
+    "tetherly://window-visibility",
+    (raw) => {
+      const p = raw as { visible?: unknown } | null;
+      return p && typeof p === "object" && typeof p.visible === "boolean" ? p.visible : null;
+    },
+    cb,
+  );
+}
+
+export function listenNavigate(cb: (nav: NavigatePayload) => void): () => void {
+  return listenChannel(
+    "tetherly://navigate",
+    (raw) => {
+      const p = raw as { route?: unknown; peer?: unknown } | null;
+      if (!p || typeof p !== "object" || typeof p.route !== "string" || !p.route) return null;
+      return typeof p.peer === "string" ? { route: p.route, peer: p.peer } : { route: p.route };
+    },
+    cb,
+  );
+}
+
+export async function getShellPrefs(): Promise<ShellPrefs> {
+  return tauri().core.invoke<ShellPrefs>("get_shell_prefs");
+}
+
+export async function setShellPrefs(prefs: ShellPrefs): Promise<ShellPrefs> {
+  return tauri().core.invoke<ShellPrefs>("set_shell_prefs", { prefs });
+}
+
 type ProxyReply = { status: number; body: unknown };
 
 export class TauriTransport implements Transport {

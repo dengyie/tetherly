@@ -9,6 +9,7 @@
   import type { Api } from "../lib/api/client";
   import { onMount } from "svelte";
   import { emitter } from "../lib/transport/traybridge";
+  import { isTauri, listenWindowVisibility } from "../lib/transport/tauri";
   import { brandLogo, brandName } from "../lib/brand";
   import Icon from "../lib/ui/Icon.svelte";
 
@@ -19,6 +20,7 @@
     settings,
     link,
     api,
+    onRefresh,
   }: {
     devices: DevicesState;
     input: InputState;
@@ -26,6 +28,7 @@
     settings: SettingsState;
     link: LinkState;
     api: Api | null;
+    onRefresh?: () => void;
   } = $props();
 
   const online = $derived([...devices.byId.values()].filter((d) => d.online && d.trusted));
@@ -54,13 +57,16 @@
   });
   const tone = $derived(link !== "live" ? "err" : paused ? "warn" : away || driven ? "info" : "ok");
 
-  let busy = $state(false);
+  let toggling = $state(false);
+  let reclaiming = $state(false);
+  let syncing = $state(false);
+  let attachingPeer = $state<string | null>(null);
   let actionError = $state<string | null>(null);
 
   async function toggleShare() {
-    if (!api || busy) return;
+    if (!api || toggling) return;
     const on = settings.settings?.general.advertise ?? true;
-    busy = true;
+    toggling = true;
     actionError = null;
     try {
       await api.patchSettings({ advertise: !on });
@@ -70,53 +76,60 @@
       actionError = msg;
       emitter.send("tray-action", { action: "error", message: msg });
     } finally {
-      busy = false;
+      toggling = false;
     }
   }
 
   async function reclaimInput() {
-    if (!api || busy) return;
-    busy = true;
+    if (!api || reclaiming) return;
+    reclaiming = true;
     actionError = null;
     try {
       await api.releaseInput();
     } catch (e) {
       actionError = e instanceof Error ? e.message : String(e);
     } finally {
-      busy = false;
+      reclaiming = false;
     }
   }
 
   async function syncClipboard() {
-    if (!api || busy) return;
-    busy = true;
+    if (!api || syncing) return;
+    syncing = true;
     actionError = null;
     try {
       await api.syncClip({});
     } catch (e) {
       actionError = e instanceof Error ? e.message : String(e);
     } finally {
-      busy = false;
+      syncing = false;
     }
   }
 
   async function attachPeer(id: string) {
-    if (!api || busy) return;
-    busy = true;
+    if (!api || attachingPeer !== null) return;
+    attachingPeer = id;
     actionError = null;
     try {
       await api.attachInput({ peer: id });
     } catch (e) {
       actionError = e instanceof Error ? e.message : String(e);
     } finally {
-      busy = false;
+      attachingPeer = null;
     }
   }
 
   const pct = (t: { transferred: number; total: number }) => (t.total > 0 ? Math.floor((t.transferred / t.total) * 100) : 0);
   const openMain = () => emitter.send("tray-action", { action: "open-main" });
   const quit = () => emitter.send("tray-action", { action: "quit" });
-  const refresh = () => location.reload();
+  const refresh = () => {
+    if (onRefresh) {
+      onRefresh();
+      reportHeight();
+    } else {
+      location.reload();
+    }
+  };
 
   let topEl = $state<HTMLElement | null>(null);
   let viewEl = $state<HTMLElement | null>(null);
@@ -147,18 +160,19 @@
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onWake);
     }
-    if (typeof ResizeObserver === "undefined") {
-      return () => {
-        window.removeEventListener("keydown", onKeyDown);
-        window.removeEventListener("focus", onWake);
-        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);
-      };
+    const unsubVis = isTauri()
+      ? listenWindowVisibility((visible) => {
+          if (visible) reportHeight();
+        })
+      : null;
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => reportHeight()) : null;
+    if (ro) {
+      for (const el of [topEl, stackEl, footEl]) if (el) ro.observe(el);
+      reportHeight();
     }
-    const ro = new ResizeObserver(() => reportHeight());
-    for (const el of [topEl, stackEl, footEl]) if (el) ro.observe(el);
-    reportHeight();
     return () => {
-      ro.disconnect();
+      ro?.disconnect();
+      unsubVis?.();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("focus", onWake);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);
@@ -173,7 +187,7 @@
       <span>{brandName}</span>
     </div>
     <div class="tp-actions">
-      <button type="button" class="tp-ic" title="同步剪贴板" aria-label="同步剪贴板" disabled={!api || busy || link !== "live"} onclick={syncClipboard}><Icon name="clipboard" size={14} /></button>
+      <button type="button" class="tp-ic" title="同步剪贴板" aria-label="同步剪贴板" disabled={!api || syncing || link !== "live"} onclick={syncClipboard}><Icon name="clipboard" size={14} /></button>
       <button type="button" class="tp-ic" title="刷新" aria-label="刷新" onclick={refresh}><Icon name="refresh" size={14} /></button>
       <button type="button" class="tp-ic" title="打开主窗口" aria-label="打开主窗口" onclick={openMain}><Icon name="external-link" size={14} /></button>
     </div>
@@ -195,9 +209,9 @@
           </div>
           <div class="acts">
             {#if away && driving}
-              <button type="button" class="btn btn-primary" disabled={!api || busy} onclick={reclaimInput} data-testid="tray-reclaim">收回键鼠</button>
+              <button type="button" class="btn btn-primary" disabled={!api || reclaiming} onclick={reclaimInput} data-testid="tray-reclaim">收回键鼠</button>
             {/if}
-            <button type="button" class="btn {paused ? 'btn-primary' : ''}" disabled={!api} aria-busy={busy} onclick={toggleShare} data-testid="tray-toggle">{paused ? "恢复共享" : "暂停共享"}</button>
+            <button type="button" class="btn {paused ? 'btn-primary' : ''}" disabled={!api} aria-busy={toggling} onclick={toggleShare} data-testid="tray-toggle">{paused ? "恢复共享" : "暂停共享"}</button>
           </div>
         </div>
       </section>
@@ -212,7 +226,16 @@
               <span class="ic"><Icon name="monitor" size={14} /></span>
               <div class="main"><div class="name truncate">{d.alias || d.name}</div></div>
               <span class="val mono mr-1">{d.rtt_ms != null ? `${d.rtt_ms}ms` : ""}</span>
-              <button type="button" class="btn btn-sm" disabled={!api || busy || link !== "live"} onclick={() => attachPeer(d.id)}>切入</button>
+              <div class="acts">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  title="打开远程桌面"
+                  data-testid="tray-remote"
+                  onclick={() => emitter.send("tray-action", { action: "open-main", route: "remote", peer: d.id })}
+                >远程</button>
+                <button type="button" class="btn btn-sm" disabled={!api || attachingPeer !== null || link !== "live"} onclick={() => attachPeer(d.id)}>切入</button>
+              </div>
             </div>
           {/each}
         {/if}

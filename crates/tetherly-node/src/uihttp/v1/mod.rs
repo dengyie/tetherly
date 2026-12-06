@@ -1536,6 +1536,7 @@ pub(super) async fn events(
     hub: &Arc<EventHub>,
     query: Option<&str>,
     header_last_id: Option<u64>,
+    is_tray_client: bool,
 ) -> std::io::Result<()> {
     let params = query.map(super::parse_query_map).unwrap_or_default();
     let topics = match params.get("topics").map(|t| Topic::parse_list(t)) {
@@ -1554,11 +1555,14 @@ pub(super) async fn events(
         header_last_id.or_else(|| params.get("last_event_id").and_then(|v| v.parse().ok()));
     let mut sub = hub.subscribe(last_id);
 
-    // §6.3 tray takeover: an SSE subscriber IS shell activity. Mark it seen
-    // and feed the reclaim watchdog once per accepted connection; the frame
-    // and ping loops below keep feeding it while the stream lives.
-    node.tray_keepalive();
-    node.mark_tray_sse_seen();
+    // §6.3 tray takeover: only the Tauri shell SSE subscriber IS shell
+    // activity. Mark it seen and feed the reclaim watchdog once per accepted
+    // connection; the frame and ping loops below keep feeding it while the
+    // Tauri stream lives. Dashboard/CLI SSE clients must not spoof keepalive.
+    if is_tray_client {
+        node.tray_keepalive();
+        node.mark_tray_sse_seen();
+    }
 
     let head = format!(
         "HTTP/1.1 200 OK\r\n\
@@ -1611,8 +1615,10 @@ pub(super) async fn events(
                         write_sse_timeout(stream, f.sse().as_bytes()).await?;
                         stream.flush().await?;
                     }
-                    // Any forwarded frame proves the subscriber is alive.
-                    node.tray_keepalive();
+                    // Any forwarded frame on the Tauri shell SSE proves the shell is alive.
+                    if is_tray_client {
+                        node.tray_keepalive();
+                    }
                 }
                 Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => break,
             },
@@ -1622,7 +1628,9 @@ pub(super) async fn events(
                 // §147: the ping IS the silent link's keepalive feed — the
                 // §6.3 contract says "per frame + ping", but this arm never
                 // fed the window, so every claim died at the 10s mark.
-                node.tray_keepalive();
+                if is_tray_client {
+                    node.tray_keepalive();
+                }
             }
         }
     }

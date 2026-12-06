@@ -2,7 +2,7 @@
   import { isShelfInvalidation } from "./lib/shelf";
   import { onMount } from "svelte";
   import { HttpTransport, setApiToken } from "./lib/transport/http";
-  import { TauriTransport, isTauri } from "./lib/transport/tauri";
+  import { TauriTransport, isTauri, listenNavigate, listenWindowVisibility } from "./lib/transport/tauri";
   import { linkState, lastSeq } from "./lib/stores/connection";
   import { applyEvent, applySnapshot, initialDevices, type DevicesState } from "./lib/stores/devices";
   import { applyEvent as sysEvent, applySnapshot as sysSnapshot, initialSystem, type SystemState } from "./lib/stores/system";
@@ -169,6 +169,8 @@
     page = "remote";
     mobileNavOpen = false;
   }
+  let refreshImpl: (() => void) | null = null;
+  const refreshTray = () => refreshImpl?.();
 
   function onShellKey(e: KeyboardEvent) {
     const target = e.target as HTMLElement | null;
@@ -267,14 +269,21 @@
     const triggerHydration = (seq: number, needCore: boolean, force = false) => {
       const before = { ...changed };
       if (needCore && coreHydrateTimer === null) {
-        // Yield briefly so an opening SSE `snapshot` arriving right after `live`
-        // (live daemon burst & test harnesses) wins with zero redundant REST calls.
-        coreHydrateTimer = setTimeout(() => {
-          coreHydrateTimer = null;
+        const runCore = () => {
           if (!stopped && (!sawRealSnapshot || force)) {
             void hydrateCoreSnapshot(client, () => stopped || (sawRealSnapshot && !force), apply, seq);
           }
-        }, 120);
+        };
+        if (isTauri()) {
+          runCore();
+        } else {
+          // Yield briefly so an opening SSE `snapshot` arriving right after `live`
+          // (live daemon burst & test harnesses) wins with zero redundant REST calls.
+          coreHydrateTimer = setTimeout(() => {
+            coreHydrateTimer = null;
+            runCore();
+          }, 120);
+        }
       }
       const now = Date.now();
       if (!force && now - lastSectionsHydrateMs < 800) {
@@ -289,6 +298,7 @@
         targetSections,
       );
     };
+    refreshImpl = () => triggerHydration(0, true, true);
 
     const unsubscribe = t.subscribe(
       null,
@@ -365,25 +375,51 @@
     );
 
     let hiddenSinceMs = 0;
+    let lastWakeHydrateMs = 0;
+    const wakeHydrate = () => {
+      const now = Date.now();
+      if (now - lastWakeHydrateMs < 250) return;
+      lastWakeHydrateMs = now;
+      triggerHydration(0, true, true);
+    };
     const onVisChange = () => {
       if (typeof document === "undefined") return;
       if (document.hidden) {
         hiddenSinceMs = Date.now();
       } else if (hiddenSinceMs > 0 && Date.now() - hiddenSinceMs > 250) {
         hiddenSinceMs = 0;
-        triggerHydration(0, true, true);
+        wakeHydrate();
       }
     };
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisChange);
     }
 
+    const unsubVis = isTauri()
+      ? listenWindowVisibility((visible) => {
+          if (visible) wakeHydrate();
+        })
+      : null;
+    const unsubNav = isTauri()
+      ? listenNavigate((navPayload) => {
+          if (navPayload.route === "remote" && navPayload.peer) {
+            openRemote(navPayload.peer);
+          } else if (nav.some((n) => n.id === navPayload.route)) {
+            page = navPayload.route as Page;
+            mobileNavOpen = false;
+          }
+        })
+      : null;
+
     return () => {
       stopped = true;
+      refreshImpl = null;
       if (coreHydrateTimer !== null) clearTimeout(coreHydrateTimer);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisChange);
       }
+      unsubVis?.();
+      unsubNav?.();
       unsubscribe();
     };
   });
@@ -416,7 +452,7 @@
 
 {#if isTrayPanel}
   <div class="shell h-screen" data-tray="panel">
-    <Tray {devices} {input} {transfers} {settings} link={$linkState} {api} />
+    <Tray {devices} {input} {transfers} {settings} link={$linkState} {api} onRefresh={refreshTray} />
   </div>
 {:else}
   <div class="shell flex h-screen overflow-hidden" data-tray="main">

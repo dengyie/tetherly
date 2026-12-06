@@ -1,0 +1,11 @@
+{
+  "$schema": "gen/schemas/desktop-schema.json",
+  "identifier": "main-drag",
+  "description": "Allow custom titlebar dragging only on the main desktop window.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:window:allow-start-dragging"
+  ]
+}

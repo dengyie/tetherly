@@ -98,6 +98,30 @@
   --offline: #6b6b73;
   color-scheme: dark;
 }
+@media (prefers-color-scheme: dark) {
+  :root:not(.light):not([data-resolved-theme="light"]) {
+    --accent-soft: rgba(248, 120, 0, 0.18);
+    --bg: #1a1a1c;
+    --card: #232326;
+    --card-2: #27272b;
+    --pill: #2c2c31;
+    --pill-hover: #35353b;
+    --seg-track: #2f2f35;
+    --seg-thumb: #3b3b42;
+    --seg-edge: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.4);
+    --ctl-fg: #a3a3ab;
+    --line: #2e2e33;
+    --line-2: #2a2a2f;
+    --fg: #ececf0;
+    --fg-2: #c3c3ca;
+    --muted: #8a8a92;
+    --faint: #5c5c64;
+    --toggle-on: #ececf0;
+    --toggle-knob: #1a1a1c;
+    --offline: #6b6b73;
+    color-scheme: dark;
+  }
+}
 
 * { box-sizing: border-box; }
 html, body { height: 100%; }

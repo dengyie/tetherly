@@ -28,6 +28,14 @@ fn tray_visible() -> bool {
     VISIBLE.load(Ordering::Acquire)
 }
 
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct TrayHandle {
     shutdown_tx: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -53,7 +61,10 @@ mod macos_tray {
 
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
-    use objc2::{define_class, msg_send, sel, AnyThread, ClassType, DefinedClass, MainThreadOnly};
+    use objc2::{
+        define_class, msg_send, sel, AnyThread, ClassType, DefinedClass, MainThreadMarker,
+        MainThreadOnly,
+    };
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions,
         NSBackingStoreType, NSCellImagePosition, NSColor, NSDragOperation, NSDraggingDestination,
@@ -64,8 +75,8 @@ mod macos_tray {
         NSWindowCollectionBehavior, NSWindowStyleMask,
     };
     use objc2_foundation::{
-        MainThreadMarker, NSArray, NSData, NSDictionary, NSNumber, NSPoint, NSRect, NSSize,
-        NSString, NSURLRequest, NSURL,
+        NSArray, NSData, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSURLRequest,
+        NSURL,
     };
     use objc2_web_kit::{
         WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView,
@@ -96,13 +107,6 @@ mod macos_tray {
         button: Option<Retained<NSStatusBarButton>>,
         /// Status item (right-click menu attach/detach).
         item: Option<Retained<NSStatusItem>>,
-    }
-
-    fn now_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
     }
 
     /// Extract local file paths from a dropping pasteboard.
@@ -283,7 +287,7 @@ mod macos_tray {
                     let _: () = msg_send![super(self), resignKeyWindow];
                 }
                 self.orderOut(None);
-                LAST_HIDE_MS.store(now_ms(), Ordering::Relaxed);
+                LAST_HIDE_MS.store(super::now_ms(), Ordering::Relaxed);
             }
         }
     );
@@ -378,14 +382,16 @@ mod macos_tray {
     }
 
     fn hide_panel() {
-        PANEL.with(|slot| {
-            if let Some(state) = slot.borrow().as_ref() {
-                if state.panel.isVisible() {
-                    state.panel.orderOut(None);
-                    LAST_HIDE_MS.store(now_ms(), Ordering::Relaxed);
-                }
-            }
+        let panel = PANEL.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|state| state.panel.isVisible())
+                .map(|state| state.panel.clone())
         });
+        if let Some(panel) = panel {
+            panel.orderOut(None);
+            LAST_HIDE_MS.store(super::now_ms(), Ordering::Relaxed);
+        }
     }
 
     /// The SPA tray route with the per-port API token in the fragment
@@ -534,25 +540,37 @@ mod macos_tray {
         state
     }
 
+    enum ToggleAction {
+        Hide(Retained<TrayPanel>),
+        Show(Retained<TrayPanel>, f64),
+        Skip,
+    }
+
     fn toggle_panel(button: &NSStatusBarButton, ui_port: u16, mtm: MainThreadMarker) {
-        let now = now_ms();
-        PANEL.with(|slot| {
+        let now = super::now_ms();
+        let action = PANEL.with(|slot| {
             let mut slot = slot.borrow_mut();
             let state = ensure_panel_loaded(&mut slot, ui_port, mtm);
             if state.panel.isVisible() {
-                state.panel.orderOut(None);
-                LAST_HIDE_MS.store(now, Ordering::Relaxed);
-                return;
+                ToggleAction::Hide(state.panel.clone())
+            } else if now.saturating_sub(LAST_HIDE_MS.load(Ordering::Relaxed)) < RETOGGLE_GUARD_MS {
+                ToggleAction::Skip
+            } else {
+                ToggleAction::Show(state.panel.clone(), state.height)
             }
-            if now.saturating_sub(LAST_HIDE_MS.load(Ordering::Relaxed)) < RETOGGLE_GUARD_MS {
-                return;
-            }
-            state
-                .panel
-                .setFrame_display(anchored_frame(button, state.height, mtm), false);
-            state.panel.makeKeyAndOrderFront(None);
-            state.panel.orderFrontRegardless();
         });
+        match action {
+            ToggleAction::Hide(panel) => {
+                panel.orderOut(None);
+                LAST_HIDE_MS.store(now, Ordering::Relaxed);
+            }
+            ToggleAction::Show(panel, height) => {
+                panel.setFrame_display(anchored_frame(button, height, mtm), false);
+                panel.makeKeyAndOrderFront(None);
+                panel.orderFrontRegardless();
+            }
+            ToggleAction::Skip => {}
+        }
     }
 
     define_class!(
@@ -872,7 +890,7 @@ mod windows_tray {
     use super::windows_tray_panel::launcher as panel;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -890,13 +908,13 @@ mod windows_tray {
         NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetSystemMetrics, LoadIconW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-        SetTimer, TrackPopupMenuEx, TranslateMessage, HICON, HMENU, ICONINFO, IDI_APPLICATION,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
-        WM_TIMER, WNDCLASSEXW,
+        AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenuEx, TranslateMessage,
+        HICON, HMENU, ICONINFO, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+        MSGFLT_ALLOW, SM_CXSMICON, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
     };
 
     const WM_TRAYICON: u32 = WM_APP + 42;
@@ -926,12 +944,10 @@ mod windows_tray {
     }
 
     /// Open the Tauri client (deep link) or, failing that, the browser
-    /// console — ADR-139 M4, with the §146 per-port token.
+    /// console — ADR-139 M4, never exposing Admin `api.token` under LocalSystem.
     fn open_main(port: u16) {
-        crate::apitoken::open_client_or_dashboard(
-            port,
-            tetherly_loopback::api_token_for(port).as_deref(),
-        );
+        let tok = super::windows_tray_panel::launcher::safe_dashboard_token(port);
+        crate::apitoken::open_client_or_dashboard(port, tok.as_deref());
     }
 
     /// The mac47054639 brand mark as a monochrome template `HICON` at the
@@ -1119,6 +1135,30 @@ mod windows_tray {
     }
 
     static GLOBAL_UI_PORT: AtomicU16 = AtomicU16::new(45716);
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static DOUBLE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+    unsafe fn add_tray_icon(hwnd: HWND) {
+        let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = CURRENT_ICON.load(Ordering::SeqCst) as HICON;
+        let tip = to_wide("Tetherly · 运行中");
+        let len = tip.len().min(nid.szTip.len() - 1);
+        nid.szTip[..len].copy_from_slice(&tip[..len]);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+
+    unsafe fn delete_tray_icon(hwnd: HWND) {
+        let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
 
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: HWND,
@@ -1131,6 +1171,10 @@ mod windows_tray {
                 let event = lparam as u32;
                 let port = GLOBAL_UI_PORT.load(Ordering::Relaxed);
                 if event == WM_LBUTTONUP {
+                    let double_until = DOUBLE_UNTIL_MS.swap(0, Ordering::Relaxed);
+                    if double_until != 0 && super::now_ms() < double_until {
+                        return 0;
+                    }
                     // §226/§227: left click toggles the WebView2 panel (the
                     // SPA `#tray` route, like the macOS NSPanel), hosted by a
                     // user-context child process. If no child can be spawned
@@ -1140,6 +1184,7 @@ mod windows_tray {
                         open_main(port);
                     }
                 } else if event == WM_LBUTTONDBLCLK {
+                    DOUBLE_UNTIL_MS.store(super::now_ms().saturating_add(2_000), Ordering::Relaxed);
                     panel::hide();
                     open_main(port);
                 } else if event == WM_RBUTTONUP {
@@ -1184,11 +1229,8 @@ mod windows_tray {
                 0
             }
             WM_CLOSE => {
-                let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
-                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = hwnd;
-                nid.uID = TRAY_ICON_ID;
-                Shell_NotifyIconW(NIM_DELETE, &nid);
+                panel::hide();
+                delete_tray_icon(hwnd);
                 DestroyWindow(hwnd);
                 0
             }
@@ -1204,20 +1246,11 @@ mod windows_tray {
                 let want = super::tray_visible();
                 static SHOWN: AtomicBool = AtomicBool::new(true);
                 if SHOWN.swap(want, Ordering::SeqCst) != want {
-                    let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
-                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                    nid.hWnd = hwnd;
-                    nid.uID = TRAY_ICON_ID;
                     if want {
-                        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-                        nid.uCallbackMessage = WM_TRAYICON;
-                        nid.hIcon = CURRENT_ICON.load(Ordering::SeqCst) as HICON;
-                        let tip = to_wide("Tetherly · 运行中");
-                        let len = tip.len().min(nid.szTip.len() - 1);
-                        nid.szTip[..len].copy_from_slice(&tip[..len]);
-                        Shell_NotifyIconW(NIM_ADD, &nid);
+                        add_tray_icon(hwnd);
                     } else {
-                        Shell_NotifyIconW(NIM_DELETE, &nid);
+                        panel::hide();
+                        delete_tray_icon(hwnd);
                     }
                 }
                 0
@@ -1226,7 +1259,16 @@ mod windows_tray {
                 PostQuitMessage(0);
                 0
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                let taskbar_created_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+                if taskbar_created_msg != 0 && msg == taskbar_created_msg {
+                    if super::tray_visible() {
+                        add_tray_icon(hwnd);
+                    }
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
     }
 
@@ -1291,19 +1333,14 @@ mod windows_tray {
             // (non-droppable) tray.
             let drop_cleanup = drop_target::register_tray_drop_target(hwnd, ui_port);
 
-            let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TRAY_ICON_ID;
-            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAYICON;
-            nid.hIcon = CURRENT_ICON.load(Ordering::SeqCst) as HICON;
+            let tb_name = to_wide("TaskbarCreated");
+            let tb_msg = RegisterWindowMessageW(tb_name.as_ptr());
+            WM_TASKBAR_CREATED.store(tb_msg, Ordering::Relaxed);
+            if tb_msg != 0 {
+                ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, std::ptr::null_mut());
+            }
 
-            let tip = to_wide("Tetherly · 运行中");
-            let len = tip.len().min(nid.szTip.len() - 1);
-            nid.szTip[..len].copy_from_slice(&tip[..len]);
-
-            Shell_NotifyIconW(NIM_ADD, &nid);
+            add_tray_icon(hwnd);
 
             // §6.3 tray takeover: poll the shared visibility flag so a
             // client claim / watchdog reclaim swaps the icon within ~0.5s.
@@ -1322,7 +1359,7 @@ mod windows_tray {
                 DispatchMessageW(&msg);
             }
 
-            Shell_NotifyIconW(NIM_DELETE, &nid);
+            delete_tray_icon(hwnd);
             if let Some(cleanup) = drop_cleanup {
                 cleanup();
             }

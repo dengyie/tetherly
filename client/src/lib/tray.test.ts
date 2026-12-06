@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import App from "../App.svelte";
 import { MockTransport } from "../lib/transport/mock";
 import type { Device, Input, Snapshot, Transfer, Transfers } from "../lib/api/gen/api";
+import type { TauriBridge } from "../lib/transport/tauri";
 
 // #tray must be present BEFORE mount (the shell opens the window with it).
 function mountTray() {
@@ -17,6 +18,8 @@ function mountTray() {
 
 afterEach(() => {
   location.hash = "";
+  (globalThis as { __TAURI__?: unknown }).__TAURI__ = undefined;
+  delete (globalThis as { tetherlyTray?: unknown }).tetherlyTray;
 });
 
 const device = (id: string, name: string, over: Partial<Device> = {}): Device => ({
@@ -230,5 +233,120 @@ describe("tray panel compact route", () => {
     } finally {
       delete (globalThis as { webkit?: unknown }).webkit;
     }
+  });
+
+  it("isolates action busy flags so reclaim stays enabled while toggleShare is pending", async () => {
+    const t = new MockTransport((method, path) => {
+      if (method === "PATCH" && path === "/api/v1/settings") {
+        return new Promise(() => {});
+      }
+      return {};
+    });
+    location.hash = "#tray";
+    render(App, { transport: t });
+    t.setLinkState("live");
+    t.emit({
+      id: 1,
+      type: "snapshot",
+      data: snapshot([device("d1", "DESKTOP")], {
+        seat: "remote",
+        channel_open: true,
+        peer: "d1",
+        role: "controller",
+        cursor_here: false,
+      }),
+    });
+
+    await waitFor(() => expect(screen.getByTestId("tray-reclaim")).toBeTruthy());
+    const toggleBtn = screen.getByTestId("tray-toggle") as HTMLButtonElement;
+    const reclaimBtn = screen.getByTestId("tray-reclaim") as HTMLButtonElement;
+
+    toggleBtn.click();
+    await waitFor(() => expect(toggleBtn.getAttribute("aria-busy")).toBe("true"));
+    expect(reclaimBtn.disabled).toBe(false);
+
+    reclaimBtn.click();
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({
+        method: "POST",
+        path: "/api/v1/input/release",
+        body: undefined,
+      }),
+    );
+  });
+
+  it("remote button in device row emits open-main remote action via tetherlyTray", async () => {
+    const posted: string[] = [];
+    (globalThis as { tetherlyTray?: unknown }).tetherlyTray = {
+      postMessage: (m: string) => posted.push(m),
+    };
+    const t = mountTray();
+    t.setLinkState("live");
+    t.emit({ id: 1, type: "snapshot", data: snapshot([device("d1", "DESKTOP")]) });
+
+    await waitFor(() => expect(screen.getByTestId("tray-remote")).toBeTruthy());
+    screen.getByTestId("tray-remote").click();
+    expect(posted.map((m) => JSON.parse(m))).toContainEqual({
+      action: "open-main",
+      route: "remote",
+      peer: "d1",
+    });
+  });
+
+  it("isTauri window-visibility triggers re-hydration and navigate opens RemoteDesktop", async () => {
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    const apiCalls: Array<{ method: string; path: string; body: unknown }> = [];
+    const snap = snapshot([device("d1", "DESKTOP")]);
+    const bridge: TauriBridge = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "link_state") return "live" as T;
+          if (cmd === "api") {
+            const method = String(args?.method ?? "GET");
+            const path = String(args?.path ?? "");
+            apiCalls.push({ method, path, body: args?.body ?? null });
+            if (path === "/api/v1/system") return { status: 200, body: snap.system } as T;
+            if (path === "/api/v1/devices") return { status: 200, body: snap.devices } as T;
+            if (path === "/api/v1/pairing") return { status: 200, body: snap.pairing } as T;
+            if (path === "/api/v1/input") return { status: 200, body: snap.input } as T;
+            if (path === "/api/v1/remote/session") return { status: 200, body: { active: false } } as T;
+            if (path === "/api/v1/remote/session/start") {
+              return { status: 200, body: { active: true, peer_id: "d1", preset: "smooth", rx_bytes: 0 } } as T;
+            }
+            return { status: 200, body: {} } as T;
+          }
+          return {} as T;
+        },
+      },
+      event: {
+        listen(event, handler) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    const emit = (channel: string, payload: unknown) => {
+      for (const h of listeners.get(channel) ?? []) h({ payload });
+    };
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = bridge;
+    location.hash = "";
+
+    render(App);
+    await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/system")).toHaveLength(1));
+
+    emit("tetherly://window-visibility", { visible: true });
+    await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/system")).toHaveLength(2));
+
+    emit("tetherly://navigate", { route: "remote", peer: "d1" });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "远程桌面" })).toBeTruthy());
+    await waitFor(() =>
+      expect(apiCalls).toContainEqual({
+        method: "POST",
+        path: "/api/v1/remote/session/start",
+        body: { peer: "d1", preset: "smooth", embedded_viewer: true },
+      }),
+    );
   });
 });

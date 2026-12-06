@@ -142,9 +142,9 @@ const SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn emit_to_visible<S: Serialize + Clone>(app: &AppHandle, channel: &str, payload: &S) {
-    for (label, win) in app.webview_windows() {
-        if label != "drag-badge" && win.is_visible().unwrap_or(false) {
-            let _ = app.emit_to(&label, channel, payload.clone());
+    for label in app.webview_windows().keys() {
+        if label != "drag-badge" && crate::trayui::is_window_visible_cached(label) {
+            let _ = app.emit_to(label, channel, payload.clone());
         }
     }
 }
@@ -176,6 +176,9 @@ pub async fn run<T, L, F>(
     let mut last_seq: Option<u64> = None;
     let mut attempt: usize = 0;
     loop {
+        // Re-read token BEFORE signaling Resyncing/Connecting so any consumer
+        // reacting to the state transition sees the updated daemon token.
+        let token = get_token();
         let resyncing = last_seq.is_some();
         let state = if resyncing {
             LinkState::Resyncing
@@ -185,8 +188,6 @@ pub async fn run<T, L, F>(
         cell.set(state);
         on_link(&app, state);
         emit_to_all_windows(&app, LINK_CHANNEL, &state);
-        // Re-read per attempt: a restarted daemon rotated the token.
-        let token = get_token();
         match connect(
             &app,
             port,
@@ -364,6 +365,7 @@ where
     frame_sink(SinkEvent::Established);
     let mut frame_lines: Vec<String> = Vec::new();
     let mut line = String::with_capacity(256);
+    let mut is_first_frame = true;
     loop {
         read_sse_line_into(&mut reader, idle_timeout, &mut line).await?;
         let trimmed = line.trim_end_matches(['\n', '\r']);
@@ -373,10 +375,16 @@ where
             }
             let refs: Vec<&str> = frame_lines.iter().map(String::as_str).collect();
             if let Some(ev) = parse_frame(&refs) {
-                if last_seq.is_some_and(|previous| ev.seq <= previous) {
+                // On a freshly established reconnect, a daemon restart whose
+                // wall clock stepped backward still starts with a `snapshot`
+                // frame; allow it to reset the sequence watermark cleanly.
+                let rewound_snapshot = is_first_frame && ev.ty == "snapshot";
+                if !rewound_snapshot && last_seq.is_some_and(|previous| ev.seq <= previous) {
                     frame_lines.clear();
+                    is_first_frame = false;
                     continue;
                 }
+                is_first_frame = false;
                 *last_seq = Some(ev.seq);
                 frame_sink(SinkEvent::Frame(ev));
             }
@@ -765,6 +773,38 @@ mod established_tests {
             [7, 8]
         );
         assert_eq!(last_seq, Some(8));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewound_snapshot_on_fresh_reconnect_resets_sequence_cursor() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await.unwrap();
+            let body = sse_response(&sse_frame(
+                3,
+                "snapshot",
+                &serde_json::json!({"reset": true}),
+            ));
+            s.write_all(body.as_bytes()).await.unwrap();
+        });
+
+        let mut last_seq = Some(500);
+        let mut frames = Vec::new();
+        let _ = connect_with(port, "tok", &mut last_seq, |ev| {
+            if let SinkEvent::Frame(frame) = ev {
+                frames.push(frame);
+            }
+        })
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].seq, 3);
+        assert_eq!(last_seq, Some(3));
         server.await.unwrap();
     }
 }

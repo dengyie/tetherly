@@ -117,37 +117,48 @@ fn schedule_badge_reclaim<R: Runtime>(app: AppHandle<R>, generation: u64) {
     });
 }
 
-/// Apply one carry update.
+/// Apply one carry update without blocking the SSE reader task.
 pub fn apply<R: Runtime>(app: &AppHandle<R>, carry: Carry) {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_h = app.clone();
     match carry {
         Carry::Inactive => {
-            if let Some(w) = app.get_webview_window(LABEL) {
-                let _ = w.hide();
-                schedule_badge_reclaim(app.clone(), generation);
-            }
+            tauri::async_runtime::spawn(async move {
+                let app_m = app_h.clone();
+                let _ = app_h.run_on_main_thread(move || {
+                    if GENERATION.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    if let Some(w) = app_m.get_webview_window(LABEL) {
+                        let _ = w.hide();
+                        schedule_badge_reclaim(app_m, generation);
+                    }
+                });
+            });
         }
         Carry::Active {
             file_count,
             first_file_name,
         } => {
-            let label = badge_label(file_count, &first_file_name);
-            let Some(w) = badge_window(app, &label) else {
-                return;
-            };
-            let mut last = place(app, &w, None);
-            let _ = w.show();
-            let app = app.clone();
             tauri::async_runtime::spawn(async move {
+                let label = badge_label(file_count, &first_file_name);
+                let Some(w) = badge_window(&app_h, &label) else {
+                    return;
+                };
+                if GENERATION.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let mut last = place(&app_h, &w, None);
+                let _ = w.show();
                 let started = std::time::Instant::now();
                 while GENERATION.load(Ordering::SeqCst) == generation {
                     if started.elapsed() >= MAX_SHOWN {
                         tracing::info!("drag badge: safety timeout -> hide");
                         let _ = w.hide();
-                        schedule_badge_reclaim(app.clone(), generation);
+                        schedule_badge_reclaim(app_h.clone(), generation);
                         break;
                     }
-                    last = place(&app, &w, last);
+                    last = place(&app_h, &w, last);
                     tokio::time::sleep(FOLLOW_EVERY).await;
                 }
             });
@@ -198,7 +209,6 @@ fn badge_window<R: Runtime>(app: &AppHandle<R>, label: &str) -> Option<tauri::We
         .visible_on_all_workspaces(true)
         .visible(false)
         .inner_size(BADGE_W, BADGE_H);
-    #[cfg(not(target_os = "macos"))]
     let b = b.transparent(true);
     match b.build() {
         Ok(w) => {

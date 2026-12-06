@@ -256,6 +256,7 @@ async fn handle(
     let mut presented: Option<String> = None;
     let mut last_event_id: Option<u64> = None;
     let mut user_agent: Option<String> = None;
+    let mut tetherly_client: Option<String> = None;
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -274,6 +275,7 @@ async fn handle(
             "sec-fetch-site" => sec_fetch_site = Some(value.to_ascii_lowercase()),
             "last-event-id" => last_event_id = value.parse().ok(),
             "user-agent" => user_agent = Some(value.to_string()),
+            "tetherly-client" => tetherly_client = Some(value.to_string()),
             crate::apitoken::TOKEN_HEADER => presented = Some(value.to_string()),
             "authorization" => {
                 if let Some(t) = value.strip_prefix("Bearer ") {
@@ -345,7 +347,18 @@ async fn handle(
             .split_once('?')
             .map_or((path, None), |(p, q)| (p, Some(q)));
         if path_only == "/api/v1/events" {
-            return v1::events(&mut stream, &node, hub, query, last_event_id).await;
+            let is_tray_client = tetherly_client
+                .as_deref()
+                .is_some_and(|v| v.to_ascii_lowercase().starts_with("tauri/"));
+            return v1::events(
+                &mut stream,
+                &node,
+                hub,
+                query,
+                last_event_id,
+                is_tray_client,
+            )
+            .await;
         }
     }
     let body_cap = if method == "POST"
@@ -1970,7 +1983,7 @@ mod tests {
                 .await
                 .unwrap();
             let head = format!(
-                "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\nAccept: text/event-stream\r\n\r\n"
+                "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\nTetherly-Client: tauri/1.0.0\r\nAccept: text/event-stream\r\n\r\n"
             );
             s.write_all(head.as_bytes()).await.unwrap();
 
@@ -1982,6 +1995,82 @@ mod tests {
                 tetherly_api::TrayOwner::Client,
                 "watchdog reclaimed a claimed tray despite a live SSE subscriber"
             );
+        }
+
+        /// Non-Tauri SSE clients (e.g. dashboard browser tabs or CLI watchers
+        /// without `Tetherly-Client: tauri/...`) must NOT renew the Tauri shell
+        /// tray keepalive, whereas `Tetherly-Client: tauri/...` MUST renew it.
+        #[tokio::test]
+        async fn non_tauri_sse_does_not_renew_tray_keepalive() {
+            use crate::runtime::clipboard_policy_tests::temp_test_node_manual_clock;
+            use tetherly_api::{TrayOwner, TRAY_TAKEOVER_RECLAIM_MS};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            async fn open_sse_and_read_snapshot(
+                port: u16,
+                auth: &str,
+                client_header: Option<&str>,
+            ) -> TcpStream {
+                let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let extra = client_header
+                    .map(|h| format!("Tetherly-Client: {h}\r\n"))
+                    .unwrap_or_default();
+                let head = format!(
+                    "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n{extra}Accept: text/event-stream\r\n\r\n"
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        let k = s.read(&mut tmp).await.unwrap();
+                        assert!(k > 0, "SSE closed before snapshot");
+                        buf.extend_from_slice(&tmp[..k]);
+                        if String::from_utf8_lossy(&buf).contains("event: snapshot") {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("timed out waiting for SSE snapshot");
+                s
+            }
+
+            let base_ms = 100_000u64;
+            let (node, dir, clock) = temp_test_node_manual_clock("sse-keepalive-scope", base_ms);
+            let (port, _token) = bind_and_spawn_with_token(node.clone_handle(), 0)
+                .await
+                .unwrap();
+            let auth = format!(
+                "Authorization: Bearer {}",
+                crate::apitoken::read(&dir).expect("api.token minted")
+            );
+
+            node.set_tray_owner(TrayOwner::Client).unwrap();
+            clock.set(base_ms + TRAY_TAKEOVER_RECLAIM_MS - 10);
+
+            // Connect without Tetherly-Client header (e.g. dashboard tab).
+            let _browser_sse = open_sse_and_read_snapshot(port, &auth, None).await;
+            // Also connect with a non-tauri Tetherly-Client header.
+            let _web_sse = open_sse_and_read_snapshot(port, &auth, Some("web/1.0.0")).await;
+
+            // Advance past the original claim deadline: neither connection
+            // should have renewed `tray_keepalive`.
+            clock.set(base_ms + TRAY_TAKEOVER_RECLAIM_MS);
+            assert!(
+                node.tray_keepalive_expired(),
+                "non-tauri SSE connection must not renew tray_keepalive"
+            );
+
+            // Now connect with `Tetherly-Client: tauri/1.0.0`: must renew.
+            let _tauri_sse = open_sse_and_read_snapshot(port, &auth, Some("tauri/1.0.0")).await;
+            assert!(
+                !node.tray_keepalive_expired(),
+                "Tetherly-Client: tauri/1.0.0 SSE connection must renew tray_keepalive"
+            );
+
+            node.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

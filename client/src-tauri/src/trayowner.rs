@@ -5,40 +5,55 @@
 //! `{"tray_owner":"client"}` — the daemon hides its built-in tray. The
 //! daemon's 10s keepalive watchdog is the fallback for crashes and lost
 //! links; the shell additionally best-effort releases the claim on clean
-//! exit (menu quit / window close) so the built-in tray returns
-//! immediately instead of after the timeout.
+//! exit so the built-in tray returns immediately instead of after the timeout.
 
-use crate::proxy;
+use std::time::Duration;
 
-/// Link-up edge tracker. The claim must be re-sent on EVERY down→up edge,
+use crate::Daemon;
+
+/// Link-up edge tracker. The claim must be re-sent on EVERY down->up edge,
 /// not once per process: a daemon restart (deploy) resets `tray_owner` to
-/// `daemon`, and the reclaim watchdog flips it back after a keepalive gap
-/// (sleep/wake) — a one-shot claim left the built-in icon showing next to
-/// the shell's forever (production 2026-11-23: two Tetherly menu-bar icons).
+/// `daemon`, and the reclaim watchdog flips it back after a keepalive gap.
 pub struct Claimed(pub std::sync::atomic::AtomicBool);
 
 impl Claimed {
-    /// Record the link state; `true` exactly on a down→up edge (claim now).
+    /// Record the link state; `true` exactly on a down->up edge (claim now).
     pub fn on_link(&self, up: bool) -> bool {
         let was = self.0.swap(up, std::sync::atomic::Ordering::SeqCst);
         up && !was
     }
+
+    pub fn set(&self, up: bool) {
+        self.0.store(up, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_claimed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
-/// Claim the tray surface. Call once the SSE link is live (or right after
-/// startup — a claim before any subscriber exists is still valid because
-/// the daemon's watchdog only reclaims after the grace window).
-pub async fn claim(port: u16, token: &str) {
-    release_or_claim(port, token, true).await;
+/// Claim the tray surface with short backoff retries and automatic 401 token
+/// refresh via `Daemon::request`. Returns `true` iff the daemon acknowledged.
+pub async fn claim(daemon: &Daemon) -> bool {
+    const DELAYS_MS: [u64; 3] = [0, 400, 1200];
+    for delay in DELAYS_MS {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if release_or_claim(daemon, true).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// Release the tray surface (clean exit). Best-effort: failures fall back
 /// to the daemon's reclaim timeout.
-pub async fn release(port: u16, token: &str) {
-    release_or_claim(port, token, false).await;
+pub async fn release(daemon: &Daemon) {
+    let _ = release_or_claim(daemon, false).await;
 }
 
-/// `GET /api/v1/settings` body → the daemon took the tray back (watchdog
+/// `GET /api/v1/settings` body -> the daemon took the tray back (watchdog
 /// reclaim after a sleep/wake keepalive gap with the SSE socket surviving,
 /// so no link edge fires). Unknown shapes never trigger a claim.
 pub fn needs_reclaim(settings: &serde_json::Value) -> bool {
@@ -50,25 +65,39 @@ pub fn needs_reclaim(settings: &serde_json::Value) -> bool {
 
 /// While the link is up, fallback safety-net check if the daemon reclaimed the
 /// tray during a sleep/wake gap (steady-state reclaim is driven by SSE `settings.changed`).
-pub const RECHECK: std::time::Duration = std::time::Duration::from_secs(180);
+pub const RECHECK: Duration = Duration::from_secs(30);
 
-pub async fn recheck(port: u16, token: &str) {
-    if let Ok(r) = proxy::request(port, token, "GET", "/api/v1/settings", None).await {
-        if r.status == 200 && needs_reclaim(&r.body) {
-            tracing::info!("tray_owner was reclaimed by the daemon; re-claiming");
-            claim(port, token).await;
+pub async fn recheck(daemon: &Daemon) -> bool {
+    if let Ok(r) = daemon.request("GET", "/api/v1/settings", None).await {
+        if r.status == 200 {
+            if needs_reclaim(&r.body) {
+                tracing::info!("tray_owner was reclaimed by the daemon; re-claiming");
+                return claim(daemon).await;
+            }
+            return true;
         }
     }
+    false
 }
 
-async fn release_or_claim(port: u16, token: &str, claim: bool) {
+async fn release_or_claim(daemon: &Daemon, claim: bool) -> bool {
     let body = serde_json::json!({"tray_owner": if claim { "client" } else { "daemon" }});
-    match proxy::request(port, token, "PATCH", "/api/v1/settings", Some(&body)).await {
+    match daemon
+        .request("PATCH", "/api/v1/settings", Some(&body))
+        .await
+    {
         Ok(r) if r.status == 200 => {
             tracing::info!("tray_owner -> {}", if claim { "client" } else { "daemon" });
+            true
         }
-        Ok(r) => tracing::warn!("tray_owner patch answered {}", r.status),
-        Err(e) => tracing::warn!("tray_owner patch failed: {e}"),
+        Ok(r) => {
+            tracing::warn!("tray_owner patch answered {}", r.status);
+            false
+        }
+        Err(e) => {
+            tracing::warn!("tray_owner patch failed: {e}");
+            false
+        }
     }
 }
 
@@ -84,8 +113,6 @@ mod tests {
         assert!(!needs_reclaim(&serde_json::json!({"general": {}})));
     }
 
-    /// Every reconnect after a drop re-claims (daemon restart / reclaim
-    /// resets the owner); steady-state up frames do not spam PATCHes.
     #[test]
     fn claims_on_every_down_to_up_edge() {
         let c = Claimed(std::sync::atomic::AtomicBool::new(false));
@@ -94,8 +121,7 @@ mod tests {
         assert!(!c.on_link(false), "down never claims");
         assert!(c.on_link(true), "reconnect after daemon restart re-claims");
     }
-    /// The claim/release bodies are strict-contract PATCHes: exactly the
-    /// `tray_owner` field, enum values the daemon parses.
+
     #[test]
     fn claim_and_release_bodies_match_contract() {
         let claim = serde_json::json!({"tray_owner": "client"});

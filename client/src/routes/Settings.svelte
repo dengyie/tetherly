@@ -9,6 +9,7 @@
     Settings,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { getShellPrefs, isTauri, setShellPrefs, type ShellPrefs, type TrayClickAction } from "../lib/transport/tauri";
   import { withToast } from "../lib/ui/toast";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
@@ -23,11 +24,15 @@
   let clipPolicy = $state<ClipPolicyDto | null>(null);
   let autoAccept = $state<AutoAcceptPolicyDto | null>(null);
   let notifyCfg = $state<NotifyConfigReportDto | null>(null);
+  let shellPrefs = $state<ShellPrefs | null>(null);
   let confirmAction: "restart" | "shutdown" | null = $state(null);
 
   // Preserve exact mount contract tested in `settings.test.ts`: only `gestureMap` fetches eagerly on mount.
   onMount(() => {
     void withToast(() => api.gestureMap().then((m) => (gestureMap = m)));
+    if (isTauri()) {
+      void getShellPrefs().then((p) => (shellPrefs = p)).catch(() => {});
+    }
   });
 
   async function loadPolicies() {
@@ -122,6 +127,23 @@
       <div class="main"><div class="name">主题</div><div class="sub">跟随系统，或固定为浅色 / 深色。</div></div>
       <ThemeToggle />
     </div>
+    {#if isTauri() && shellPrefs}
+      <div class="row">
+        <div class="main"><div class="name">点击托盘图标</div><div class="sub">选择单击系统托盘图标时的默认行为。</div></div>
+        <select
+          class="field"
+          aria-label="点击托盘图标"
+          value={shellPrefs.tray_click}
+          onchange={(e) => {
+            const tray_click = e.currentTarget.value as TrayClickAction;
+            void withToast(() => setShellPrefs({ tray_click }).then((p) => (shellPrefs = p)), "托盘点击行为已更新");
+          }}
+        >
+          <option value="panel">打开快捷面板</option>
+          <option value="window">直接打开主窗口</option>
+        </select>
+      </div>
+    {/if}
   </div>
 
   <div class="list-title">常规</div>

@@ -14,8 +14,13 @@ pub mod proxy;
 pub mod shelllog;
 pub mod token;
 pub mod tray;
+#[cfg(target_os = "macos")]
+mod traymac;
 pub mod trayowner;
+pub mod traystate;
 pub mod trayui;
+#[cfg(windows)]
+mod traywin;
 
 use tauri::{AppHandle, Listener, Manager, State};
 
@@ -299,6 +304,19 @@ fn link_state(
 }
 
 #[tauri::command]
+fn get_shell_prefs(prefs: State<'_, traystate::ShellPrefsStore>) -> traystate::ShellPrefs {
+    prefs.get()
+}
+
+#[tauri::command]
+fn set_shell_prefs(
+    store: State<'_, traystate::ShellPrefsStore>,
+    prefs: traystate::ShellPrefs,
+) -> Result<traystate::ShellPrefs, String> {
+    store.set(prefs).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn screen_frame(
     daemon: State<'_, Daemon>,
     after_seq: u64,
@@ -333,37 +351,45 @@ fn run() {
         .expect("build shell tokio runtime");
     tauri::async_runtime::set(shell_rt.handle().clone());
 
+    let shell_handle = shell_rt.handle().clone();
     let daemon = build_daemon_state();
     tracing::info!(port = daemon.port, "shell starting against loopback daemon");
 
+    static TRAY_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     tauri::Builder::default()
-        // §230: must be the first plugin. A second launch (the daemon's
-        // tray "open main window" ShellExecutes tetherly://open, which on
-        // Windows starts a NEW process) forwards its deep link to this
-        // instance — the deep-link feature re-emits it to on_open_url — and
-        // exits, so the click always surfaces the one running client.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if !args
-                .iter()
-                .any(|a| a == "--minimized" || a == "--autostart")
+            let has_deep_link = args.iter().any(|a| a.starts_with("tetherly://"));
+            if !has_deep_link
+                && !args
+                    .iter()
+                    .any(|a| a == "--minimized" || a == "--autostart")
             {
-                trayui::show_main_window(app);
+                trayui::show_main_window(app, None);
             }
         }))
-        // §239: closing the main window hides it immediately (instant reopen)
-        // and schedules idle WebView destruction after 45s so background RAM
-        // drops to zero instead of holding a renderer/GPU process open 24/7.
+        // Closing "main" or "tray-panel" hides cleanly while keeping WebViews warm.
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if trayui::hide_instead_of_close(window.label()) {
                     api.prevent_close();
-                    let _ = window.hide();
-                    #[cfg(target_os = "macos")]
-                    let _ = window
-                        .app_handle()
-                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
-                    trayui::schedule_main_idle_reclaim(window.app_handle());
-                    tracing::info!("main window: close -> hide");
+                    if window.label() == trayui::TRAY_PANEL_LABEL {
+                        trayui::hide_tray_panel(window.app_handle());
+                    } else {
+                        let app = window.app_handle();
+                        trayui::set_window_visible_cached(app, trayui::MAIN_LABEL, false);
+                        #[cfg(windows)]
+                        if let Some(wv) = app.get_webview_window(trayui::MAIN_LABEL) {
+                            traywin::hide_windows_window(&wv);
+                        } else {
+                            let _ = window.hide();
+                        }
+                        #[cfg(not(windows))]
+                        let _ = window.hide();
+                        #[cfg(target_os = "macos")]
+                        traymac::set_policy_if_needed(app, true);
+                        tracing::info!("main window: close -> hide");
+                    }
                 }
             }
         })
@@ -380,23 +406,40 @@ fn run() {
             api,
             link_state,
             screen_frame,
-            stage_send_files
+            stage_send_files,
+            get_shell_prefs,
+            set_shell_prefs
         ])
         .setup(|app| {
             let start_minimized =
                 std::env::args().any(|a| a == "--minimized" || a == "--autostart");
             let handle: AppHandle = app.handle().clone();
+            let prefs_path = handle
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| token::daemon_data_dir())
+                .join("shell-prefs.json");
+            handle.manage(traystate::ShellPrefsStore::load_or_default(prefs_path));
+
             if start_minimized {
                 #[cfg(target_os = "macos")]
-                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                {
+                    traymac::record_initial_policy(true);
+                    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
             } else {
-                trayui::show_main_window(&handle);
+                #[cfg(target_os = "macos")]
+                traymac::record_initial_policy(false);
             }
             let port = handle.state::<Daemon>().port;
             let notice_seen = std::sync::Mutex::new(tray::NoticeSeen::new());
 
             let tray = TrayUi::build(&handle).map_err(|e| format!("tray init: {e}"))?;
             handle.manage(tray);
+            trayui::prewarm_tray_panel(&handle);
+            if !start_minimized {
+                trayui::show_main_window(&handle, None);
+            }
 
             // §6.3: watchdog reclaims without a link drop (sleep/wake) fallback
             // poll while linked (steady-state reclaim is driven by SSE).
@@ -404,14 +447,13 @@ fn run() {
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(trayowner::RECHECK).await;
-                    let linked = rc
-                        .state::<trayowner::Claimed>()
-                        .0
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    if linked {
+                    let sse_live = rc.state::<std::sync::Arc<events::LinkStateCell>>().get()
+                        == Some(events::LinkState::Live);
+                    if sse_live {
                         let d = rc.state::<Daemon>();
-                        let (port, token) = (d.port, d.token());
-                        trayowner::recheck(port, &token).await;
+                        if trayowner::recheck(&d).await {
+                            rc.state::<trayowner::Claimed>().set(true);
+                        }
                     }
                 }
             });
@@ -433,12 +475,24 @@ fn run() {
                     if let Some(ui) = app.try_state::<TrayUi<tauri::Wry>>() {
                         ui.on_link(up);
                     }
-                    // §6.3 tray takeover: every down→up edge (re)claims the surface.
-                    if app.state::<trayowner::Claimed>().on_link(up) {
+                    // §6.3 tray takeover: only claim once SSE handshake is Live
+                    // so we never send a stale token during Resyncing.
+                    let live = matches!(link, events::LinkState::Live);
+                    if app.state::<trayowner::Claimed>().on_link(live) {
                         let app_claim = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let d = app_claim.state::<Daemon>();
-                            trayowner::claim(d.port, &d.token()).await;
+                            if !trayowner::claim(&d).await {
+                                app_claim.state::<trayowner::Claimed>().set(false);
+                                return;
+                            }
+                            if let Ok(r) = d.request("GET", "/api/v1/settings", None).await {
+                                if r.status == 200 {
+                                    if let Some(ui) = app_claim.try_state::<TrayUi<tauri::Wry>>() {
+                                        ui.hydrate_settings(true, &r.body);
+                                    }
+                                }
+                            }
                         });
                     }
                 },
@@ -449,16 +503,17 @@ fn run() {
                     }
                     if frame.ty == "settings.changed" {
                         app.state::<BannerSwitchCache>().invalidate();
-                        if trayowner::needs_reclaim(&frame.data)
-                            && app
-                                .state::<trayowner::Claimed>()
-                                .0
-                                .load(std::sync::atomic::Ordering::SeqCst)
-                        {
+                        let sse_live = app.state::<std::sync::Arc<events::LinkStateCell>>().get()
+                            == Some(events::LinkState::Live);
+                        if trayowner::needs_reclaim(&frame.data) && sse_live {
                             let app_claim = app.clone();
                             tauri::async_runtime::spawn(async move {
                                 let d = app_claim.state::<Daemon>();
-                                trayowner::claim(d.port, &d.token()).await;
+                                if trayowner::claim(&d).await {
+                                    app_claim.state::<trayowner::Claimed>().set(true);
+                                } else {
+                                    app_claim.state::<trayowner::Claimed>().set(false);
+                                }
                             });
                         }
                     } else if frame.ty == "invalidated"
@@ -576,8 +631,12 @@ fn run() {
                 if let Ok(payload) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
                     match payload["action"].as_str().unwrap_or_default() {
                         "open-main" => {
-                            trayui::show_main_window(&act);
+                            let nav = payload["route"].as_str().map(|route| trayui::PendingNav {
+                                route: route.to_string(),
+                                peer: payload["peer"].as_str().map(ToString::to_string),
+                            });
                             trayui::hide_tray_panel(&act);
+                            trayui::show_main_window(&act, nav);
                         }
                         "close" => trayui::hide_tray_panel(&act),
                         "quit" => act.exit(0),
@@ -595,46 +654,40 @@ fn run() {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 let dl = handle.clone();
                 handle.deep_link().on_open_url(move |_| {
-                    trayui::show_main_window(&dl);
+                    trayui::show_main_window(&dl, None);
                 });
                 if handle.deep_link().get_current().is_ok_and(|c| c.is_some()) {
-                    trayui::show_main_window(&handle);
+                    trayui::show_main_window(&handle, None);
                 }
             }
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building tetherly shell")
-        .run(|app, event| {
+        .run(move |app, event| {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
-                trayui::show_main_window(app);
+                trayui::show_main_window(app, None);
                 return;
             }
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                // Destroying the last idle WebView must keep the tray shell alive!
-                if code.is_none() {
-                    api.prevent_exit();
-                    return;
-                }
-                let d = app.state::<Daemon>();
-                let once = app.state::<trayowner::Claimed>();
-                if once.0.load(std::sync::atomic::Ordering::SeqCst) {
-                    let port = d.port;
-                    let token = d.token();
-                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        let _ = rt.block_on(async move {
-                            tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                trayowner::release(port, &token),
-                            )
-                            .await
-                            .ok()
-                        });
+            let exiting = match event {
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    if code.is_none() {
+                        api.prevent_exit();
+                        return;
                     }
+                    true
+                }
+                tauri::RunEvent::Exit => true,
+                _ => false,
+            };
+            if exiting && !TRAY_RELEASED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let d = app.state::<Daemon>();
+                if app.state::<trayowner::Claimed>().is_claimed() {
+                    let _ = shell_handle.block_on(tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        trayowner::release(&d),
+                    ));
                 }
             }
         });

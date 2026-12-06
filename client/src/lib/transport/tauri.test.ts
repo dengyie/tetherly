@@ -3,7 +3,15 @@
 // without a real WebView.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ApiError } from "./transport";
-import { TauriTransport, isTauri, type TauriBridge } from "./tauri";
+import {
+  TauriTransport,
+  getShellPrefs,
+  isTauri,
+  listenNavigate,
+  listenWindowVisibility,
+  setShellPrefs,
+  type TauriBridge,
+} from "./tauri";
 
 type Emit = (channel: string, payload: unknown) => void;
 
@@ -99,5 +107,51 @@ describe("TauriTransport", () => {
     expect(isTauri()).toBe(false);
     installBridge(() => ({}));
     expect(isTauri()).toBe(true);
+  });
+
+  it("listenWindowVisibility forwards boolean payloads and unsubscribes cleanly", async () => {
+    const emit = installBridge(() => ({}));
+    const seen: boolean[] = [];
+    const unsub = listenWindowVisibility((v) => seen.push(v));
+    emit("tetherly://window-visibility", { visible: true });
+    emit("tetherly://window-visibility", { visible: false });
+    emit("tetherly://window-visibility", { visible: "yes" });
+    emit("tetherly://window-visibility", null);
+    expect(seen).toEqual([true, false]);
+    unsub();
+    await Promise.resolve();
+    emit("tetherly://window-visibility", { visible: true });
+    expect(seen).toEqual([true, false]);
+  });
+
+  it("listenNavigate forwards route/peer payloads and unsubscribes cleanly", async () => {
+    const emit = installBridge(() => ({}));
+    const seen: unknown[] = [];
+    const unsub = listenNavigate((nav) => seen.push(nav));
+    emit("tetherly://navigate", { route: "remote", peer: "d1" });
+    emit("tetherly://navigate", { route: "settings" });
+    emit("tetherly://navigate", { route: "" });
+    emit("tetherly://navigate", {});
+    expect(seen).toEqual([{ route: "remote", peer: "d1" }, { route: "settings" }]);
+    unsub();
+    await Promise.resolve();
+    emit("tetherly://navigate", { route: "devices" });
+    expect(seen).toEqual([{ route: "remote", peer: "d1" }, { route: "settings" }]);
+  });
+
+  it("getShellPrefs and setShellPrefs invoke the corresponding Tauri commands", async () => {
+    const calls: unknown[] = [];
+    installBridge((cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === "get_shell_prefs") return { tray_click: "panel" };
+      if (cmd === "set_shell_prefs") return args.prefs;
+      return {};
+    });
+    await expect(getShellPrefs()).resolves.toEqual({ tray_click: "panel" });
+    await expect(setShellPrefs({ tray_click: "window" })).resolves.toEqual({ tray_click: "window" });
+    expect(calls).toEqual([
+      ["get_shell_prefs", {}],
+      ["set_shell_prefs", { prefs: { tray_click: "window" } }],
+    ]);
   });
 });

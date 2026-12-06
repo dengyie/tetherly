@@ -153,6 +153,15 @@ pub(super) mod launcher {
         *DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
     }
 
+    pub(in super::super) fn safe_dashboard_token(ui_port: u16) -> Option<String> {
+        let dir = DATA_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(crate::store::default_data_dir);
+        super::ui_fragment_token(ui_port, &dir)
+    }
+
     /// Is a panel child alive? (It exits whenever the panel hides.)
     pub(in super::super) fn is_running() -> bool {
         CHILD.with(|slot| {
@@ -257,6 +266,22 @@ pub(super) mod launcher {
         out
     }
 
+    /// Resolve the token passed to the `tray-panel` child in `TETHERLY_API_TOKEN`.
+    /// When the daemon runs as LocalSystem, NEVER pass the Admin `api.token`
+    /// across the SYSTEM -> Medium-IL boundary; read the Write-tier `client.token`
+    /// from `data_dir` instead (falling back to `None`).
+    fn resolve_child_token(
+        as_local_system: bool,
+        data_dir: Option<&std::path::Path>,
+        ui_port: u16,
+    ) -> Option<String> {
+        if as_local_system {
+            data_dir.and_then(crate::apitoken::read_client)
+        } else {
+            tetherly_loopback::api_token_for(ui_port)
+        }
+    }
+
     fn spawn(tray_hwnd: windows_sys::Win32::Foundation::HWND, ui_port: u16) -> bool {
         // Drop the previous (exited) child's handle before replacing it.
         CHILD.with(|slot| slot.borrow_mut().take());
@@ -271,7 +296,8 @@ pub(super) mod launcher {
         let exe_str = exe.to_string_lossy().into_owned();
         let data_dir = DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let anchor = icon_anchor(tray_hwnd, None);
-        let token = tetherly_loopback::api_token_for(ui_port);
+        let as_system = crate::cred::process_runs_as_local_system();
+        let token = resolve_child_token(as_system, data_dir.as_deref(), ui_port);
 
         let mut args: Vec<String> = Vec::new();
         if let Some(d) = &data_dir {
@@ -290,7 +316,7 @@ pub(super) mod launcher {
             anchor.y.to_string(),
         ]);
 
-        let child = if crate::cred::process_runs_as_local_system() {
+        let child = if as_system {
             // Production: SYSTEM daemon → user-token child on winsta0\default.
             let line = std::iter::once(exe_str.as_str())
                 .chain(args.iter().map(String::as_str))
@@ -347,7 +373,7 @@ pub(super) mod launcher {
         tracing::info!(
             pid = child.pid,
             ui_port,
-            as_system = crate::cred::process_runs_as_local_system(),
+            as_system,
             "tray panel: child spawned"
         );
         CHILD.with(|slot| *slot.borrow_mut() = Some(child));
@@ -356,7 +382,7 @@ pub(super) mod launcher {
 
     #[cfg(test)]
     mod tests {
-        use super::quote_arg;
+        use super::{quote_arg, resolve_child_token};
 
         #[test]
         fn quote_arg_follows_crt_rules() {
@@ -369,6 +395,42 @@ pub(super) mod launcher {
             assert_eq!(quote_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#);
             assert_eq!(quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
             assert_eq!(quote_arg(""), r#""""#);
+        }
+
+        #[test]
+        fn local_system_child_token_uses_client_token_never_admin_token() {
+            let dir = std::env::temp_dir().join(format!(
+                "tetherly-tray-panel-tok-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let admin = crate::apitoken::issue(&dir).unwrap();
+            let port = 59123;
+            tetherly_loopback::set_port_api_token(port, Some(admin.clone()));
+
+            // Without client.token, LocalSystem falls back to None (never leaks Admin).
+            assert_eq!(resolve_child_token(true, Some(&dir), port), None);
+            assert_eq!(resolve_child_token(true, None, port), None);
+
+            // With client.token minted, LocalSystem hands out client.token only.
+            let client = crate::apitoken::issue_client(&dir).unwrap();
+            assert_eq!(
+                resolve_child_token(true, Some(&dir), port).as_deref(),
+                Some(client.as_str())
+            );
+
+            // Non-LocalSystem keeps using the daemon's per-port token.
+            assert_eq!(
+                resolve_child_token(false, Some(&dir), port).as_deref(),
+                Some(admin.as_str())
+            );
+
+            tetherly_loopback::set_port_api_token(port, None);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
@@ -650,11 +712,40 @@ fn wire_controller(
     Ok(())
 }
 
+fn child_data_dir() -> PathBuf {
+    let mut args = std::env::args_os();
+    while let Some(a) = args.next() {
+        if a == "--data-dir" {
+            if let Some(d) = args.next() {
+                return PathBuf::from(d);
+            }
+        }
+    }
+    crate::store::default_data_dir()
+}
+
+/// Token for browser / WebView2 URL fragments (`#token=...` / `#tray&token=...`).
+/// Prefers `client.token` (Write tier) from `data_dir` and avoids handing an
+/// Admin `api.token` to `open_client_or_dashboard` / WebView2 when a client
+/// token exists or when running unprivileged.
+fn ui_fragment_token(ui_port: u16, data_dir: &std::path::Path) -> Option<String> {
+    if let Some(client) = crate::apitoken::read_client(data_dir) {
+        return Some(client);
+    }
+    let tok = tetherly_loopback::api_token_for(ui_port)?;
+    if let Some(admin) = crate::apitoken::read(data_dir) {
+        if crate::apitoken::token_matches(&admin, &tok) {
+            return None;
+        }
+    }
+    Some(tok)
+}
+
 /// The SPA tray route with the per-port API token in the fragment
 /// (`#tray&token=…`; App.svelte strips the token and keeps `#tray`). In the
 /// child the token comes from `TETHERLY_API_TOKEN` via `set_api_token`.
 fn panel_url(ui_port: u16) -> String {
-    match tetherly_loopback::api_token_for(ui_port) {
+    match ui_fragment_token(ui_port, &child_data_dir()) {
         Some(token) => format!("http://127.0.0.1:{ui_port}/#tray&token={token}"),
         None => format!("http://127.0.0.1:{ui_port}/#tray"),
     }
@@ -671,7 +762,7 @@ fn handle_panel_action(ui_port: u16, raw: &str) {
             hide();
             crate::apitoken::open_client_or_dashboard(
                 ui_port,
-                tetherly_loopback::api_token_for(ui_port).as_deref(),
+                ui_fragment_token(ui_port, &child_data_dir()).as_deref(),
             );
         }
         "close" => hide(),
@@ -872,7 +963,7 @@ fn fail(ui_port: u16, reason: &str) {
     EXIT_CODE.with(|c| c.set(EXIT_WEBVIEW_UNAVAILABLE));
     crate::apitoken::open_client_or_dashboard(
         ui_port,
-        tetherly_loopback::api_token_for(ui_port).as_deref(),
+        ui_fragment_token(ui_port, &child_data_dir()).as_deref(),
     );
     let had_window = PANEL.with(|slot| slot.borrow().is_some());
     if had_window {

@@ -101,9 +101,10 @@ impl TrayFold {
                     self.role = v.input.role;
                     self.cursor_here = v.input.cursor_here;
                     self.device_online.clear();
+                    self.device_names.clear();
                     for d in v.devices {
                         self.device_online
-                            .insert(d.id.clone(), d.online && d.trusted);
+                            .insert(d.id.clone(), d.online && d.trusted && !d.blocked);
                         self.device_names.insert(d.id, d.name);
                     }
                     return true;
@@ -242,6 +243,8 @@ struct DeviceSlice {
     online: bool,
     #[serde(default = "TrayFold::default_true")]
     trusted: bool,
+    #[serde(default)]
+    blocked: bool,
 }
 
 #[derive(Deserialize)]
@@ -527,6 +530,31 @@ mod tests {
         );
         assert_eq!(f.state(true), TrayState::Remote);
         assert_eq!(f.peer(), Some("d9"));
+    }
+
+    #[test]
+    fn snapshot_ignores_blocked_devices_and_prunes_stale_names() {
+        let mut f = TrayFold::default();
+        f.apply(
+            "snapshot",
+            &json!({
+                "devices": [
+                    {"id": "d1", "name": "Old", "online": true, "trusted": true, "blocked": false},
+                    {"id": "d2", "name": "Blocked", "online": true, "trusted": true, "blocked": true}
+                ],
+                "input": {"seat": "local", "peer": null}
+            }),
+        );
+        assert_eq!(f.online_peers(), 1);
+        f.apply(
+            "snapshot",
+            &json!({
+                "devices": [],
+                "input": {"seat": "remote", "peer": "d1"}
+            }),
+        );
+        // Stale name for removed device must be cleared on fresh snapshot.
+        assert_eq!(f.peer_display(), Some("d1"));
     }
 
     #[test]
