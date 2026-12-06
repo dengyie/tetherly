@@ -1243,6 +1243,7 @@ pub(crate) fn composite_bgra_cursor(
 }
 
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DxgiPixelFormat {
     Bgra8,
@@ -1263,6 +1264,7 @@ impl DxgiPixelFormat {
 }
 
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DxgiRotation {
     Identity,
@@ -3498,19 +3500,25 @@ impl ScreenSink for SystemSink {
 #[cfg(all(test, windows))]
 mod present_smoke {
     use super::*;
+    use std::sync::Mutex;
     use tetherly_core::{PixelFormat, ScreenRect};
+
+    static SMOKE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn present_smoke_two_frames() {
+        let _guard = SMOKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rect = ScreenRect::new(0, 0, 64, 64).unwrap();
         let f = ScreenFrame::raw(1, rect, PixelFormat::Bgra8, vec![7u8; 64 * 64 * 4]).unwrap();
         SystemSink::present(&SystemSink, &f).expect("first present");
         let f2 = ScreenFrame::raw(2, rect, PixelFormat::Bgra8, vec![9u8; 64 * 64 * 4]).unwrap();
         SystemSink::present(&SystemSink, &f2).expect("second present");
+        SystemSink::close(&SystemSink);
     }
 
     #[test]
     fn present_close_and_reopen() {
+        let _guard = SMOKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rect = ScreenRect::new(0, 0, 64, 64).unwrap();
         let f = ScreenFrame::raw(1, rect, PixelFormat::Bgra8, vec![7u8; 64 * 64 * 4]).unwrap();
         SystemSink::present(&SystemSink, &f).expect("initial present");
