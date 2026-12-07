@@ -1282,6 +1282,8 @@ mod tests {
         assert_eq!(auto_res.as_deref(), Some("windows_to_mac"));
         #[cfg(target_os = "macos")]
         assert_eq!(auto_res.as_deref(), Some("identity"));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = &auto_res;
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);

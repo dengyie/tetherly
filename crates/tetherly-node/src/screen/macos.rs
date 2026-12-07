@@ -60,7 +60,10 @@ fn cg_bounds_rect(bounds: CGRect, fallback_w: u32, fallback_h: u32) -> (i32, i32
     (left, top, w, h)
 }
 
-fn enumerate_cg_displays() -> Vec<(CGDirectDisplayID, ScreenDisplayInfo, (i32, i32, u32, u32))> {
+type DisplayRect = (i32, i32, u32, u32);
+type EnumeratedCgDisplay = (CGDirectDisplayID, ScreenDisplayInfo, DisplayRect);
+
+fn enumerate_cg_displays() -> Vec<EnumeratedCgDisplay> {
     let mut count: u32 = 0;
     let mut ids: Vec<CGDirectDisplayID> = Vec::new();
     let err = unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) };

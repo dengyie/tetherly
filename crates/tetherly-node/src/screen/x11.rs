@@ -340,7 +340,7 @@ fn grab_shm(x11: &mut X11) -> Result<Option<ScreenFrame>, CoreError> {
     }
 
     let shm_id = x11.shm.as_ref().expect("cached shm just inserted").shm_id;
-    let image = x11.conn.shm_get_image(
+    let shm_res = match x11.conn.shm_get_image(
         root,
         0,
         0,
@@ -350,18 +350,15 @@ fn grab_shm(x11: &mut X11) -> Result<Option<ScreenFrame>, CoreError> {
         u8::from(ImageFormat::Z_PIXMAP),
         shm_id,
         0,
-    );
-    let reply = match image {
-        Ok(cookie) => match cookie.reply() {
-            Ok(r) => r,
-            Err(e) => {
-                x11.detach_shm();
-                return Err(CoreError::ScreenRefused(format!("shm_get_image: {e}")));
-            }
-        },
-        Err(e) => {
+    ) {
+        Ok(cookie) => cookie.reply().map_err(|e| format!("shm_get_image: {e}")),
+        Err(e) => Err(format!("shm_get_image: {e}")),
+    };
+    let reply = match shm_res {
+        Ok(r) => r,
+        Err(msg) => {
             x11.detach_shm();
-            return Err(CoreError::ScreenRefused(format!("shm_get_image: {e}")));
+            return Err(CoreError::ScreenRefused(msg));
         }
     };
 
@@ -420,12 +417,6 @@ impl X11Source {
     }
 }
 
-impl Drop for X11 {
-    fn drop(&mut self) {
-        self.detach_shm();
-    }
-}
-
 impl ScreenSource for X11Source {
     fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
         let mut guard = capture_slot()
@@ -446,12 +437,6 @@ impl ScreenSource for X11Source {
             *guard = None;
         }
         res
-    }
-}
-
-impl Drop for X11 {
-    fn drop(&mut self) {
-        self.detach_shm();
     }
 }
 
@@ -589,23 +574,11 @@ impl Sink {
     }
 }
 
-impl Drop for X11 {
-    fn drop(&mut self) {
-        self.detach_shm();
-    }
-}
-
 impl Drop for Sink {
     fn drop(&mut self) {
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.destroy_window(self.window);
         let _ = self.conn.flush();
-    }
-}
-
-impl Drop for X11 {
-    fn drop(&mut self) {
-        self.detach_shm();
     }
 }
 
@@ -650,12 +623,6 @@ pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
 pub fn close() {
     if let Ok(mut guard) = sink_slot().lock() {
         *guard = None;
-    }
-}
-
-impl Drop for X11 {
-    fn drop(&mut self) {
-        self.detach_shm();
     }
 }
 
@@ -734,11 +701,5 @@ mod tests {
         }
         assert_eq!(next_y, 2160);
         assert_eq!(next_off, 3840 * 2160 * 4);
-    }
-}
-
-impl Drop for X11 {
-    fn drop(&mut self) {
-        self.detach_shm();
     }
 }
