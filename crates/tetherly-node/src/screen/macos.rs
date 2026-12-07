@@ -28,8 +28,8 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBlendMode,
     CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode,
-    CGDisplayModeGetPixelHeight, CGDisplayModeGetPixelWidth, CGDisplayPixelsHigh,
-    CGDisplayPixelsWide, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID,
+    CGDisplayMode, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGMainDisplayID,
 };
 // Imported apart from the rest so the soft-deprecation warning is allowed at
 // this one line instead of being silenced across the whole module.
@@ -91,8 +91,8 @@ fn enumerate_cg_displays() -> Vec<EnumeratedCgDisplay> {
             let is_primary = cg_id == main_id;
             let bounds = CGDisplayBounds(cg_id);
             let (px_w, px_h) = if let Some(mode) = CGDisplayCopyDisplayMode(cg_id) {
-                let mw = CGDisplayModeGetPixelWidth(Some(&mode));
-                let mh = CGDisplayModeGetPixelHeight(Some(&mode));
+                let mw = CGDisplayMode::pixel_width(Some(&mode));
+                let mh = CGDisplayMode::pixel_height(Some(&mode));
                 if mw > 0 && mh > 0 {
                     (mw, mh)
                 } else {
