@@ -46,6 +46,9 @@ pub struct ScreenStatus {
     #[cfg_attr(test, ts(type = "number"))]
     pub scale_pct: u32,
     pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub codec: Option<String>,
     #[cfg_attr(test, ts(type = "number"))]
     pub qp_min: u8,
     #[cfg_attr(test, ts(type = "number"))]

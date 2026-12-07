@@ -886,6 +886,33 @@ pub async fn screen_switch(display_id: u8, json: bool, ui_port: u16) -> Result<(
     Ok(())
 }
 
+fn build_screen_snapshot_request(
+    out: Option<String>,
+    format: &str,
+) -> Result<(&'static str, String, Option<Vec<u8>>)> {
+    let fmt = format.trim().to_ascii_lowercase();
+    if let Some(path) = out {
+        let export_fmt = if fmt.is_empty() { "bmp" } else { fmt.as_str() };
+        let body = serde_json::to_vec(&serde_json::json!({
+            "format": export_fmt,
+            "out": path,
+        }))?;
+        Ok(("POST", "/api/v1/screen/snapshot".to_string(), Some(body)))
+    } else {
+        // When --out is omitted, GET ?format=bmp streams raw binary BMP bytes;
+        // request format=json instead so JSON metadata (with data_base64) parses cleanly.
+        let query_fmt = match fmt.as_str() {
+            "" | "bmp" => "json",
+            other => other,
+        };
+        Ok((
+            "GET",
+            format!("/api/v1/screen/snapshot?format={query_fmt}"),
+            None,
+        ))
+    }
+}
+
 /// `tetherly screen snapshot` -- Snapshot arm of the screen dispatcher.
 pub async fn screen_snapshot(
     out: Option<String>,
@@ -893,19 +920,7 @@ pub async fn screen_snapshot(
     json: bool,
     ui_port: u16,
 ) -> Result<()> {
-    let (method, uri, body) = if let Some(path) = out {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "format": format,
-            "out": path,
-        }))?;
-        ("POST", "/api/v1/screen/snapshot".to_string(), Some(body))
-    } else {
-        (
-            "GET",
-            format!("/api/v1/screen/snapshot?format={format}"),
-            None,
-        )
-    };
+    let (method, uri, body) = build_screen_snapshot_request(out, &format)?;
     let (code, resp) = crate::loopback_request(
         ui_port,
         method,
@@ -1119,5 +1134,30 @@ pub fn print_screen_snapshot_report(rep: &serde_json::Value) {
     );
     if let Some(p) = path {
         println!("  Saved To:             {p}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_screen_snapshot_request;
+
+    #[test]
+    fn snapshot_without_out_uses_json_for_bmp_and_supports_png() {
+        let (m, uri, body) = build_screen_snapshot_request(None, "bmp").unwrap();
+        assert_eq!(m, "GET");
+        assert_eq!(uri, "/api/v1/screen/snapshot?format=json");
+        assert!(body.is_none());
+
+        let (m, uri, body) = build_screen_snapshot_request(None, "png").unwrap();
+        assert_eq!(m, "GET");
+        assert_eq!(uri, "/api/v1/screen/snapshot?format=png");
+        assert!(body.is_none());
+
+        let (m, uri, body) = build_screen_snapshot_request(Some("snap.png".into()), "png").unwrap();
+        assert_eq!(m, "POST");
+        assert_eq!(uri, "/api/v1/screen/snapshot");
+        let v: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        assert_eq!(v["format"], "png");
+        assert_eq!(v["out"], "snap.png");
     }
 }

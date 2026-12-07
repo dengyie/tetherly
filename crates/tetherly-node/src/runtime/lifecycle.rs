@@ -419,7 +419,8 @@ impl Node {
             screen_start_ticket: std::sync::atomic::AtomicU64::new(0),
             screen_playback: Mutex::new(None),
             screen_last_frame: Mutex::new(None),
-            screen_last_h264: Mutex::new(None),
+            screen_last_h264: Mutex::new(std::collections::VecDeque::new()),
+            screen_h264_discontinuity: AtomicBool::new(false),
             screen_h264_gen: AtomicU64::new(0),
             screen_h264_notify: Arc::new(tokio::sync::Notify::new()),
             screen_h264_consumer_last_ms: AtomicU64::new(0),
@@ -1006,7 +1007,9 @@ impl Node {
         initial_caps.push(format!("fileport={file_port}"));
         initial_caps.push(format!("inputport={input_port}"));
         initial_caps.push(tetherly_core::input_units_cap());
+        initial_caps.push(tetherly_core::INPUT_UNICODE_CAP.to_string());
         initial_caps.push("screencodecs=zstd,h264".to_string());
+        initial_caps.push(tetherly_core::SCREEN_DISPLAYS_CAP.to_string());
         initial_caps.push(format!("screenport={screen_port}"));
         let my_lan_ips = crate::lan::lan_ips()
             .into_iter()

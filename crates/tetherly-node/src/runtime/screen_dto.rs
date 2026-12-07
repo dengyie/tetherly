@@ -43,6 +43,8 @@ pub struct ScreenStatusReport {
     pub scale_pct: u32,
     #[serde(default)]
     pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
     #[serde(default)]
     pub qp_min: u8,
     #[serde(default)]

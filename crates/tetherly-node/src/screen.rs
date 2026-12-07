@@ -285,10 +285,23 @@ struct H264EncoderState {
     built_min_qp: u8,
     /// Maximum QP the live encoder was built with.
     built_max_qp: u8,
+    /// Timestamp of the last encoder build/rebuild for bitrate/fps hysteresis.
+    last_rebuild_at: Option<std::time::Instant>,
     /// Reusable planar I420 scratch buffers (avoid per-frame Vec allocations).
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
+}
+
+const H264_REBUILD_DEADBAND_PCT: u32 = 25;
+const H264_REBUILD_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn exceeds_deadband_pct(built: u32, target: u32, pct: u32) -> bool {
+    if built == 0 {
+        return true;
+    }
+    let diff = built.abs_diff(target) as u64;
+    diff.saturating_mul(100) >= (built as u64).saturating_mul(pct as u64)
 }
 
 /// Lossy H.264 codec (ADR-079). BGRA in, annex-B out; the decoder side
@@ -423,16 +436,24 @@ impl H264Codec {
         h: usize,
         need_idr: bool,
     ) -> Result<Vec<u8>, CoreError> {
-        let config_changed = state.w != w
-            || state.h != h
-            || state.built_bitrate_bps != state.bitrate_bps
-            || state.built_fps != state.fps
-            || state.built_profile != state.profile
+        let dims_changed = state.w != w || state.h != h;
+        let profile_or_qp_changed = state.built_profile != state.profile
             || state.built_min_qp != state.min_qp
             || state.built_max_qp != state.max_qp;
+        let cooldown_elapsed = state
+            .last_rebuild_at
+            .is_none_or(|t| t.elapsed() >= H264_REBUILD_COOLDOWN);
+        let rate_or_fps_changed = cooldown_elapsed
+            && (exceeds_deadband_pct(
+                state.built_bitrate_bps,
+                state.bitrate_bps,
+                H264_REBUILD_DEADBAND_PCT,
+            ) || exceeds_deadband_pct(state.built_fps, state.fps, H264_REBUILD_DEADBAND_PCT));
+        let config_changed = dims_changed || profile_or_qp_changed || rate_or_fps_changed;
         if config_changed {
-            // Geometry, bitrate, fps, profile, or QP change: a fresh encoder emits SPS/PPS + IDR
-            // for the new parameters, and P-frames never reference the old one.
+            // Geometry, profile/QP, or significant (>=25% after >=2s cooldown) rate/fps change:
+            // a fresh encoder emits SPS/PPS + IDR for the new parameters, while small AIMD ticks
+            // avoid tearing down the live encoder context.
             let qp_range = openh264::encoder::QpRange::new(state.min_qp, state.max_qp);
             let config = openh264::encoder::EncoderConfig::new()
                 .bitrate(openh264::encoder::BitRate::from_bps(state.bitrate_bps))
@@ -457,6 +478,7 @@ impl H264Codec {
             state.built_profile = state.profile;
             state.built_min_qp = state.min_qp;
             state.built_max_qp = state.max_qp;
+            state.last_rebuild_at = Some(std::time::Instant::now());
         } else if need_idr {
             // Only an IDR was requested and parameters match: force an intra frame
             // without destroying and rebuilding the live OpenH264 encoder context.
@@ -648,6 +670,7 @@ impl ScreenCodecPort for H264Codec {
                 max_qp,
                 built_min_qp: 0,
                 built_max_qp: 0,
+                last_rebuild_at: None,
                 y_buf: Vec::new(),
                 u_buf: Vec::new(),
                 v_buf: Vec::new(),
@@ -691,6 +714,10 @@ impl ScreenCodecPort for H264Codec {
         h: u16,
         expected_len: usize,
     ) -> Result<Vec<u8>, CoreError> {
+        if body.is_empty() && w == 0 && h == 0 && expected_len == 0 {
+            *self.dec.lock().expect("h264 dec") = None;
+            return Ok(Vec::new());
+        }
         match self.decompress_frame_opt(body, w, h, expected_len)? {
             Some(bgra) => Ok(bgra),
             // Empty Vec signals "decoder buffered frame (Ok(None)), no output yet"
@@ -1622,7 +1649,7 @@ mod dxgi {
         DxgiPixelFormat, DxgiRotation,
     };
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use tetherly_core::screen::ScreenDisplayInfo;
     use tetherly_core::{CoreError, PixelFormat, ScreenFrame, ScreenRect, ScreenSource};
     use windows::core::{Interface, PCWSTR};
@@ -1982,6 +2009,13 @@ mod dxgi {
 
     const DXGI_REPROBE_BACKOFF_SECS: [u64; 4] = [5, 15, 30, 60];
 
+    type ActiveDisplayRect = Option<(i32, i32, u32, u32)>;
+
+    fn shared_active_display_rect() -> &'static Arc<Mutex<ActiveDisplayRect>> {
+        static RECT: OnceLock<Arc<Mutex<ActiveDisplayRect>>> = OnceLock::new();
+        RECT.get_or_init(|| Arc::new(Mutex::new(None)))
+    }
+
     pub(super) struct CaptureManager {
         backend: Option<CaptureBackend>,
         use_gdi: bool,
@@ -1992,6 +2026,7 @@ mod dxgi {
         first_frame_logged: bool,
         preferred_rect: Option<RECT>,
         displays: Vec<ScreenDisplayInfo>,
+        active_rect: Arc<Mutex<ActiveDisplayRect>>,
     }
 
     impl CaptureManager {
@@ -2006,7 +2041,22 @@ mod dxgi {
                 first_frame_logged: false,
                 preferred_rect: None,
                 displays: Vec::new(),
+                active_rect: shared_active_display_rect().clone(),
             }
+        }
+
+        fn rect_tuple(r: RECT) -> ActiveDisplayRect {
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w > 0 && h > 0 {
+                Some((r.left, r.top, w as u32, h as u32))
+            } else {
+                None
+            }
+        }
+
+        fn set_active_rect(&self, rect: ActiveDisplayRect) {
+            *self.active_rect.lock().unwrap_or_else(|e| e.into_inner()) = rect;
         }
 
         fn enter_gdi_fallback(&mut self) {
@@ -2014,13 +2064,15 @@ mod dxgi {
             self.backend = None;
             self.gdi_fallback_since = Some(std::time::Instant::now());
             self.dxgi_reprobe_attempt = 0;
+            if let Ok(rect) = resolve_gdi_rect(self.preferred_rect) {
+                self.set_active_rect(Some(rect));
+            }
         }
     }
 
     enum CaptureCmd {
         Grab(mpsc::SyncSender<Result<Option<ScreenFrame>, CoreError>>),
         Displays(mpsc::SyncSender<Vec<ScreenDisplayInfo>>),
-        ActiveDisplayRect(mpsc::SyncSender<Option<(i32, i32, u32, u32)>>),
         SwitchDisplay {
             display_id: u8,
             reply: mpsc::SyncSender<Result<(), CoreError>>,
@@ -2049,9 +2101,6 @@ mod dxgi {
                                 }
                                 CaptureCmd::Displays(reply) => {
                                     let _ = reply.send(mgr.displays());
-                                }
-                                CaptureCmd::ActiveDisplayRect(reply) => {
-                                    let _ = reply.send(mgr.active_display_rect());
                                 }
                                 CaptureCmd::SwitchDisplay { display_id, reply } => {
                                     let _ = reply.send(mgr.switch_display(display_id));
@@ -2230,6 +2279,7 @@ mod dxgi {
                         other => other,
                     };
                     mgr.preferred_rect = Some(cand.rect);
+                    mgr.set_active_rect(CaptureManager::rect_tuple(cand.rect));
                     tracing::info!(
                         backend = "dxgi",
                         adapter_idx = cand.adapter_idx,
@@ -2332,6 +2382,7 @@ mod dxgi {
         if needs_reinit {
             mgr.backend = None;
             let surface = GdiSurface::new(left, top, w, h)?;
+            mgr.set_active_rect(Some((left, top, w, h)));
             tracing::info!(
                 backend = "gdi",
                 left,
@@ -2372,12 +2423,22 @@ mod dxgi {
         ScreenFrame::raw(0, rect, PixelFormat::Bgra8, pixels).map(Some)
     }
 
-    #[derive(Debug, Clone, Default)]
-    pub struct DxgiSource;
+    #[derive(Debug, Clone)]
+    pub struct DxgiSource {
+        active_rect: Arc<Mutex<ActiveDisplayRect>>,
+    }
+
+    impl Default for DxgiSource {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
 
     impl DxgiSource {
         pub fn new() -> Self {
-            Self
+            Self {
+                active_rect: shared_active_display_rect().clone(),
+            }
         }
     }
 
@@ -2409,46 +2470,15 @@ mod dxgi {
 
     impl CaptureManager {
         pub(super) fn displays(&mut self) -> Vec<ScreenDisplayInfo> {
-            if self.displays.is_empty() {
-                if let Ok((_, infos)) = enumerate_outputs() {
-                    if !infos.is_empty() {
-                        self.displays = infos;
-                    }
+            if let Ok((_, infos)) = enumerate_outputs() {
+                if !infos.is_empty() {
+                    self.displays = infos;
                 }
             }
             if !self.displays.is_empty() {
                 return self.displays.clone();
             }
             vec![ScreenDisplayInfo::primary_default()]
-        }
-
-        pub(super) fn active_display_rect(&mut self) -> Option<(i32, i32, u32, u32)> {
-            let r = if let Some(r) = self.preferred_rect {
-                Some(r)
-            } else if let Ok((candidates, infos)) = enumerate_outputs() {
-                if !infos.is_empty() {
-                    self.displays = infos;
-                }
-                let req_id = ACTIVE_DISPLAY_ID.load(Ordering::Relaxed);
-                candidates
-                    .iter()
-                    .find(|c| c.display_id == req_id)
-                    .or_else(|| candidates.iter().find(|c| c.is_primary))
-                    .or_else(|| candidates.first())
-                    .map(|c| {
-                        self.preferred_rect = Some(c.rect);
-                        c.rect
-                    })
-            } else {
-                None
-            }?;
-            let w = r.right - r.left;
-            let h = r.bottom - r.top;
-            if w > 0 && h > 0 {
-                Some((r.left, r.top, w as u32, h as u32))
-            } else {
-                None
-            }
         }
 
         pub(super) fn switch_display(&mut self, display_id: u8) -> Result<(), CoreError> {
@@ -2461,6 +2491,24 @@ mod dxgi {
             self.dxgi_zero_frames = 0;
             self.first_frame_logged = false;
             self.preferred_rect = None;
+            if let Ok((candidates, infos)) = enumerate_outputs() {
+                if !infos.is_empty() {
+                    self.displays = infos;
+                }
+                let chosen = candidates
+                    .iter()
+                    .find(|c| c.display_id == display_id)
+                    .or_else(|| candidates.iter().find(|c| c.is_primary))
+                    .or_else(|| candidates.first());
+                if let Some(c) = chosen {
+                    self.preferred_rect = Some(c.rect);
+                    self.set_active_rect(Self::rect_tuple(c.rect));
+                } else {
+                    self.set_active_rect(None);
+                }
+            } else {
+                self.set_active_rect(None);
+            }
             FORCE_REFRESH.store(true, Ordering::Release);
             Ok(())
         }
@@ -2939,14 +2987,7 @@ mod dxgi {
         }
 
         fn active_display_rect(&self) -> Option<(i32, i32, u32, u32)> {
-            let Ok(tx) = capture_sender() else {
-                return None;
-            };
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            if tx.send(CaptureCmd::ActiveDisplayRect(reply_tx)).is_err() {
-                return None;
-            }
-            reply_rx.recv().ok().flatten()
+            *self.active_rect.lock().unwrap_or_else(|e| e.into_inner())
         }
 
         fn switch_display(&self, display_id: u8) -> Result<(), CoreError> {
@@ -4082,7 +4123,7 @@ mod h264_tests {
     }
 
     #[test]
-    fn bitrate_change_forces_a_fresh_idr() {
+    fn bitrate_change_respects_hysteresis_and_forces_idr_past_deadband() {
         let (w, h) = (96, 64);
         let codec = H264Codec::new(2_000_000);
         let f1 = synthetic_frame(w, h, 0);
@@ -4095,13 +4136,42 @@ mod h264_tests {
         );
         let p2 = codec.compress_frame(&f2, w as u16, h as u16).unwrap();
         assert_eq!(first_vcl_nal_type(&p2), 1, "same tier keeps P-frames");
+
+        // Small AIMD tick (< 25%) and immediate jump within 2s cooldown must NOT tear down encoder.
+        codec.set_bitrate_bps(2_150_000);
+        let p_small = codec
+            .compress_frame(&synthetic_frame(w, h, 2), w as u16, h as u16)
+            .unwrap();
+        assert_eq!(
+            first_vcl_nal_type(&p_small),
+            1,
+            "small AIMD tick must keep P-frames without encoder teardown"
+        );
+
         codec.set_bitrate_bps(6_000_000);
-        let f3 = synthetic_frame(w, h, 2);
-        let p3 = codec.compress_frame(&f3, w as u16, h as u16).unwrap();
+        let p_cooldown = codec
+            .compress_frame(&synthetic_frame(w, h, 3), w as u16, h as u16)
+            .unwrap();
+        assert_eq!(
+            first_vcl_nal_type(&p_cooldown),
+            1,
+            "change within 2s rebuild cooldown must keep P-frames"
+        );
+
+        // Once >= 2s have elapsed and change >= 25%, encoder rebuilds and emits IDR.
+        {
+            let mut guard = codec.enc.lock().unwrap();
+            let st = guard.as_mut().unwrap();
+            st.last_rebuild_at =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        }
+        let p3 = codec
+            .compress_frame(&synthetic_frame(w, h, 4), w as u16, h as u16)
+            .unwrap();
         assert_eq!(
             first_vcl_nal_type(&p3),
             5,
-            "a re-tier must restart with an IDR, never a P-frame at the old rate"
+            "a >=25% re-tier after cooldown must restart with an IDR"
         );
     }
 

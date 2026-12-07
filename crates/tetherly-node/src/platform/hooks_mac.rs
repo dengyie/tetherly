@@ -740,29 +740,20 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                     event.as_ptr()
                 }
             }
-            CGEventType::OtherMouseDown => {
+            CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
                 let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
                 if armed {
-                    let _ = ctx.tx.send(RawInput::Button {
-                        mask: tetherly_core::BTN_MIDDLE,
-                        down: true,
-                    });
-                    std::ptr::null_mut()
-                } else {
-                    event.as_ptr()
+                    let btn_num = CGEvent::integer_value_field(
+                        Some(cg_event),
+                        CGEventField::MouseEventButtonNumber,
+                    );
+                    if let Some(mask) = mac_other_mouse_button_mask(btn_num) {
+                        let down = event_type == CGEventType::OtherMouseDown;
+                        let _ = ctx.tx.send(RawInput::Button { mask, down });
+                        return std::ptr::null_mut();
+                    }
                 }
-            }
-            CGEventType::OtherMouseUp => {
-                let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
-                if armed {
-                    let _ = ctx.tx.send(RawInput::Button {
-                        mask: tetherly_core::BTN_MIDDLE,
-                        down: false,
-                    });
-                    std::ptr::null_mut()
-                } else {
-                    event.as_ptr()
-                }
+                event.as_ptr()
             }
             CGEventType::ScrollWheel => {
                 let armed = ctx.keyboard_armed.load(Ordering::SeqCst);
@@ -1215,9 +1206,39 @@ pub(super) fn drain_swallowed_mac_keys(tx: &std::sync::mpsc::Sender<RawInput>) {
     }
 }
 
+/// Map macOS `kCGMouseEventButtonNumber` (`2` middle, `3` X1, `4` X2) to
+/// `BTN_*` mask; returns `None` so unrecognized extra mouse buttons pass through.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn mac_other_mouse_button_mask(button_number: i64) -> Option<u8> {
+    match button_number {
+        2 => Some(tetherly_core::BTN_MIDDLE),
+        3 => Some(tetherly_core::BTN_X1),
+        4 => Some(tetherly_core::BTN_X2),
+        _ => None,
+    }
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn start_input_hooks(_tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookControl, CoreError> {
     Err(CoreError::Json(
         "input hooks are currently supported on Windows and macOS".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_other_mouse_button_mask_maps_middle_x1_x2_and_ignores_unknown() {
+        assert_eq!(
+            mac_other_mouse_button_mask(2),
+            Some(tetherly_core::BTN_MIDDLE)
+        );
+        assert_eq!(mac_other_mouse_button_mask(3), Some(tetherly_core::BTN_X1));
+        assert_eq!(mac_other_mouse_button_mask(4), Some(tetherly_core::BTN_X2));
+        assert_eq!(mac_other_mouse_button_mask(0), None);
+        assert_eq!(mac_other_mouse_button_mask(1), None);
+        assert_eq!(mac_other_mouse_button_mask(5), None);
+    }
 }

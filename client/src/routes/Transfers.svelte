@@ -4,6 +4,7 @@
   import { bytes, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
   import { listenFileDrops } from "../lib/shelf";
+  import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
   import { isTauri } from "../lib/transport/tauri";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import FileDropzone from "../lib/ui/FileDropzone.svelte";
@@ -154,34 +155,24 @@
     sending = false;
   }
 
-  function encodeBase64(buf: ArrayBuffer): string {
-    const arr = new Uint8Array(buf);
-    let bin = "";
-    for (let i = 0; i < arr.length; i += 8192) {
-      bin += String.fromCharCode(...arr.subarray(i, i + 8192));
-    }
-    return btoa(bin);
-  }
-
   async function sendClientFiles(files: File[]) {
     if (files.length === 0 || sending) return;
     sending = true;
-    for (const file of files) {
-      if (file.size > 16 * 1024 * 1024) {
-        pushToast(`${file.name} 超过 16 MiB 浏览器直传限制，请填写本地路径或拖入共享架`, "warning", 5000);
-        continue;
+    try {
+      const res = await uploadInlineClientFiles(api, files, sendPeer || undefined);
+      for (const file of res.oversized) {
+        pushToast(`${file.name} 超过 ${MAX_INLINE_TRANSFER_MB} MiB 浏览器直传限制，请填写本地路径或拖入共享架`, "warning", 5000);
       }
-      await withToast(async () => {
-        const buf = await file.arrayBuffer();
-        await api.sendClientFile({
-          name: file.name,
-          data_base64: encodeBase64(buf),
-          peer: sendPeer || undefined,
-        });
-      }, `已发送 ${file.name}`);
+      for (const name of res.sent) {
+        pushToast(`已发送 ${name}`, "success");
+      }
+      for (const item of res.failed) {
+        pushToast(`${item.file.name} 发送失败：${item.error}`, "error", 6000);
+      }
+    } finally {
+      sending = false;
+      await loadAll();
     }
-    sending = false;
-    await loadAll();
   }
 
   async function batchOffers(accept: boolean) {
@@ -305,7 +296,7 @@
   </form>
   <div class="border-t border-[var(--line-2)] p-3">
     <FileDropzone
-      maxSizeMb={16}
+      maxSizeMb={MAX_INLINE_TRANSFER_MB}
       disabled={sending}
       hint={isTauri() ? "拖拽或点击选择文件（≤ 16 MiB 直传，大文件请填上方本机路径自动分片缓存）" : "拖拽或点击选择文件上传（单文件上限 16 MiB）"}
       onfiles={(accepted) => void sendClientFiles(accepted)}

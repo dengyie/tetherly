@@ -74,8 +74,8 @@ import type {
   OutboxClearReport,
   OutboxResendReport,
   Pairing,
-  PeerProfileDto,
   PeerProfilePatch,
+  PeerProfileUpdated,
   PeerTopologies,
   PinGrant,
   RemoteSessionInputReport,
@@ -304,7 +304,7 @@ export class Api {
     const q = format === "png" ? "?format=png" : "";
     return this.t.request("GET", `/api/v1/screen/snapshot${q}`);
   }
-  patchProfile(id: string, patch: PeerProfilePatch): Promise<PeerProfileDto> {
+  patchProfile(id: string, patch: Partial<PeerProfilePatch>): Promise<PeerProfileUpdated> {
     return this.t.request("PATCH", `/api/v1/profiles/${encodeURIComponent(id)}`, patch);
   }
 

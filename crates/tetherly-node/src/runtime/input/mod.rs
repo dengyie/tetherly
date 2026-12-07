@@ -130,6 +130,8 @@ pub(crate) struct RemoteSessionInputChannel {
     pub(crate) next_seq: u64,
     pub(crate) rem_x: i32,
     pub(crate) rem_y: i32,
+    pub(crate) wheel_rem_x: f64,
+    pub(crate) wheel_rem_y: f64,
 }
 
 impl std::ops::Deref for RemoteSessionState {

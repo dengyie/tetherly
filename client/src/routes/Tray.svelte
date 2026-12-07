@@ -153,7 +153,7 @@
     const pid = remoteSession?.peer_id;
     if (!pid) return "远端主机";
     const d = devices.byId.get(pid);
-    return d ? d.alias || d.name : pid;
+    return d ? d.alias?.trim() || d.name : pid;
   });
 
   async function refreshRemoteSession(force = false) {
@@ -242,7 +242,7 @@
     try {
       await api.attachInput({ peer: id });
       const dev = devices.byId.get(id);
-      showStatus(`已请求切入 ${dev ? dev.alias || dev.name : id}`);
+      showStatus(`已请求切入 ${dev ? dev.alias?.trim() || dev.name : id}`);
     } catch (e) {
       actionError = e instanceof Error ? e.message : String(e);
     } finally {

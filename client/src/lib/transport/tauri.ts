@@ -34,12 +34,29 @@ export type ShellPrefs = { tray_click: TrayClickAction };
 export type NavigatePayload = { route: string; peer?: string };
 
 function listenChannel<T>(channel: string, parse: (raw: unknown) => T | null, cb: (val: T) => void): () => void {
-  const unsub = tauri().event.listen(channel, (e) => {
-    const parsed = parse(e.payload);
-    if (parsed !== null) cb(parsed);
-  });
+  let active = true;
+  let unlisten: (() => void) | null = null;
+  void tauri()
+    .event.listen(channel, (e) => {
+      if (!active) return;
+      const parsed = parse(e.payload);
+      if (parsed !== null) cb(parsed);
+    })
+    .then((u) => {
+      if (!active) {
+        u();
+        return;
+      }
+      unlisten = u;
+    })
+    .catch(() => {});
   return () => {
-    void unsub.then((u) => u()).catch(() => {});
+    if (!active) return;
+    active = false;
+    if (unlisten) {
+      unlisten();
+      unlisten = null;
+    }
   };
 }
 
@@ -92,6 +109,42 @@ export async function setShellPrefs(prefs: ShellPrefs): Promise<ShellPrefs> {
 
 type ProxyReply = { status: number; body: unknown };
 
+function parseInvokeErrorString(raw: string): ApiError {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { status?: unknown; code?: unknown; message?: unknown };
+      if (parsed && typeof parsed === "object" && typeof parsed.status === "number") {
+        return new ApiError(
+          parsed.status,
+          typeof parsed.code === "string" && parsed.code ? parsed.code : "internal",
+          typeof parsed.message === "string" ? parsed.message : raw,
+        );
+      }
+    } catch {
+      // Non-JSON payload; fall back to plain-string ApiError below.
+    }
+  }
+  return new ApiError(500, "internal", raw || "frame command failed");
+}
+
+function parseInvokeError(err: unknown): ApiError {
+  if (err instanceof ApiError) return err;
+  if (err && typeof err === "object") {
+    const obj = err as { status?: unknown; code?: unknown; message?: unknown };
+    if (typeof obj.status === "number" && typeof obj.code === "string" && typeof obj.message === "string") {
+      return new ApiError(obj.status, obj.code, obj.message);
+    }
+    if (err instanceof Error) {
+      return parseInvokeErrorString(err.message);
+    }
+  }
+  if (typeof err === "string") {
+    return parseInvokeErrorString(err);
+  }
+  return new ApiError(500, "internal", String(err));
+}
+
 export class TauriTransport implements Transport {
   async request<T>(method: Method, path: string, body?: unknown): Promise<T> {
     const reply = await tauri().core.invoke<ProxyReply>("api", {
@@ -115,7 +168,11 @@ export class TauriTransport implements Transport {
     signal?: AbortSignal,
   ): Promise<ArrayBuffer | Uint8Array | null> {
     if (signal?.aborted) return null;
-    const inv = tauri().core.invoke<ArrayBuffer | Uint8Array>(cmd, { afterSeq, timeoutMs });
+    const inv = tauri()
+      .core.invoke<ArrayBuffer | Uint8Array>(cmd, { afterSeq, timeoutMs })
+      .catch((err) => {
+        throw parseInvokeError(err);
+      });
     if (!signal) return inv;
     return new Promise((resolve, reject) => {
       const onAbort = () => resolve(null);
@@ -185,20 +242,40 @@ export class TauriTransport implements Transport {
     onState: (s: LinkState) => void,
   ): () => void {
     // The Rust side keeps lastSeq; the JS value is ignored (§5.2).
-    const unsubs: Promise<() => void>[] = [
-      tauri().event.listen("tetherly://event", (e) => {
-        // Rust forwards the WireEvent `{seq, type, data}`; the SPA's
-        // ServerEvent names the cursor `id` (what `lastSeq` is fed from).
-        const ev = e.payload as { seq?: unknown; type?: unknown; data?: unknown } | null;
-        if (!ev || typeof ev !== "object" || typeof ev.seq !== "number" || typeof ev.type !== "string") return;
-        const sev: ServerEvent = { id: ev.seq, type: ev.type, data: unwrapEventData(ev.type, ev.data) };
-        on(sev);
-      }),
-      tauri().event.listen("tetherly://link", (e) => {
-        const s = e.payload as LinkState;
-        if (s === "connecting" || s === "live" || s === "resyncing" || s === "offline") onState(s);
-      }),
-    ];
+    let active = true;
+    let sawPush = false;
+    const unsubs: Array<() => void> = [];
+    const registerListen = (channel: string, handler: (e: { payload: unknown }) => void) => {
+      void tauri()
+        .event.listen(channel, (e) => {
+          if (!active) return;
+          handler(e);
+        })
+        .then((u) => {
+          if (!active) {
+            u();
+            return;
+          }
+          unsubs.push(u);
+        })
+        .catch(() => {});
+    };
+
+    registerListen("tetherly://event", (e) => {
+      // Rust forwards the WireEvent `{seq, type, data}`; the SPA's
+      // ServerEvent names the cursor `id` (what `lastSeq` is fed from).
+      const ev = e.payload as { seq?: unknown; type?: unknown; data?: unknown } | null;
+      if (!ev || typeof ev !== "object" || typeof ev.seq !== "number" || typeof ev.type !== "string") return;
+      const sev: ServerEvent = { id: ev.seq, type: ev.type, data: unwrapEventData(ev.type, ev.data) };
+      on(sev);
+    });
+    registerListen("tetherly://link", (e) => {
+      const s = e.payload as LinkState;
+      if (s === "connecting" || s === "live" || s === "resyncing" || s === "offline") {
+        sawPush = true;
+        onState(s);
+      }
+    });
     // Tauri emits are broadcast-and-forget and the Rust SSE task handshakes
     // in milliseconds — the opening Connecting→Live pair lands BEFORE this
     // WebView's listeners exist, and the SPA would sit on "连接中" forever
@@ -207,11 +284,20 @@ export class TauriTransport implements Transport {
     void tauri()
       .core.invoke<string>("link_state")
       .then((s) => {
+        if (!active || sawPush) return;
         if (s === "connecting" || s === "live" || s === "resyncing" || s === "offline") onState(s);
       })
       .catch(() => {});
     return () => {
-      for (const p of unsubs) p.then((u) => u()).catch(() => {});
+      if (!active) return;
+      active = false;
+      for (const u of unsubs.splice(0)) {
+        try {
+          u();
+        } catch {
+          // ignore unlisten error
+        }
+      }
     };
   }
 }

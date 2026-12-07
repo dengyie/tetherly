@@ -46,6 +46,7 @@
   let sseTopicFilter = $state("");
   let liveTail = $state(true);
   let busy = $state(false);
+  let refreshGen = 0;
 
   function parseTracingLine(raw: string): LogEntry {
     const upper = raw.toUpperCase();
@@ -69,46 +70,62 @@
   });
 
   async function refresh() {
+    const gen = ++refreshGen;
+    const activeTab = tab;
     busy = true;
-    await withToast(async () => {
-      const screenPromise = api.screenStatus().catch(() => null);
-      if (tab === "logs") {
-        const [d, l, sc] = await Promise.all([api.diagnostics(), api.logs(300), screenPromise]);
-        diag = d;
-        logs = l;
-        if (sc) screenStat = sc;
-      } else if (tab === "doctor") {
-        const [doc, sc] = await Promise.all([api.doctor().catch(() => null), screenPromise]);
-        doctor = doc;
-        if (sc) screenStat = sc;
-      } else if (tab === "input") {
-        const [it, sc] = await Promise.all([api.inputTrace().catch(() => null), screenPromise]);
-        inputTrace = it;
-        if (sc) screenStat = sc;
-      } else if (tab === "telemetry") {
-        const [d, st, tr, au, sc] = await Promise.all([
-          diag ? Promise.resolve(diag) : api.diagnostics().catch(() => null),
-          api.sysTelemetry().catch(() => null),
-          api.trafficMetrics().catch(() => null),
-          api.audit(100).catch(() => null),
-          screenPromise,
-        ]);
-        if (d) diag = d;
-        if (st) sysTel = st;
-        if (tr) traffic = tr;
-        if (au) audit = au;
-        if (sc) screenStat = sc;
-      } else {
-        const sc = await screenPromise;
-        if (sc) screenStat = sc;
+    try {
+      await withToast(async () => {
+        const screenPromise = api.screenStatus().catch(() => null);
+        if (activeTab === "logs") {
+          const [d, l, sc] = await Promise.all([api.diagnostics(), api.logs(300), screenPromise]);
+          if (gen !== refreshGen) return;
+          diag = d;
+          logs = l;
+          if (sc) screenStat = sc;
+        } else if (activeTab === "doctor") {
+          const [doc, sc] = await Promise.all([api.doctor().catch(() => null), screenPromise]);
+          if (gen !== refreshGen) return;
+          doctor = doc;
+          if (sc) screenStat = sc;
+        } else if (activeTab === "input") {
+          const [it, sc] = await Promise.all([api.inputTrace().catch(() => null), screenPromise]);
+          if (gen !== refreshGen) return;
+          inputTrace = it;
+          if (sc) screenStat = sc;
+        } else if (activeTab === "telemetry") {
+          const [d, st, tr, au, sc] = await Promise.all([
+            diag ? Promise.resolve(diag) : api.diagnostics().catch(() => null),
+            api.sysTelemetry().catch(() => null),
+            api.trafficMetrics().catch(() => null),
+            api.audit(100).catch(() => null),
+            screenPromise,
+          ]);
+          if (gen !== refreshGen) return;
+          if (d) diag = d;
+          if (st?.process) sysTel = st;
+          if (tr?.control) traffic = tr;
+          if (au) audit = au;
+          if (sc) screenStat = sc;
+        } else {
+          const sc = await screenPromise;
+          if (gen !== refreshGen) return;
+          if (sc) screenStat = sc;
+        }
+      });
+    } finally {
+      if (gen === refreshGen) {
+        busy = false;
       }
-    });
-    busy = false;
+    }
   }
 
   $effect(() => {
     void tab;
     void refresh();
+  });
+
+  $effect(() => () => {
+    refreshGen += 1;
   });
 
   async function applyFilter() {
@@ -126,8 +143,7 @@
       await refresh();
     }
   }
-  function copyBundle() {
-    if (typeof navigator === "undefined" || !navigator.clipboard) return;
+  async function copyBundle() {
     const payload = JSON.stringify({
       diagnostics: diag,
       system: sysTel,
@@ -137,7 +153,39 @@
       peers: devices ? [...devices.byId.values()].map((d) => ({ id: d.id, name: d.name, online: d.online, rtt_ms: d.rtt_ms, caps: d.caps })) : [],
       recent_sse: sseEvents.slice(0, 40),
     }, null, 2);
-    void navigator.clipboard.writeText(payload).then(() => pushToast("已复制诊断报告 JSON", "success"));
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(payload);
+        pushToast("已复制诊断报告 JSON", "success");
+        return;
+      } catch {
+        // Fall through to off-screen textarea execCommand fallback.
+      }
+    }
+    if (typeof document !== "undefined") {
+      let ok = false;
+      const ta = document.createElement("textarea");
+      ta.value = payload;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      try {
+        ta.select();
+        ta.setSelectionRange(0, payload.length);
+        ok = typeof document.execCommand === "function" && document.execCommand("copy");
+      } catch {
+        ok = false;
+      } finally {
+        ta.remove();
+      }
+      if (ok) {
+        pushToast("已复制诊断报告 JSON", "success");
+        return;
+      }
+    }
+    pushToast("复制诊断报告失败，请检查剪贴板权限", "error", 5000);
   }
 </script>
 
@@ -289,7 +337,7 @@
     </div>
   {/if}
   {#if screenStat}
-    {@const screenCodec = (screenStat as ScreenStatus & { codec?: string }).codec ?? screenStat.profile}
+    {@const screenCodec = screenStat.codec ?? screenStat.profile}
     <div class="list-title">屏幕流媒体指标</div>
     <div class="list" data-testid="screen-telemetry">
       <div class="row compact">

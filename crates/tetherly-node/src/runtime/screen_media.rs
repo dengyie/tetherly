@@ -161,23 +161,8 @@ impl Node {
                 "recording path is required".into(),
             ));
         }
-        // Same traversal guard as screen_playback_start /
-        // screen_recording_snapshot_data: the caller-supplied replay path is
-        // resolved (absolute allowed, relative joined to data_dir), so `..`
-        // components and missing file names must fail closed before any
-        // filesystem read.
         let p = std::path::PathBuf::from(trimmed);
-        if p.file_name().is_none()
-            || p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(CoreError::UnsafeFileName);
-        }
-        let resolved = if p.is_absolute() {
-            p.clone()
-        } else {
-            self.shared.cfg.data_dir.join(&p)
-        };
+        let resolved = self.resolve_recording_path(trimmed, &p)?;
         let file = std::fs::File::open(&resolved)
             .map_err(|e| CoreError::OpenRefused(format!("open recording: {e}")))?;
         let mut reader = ScreenRecordingReader::new(std::io::BufReader::new(file))?;
@@ -449,13 +434,90 @@ impl Node {
         report
     }
 
-    /// Capture a live screen snapshot as raw or standard BMP bytes along with a structured telemetry report (v2.17 / ADR-103).
+    /// Capture a live screen snapshot as raw or standard BMP/PNG bytes along with a structured telemetry report (v2.17 / ADR-103).
     ///
     /// When privacy mode is enabled (`screen_privacy_enabled`), screen contents are strictly blanked (all zero pixels)
     /// to prevent surveillance while returning `privacy_blanked: true`.
     pub fn screen_snapshot_data(
         &self,
         format: Option<String>,
+    ) -> Result<(Vec<u8>, ScreenSnapshotReport), CoreError> {
+        self.screen_snapshot_data_with_options(format, true)
+    }
+
+    fn snapshot_remote_viewer_active(&self) -> bool {
+        self.remote_session_active()
+            || self
+                .shared
+                .screen_ctl
+                .try_lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+    }
+
+    fn resolve_recording_path(
+        &self,
+        trimmed: &str,
+        raw_path: &std::path::Path,
+    ) -> Result<std::path::PathBuf, CoreError> {
+        if raw_path.file_name().is_none()
+            || raw_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(CoreError::UnsafeFileName);
+        }
+        if raw_path.is_absolute() {
+            return Ok(raw_path.to_path_buf());
+        }
+        if trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || raw_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::RootDir | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(CoreError::UnsafeFileName);
+        }
+        let candidate = self.shared.cfg.data_dir.join(raw_path);
+        if let Ok(base_canon) = std::fs::canonicalize(&self.shared.cfg.data_dir) {
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+                let canon =
+                    std::fs::canonicalize(&candidate).map_err(|_| CoreError::UnsafeFileName)?;
+                if !canon.starts_with(&base_canon) {
+                    return Err(CoreError::UnsafeFileName);
+                }
+                return Ok(canon);
+            }
+            if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                if !canon.starts_with(&base_canon) {
+                    return Err(CoreError::UnsafeFileName);
+                }
+                return Ok(canon);
+            }
+            let mut anc = candidate.parent();
+            while let Some(dir) = anc {
+                if dir.exists() {
+                    let canon_dir =
+                        std::fs::canonicalize(dir).map_err(|_| CoreError::UnsafeFileName)?;
+                    if !canon_dir.starts_with(&base_canon) {
+                        return Err(CoreError::UnsafeFileName);
+                    }
+                    break;
+                }
+                anc = dir.parent();
+            }
+        }
+        Ok(candidate)
+    }
+
+    /// Capture a live screen snapshot with control over whether `data_base64` is populated.
+    pub fn screen_snapshot_data_with_options(
+        &self,
+        format: Option<String>,
+        include_base64: bool,
     ) -> Result<(Vec<u8>, ScreenSnapshotReport), CoreError> {
         let fmt = format
             .map(|f| f.trim().to_ascii_lowercase())
@@ -468,7 +530,7 @@ impl Node {
         }
 
         // 1. Fetch latest live frame: cached last frame -> observer sink -> screen source grab
-        let mut frame = self
+        let cached = self
             .shared
             .screen_last_frame
             .lock()
@@ -480,11 +542,24 @@ impl Node {
                     .lock()
                     .ok()
                     .and_then(|o| o.last())
-            })
-            .or_else(|| self.shared.screen_source.grab().ok().flatten())
-            .ok_or_else(|| {
-                CoreError::ScreenRefused("no screen frame available for snapshot".into())
-            })?;
+            });
+        let mut frame = match cached {
+            Some(f) => f,
+            None if self.snapshot_remote_viewer_active() => {
+                return Err(CoreError::ScreenRefused(
+                    "remote desktop snapshot unavailable under H.264 pass-through; retry or capture canvas".into(),
+                ));
+            }
+            None => self
+                .shared
+                .screen_source
+                .grab()
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    CoreError::ScreenRefused("no screen frame available for snapshot".into())
+                })?,
+        };
 
         // 2. If frame is compressed, decode it to raw pixel buffer using negotiated codec
         if frame.compressed() {
@@ -572,7 +647,7 @@ impl Node {
             .screen_snapshot_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let data_b64 = if saved_path.is_none() {
+        let data_b64 = if include_base64 && saved_path.is_none() {
             use base64::engine::general_purpose::STANDARD;
             use base64::Engine;
             Some(STANDARD.encode(&bytes))
@@ -617,6 +692,17 @@ impl Node {
         frame_seq: Option<u64>,
         pts_us: Option<u64>,
     ) -> Result<(Vec<u8>, ScreenSnapshotReport), CoreError> {
+        self.screen_recording_snapshot_data_with_options(path, frame_seq, pts_us, true)
+    }
+
+    /// Extract a single frame from a recording container (.trec) with optional Base64 encoding.
+    pub fn screen_recording_snapshot_data_with_options(
+        &self,
+        path: &str,
+        frame_seq: Option<u64>,
+        pts_us: Option<u64>,
+        include_base64: bool,
+    ) -> Result<(Vec<u8>, ScreenSnapshotReport), CoreError> {
         let trimmed_path = path.trim();
         if trimmed_path.is_empty() {
             return Err(CoreError::InvalidConfig(
@@ -624,25 +710,7 @@ impl Node {
             ));
         }
         let raw_path = std::path::PathBuf::from(trimmed_path);
-        if raw_path.file_name().is_none()
-            || raw_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            || (!raw_path.is_absolute()
-                && raw_path.components().any(|c| {
-                    matches!(
-                        c,
-                        std::path::Component::RootDir | std::path::Component::Prefix(_)
-                    )
-                }))
-        {
-            return Err(CoreError::UnsafeFileName);
-        }
-        let resolved = if raw_path.is_absolute() {
-            raw_path
-        } else {
-            self.shared.cfg.data_dir.join(&raw_path)
-        };
+        let resolved = self.resolve_recording_path(trimmed_path, &raw_path)?;
 
         let file = std::fs::File::open(&resolved).map_err(|e| {
             CoreError::InvalidConfig(format!("failed to open recording file {trimmed_path}: {e}"))
@@ -662,7 +730,7 @@ impl Node {
             .screen_snapshot_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let data_b64 = if saved_path.is_none() {
+        let data_b64 = if include_base64 && saved_path.is_none() {
             use base64::engine::general_purpose::STANDARD;
             use base64::Engine;
             Some(STANDARD.encode(&bmp_bytes))
@@ -1081,6 +1149,7 @@ fn encode_frame_png_rgba(frame: &ScreenFrame, force_opaque: bool) -> Result<Vec<
         let mut encoder = png::Encoder::new(&mut out, w, h);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder
             .write_header()
             .map_err(|e| CoreError::InvalidConfig(format!("png header: {e}")))?;
@@ -1089,4 +1158,136 @@ fn encode_frame_png_rgba(frame: &ScreenFrame, force_opaque: bool) -> Result<Vec<
             .map_err(|e| CoreError::InvalidConfig(format!("png encode: {e}")))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingScreenSource {
+        grabs: Arc<AtomicUsize>,
+    }
+
+    impl tetherly_core::ScreenSource for CountingScreenSource {
+        fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
+            self.grabs.fetch_add(1, Ordering::SeqCst);
+            let rect = tetherly_core::ScreenRect::new(0, 0, 2, 2)?;
+            Ok(Some(ScreenFrame::raw(
+                1,
+                rect,
+                tetherly_core::PixelFormat::Rgba8,
+                vec![255; 16],
+            )?))
+        }
+    }
+
+    fn test_node(
+        tag: &str,
+        source: Option<Arc<dyn tetherly_core::ScreenSource>>,
+    ) -> (Node, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-screen-media-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let node = Node::start(NodeConfig {
+            data_dir: dir.clone(),
+            loopback_only: true,
+            ui_port: 0,
+            screen_source: source,
+            ..NodeConfig::default()
+        })
+        .unwrap();
+        (node, dir)
+    }
+
+    #[tokio::test]
+    async fn snapshot_never_falls_back_to_local_source_under_remote_viewer_session() {
+        let grabs = Arc::new(AtomicUsize::new(0));
+        let (node, dir) = test_node(
+            "remote_no_grab",
+            Some(Arc::new(CountingScreenSource {
+                grabs: grabs.clone(),
+            })),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        *node.shared.screen_ctl.lock().await = Some(tx);
+
+        let err = node
+            .screen_snapshot_data_with_options(Some("bmp".to_string()), false)
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::ScreenRefused(ref m) if m.contains("H.264 pass-through")),
+            "unexpected err: {err:?}"
+        );
+        assert_eq!(grabs.load(Ordering::SeqCst), 0);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_can_skip_base64_and_encode_fast_png() {
+        let grabs = Arc::new(AtomicUsize::new(0));
+        let (node, dir) = test_node(
+            "skip_b64_png",
+            Some(Arc::new(CountingScreenSource { grabs })),
+        );
+
+        let (bmp_bytes, bmp_rep) = node
+            .screen_snapshot_data_with_options(Some("bmp".to_string()), false)
+            .unwrap();
+        assert!(!bmp_bytes.is_empty());
+        assert!(bmp_rep.data_base64.is_none());
+
+        let (png_bytes, png_rep) = node
+            .screen_snapshot_data_with_options(Some("png".to_string()), true)
+            .unwrap();
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png_rep.data_base64.is_some());
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_replay_and_snapshot_enforce_relative_containment() {
+        let (node, dir) = test_node("rec_contain", None);
+        for bad in ["../escape.trec", "sub/../../escape.trec", "\\rooted.trec"] {
+            assert!(matches!(
+                node.screen_recording_replay(bad.to_string(), 8),
+                Err(CoreError::UnsafeFileName)
+            ));
+            assert!(matches!(
+                node.screen_recording_snapshot_data(bad, None, None),
+                Err(CoreError::UnsafeFileName)
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            let outside =
+                std::env::temp_dir().join(format!("tetherly-outside-{}.trec", std::process::id()));
+            std::fs::write(&outside, b"bad").unwrap();
+            let link = dir.join("escape.trec");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(matches!(
+                node.screen_recording_replay("escape.trec".to_string(), 8),
+                Err(CoreError::UnsafeFileName)
+            ));
+            assert!(matches!(
+                node.screen_recording_snapshot_data("escape.trec", None, None),
+                Err(CoreError::UnsafeFileName)
+            ));
+            let _ = std::fs::remove_file(&outside);
+        }
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,6 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 use super::*;
 
+const MAX_CONCURRENT_SNAPSHOT_JOBS: usize = 2;
+
+fn snapshot_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_SNAPSHOT_JOBS))
+}
+
+async fn run_blocking_snapshot<F, T>(f: F) -> Result<T, UiResponse>
+where
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+    T: Send + 'static,
+{
+    let _permit = snapshot_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| error(ErrorCode::Internal, "snapshot semaphore closed"))?;
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| error(ErrorCode::Internal, format!("snapshot task panicked: {e}")))?
+        .map_err(core_error)
+}
+
 /// `GET /screen` (§167): full aggregate streaming status.
 pub(super) async fn get_screen_status(node: &Node) -> Handled {
     Ok(json(
@@ -151,13 +173,12 @@ pub(super) async fn get_screen_recording_replay(node: &Node, query: Option<&str>
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(32);
-    match node.screen_recording_replay(path, limit) {
-        Ok(rep) => Ok(json(
-            200,
-            &crate::apiv1::model::screen_recording_replay_of(rep),
-        )),
-        Err(e) => Err(core_error(e)),
-    }
+    let node_bg = node.clone_handle();
+    let rep = run_blocking_snapshot(move || node_bg.screen_recording_replay(path, limit)).await?;
+    Ok(json(
+        200,
+        &crate::apiv1::model::screen_recording_replay_of(rep),
+    ))
 }
 
 /// `GET|POST /screen/recording/snapshot` (§167): `path` required; `format=bmp`
@@ -205,9 +226,12 @@ pub(super) async fn screen_recording_snapshot(
     }
     let format = req.format.clone().or_else(|| q_str("format"));
     if format.as_deref().map(|f| f.eq_ignore_ascii_case("bmp")) == Some(true) {
-        let (bytes, mut report) = node
-            .screen_recording_snapshot_data(&path, frame, pts)
-            .map_err(core_error)?;
+        let node_bg = node.clone_handle();
+        let path_bg = path.clone();
+        let (bytes, mut report) = run_blocking_snapshot(move || {
+            node_bg.screen_recording_snapshot_data_with_options(&path_bg, frame, pts, false)
+        })
+        .await?;
         if allow_output {
             if let Some(export_file) = create_screen_export(node, out.as_deref())? {
                 export_file.write_and_commit(&bytes, "cannot write recording export")?;
@@ -223,9 +247,11 @@ pub(super) async fn screen_recording_snapshot(
                 "recording export output requires format=bmp",
             ));
         }
-        let rep = node
-            .screen_recording_snapshot(&path, frame, pts)
-            .map_err(core_error)?;
+        let node_bg = node.clone_handle();
+        let path_bg = path.clone();
+        let rep =
+            run_blocking_snapshot(move || node_bg.screen_recording_snapshot(&path_bg, frame, pts))
+                .await?;
         Ok(json(200, &crate::apiv1::model::screen_snapshot_of(rep)))
     }
 }
@@ -361,15 +387,16 @@ pub(super) async fn get_screen_snapshot(node: &Node, query: Option<&str>) -> Han
     }
     let format = qmap.get("format").cloned();
     if format.as_deref().map(|f| f.eq_ignore_ascii_case("bmp")) == Some(true) {
-        match node.screen_snapshot_data(Some("bmp".to_string())) {
-            Ok((bytes, _)) => Ok(UiResponse::new(200, "image/bmp", bytes)),
-            Err(e) => Err(core_error(e)),
-        }
+        let node_bg = node.clone_handle();
+        let (bytes, _) = run_blocking_snapshot(move || {
+            node_bg.screen_snapshot_data_with_options(Some("bmp".to_string()), false)
+        })
+        .await?;
+        Ok(UiResponse::new(200, "image/bmp", bytes))
     } else {
-        match node.screen_snapshot(format) {
-            Ok(rep) => Ok(json(200, &crate::apiv1::model::screen_snapshot_of(rep))),
-            Err(e) => Err(core_error(e)),
-        }
+        let node_bg = node.clone_handle();
+        let rep = run_blocking_snapshot(move || node_bg.screen_snapshot(format)).await?;
+        Ok(json(200, &crate::apiv1::model::screen_snapshot_of(rep)))
     }
 }
 
@@ -390,9 +417,11 @@ pub(super) async fn post_screen_snapshot(node: &Node, body: &[u8]) -> Handled {
             "screen snapshot export format must be bmp, png, or raw",
         ));
     }
-    let (bytes, report) = node
-        .screen_snapshot_data(Some(format))
-        .map_err(core_error)?;
+    let node_bg = node.clone_handle();
+    let (bytes, report) = run_blocking_snapshot(move || {
+        node_bg.screen_snapshot_data_with_options(Some(format), false)
+    })
+    .await?;
     let export_file = create_screen_export(node, Some(&out))?
         .ok_or_else(|| error(ErrorCode::BadRequest, "screen snapshot export requires out"))?;
     export_file.write_and_commit(&bytes, "cannot write screen snapshot export")?;

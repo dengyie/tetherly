@@ -1661,11 +1661,8 @@ mod locator_policy_tests {
         let rep_zero = node.screen_set_playout_mode(tetherly_core::ScreenPlayoutMode::ZeroLatency);
         assert!(rep_zero.ok);
         assert_eq!(rep_zero.mode, "zerolatency");
-        assert_eq!(
-            rep_zero.target_delay_us,
-            tetherly_core::SCREEN_PLAYOUT_MIN_DELAY_US
-        );
-        assert_eq!(rep_zero.target_delay_ms, 5.0);
+        assert_eq!(rep_zero.target_delay_us, 0);
+        assert_eq!(rep_zero.target_delay_ms, 0.0);
         assert_eq!(
             node.screen_playout_mode(),
             tetherly_core::ScreenPlayoutMode::ZeroLatency

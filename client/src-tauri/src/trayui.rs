@@ -187,6 +187,7 @@ pub struct TrayUi<R: Runtime> {
     menu: Menu<R>,
     status_item: MenuItem<R>,
     reclaim_item: MenuItem<R>,
+    sync_clip_item: MenuItem<R>,
     toggle_item: MenuItem<R>,
     autostart_item: MenuItem<R>,
     inner: Mutex<TrayInner>,
@@ -200,7 +201,7 @@ impl<R: Runtime> TrayUi<R> {
         let panel = MenuItem::with_id(app, MENU_PANEL, "打开快捷面板", true, None::<&str>)?;
         let open = MenuItem::with_id(app, MENU_OPEN, "打开主窗口", true, None::<&str>)?;
         let reclaim = MenuItem::with_id(app, MENU_RECLAIM, "收回键鼠", false, None::<&str>)?;
-        let sync_clip = MenuItem::with_id(app, MENU_SYNC_CLIP, "同步剪贴板", true, None::<&str>)?;
+        let sync_clip = MenuItem::with_id(app, MENU_SYNC_CLIP, "同步剪贴板", false, None::<&str>)?;
         let toggle = MenuItem::with_id(app, MENU_TOGGLE, "暂停共享", true, None::<&str>)?;
         let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
         let autostart = MenuItem::with_id(
@@ -349,6 +350,7 @@ impl<R: Runtime> TrayUi<R> {
             menu,
             status_item: status,
             reclaim_item: reclaim,
+            sync_clip_item: sync_clip,
             toggle_item: toggle,
             autostart_item: autostart,
             inner: Mutex::new(TrayInner {
@@ -443,10 +445,10 @@ impl<R: Runtime> TrayUi<R> {
                 TrayState::Paused => "恢复共享",
                 _ => "暂停共享",
             };
+            let online = next.state != TrayState::Offline;
             let _ = self.toggle_item.set_text(toggle_text);
-            let _ = self
-                .toggle_item
-                .set_enabled(next.state != TrayState::Offline);
+            let _ = self.toggle_item.set_enabled(online);
+            let _ = self.sync_clip_item.set_enabled(online);
         }
         if diff.reclaim_enabled {
             let _ = self.reclaim_item.set_enabled(next.reclaim_enabled);
@@ -1290,5 +1292,14 @@ mod tests {
                 reclaim_enabled: true,
             }
         );
+
+        let offline = RenderedTray {
+            state: TrayState::Offline,
+            tooltip: "Tetherly · daemon 未连接".into(),
+            status_text: "daemon 未连接".into(),
+            reclaim_enabled: false,
+        };
+        assert!(tray_render_diff(Some(&offline), &local).toggle_state);
+        assert!(tray_render_diff(Some(&local), &offline).toggle_state);
     }
 }

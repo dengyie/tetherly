@@ -449,10 +449,6 @@ pub(crate) async fn run(
     tokio::spawn(async move {
         let wake = pump.screen_pump_notify();
         let mut stop = pump.shutdown_signal();
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(16));
-        // A blocking grab overruns the 16ms tick constantly: skip
-        // missed ticks instead of bursting catch-up grabs.
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut backoff = std::time::Duration::from_millis(250);
         loop {
             if !pump.screen_is_streaming() {
@@ -470,15 +466,15 @@ pub(crate) async fn run(
                         _ = &mut notified => {}
                     }
                 }
-                tick.reset();
             }
+            let sleep_dur = pump.screen_pacing_sleep_duration();
             tokio::select! {
                 _ = stop.changed() => {
                     if *stop.borrow() {
                         break;
                     }
                 }
-                _ = tick.tick() => {}
+                _ = tokio::time::sleep(sleep_dur) => {}
             }
             if *stop.borrow() {
                 break;

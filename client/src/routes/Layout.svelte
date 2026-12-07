@@ -4,6 +4,7 @@
   // together with the pure BFS solver in `lib/topology/spatial.ts` to render all local,
   // 1-hop, and multi-hop screens in proportional 2D coordinates, while preserving exact
   // edge-group semantics (`role="group" aria-label="{左|右|上|下}侧"`).
+  import { untrack } from "svelte";
   import type { CrossingConfig, InputPolicyDto, Layout, PeerTopologyDto, System, Topology, TopologyPolicy } from "../lib/api/gen/api";
   import type { DevicesState } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
@@ -51,8 +52,10 @@
   let spatialQueued = false;
   let spatialDirtyHidden = false;
   let spatialTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
 
   async function refreshSpatial() {
+    if (disposed) return;
     if (spatialBusy) {
       spatialQueued = true;
       return;
@@ -65,6 +68,7 @@
         api.topologyPolicy().catch(() => null),
         api.inputPolicy().catch(() => null),
       ]);
+      if (disposed) return;
       if (t && Array.isArray(t.neighbors)) topoDetail = t;
       if (pt && Array.isArray(pt.peers)) peerTopos = pt.peers;
       if (tp && typeof tp.enabled === "boolean") policyDetail = tp;
@@ -73,7 +77,7 @@
       // Fallback gracefully to store-fed Layout slice in minimal mocks.
     } finally {
       spatialBusy = false;
-      if (spatialQueued) {
+      if (!disposed && spatialQueued) {
         spatialQueued = false;
         scheduleRefreshSpatial();
       }
@@ -81,6 +85,7 @@
   }
 
   function scheduleRefreshSpatial() {
+    if (disposed) return;
     if (typeof document !== "undefined" && document.hidden) {
       spatialDirtyHidden = true;
       return;
@@ -88,32 +93,42 @@
     if (spatialTimer) clearTimeout(spatialTimer);
     spatialTimer = setTimeout(() => {
       spatialTimer = null;
-      void refreshSpatial();
+      if (!disposed) void refreshSpatial();
     }, 250);
   }
 
   $effect(() => {
     void data;
     void domainTick;
-    if (system !== undefined) {
+    if (!disposed && system !== undefined) {
       scheduleRefreshSpatial();
     }
   });
 
   $effect(() => {
-    if (typeof document === "undefined") return;
+    disposed = false;
     const onVis = () => {
-      if (!document.hidden && spatialDirtyHidden) {
+      if (!disposed && typeof document !== "undefined" && !document.hidden && spatialDirtyHidden) {
         spatialDirtyHidden = false;
         scheduleRefreshSpatial();
       }
     };
-    document.addEventListener("visibilitychange", onVis);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
+    }
     return () => {
-      document.removeEventListener("visibilitychange", onVis);
+      disposed = true;
+      spatialQueued = false;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
       if (spatialTimer) {
         clearTimeout(spatialTimer);
         spatialTimer = null;
+      }
+      if (dragRaf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(dragRaf);
+        dragRaf = 0;
       }
     };
   });
@@ -249,10 +264,38 @@
 
   let dragRaf = 0;
   let pendingClientPt = { x: 0, y: 0 };
+  let hasPendingPt = false;
+
+  function commitDragPoint() {
+    if (!draggingNode || !hasPendingPt) return;
+    hasPendingPt = false;
+    const localNode = spatial.nodes.find((x) => x.isLocal);
+    const rPeer = stageRectMap.get(draggingNode.id);
+    const rLocal = localNode ? stageRectMap.get(localNode.id) : undefined;
+    if (!rPeer || !rLocal) return;
+    const dx = pendingClientPt.x - draggingNode.startX;
+    const dy = pendingClientPt.y - draggingNode.startY;
+    const pcx = rPeer.left + rPeer.width / 2 + dx;
+    const pcy = rPeer.top + rPeer.height / 2 + dy;
+    const lcx = rLocal.left + rLocal.width / 2;
+    const lcy = rLocal.top + rLocal.height / 2;
+    const vx = pcx - lcx;
+    const vy = pcy - lcy;
+    const snapEdge: EdgeName =
+      Math.abs(vx) >= Math.abs(vy) ? (vx >= 0 ? "right" : "left") : vy >= 0 ? "bottom" : "top";
+    const s = Math.max(0.01, stageScale);
+    const snapOffset =
+      snapEdge === "left" || snapEdge === "right"
+        ? Math.round((pcy - lcy) / s)
+        : Math.round((pcx - lcx) / s);
+    draggingNode = { ...draggingNode, dx, dy, snapEdge, snapOffset };
+  }
 
   function startCanvasDrag(e: PointerEvent, n: SpatialNode) {
     if (n.isLocal || busy) return;
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    pendingClientPt = { x: e.clientX, y: e.clientY };
+    hasPendingPt = false;
     draggingNode = {
       id: n.id,
       startX: e.clientX,
@@ -268,30 +311,11 @@
     if (!draggingNode) return;
     pendingClientPt.x = e.clientX;
     pendingClientPt.y = e.clientY;
+    hasPendingPt = true;
     if (dragRaf) return;
     const commit = () => {
       dragRaf = 0;
-      if (!draggingNode) return;
-      const localNode = spatial.nodes.find((x) => x.isLocal);
-      const rPeer = stageRectMap.get(draggingNode.id);
-      const rLocal = localNode ? stageRectMap.get(localNode.id) : undefined;
-      if (!rPeer || !rLocal) return;
-      const dx = pendingClientPt.x - draggingNode.startX;
-      const dy = pendingClientPt.y - draggingNode.startY;
-      const pcx = rPeer.left + rPeer.width / 2 + dx;
-      const pcy = rPeer.top + rPeer.height / 2 + dy;
-      const lcx = rLocal.left + rLocal.width / 2;
-      const lcy = rLocal.top + rLocal.height / 2;
-      const vx = pcx - lcx;
-      const vy = pcy - lcy;
-      const snapEdge: EdgeName =
-        Math.abs(vx) >= Math.abs(vy) ? (vx >= 0 ? "right" : "left") : vy >= 0 ? "bottom" : "top";
-      const s = Math.max(0.01, stageScale);
-      const snapOffset =
-        snapEdge === "left" || snapEdge === "right"
-          ? Math.round((pcy - lcy) / s)
-          : Math.round((pcx - lcx) / s);
-      draggingNode = { ...draggingNode, dx, dy, snapEdge, snapOffset };
+      commitDragPoint();
     };
     if (typeof requestAnimationFrame === "function") {
       dragRaf = requestAnimationFrame(commit);
@@ -306,10 +330,21 @@
       dragRaf = 0;
     }
     if (!draggingNode) return;
+    commitDragPoint();
     const d = draggingNode;
     draggingNode = null;
+    hasPendingPt = false;
     if (Math.hypot(d.dx, d.dy) < 12) return;
     void link(d.snapEdge, d.id, oppositeEdge(d.snapEdge), d.snapOffset);
+  }
+
+  function cancelCanvasDrag() {
+    if (dragRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+    }
+    hasPendingPt = false;
+    draggingNode = null;
   }
 
   function edgeAnchor(r: ReturnType<typeof stageRect>, edge: EdgeName) {
@@ -365,14 +400,21 @@
     };
   });
 
+  const selectedPeerId = $derived(neighborMeta.get(selectedEdge)?.peer_id ?? null);
+  let lastDraftKey: string | null = null;
   $effect(() => {
-    const meta = neighborMeta.get(selectedEdge);
+    const edge = selectedEdge;
+    const peerId = selectedPeerId;
+    const key = `${edge}:${peerId ?? ""}`;
+    if (key === lastDraftKey) return;
+    lastDraftKey = key;
+    const meta = untrack(() => neighborMeta.get(edge));
     if (meta) {
       offsetDraft = meta.offset;
       peerEdgeDraft = meta.peer_edge;
     } else {
       offsetDraft = 0;
-      peerEdgeDraft = oppositeEdge(selectedEdge);
+      peerEdgeDraft = oppositeEdge(edge);
     }
   });
 
@@ -472,7 +514,7 @@
       data-testid="spatial-canvas"
       onpointermove={moveCanvasDrag}
       onpointerup={endCanvasDrag}
-      onpointercancel={endCanvasDrag}
+      onpointercancel={cancelCanvasDrag}
     >
       <svg class="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
         {#each spatial.links as lnk (`${lnk.fromId}:${lnk.fromEdge}->${lnk.toId}:${lnk.toEdge}`)}

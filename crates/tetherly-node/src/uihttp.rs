@@ -40,9 +40,10 @@ const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 /// Idle read timeout between reused HTTP/1.1 Keep-Alive requests on loopback.
 #[cfg(not(test))]
-const KEEP_ALIVE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const KEEP_ALIVE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 #[cfg(test)]
 const KEEP_ALIVE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const MAX_UI_CONNS: usize = 128;
 
 // ---- feature submodules (v0.1.64 / ADR-128) ----
 mod dto;
@@ -172,6 +173,7 @@ async fn accept_loop(
     hub: Arc<EventHub>,
 ) -> std::io::Result<()> {
     let mut stop = node.shutdown_signal();
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_UI_CONNS));
     loop {
         tokio::select! {
             _ = stop.changed() => {
@@ -180,15 +182,29 @@ async fn accept_loop(
                 }
             }
             res = listener.accept() => {
-                let (stream, peer) = res?;
+                let (mut stream, peer) = match res {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(%e, "ui accept error");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 if !peer.ip().is_loopback() {
                     continue;
                 }
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    tokio::spawn(async move {
+                        let _ = write_http(&mut stream, 503, "text/plain", b"too many connections").await;
+                    });
+                    continue;
+                };
                 let node = node.clone_handle();
                 let token = token.clone();
                 let client_token = client_token.clone();
                 let hub = hub.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) =
                         handle(stream, node, ui_port, &token, client_token.as_deref(), &hub).await
                     {
@@ -414,14 +430,45 @@ async fn handle(
             write_http(&mut stream, 400, "text/plain", b"invalid content-length").await?;
             return Ok(());
         }
+        if has_transfer_encoding {
+            write_http(
+                &mut stream,
+                501,
+                "text/plain",
+                b"transfer-encoding not supported",
+            )
+            .await?;
+            return Ok(());
+        }
         let content_len = content_len.unwrap_or(0);
+        if method == "GET" && content_len > 0 {
+            write_http(
+                &mut stream,
+                400,
+                "text/plain",
+                b"GET request cannot have body",
+            )
+            .await?;
+            return Ok(());
+        }
+        let path_only = path.split_once('?').map_or(path.as_str(), |(p, _)| p);
+        let is_v1 = path_only == tetherly_api::PREFIX || path_only.starts_with("/api/v1/");
+        if !is_v1 && method != "GET" {
+            let remaining = content_len.saturating_sub(n - head_end);
+            if remaining > 0 && remaining <= 64 * 1024 {
+                match drain_request_body_until(&mut stream, remaining, deadline).await {
+                    DrainOutcome::Done => {}
+                    DrainOutcome::TimedOut => return request_timed_out(&mut stream).await,
+                    DrainOutcome::Eof => return Ok(()),
+                }
+            }
+            write_http(&mut stream, 404, "text/plain", b"not found").await?;
+            return Ok(());
+        }
         hub.legacy.record(&method, &path, user_agent.as_deref());
         let granted =
             crate::apitoken::granted_tier(token, client_token, presented.as_deref().unwrap_or(""));
-        if path == tetherly_api::PREFIX
-            || path.starts_with("/api/v1/")
-            || path.starts_with("/api/v1?")
-        {
+        if is_v1 {
             if let Some(need) = crate::apitoken::v1_required_tier(&method, &path) {
                 if granted < Some(need) {
                     warn!(
@@ -511,11 +558,11 @@ async fn handle(
                 }
             }
         }
-        let allow_keep_alive = http_version == "HTTP/1.1"
-            && conn_keep_alive
-            && !conn_close
-            && !has_transfer_encoding
-            && !eof_in_body;
+        if eof_in_body {
+            return Ok(());
+        }
+        let allow_keep_alive =
+            http_version == "HTTP/1.1" && conn_keep_alive && !conn_close && !has_transfer_encoding;
         let resp = route(&method, &path, &body, &node, hub, granted).await;
         let keep_alive = allow_keep_alive
             && resp.file.is_none()
@@ -531,6 +578,34 @@ async fn handle(
 async fn request_timed_out(stream: &mut TcpStream) -> std::io::Result<()> {
     debug!("ui request read timed out; 408");
     write_http(stream, 408, "text/plain", b"request timeout").await
+}
+
+enum DrainOutcome {
+    Done,
+    TimedOut,
+    Eof,
+}
+
+async fn drain_request_body_until(
+    stream: &mut TcpStream,
+    remaining: usize,
+    deadline: tokio::time::Instant,
+) -> DrainOutcome {
+    let mut left = remaining;
+    let mut scratch = [0u8; 4096];
+    let res = tokio::time::timeout_at(deadline, async {
+        while left > 0 {
+            let want = left.min(scratch.len());
+            match stream.read(&mut scratch[..want]).await {
+                Ok(0) => return DrainOutcome::Eof,
+                Err(_) => return DrainOutcome::Eof,
+                Ok(k) => left -= k,
+            }
+        }
+        DrainOutcome::Done
+    })
+    .await;
+    res.unwrap_or(DrainOutcome::TimedOut)
 }
 
 /// Best-effort read-and-discard of up to 64 KiB of request body (2 s cap)
@@ -643,6 +718,7 @@ async fn write_http_response_with_connection(
         409 => "Conflict",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Error",
     };
@@ -2668,6 +2744,90 @@ mod tests {
         let file_bytes = std::fs::read(dir.join("exports").join("snap.png")).unwrap();
         assert!(file_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hardening_rejects_transfer_encoding_get_body_eof_in_body_and_unknown_non_v1_post() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (node, dir) = temp_test_node("uihttp_hardening");
+        let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
+        let token = crate::apitoken::read(&dir).expect("api.token");
+
+        // 1. Transfer-Encoding fails closed with 501 and closes.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /api/v1/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n0\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let (head, code, body) = read_one_http_response(&mut s).await;
+        assert_eq!(code, 501);
+        assert!(head.to_ascii_lowercase().contains("connection: close"));
+        assert_eq!(body, b"transfer-encoding not supported");
+        let mut tmp = [0u8; 8];
+        assert_eq!(s.read(&mut tmp).await.unwrap(), 0);
+
+        // 2. GET with Content-Length > 0 returns 400.
+        let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req2 = format!(
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+        );
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let (_, code2, _) = read_one_http_response(&mut s2).await;
+        assert_eq!(code2, 400);
+
+        // 3. Unknown non-/api/v1/ non-GET route returns 404 early without reading full body.
+        let mut s3 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req3 = format!(
+            "POST /unknown-route HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+        );
+        s3.write_all(req3.as_bytes()).await.unwrap();
+        let (_, code3, _) = read_one_http_response(&mut s3).await;
+        assert_eq!(code3, 404);
+
+        // 4. eof_in_body does NOT invoke route() with truncated body.
+        let mut s4 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req4 = format!(
+            "POST /api/v1/settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\n\r\n{{\"a\":"
+        );
+        s4.write_all(req4.as_bytes()).await.unwrap();
+        s4.shutdown().await.unwrap();
+        let mut eof_resp = Vec::new();
+        s4.read_to_end(&mut eof_resp).await.unwrap();
+        assert!(
+            eof_resp.is_empty(),
+            "eof_in_body must close without calling route()"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn accept_loop_bounds_concurrent_connections_with_503() {
+        use tokio::io::AsyncWriteExt;
+        let (node, dir) = temp_test_node("conn_bound_503");
+        let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
+
+        let mut held = Vec::with_capacity(MAX_UI_CONNS);
+        for _ in 0..MAX_UI_CONNS {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            // Send partial header so the connection stays open in handle() holding a permit.
+            s.write_all(b"GET /api/v1/health HTTP/1.1\r\n")
+                .await
+                .unwrap();
+            held.push(s);
+        }
+        // Yield briefly so accept_loop acquires all MAX_UI_CONNS permits.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let mut extra = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (_, code, body) = read_one_http_response(&mut extra).await;
+        assert_eq!(code, 503);
+        assert_eq!(body, b"too many connections");
+
+        drop(held);
         node.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

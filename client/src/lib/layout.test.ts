@@ -1,8 +1,8 @@
 // Layout editor over the MockTransport-backed Api: every edit must become
 // exactly the topology request the daemon expects; the page itself stays
 // store-driven (no local mutation of `data`).
-import { fireEvent, render, screen } from "@testing-library/svelte";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { describe, expect, it, vi } from "vitest";
 import Layout from "../routes/Layout.svelte";
 import { Api } from "./api/client";
 import { MockTransport } from "./transport/mock";
@@ -231,7 +231,7 @@ describe("layout editor", () => {
         device_id: "self",
         name: "mac",
         platform: "macos",
-        version: "0.5.7",
+        version: "0.6.0",
         api: 1,
         pid: 1,
         uptime_secs: 10,
@@ -261,5 +261,85 @@ describe("layout editor", () => {
       path: "/api/v1/input/policy",
       body: { hotkey_release_enabled: false },
     });
+  });
+
+  it("aborts drag on pointercancel without linking, and flushes pendingClientPt on pointerup before rAF", async () => {
+    const rafSpy = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(() => 1 as unknown as number);
+    const cancelSpy = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
+    try {
+      const t = mountLayout();
+      const canvas = screen.getByTestId("spatial-canvas");
+      const peerNode = screen.getByRole("region", { name: "WIN 屏幕节点" });
+
+      // 1) pointercancel aborts without committing a link.
+      await fireEvent.pointerDown(peerNode, { clientX: 100, clientY: 100, pointerId: 1 });
+      await fireEvent.pointerMove(canvas, { clientX: 250, clientY: 100 });
+      await fireEvent.pointerCancel(canvas);
+      expect(t.calls.filter((c) => c.path === "/api/v1/topology/links")).toHaveLength(0);
+
+      // 2) pointermove + immediate pointerup before rAF flushes pendingClientPt and commits link.
+      await fireEvent.pointerDown(peerNode, { clientX: 100, clientY: 100, pointerId: 2 });
+      await fireEvent.pointerMove(canvas, { clientX: 220, clientY: 100 });
+      await fireEvent.pointerUp(canvas);
+      await waitFor(() =>
+        expect(t.calls.filter((c) => c.path === "/api/v1/topology/links")).toHaveLength(1),
+      );
+      expect(cancelSpy).toHaveBeenCalled();
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it("preserves edge tuning drafts across domainTick updates and stops refreshSpatial timers after unmount", async () => {
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/topology") {
+        return {
+          display: { width: 2560, height: 1440, scale_factor: 2 },
+          neighbors: [{ peer_id: "d1", peer_edge: "left", offset: 15 }],
+          neighbor_edges: ["right"],
+          config: layout().config,
+          peer_count: 1,
+        };
+      }
+      return {};
+    });
+    const devices: DevicesState = {
+      byId: new Map([["d1", device("d1", "WIN")]]),
+      loaded: true,
+    };
+    const system = {
+      system: {
+        device_id: "self",
+        name: "mac",
+        platform: "macos",
+        version: "0.6.0",
+        api: 1,
+        pid: 1,
+        uptime_secs: 10,
+        ports: { control: 45717, file: 45718, input: 45719, screen: 45720, ui: 45716 },
+        peers: { live: 1, trusted: 1 },
+        caps: [],
+        features: [],
+        lan_only: false,
+      },
+    };
+    const view = render(Layout, { data: layout(), devices, system, api: new Api(t), domainTick: 1 });
+
+    const offsetInput = screen.getByLabelText("边缘像素偏移") as HTMLInputElement;
+    const peerEdgeSelect = screen.getByLabelText("对端对接边") as HTMLSelectElement;
+    await fireEvent.input(offsetInput, { target: { value: "120" } });
+    await fireEvent.change(peerEdgeSelect, { target: { value: "top" } });
+
+    // domainTick bumps -> neighborMeta recomputes, but selectedEdge + peer_id are unchanged -> drafts stay intact.
+    await view.rerender({ data: layout(), devices, system, api: new Api(t), domainTick: 2 });
+    expect((screen.getByLabelText("边缘像素偏移") as HTMLInputElement).value).toBe("120");
+    expect((screen.getByLabelText("对端对接边") as HTMLSelectElement).value).toBe("top");
+
+    // Unmount immediately after domainTick schedules a 250ms timer -> no /topology call fires after unmount.
+    const callsBeforeUnmount = t.calls.length;
+    view.unmount();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(t.calls.length).toBe(callsBeforeUnmount);
   });
 });

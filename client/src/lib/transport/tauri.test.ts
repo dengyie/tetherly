@@ -1,13 +1,14 @@
 // TauriTransport unit tests: the window.__TAURI__ bridge is stubbed, so the
 // same ServerEvent/LinkState wiring the shell emits can be driven from tests
 // without a real WebView.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./transport";
 import {
   TauriTransport,
   getShellPrefs,
   isTauri,
   listenNavigate,
+  listenSyncClip,
   listenWindowVisibility,
   setShellPrefs,
   type TauriBridge,
@@ -153,5 +154,138 @@ describe("TauriTransport", () => {
       ["get_shell_prefs", {}],
       ["set_shell_prefs", { prefs: { tray_click: "window" } }],
     ]);
+  });
+
+  it("parses structured JSON ApiError and plain string fallback on screen_frame / screen_h264 rejections", async () => {
+    installBridge((cmd) => {
+      if (cmd === "screen_frame") {
+        return Promise.reject(JSON.stringify({ status: 403, code: "forbidden", message: "screen denied" }));
+      }
+      if (cmd === "screen_h264") {
+        return Promise.reject("plain h264 error");
+      }
+      return null;
+    });
+    const t = new TauriTransport();
+    const err1 = await t.fetchFrame(0, 100).catch((e) => e);
+    expect(err1).toBeInstanceOf(ApiError);
+    expect((err1 as ApiError).status).toBe(403);
+    expect((err1 as ApiError).code).toBe("forbidden");
+    expect((err1 as ApiError).message).toBe("screen denied");
+
+    const err2 = await t.fetchH264Frame(0, 100).catch((e) => e);
+    expect(err2).toBeInstanceOf(ApiError);
+    expect((err2 as ApiError).status).toBe(500);
+    expect((err2 as ApiError).code).toBe("internal");
+    expect((err2 as ApiError).message).toBe("plain h264 error");
+  });
+
+  it("subscribe lets tetherly://link push win over slower link_state pull and ignores pull after unsubscribe", async () => {
+    let resolvePull!: (s: string) => void;
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    const bridge: TauriBridge = {
+      core: {
+        invoke: <T,>(cmd: string) => {
+          if (cmd === "link_state") {
+            return new Promise<T>((res) => {
+              resolvePull = (s) => res(s as T);
+            });
+          }
+          return Promise.resolve({} as T);
+        },
+      },
+      event: {
+        listen(event, handler) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = bridge;
+
+    const states: string[] = [];
+    const t = new TauriTransport();
+    const stop = t.subscribe(null, () => {}, (s) => states.push(s));
+
+    // Wait a microtask so event.listen settles, then push "live" before slow pull resolves.
+    await Promise.resolve();
+    for (const h of listeners.get("tetherly://link") ?? []) h({ payload: "live" });
+    expect(states).toEqual(["live"]);
+
+    // Slow initial pull resolves with older "connecting" -> must NOT overwrite fresher push.
+    resolvePull("connecting");
+    await Promise.resolve();
+    expect(states).toEqual(["live"]);
+    stop();
+
+    // Second subscription: unsubscribe before slow pull resolves -> pull never emits.
+    const states2: string[] = [];
+    let resolvePull2!: (s: string) => void;
+    bridge.core.invoke = <T,>(cmd: string) => {
+      if (cmd === "link_state") {
+        return new Promise<T>((res) => {
+          resolvePull2 = (s) => res(s as T);
+        });
+      }
+      return Promise.resolve({} as T);
+    };
+    const stop2 = t.subscribe(null, () => {}, (s) => states2.push(s));
+    stop2();
+    resolvePull2("live");
+    await Promise.resolve();
+    expect(states2).toEqual([]);
+  });
+
+  it("listenChannel and subscribe unlisten immediately when unsubscribed before listen() resolves", async () => {
+    const pendingListeners: Array<{
+      channel: string;
+      handler: (e: { payload: unknown }) => void;
+      resolve: (unsub: () => void) => void;
+      unlistenSpy: ReturnType<typeof vi.fn<() => void>>;
+    }> = [];
+    const bridge: TauriBridge = {
+      core: {
+        invoke: async <T,>() => "connecting" as T,
+      },
+      event: {
+        listen(channel, handler) {
+          const unlistenSpy = vi.fn<() => void>();
+          return new Promise<() => void>((resolve) => {
+            pendingListeners.push({ channel, handler, resolve, unlistenSpy });
+          });
+        },
+      },
+    };
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = bridge;
+
+    const clipCalls: number[] = [];
+    const unsubClip = listenSyncClip(() => clipCalls.push(1));
+    // Unsubscribe BEFORE event.listen resolves.
+    unsubClip();
+    expect(pendingListeners).toHaveLength(1);
+    pendingListeners[0].handler({ payload: null });
+    expect(clipCalls).toEqual([]);
+    pendingListeners[0].resolve(pendingListeners[0].unlistenSpy);
+    await Promise.resolve();
+    expect(pendingListeners[0].unlistenSpy).toHaveBeenCalledTimes(1);
+
+    // Same pre-resolve unlisten check for TauriTransport.subscribe.
+    const events: unknown[] = [];
+    const states: string[] = [];
+    const t = new TauriTransport();
+    const stop = t.subscribe(null, (e) => events.push(e), (s) => states.push(s));
+    stop();
+    expect(pendingListeners).toHaveLength(3);
+    for (const p of pendingListeners.slice(1)) {
+      p.handler({ payload: p.channel === "tetherly://link" ? "live" : { seq: 1, type: "x", data: null } });
+      p.resolve(p.unlistenSpy);
+    }
+    await Promise.resolve();
+    expect(events).toEqual([]);
+    expect(states).toEqual([]);
+    expect(pendingListeners[1].unlistenSpy).toHaveBeenCalledTimes(1);
+    expect(pendingListeners[2].unlistenSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -639,6 +639,14 @@ mod tests {
             Some(Tier::Read)
         );
         assert_eq!(
+            v1_required_tier("GET", "/api/v1/screen/frame/h264"),
+            Some(Tier::Read)
+        );
+        assert_eq!(
+            v1_required_tier("GET", "/api/v1/screen/snapshot?format=png"),
+            Some(Tier::Read)
+        );
+        assert_eq!(
             v1_required_tier("POST", "/api/v1/remote/session/start"),
             Some(Tier::Write)
         );

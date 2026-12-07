@@ -30,11 +30,15 @@ export function isDriving(i: Input | null): boolean {
 export function isDriven(i: Input | null): boolean {
   return !!i?.cursor_here && i.seat === "remote" && (i.role === "target" || i.role === "session_target");
 }
-/** Display name for the active peer: live device name, else the raw id. */
-export function peerName(i: Input | null, byId: Map<string, { name: string }>): string | null {
+/** Display name for the active peer: live device alias or name, else the raw id. */
+export function peerName(
+  i: Input | null,
+  byId: Map<string, { name: string; alias?: string | null }>,
+): string | null {
   const id = i?.peer;
   if (!id) return null;
-  return byId.get(id)?.name ?? id;
+  const dev = byId.get(id);
+  return dev ? dev.alias?.trim() || dev.name : id;
 }
 
 export function applyEvent(state: InputState, ev: ServerEvent): InputState {

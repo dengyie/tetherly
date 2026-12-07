@@ -4,13 +4,14 @@
 //   [8..16]  seq: u64 LE
 //   [16..20] w: u32 LE
 //   [20..24] h: u32 LE
-//   [24..28] flags: u32 LE (bit0 = isIdr, bit1 = isH264)
+//   [24..28] flags: u32 LE (bit0 = isIdr, bit1 = isH264, bit2 = discontinuity)
 //   [28..36] ts_us: u64 LE
 //   [36..]   Annex-B H.264 access unit bytes
 
 export const H264_HEADER_BYTES = 36;
 export const H264_FLAG_IDR = 1 << 0;
 export const H264_FLAG_H264 = 1 << 1;
+export const H264_FLAG_DISCONTINUITY = 1 << 2;
 export const DEFAULT_AVC_CODEC = "avc1.42E01F";
 
 export type ParsedH264Packet = {
@@ -21,6 +22,7 @@ export type ParsedH264Packet = {
   flags: number;
   isIdr: boolean;
   isH264: boolean;
+  discontinuity: boolean;
   tsUs: number;
   data: Uint8Array;
 };
@@ -62,6 +64,7 @@ export function parseH264Packet(input: ArrayBuffer | Uint8Array): ParsedH264Pack
     flags,
     isIdr: (flags & H264_FLAG_IDR) !== 0,
     isH264: (flags & H264_FLAG_H264) !== 0,
+    discontinuity: (flags & H264_FLAG_DISCONTINUITY) !== 0,
     tsUs,
     data,
   };
@@ -132,6 +135,7 @@ export type WebCodecsH264PlayerOptions = {
   codec?: string;
   onFrame?: (info: WebCodecsFrameInfo) => void;
   onError?: (err: Error) => void;
+  onNeedKeyframe?: () => void;
 };
 
 /**
@@ -145,6 +149,7 @@ export class WebCodecsH264Player {
   private readonly defaultCodec: string;
   private readonly onFrame?: (info: WebCodecsFrameInfo) => void;
   private readonly onError?: (err: Error) => void;
+  private readonly onNeedKeyframe?: () => void;
 
   private decoder: VideoDecoder | null = null;
   private configuredCodec: string | null = null;
@@ -167,6 +172,7 @@ export class WebCodecsH264Player {
     this.defaultCodec = opts.codec ?? DEFAULT_AVC_CODEC;
     this.onFrame = opts.onFrame;
     this.onError = opts.onError;
+    this.onNeedKeyframe = opts.onNeedKeyframe;
   }
 
   get isWaitingForKeyframe(): boolean {
@@ -196,6 +202,17 @@ export class WebCodecsH264Player {
     }
 
     if (this.waitingForKeyframe && !pkt.isIdr) {
+      return false;
+    }
+
+    if (
+      this.decoder &&
+      this.decoder.state === "configured" &&
+      (this.decoder.decodeQueueSize ?? 0) >= 4 &&
+      !pkt.isIdr
+    ) {
+      this.reset();
+      this.onNeedKeyframe?.();
       return false;
     }
 

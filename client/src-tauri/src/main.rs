@@ -316,6 +316,25 @@ fn set_shell_prefs(
     store.set(prefs).map_err(|e| e.to_string())
 }
 
+fn format_screen_bytes_error(status: u16, body: &[u8]) -> String {
+    let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| v["error"]["code"].as_str())
+        .unwrap_or("http_error");
+    let msg = parsed
+        .as_ref()
+        .and_then(|v| v["error"]["message"].as_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    serde_json::json!({
+        "status": status,
+        "code": code,
+        "message": msg,
+    })
+    .to_string()
+}
+
 async fn fetch_screen_bytes(
     daemon: &Daemon,
     endpoint: &str,
@@ -333,11 +352,7 @@ async fn fetch_screen_bytes(
         return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
     }
     if reply.status >= 400 {
-        let msg = serde_json::from_slice::<serde_json::Value>(&reply.body)
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str().map(ToString::to_string))
-            .unwrap_or_else(|| format!("HTTP {}", reply.status));
-        return Err(msg);
+        return Err(format_screen_bytes_error(reply.status, &reply.body));
     }
     Ok(tauri::ipc::Response::new(reply.body))
 }
@@ -366,25 +381,33 @@ fn daemon_info(state: State<'_, Daemon>) -> serde_json::Value {
 }
 
 #[tauri::command]
-fn autostart_status(app: AppHandle) -> Result<bool, String> {
-    use tauri_plugin_autostart::ManagerExt as _;
-    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+async fn autostart_status(app: AppHandle) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_autostart::ManagerExt as _;
+        app.autolaunch().is_enabled().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
-    use tauri_plugin_autostart::ManagerExt as _;
-    let mgr = app.autolaunch();
-    if enabled {
-        mgr.enable().map_err(|e| e.to_string())?;
-    } else {
-        mgr.disable().map_err(|e| e.to_string())?;
-    }
-    let actual = mgr.is_enabled().unwrap_or(enabled);
-    if let Some(ui) = app.try_state::<TrayUi<tauri::Wry>>() {
-        ui.set_autostart_label(actual);
-    }
-    Ok(actual)
+async fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_autostart::ManagerExt as _;
+        let mgr = app.autolaunch();
+        if enabled {
+            mgr.enable().map_err(|e| e.to_string())?;
+        } else {
+            mgr.disable().map_err(|e| e.to_string())?;
+        }
+        let actual = mgr.is_enabled().unwrap_or(enabled);
+        if let Some(ui) = app.try_state::<TrayUi<tauri::Wry>>() {
+            ui.set_autostart_label(actual);
+        }
+        Ok(actual)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -430,6 +453,9 @@ fn run() {
                         trayui::hide_tray_panel(window.app_handle());
                     } else {
                         let app = window.app_handle();
+                        if window.is_fullscreen().unwrap_or(false) {
+                            let _ = window.set_fullscreen(false);
+                        }
                         trayui::set_window_visible_cached(app, trayui::MAIN_LABEL, false);
                         #[cfg(windows)]
                         if let Some(wv) = app.get_webview_window(trayui::MAIN_LABEL) {
@@ -683,6 +709,23 @@ fn run() {
                     }
                 });
             });
+            let clip_act = handle.clone();
+            handle.listen(trayui::SYNC_CLIP_REQUEST, move |_| {
+                let app = clip_act.clone();
+                tauri::async_runtime::spawn(async move {
+                    let d = app.state::<Daemon>();
+                    match d
+                        .request("POST", "/api/v1/clip/sync", Some(&serde_json::json!({})))
+                        .await
+                    {
+                        Ok(r) if r.status < 300 => {
+                            tracing::info!("tray sync clip: synced clipboard");
+                        }
+                        Ok(r) => tracing::warn!("tray sync clip: HTTP {}", r.status),
+                        Err(e) => tracing::warn!("tray sync clip failed: {e}"),
+                    }
+                });
+            });
             // Tray panel SPA actions (§6.3/§225)
             let act = handle.clone();
             handle.listen(traybridge::TRAY_ACTION_CHANNEL, move |ev| {
@@ -879,5 +922,21 @@ mod tests {
         assert_eq!(d.token(), "tok-2");
         unsafe { std::env::remove_var("TETHERLY_DATA_DIR") };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_screen_bytes_error_emits_structured_json() {
+        let body = br#"{"error":{"code":"unavailable","message":"no frame"}}"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&format_screen_bytes_error(503, body)).unwrap();
+        assert_eq!(v["status"], 503);
+        assert_eq!(v["code"], "unavailable");
+        assert_eq!(v["message"], "no frame");
+
+        let v2: serde_json::Value =
+            serde_json::from_str(&format_screen_bytes_error(502, b"plain")).unwrap();
+        assert_eq!(v2["status"], 502);
+        assert_eq!(v2["code"], "http_error");
+        assert_eq!(v2["message"], "HTTP 502");
     }
 }

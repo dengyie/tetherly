@@ -162,10 +162,10 @@
   ];
   const saveProfile = (d: Device) => {
     const group = groupDraft.trim() || null;
-    const patch = {
+    const patch: PeerProfilePatch = {
       device_type: deviceTypeDraft || "other",
       group,
-    } as unknown as PeerProfilePatch;
+    };
     void run(d.id, () => api.patchProfile(d.id, patch), "设备档案已更新");
   };
   function parseProbeSummary(probeRep: Record<string, unknown>, dev: Device) {

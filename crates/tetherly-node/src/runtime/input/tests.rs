@@ -4471,6 +4471,8 @@ mod multi_peer_coexistence_tests {
             next_seq: 1,
             rem_x: 5000,
             rem_y: 5000,
+            wheel_rem_x: 0.0,
+            wheel_rem_y: 0.0,
         });
         let err = node
             .remote_session_inject_input(&[tetherly_api::RemoteInputItem::Move {

@@ -110,12 +110,22 @@ impl X11 {
                 screen.root_depth
             )));
         }
-        Ok((
-            screen.root,
-            screen.width_in_pixels,
-            screen.height_in_pixels,
-            screen.root_depth,
-        ))
+        let root = screen.root;
+        let fallback_w = screen.width_in_pixels;
+        let fallback_h = screen.height_in_pixels;
+        let fallback_depth = screen.root_depth;
+        let (w, h, depth) = match self
+            .conn
+            .get_geometry(root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        {
+            Some(geom) if geom.width > 0 && geom.height > 0 && matches!(geom.depth, 24 | 32) => {
+                (geom.width, geom.height, geom.depth)
+            }
+            _ => (fallback_w, fallback_h, fallback_depth),
+        };
+        Ok((root, w, h, depth))
     }
 }
 

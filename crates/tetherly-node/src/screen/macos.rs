@@ -27,7 +27,8 @@ use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBlendMode,
-    CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayBounds, CGDisplayPixelsHigh,
+    CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode,
+    CGDisplayModeGetPixelHeight, CGDisplayModeGetPixelWidth, CGDisplayPixelsHigh,
     CGDisplayPixelsWide, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID,
 };
 // Imported apart from the rest so the soft-deprecation warning is allowed at
@@ -89,8 +90,17 @@ fn enumerate_cg_displays() -> Vec<EnumeratedCgDisplay> {
             let display_id = idx.min(255) as u8;
             let is_primary = cg_id == main_id;
             let bounds = CGDisplayBounds(cg_id);
-            let px_w = CGDisplayPixelsWide(cg_id);
-            let px_h = CGDisplayPixelsHigh(cg_id);
+            let (px_w, px_h) = if let Some(mode) = CGDisplayCopyDisplayMode(cg_id) {
+                let mw = CGDisplayModeGetPixelWidth(Some(&mode));
+                let mh = CGDisplayModeGetPixelHeight(Some(&mode));
+                if mw > 0 && mh > 0 {
+                    (mw, mh)
+                } else {
+                    (CGDisplayPixelsWide(cg_id), CGDisplayPixelsHigh(cg_id))
+                }
+            } else {
+                (CGDisplayPixelsWide(cg_id), CGDisplayPixelsHigh(cg_id))
+            };
             let pt_w = bounds.size.width.round().max(0.0) as u32;
             let pt_h = bounds.size.height.round().max(0.0) as u32;
             let width = if px_w > 0 {
@@ -133,10 +143,7 @@ fn enumerate_cg_displays() -> Vec<EnumeratedCgDisplay> {
 fn active_cg_display() -> CGDirectDisplayID {
     let stored = ACTIVE_CG_DISPLAY_ID.load(Ordering::Acquire);
     if stored != 0 {
-        let displays = enumerate_cg_displays();
-        if displays.iter().any(|(cg_id, _, _)| *cg_id == stored) {
-            return stored;
-        }
+        return stored;
     }
     CGMainDisplayID()
 }
@@ -198,11 +205,24 @@ fn pack_rows(data: &[u8], stride: usize, w: usize, h: usize) -> Result<Vec<u8>, 
 /// is locked), which the runtime treats as "no new frame" exactly the way
 /// DXGI's `WAIT_TIMEOUT` is treated.
 pub fn grab() -> Result<Option<ScreenFrame>, CoreError> {
-    let display: CGDirectDisplayID = active_cg_display();
-    let w = CGDisplayPixelsWide(display);
-    let h = CGDisplayPixelsHigh(display);
+    let mut display: CGDirectDisplayID = active_cg_display();
+    let mut w = CGDisplayPixelsWide(display);
+    let mut h = CGDisplayPixelsHigh(display);
     if w == 0 || h == 0 {
-        return Ok(None);
+        let stored = ACTIVE_CG_DISPLAY_ID.load(Ordering::Acquire);
+        if stored != 0 {
+            let displays = enumerate_cg_displays();
+            if !displays.iter().any(|(cg_id, _, _)| *cg_id == stored) {
+                ACTIVE_CG_DISPLAY_ID.store(0, Ordering::Release);
+                ACTIVE_DISPLAY_ID.store(0, Ordering::Release);
+                display = CGMainDisplayID();
+                w = CGDisplayPixelsWide(display);
+                h = CGDisplayPixelsHigh(display);
+            }
+        }
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
     }
     // The wire carries the rect as u16; anything wider cannot be expressed and
     // must be refused rather than silently truncated.
@@ -211,17 +231,52 @@ pub fn grab() -> Result<Option<ScreenFrame>, CoreError> {
             "main display {w}x{h} exceeds the u16 frame rect"
         )));
     }
-    let stride = stride_for(w);
 
     // Soft-deprecated in favour of ScreenCaptureKit; see the module note. It
     // returns `None` rather than a null pointer when Screen Recording
     // permission has not been granted, which is the usual first-run failure.
     #[allow(deprecated)]
-    let image: CFRetained<CGImage> = CGDisplayCreateImage(display).ok_or_else(|| {
-        CoreError::ScreenRefused(
-            "CGDisplayCreateImage returned null (Screen Recording permission denied?)".into(),
-        )
-    })?;
+    let image: CFRetained<CGImage> = match CGDisplayCreateImage(display) {
+        Some(img) => img,
+        None => {
+            let stored = ACTIVE_CG_DISPLAY_ID.load(Ordering::Acquire);
+            if stored != 0 {
+                let displays = enumerate_cg_displays();
+                if !displays.iter().any(|(cg_id, _, _)| *cg_id == stored) {
+                    ACTIVE_CG_DISPLAY_ID.store(0, Ordering::Release);
+                    ACTIVE_DISPLAY_ID.store(0, Ordering::Release);
+                    display = CGMainDisplayID();
+                    w = CGDisplayPixelsWide(display);
+                    h = CGDisplayPixelsHigh(display);
+                    if w == 0 || h == 0 {
+                        return Ok(None);
+                    }
+                    if w > u16::MAX as usize || h > u16::MAX as usize {
+                        return Err(CoreError::ScreenRefused(format!(
+                            "main display {w}x{h} exceeds the u16 frame rect"
+                        )));
+                    }
+                    #[allow(deprecated)]
+                    CGDisplayCreateImage(display).ok_or_else(|| {
+                        CoreError::ScreenRefused(
+                            "CGDisplayCreateImage returned null (Screen Recording permission denied?)".into(),
+                        )
+                    })?
+                } else {
+                    return Err(CoreError::ScreenRefused(
+                        "CGDisplayCreateImage returned null (Screen Recording permission denied?)"
+                            .into(),
+                    ));
+                }
+            } else {
+                return Err(CoreError::ScreenRefused(
+                    "CGDisplayCreateImage returned null (Screen Recording permission denied?)"
+                        .into(),
+                ));
+            }
+        }
+    };
+    let stride = stride_for(w);
     let image: &CGImage = &image;
 
     let color_space = CGColorSpace::new_device_rgb()
@@ -314,12 +369,7 @@ impl ScreenSource for MacSource {
     }
 
     fn active_display_id(&self) -> u8 {
-        let cg_id = active_cg_display();
-        enumerate_cg_displays()
-            .into_iter()
-            .find(|(id, _, _)| *id == cg_id)
-            .map(|(_, info, _)| info.display_id)
-            .unwrap_or_else(|| ACTIVE_DISPLAY_ID.load(Ordering::Acquire))
+        ACTIVE_DISPLAY_ID.load(Ordering::Acquire)
     }
 
     fn switch_display(&self, id: u8) -> Result<(), CoreError> {

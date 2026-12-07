@@ -230,48 +230,43 @@ impl tetherly_core::InputSink for SystemInputSink {
             SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
             KEYEVENTF_UNICODE,
         };
-        let Some(ch) = char::from_u32(codepoint) else {
+        let Some(plan) = windows_unicode_plan(codepoint) else {
             return;
         };
-        if ch == '\0' {
-            return;
-        }
-        let mut utf16 = [0u16; 2];
-        let units = ch.encode_utf16(&mut utf16);
-        let mut inputs = Vec::with_capacity(units.len() * 2);
-        for &unit in units.iter() {
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-        }
-        if !inputs.is_empty() {
-            unsafe {
-                SendInput(
-                    inputs.len() as u32,
-                    inputs.as_mut_ptr(),
-                    std::mem::size_of::<INPUT>() as i32,
-                );
+        match plan {
+            WindowsUnicodePlan::VirtualKey(vk) => {
+                self.key(vk, true, 0);
+                self.key(vk, false, 0);
+            }
+            WindowsUnicodePlan::Utf16Sequence(steps) => {
+                let mut inputs: Vec<INPUT> = steps
+                    .into_iter()
+                    .map(|(unit, down)| INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: 0,
+                                wScan: unit,
+                                dwFlags: if down {
+                                    KEYEVENTF_UNICODE
+                                } else {
+                                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                                },
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    })
+                    .collect();
+                if !inputs.is_empty() {
+                    unsafe {
+                        SendInput(
+                            inputs.len() as u32,
+                            inputs.as_mut_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        );
+                    }
+                }
             }
         }
     }
@@ -328,6 +323,11 @@ impl tetherly_core::InputSink for SystemInputSink {
             }
         };
         if let Some(event) = CGEvent::new_mouse_event(None, ev_type, pt, btn) {
+            if ev_type == CGEventType::OtherMouseDragged {
+                if let Some(btn_num) = other_mouse_button_number(held) {
+                    CGEvent::set_integer_value_field(Some(&event), CGEventField(3), btn_num);
+                }
+            }
             CGEvent::set_integer_value_field(
                 Some(&event),
                 CGEventField::EventSourceUserData,
@@ -484,6 +484,7 @@ impl tetherly_core::InputSink for SystemInputSink {
                 string_length: usize,
                 unicode_string: *const u16,
             );
+            fn CGEventSetFlags(event: *mut std::ffi::c_void, flags: u64);
             fn CGEventSetIntegerValueField(event: *mut std::ffi::c_void, field: u32, value: i64);
             fn CGEventPost(tap: u32, event: *mut std::ffi::c_void);
         }
@@ -501,12 +502,19 @@ impl tetherly_core::InputSink for SystemInputSink {
             return;
         }
         let mut utf16 = [0u16; 2];
-        let units = ch.encode_utf16(&mut utf16);
+        let (virtual_key, units): (u16, &[u16]) = match ch {
+            '\r' | '\n' => (0x24, &[]), // kVK_Return
+            '\t' => (0x30, &[]),        // kVK_Tab
+            _ => (0, ch.encode_utf16(&mut utf16)),
+        };
         unsafe {
             for down in [true, false] {
-                let ev = CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
+                let ev = CGEventCreateKeyboardEvent(std::ptr::null(), virtual_key, down);
                 if !ev.is_null() {
-                    CGEventKeyboardSetUnicodeString(ev, units.len(), units.as_ptr());
+                    if !units.is_empty() {
+                        CGEventKeyboardSetUnicodeString(ev, units.len(), units.as_ptr());
+                    }
+                    CGEventSetFlags(ev, 0);
                     CGEventSetIntegerValueField(
                         ev,
                         K_CG_EVENT_SOURCE_USER_DATA,
@@ -521,6 +529,55 @@ impl tetherly_core::InputSink for SystemInputSink {
 
     fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
         *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect") = rect;
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WindowsUnicodePlan {
+    VirtualKey(u16),
+    Utf16Sequence(Vec<(u16, bool)>),
+}
+
+/// Build the Windows `SendInput` dispatch plan for a Unicode codepoint:
+/// `\r`/`\n` -> `VK_RETURN`, `\t` -> `VK_TAB`, and UTF-16 surrogate pairs
+/// ordered `[HighDown, LowDown, HighUp, LowUp]` for atomic batch injection.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn windows_unicode_plan(codepoint: u32) -> Option<WindowsUnicodePlan> {
+    let ch = char::from_u32(codepoint)?;
+    if ch == '\0' {
+        return None;
+    }
+    match ch {
+        '\r' | '\n' => Some(WindowsUnicodePlan::VirtualKey(0x0D)),
+        '\t' => Some(WindowsUnicodePlan::VirtualKey(0x09)),
+        _ => {
+            let mut utf16 = [0u16; 2];
+            let units = ch.encode_utf16(&mut utf16);
+            let mut steps = Vec::with_capacity(units.len() * 2);
+            for &unit in units.iter() {
+                steps.push((unit, true));
+            }
+            for &unit in units.iter() {
+                steps.push((unit, false));
+            }
+            Some(WindowsUnicodePlan::Utf16Sequence(steps))
+        }
+    }
+}
+
+/// Map held `BTN_*` bits to macOS `kCGMouseEventButtonNumber` for
+/// `CGEventType::OtherMouseDragged` (`2` middle, `3` X1, `4` X2).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn other_mouse_button_number(buttons_down: u8) -> Option<i64> {
+    if buttons_down & tetherly_core::BTN_MIDDLE != 0 {
+        Some(2)
+    } else if buttons_down & tetherly_core::BTN_X1 != 0 {
+        Some(3)
+    } else if buttons_down & tetherly_core::BTN_X2 != 0 {
+        Some(4)
+    } else {
+        None
     }
 }
 
@@ -757,6 +814,48 @@ mod tests {
         assert_eq!(
             injected_move_kind(tetherly_core::BTN_X2),
             InjectedMoveKind::OtherDragged
+        );
+        assert_eq!(
+            other_mouse_button_number(tetherly_core::BTN_MIDDLE),
+            Some(2)
+        );
+        assert_eq!(other_mouse_button_number(tetherly_core::BTN_X1), Some(3));
+        assert_eq!(other_mouse_button_number(tetherly_core::BTN_X2), Some(4));
+        assert_eq!(other_mouse_button_number(0), None);
+    }
+
+    #[test]
+    fn windows_unicode_plan_handles_control_keys_and_surrogate_pair_ordering() {
+        assert_eq!(windows_unicode_plan(0), None);
+        assert_eq!(
+            windows_unicode_plan('\r' as u32),
+            Some(WindowsUnicodePlan::VirtualKey(0x0D))
+        );
+        assert_eq!(
+            windows_unicode_plan('\n' as u32),
+            Some(WindowsUnicodePlan::VirtualKey(0x0D))
+        );
+        assert_eq!(
+            windows_unicode_plan('\t' as u32),
+            Some(WindowsUnicodePlan::VirtualKey(0x09))
+        );
+        assert_eq!(
+            windows_unicode_plan('A' as u32),
+            Some(WindowsUnicodePlan::Utf16Sequence(vec![
+                (0x0041, true),
+                (0x0041, false),
+            ]))
+        );
+        // '😀' (U+1F600) -> UTF-16 surrogate pair [0xD83D, 0xDE00]
+        // Must emit [HighDown, LowDown, HighUp, LowUp].
+        assert_eq!(
+            windows_unicode_plan('😀' as u32),
+            Some(WindowsUnicodePlan::Utf16Sequence(vec![
+                (0xD83D, true),
+                (0xDE00, true),
+                (0xD83D, false),
+                (0xDE00, false),
+            ]))
         );
     }
 }

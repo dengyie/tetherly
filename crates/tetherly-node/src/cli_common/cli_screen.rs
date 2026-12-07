@@ -350,12 +350,12 @@ pub enum ScreenCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
-    /// Extract a live static snapshot of the screen stream and optionally save as a standard Top-Down BMP image (v2.17 / ADR-103).
+    /// Extract a live static snapshot of the screen stream and optionally save as a BMP or PNG image (v2.17 / ADR-103).
     Snapshot {
-        /// Optional destination path on the host node filesystem to save the BMP image (e.g. ./snapshot.bmp).
+        /// Optional destination path on the host node filesystem to save the image (e.g. ./snapshot.bmp).
         #[arg(long)]
         out: Option<String>,
-        /// Snapshot format: "bmp" (default) or "raw".
+        /// Snapshot format: "bmp" (default), "png", or "raw".
         #[arg(long, default_value = "bmp")]
         format: String,
         /// Output raw JSON instead of formatted text.

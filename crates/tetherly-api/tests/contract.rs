@@ -2252,3 +2252,153 @@ fn screen_domain_reports_round_trip() {
     let wp: ScreenWatermarkPatch = serde_json::from_value(json!({"opacity": 40})).unwrap();
     assert_eq!(wp.opacity, Some(40));
 }
+
+#[test]
+fn remote_desktop_and_profile_patch_contract_round_trips() {
+    use serde_json::json;
+    use tetherly_api::{
+        AutoAcceptPolicyPatch, Patch, PeerProfilePatch, RemoteInputItem, RemoteSessionInputReport,
+        RemoteSessionInputRequest, RemoteSessionPresetRequest, RemoteSessionStartRequest,
+        RemoteSessionStatus, RemoteSessionStopRequest, ScreenDisplayInfoDto, ScreenDisplays,
+        ScreenSnapshot,
+    };
+
+    // Remote desktop session request & status round trips + strict unknown-field checks
+    let start: RemoteSessionStartRequest = serde_json::from_value(json!({
+        "peer": "dev-1",
+        "embedded_viewer": true,
+        "preset": "auto"
+    }))
+    .unwrap();
+    assert_eq!(start.peer, "dev-1");
+    assert_eq!(start.embedded_viewer, Some(true));
+    assert_eq!(start.preset.as_deref(), Some("auto"));
+    assert!(serde_json::from_value::<RemoteSessionStartRequest>(json!({"extra": 1})).is_err());
+
+    let stop: RemoteSessionStopRequest = serde_json::from_value(json!({})).unwrap();
+    assert!(stop.reason.is_none());
+    assert!(serde_json::from_value::<RemoteSessionStopRequest>(json!({"extra": 1})).is_err());
+
+    let preset: RemoteSessionPresetRequest = serde_json::from_value(json!({
+        "preset": "auto",
+        "codec": "h264",
+        "fps": 60,
+        "keymap": "windows_to_mac"
+    }))
+    .unwrap();
+    assert_eq!(preset.keymap.as_deref(), Some("windows_to_mac"));
+    assert!(serde_json::from_value::<RemoteSessionPresetRequest>(json!({"unknown": 1})).is_err());
+
+    let item_json = json!({
+        "events": [
+            { "kind": "move", "x": 100, "y": 200 },
+            { "kind": "button", "mask": 8, "down": true },
+            { "kind": "wheel", "dx": 0, "dy": -2 },
+            { "kind": "key", "code": 65, "down": true, "mods": 0 },
+            { "kind": "text", "text": "你好🌍" },
+            { "kind": "release_all" }
+        ]
+    });
+    let inp_req: RemoteSessionInputRequest = serde_json::from_value(item_json).unwrap();
+    assert_eq!(inp_req.events.len(), 6);
+    assert!(matches!(inp_req.events[4], RemoteInputItem::Text { ref text } if text == "你好🌍"));
+    assert!(
+        serde_json::from_value::<RemoteSessionInputRequest>(json!({"events": [], "x": 1})).is_err()
+    );
+
+    let inp_rep: RemoteSessionInputReport =
+        serde_json::from_value(json!({"ok": true, "sent": 6})).unwrap();
+    assert_eq!(inp_rep.sent, 6);
+
+    let rs = RemoteSessionStatus {
+        ok: true,
+        active: true,
+        phase: "streaming".into(),
+        session_id: Some("rs-1".into()),
+        peer_id: Some("dev-1".into()),
+        screen_width: Some(1920),
+        screen_height: Some(1080),
+        viewer_pid: None,
+        preset: Some("auto".into()),
+        codec: Some("h264".into()),
+        keymap: Some("identity".into()),
+        rtt_ms: Some(4),
+        rx_frames: 120,
+        rx_bytes: 204_800,
+        stream_error: None,
+        message: "ok".into(),
+        timestamp_ms: 2,
+    };
+    let rs_val = serde_json::to_value(&rs).unwrap();
+    assert!(rs_val.get("stream_error").is_none());
+    let rs_back: RemoteSessionStatus = serde_json::from_value(rs_val).unwrap();
+    assert_eq!(rs_back, rs);
+
+    // Displays + PNG snapshot
+    let displays = ScreenDisplays {
+        active_display_id: 0,
+        displays: vec![ScreenDisplayInfoDto {
+            display_id: 0,
+            title: "Main".into(),
+            width: 2560,
+            height: 1440,
+            scale_factor_pct: 100,
+            is_primary: true,
+            is_virtual: false,
+        }],
+        switches_count: 1,
+        last_switch_us: 10,
+    };
+    let displays_back: ScreenDisplays =
+        serde_json::from_value(serde_json::to_value(&displays).unwrap()).unwrap();
+    assert_eq!(displays_back, displays);
+
+    let png_snap = ScreenSnapshot {
+        source: "live".into(),
+        frame_seq: 9,
+        pts_us: 456,
+        width: 1280,
+        height: 720,
+        format: "png".into(),
+        bytes_len: 1024,
+        privacy_blanked: false,
+        watermarked: false,
+        path: None,
+        data_base64: Some("iVBORw0KGgo=".into()),
+    };
+    let png_back: ScreenSnapshot =
+        serde_json::from_value(serde_json::to_value(&png_snap).unwrap()).unwrap();
+    assert_eq!(png_back, png_snap);
+
+    // Tri-state Patch<T> semantics & optional TS emission checks
+    let p_leave: PeerProfilePatch =
+        serde_json::from_value(json!({"device_type": "laptop"})).unwrap();
+    assert_eq!(p_leave.group, Patch::Leave);
+    assert_eq!(p_leave.notes, Patch::Leave);
+    let p_clear: PeerProfilePatch = serde_json::from_value(json!({"notes": null})).unwrap();
+    assert_eq!(p_clear.notes, Patch::Clear);
+    let a_leave: AutoAcceptPolicyPatch = serde_json::from_value(json!({"enabled": true})).unwrap();
+    assert_eq!(a_leave.max_file_size, Patch::Leave);
+
+    let api_ts = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../client/src/lib/api/gen/api.ts"),
+    )
+    .expect("read generated api.ts");
+    assert!(
+        api_ts.contains("group?: string | null"),
+        "PeerProfilePatch.group must be optional in TS"
+    );
+    assert!(
+        api_ts.contains("notes?: string | null"),
+        "PeerProfilePatch.notes must be optional in TS"
+    );
+    assert!(
+        api_ts.contains("max_file_size?: number | null"),
+        "AutoAcceptPolicyPatch.max_file_size must be optional in TS"
+    );
+    assert!(
+        api_ts.contains("codec?: string"),
+        "ScreenStatus/RemoteSessionStatus codec must be optional string in TS"
+    );
+}

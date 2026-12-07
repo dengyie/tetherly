@@ -20,6 +20,8 @@ pub const TYPE_INPUT_KEY: u16 = 0x0406;
 pub const TYPE_INPUT_CLIP_HINT: u16 = 0x0407;
 pub const TYPE_INPUT_MOVE_FINE: u16 = 0x0408;
 pub const TYPE_INPUT_UNICODE: u16 = 0x0409;
+/// Peer capability token advertising `TYPE_INPUT_UNICODE` support in `CapsUpdate`.
+pub const INPUT_UNICODE_CAP: &str = "inputunicode=1";
 
 pub const INPUT_MAGIC: [u8; 4] = *b"TIN1";
 pub const INPUT_PROTO: u8 = 1;
@@ -176,9 +178,13 @@ impl InputEvent {
         if payload.len() > INNER_PAYLOAD_MAX {
             return Err(CoreError::PayloadTooLarge);
         }
+        let flags = match self.kind {
+            InputKind::Unicode { .. } => 0,
+            _ => FLAG_MUST_UNDERSTAND,
+        };
         Ok(InnerFrame {
             ty: self.type_id(),
-            flags: FLAG_MUST_UNDERSTAND,
+            flags,
             msg_id: 0,
             payload,
         })
@@ -1954,6 +1960,7 @@ impl<S: InputSink> InputClient<S> {
 impl<S: InputSink> Drop for InputClient<S> {
     fn drop(&mut self) {
         self.release_all_inputs();
+        self.sink.set_target_monitor_rect(None);
     }
 }
 

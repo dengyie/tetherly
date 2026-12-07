@@ -711,9 +711,7 @@ impl Node {
                 tetherly_core::ScreenPlayoutMode::Adaptive => {
                     tetherly_core::SCREEN_PLAYOUT_ADAPTIVE_BASE_DELAY_US
                 }
-                tetherly_core::ScreenPlayoutMode::ZeroLatency => {
-                    tetherly_core::SCREEN_PLAYOUT_MIN_DELAY_US
-                }
+                tetherly_core::ScreenPlayoutMode::ZeroLatency => 0,
                 tetherly_core::ScreenPlayoutMode::Smooth => {
                     tetherly_core::SCREEN_PLAYOUT_SMOOTH_BASE_DELAY_US
                 }
@@ -1321,17 +1319,14 @@ impl Node {
     /// remote host when viewing a remote screen session) (ADR-097).
     pub fn screen_displays(&self) -> Vec<tetherly_core::ScreenDisplayInfo> {
         if self.is_remote_viewer_session() {
-            if let Some((_, remote)) = self
+            return self
                 .shared
                 .screen_remote_displays
                 .lock()
                 .expect("remote_displays")
-                .clone()
-            {
-                if !remote.is_empty() {
-                    return remote;
-                }
-            }
+                .as_ref()
+                .map(|(_, remote)| remote.clone())
+                .unwrap_or_default();
         }
         self.local_screen_displays()
     }
@@ -1527,11 +1522,6 @@ impl Node {
         self.shared
             .screen_privacy_last_change_us
             .store(now_us, Ordering::Relaxed);
-        *self
-            .shared
-            .screen_active_display_rect
-            .lock()
-            .expect("active_display_rect") = None;
 
         Ok(self.screen_privacy_report())
     }

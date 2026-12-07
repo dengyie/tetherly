@@ -53,6 +53,29 @@ impl Node {
         let sync_report = self.screen_sync_report();
         let latency_report = self.screen_latency_report();
         let tuning_report = self.screen_tuning_report();
+        let codec_tag = self.shared.screen_last_rx_codec_tag.load(Ordering::Relaxed);
+        let rx_codec = match codec_tag {
+            0 if rx_stats.received == 0 => None,
+            0 => Some("raw".to_string()),
+            t if t == tetherly_core::SCREEN_COMPRESS_ZSTD => Some("zstd".to_string()),
+            t if t == tetherly_core::SCREEN_COMPRESS_H264 => Some("h264".to_string()),
+            t if t == tetherly_core::SCREEN_COMPRESS_TILE_GRID => Some("tile_grid".to_string()),
+            other => Some(format!("tag_{other}")),
+        };
+        let codec = if matches!(state, ScreenState::Streaming) {
+            self.shared
+                .screen_encode_codec
+                .as_ref()
+                .map(|c| c.active_name().to_string())
+                .or(rx_codec)
+        } else {
+            rx_codec.or_else(|| {
+                self.shared
+                    .screen_encode_codec
+                    .as_ref()
+                    .map(|c| c.active_name().to_string())
+            })
+        };
         ScreenStatusReport {
             ok: true,
             state: state.as_str().to_string(),
@@ -77,6 +100,7 @@ impl Node {
             fps_target: stats.fps_target,
             scale_pct: stats.scale_pct,
             profile: stats.content_profile().as_str().to_string(),
+            codec,
             qp_min: stats.qp_min,
             qp_max: stats.qp_max,
             matrix_mode: stats.matrix_mode().as_str().to_string(),

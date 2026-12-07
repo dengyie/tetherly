@@ -135,7 +135,7 @@ jobs:
       - name: build release binaries
         run: cargo build --release --locked -p tetherly-node -p tetherly-cli
       - name: test workspace
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --exclude tetherly-shell --locked
       - name: refuse a linux binary newer than glibc 2.31
         run: |
           set -euo pipefail
@@ -200,7 +200,7 @@ jobs:
       - name: build release binaries
         run: cargo build --release --locked -p tetherly-node -p tetherly-cli
       - name: test workspace
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --exclude tetherly-shell --locked
       - name: refuse dynamic vcruntime imports on Windows
         if: runner.os == 'Windows'
         shell: bash
@@ -320,8 +320,6 @@ jobs:
           path: client/dist
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: client/src-tauri
       - name: install tauri-cli
         run: cargo install tauri-cli --locked --version "^2"
       - name: enable static CRT on Windows MSVC

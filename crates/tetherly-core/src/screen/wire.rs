@@ -28,6 +28,8 @@ pub const TYPE_SCREEN_PROFILE: u16 = 0x0509;
 pub const TYPE_SCREEN_ANNOTATION: u16 = 0x050a;
 /// Screen host display list & active display synchronization frame (v0.6.0 / ADR-097).
 pub const TYPE_SCREEN_DISPLAYS: u16 = 0x050b;
+/// Peer capability token advertising `TYPE_SCREEN_DISPLAYS` support in `CapsUpdate`.
+pub const SCREEN_DISPLAYS_CAP: &str = "screendisplays=1";
 
 pub const SCREEN_MAGIC: [u8; 4] = *b"TMV1";
 pub const SCREEN_PROTO: u8 = 1;
@@ -1970,7 +1972,7 @@ impl ScreenDisplaysFrame {
         }
         Ok(InnerFrame {
             ty: TYPE_SCREEN_DISPLAYS,
-            flags: FLAG_MUST_UNDERSTAND,
+            flags: 0,
             msg_id: 0,
             payload,
         })

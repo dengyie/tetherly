@@ -98,6 +98,8 @@ impl Node {
             next_seq: 1,
             rem_x: tetherly_core::SCREEN_UNITS / 2,
             rem_y: tetherly_core::SCREEN_UNITS / 2,
+            wheel_rem_x: 0.0,
+            wheel_rem_y: 0.0,
         });
 
         let mut stop = self.shared.shutdown.subscribe();
@@ -180,51 +182,64 @@ impl Node {
         });
     }
 
-    /// Atomically reserve and send an ordered batch of `InputEvent`s on `tx`,
-    /// shedding `Move` frames under queue pressure so key/button releases are
-    /// never split.
+    /// Reserve and send an ordered batch of `InputEvent`s on `tx` in bounded
+    /// slices (`<= 64` frames), shedding `Move` frames under queue pressure so
+    /// key/button events are prioritized and large Unicode batches do not
+    /// overflow `try_reserve_many`. Updates `last_sent_seq` with the highest
+    /// sequence number actually pushed to `tx`.
     fn send_remote_session_frames(
         tx: &mpsc::Sender<InnerFrame>,
         events: &[InputEvent],
+        last_sent_seq: &mut Option<u64>,
     ) -> Result<(), CoreError> {
+        const CHUNK_MAX: usize = 64;
         if events.is_empty() {
             return Ok(());
         }
         let is_move = |ev: &InputEvent| matches!(ev.kind, tetherly_core::InputKind::Move { .. });
-        let frames = events
+        let mut frames = events
             .iter()
-            .map(|ev| Ok((is_move(ev), ev.to_frame()?)))
-            .collect::<Result<Vec<_>, CoreError>>()?;
-        let essential = frames.iter().filter(|(mv, _)| !mv).count();
-        let reserved = match tx.try_reserve_many(frames.len()) {
-            Ok(p) => Ok((p, false)),
-            Err(mpsc::error::TrySendError::Full(())) if essential < frames.len() => {
-                if essential == 0 {
-                    return Ok(());
-                }
-                tx.try_reserve_many(essential).map(|p| (p, true))
-            }
-            Err(e) => Err(e),
-        };
-        match reserved {
-            Ok((mut permits, shed_moves)) => {
-                for (mv, frame) in frames {
-                    if shed_moves && mv {
+            .map(|ev| Ok((is_move(ev), ev.seq, ev.to_frame()?)))
+            .collect::<Result<std::collections::VecDeque<_>, CoreError>>()?;
+        while !frames.is_empty() {
+            let chunk_len = frames.len().min(CHUNK_MAX);
+            let essential = frames
+                .iter()
+                .take(chunk_len)
+                .filter(|(mv, _, _)| !*mv)
+                .count();
+            let reserved = match tx.try_reserve_many(chunk_len) {
+                Ok(p) => Ok((p, false)),
+                Err(mpsc::error::TrySendError::Full(())) if essential < chunk_len => {
+                    if essential == 0 {
+                        frames.drain(..chunk_len);
                         continue;
                     }
-                    if let Some(p) = permits.next() {
-                        p.send(frame);
+                    tx.try_reserve_many(essential).map(|p| (p, true))
+                }
+                Err(e) => Err(e),
+            };
+            match reserved {
+                Ok((mut permits, shed_moves)) => {
+                    for (mv, seq, frame) in frames.drain(..chunk_len) {
+                        if shed_moves && mv {
+                            continue;
+                        }
+                        if let Some(p) = permits.next() {
+                            p.send(frame);
+                            *last_sent_seq = Some(seq);
+                        }
                     }
                 }
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(())) => {
-                Err(CoreError::Json("input queue full; peer too slow".into()))
-            }
-            Err(mpsc::error::TrySendError::Closed(())) => {
-                Err(CoreError::Json("input channel closed".into()))
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    return Err(CoreError::Json("input queue full; peer too slow".into()));
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return Err(CoreError::Json("input channel closed".into()));
+                }
             }
         }
+        Ok(())
     }
 
     /// Send initial `[Enter, Move(center)]` over the dedicated embedded RD
@@ -243,7 +258,8 @@ impl Node {
         let s1 = ch.next_seq;
         let s2 = s1.saturating_add(1);
         let events = [InputEvent::enter(s1), InputEvent::move_to(s2, cx, cy)];
-        match Self::send_remote_session_frames(&ch.tx, &events) {
+        let mut last_sent_seq = None;
+        match Self::send_remote_session_frames(&ch.tx, &events, &mut last_sent_seq) {
             Ok(()) => {
                 ch.rem_x = cx;
                 ch.rem_y = cy;
@@ -251,6 +267,9 @@ impl Node {
                 Ok(())
             }
             Err(e) => {
+                if let Some(sent_seq) = last_sent_seq {
+                    ch.next_seq = sent_seq.saturating_add(1);
+                }
                 if ch.tx.is_closed() {
                     *slot = None;
                 }
@@ -266,9 +285,30 @@ impl Node {
         &self,
         events: &[tetherly_api::RemoteInputItem],
     ) -> Result<u32, CoreError> {
+        let has_text = events
+            .iter()
+            .any(|item| matches!(item, tetherly_api::RemoteInputItem::Text { .. }));
+        if has_text {
+            let peer_dev_id = {
+                let slot = self
+                    .shared
+                    .remote_session_input
+                    .lock()
+                    .expect("remote_session_input");
+                slot.as_ref()
+                    .map(|ch| ch.peer_id.clone())
+                    .ok_or_else(|| CoreError::Json("input channel closed".into()))?
+            };
+            if !self.peer_has_cap(&peer_dev_id, tetherly_core::INPUT_UNICODE_CAP) {
+                return Err(CoreError::InvalidPayload(
+                    "remote peer does not support Unicode text input".into(),
+                ));
+            }
+        }
+        let mut normalized_texts = Vec::new();
         for item in events {
             if let tetherly_api::RemoteInputItem::Text { text } = item {
-                Self::validate_remote_text(text)?;
+                normalized_texts.push(Self::validate_remote_text(text)?);
             }
         }
         let keymap = self.resolve_remote_session_keymap();
@@ -285,6 +325,9 @@ impl Node {
         let mut next_seq = ch.next_seq;
         let mut rem_x = ch.rem_x;
         let mut rem_y = ch.rem_y;
+        let mut wheel_rem_x = ch.wheel_rem_x;
+        let mut wheel_rem_y = ch.wheel_rem_y;
+        let mut text_iter = normalized_texts.into_iter();
         let mut out = Vec::with_capacity(events.len() + 2);
         for item in events {
             match item {
@@ -301,9 +344,12 @@ impl Node {
                     next_seq = next_seq.saturating_add(1);
                 }
                 tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
-                    let (sdx, sdy) = Self::scale_remote_wheel(*dx, *dy, wheel_speed);
-                    out.push(InputEvent::wheel(next_seq, sdx, sdy));
-                    next_seq = next_seq.saturating_add(1);
+                    let sdx = Self::scale_remote_wheel_with_rem(*dx, wheel_speed, &mut wheel_rem_x);
+                    let sdy = Self::scale_remote_wheel_with_rem(*dy, wheel_speed, &mut wheel_rem_y);
+                    if sdx != 0 || sdy != 0 {
+                        out.push(InputEvent::wheel(next_seq, sdx, sdy));
+                        next_seq = next_seq.saturating_add(1);
+                    }
                 }
                 tetherly_api::RemoteInputItem::Key { code, down, mods } => {
                     let remapped = keymap.remap_vk(*code);
@@ -315,10 +361,12 @@ impl Node {
                     ));
                     next_seq = next_seq.saturating_add(1);
                 }
-                tetherly_api::RemoteInputItem::Text { text } => {
-                    for ch_val in text.chars() {
-                        out.push(InputEvent::unicode(next_seq, ch_val as u32));
-                        next_seq = next_seq.saturating_add(1);
+                tetherly_api::RemoteInputItem::Text { .. } => {
+                    if let Some(norm) = text_iter.next() {
+                        for ch_val in norm.chars() {
+                            out.push(InputEvent::unicode(next_seq, ch_val as u32));
+                            next_seq = next_seq.saturating_add(1);
+                        }
                     }
                 }
                 tetherly_api::RemoteInputItem::ReleaseAll => {
@@ -333,14 +381,20 @@ impl Node {
             }
         }
         let count = out.len() as u32;
-        match Self::send_remote_session_frames(&ch.tx, &out) {
+        let mut last_sent_seq = None;
+        match Self::send_remote_session_frames(&ch.tx, &out, &mut last_sent_seq) {
             Ok(()) => {
                 ch.next_seq = next_seq;
                 ch.rem_x = rem_x;
                 ch.rem_y = rem_y;
+                ch.wheel_rem_x = wheel_rem_x;
+                ch.wheel_rem_y = wheel_rem_y;
                 Ok(count)
             }
             Err(e) => {
+                if let Some(sent_seq) = last_sent_seq {
+                    ch.next_seq = sent_seq.saturating_add(1);
+                }
                 if ch.tx.is_closed() {
                     *slot = None;
                 }
@@ -408,10 +462,21 @@ impl Node {
             }
         }
         {
-            let mut sink = self.shared.input_sink.lock().expect("sink");
+            let mut sink = self.shared.input_sink.lock().expect("input sink");
             sink.buttons = 0;
             sink.keys_down.clear();
+            sink.set_target_monitor_rect(None);
         }
+        if let Some(real) = &self.shared.input_real_sink {
+            if let Ok(mut sink) = real.lock() {
+                sink.set_target_monitor_rect(None);
+            }
+        }
+        *self
+            .shared
+            .screen_active_display_rect
+            .lock()
+            .expect("active_display_rect") = None;
         if peer.is_none() || self.shared.input_peer.lock().expect("input_peer").as_ref() == peer {
             *self.shared.input_peer.lock().expect("input_peer") = None;
             *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);

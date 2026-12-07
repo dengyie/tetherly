@@ -971,12 +971,20 @@ impl ScreenSender {
                     if usage == ScreenBandwidthUsageState::Overusing {
                         self.rate_controller.on_congestion(now_us);
                         self.stats.bitrate_bps = self.rate_controller.current_bps();
-                        self.matrix_coordinator.on_drop(
+                        let outcome = self.matrix_coordinator.on_drop(
                             now_us,
                             self.stats.fps_target,
                             self.stats.scale_pct,
                         );
-                        self.stats.network_health = self.matrix_coordinator.health().tag();
+                        if let Some(new_fps) = outcome.new_fps {
+                            let actual_fps = self.fps_pacer.set_fps(new_fps);
+                            self.stats.fps_target = actual_fps;
+                        }
+                        if let Some(new_scale) = outcome.new_scale_pct {
+                            let actual_scale = self.scale_controller.set_scale_pct(new_scale);
+                            self.stats.scale_pct = actual_scale;
+                        }
+                        self.stats.network_health = outcome.health.tag();
                     } else {
                         self.rate_controller.on_ack(
                             rtt,
@@ -1255,6 +1263,23 @@ impl ScreenSender {
         }
     }
 
+    /// Evaluate squelch decision before encoding and sync telemetry stats.
+    pub fn evaluate_squelch(
+        &mut self,
+        is_dirty: bool,
+        dirty_ratio: f32,
+        now_us: u64,
+    ) -> ScreenSquelchDecision {
+        let decision = self
+            .squelch_controller
+            .evaluate_decision(is_dirty, dirty_ratio, now_us);
+        let squelch_stats = self.squelch_controller.stats();
+        self.stats.squelch_mode = squelch_stats.mode.tag();
+        self.stats.is_squelched = squelch_stats.is_squelched;
+        self.stats.squelched_frames = squelch_stats.frames_squelched;
+        decision
+    }
+
     /// Record a frame dropped on sender side (e.g. due to congestion or backpressure).
     pub fn record_drop(&mut self) {
         self.record_drop_with_time(0);
@@ -1402,6 +1427,11 @@ impl ScreenSender {
     /// Check if target frame pacing interval has elapsed.
     pub fn is_pacing_ready(&self, now_us: u64) -> bool {
         self.fps_pacer.is_ready(now_us)
+    }
+
+    /// Microseconds remaining until the next paced frame is due (`0` when ready).
+    pub fn remaining_pacing_us(&self, now_us: u64) -> u64 {
+        self.fps_pacer.remaining_us(now_us)
     }
 
     /// Check and consume a pacing tick if target frame pacing interval has elapsed.

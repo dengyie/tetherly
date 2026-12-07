@@ -106,6 +106,7 @@ pub struct ScreenPlayoutBuffer {
     pub(super) last_arrival_us: u64,
     pub(super) last_scheduled_playout_us: u64,
     pub(super) jitter_us: u64,
+    pub(super) nominal_interval_us: u64,
     pub(super) target_delay_us: u64,
     pub(super) max_capacity: usize,
     pub(super) late_threshold_us: u64,
@@ -134,6 +135,7 @@ impl ScreenPlayoutBuffer {
             last_arrival_us: 0,
             last_scheduled_playout_us: 0,
             jitter_us: 0,
+            nominal_interval_us: 33_333,
             target_delay_us: initial_delay,
             max_capacity: SCREEN_PLAYOUT_MAX_CAPACITY,
             late_threshold_us: SCREEN_PLAYOUT_LATE_THRESHOLD_US,
@@ -149,6 +151,9 @@ impl ScreenPlayoutBuffer {
 
     pub fn set_mode(&mut self, mode: ScreenPlayoutMode) {
         self.mode = mode;
+        if mode == ScreenPlayoutMode::ZeroLatency {
+            self.custom_target_delay_us = None;
+        }
         self.recompute_target_delay();
     }
 
@@ -159,6 +164,9 @@ impl ScreenPlayoutBuffer {
     }
 
     pub fn adjust_target_delay(&mut self, delta_us: i64) {
+        if self.mode == ScreenPlayoutMode::ZeroLatency {
+            return;
+        }
         let current = self.target_delay_us as i64;
         let new_target = (current + delta_us).clamp(
             SCREEN_PLAYOUT_MIN_DELAY_US as i64,
@@ -217,15 +225,19 @@ impl ScreenPlayoutBuffer {
 
     /// Push an incoming reassembled and decoded frame with its arrival timestamp (microseconds).
     pub fn push_frame(&mut self, frame: ScreenFrame, arrival_us: u64) {
-        // 1. Calculate interarrival jitter (RFC 3550 style).
+        // 1. Calculate interarrival jitter (RFC 3550 style) against adaptive nominal cadence.
         if self.last_arrival_us > 0 && arrival_us >= self.last_arrival_us {
             let arrival_interval = arrival_us - self.last_arrival_us;
-            let nominal_interval = 33_333u64;
-            let diff = arrival_interval.abs_diff(nominal_interval);
+            let diff = arrival_interval.abs_diff(self.nominal_interval_us);
             let current = self.jitter_us as i64;
             let sample = diff as i64;
             let next = current + (sample - current) / 16;
             self.jitter_us = next.max(0) as u64;
+            // Track sustained cadence shifts (e.g., 30fps vs 60fps) slowly via EMA.
+            let nom = self.nominal_interval_us as i64;
+            let clamped_sample = (arrival_interval as i64).clamp(8_000, 100_000);
+            self.nominal_interval_us =
+                (nom + (clamped_sample - nom) / 8).clamp(8_000, 100_000) as u64;
         }
         self.last_arrival_us = arrival_us;
         self.recompute_target_delay();

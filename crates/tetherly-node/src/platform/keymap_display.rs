@@ -136,7 +136,7 @@ pub const MAC_TO_WIN_KEYS: &[(u16, u16)] = &[
     (0x07, 0x58), // X
     (0x08, 0x43), // C
     (0x09, 0x56), // V
-    (0x0A, 0xDC), // Section / ISO key (§ / ±) -> VK_OEM_5
+    (0x0A, 0xE2), // Section / ISO key (§ / ±) -> VK_OEM_102
     (0x0B, 0x42), // B
     (0x0C, 0x51), // Q
     (0x0D, 0x57), // W
@@ -281,16 +281,13 @@ pub fn win_vk_to_mac_keycode(vk_code: u16) -> Option<u16> {
         0x2C => return Some(0x69), // VK_SNAPSHOT (PrintScreen) -> F13 (macOS PC PrintScreen)
         0x2D => return Some(0x72), // VK_INSERT -> kVK_Help (macOS PC Insert)
         0x5D => return Some(0x6E), // VK_APPS (ContextMenu) -> kVK_PC_ContextMenu
-        0x84 => return Some(0x84), // VK_F21
-        0x85 => return Some(0x85), // VK_F22
-        0x86 => return Some(0x86), // VK_F23
-        0x87 => return Some(0x87), // VK_F24
         0x90 => return Some(0x47), // VK_NUMLOCK -> Keypad Clear (macOS PC NumLock)
         0x91 => return Some(0x6B), // VK_SCROLL (ScrollLock) -> F14 (macOS PC ScrollLock)
         0x92 => return Some(0x51), // VK_OEM_NEC_EQUAL -> Keypad Equals
         0xAD => return Some(0x4A), // VK_VOLUME_MUTE -> kVK_Mute
         0xAE => return Some(0x49), // VK_VOLUME_DOWN -> kVK_VolumeDown
         0xAF => return Some(0x48), // VK_VOLUME_UP -> kVK_VolumeUp
+        0xDC => return Some(0x2A), // VK_OEM_5 (\) -> kVK_ANSI_Backslash
         0xE2 => return Some(0x0A), // VK_OEM_102 (IntlBackslash) -> ISO Section
         _ => {}
     }
@@ -522,14 +519,27 @@ mod tests {
         assert_eq!(win_vk_to_mac_keycode(0x92), Some(0x51)); // NumpadEqual -> Keypad Equals
         assert_eq!(win_vk_to_mac_keycode(0x5D), Some(0x6E)); // ContextMenu
         for vk in 0x84..=0x87 {
-            assert!(win_vk_to_mac_keycode(vk).is_some(), "VK 0x{vk:02X} missing");
+            assert!(
+                win_vk_to_mac_keycode(vk).is_none(),
+                "VK 0x{vk:02X} (F21-F24) must be unmapped on macOS"
+            );
         }
         assert_eq!(win_vk_to_mac_keycode(0xAD), Some(0x4A)); // VolumeMute
         assert_eq!(win_vk_to_mac_keycode(0xAE), Some(0x49)); // VolumeDown
         assert_eq!(win_vk_to_mac_keycode(0xAF), Some(0x48)); // VolumeUp
+        assert_eq!(win_vk_to_mac_keycode(0xDC), Some(0x2A)); // VK_OEM_5 -> kVK_ANSI_Backslash
         assert_eq!(win_vk_to_mac_keycode(0xE2), Some(0x0A)); // IntlBackslash -> Section
+        assert_eq!(mac_keycode_to_win_vk(0x0A), Some(0xE2)); // Section -> IntlBackslash
+        assert_eq!(mac_keycode_to_win_vk(0x2A), Some(0xDC)); // ANSI_Backslash -> VK_OEM_5
                                                              // Existing Fn/globe exclusion stays untouched.
         assert_eq!(mac_keycode_to_win_vk(0x3F), None);
         assert_eq!(mac_keycode_to_win_vk(0x34), None);
+    }
+
+    #[test]
+    fn win_vk_to_mac_keycode_distinguishes_backslash_and_iso_section() {
+        assert_eq!(win_vk_to_mac_keycode(0xDC), Some(0x2A));
+        assert_eq!(win_vk_to_mac_keycode(0xE2), Some(0x0A));
+        assert!(win_vk_to_mac_keycode(0x84).is_none());
     }
 }

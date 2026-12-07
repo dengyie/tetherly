@@ -68,15 +68,30 @@ impl Node {
             .map(|s| s.state.peer_id.clone())
     }
 
+    pub(super) fn clear_viewer_frame_buffers(&self) {
+        *self.shared.screen_last_frame.lock().expect("last_frame") = None;
+        self.shared
+            .screen_last_h264
+            .lock()
+            .expect("last_h264")
+            .clear();
+        self.shared
+            .screen_h264_discontinuity
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.shared
+            .screen_h264_consumer_last_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.shared
+            .screen_last_rx_codec_tag
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(super) fn reset_embedded_session_flags(&self) {
         self.shared
             .screen_embedded_viewer
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
-        *self.shared.screen_last_frame.lock().expect("last_frame") = None;
-        self.shared
-            .screen_last_rx_codec_tag
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.clear_viewer_frame_buffers();
     }
 
     /// Controller side: open a remote desktop control session to `peer`.
@@ -315,10 +330,7 @@ impl Node {
             .screen_embedded_viewer
             .store(embedded_viewer, std::sync::atomic::Ordering::Relaxed);
         *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
-        *self.shared.screen_last_frame.lock().expect("last_frame") = None;
-        self.shared
-            .screen_last_rx_codec_tag
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.clear_viewer_frame_buffers();
         if embedded_viewer {
             let want_playout = if preset.is_some_and(|p| p.trim().eq_ignore_ascii_case("sharp")) {
                 tetherly_core::ScreenPlayoutMode::Adaptive
@@ -551,10 +563,7 @@ impl Node {
                 self.clear_screen_last_error();
             }
         }
-        *self.shared.screen_last_frame.lock().expect("last_frame") = None;
-        self.shared
-            .screen_last_rx_codec_tag
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.clear_viewer_frame_buffers();
         if embedded_viewer {
             let preset_req = tetherly_api::RemoteSessionPresetRequest {
                 preset: Some(preset.unwrap_or("smooth").to_string()),
@@ -707,16 +716,11 @@ impl Node {
         }
     }
 
-    /// Validate viewer-originated Unicode text input (`RemoteInputItem::Text`).
-    pub(crate) fn validate_remote_text(text: &str) -> Result<(), CoreError> {
+    /// Validate and normalize viewer-originated Unicode text input (`RemoteInputItem::Text`).
+    pub(crate) fn validate_remote_text(text: &str) -> Result<String, CoreError> {
         if text.is_empty() {
             return Err(CoreError::InvalidPayload(
                 "text input must not be empty".to_string(),
-            ));
-        }
-        if text.chars().count() > 256 {
-            return Err(CoreError::InvalidPayload(
-                "text input exceeds 256 characters".to_string(),
             ));
         }
         if text.contains('\0') {
@@ -724,7 +728,32 @@ impl Node {
                 "text input must not contain NUL bytes".to_string(),
             ));
         }
-        Ok(())
+        let normalized = text.replace("\r\n", "\n");
+        if normalized.chars().count() > 256 {
+            return Err(CoreError::InvalidPayload(
+                "text input exceeds 256 characters".to_string(),
+            ));
+        }
+        Ok(normalized)
+    }
+
+    /// Scale a single remote wheel axis delta with persistent fractional remainder
+    /// accumulation (`wheel_speed < 1.0` accumulates across events until a whole
+    /// detent is crossed).
+    pub(crate) fn scale_remote_wheel_with_rem(delta: i16, speed: f64, rem: &mut f64) -> i16 {
+        let delta = delta.clamp(-20, 20);
+        if delta == 0 {
+            return 0;
+        }
+        if (speed - 1.0).abs() > f64::EPSILON && speed > 0.0 {
+            let total = (delta as f64) * speed + *rem;
+            let whole = total.trunc().clamp(-120.0, 120.0);
+            *rem = total.fract();
+            whole as i16
+        } else {
+            *rem = 0.0;
+            delta
+        }
     }
 
     /// Scale and clamp remote session wheel deltas using `InputTunnelPolicy::wheel_speed`.
@@ -829,6 +858,38 @@ impl Node {
                 "unknown keymap '{raw}' (expected auto|identity|mac_to_windows|windows_to_mac)"
             )));
         };
+        let active_ctrl = self
+            .shared
+            .remote_session
+            .lock()
+            .expect("remote_session")
+            .as_ref()
+            .filter(|s| s.state.role == CoreRole::SessionController)
+            .map(|s| s.embedded);
+        if let Some(embedded) = active_ctrl {
+            let current_keymap = self
+                .shared
+                .remote_session_keymap
+                .lock()
+                .expect("rs_keymap")
+                .clone();
+            if current_keymap != next {
+                if embedded {
+                    let _ = self.send_remote_session_input_items(&[
+                        tetherly_api::RemoteInputItem::ReleaseAll,
+                    ]);
+                } else {
+                    let wire_events = {
+                        let mut engine = self.shared.input_engine.lock().expect("engine");
+                        engine.refresh_remote_session();
+                        engine.drain()
+                    };
+                    if !wire_events.is_empty() {
+                        let _ = self.send_input_events(wire_events, "remote_session_keymap");
+                    }
+                }
+            }
+        }
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = next.clone();
         Ok(next)
     }
@@ -839,12 +900,14 @@ impl Node {
         &self,
         events: &[tetherly_api::RemoteInputItem],
     ) -> Result<u32, CoreError> {
-        let (session_id, embedded) = {
+        let (session_id, peer_id_str, embedded) = {
             let guard = self.shared.remote_session.lock().expect("remote_session");
             match guard.as_ref() {
-                Some(s) if s.state.role == CoreRole::SessionController => {
-                    (s.state.session_id.clone(), s.embedded)
-                }
+                Some(s) if s.state.role == CoreRole::SessionController => (
+                    s.state.session_id.clone(),
+                    s.state.peer_id.clone(),
+                    s.embedded,
+                ),
                 Some(_) => {
                     return Err(CoreError::InvalidPayload(
                         "remote session is not in controller role".to_string(),
@@ -867,16 +930,46 @@ impl Node {
             )));
         }
 
+        let has_text = events
+            .iter()
+            .any(|item| matches!(item, tetherly_api::RemoteInputItem::Text { .. }));
+        if has_text {
+            let peer_dev_id = DeviceId::parse(&peer_id_str)
+                .map_err(|_| CoreError::InvalidPayload("invalid remote session peer id".into()))?;
+            if !self.peer_has_cap(&peer_dev_id, tetherly_core::INPUT_UNICODE_CAP) {
+                return Err(CoreError::InvalidPayload(
+                    "remote peer does not support Unicode text input".to_string(),
+                ));
+            }
+        }
+
+        let mut normalized_texts = Vec::new();
+        let mut total_expanded: usize = 0;
+        for item in events {
+            let expanded = match item {
+                tetherly_api::RemoteInputItem::Text { text } => {
+                    let norm = Self::validate_remote_text(text)?;
+                    let chars = norm.chars().count();
+                    normalized_texts.push(norm);
+                    chars
+                }
+                tetherly_api::RemoteInputItem::ReleaseAll => 3,
+                _ => 1,
+            };
+            total_expanded = total_expanded.saturating_add(expanded);
+            if total_expanded > 256 {
+                return Err(CoreError::InvalidPayload(
+                    "expanded input batch exceeds 256 wire events".to_string(),
+                ));
+            }
+        }
+
         let count = if embedded {
             self.send_remote_session_input_items(events)?
         } else {
-            for item in events {
-                if let tetherly_api::RemoteInputItem::Text { text } = item {
-                    Self::validate_remote_text(text)?;
-                }
-            }
             let keymap = self.resolve_remote_session_keymap();
             let wheel_speed = self.policy_wheel_speed();
+            let mut text_iter = normalized_texts.into_iter();
             let wire_events = {
                 let mut engine = self.shared.input_engine.lock().expect("engine");
                 let mut out = Vec::with_capacity(events.len() + 2);
@@ -912,11 +1005,16 @@ impl Node {
                                 mods.unwrap_or(0),
                             ));
                         }
-                        tetherly_api::RemoteInputItem::Text { text } => {
-                            for ch_val in text.chars() {
-                                let seq = engine.next_seq();
-                                engine.note_seq(seq);
-                                out.push(tetherly_core::InputEvent::unicode(seq, ch_val as u32));
+                        tetherly_api::RemoteInputItem::Text { .. } => {
+                            if let Some(norm) = text_iter.next() {
+                                for ch_val in norm.chars() {
+                                    let seq = engine.next_seq();
+                                    engine.note_seq(seq);
+                                    out.push(tetherly_core::InputEvent::unicode(
+                                        seq,
+                                        ch_val as u32,
+                                    ));
+                                }
                             }
                         }
                         tetherly_api::RemoteInputItem::ReleaseAll => {
@@ -1289,11 +1387,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn live_peer_with_caps(id: &DeviceId, caps: Vec<String>) -> crate::runtime::trust::LivePeer {
+        crate::runtime::trust::LivePeer {
+            device_id: id.clone(),
+            name: "peer".into(),
+            platform: "windows".into(),
+            addr: "127.0.0.1:45717".parse().unwrap(),
+            handshake_hash: [0u8; 32],
+            file_port: Some(45718),
+            input_port: Some(45719),
+            screen_port: Some(45720),
+            caps,
+            path: tetherly_core::PathKind::Lan,
+            rtt_ms: Some(1),
+            last_seen_ms: 1000,
+        }
+    }
+
     #[test]
     fn remote_session_input_remaps_keys_scales_wheel_and_emits_unicode_text() {
         let (node, dir) =
             crate::runtime::clipboard_policy_tests::temp_test_node("rs-text-remap-wheel");
         let peer = DeviceId::from_id_pk(&[92u8; 32]);
+        node.shared.live.lock().unwrap().insert(
+            peer.clone(),
+            live_peer_with_caps(&peer, vec![tetherly_core::INPUT_UNICODE_CAP.to_string()]),
+        );
         let mut pol = node.input_policy();
         pol.wheel_speed = 2.0;
         node.set_input_policy(pol).unwrap();
@@ -1327,6 +1446,8 @@ mod tests {
             next_seq: 1,
             rem_x: 5000,
             rem_y: 5000,
+            wheel_rem_x: 0.0,
+            wheel_rem_y: 0.0,
         });
 
         // Invalid text payloads must fail with InvalidPayload.
@@ -1348,8 +1469,22 @@ mod tests {
             }]),
             Err(CoreError::InvalidPayload(_))
         ));
+        // Expanded batch > 256 wire events must fail with InvalidPayload.
+        assert!(matches!(
+            node.remote_session_inject_input(&[
+                tetherly_api::RemoteInputItem::Key {
+                    code: 0x41,
+                    down: true,
+                    mods: Some(0),
+                },
+                tetherly_api::RemoteInputItem::Text {
+                    text: "x".repeat(256)
+                },
+            ]),
+            Err(CoreError::InvalidPayload(_))
+        ));
 
-        // Valid Key (VK_LWIN -> VK_LCONTROL under mac_to_windows), Wheel (2.0x), and Text ("Hi中😀").
+        // Valid Key (VK_LWIN -> VK_LCONTROL under mac_to_windows), Wheel (2.0x), and Text ("Hi\r\n中😀" -> "\r\n" normalized to "\n").
         let sent = node
             .remote_session_inject_input(&[
                 tetherly_api::RemoteInputItem::Key {
@@ -1359,11 +1494,43 @@ mod tests {
                 },
                 tetherly_api::RemoteInputItem::Wheel { dx: 1, dy: -3 },
                 tetherly_api::RemoteInputItem::Text {
-                    text: "Hi中😀".to_string(),
+                    text: "Hi\r\n中😀".to_string(),
                 },
             ])
             .unwrap();
-        assert_eq!(sent, 6);
+        assert_eq!(sent, 7);
+
+        // Fractional wheel_speed < 1.0 accumulates across ticks via ch.wheel_rem_x/y.
+        let mut pol = node.input_policy();
+        pol.wheel_speed = 0.5;
+        node.set_input_policy(pol).unwrap();
+        // Immediate delta == 0 yields 0 without emitting.
+        assert_eq!(
+            node.remote_session_inject_input(&[tetherly_api::RemoteInputItem::Wheel {
+                dx: 0,
+                dy: 0,
+            }])
+            .unwrap(),
+            0
+        );
+        // First 0.5 tick accumulates 0.5 -> emits 0 frames.
+        assert_eq!(
+            node.remote_session_inject_input(&[tetherly_api::RemoteInputItem::Wheel {
+                dx: 0,
+                dy: 1,
+            }])
+            .unwrap(),
+            0
+        );
+        // Second 0.5 tick crosses 1.0 -> emits 1 frame with dy = 1.
+        assert_eq!(
+            node.remote_session_inject_input(&[tetherly_api::RemoteInputItem::Wheel {
+                dx: 0,
+                dy: 1,
+            }])
+            .unwrap(),
+            1
+        );
 
         let mut client = InputClient::new(MemorySink::default());
         client.apply(InputEvent::enter(1)).unwrap();
@@ -1387,10 +1554,130 @@ mod tests {
             .applied
             .iter()
             .any(|k| matches!(k, InputKind::Wheel { dx: 2, dy: -6 })));
+        assert!(sink
+            .applied
+            .iter()
+            .any(|k| matches!(k, InputKind::Wheel { dx: 0, dy: 1 })));
         assert_eq!(
             sink.unicode_chars,
-            vec!['H' as u32, 'i' as u32, '中' as u32, '😀' as u32]
+            vec![
+                'H' as u32,
+                'i' as u32,
+                '\n' as u32,
+                '中' as u32,
+                '😀' as u32
+            ]
         );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remote_session_text_requires_unicode_cap_and_chunks_256_chars() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("rs-unicode-cap-chunk");
+        let peer = DeviceId::from_id_pk(&[94u8; 32]);
+        node.shared
+            .live
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), live_peer_with_caps(&peer, Vec::new()));
+
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        sm.accepted().unwrap();
+        sm.input_enabled().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_cap_gate".into(),
+                peer_id: peer.to_string(),
+                role: CoreRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<InnerFrame>(256);
+        *node.shared.remote_session_input.lock().unwrap() = Some(RemoteSessionInputChannel {
+            gen_id: 1,
+            peer_id: peer.clone(),
+            peer_addr: "127.0.0.1:45719".parse().unwrap(),
+            tx,
+            next_seq: 1,
+            rem_x: 5000,
+            rem_y: 5000,
+            wheel_rem_x: 0.0,
+            wheel_rem_y: 0.0,
+        });
+
+        // Without INPUT_UNICODE_CAP, Text is rejected while Move still succeeds.
+        let err = node
+            .remote_session_inject_input(&[tetherly_api::RemoteInputItem::Text {
+                text: "hello".to_string(),
+            }])
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidPayload(_)));
+        assert_eq!(
+            node.remote_session_inject_input(&[tetherly_api::RemoteInputItem::Move {
+                x: 1000,
+                y: 2000,
+            }])
+            .unwrap(),
+            1
+        );
+
+        // Grant INPUT_UNICODE_CAP and verify a 256-char Text succeeds in bounded chunks
+        // even with the prior Move queued (draining concurrently / or 255-char alongside Move).
+        node.shared.live.lock().unwrap().insert(
+            peer.clone(),
+            live_peer_with_caps(&peer, vec![tetherly_core::INPUT_UNICODE_CAP.to_string()]),
+        );
+        let sent = node
+            .remote_session_inject_input(&[tetherly_api::RemoteInputItem::Text {
+                text: "a".repeat(255),
+            }])
+            .unwrap();
+        assert_eq!(sent, 255);
+        let mut received = 0usize;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, 256);
+
+        // Changing keymap override flushes ReleaseAll (Leave+Enter+Move) BEFORE updating keymap.
+        node.set_remote_session_keymap_override(Some("mac_to_windows"))
+            .unwrap();
+        let mut kinds = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            kinds.push(InputEvent::from_frame(&frame).unwrap().kind);
+        }
+        assert_eq!(
+            kinds,
+            vec![
+                InputKind::Leave,
+                InputKind::Enter,
+                InputKind::Move { x: 1000, y: 2000 },
+            ]
+        );
+
+        // Host exit_session_for_peer clears screen_active_display_rect and input_sink target rect.
+        *node.shared.screen_active_display_rect.lock().unwrap() = Some((1920, 0, 1920, 1080));
+        node.shared
+            .input_sink
+            .lock()
+            .unwrap()
+            .set_target_monitor_rect(Some((1920, 0, 1920, 1080)));
+        node.exit_session_for_peer(Some(&peer));
+        assert_eq!(
+            *node.shared.screen_active_display_rect.lock().unwrap(),
+            None
+        );
+        assert_eq!(node.input_sink_snapshot().target_monitor_rect, None);
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);
@@ -1401,6 +1688,10 @@ mod tests {
         let (node, dir) =
             crate::runtime::clipboard_policy_tests::temp_test_node("rs-non-emb-fidelity");
         let peer = DeviceId::from_id_pk(&[93u8; 32]);
+        node.shared.live.lock().unwrap().insert(
+            peer.clone(),
+            live_peer_with_caps(&peer, vec![tetherly_core::INPUT_UNICODE_CAP.to_string()]),
+        );
         let mut pol = node.input_policy();
         pol.wheel_speed = 2.0;
         node.set_input_policy(pol).unwrap();
@@ -1438,11 +1729,11 @@ mod tests {
                 },
                 tetherly_api::RemoteInputItem::Wheel { dx: 0, dy: 2 },
                 tetherly_api::RemoteInputItem::Text {
-                    text: "测".to_string(),
+                    text: "测\r\n".to_string(),
                 },
             ])
             .unwrap();
-        assert_eq!(sent, 3);
+        assert_eq!(sent, 4);
 
         let mut client = InputClient::new(MemorySink::default());
         client.apply(InputEvent::enter(1)).unwrap();
@@ -1466,7 +1757,7 @@ mod tests {
             .applied
             .iter()
             .any(|k| matches!(k, InputKind::Wheel { dx: 0, dy: 4 })));
-        assert_eq!(sink.unicode_chars, vec!['测' as u32]);
+        assert_eq!(sink.unicode_chars, vec!['测' as u32, '\n' as u32]);
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);

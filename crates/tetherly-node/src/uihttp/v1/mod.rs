@@ -1079,7 +1079,7 @@ pub(super) async fn route(
             get_screen_recording_replay(node, query).await
         }
         ("GET", "/api/v1/screen/recording/snapshot") => {
-            screen_recording_snapshot(node, query, body, false).await
+            screen_recording_snapshot(node, query, &[], false).await
         }
         ("POST", "/api/v1/screen/recording/snapshot") => {
             screen_recording_snapshot(node, query, body, true).await

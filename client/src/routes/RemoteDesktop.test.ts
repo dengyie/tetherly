@@ -5,7 +5,7 @@ import { Api } from "../lib/api/client";
 import type { Device, RemoteSessionStatus, ScreenDisplays, ScreenStatus } from "../lib/api/gen/api";
 import { H264_FLAG_H264, H264_FLAG_IDR, H264_HEADER_BYTES, WebCodecsH264Player } from "../lib/remote/webcodecs";
 import { MockTransport } from "../lib/transport/mock";
-import type { Transport } from "../lib/transport/transport";
+import { ApiError, type Transport } from "../lib/transport/transport";
 
 const peerDevice: Device = {
   id: "peer-1",
@@ -295,8 +295,14 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       ).toBe(true),
     );
 
-    // Keymap selection
+    // Keymap selection (uses "identity" option and emits release_all before patching preset)
     const kmSelect = screen.getByLabelText("键位映射") as HTMLSelectElement;
+    expect(Array.from(kmSelect.options).map((o) => o.value)).toEqual([
+      "auto",
+      "identity",
+      "mac_to_windows",
+      "windows_to_mac",
+    ]);
     await fireEvent.change(kmSelect, { target: { value: "mac_to_windows" } });
     await waitFor(() =>
       expect(transport.calls).toContainEqual({
@@ -305,6 +311,14 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
         body: { keymap: "mac_to_windows" },
       }),
     );
+    const releaseIdx = transport.calls.findIndex(
+      (c) => c.path === "/api/v1/remote/session/input" && JSON.stringify(c.body).includes("release_all"),
+    );
+    const patchKmIdx = transport.calls.findIndex(
+      (c) => c.path === "/api/v1/remote/session/preset" && (c.body as { keymap?: string })?.keymap === "mac_to_windows",
+    );
+    expect(releaseIdx).toBeGreaterThanOrEqual(0);
+    expect(releaseIdx).toBeLessThan(patchKmIdx);
     unmount();
   });
 
@@ -328,10 +342,10 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
     const reqFsSpy = vi.fn().mockResolvedValue(undefined);
     shell.requestFullscreen = reqFsSpy;
 
-    // Enter fullscreen on outer shell
+    // Enter fullscreen using native transport WITHOUT double-entering DOM shell.requestFullscreen()
     await fireEvent.click(screen.getByRole("button", { name: "全屏" }));
     await waitFor(() => expect(setFullscreenSpy).toHaveBeenCalledWith(true));
-    expect(reqFsSpy).toHaveBeenCalledTimes(1);
+    expect(reqFsSpy).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.getByTestId("fullscreen-hud")).toBeTruthy());
 
     const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
@@ -346,19 +360,27 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
     );
     expect(screen.getByTestId("fullscreen-hud")).toBeTruthy();
 
-    // Shift+Escape exits fullscreen without forwarding Escape to remote!
+    // Shift+Escape exits fullscreen via window capture phase, suppresses Escape keyup,
+    // does NOT forward Escape to remote, and emits release_all so Shift never sticks!
     const beforeCalls = transport.calls.length;
     await fireEvent.keyDown(canvas, { code: "Escape", key: "Escape", shiftKey: true });
     await waitFor(() => expect(setFullscreenSpy).toHaveBeenCalledWith(false));
     expect(screen.queryByTestId("fullscreen-hud")).toBeNull();
-    expect(transport.calls.slice(beforeCalls).filter((c) => c.path === "/api/v1/remote/session/input")).toHaveLength(0);
+    await fireEvent.keyUp(canvas, { code: "Escape", key: "Escape" });
+    const postFsInputCalls = transport.calls.slice(beforeCalls).filter((c) => c.path === "/api/v1/remote/session/input");
+    expect(postFsInputCalls.some((c) => JSON.stringify(c.body).includes('"code":27'))).toBe(false);
+    expect(postFsInputCalls.some((c) => JSON.stringify(c.body).includes("release_all"))).toBe(true);
 
     // Modifier key repeat flood is suppressed
     const preRepeat = transport.calls.length;
     await fireEvent.keyDown(canvas, { code: "ShiftLeft", key: "Shift", repeat: true, shiftKey: true });
     expect(transport.calls.slice(preRepeat)).toHaveLength(0);
 
-    // Shortcuts dropdown -> Ctrl+Alt+Del
+    // Shortcuts dropdown -> Ctrl+Alt+Del (and Escape closes popover)
+    await fireEvent.click(screen.getByRole("button", { name: /组合键/ }));
+    expect(screen.getByTestId("remote-shortcuts-menu")).toBeTruthy();
+    await fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("remote-shortcuts-menu")).toBeNull());
     await fireEvent.click(screen.getByRole("button", { name: /组合键/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: /Ctrl\+Alt\+Del/ }));
     await waitFor(() =>
@@ -369,7 +391,7 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       ).toBe(true),
     );
 
-    // Text input popover sends RemoteInputItem::Text
+    // Text input popover sends RemoteInputItem::Text (and splits > 128 chars)
     await fireEvent.click(screen.getByRole("button", { name: "键入文本" }));
     const textarea = screen.getByPlaceholderText(/输入中文/);
     await fireEvent.input(textarea, { target: { value: "你好世界" } });
@@ -382,7 +404,7 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       }),
     );
 
-    // Hidden IME bridge compositionend sends RemoteInputItem::Text
+    // Hidden IME bridge compositionend sends RemoteInputItem::Text and suppresses immediate Enter/Space leak
     const ime = container.querySelector('[data-ime-bridge="1"]') as HTMLTextAreaElement;
     await fireEvent(ime, new CompositionEvent("compositionend", { data: "中文输入" }));
     await waitFor(() =>
@@ -392,6 +414,10 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
         body: { events: [{ kind: "text", text: "中文输入" }] },
       }),
     );
+    const afterCompositionCalls = transport.calls.length;
+    await fireEvent.keyDown(ime, { code: "Enter", key: "Enter" });
+    await fireEvent.keyUp(ime, { code: "Enter", key: "Enter" });
+    expect(transport.calls.slice(afterCompositionCalls)).toHaveLength(0);
     unmount();
   });
 
@@ -503,13 +529,20 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       await fireEvent.keyDown(canvas, { code: "KeyA", key: "a" });
       expect(transport.calls.slice(postViewOnly).filter((c) => c.path === "/api/v1/remote/session/input")).toHaveLength(0);
 
-      // HTML5 drag-drop file onto stage sends via sendClientFile
+      // HTML5 multi-file drop enforces 16 MiB limit before reading arrayBuffer() and isolates partial errors
       const stage = container.querySelector('[data-remote-stage="1"]') as HTMLElement;
       const fakeFile = new File(["hello"], "note.txt", { type: "text/plain" });
       Object.defineProperty(fakeFile, "arrayBuffer", {
         value: async () => new TextEncoder().encode("hello").buffer,
       });
-      await fireEvent.drop(stage, { dataTransfer: { files: [fakeFile] } });
+      const hugeArrayBufSpy = vi.fn();
+      const hugeFile = {
+        name: "huge.iso",
+        size: 17 * 1024 * 1024,
+        arrayBuffer: hugeArrayBufSpy,
+      } as unknown as File;
+      await fireEvent.drop(stage, { dataTransfer: { files: [hugeFile, fakeFile] } });
+      expect(hugeArrayBufSpy).not.toHaveBeenCalled();
       await waitFor(() =>
         expect(transport.calls).toContainEqual({
           method: "POST",
@@ -522,5 +555,174 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       URL.createObjectURL = origCreateObjectUrl;
       URL.revokeObjectURL = origRevokeObjectUrl;
     }
+  });
+
+  it("resets RGBA poll cursor to initialSeq=0 on H.264 -> Lossless switch, exports WebCodecs canvas PNG directly, and notifies onActiveChange", async () => {
+    stubCanvas2D();
+    let outputCb: ((f: VideoFrame) => void) | null = null;
+
+    class FakeVideoDecoder {
+      state = "unconfigured";
+      constructor(init: { output: (f: VideoFrame) => void }) {
+        outputCb = init.output;
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode() {}
+      reset() {
+        this.state = "unconfigured";
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+    class FakeChunk {
+      constructor(_i: unknown) {}
+    }
+    globalThis.VideoDecoder = FakeVideoDecoder as unknown as typeof VideoDecoder;
+    globalThis.EncodedVideoChunk = FakeChunk as unknown as typeof EncodedVideoChunk;
+
+    let session = makeSession();
+    const rgbaAfterSeqs: number[] = [];
+    const transport = new MockTransport((method, path, body) => {
+      if (method === "GET" && path === "/api/v1/remote/session") return session;
+      if (method === "GET" && path === "/api/v1/screen/displays") return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+      if (method === "PATCH" && path === "/api/v1/remote/session/preset") {
+        const req = body as { preset?: string };
+        session = { ...session, preset: req.preset ?? session.preset };
+        return session;
+      }
+      return { ok: true, sent: 1 };
+    });
+
+    let h264Sent = false;
+    (transport as Transport).fetchH264Frame = (_afterSeq, _t, signal) => {
+      if (!h264Sent) {
+        h264Sent = true;
+        // High H.264 seq = 36000!
+        return Promise.resolve(makeH264Packet(36000, 36000, true, true));
+      }
+      return new Promise((resolve) => {
+        signal?.addEventListener("abort", () => resolve(null), { once: true });
+      });
+    };
+    transport.fetchFrame = (afterSeq, _t, signal) => {
+      rgbaAfterSeqs.push(afterSeq);
+      if (rgbaAfterSeqs.length === 1) {
+        return Promise.resolve(makeRgbaPacket(1, 1280, 720));
+      }
+      return new Promise((resolve) => {
+        signal?.addEventListener("abort", () => resolve(null), { once: true });
+      });
+    };
+
+    const activeStates: boolean[] = [];
+    const toDataUrlSpy = vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,AAAA");
+    const { unmount } = render(RemoteDesktop, {
+      props: {
+        devices: [peerDevice],
+        api: new Api(transport),
+        onActiveChange: (a: boolean) => activeStates.push(a),
+      },
+    });
+
+    await waitFor(() => expect(screen.getByTestId("decoder-badge").textContent).toBe("HW/WebCodecs"));
+    expect(activeStates).toContain(true);
+
+    outputCb!({
+      codedWidth: 1920,
+      codedHeight: 1080,
+      displayWidth: 1920,
+      displayHeight: 1080,
+      timestamp: 1000,
+      close: vi.fn(),
+    } as unknown as VideoFrame);
+    await waitFor(() => expect(screen.getByText("传输 1920×1080")).toBeTruthy());
+
+    // In HW/WebCodecs mode, captureSnapshot exports canvas PNG directly without calling /api/v1/screen/snapshot
+    await fireEvent.click(screen.getByRole("button", { name: "截图 (PNG)" }));
+    expect(toDataUrlSpy).toHaveBeenCalledWith("image/png");
+    expect(transport.calls.some((c) => c.path.startsWith("/api/v1/screen/snapshot"))).toBe(false);
+
+    // Switch to Lossless (RGBA): MUST poll with initialSeq=0, NOT H.264's 36000!
+    await fireEvent.click(screen.getByRole("radio", { name: "无损" }));
+    await waitFor(() => expect(rgbaAfterSeqs.length).toBeGreaterThanOrEqual(1));
+    expect(rgbaAfterSeqs[0]).toBe(0);
+    await waitFor(() => expect(screen.getByTestId("decoder-badge").textContent).toBe("RGBA"));
+    unmount();
+  });
+
+  it("handles IME space above zoom pan, text draft splitting/failure preservation, scroll rect invalidation, and unmount fullscreen cleanup", async () => {
+    stubCanvas2D();
+    let rejectText = true;
+    const session = makeSession();
+    const transport = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/remote/session") return session;
+      if (method === "GET" && path === "/api/v1/screen/displays") return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+      if (method === "POST" && path === "/api/v1/remote/session/input" && rejectText) {
+        throw new ApiError(502, "peer_rejected", "peer rejected text");
+      }
+      return { ok: true, sent: 1 };
+    });
+    const setFullscreenSpy = vi.fn().mockResolvedValue(undefined);
+    (transport as Transport).setFullscreen = setFullscreenSpy;
+
+    const { container, unmount } = render(RemoteDesktop, {
+      props: { devices: [peerDevice], api: new Api(transport), transport },
+    });
+    await waitFor(() => expect(container.querySelector('[data-remote-canvas="1"]')).toBeTruthy());
+
+    // 1) Text draft preserves content & popover on failure, and splits > 128 chars on success
+    await fireEvent.click(screen.getByRole("button", { name: "键入文本" }));
+    const textarea = screen.getByPlaceholderText(/输入中文/) as HTMLTextAreaElement;
+    const longText = "a".repeat(130);
+    await fireEvent.input(textarea, { target: { value: longText } });
+    await fireEvent.click(screen.getByRole("button", { name: "发送文本" }));
+    await waitFor(() => expect(screen.getByTestId("remote-text-popover")).toBeTruthy());
+    expect(textarea.value).toBe(longText);
+
+    rejectText = false;
+    await fireEvent.click(screen.getByRole("button", { name: "发送文本" }));
+    await waitFor(() => expect(screen.queryByTestId("remote-text-popover")).toBeNull());
+    expect(transport.calls).toContainEqual({
+      method: "POST",
+      path: "/api/v1/remote/session/input",
+      body: {
+        events: [
+          { kind: "text", text: "a".repeat(128) },
+          { kind: "text", text: "aa" },
+        ],
+      },
+    });
+
+    // 2) Zoom > 100% + IME composing Space does NOT activate Space-pan
+    await fireEvent.click(screen.getByRole("button", { name: "放大画布" }));
+    const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+    await fireEvent.keyDown(canvas, { code: "Space", key: " ", isComposing: true });
+    expect(canvas.className).not.toContain("cursor-grab");
+
+    // 3) Scroll invalidates cachedCanvasBox
+    const rectSpy = vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 1000,
+      height: 1000,
+      right: 1000,
+      bottom: 1000,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const countBeforeScroll = rectSpy.mock.calls.length;
+    await fireEvent(document, new Event("scroll", { bubbles: false }));
+    await fireEvent.pointerMove(canvas, { clientX: 500, clientY: 500 });
+    expect(rectSpy.mock.calls.length).toBeGreaterThan(countBeforeScroll);
+
+    // 4) Unmounting while in fullscreen cleanly exits fullscreen
+    await fireEvent.click(screen.getByRole("button", { name: "全屏" }));
+    await waitFor(() => expect(setFullscreenSpy).toHaveBeenCalledWith(true));
+    unmount();
+    await waitFor(() => expect(setFullscreenSpy).toHaveBeenCalledWith(false));
   });
 });

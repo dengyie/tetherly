@@ -574,8 +574,10 @@ struct Shared {
     pub(crate) screen_frame_notify: Arc<tokio::sync::Notify>,
     /// Monotonic generation counter for `screen_last_frame` (never resets across sessions).
     pub(crate) screen_frame_gen: AtomicU64,
-    /// Latest H.264 Annex-B access unit received from the remote peer (for WebCodecs pass-through).
-    pub(crate) screen_last_h264: Mutex<Option<H264AccessUnit>>,
+    /// Queued H.264 Annex-B access units received from the remote peer (for WebCodecs pass-through).
+    pub(crate) screen_last_h264: Mutex<std::collections::VecDeque<(u64, H264AccessUnit)>>,
+    /// Set when the H.264 FIFO ring overflows or clears so the next packet flags discontinuity.
+    pub(crate) screen_h264_discontinuity: AtomicBool,
     /// Monotonic generation counter for `screen_last_h264`.
     pub(crate) screen_h264_gen: AtomicU64,
     /// Wakes `/api/v1/screen/frame/h264` waiters whenever an H.264 access unit lands.

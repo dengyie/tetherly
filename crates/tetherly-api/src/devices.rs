@@ -151,11 +151,11 @@ pub struct PeerProfilePatch {
     /// untouched (`Patch` distinguishes null from absent — a bare
     /// `Option<Option<T>>` collapses both to "untouched" because serde's
     /// outer `visit_none` fires before the inner type sees the null).
-    #[cfg_attr(test, ts(type = "string | null"))]
+    #[cfg_attr(test, ts(optional, type = "string | null"))]
     #[serde(default)]
     pub group: Patch<String>,
     /// Same three-state semantics as `group`.
-    #[cfg_attr(test, ts(type = "string | null"))]
+    #[cfg_attr(test, ts(optional, type = "string | null"))]
     #[serde(default)]
     pub notes: Patch<String>,
 }

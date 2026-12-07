@@ -3104,3 +3104,304 @@ async fn m6_19_session_target_evicts_3rd_peer_roaming_and_release_all_skips_park
     rd_host.shutdown();
     roam_peer.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_20_h264_webcodecs_passthrough_snapshot_guard_and_instant_rgba_fallback() {
+    let (da, _ga) = temp_dir("m6-20-host");
+    let (db, _gb) = temp_dir("m6-20-visitor");
+
+    let enc = Arc::new(tetherly_node::NegotiatedCodec::new(true, 2_000_000, true));
+    let src: Arc<dyn tetherly_core::ScreenSource> = Arc::new(tetherly_node::EncodedSource::new(
+        MemoryScreenSource::new(64, 48).expect("64x48 host source"),
+        enc.clone(),
+    ));
+    let mut host_cfg = cfg(da, "host", Some(src));
+    host_cfg.screen_codec_h264 = true;
+    let host = Node::start(host_cfg).unwrap();
+    host.set_screen_full_frame_codec_for_test(Some(enc));
+
+    // Give visitor a distinct 16x16 local screen to prove snapshot under pass-through never leaks it.
+    let mut visitor_cfg = cfg(
+        db,
+        "visitor",
+        Some(Arc::new(
+            MemoryScreenSource::new(16, 16).expect("16x16 local visitor source"),
+        )),
+    );
+    let sink_mem = tetherly_core::MemoryScreenSink::new();
+    visitor_cfg.screen_sink = Some(Arc::new(sink_mem.clone()));
+    let visitor = Node::start(visitor_cfg).unwrap();
+
+    host.spawn_listeners().await.unwrap();
+    visitor.spawn_listeners().await.unwrap();
+    let pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+    host.set_pin(pin);
+    visitor.set_pin(pin);
+    host.dial(visitor.control_addr()).await.unwrap();
+    wait_live(&host, Duration::from_secs(25)).await;
+    wait_live(&visitor, Duration::from_secs(25)).await;
+    wait_screen_port(
+        &visitor,
+        host.identity().device_id(),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let ui_port = tetherly_node::uihttp::bind_and_spawn(visitor.clone_handle(), 0)
+        .await
+        .unwrap();
+    let client_token = tetherly_node::apitoken::read_client(visitor.data_dir()).expect("token");
+    let host_id = host.identity().device_id().to_string();
+
+    let start_json = serde_json::json!({
+        "peer": host_id,
+        "preset": "auto",
+        "embedded_viewer": true
+    })
+    .to_string();
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/remote/session/start",
+        Some(&start_json),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    wait_session_controlling(&visitor, Duration::from_secs(10)).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.screen_state() != ScreenState::Streaming {
+        if std::time::Instant::now() > deadline {
+            panic!("host never entered Streaming");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Arm H.264 consumer first, then push 2 H.264 frames and read both cleanly via FIFO ring.
+    let (st_arm, _, _) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        "/api/v1/screen/frame/h264?after_seq=0&timeout_ms=60",
+        None,
+    )
+    .await;
+    assert!(matches!(st_arm, 200 | 204), "unexpected status {st_arm}");
+
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(host.screen_send_frame().await.unwrap());
+    let (st1, _, h264_1) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        "/api/v1/screen/frame/h264?after_seq=0&timeout_ms=1500",
+        None,
+    )
+    .await;
+    assert_eq!(st1, 200, "expected first H.264 unit");
+    assert!(h264_1.len() > 36);
+    let gen1 = u64::from_le_bytes(h264_1[0..8].try_into().unwrap());
+    let w1 = u32::from_le_bytes(h264_1[16..20].try_into().unwrap());
+    let h1 = u32::from_le_bytes(h264_1[20..24].try_into().unwrap());
+    let flags1 = u32::from_le_bytes(h264_1[24..28].try_into().unwrap());
+    assert_eq!((w1, h1), (64, 48));
+    assert_ne!(flags1 & 0b10, 0, "expected H.264 flag bit");
+
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(host.screen_send_frame().await.unwrap());
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(host.screen_send_frame().await.unwrap());
+    let (st2, _, h264_2) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        &format!("/api/v1/screen/frame/h264?after_seq={gen1}&timeout_ms=1500"),
+        None,
+    )
+    .await;
+    assert_eq!(st2, 200, "expected second H.264 FIFO unit");
+    let gen2 = u64::from_le_bytes(h264_2[0..8].try_into().unwrap());
+    assert!(gen2 > gen1, "gen2={gen2} must advance beyond gen1={gen1}");
+
+    // During pass-through, snapshot MUST NOT fall back to visitor's local 16x16 desktop.
+    let (snap_st, _, snap_body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        "/api/v1/screen/snapshot?format=png",
+        None,
+    )
+    .await;
+    assert_ne!(
+        snap_st,
+        200,
+        "snapshot under H.264 pass-through must not capture local desktop: {}",
+        String::from_utf8_lossy(&snap_body)
+    );
+    assert_eq!(sink_mem.count(), 0);
+
+    // Instant fallback to RGBA must clear H.264 consumer timer and deliver decoded frame < 1.5s.
+    let t_fallback = std::time::Instant::now();
+    let rgba_fut = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        "/api/v1/screen/frame?after_seq=0&timeout_ms=1500",
+        None,
+    );
+    let push_fut = async {
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(host.screen_send_frame().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(host.screen_send_frame().await.unwrap());
+    };
+    let ((st_rgba, _, rgba_body), ()) = tokio::join!(rgba_fut, push_fut);
+    assert_eq!(
+        st_rgba,
+        200,
+        "instant RGBA fallback must recover without 3s stall (elapsed {:?}): {}",
+        t_fallback.elapsed(),
+        String::from_utf8_lossy(&rgba_body)
+    );
+    assert!(t_fallback.elapsed() < Duration::from_secs(2));
+    assert!(rgba_body.len() >= 16);
+    let rw = u32::from_le_bytes(rgba_body[8..12].try_into().unwrap());
+    let rh = u32::from_le_bytes(rgba_body[12..16].try_into().unwrap());
+    assert_eq!((rw, rh), (64, 48));
+
+    let _ = visitor.remote_session_stop("m6_20 done").await;
+    wait_session_gone(&host, Duration::from_secs(5)).await;
+    host.shutdown();
+    visitor.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_21_displays_unicode_and_legacy_peer_compat() {
+    // 1. Wire compatibility check: new v0.6.0 frames never set FLAG_MUST_UNDERSTAND.
+    let disp_frame = tetherly_core::ScreenDisplaysFrame {
+        active_display_id: 0,
+        displays: vec![tetherly_core::ScreenDisplayInfo::new(
+            0, "Primary", 1920, 1080, 100, true, false,
+        )],
+    }
+    .to_frame()
+    .unwrap();
+    assert_eq!(
+        disp_frame.flags & tetherly_core::frame::FLAG_MUST_UNDERSTAND,
+        0,
+        "TYPE_SCREEN_DISPLAYS must omit FLAG_MUST_UNDERSTAND for v0.5.7 rolling compat"
+    );
+    let uni_frame = tetherly_core::InputEvent::unicode(1, '中' as u32)
+        .to_frame()
+        .unwrap();
+    assert_eq!(
+        uni_frame.flags & tetherly_core::frame::FLAG_MUST_UNDERSTAND,
+        0,
+        "TYPE_INPUT_UNICODE must omit FLAG_MUST_UNDERSTAND for v0.5.7 rolling compat"
+    );
+
+    // 2. End-to-end Unicode text over HTTP /api/v1/remote/session/input -> 45719 -> host InputSink.
+    let (host, visitor, _ga, _gb) = pair_view().await;
+    let host_id = host.identity().device_id().to_string();
+    let ui_port = tetherly_node::uihttp::bind_and_spawn(visitor.clone_handle(), 0)
+        .await
+        .unwrap();
+    let client_token = tetherly_node::apitoken::read_client(visitor.data_dir()).expect("token");
+
+    assert!(visitor
+        .local_caps_report()
+        .caps
+        .iter()
+        .any(|c| c == tetherly_core::INPUT_UNICODE_CAP));
+    assert!(visitor
+        .local_caps_report()
+        .caps
+        .iter()
+        .any(|c| c == tetherly_core::SCREEN_DISPLAYS_CAP));
+
+    let start_json = serde_json::json!({
+        "peer": host_id,
+        "preset": "balanced",
+        "embedded_viewer": true
+    })
+    .to_string();
+    let (st, _, _) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/remote/session/start",
+        Some(&start_json),
+    )
+    .await;
+    assert_eq!(st, 200);
+    wait_session_controlling(&visitor, Duration::from_secs(10)).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.screen_state() != ScreenState::Streaming {
+        if std::time::Instant::now() > deadline {
+            panic!("host never started streaming");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (disp_st, _, disp_body) = v1_raw_http(
+            ui_port,
+            &client_token,
+            "GET",
+            "/api/v1/screen/displays",
+            None,
+        )
+        .await;
+        assert_eq!(disp_st, 200);
+        let displays: tetherly_api::ScreenDisplays = serde_json::from_slice(&disp_body).unwrap();
+        if !displays.displays.is_empty() {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("visitor never received TYPE_SCREEN_DISPLAYS from host");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let text_req = serde_json::json!({
+        "events": [
+            { "kind": "text", "text": "你好\r\n世界" }
+        ]
+    })
+    .to_string();
+    let (in_st, _, in_body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/remote/session/input",
+        Some(&text_req),
+    )
+    .await;
+    assert_eq!(in_st, 200, "{}", String::from_utf8_lossy(&in_body));
+
+    let expected = vec![
+        '你' as u32,
+        '好' as u32,
+        '\n' as u32,
+        '世' as u32,
+        '界' as u32,
+    ];
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while host.input_sink_snapshot().unicode_chars != expected {
+        if std::time::Instant::now() > deadline {
+            panic!(
+                "host did not receive normalized Unicode sequence: {:?}",
+                host.input_sink_snapshot().unicode_chars
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let _ = visitor.remote_session_stop("m6_21 done").await;
+    wait_session_gone(&host, Duration::from_secs(5)).await;
+    host.shutdown();
+    visitor.shutdown();
+}

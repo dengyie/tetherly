@@ -3222,6 +3222,7 @@ pub fn screen_status_of(rep: crate::runtime::ScreenStatusReport) -> ScreenStatus
         fps_target: rep.fps_target,
         scale_pct: rep.scale_pct,
         profile: rep.profile,
+        codec: rep.codec,
         qp_min: rep.qp_min,
         qp_max: rep.qp_max,
         matrix_mode: rep.matrix_mode,

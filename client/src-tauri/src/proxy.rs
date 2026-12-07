@@ -118,8 +118,9 @@ pub async fn request_bytes_with_timeouts(
 }
 
 const MAX_IDLE_CONNS_PER_PORT: usize = 4;
-const IDLE_CONN_TTL: std::time::Duration = std::time::Duration::from_secs(10);
-const READ_BUF_LEN: usize = 262_144;
+const IDLE_CONN_TTL: std::time::Duration = std::time::Duration::from_secs(8);
+const MAX_RESP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RESP_BYTES: usize = 64 * 1024 * 1024;
 
 struct PooledConn {
     port: u16,
@@ -138,8 +139,19 @@ fn take_pooled_conn(port: u16) -> Option<TcpStream> {
     let now = std::time::Instant::now();
     let mut guard = conn_pool().lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|c| now.duration_since(c.returned_at) < IDLE_CONN_TTL);
-    let idx = guard.iter().rposition(|c| c.port == port)?;
-    Some(guard.remove(idx).stream)
+    while let Some(idx) = guard.iter().rposition(|c| c.port == port) {
+        let stream = guard.remove(idx).stream;
+        match stream.try_read(&mut [0u8; 1]) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(stream),
+            _ => continue,
+        }
+    }
+    None
+}
+
+fn purge_pooled_conns(port: u16) {
+    let mut guard = conn_pool().lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|c| c.port != port);
 }
 
 fn return_pooled_conn(port: u16, stream: TcpStream) {
@@ -197,13 +209,20 @@ async fn raw_request_with_timeouts(
 ) -> Result<(u16, Vec<u8>), ProxyError> {
     // Defense in depth: the WebView may only reach the versioned API on the
     // loopback UI port, never arbitrary paths (§5.1 capabilities minimalism).
+    if path.is_empty() || path.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#') {
+        return Err(ProxyError::BadResponse("invalid path"));
+    }
     if !path.starts_with("/api/v1/") && path != "/api/v1" {
         return Err(ProxyError::BadResponse("path outside /api/v1 rejected"));
+    }
+    if token.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(ProxyError::BadResponse("invalid token"));
     }
     let method = method.to_ascii_uppercase();
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
         return Err(ProxyError::BadResponse("method not allowed"));
     }
+    let is_get = method == "GET";
 
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\n\
@@ -234,8 +253,11 @@ async fn raw_request_with_timeouts(
         match first {
             Ok(outcome) if outcome.headers_complete => Ok((outcome.raw, stream, outcome.can_reuse)),
             Ok(outcome) => {
-                // EOF before completing response headers: retry once only if the stream was pooled.
                 if from_pool {
+                    purge_pooled_conns(port);
+                }
+                // EOF before completing response headers: retry once only for idempotent GET on a pooled stream.
+                if from_pool && is_get {
                     let mut fresh = dial_conn(port, connect_timeout).await?;
                     match send_and_read(&mut fresh, head.as_bytes(), body_bytes).await {
                         Ok(o) => Ok((o.raw, fresh, o.can_reuse)),
@@ -245,16 +267,20 @@ async fn raw_request_with_timeouts(
                     Ok((outcome.raw, stream, false))
                 }
             }
-            Err((e, headers_complete))
-                if from_pool && !headers_complete && is_stale_conn_error(&e) =>
-            {
-                let mut fresh = dial_conn(port, connect_timeout).await?;
-                match send_and_read(&mut fresh, head.as_bytes(), body_bytes).await {
-                    Ok(o) => Ok((o.raw, fresh, o.can_reuse)),
-                    Err((e, _)) => Err(ProxyError::Io(e)),
+            Err((e, headers_complete)) => {
+                if from_pool {
+                    purge_pooled_conns(port);
+                }
+                if from_pool && !headers_complete && is_get && is_stale_conn_error(&e) {
+                    let mut fresh = dial_conn(port, connect_timeout).await?;
+                    match send_and_read(&mut fresh, head.as_bytes(), body_bytes).await {
+                        Ok(o) => Ok((o.raw, fresh, o.can_reuse)),
+                        Err((e, _)) => Err(ProxyError::Io(e)),
+                    }
+                } else {
+                    Err(ProxyError::Io(e))
                 }
             }
-            Err((e, _)) => Err(ProxyError::Io(e)),
         }
     })
     .await
@@ -265,11 +291,14 @@ async fn raw_request_with_timeouts(
         ))
     })??;
 
-    if can_reuse {
+    let (status, body) = parse_raw_reply_owned(raw)?;
+    if status == 401 {
+        purge_pooled_conns(port);
+    } else if can_reuse {
         return_pooled_conn(port, stream);
     }
 
-    parse_raw_reply_owned(raw)
+    Ok((status, body))
 }
 
 struct HttpReadOutcome {
@@ -308,7 +337,6 @@ async fn read_http_response(
     stream: &mut TcpStream,
 ) -> Result<HttpReadOutcome, (std::io::Error, bool)> {
     let mut raw = Vec::with_capacity(16 * 1024);
-    let mut buf = vec![0u8; READ_BUF_LEN];
     let mut expected_total: Option<usize> = None;
     let mut headers_sep: Option<usize> = None;
     let mut server_keep_alive = false;
@@ -319,7 +347,24 @@ async fn read_http_response(
                 break;
             }
         }
-        let n = match stream.read(&mut buf).await {
+        if raw.len() >= MAX_RESP_BYTES {
+            return Err((
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "response exceeded 64 MiB limit",
+                ),
+                headers_sep.is_some(),
+            ));
+        }
+        if raw.capacity() == raw.len() {
+            let grow = match expected_total {
+                Some(total) => total.saturating_sub(raw.len()).min(262_144),
+                None => 16 * 1024,
+            }
+            .clamp(1, MAX_RESP_BYTES - raw.len());
+            raw.reserve(grow);
+        }
+        let n = match stream.read_buf(&mut raw).await {
             Ok(n) => n,
             Err(e) => return Err((e, headers_sep.is_some())),
         };
@@ -327,9 +372,17 @@ async fn read_http_response(
             saw_eof = true;
             break;
         }
-        raw.extend_from_slice(&buf[..n]);
         if headers_sep.is_none() {
             if let Some(sep) = find_header_end(&raw) {
+                if sep > MAX_RESP_HEADER_BYTES {
+                    return Err((
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "response headers exceeded 64 KiB limit",
+                        ),
+                        false,
+                    ));
+                }
                 headers_sep = Some(sep);
                 let head = String::from_utf8_lossy(&raw[..sep]);
                 let mut lines = head.split("\r\n");
@@ -343,16 +396,40 @@ async fn read_http_response(
                         .then(|| v.trim().parse::<usize>().ok())?
                 });
                 if let Some(len) = cl {
-                    expected_total = Some(sep + 4 + len);
-                    let extra = (sep + 4 + len)
-                        .saturating_sub(raw.len())
-                        .min(32 * 1024 * 1024);
+                    let Some(total) = sep.checked_add(4).and_then(|v| v.checked_add(len)) else {
+                        return Err((
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "response content-length overflow",
+                            ),
+                            true,
+                        ));
+                    };
+                    if total > MAX_RESP_BYTES {
+                        return Err((
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "response exceeded 64 MiB limit",
+                            ),
+                            true,
+                        ));
+                    }
+                    expected_total = Some(total);
+                    let extra = total.saturating_sub(raw.len()).min(32 * 1024 * 1024);
                     if extra > 0 {
                         raw.reserve(extra);
                     }
                 } else if is_204 {
                     expected_total = Some(sep + 4);
                 }
+            } else if raw.len() > MAX_RESP_HEADER_BYTES {
+                return Err((
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "response headers exceeded 64 KiB limit",
+                    ),
+                    false,
+                ));
             }
         }
     }
@@ -743,5 +820,134 @@ mod tests {
         assert_eq!(r2.status, 200);
         assert_eq!(r2.body["attempt"], 2);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_injected_path_or_token_bytes_and_enforces_idle_ttl() {
+        assert_eq!(IDLE_CONN_TTL, std::time::Duration::from_secs(8));
+        for bad_path in [
+            "",
+            "/api/v1/health HTTP/1.1",
+            "/api/v1/health\r\nX: 1",
+            "/api/v1/health#frag",
+            "/api/v1/health\x7f",
+        ] {
+            let err = request(1, "tok", "GET", bad_path, None).await;
+            assert!(
+                matches!(err, Err(ProxyError::BadResponse(_))),
+                "{bad_path:?}: {err:?}"
+            );
+        }
+        for bad_tok in ["a\rb", "a\nb", "a\0b"] {
+            let err = request(1, bad_tok, "GET", "/api/v1/health", None).await;
+            assert!(
+                matches!(err, Err(ProxyError::BadResponse("invalid token"))),
+                "{bad_tok:?}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_does_not_retry_on_stale_pooled_socket_and_401_purges_pool() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_count_srv = accept_count.clone();
+        let server = tokio::spawn(async move {
+            // 1. Keep-alive GET succeeds, then server drops socket immediately after responding.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accept_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).await.unwrap();
+            let b1 = br#"{"ok":true}"#;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                b1.len()
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            s1.write_all(b1).await.unwrap();
+            s1.flush().await.unwrap();
+            // Wait until second request hits s1 before dropping? Actually close s1 after
+            // reading the POST request so try_read doesn't discard before write, testing post-write no-retry!
+            let _ = s1.read(&mut buf).await;
+            drop(s1);
+
+            // 2. If client wrongly retried POST, accept_count would reach 2. Wait briefly.
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        });
+
+        let ok = request(port, "tok", "GET", "/api/v1/health", None)
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+
+        let err = request(
+            port,
+            "tok",
+            "POST",
+            "/api/v1/settings",
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert!(err.is_err(), "POST must not silently retry on stale socket");
+        server.await.unwrap();
+        assert_eq!(accept_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 401 purges pooled connections for that port.
+        let listener2 = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = tokio::spawn(async move {
+            let (mut s, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await.unwrap();
+            let b = br#"{"error":"unauthorized"}"#;
+            let r = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                b.len()
+            );
+            s.write_all(r.as_bytes()).await.unwrap();
+            s.write_all(b).await.unwrap();
+        });
+        let r401 = request(port2, "tok", "GET", "/api/v1/system", None)
+            .await
+            .unwrap();
+        assert_eq!(r401.status, 401);
+        server2.await.unwrap();
+        assert!(take_pooled_conn(port2).is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_response_headers_and_overflow_content_length_fail() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).await.unwrap();
+            let huge =
+                "X-Pad: ".to_string() + &"a".repeat(MAX_RESP_HEADER_BYTES + 128) + "\r\n\r\n";
+            let _ = s1.write_all(b"HTTP/1.1 200 OK\r\n").await;
+            let _ = s1.write_all(huge.as_bytes()).await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await.unwrap();
+            let _ = s2
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let err1 = request(port, "tok", "GET", "/api/v1/health", None).await;
+        assert!(matches!(err1, Err(ProxyError::Io(_))), "{err1:?}");
+
+        let err2 = request(port, "tok", "GET", "/api/v1/health", None).await;
+        assert!(matches!(err2, Err(ProxyError::Io(_))), "{err2:?}");
     }
 }

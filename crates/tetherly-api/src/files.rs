@@ -603,7 +603,7 @@ pub struct AutoAcceptPolicyPatch {
     #[cfg_attr(test, ts(optional))]
     pub allowed_types: Option<Vec<String>>,
     /// JSON number sets the cap; JSON `null` lifts it; absent leaves it.
-    #[cfg_attr(test, ts(type = "number | null"))]
+    #[cfg_attr(test, ts(optional, type = "number | null"))]
     #[serde(default)]
     pub max_file_size: Patch<u64>,
 }

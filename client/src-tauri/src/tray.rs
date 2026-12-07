@@ -134,7 +134,7 @@ impl TrayFold {
                     return true;
                 } else if let Ok(d) = <DeviceSlice as Deserialize>::deserialize(src) {
                     self.device_online
-                        .insert(d.id.clone(), d.online && d.trusted);
+                        .insert(d.id.clone(), d.online && d.trusted && !d.blocked);
                     self.device_names
                         .insert(d.id, preferred_device_name(&d.name, d.alias.as_deref()));
                     return true;
@@ -914,5 +914,19 @@ mod tests {
             &json!({"seat": "remote", "peer": "d2", "role": "controller", "cursor_here": false}),
         );
         assert_eq!(f.peer_display(), Some("Laptop-X"));
+    }
+
+    #[test]
+    fn device_updated_slice_fallback_respects_blocked() {
+        let mut f = TrayFold::default();
+        f.apply(
+            "device.updated",
+            &json!({"id": "d1", "name": "Peer1", "online": true, "trusted": true, "blocked": false}),
+        );
+        f.apply(
+            "device.updated",
+            &json!({"id": "d2", "name": "BlockedPeer", "online": true, "trusted": true, "blocked": true}),
+        );
+        assert_eq!(f.online_peers(), 1);
     }
 }

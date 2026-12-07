@@ -1,266 +1,25 @@
 <script module lang="ts">
-  import type { RemoteInputItem } from "../lib/api/gen/api";
-  import type { DecodedBinaryFrame } from "../lib/remote/keymap";
-  import { parseH264Packet, type ParsedH264Packet, WebCodecsH264Player } from "../lib/remote/webcodecs";
-  import { ApiError } from "../lib/transport/transport";
-
-  export const STREAM_STALL_MS = 6000;
-  const IDLE_BACKOFF_MS = [50, 150, 500];
-  const H264_PROBE_BACKOFF_MS = [10, 25];
-  const ERROR_BACKOFF_MS = [150, 300, 600, 1500];
-
-  /**
-   * Append remote input events to the outbound queue. On `release_all`, strip
-   * any pending `move` or down events first so stuck keys/buttons cannot trail
-   * behind the reset. On queue overflow (> maxQueue), evict oldest `move`
-   * events only and never drop `key`, `button`, `text`, or `release_all`.
-   */
-  export function enqueueRemoteInput(
-    queue: RemoteInputItem[],
-    incoming: RemoteInputItem[],
-    maxQueue = 64,
-  ): void {
-    if (incoming.some((e) => e.kind === "release_all")) {
-      for (let i = queue.length - 1; i >= 0; i -= 1) {
-        const ev = queue[i];
-        if (ev.kind === "move" || ((ev.kind === "key" || ev.kind === "button") && ev.down)) {
-          queue.splice(i, 1);
-        }
-      }
-    }
-    queue.push(...incoming);
-    if (queue.length > maxQueue) {
-      let excess = queue.length - maxQueue;
-      for (let i = 0; i < queue.length && excess > 0; ) {
-        if (queue[i].kind === "move") {
-          queue.splice(i, 1);
-          excess -= 1;
-        } else {
-          i += 1;
-        }
-      }
-    }
-  }
-
-  export type RemoteErrorBanner = {
-    title: string;
-    detail: string;
-    peerId: string;
-  };
-
-  /**
-   * Decide whether a user-facing diagnostic error banner with a Reconnect
-   * action should be shown over/above the remote desktop stage.
-   */
-  export function deriveRemoteErrorBanner(params: {
-    active: boolean;
-    busy: boolean;
-    streamError?: string | null;
-    stalled: boolean;
-    unexpectedDisconnect: boolean;
-    peerId: string;
-  }): RemoteErrorBanner | null {
-    if (params.busy) return null;
-    const trimmed = params.streamError?.trim() ?? "";
-    if (trimmed) {
-      return {
-        title: params.active ? "远程画面流异常" : "远程桌面会话已中断",
-        detail: trimmed,
-        peerId: params.peerId,
-      };
-    }
-    if (params.active && params.stalled) {
-      return {
-        title: "暂未收到远端画面",
-        detail: "已连接会话但长时间未收到视频帧，可尝试重新连接。",
-        peerId: params.peerId,
-      };
-    }
-    if (!params.active && params.unexpectedDisconnect) {
-      return {
-        title: "远程桌面连接意外断开",
-        detail: "与远端主机的画面会话已结束，可点击重新连接恢复。",
-        peerId: params.peerId,
-      };
-    }
-    return null;
-  }
-
-  function isAbortError(err: unknown): boolean {
-    return (
-      (err instanceof DOMException || (typeof err === "object" && err !== null && "name" in err)) &&
-      (err as { name?: string }).name === "AbortError"
-    );
-  }
-
-  /**
-   * Drive the binary RGBA8 frame pump loop. Always paints the decoded frame BEFORE
-   * advancing `cursorSeq` or reporting updated `seq` / FPS counters.
-   */
-  export async function runScreenFramePump(opts: {
-    initialSeq: number;
-    fetchFrame: (afterSeq: number, timeoutMs: number, signal?: AbortSignal) => Promise<Uint8Array | null>;
-    parseFrame: (bytes: Uint8Array) => DecodedBinaryFrame | null;
-    paintFrame: (decoded: DecodedBinaryFrame) => boolean;
-    onPainted: (decoded: DecodedBinaryFrame, fps: number | null) => void;
-    onError?: (err: unknown) => void;
-    isCancelled: () => boolean;
-    signal: AbortSignal;
-    now?: () => number;
-    sleep?: (ms: number) => Promise<void>;
-  }): Promise<void> {
-    const now = opts.now ?? (() => performance.now());
-    const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-    let cursorSeq = opts.initialSeq;
-    let windowCount = 0;
-    let windowStart = now();
-    let spinStreak = 0;
-    let errStreak = 0;
-
-    while (!opts.isCancelled() && !opts.signal.aborted) {
-      try {
-        const fetchStart = now();
-        const pkt = await opts.fetchFrame(cursorSeq, 250, opts.signal);
-        if (opts.isCancelled() || opts.signal.aborted) break;
-        if (!pkt) {
-          if (now() - fetchStart < 10) {
-            await sleep(IDLE_BACKOFF_MS[Math.min(spinStreak, IDLE_BACKOFF_MS.length - 1)]);
-            spinStreak += 1;
-          } else {
-            spinStreak = 0;
-          }
-          continue;
-        }
-        const decoded = opts.parseFrame(pkt);
-        if (!decoded) {
-          await sleep(IDLE_BACKOFF_MS[Math.min(spinStreak, IDLE_BACKOFF_MS.length - 1)]);
-          spinStreak += 1;
-          continue;
-        }
-
-        // Paint before updating reactive seq/FPS counters so UI never claims
-        // a frame is displayed before putImageData actually ran.
-        if (!opts.paintFrame(decoded)) {
-          await sleep(16);
-          continue;
-        }
-
-        spinStreak = 0;
-        errStreak = 0;
-        cursorSeq = decoded.seq;
-        windowCount += 1;
-        const t = now();
-        let fps: number | null = null;
-        if (t - windowStart >= 1000) {
-          fps = Math.round((windowCount * 1000) / (t - windowStart));
-          windowCount = 0;
-          windowStart = t;
-        }
-        opts.onPainted(decoded, fps);
-      } catch (err) {
-        if (opts.isCancelled() || opts.signal.aborted || isAbortError(err)) break;
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          opts.onError?.(err);
-          break;
-        }
-        const delay = ERROR_BACKOFF_MS[Math.min(errStreak, ERROR_BACKOFF_MS.length - 1)];
-        errStreak += 1;
-        await sleep(delay);
-      }
-    }
-  }
-
-  /**
-   * Drive the H.264 Annex-B WebCodecs pass-through pump loop. Falls back cleanly
-   * to RGBA polling if the transport has no H.264 endpoint, delivers non-H.264
-   * frames, or the WebCodecs decoder reports an error.
-   */
-  export async function runH264FramePump(opts: {
-    initialGen: number;
-    fetchH264Frame: (afterSeq: number, timeoutMs: number, signal?: AbortSignal) => Promise<ArrayBuffer | null>;
-    player: WebCodecsH264Player;
-    onPacketSubmitted?: (pkt: ParsedH264Packet) => void;
-    onFallback?: (reason: string) => void;
-    onError?: (err: unknown) => void;
-    isCancelled: () => boolean;
-    signal: AbortSignal;
-    now?: () => number;
-    sleep?: (ms: number) => Promise<void>;
-    maxFastNullStreak?: number;
-  }): Promise<void> {
-    const now = opts.now ?? (() => performance.now());
-    const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-    const maxFastNullStreak = opts.maxFastNullStreak ?? 3;
-    let cursorGen = opts.initialGen;
-    let spinStreak = 0;
-    let fastNullStreak = 0;
-    let errStreak = 0;
-
-    while (!opts.isCancelled() && !opts.signal.aborted) {
-      try {
-        const fetchStart = now();
-        const buf = await opts.fetchH264Frame(cursorGen, 250, opts.signal);
-        if (opts.isCancelled() || opts.signal.aborted) break;
-        if (!buf) {
-          if (now() - fetchStart < 10) {
-            fastNullStreak += 1;
-            if (cursorGen === 0 && fastNullStreak >= maxFastNullStreak) {
-              opts.onFallback?.("h264_unavailable");
-              break;
-            }
-            await sleep(H264_PROBE_BACKOFF_MS[Math.min(spinStreak, H264_PROBE_BACKOFF_MS.length - 1)]);
-            spinStreak += 1;
-          } else {
-            spinStreak = 0;
-            fastNullStreak = 0;
-          }
-          continue;
-        }
-        fastNullStreak = 0;
-        const pkt = parseH264Packet(buf);
-        if (!pkt) {
-          await sleep(IDLE_BACKOFF_MS[Math.min(spinStreak, IDLE_BACKOFF_MS.length - 1)]);
-          spinStreak += 1;
-          continue;
-        }
-        if (!pkt.isH264) {
-          opts.onFallback?.("non_h264_packet");
-          break;
-        }
-        spinStreak = 0;
-        errStreak = 0;
-        cursorGen = pkt.gen;
-        opts.player.submitPacket(pkt);
-        opts.onPacketSubmitted?.(pkt);
-      } catch (err) {
-        if (opts.isCancelled() || opts.signal.aborted || isAbortError(err)) break;
-        if (err instanceof ApiError) {
-          if (err.status === 401 || err.status === 403) {
-            opts.onError?.(err);
-            break;
-          }
-          if (err.status === 404 || err.status === 501) {
-            opts.onFallback?.("h264_unsupported");
-            break;
-          }
-        }
-        const delay = ERROR_BACKOFF_MS[Math.min(errStreak, ERROR_BACKOFF_MS.length - 1)];
-        errStreak += 1;
-        await sleep(delay);
-      }
-    }
-  }
+  export { enqueueRemoteInput } from "../lib/remote/inputQueue";
+  export {
+    deriveRemoteErrorBanner,
+    runH264FramePump,
+    runScreenFramePump,
+    STREAM_STALL_MS,
+    type RemoteErrorBanner,
+  } from "../lib/remote/pump";
 </script>
 
 <script lang="ts">
   import { untrack } from "svelte";
   import type {
     Device,
+    RemoteInputItem,
     RemoteSessionStatus,
     ScreenDisplayInfoDto,
     ScreenStatus,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { RemoteInputQueue } from "../lib/remote/inputQueue";
   import {
     computeContainRect,
     domCodeToWinVk,
@@ -272,7 +31,15 @@
     type RemoteShortcut,
     WheelAccumulator,
   } from "../lib/remote/keymap";
+  import {
+    deriveRemoteErrorBanner,
+    runH264FramePump,
+    runScreenFramePump,
+    STREAM_STALL_MS,
+  } from "../lib/remote/pump";
+  import { WebCodecsH264Player } from "../lib/remote/webcodecs";
   import { listenFileDrops } from "../lib/shelf";
+  import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
   import { isTauri, type TauriBridge } from "../lib/transport/tauri";
   import type { Transport } from "../lib/transport/transport";
   import AlertBanner from "../lib/ui/AlertBanner.svelte";
@@ -291,12 +58,14 @@
     transport = undefined,
     initialPeer = null,
     onPeerConsumed,
+    onActiveChange,
   }: {
     devices: Device[];
     api: Api;
     transport?: Transport;
     initialPeer?: string | null;
     onPeerConsumed?: () => void;
+    onActiveChange?: (active: boolean) => void;
   } = $props();
 
   const PRESETS: SegmentedOption[] = [
@@ -310,7 +79,7 @@
 
   const KEYMAP_OPTIONS = [
     { value: "auto", label: "自动" },
-    { value: "none", label: "原样" },
+    { value: "identity", label: "原样" },
     { value: "mac_to_windows", label: "Mac→Win" },
     { value: "windows_to_mac", label: "Win→Mac" },
   ];
@@ -362,18 +131,24 @@
   let lastErrorPeer = $state("");
 
   // Popover / UI state
-  let tuneOpen = $state(false);
+  type ActivePopover = "tune" | "shortcuts" | "text" | "telemetry" | null;
+  let activePopover = $state<ActivePopover>(null);
   let tuneFps = $state(24);
   let tuneScale = $state(75);
   let tuneBitrateKbps = $state(1500);
   let tuneProfile = $state("motion");
-  let shortcutsOpen = $state(false);
-  let textInputOpen = $state(false);
   let textDraft = $state("");
-  let telemetryOpen = $state(false);
+  let sendingTextDraft = $state(false);
   let dragOver = $state(false);
   let htmlDragDepth = 0;
   let sendingDropFiles = $state(false);
+  let handledInitialPeer = false;
+  let displayRefreshInFlight = false;
+  let firstFrameDisplaysChecked = false;
+  let suppressEscapeKeyup = false;
+  let isImeComposing = false;
+  let imeCommitSuppressUntil = 0;
+  const IME_COMMIT_SUPPRESS_CODES = new Set<string>(["Space", "Enter", "NumpadEnter"]);
 
   let shellEl = $state<HTMLDivElement | null>(null);
   let stageEl = $state<HTMLDivElement | null>(null);
@@ -397,16 +172,12 @@
 
   const wheelAcc = new WheelAccumulator(40, 10);
 
-  // Pointer coalescing (~60Hz max) so mouse tracking never floods loopback POSTs.
-  const INPUT_RETRY_DELAYS_MS = [50, 100, 200];
-  let pendingMove: { x: number; y: number } | null = null;
-  let moveRafId: number | null = null;
-  let inputInFlight = false;
-  let inputRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  let inputRetryCount = 0;
-  let queuedEvents: RemoteInputItem[] = [];
-
   const active = $derived(Boolean(status?.active));
+  const inputQueue = new RemoteInputQueue({
+    send: (events) => api.sendRemoteInput({ events }),
+    isActive: () => active,
+    canSendMove: () => !viewOnly,
+  });
   const activePeerId = $derived(status?.active ? status.peer_id || selectedPeer : "");
   const activeSessionId = $derived(status?.active ? status.session_id ?? "" : "");
   const hasFirstFrame = $derived(frameSeq > 0);
@@ -453,13 +224,56 @@
     return match ? match.alias || match.name : pid || "远端主机";
   });
 
-  // Auto-select initialPeer passed from Devices page, or fall back to first online trusted peer.
+  // Notify parent whenever active session state changes.
+  $effect(() => {
+    onActiveChange?.(active);
+    if (!active && (activePopover === "shortcuts" || activePopover === "text" || activePopover === "telemetry")) {
+      activePopover = null;
+    }
+  });
+
+  // Clear Space-pan hold state immediately whenever pan zoom is disabled.
+  $effect(() => {
+    if (!canPanZoomed) {
+      spaceHeld = false;
+      panState = null;
+    }
+  });
+
+  // Dismiss any open popover on outside click or Escape key.
+  $effect(() => {
+    if (typeof document === "undefined" || activePopover === null) return;
+    const onDocPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest?.('[data-popover-root="1"]')) {
+        activePopover = null;
+      }
+    };
+    const onDocKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        activePopover = null;
+      }
+    };
+    document.addEventListener("pointerdown", onDocPointerDown, true);
+    document.addEventListener("keydown", onDocKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDocPointerDown, true);
+      document.removeEventListener("keydown", onDocKeyDown, true);
+    };
+  });
+
+  // Auto-select initialPeer passed from Devices page (attaching if already active),
+  // or fall back to first online trusted peer.
   $effect(() => {
     if (initialPeer) {
-      selectedPeer = initialPeer;
+      const peer = initialPeer;
+      handledInitialPeer = true;
+      selectedPeer = peer;
       onPeerConsumed?.();
       if (!untrack(() => active) && !untrack(() => busy)) {
-        void startSession(initialPeer);
+        void initWithPeer(peer);
       }
       return;
     }
@@ -470,19 +284,14 @@
 
   // Sync existing active session on page mount.
   $effect(() => {
-    if (untrack(() => initialPeer) || untrack(() => busy)) return;
+    if (handledInitialPeer || untrack(() => initialPeer) || untrack(() => busy)) return;
     let alive = true;
     const epoch = sessionEpoch;
     void api
       .remoteSession()
       .then((s) => {
         if (!alive || epoch !== sessionEpoch) return;
-        status = s;
-        if (s.active && s.peer_id) {
-          selectedPeer = s.peer_id;
-        }
-        if (s.preset) preset = s.preset;
-        if (s.keymap) keymap = s.keymap;
+        attachToSession(s, false);
       })
       .catch(() => {});
     return () => {
@@ -490,7 +299,8 @@
     };
   });
 
-  // Fetch displays list whenever an active session is established or switches.
+  // Fetch displays list whenever an active session is established or switches,
+  // with bounded retries while displays remain empty (async TYPE_SCREEN_DISPLAYS arrival).
   $effect(() => {
     const isActive = active;
     const peerId = activePeerId;
@@ -499,12 +309,35 @@
     if (!isActive || !peerId) {
       displays = [];
       activeDisplayId = 0;
+      firstFrameDisplaysChecked = false;
       return;
     }
     let alive = true;
-    void refreshDisplays(() => !alive);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const retryDelays = [600, 1200, 2000, 3000];
+    let retryIdx = 0;
+
+    const pollOnce = async () => {
+      await refreshDisplays(() => !alive);
+      if (!alive) return;
+      if (untrack(() => displays.length) === 0 && retryIdx < retryDelays.length) {
+        const delay = retryDelays[retryIdx];
+        retryIdx += 1;
+        timer = setTimeout(() => {
+          timer = null;
+          if (alive && untrack(() => displays.length) === 0) {
+            void pollOnce();
+          }
+        }, delay);
+      }
+    };
+    void pollOnce();
     return () => {
       alive = false;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
     };
   });
 
@@ -563,7 +396,7 @@
 
   // Poll detailed telemetry while telemetry HUD popover is open.
   $effect(() => {
-    if (!active || !telemetryOpen) return;
+    if (!active || activePopover !== "telemetry") return;
     let alive = true;
     const loadStats = () => {
       void api
@@ -627,13 +460,21 @@
 
     const ctrl = new AbortController();
     let cancelled = false;
-    const initialSeq = untrack(() => frameSeq);
 
     if (useH264 && canvasEl) {
       decoderMode = "HW/WebCodecs";
       let latestSeq = 0;
       let wcCount = 0;
       let wcWindowStart = performance.now();
+      let lastKeyframeReqAt = -Infinity;
+
+      const triggerDebouncedKeyframe = () => {
+        if (cancelled || !active) return;
+        const t = performance.now();
+        if (t - lastKeyframeReqAt < 500) return;
+        lastKeyframeReqAt = t;
+        void api.screenKeyframe().catch(() => {});
+      };
 
       const player = new WebCodecsH264Player({
         canvas: canvasEl,
@@ -644,6 +485,7 @@
           frameHeight = info.height;
           streamStalled = false;
           decoderMode = "HW/WebCodecs";
+          handleFirstFrameArrival();
           wcCount += 1;
           const t = performance.now();
           if (t - wcWindowStart >= 1000) {
@@ -657,6 +499,7 @@
           webcodecsFallback = true;
           decoderMode = "RGBA";
         },
+        onNeedKeyframe: triggerDebouncedKeyframe,
       });
       activeWcPlayer = player;
 
@@ -667,6 +510,7 @@
         onPacketSubmitted: (pkt) => {
           latestSeq = pkt.seq || pkt.gen;
         },
+        onNeedKeyframe: triggerDebouncedKeyframe,
         onFallback: () => {
           if (cancelled) return;
           webcodecsFallback = true;
@@ -694,7 +538,7 @@
 
     decoderMode = "RGBA";
     void runScreenFramePump({
-      initialSeq,
+      initialSeq: 0,
       fetchFrame: (afterSeq, timeoutMs, signal) => api.fetchScreenFrame(afterSeq, timeoutMs, signal),
       parseFrame: parseBinaryFrame,
       paintFrame: (decoded) => paintFrame(decoded.width, decoded.height, decoded.rgba),
@@ -703,6 +547,7 @@
         frameWidth = decoded.width;
         frameHeight = decoded.height;
         streamStalled = false;
+        handleFirstFrameArrival();
         if (fps !== null) {
           measuredFps = fps;
         }
@@ -725,7 +570,7 @@
     };
   });
 
-  // Cache canvas bounding rect with ResizeObserver to avoid pointermove layout reflows.
+  // Cache canvas bounding rect with ResizeObserver & scroll invalidation to avoid pointermove layout reflows.
   $effect(() => {
     const el = canvasEl;
     void fitToContainer;
@@ -733,6 +578,8 @@
     void frameHeight;
     void zoomPct;
     void isFullscreen;
+    void displays.length;
+    void errorBanner;
     cachedCanvasBox = null;
     if (!el) return;
     const refreshBox = () => {
@@ -743,13 +590,18 @@
         cachedCanvasBox = null;
       }
     };
+    const invalidateBox = () => {
+      cachedCanvasBox = null;
+    };
     refreshBox();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(refreshBox) : null;
     ro?.observe(el);
     window.addEventListener("resize", refreshBox);
+    document.addEventListener("scroll", invalidateBox, { capture: true, passive: true });
     return () => {
       ro?.disconnect();
       window.removeEventListener("resize", refreshBox);
+      document.removeEventListener("scroll", invalidateBox, { capture: true });
       cachedCanvasBox = null;
     };
   });
@@ -779,11 +631,30 @@
     return () => clearFsHudTimer();
   });
 
-  // Track browser / Tauri fullscreen changes cleanly + release stuck keys on hide/blur.
+  // Exit fullscreen cleanly if component unmounts while in fullscreen.
+  $effect(() => {
+    return () => {
+      if (untrack(() => isFullscreen)) {
+        void exitFullscreen();
+      }
+    };
+  });
+
+  // Track browser / Tauri fullscreen changes cleanly + capture Shift+Escape + release stuck keys on hide/blur.
   $effect(() => {
     if (typeof document === "undefined") return;
     const onFs = () => {
-      isFullscreen = Boolean(document.fullscreenElement);
+      const fsActive = Boolean(document.fullscreenElement);
+      if (!fsActive && isFullscreen) {
+        isFullscreen = false;
+        clearFsHudTimer();
+        void setNativeFullscreen(false).catch(() => {});
+        if (active && !viewOnly) {
+          sendImmediate([{ kind: "release_all" }]);
+        }
+      } else if (fsActive) {
+        isFullscreen = true;
+      }
     };
     const onVis = () => {
       pageHidden = document.hidden;
@@ -799,26 +670,58 @@
         sendImmediate([{ kind: "release_all" }]);
       }
     };
+    const onWindowKeyDownCapture = (e: KeyboardEvent) => {
+      if (isFullscreen && e.shiftKey && e.code === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        suppressEscapeKeyup = true;
+        void exitFullscreen();
+      }
+    };
+    const onWindowKeyUpCapture = (e: KeyboardEvent) => {
+      if (suppressEscapeKeyup && e.code === "Escape") {
+        suppressEscapeKeyup = false;
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
     document.addEventListener("fullscreenchange", onFs);
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("keydown", onWindowKeyDownCapture, true);
+    window.addEventListener("keyup", onWindowKeyUpCapture, true);
     return () => {
       document.removeEventListener("fullscreenchange", onFs);
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("keydown", onWindowKeyDownCapture, true);
+      window.removeEventListener("keyup", onWindowKeyUpCapture, true);
     };
   });
 
   async function refreshDisplays(isStale?: () => boolean) {
+    if (displayRefreshInFlight) return;
+    displayRefreshInFlight = true;
+    const epoch = sessionEpoch;
     try {
       const res = await api.screenDisplays();
-      if (isStale?.()) return;
+      if (isStale?.() || epoch !== sessionEpoch) return;
       displays = Array.isArray(res.displays) ? res.displays : [];
       activeDisplayId = res.active_display_id ?? 0;
     } catch {
-      if (!isStale?.()) {
+      if (!isStale?.() && epoch === sessionEpoch && displays.length === 0) {
         displays = [];
       }
+    } finally {
+      displayRefreshInFlight = false;
+    }
+  }
+
+  function handleFirstFrameArrival() {
+    if (firstFrameDisplaysChecked) return;
+    firstFrameDisplaysChecked = true;
+    if (displays.length === 0 && active) {
+      void refreshDisplays();
     }
   }
 
@@ -841,87 +744,31 @@
   }
 
   function cancelPendingMove() {
-    if (moveRafId !== null) {
-      cancelAnimationFrame(moveRafId);
-      moveRafId = null;
-    }
-    pendingMove = null;
+    inputQueue.cancelPendingMove();
   }
 
   function clearInputQueueState() {
-    cancelPendingMove();
+    inputQueue.clear();
     wheelAcc.reset();
-    if (inputRetryTimer !== null) {
-      clearTimeout(inputRetryTimer);
-      inputRetryTimer = null;
-    }
-    inputRetryCount = 0;
-    queuedEvents = [];
-  }
-
-  async function flushInputQueue() {
-    if (inputInFlight || queuedEvents.length === 0) return;
-    if (inputRetryTimer !== null) {
-      clearTimeout(inputRetryTimer);
-      inputRetryTimer = null;
-    }
-    inputInFlight = true;
-    let batch: RemoteInputItem[] = [];
-    try {
-      while (queuedEvents.length > 0 && active) {
-        batch = queuedEvents.splice(0, 32);
-        await api.sendRemoteInput({ events: batch });
-        batch = [];
-        inputRetryCount = 0;
-      }
-    } catch {
-      const keep = batch.filter((e) => e.kind !== "move");
-      if (keep.length > 0) {
-        queuedEvents.unshift(...keep);
-      }
-      if (
-        active &&
-        queuedEvents.some((e) => e.kind !== "move") &&
-        inputRetryCount < INPUT_RETRY_DELAYS_MS.length
-      ) {
-        const delay = INPUT_RETRY_DELAYS_MS[inputRetryCount];
-        inputRetryCount += 1;
-        inputRetryTimer = setTimeout(() => {
-          inputRetryTimer = null;
-          void flushInputQueue();
-        }, delay);
-      } else {
-        inputRetryCount = 0;
-      }
-    } finally {
-      inputInFlight = false;
-    }
   }
 
   function sendImmediate(events: RemoteInputItem[]) {
-    if (!active || events.length === 0) return;
-    if (events.some((e) => e.kind === "release_all")) {
-      cancelPendingMove();
-      if (inputRetryTimer !== null) {
-        clearTimeout(inputRetryTimer);
-        inputRetryTimer = null;
-      }
-      inputRetryCount = 0;
-    }
-    enqueueRemoteInput(queuedEvents, events);
-    void flushInputQueue();
+    inputQueue.enqueue(events);
   }
 
   function scheduleMove(x: number, y: number) {
-    pendingMove = { x, y };
-    if (moveRafId !== null) return;
-    moveRafId = requestAnimationFrame(() => {
-      moveRafId = null;
-      if (!pendingMove || !active || viewOnly) return;
-      const pt = pendingMove;
-      pendingMove = null;
-      sendImmediate([{ kind: "move", x: pt.x, y: pt.y }]);
-    });
+    inputQueue.scheduleMove(x, y);
+  }
+
+  function focusStageInput() {
+    if (!active) return;
+    const target = imeInputEl ?? canvasEl;
+    if (!target) return;
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
   }
 
   function buttonMaskOf(btn: number): number | null {
@@ -951,6 +798,7 @@
     }
     if (panState && panState.pointerId === e.pointerId && stageEl) {
       panDidDrag = true;
+      cachedCanvasBox = null;
       stageEl.scrollLeft = panState.scrollLeft - (e.clientX - panState.startX);
       stageEl.scrollTop = panState.scrollTop - (e.clientY - panState.startY);
       return;
@@ -963,10 +811,11 @@
 
   function onPointerDown(e: PointerEvent) {
     if (!active || !canvasEl) return;
-    canvasEl.focus();
+    focusStageInput();
     if (spaceHeld && canPanZoomed && e.button === 0 && stageEl) {
       e.preventDefault();
       panDidDrag = false;
+      cachedCanvasBox = null;
       panState = {
         pointerId: e.pointerId,
         startX: e.clientX,
@@ -1003,6 +852,7 @@
   function onPointerUp(e: PointerEvent) {
     if (panState && panState.pointerId === e.pointerId) {
       panState = null;
+      cachedCanvasBox = null;
       try {
         if (canvasEl?.hasPointerCapture(e.pointerId)) {
           canvasEl.releasePointerCapture(e.pointerId);
@@ -1036,6 +886,7 @@
   function onPointerCancel(e: PointerEvent) {
     if (panState && panState.pointerId === e.pointerId) {
       panState = null;
+      cachedCanvasBox = null;
     }
     if (!canvasEl) return;
     cancelPendingMove();
@@ -1064,10 +915,34 @@
     if (isFullscreen && down && e.shiftKey && e.code === "Escape") {
       e.preventDefault();
       e.stopPropagation();
+      suppressEscapeKeyup = true;
       void exitFullscreen();
       return;
     }
+    if (!down && suppressEscapeKeyup && e.code === "Escape") {
+      suppressEscapeKeyup = false;
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (!active || viewOnly || !keyboardEnabled) return;
+
+    if (imeCommitSuppressUntil > 0) {
+      if (performance.now() <= imeCommitSuppressUntil && IME_COMMIT_SUPPRESS_CODES.has(e.code)) {
+        if (!down) imeCommitSuppressUntil = 0;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      imeCommitSuppressUntil = 0;
+    }
+
+    if (e.isComposing || e.keyCode === 229 || e.key === "Process") {
+      if (down && imeInputEl && document.activeElement !== imeInputEl) {
+        imeInputEl.focus();
+      }
+      return;
+    }
 
     if (canPanZoomed && e.code === "Space" && !e.ctrlKey && !e.altKey && !e.metaKey) {
       e.preventDefault();
@@ -1090,13 +965,6 @@
       return;
     }
 
-    if (e.isComposing || e.keyCode === 229 || e.key === "Process") {
-      if (down && imeInputEl && document.activeElement !== imeInputEl) {
-        imeInputEl.focus();
-      }
-      return;
-    }
-
     if (down && e.repeat && isModifierDomCode(e.code)) {
       e.preventDefault();
       e.stopPropagation();
@@ -1111,17 +979,20 @@
   }
 
   function onImeCompositionEnd(e: CompositionEvent) {
+    isImeComposing = false;
+    imeCommitSuppressUntil = performance.now() + 80;
     const text = e.data || imeInputEl?.value || "";
     if (imeInputEl) imeInputEl.value = "";
     if (text && active && keyboardEnabled && !viewOnly) {
       sendImmediate([{ kind: "text", text }]);
     }
-    canvasEl?.focus();
+    focusStageInput();
   }
 
   function onCanvasFocusOut(e: FocusEvent) {
     const next = e.relatedTarget as Node | null;
     if (next && (next === canvasEl || next === imeInputEl)) return;
+    isImeComposing = false;
     canvasFocused = false;
     spaceHeld = false;
     panState = null;
@@ -1139,20 +1010,47 @@
   }
 
   function sendShortcut(sc: RemoteShortcut) {
-    shortcutsOpen = false;
+    activePopover = null;
     if (!active || viewOnly) return;
     sendImmediate(sc.events());
-    canvasEl?.focus();
+    focusStageInput();
   }
 
-  function submitTextDraft() {
+  function splitTextSlices(text: string, maxUnits = 128): string[] {
+    const slices: string[] = [];
+    let current = "";
+    for (const ch of text) {
+      if (current.length + ch.length > maxUnits && current.length > 0) {
+        slices.push(current);
+        current = ch;
+      } else {
+        current += ch;
+      }
+    }
+    if (current.length > 0) slices.push(current);
+    return slices;
+  }
+
+  async function submitTextDraft() {
     const text = textDraft;
-    if (!text || !active || viewOnly) return;
-    sendImmediate([{ kind: "text", text }]);
-    textDraft = "";
-    textInputOpen = false;
-    pushToast("已发送文本到远端", "success");
-    canvasEl?.focus();
+    if (!text || !active || viewOnly || sendingTextDraft) return;
+    const slices = splitTextSlices(text, 128);
+    if (slices.length === 0) return;
+    sendingTextDraft = true;
+    try {
+      const events: RemoteInputItem[] = slices.map((slice) => ({ kind: "text", text: slice }));
+      for (let i = 0; i < events.length; i += 32) {
+        await api.sendRemoteInput({ events: events.slice(i, i + 32) });
+      }
+      textDraft = "";
+      activePopover = null;
+      pushToast("已发送文本到远端", "success");
+      focusStageInput();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error", 6000);
+    } finally {
+      sendingTextDraft = false;
+    }
   }
 
   async function syncClipboard() {
@@ -1163,10 +1061,10 @@
   async function requestKeyframe() {
     if (!active) return;
     const ok = await withToast(async () => {
-      await api.screenKeyframe();
       activeWcPlayer?.reset();
+      await api.screenKeyframe();
     }, "已请求刷新关键帧");
-    if (ok) canvasEl?.focus();
+    if (ok) focusStageInput();
   }
 
   function triggerDownloadUrl(url: string, filename: string) {
@@ -1188,9 +1086,20 @@
     return new Blob([bytes], { type: mime });
   }
 
-  async function takeSnapshot() {
+  async function captureSnapshot() {
     if (!active) return;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    if (decoderMode === "HW/WebCodecs" && canvasEl && frameWidth > 0) {
+      try {
+        const dataUrl = canvasEl.toDataURL("image/png");
+        triggerDownloadUrl(dataUrl, `tetherly-${activePeerId || "remote"}-${stamp}.png`);
+        pushToast("已保存画布截图 (PNG)", "success");
+        return;
+      } catch {
+        pushToast("当前画布暂不支持导出截图", "warning");
+        return;
+      }
+    }
     try {
       const snap = await api.screenSnapshot("png");
       if (snap?.data_base64) {
@@ -1226,16 +1135,16 @@
   async function switchDisplay(displayId: number) {
     if (!active || displayId === activeDisplayId) return;
     await withToast(async () => {
+      activeWcPlayer?.reset();
       const res = await api.screenSwitchDisplay(displayId);
       displays = Array.isArray(res.displays) ? res.displays : displays;
       activeDisplayId = res.active_display_id ?? displayId;
-      activeWcPlayer?.reset();
     }, "已切换远端显示器");
   }
 
   async function openQualityTune() {
-    tuneOpen = !tuneOpen;
-    if (!tuneOpen || !active) return;
+    activePopover = activePopover === "tune" ? null : "tune";
+    if (activePopover !== "tune" || !active) return;
     try {
       const s = await api.screenStatus();
       screenStats = s;
@@ -1250,7 +1159,7 @@
 
   async function applyQualityTune() {
     if (!active) {
-      tuneOpen = false;
+      activePopover = null;
       return;
     }
     await withToast(async () => {
@@ -1261,7 +1170,7 @@
         bitrate_kbps: tuneBitrateKbps,
         profile: tuneProfile,
       });
-      tuneOpen = false;
+      activePopover = null;
     }, "已应用画质微调");
   }
 
@@ -1269,18 +1178,10 @@
     keymap = nextKeymap;
     if (!active) return;
     await withToast(async () => {
+      await api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
       status = await api.patchRemotePreset({ keymap: nextKeymap });
       if (status?.keymap) keymap = status.keymap;
     }, "键位映射已更新");
-  }
-
-  function encodeBase64(buf: ArrayBuffer): string {
-    const arr = new Uint8Array(buf);
-    let bin = "";
-    for (let i = 0; i < arr.length; i += 8192) {
-      bin += String.fromCharCode(...arr.subarray(i, i + 8192));
-    }
-    return btoa(bin);
   }
 
   async function sendDroppedPaths(paths: string[], peerId: string) {
@@ -1323,17 +1224,20 @@
     if (files.length === 0) return;
     sendingDropFiles = true;
     try {
-      for (const file of files) {
-        const buf = await file.arrayBuffer();
-        await api.sendClientFile({
-          peer: activePeerId,
-          name: file.name,
-          data_base64: encodeBase64(buf),
-        });
+      const res = await uploadInlineClientFiles(api, files, activePeerId);
+      for (const file of res.oversized) {
+        pushToast(
+          `${file.name} 超过 ${MAX_INLINE_TRANSFER_MB} MiB 浏览器直传限制，请在「传输」页使用路径发送或共享架`,
+          "warning",
+          5000,
+        );
       }
-      pushToast(`已向 ${activeDeviceName} 发送 ${files.length} 个文件`, "success");
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error", 5000);
+      if (res.sent.length > 0) {
+        pushToast(`已向 ${activeDeviceName} 发送 ${res.sent.length} 个文件`, "success");
+      }
+      for (const item of res.failed.slice(0, 3)) {
+        pushToast(`${item.file.name} 发送失败：${item.error}`, "error", 6000);
+      }
     } finally {
       sendingDropFiles = false;
     }
@@ -1351,7 +1255,7 @@
     if (!isFullscreen) return;
     fsHudHideTimer = setTimeout(() => {
       fsHudHideTimer = null;
-      if (!fsHudHover && !shortcutsOpen) {
+      if (!fsHudHover && activePopover !== "shortcuts") {
         fsHudVisible = false;
       }
     }, 3000);
@@ -1362,10 +1266,15 @@
     scheduleFsHudHide();
   }
 
+  function hasNativeFullscreen(): boolean {
+    if (transport?.setFullscreen) return true;
+    const bridge = isTauri() ? (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ : undefined;
+    return Boolean(bridge?.core?.invoke);
+  }
+
   async function setNativeFullscreen(next: boolean) {
-    const apiTransport = transport ?? (api as unknown as { t?: Transport }).t;
-    if (apiTransport?.setFullscreen) {
-      await apiTransport.setFullscreen(next);
+    if (transport?.setFullscreen) {
+      await transport.setFullscreen(next);
       return;
     }
     const bridge = isTauri() ? (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ : undefined;
@@ -1376,31 +1285,37 @@
 
   async function enterFullscreen() {
     let entered = false;
-    try {
-      await setNativeFullscreen(true);
-      entered = true;
-    } catch {
-      // ignore native fullscreen failure
-    }
-    if (shellEl && typeof document !== "undefined" && !document.fullscreenElement) {
+    if (hasNativeFullscreen()) {
       try {
-        await shellEl.requestFullscreen?.();
+        await setNativeFullscreen(true);
         entered = true;
       } catch {
-        // ignore fullscreen rejection in headless WebViews
+        entered = false;
+      }
+    } else if (shellEl && typeof document !== "undefined" && !document.fullscreenElement) {
+      try {
+        if (shellEl.requestFullscreen) {
+          await shellEl.requestFullscreen();
+          entered = true;
+        }
+      } catch {
+        entered = false;
       }
     }
     if (entered) {
       isFullscreen = true;
       showFsHud();
+      queueMicrotask(() => focusStageInput());
     }
   }
 
   async function exitFullscreen() {
-    try {
-      await setNativeFullscreen(false);
-    } catch {
-      // ignore
+    if (hasNativeFullscreen()) {
+      try {
+        await setNativeFullscreen(false);
+      } catch {
+        // ignore
+      }
     }
     if (typeof document !== "undefined" && document.fullscreenElement) {
       try {
@@ -1411,6 +1326,10 @@
     }
     isFullscreen = false;
     clearFsHudTimer();
+    if (active && !viewOnly) {
+      sendImmediate([{ kind: "release_all" }]);
+    }
+    queueMicrotask(() => focusStageInput());
   }
 
   async function toggleFullscreen() {
@@ -1418,6 +1337,47 @@
       await exitFullscreen();
     } else {
       await enterFullscreen();
+    }
+  }
+
+  function attachToSession(s: RemoteSessionStatus, showToast = false) {
+    status = s;
+    if (s.peer_id) selectedPeer = s.peer_id;
+    if (s.preset) preset = s.preset;
+    if (s.keymap) keymap = s.keymap;
+    if (s.active) {
+      autoReconnectAttempts = 0;
+      sessionGen += 1;
+      unexpectedDisconnect = false;
+      lastStreamError = s.stream_error?.trim() || null;
+      if (s.stream_error?.trim() && s.peer_id) {
+        lastErrorPeer = s.peer_id;
+      }
+      if (showToast) {
+        pushToast(`已连接到 ${activeDeviceName}`, "success");
+      }
+      queueMicrotask(() => focusStageInput());
+    } else if (s.stream_error?.trim()) {
+      lastErrorPeer = s.peer_id || selectedPeer;
+      lastStreamError = s.stream_error.trim();
+    }
+  }
+
+  async function initWithPeer(peer: string) {
+    if (busy) return;
+    const epoch = sessionEpoch;
+    try {
+      const existing = await api.remoteSession();
+      if (epoch !== sessionEpoch) return;
+      if (existing.active && existing.peer_id === peer) {
+        attachToSession(existing, false);
+        return;
+      }
+    } catch {
+      // Fall through to startSession if querying existing session fails.
+    }
+    if (!active && !busy) {
+      await doStartSession(peer);
     }
   }
 
@@ -1430,28 +1390,34 @@
     frameSeq = 0;
     frameWidth = 0;
     frameHeight = 0;
+    firstFrameDisplaysChecked = false;
     streamStalled = false;
     unexpectedDisconnect = false;
     lastStreamError = null;
     try {
       const next = await api.startRemoteSession({ peer, preset, embedded_viewer: true });
       sessionEpoch += 1;
-      status = next;
-      if (next.preset) preset = next.preset;
-      if (next.keymap) keymap = next.keymap;
-      if (next.active) {
-        autoReconnectAttempts = 0;
-        sessionGen += 1;
-        pushToast(`已连接到 ${activeDeviceName}`, "success");
-        queueMicrotask(() => canvasEl?.focus());
-      } else if (next.stream_error?.trim()) {
-        lastErrorPeer = peer;
-        lastStreamError = next.stream_error.trim();
-      }
+      attachToSession(next, next.active);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/already active/i.test(msg)) {
+        try {
+          const existing = await api.remoteSession();
+          if (existing.active && existing.peer_id === peer) {
+            sessionEpoch += 1;
+            attachToSession(existing, true);
+            return;
+          }
+        } catch {
+          // fall through to standard error handling
+        }
+      }
       status = null;
       lastErrorPeer = peer;
-      lastStreamError = err instanceof Error ? err.message : String(err);
+      lastStreamError = msg;
+      if (!userStopped) {
+        unexpectedDisconnect = true;
+      }
       pushToast(lastStreamError, "error", 6000);
     } finally {
       busy = false;
@@ -1502,6 +1468,7 @@
       frameSeq = 0;
       frameWidth = 0;
       frameHeight = 0;
+      firstFrameDisplaysChecked = false;
       displays = [];
       pushToast("已断开远程桌面", "info");
     } catch (err) {
@@ -1553,23 +1520,20 @@
 {/snippet}
 
 {#snippet shortcutsDropdown(direction: "up" | "down" = "down", dark = false)}
-  <div class="relative">
+  <div class="relative" data-popover-root="1">
     <button
       type="button"
       class="btn btn-sm {dark ? 'bg-white/10 text-white hover:bg-white/20' : ''}"
-      aria-expanded={shortcutsOpen}
+      aria-expanded={activePopover === "shortcuts"}
       onclick={() => {
-        shortcutsOpen = !shortcutsOpen;
-        tuneOpen = false;
-        textInputOpen = false;
-        telemetryOpen = false;
+        activePopover = activePopover === "shortcuts" ? null : "shortcuts";
       }}
     >
       <Icon name="keyboard" size={12} />
       <span>组合键</span>
       <Icon name="chevron-down" size={11} />
     </button>
-    {#if shortcutsOpen}
+    {#if activePopover === "shortcuts"}
       <div
         class="menu absolute right-0 z-40 w-52 {direction === 'down' ? 'top-full mt-1' : 'bottom-full mb-1'}"
         role="menu"
@@ -1644,16 +1608,16 @@
             onchange={(v) => void onPresetChange(v)}
           />
 
-          <div class="relative">
+          <div class="relative" data-popover-root="1">
             <button
               type="button"
               class="btn btn-sm"
-              aria-expanded={tuneOpen}
+              aria-expanded={activePopover === "tune"}
               onclick={() => void openQualityTune()}
             >
               <Icon name="sliders" size={12} />画质微调
             </button>
-            {#if tuneOpen}
+            {#if activePopover === "tune"}
               <div
                 class="menu absolute left-0 top-full z-40 mt-1 w-72 p-3"
                 role="dialog"
@@ -1698,7 +1662,7 @@
                   </div>
 
                   <div class="flex justify-end gap-1.5 border-t border-[var(--line-2)] pt-2">
-                    <button type="button" class="btn btn-sm btn-ghost" onclick={() => (tuneOpen = false)}>取消</button>
+                    <button type="button" class="btn btn-sm btn-ghost" onclick={() => (activePopover = null)}>取消</button>
                     <button
                       type="button"
                       class="btn btn-sm btn-primary"
@@ -1766,20 +1730,18 @@
           {#if active}
             {@render shortcutsDropdown("down", false)}
 
-            <div class="relative">
+            <div class="relative" data-popover-root="1">
               <button
                 type="button"
                 class="btn btn-sm"
-                aria-expanded={textInputOpen}
+                aria-expanded={activePopover === "text"}
                 onclick={() => {
-                  textInputOpen = !textInputOpen;
-                  shortcutsOpen = false;
-                  tuneOpen = false;
+                  activePopover = activePopover === "text" ? null : "text";
                 }}
               >
                 <Icon name="edit" size={12} />键入文本
               </button>
-              {#if textInputOpen}
+              {#if activePopover === "text"}
                 <div
                   class="menu absolute right-0 top-full z-40 mt-1 w-72 p-2.5"
                   role="dialog"
@@ -1795,19 +1757,19 @@
                       onkeydown={(e) => {
                         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
                           e.preventDefault();
-                          submitTextDraft();
+                          void submitTextDraft();
                         }
                       }}
                     ></textarea>
                     <div class="flex justify-end gap-1.5">
-                      <button type="button" class="btn btn-sm btn-ghost" onclick={() => (textInputOpen = false)}>
+                      <button type="button" class="btn btn-sm btn-ghost" onclick={() => (activePopover = null)}>
                         关闭
                       </button>
                       <button
                         type="button"
                         class="btn btn-sm btn-primary"
-                        disabled={!textDraft || viewOnly}
-                        onclick={submitTextDraft}
+                        disabled={!textDraft || viewOnly || sendingTextDraft}
+                        onclick={() => void submitTextDraft()}
                       >
                         发送文本
                       </button>
@@ -1821,7 +1783,7 @@
               <Icon name="clipboard" size={12} />同步剪贴板
             </button>
 
-            <button type="button" class="btn btn-sm" onclick={() => void takeSnapshot()}>
+            <button type="button" class="btn btn-sm" onclick={() => void captureSnapshot()}>
               <Icon name="image" size={12} />截图 (PNG)
             </button>
 
@@ -1863,21 +1825,18 @@
           <span class="mono">{measuredFps} FPS</span>
           <span class="mono">{measuredKbps} KB/s</span>
 
-          <div class="relative">
+          <div class="relative" data-popover-root="1">
             <button
               type="button"
               class="btn btn-sm btn-ghost h-5 px-1.5 text-[11px]"
-              aria-expanded={telemetryOpen}
+              aria-expanded={activePopover === "telemetry"}
               onclick={() => {
-                telemetryOpen = !telemetryOpen;
-                tuneOpen = false;
-                shortcutsOpen = false;
-                textInputOpen = false;
+                activePopover = activePopover === "telemetry" ? null : "telemetry";
               }}
             >
               <Icon name="activity" size={11} />遥测详情
             </button>
-            {#if telemetryOpen}
+            {#if activePopover === "telemetry"}
               <div
                 class="menu absolute left-0 top-full z-40 mt-1 w-80 p-3 text-[11.5px]"
                 role="dialog"
@@ -2019,7 +1978,9 @@
     aria-label="远程桌面画面区域"
     class="panel relative flex w-full flex-1 flex-col overflow-auto bg-[#0b0e14] p-2 {isFullscreen
       ? 'h-full min-h-full rounded-none border-0'
-      : 'min-h-[440px] h-[clamp(440px,calc(100vh-220px),100vh)]'}"
+      : 'min-h-[440px] h-[clamp(440px,calc(100vh-220px),100vh)]'} {canvasFocused
+      ? 'ring-2 ring-[var(--accent)]'
+      : ''}"
     ondragenter={(e) => {
       if (!active) return;
       e.preventDefault();
@@ -2117,10 +2078,21 @@
         data-ime-bridge="1"
         aria-hidden="true"
         tabindex="-1"
-        class="pointer-events-none fixed left-0 top-0 h-0 w-0 opacity-0"
+        autocapitalize="off"
+        autocomplete="off"
+        spellcheck="false"
+        class="pointer-events-none fixed left-0 top-0 h-px w-px opacity-0"
         onkeydown={(e) => onKeyEvent(e, true)}
         onkeyup={(e) => onKeyEvent(e, false)}
+        oninput={(e) => {
+          const inputEv = e as unknown as InputEvent;
+          if (!inputEv.isComposing && !isImeComposing && imeInputEl) {
+            imeInputEl.value = "";
+          }
+        }}
+        oncompositionstart={() => (isImeComposing = true)}
         oncompositionend={onImeCompositionEnd}
+        onfocus={() => (canvasFocused = true)}
         onblur={onCanvasFocusOut}
       ></textarea>
 

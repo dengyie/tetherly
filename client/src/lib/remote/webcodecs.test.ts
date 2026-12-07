@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_AVC_CODEC,
   extractAvcCodecFromAnnexB,
+  H264_FLAG_DISCONTINUITY,
   H264_FLAG_H264,
   H264_FLAG_IDR,
   H264_HEADER_BYTES,
@@ -66,8 +67,24 @@ describe("WebCodecs H.264 parser and player", () => {
     expect(parsed?.height).toBe(1080);
     expect(parsed?.isIdr).toBe(true);
     expect(parsed?.isH264).toBe(true);
+    expect(parsed?.discontinuity).toBe(false);
     expect(parsed?.tsUs).toBe(123_456_789);
     expect(Array.from(parsed?.data ?? [])).toEqual(Array.from(payload));
+
+    const discont = parseH264Packet(
+      buildH264Packet({
+        gen: 2,
+        seq: 2,
+        width: 1920,
+        height: 1080,
+        flags: H264_FLAG_H264 | H264_FLAG_DISCONTINUITY,
+        tsUs: 456,
+        payload,
+      }),
+    );
+    expect(H264_FLAG_DISCONTINUITY).toBe(4);
+    expect(discont?.discontinuity).toBe(true);
+    expect(discont?.isIdr).toBe(false);
 
     // Too short / empty payload / zero dimensions
     expect(parseH264Packet(new Uint8Array(20))).toBeNull();
@@ -288,5 +305,87 @@ describe("WebCodecs H.264 parser and player", () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
     // Subsequent submits are ignored after failure
     expect(player.submitPacket(idr)).toBe(false);
+  });
+
+  it("resets decoder and triggers onNeedKeyframe when decodeQueueSize >= 4 on non-IDR packet", () => {
+    let queueSize = 0;
+    let state: "unconfigured" | "configured" | "closed" = "unconfigured";
+    const resetSpy = vi.fn(() => {
+      state = "unconfigured";
+    });
+    const decoded: string[] = [];
+
+    class QueuedDecoder {
+      get state() {
+        return state;
+      }
+      get decodeQueueSize() {
+        return queueSize;
+      }
+      configure() {
+        state = "configured";
+      }
+      decode(chunk: { type: string }) {
+        decoded.push(chunk.type);
+      }
+      reset() {
+        resetSpy();
+      }
+      close() {
+        state = "closed";
+      }
+    }
+    class FakeChunk {
+      readonly type: string;
+      constructor(init: { type: string }) {
+        this.type = init.type;
+      }
+    }
+
+    globalThis.VideoDecoder = QueuedDecoder as unknown as typeof VideoDecoder;
+    globalThis.EncodedVideoChunk = FakeChunk as unknown as typeof EncodedVideoChunk;
+
+    const canvas = document.createElement("canvas");
+    const onNeedKeyframe = vi.fn();
+    const player = new WebCodecsH264Player({ canvas, onNeedKeyframe });
+
+    const idr = parseH264Packet(
+      buildH264Packet({
+        gen: 1,
+        seq: 1,
+        width: 1280,
+        height: 720,
+        flags: H264_FLAG_IDR | H264_FLAG_H264,
+        tsUs: 1000,
+        payload: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88]),
+      }),
+    )!;
+    const delta = parseH264Packet(
+      buildH264Packet({
+        gen: 2,
+        seq: 2,
+        width: 1280,
+        height: 720,
+        flags: H264_FLAG_H264,
+        tsUs: 2000,
+        payload: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a]),
+      }),
+    )!;
+
+    expect(player.submitPacket(idr)).toBe(true);
+    expect(player.isWaitingForKeyframe).toBe(false);
+
+    // Backpressure >= 4 on non-IDR triggers reset + onNeedKeyframe and drops delta
+    queueSize = 4;
+    expect(player.submitPacket(delta)).toBe(false);
+    expect(resetSpy).toHaveBeenCalledTimes(1);
+    expect(onNeedKeyframe).toHaveBeenCalledTimes(1);
+    expect(player.isWaitingForKeyframe).toBe(true);
+    expect(decoded).toEqual(["key"]);
+
+    // Subsequent IDR passes even if queueSize was >= 4 and clears waitingForKeyframe
+    expect(player.submitPacket(idr)).toBe(true);
+    expect(player.isWaitingForKeyframe).toBe(false);
+    expect(decoded).toEqual(["key", "key"]);
   });
 });

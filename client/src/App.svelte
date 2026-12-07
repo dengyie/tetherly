@@ -62,7 +62,7 @@
   import ToastStack from "./lib/ui/ToastStack.svelte";
   import CommandPalette, { type PaletteItem } from "./lib/ui/CommandPalette.svelte";
   import ShortcutsOverlay, { type ShortcutGroup } from "./lib/ui/ShortcutsOverlay.svelte";
-  import { withToast } from "./lib/ui/toast";
+  import { pushToast, withToast } from "./lib/ui/toast";
   import { applyTheme, type ThemeMode } from "./lib/ui/theme";
   import Overview from "./routes/Overview.svelte";
   import Devices from "./routes/Devices.svelte";
@@ -544,7 +544,10 @@
     const unsubSyncClip =
       isTauri() && !isTrayPanel
         ? listenSyncClip(() => {
-            void withToast(() => client.syncClip({}), "剪贴板同步请求已发送");
+            pushToast("已从托盘触发剪贴板同步", "info");
+            if (page === "activity") {
+              activityTick += 1;
+            }
           })
         : null;
     const unsubNav = isTauri()
@@ -590,6 +593,7 @@
   const inputRemoteActive = $derived(input.input?.role === "session_controller" || input.input?.role === "session_target");
   const isRemoteSessionLive = $derived(remoteSessionActive || inputRemoteActive);
   let prevPage: Page = "overview";
+  let prevInputRemoteActive = false;
   $effect(() => {
     const cur = page;
     const wasRemote = prevPage === "remote";
@@ -603,6 +607,22 @@
         })
         .catch(() => {});
     }
+  });
+  $effect(() => {
+    const curInputRemote = inputRemoteActive;
+    const dropped = prevInputRemoteActive && !curInputRemote;
+    prevInputRemoteActive = curInputRemote;
+    if (isTrayPanel || !dropped) return;
+    remoteSessionActive = false;
+    if (!api) return;
+    void api
+      .remoteSession()
+      .then((rs) => {
+        if (rs && typeof rs.active === "boolean") {
+          remoteSessionActive = rs.active;
+        }
+      })
+      .catch(() => {});
   });
   const activeTransfers = $derived(
     transfers.transfers?.transfers.filter((t) => t.phase === "transferring" || t.phase === "verifying").length ?? 0,
@@ -743,8 +763,12 @@
             <RemoteDesktop
               devices={[...devices.byId.values()]}
               {api}
+              transport={activeTransport ?? undefined}
               initialPeer={pendingRemotePeer}
               onPeerConsumed={() => (pendingRemotePeer = null)}
+              onActiveChange={(active: boolean) => {
+                remoteSessionActive = active;
+              }}
             />
           {:else if page === "transfers" && api}
             <Transfers data={transfers.transfers} devices={[...devices.byId.values()]} {api} {shelfTick} domainTick={transfersTick} />

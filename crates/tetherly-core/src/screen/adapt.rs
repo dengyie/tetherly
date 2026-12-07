@@ -627,6 +627,15 @@ impl ScreenFpsPacer {
         self.last_frame_us == 0 || now_us.saturating_sub(self.last_frame_us) >= self.interval_us
     }
 
+    /// Microseconds remaining until `is_ready(now_us)` becomes true (`0` if already ready).
+    pub fn remaining_us(&self, now_us: u64) -> u64 {
+        if self.last_frame_us == 0 {
+            return 0;
+        }
+        let elapsed = now_us.saturating_sub(self.last_frame_us);
+        self.interval_us.saturating_sub(elapsed)
+    }
+
     pub fn reset(&mut self) {
         self.last_frame_us = 0;
     }

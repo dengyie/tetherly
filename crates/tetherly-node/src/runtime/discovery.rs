@@ -729,8 +729,10 @@ impl Node {
             all_caps.push(format!("fileport={}", self.file_port()));
             all_caps.push(format!("inputport={}", self.input_port()));
             all_caps.push(tetherly_core::input_units_cap());
+            all_caps.push(tetherly_core::INPUT_UNICODE_CAP.to_string());
             all_caps.push(format!("screenport={}", self.screen_port()));
             all_caps.push("screencodecs=zstd,h264".to_string());
+            all_caps.push(tetherly_core::SCREEN_DISPLAYS_CAP.to_string());
             let mut lan_ips: Vec<String> = lan_ips()
                 .into_iter()
                 .filter(|ip| !ip.is_loopback())
