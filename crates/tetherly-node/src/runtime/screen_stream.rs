@@ -20,6 +20,30 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::warn;
 
+/// Returns `true` when an Annex-B H.264 access unit contains an IDR slice (NAL
+/// type 5) or SPS (NAL type 7).
+fn h264_annex_b_is_idr(data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 3 < data.len() {
+        let start = if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
+            i + 4
+        } else if data[i..i + 3] == [0, 0, 1] {
+            i + 3
+        } else {
+            i += 1;
+            continue;
+        };
+        if start < data.len() {
+            let nal_type = data[start] & 0x1F;
+            if nal_type == 5 || nal_type == 7 {
+                return true;
+            }
+        }
+        i = start + 1;
+    }
+    false
+}
+
 /// `screencodecs=` in a caps list names `h264`.
 fn caps_advertise_h264(caps: &[String]) -> bool {
     caps.iter().any(|c| {
@@ -90,6 +114,7 @@ impl Node {
                 return Err(e.into());
             }
         };
+        let _ = stream.set_nodelay(true);
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.screen_only = true;
@@ -116,6 +141,7 @@ impl Node {
         stream: TcpStream,
         addr: SocketAddr,
     ) -> Result<(), tetherly_net::NetError> {
+        let _ = stream.set_nodelay(true);
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.screen_only = true;
@@ -154,7 +180,7 @@ impl Node {
             self.shared
                 .screen_channel_gen
                 .store(gen, std::sync::atomic::Ordering::SeqCst);
-            let displays = self.screen_displays();
+            let displays = self.local_screen_displays();
             {
                 let mut engine = self.shared.screen_engine.lock().expect("screen");
                 if !displays.is_empty() {
@@ -333,6 +359,22 @@ impl Node {
                                     }
                                     continue;
                                 }
+                                if frame.ty == tetherly_core::TYPE_SCREEN_DISPLAYS {
+                                    if let Ok(df) =
+                                        tetherly_core::ScreenDisplaysFrame::from_frame(&frame)
+                                    {
+                                        node.shared
+                                            .screen_active_display_id
+                                            .store(df.active_display_id, Ordering::Relaxed);
+                                        *node
+                                            .shared
+                                            .screen_remote_displays
+                                            .lock()
+                                            .expect("remote_displays") =
+                                            Some((df.active_display_id, df.displays));
+                                    }
+                                    continue;
+                                }
                                 if frame.ty == TYPE_SCREEN_PROFILE {
                                     if let Ok(profile) = ScreenProfileFrame::decode(&frame.payload) {
                                         let mut engine = node
@@ -396,9 +438,15 @@ impl Node {
                                         }
                                     }
                                     if let ControlMsg::SwitchDisplay { display_id } = msg {
-                                        let displays = node.screen_displays();
+                                        let displays = node.local_screen_displays();
                                         if displays.is_empty() || displays.iter().any(|d| d.display_id == display_id) {
                                             let _ = node.shared.screen_source.switch_display(display_id);
+                                            *node
+                                                .shared
+                                                .screen_active_display_rect
+                                                .lock()
+                                                .expect("active_display_rect") =
+                                                node.shared.screen_source.active_display_rect();
                                             node.shared.screen_source.force_idr();
                                             if let Some(sel) = &node.shared.screen_encode_codec {
                                                 sel.force_idr();
@@ -418,6 +466,11 @@ impl Node {
                                         node.shared.screen_privacy_lock_input.store(false, std::sync::atomic::Ordering::Relaxed);
                                         node.shared.screen_privacy_last_change_us.store(now_us, std::sync::atomic::Ordering::Relaxed);
                                         node.shared.screen_peer_watermark_enforced.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        *node
+                                            .shared
+                                            .screen_active_display_rect
+                                            .lock()
+                                            .expect("active_display_rect") = None;
                                         node.reset_screen_encoder_to_cfg();
                                     }
                                     if let ControlMsg::SetWatermarkState { enabled, host_enforced } = msg {
@@ -948,10 +1001,22 @@ impl Node {
                                                 }
                                             }
                                             {
+                                                let is_auto_preset = *codec == 2
+                                                    && *scale_pct == 100
+                                                    && *fps == 60
+                                                    && *profile == 2
+                                                    && *bitrate_kbps == 6000
+                                                    && *qp_max == 30;
                                                 let mut engine = node.shared.screen_engine.lock().expect("screen");
-                                                engine.set_matrix_mode(tetherly_core::ScreenMatrixMode::Manual);
-                                                engine.matrix_coordinator_mut().set_auto_fps(false);
-                                                engine.matrix_coordinator_mut().set_auto_scale(false);
+                                                if is_auto_preset {
+                                                    engine.set_matrix_mode(tetherly_core::ScreenMatrixMode::Auto);
+                                                    engine.matrix_coordinator_mut().set_auto_fps(true);
+                                                    engine.matrix_coordinator_mut().set_auto_scale(true);
+                                                } else {
+                                                    engine.set_matrix_mode(tetherly_core::ScreenMatrixMode::Manual);
+                                                    engine.matrix_coordinator_mut().set_auto_fps(false);
+                                                    engine.matrix_coordinator_mut().set_auto_scale(false);
+                                                }
                                                 if *scale_pct > 0 {
                                                     engine.set_scale_pct((*scale_pct).clamp(25, 100) as u32);
                                                 }
@@ -996,6 +1061,9 @@ impl Node {
                                         }
                                         _ => {}
                                     }
+                                    let is_start = matches!(msg, ControlMsg::Start);
+                                    let is_switch_display =
+                                        matches!(msg, ControlMsg::SwitchDisplay { .. });
                                     let (prev_state, reply, dynamic_bitrate, dynamic_fps, dynamic_scale) = {
                                         let mut engine = node
                                             .shared
@@ -1051,6 +1119,30 @@ impl Node {
                                             }
                                         }
                                     }
+                                    if (is_start && cur_state.is_streaming()) || is_switch_display {
+                                        *node
+                                            .shared
+                                            .screen_active_display_rect
+                                            .lock()
+                                            .expect("active_display_rect") =
+                                            node.shared.screen_source.active_display_rect();
+                                        let active_display_id = node
+                                            .shared
+                                            .screen_active_display_id
+                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                        let displays = node.local_screen_displays();
+                                        if let Ok(f) = (tetherly_core::ScreenDisplaysFrame {
+                                            active_display_id,
+                                            displays,
+                                        })
+                                        .to_frame()
+                                        {
+                                            let d_len = (f.payload.len() + 12) as u64;
+                                            if sess.send_bounded(f).await.is_ok() {
+                                                node.shared.telemetry.record_screen_tx(d_len);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1091,6 +1183,11 @@ impl Node {
                     node.shared
                         .screen_peer_watermark_enforced
                         .store(false, std::sync::atomic::Ordering::Relaxed);
+                    *node
+                        .shared
+                        .screen_active_display_rect
+                        .lock()
+                        .expect("active_display_rect") = None;
                     true
                 } else {
                     false
@@ -1141,6 +1238,11 @@ impl Node {
             *self.shared.screen_ctl.lock().await = Some(ctl_tx);
             *self.shared.screen_client_out.lock().await = Some(client_frame_tx);
             *self.shared.screen_peer.lock().expect("screen_peer") = Some(peer_id.clone());
+            *self
+                .shared
+                .screen_remote_displays
+                .lock()
+                .expect("remote_displays") = None;
             (gen, ctl_rx, client_frame_rx)
         };
         // A new screen session re-evaluates the ADR-078 bitrate tier.
@@ -1272,94 +1374,13 @@ impl Node {
                         }
                         let mut played = false;
                         while let ScreenPlayoutAction::Play(ready_frame) = receiver.pop_playout(now_us) {
-                            let mut presented_frame = ready_frame;
-                            {
-                                let wm_cfg = node.shared.screen_watermark.read().unwrap();
-                                if wm_cfg.enabled {
-                                    let peer_id_str = node
-                                        .shared
-                                        .screen_peer
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.clone())
-                                        .map(|p| p.to_string())
-                                        .unwrap_or_else(|| "peer".to_string());
-                                    let time_str = format!("{}", now_us / 1_000_000);
-                                    if let Ok(applied) = presented_frame.apply_watermark(&wm_cfg, &peer_id_str, &time_str) {
-                                        if applied {
-                                            node.shared.screen_watermark_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        }
-                                    }
-                                }
-                            }
-                            // Collaborative whiteboard annotations & transient virtual laser pointer (ADR-105)
-                            {
-                                let now_ms = now_us / 1_000;
-                                let annotations = node.shared.screen_annotations.read().unwrap();
-                                if !annotations.is_empty() {
-                                    let _ = presented_frame.apply_annotations(&annotations, now_ms);
-                                }
-                                if let Some(laser) = node.shared.screen_laser_pointer.read().unwrap().as_ref() {
-                                    let _ = presented_frame.apply_laser_pointer(laser);
-                                }
-                            }
-                            if !node
-                                .shared
-                                .screen_embedded_viewer
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                            {
-                                let _ = node.shared.screen_sink.present(&presented_frame);
-                            }
-                            node.clear_screen_last_error();
-                            if !first_frame_logged {
-                                first_frame_logged = true;
-                                let has_nonzero = presented_frame
-                                    .bytes
-                                    .chunks_exact(4)
-                                    .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
-                                tracing::info!(
-                                    seq = presented_frame.seq,
-                                    codec_tag = presented_frame.codec_tag,
-                                    w = presented_frame.rect.w,
-                                    h = presented_frame.rect.h,
-                                    non_zero = has_nonzero,
-                                    "first screen frame decoded and presented"
-                                );
-                            }
-                            node.publish_screen_last_frame(presented_frame.clone());
-                            if let Ok(mut slot) = node.shared.screen_recording.try_lock() {
-                                if let Some(sess) = slot.as_mut() {
-                                    if sess.writer.is_none() {
-                                        let meta =
-                                            ScreenRecordingMeta::from_frame(&presented_frame, sess.started_at_us);
-                                        match std::fs::File::create(&sess.path) {
-                                            Ok(file) => {
-                                                match ScreenRecordingWriter::new(
-                                                    meta,
-                                                    std::io::BufWriter::new(file),
-                                                ) {
-                                                    Ok(w) => sess.writer = Some(w),
-                                                    Err(e) => tracing::warn!(%e, "screen recording header write failed"),
-                                                }
-                                            }
-                                            Err(e) => tracing::warn!(
-                                                %e,
-                                                path = %sess.path.display(),
-                                                "screen recording file create failed"
-                                            ),
-                                        }
-                                    }
-                                    if let Some(w) = sess.writer.as_mut() {
-                                        if w.append(&presented_frame, now_us).is_ok() {
-                                            sess.frames = sess.frames.saturating_add(1);
-                                            sess.bytes = sess
-                                                .bytes
-                                                .saturating_add(presented_frame.bytes.len() as u64 + 32);
-                                            sess.last_seq = presented_frame.seq;
-                                        }
-                                    }
-                                }
-                            }
+                            let log_tag = ready_frame.codec_tag;
+                            node.present_and_record_frame(
+                                ready_frame,
+                                now_us,
+                                log_tag,
+                                &mut first_frame_logged,
+                            );
                             played = true;
                         }
                         if played || receiver.playout_stats().buffered_frames > 0 {
@@ -2042,6 +2063,22 @@ impl Node {
                                     }
                                     continue;
                                 }
+                                if frame.ty == tetherly_core::TYPE_SCREEN_DISPLAYS {
+                                    if let Ok(df) =
+                                        tetherly_core::ScreenDisplaysFrame::from_frame(&frame)
+                                    {
+                                        node.shared
+                                            .screen_active_display_id
+                                            .store(df.active_display_id, Ordering::Relaxed);
+                                        *node
+                                            .shared
+                                            .screen_remote_displays
+                                            .lock()
+                                            .expect("remote_displays") =
+                                            Some((df.active_display_id, df.displays));
+                                    }
+                                    continue;
+                                }
                                 if frame.ty == TYPE_SCREEN_PROFILE {
                                     if let Ok(profile) = ScreenProfileFrame::decode(&frame.payload) {
                                         receiver.on_profile_frame(&profile);
@@ -2130,6 +2167,128 @@ impl Node {
                                         continue;
                                     }
                                     let codec_tag = sf.codec_tag;
+                                    if codec_tag == tetherly_core::SCREEN_COMPRESS_H264 {
+                                        let is_idr = h264_annex_b_is_idr(&sf.bytes);
+                                        node.publish_screen_h264_unit(crate::runtime::H264AccessUnit {
+                                            seq: sf.seq,
+                                            width: sf.rect.w,
+                                            height: sf.rect.h,
+                                            is_idr,
+                                            ts_us: node.shared.clock.unix_us(),
+                                            data: sf.bytes.clone(),
+                                        });
+                                        let embedded = node
+                                            .shared
+                                            .screen_embedded_viewer
+                                            .load(Ordering::Relaxed);
+                                        let h264_last_ms = node
+                                            .shared
+                                            .screen_h264_consumer_last_ms
+                                            .load(Ordering::Acquire);
+                                        let now_mono_stamp =
+                                            node.shared.clock.monotonic_ms().saturating_add(1);
+                                        let h264_consumer_active = h264_last_ms > 0
+                                            && now_mono_stamp.saturating_sub(h264_last_ms) <= 3000;
+                                        let recording_active = node
+                                            .shared
+                                            .screen_recording
+                                            .try_lock()
+                                            .map(|g| g.is_some())
+                                            .unwrap_or(true);
+                                        let watermark_active =
+                                            node.shared.screen_watermark.read().unwrap().enabled
+                                                || node
+                                                    .shared
+                                                    .screen_peer_watermark_enforced
+                                                    .load(Ordering::Relaxed);
+                                        let annotations_active = !node
+                                            .shared
+                                            .screen_annotations
+                                            .read()
+                                            .unwrap()
+                                            .is_empty();
+                                        let laser_active = node
+                                            .shared
+                                            .screen_laser_pointer
+                                            .read()
+                                            .unwrap()
+                                            .is_some();
+                                        if embedded
+                                            && h264_consumer_active
+                                            && !recording_active
+                                            && !watermark_active
+                                            && !annotations_active
+                                            && !laser_active
+                                        {
+                                            let is_gap = receiver.last_seq() != 0
+                                                && sf.seq > receiver.last_seq() + 1;
+                                            match receiver.apply(&sf) {
+                                                Ok(acked) => {
+                                                    *node
+                                                        .shared
+                                                        .screen_rx_stats
+                                                        .lock()
+                                                        .expect("screen rx") = receiver.stats();
+                                                    *node
+                                                        .shared
+                                                        .screen_latency_stats
+                                                        .lock()
+                                                        .expect("latency stats") =
+                                                        receiver.latency_report();
+                                                    if is_gap {
+                                                        let req = ControlMsg::KeyframeRequest;
+                                                        if let Ok(f) = req.to_frame() {
+                                                            let r_len = (f.payload.len() + 12) as u64;
+                                                            if sess.send_bounded(f).await.is_ok() {
+                                                                node.shared
+                                                                    .telemetry
+                                                                    .record_screen_tx(r_len);
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Some(seq) = acked {
+                                                        node.shared
+                                                            .screen_last_rx_codec_tag
+                                                            .store(codec_tag, Ordering::Relaxed);
+                                                        node.clear_screen_last_error();
+                                                        if !first_frame_logged {
+                                                            first_frame_logged = true;
+                                                            tracing::info!(
+                                                                seq = sf.seq,
+                                                                codec_tag,
+                                                                w = sf.rect.w,
+                                                                h = sf.rect.h,
+                                                                is_idr,
+                                                                "first H.264 screen frame forwarded (WebCodecs pass-through)"
+                                                            );
+                                                        }
+                                                        let ack = ControlMsg::Ack { seq };
+                                                        if let Ok(f) = ack.to_frame() {
+                                                            let a_len =
+                                                                (f.payload.len() + 12) as u64;
+                                                            if sess.send_bounded(f).await.is_ok() {
+                                                                node.shared
+                                                                    .telemetry
+                                                                    .record_screen_tx(a_len);
+                                                            }
+                                                        }
+                                                    }
+                                                    continue;
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!(
+                                                        %e,
+                                                        "screen receiver rejected frame; closing viewer"
+                                                    );
+                                                    node.set_screen_last_error(format!(
+                                                        "screen receiver rejected frame: {e}"
+                                                    ));
+                                                    close_reason = "receiver_error";
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
                                     // Decode by the frame's wire tag:
                                     // zstd (1) or H.264 (3, ADR-079).
                                     let present_frame = if sf.codec_tag == tetherly_core::SCREEN_COMPRESS_MOTION_SCROLL
@@ -3136,63 +3295,12 @@ impl Node {
                                                 let arrival_us = node.shared.clock.unix_us();
                                                 receiver.push_playout(present_frame, arrival_us);
                                                 while let ScreenPlayoutAction::Play(ready_frame) = receiver.pop_playout(arrival_us) {
-                                                    let mut presented_frame = ready_frame;
-                                                    {
-                                                        let wm_cfg = node.shared.screen_watermark.read().unwrap();
-                                                        if wm_cfg.enabled {
-                                                            let peer_id_str = node
-                                                                .shared
-                                                                .screen_peer
-                                                                .lock()
-                                                                .ok()
-                                                                .and_then(|g| g.clone())
-                                                                .map(|p| p.to_string())
-                                                                .unwrap_or_else(|| "peer".to_string());
-                                                            let time_str = format!("{}", arrival_us / 1_000_000);
-                                                            if let Ok(applied) = presented_frame.apply_watermark(&wm_cfg, &peer_id_str, &time_str) {
-                                                                if applied {
-                                                                    node.shared.screen_watermark_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    {
-                                                        let now_ms = arrival_us / 1_000;
-                                                        let annotations = node.shared.screen_annotations.read().unwrap();
-                                                        if !annotations.is_empty() {
-                                                            let _ = presented_frame.apply_annotations(&annotations, now_ms);
-                                                        }
-                                                        if let Some(laser) = node.shared.screen_laser_pointer.read().unwrap().as_ref() {
-                                                            let _ = presented_frame.apply_laser_pointer(laser);
-                                                        }
-                                                    }
-                                                    if !node
-                                                        .shared
-                                                        .screen_embedded_viewer
-                                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                                    {
-                                                        let _ = node
-                                                            .shared
-                                                            .screen_sink
-                                                            .present(&presented_frame);
-                                                    }
-                                                    node.clear_screen_last_error();
-                                                    if !first_frame_logged {
-                                                        first_frame_logged = true;
-                                                        let has_nonzero = presented_frame
-                                                            .bytes
-                                                            .chunks_exact(4)
-                                                            .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
-                                                        tracing::info!(
-                                                            seq = presented_frame.seq,
-                                                            codec_tag,
-                                                            w = presented_frame.rect.w,
-                                                            h = presented_frame.rect.h,
-                                                            non_zero = has_nonzero,
-                                                            "first screen frame decoded and presented"
-                                                        );
-                                                    }
-                                                    node.publish_screen_last_frame(presented_frame.clone());
+                                                    node.present_and_record_frame(
+                                                        ready_frame,
+                                                        arrival_us,
+                                                        codec_tag,
+                                                        &mut first_frame_logged,
+                                                    );
                                                 }
                                                 *node
                                                     .shared
@@ -3284,6 +3392,11 @@ impl Node {
                     node.shared
                         .screen_peer_watermark_enforced
                         .store(false, std::sync::atomic::Ordering::Relaxed);
+                    *node
+                        .shared
+                        .screen_remote_displays
+                        .lock()
+                        .expect("remote_displays") = None;
                     true
                 } else {
                     false
@@ -3327,6 +3440,7 @@ impl Node {
         *self.shared.screen_metric_ref_frame.write().unwrap() = None;
         *self.shared.screen_prev_frame.lock().expect("prev frame") = None;
         *self.shared.screen_last_frame.lock().expect("last frame") = None;
+        *self.shared.screen_last_h264.lock().expect("last_h264") = None;
         self.shared
             .screen_last_rx_codec_tag
             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -5058,6 +5172,33 @@ impl Node {
                 sel.force_idr();
             }
         }
+        let effective_dirty = is_dirty
+            || is_pir_active
+            || is_ltr_recovery
+            || svc_cfg.is_enabled()
+            || is_motion
+            || is_tile
+            || is_tile_cache
+            || is_tile_batch;
+        // ADR-089: run adaptive squelch decision *before* full-frame compression
+        // so static frames suppressed by squelch skip CPU encoding and never
+        // advance or reset the H.264 encoder reference via `force_idr()`.
+        {
+            let mut engine = shared.screen_engine.lock().expect("screen");
+            if engine.state() != ScreenState::Streaming {
+                engine.consume_pacing(now_us);
+                return Ok(None);
+            }
+            let decision = engine.squelch_controller_mut().evaluate_decision(
+                effective_dirty,
+                dirty_ratio,
+                now_us,
+            );
+            if decision == tetherly_core::ScreenSquelchDecision::SquelchSkip {
+                engine.consume_pacing(now_us);
+                return Ok(None);
+            }
+        }
         const SCREEN_FRAME_HEADER_LEN: usize = 31;
         let fits_wire_budget = |f: &ScreenFrame| {
             SCREEN_FRAME_HEADER_LEN.saturating_add(f.bytes.len())
@@ -5188,21 +5329,13 @@ impl Node {
             return Ok(None);
         }
 
-        let effective_dirty = is_dirty
-            || is_pir_active
-            || is_ltr_recovery
-            || svc_cfg.is_enabled()
-            || is_motion
-            || is_tile
-            || is_tile_cache
-            || is_tile_batch;
         let log_codec_tag = frame.codec_tag;
         let log_w = frame.rect.w;
         let log_h = frame.rect.h;
         let log_wire_bytes = frame.bytes.len();
         let (pushed, sent_count, mut outbound) = {
             let mut engine = shared.screen_engine.lock().expect("screen");
-            let pushed = engine.push_with_damage_time(frame, effective_dirty, dirty_ratio, now_us);
+            let pushed = engine.push_with_time(frame, now_us);
             if pushed.is_none() {
                 engine.consume_pacing(now_us);
                 (None, 0, Vec::new())
@@ -5214,11 +5347,6 @@ impl Node {
             }
         };
         if pushed.is_none() {
-            // Suppressed by adaptive squelch due to static screen; reset H.264
-            // encoder reference if we compressed a frame that got dropped.
-            if let Some(sel) = &shared.screen_encode_codec {
-                sel.force_idr();
-            }
             return Ok(None);
         }
         if let Some(pseq) = pushed {
@@ -5664,14 +5792,15 @@ impl Node {
 
         let (mut codec, mut scale_pct, mut fps, mut profile, mut bitrate_kbps, mut qp_max) =
             match preset_name.as_str() {
+                "auto" => (2u8, 100u8, 60u8, 2u8, 6000u16, 30u8),
                 "ultra_smooth" => (2u8, 50u8, 20u8, 2u8, 600u16, 44u8),
-                "smooth" => (2, 75, 24, 2, 1000, 40),
-                "balanced" => (2, 100, 24, 1, 2000, 34),
+                "smooth" => (2, 75, 30, 2, 1500, 40),
+                "balanced" => (2, 100, 30, 1, 2500, 34),
                 "sharp" => (2, 100, 30, 1, 4500, 26),
                 "lossless" => (1, 100, 24, 1, 0, 0),
                 other => {
                     return Err(CoreError::InvalidPayload(format!(
-                        "unknown remote preset '{other}' (expected ultra_smooth|smooth|balanced|sharp|lossless)"
+                        "unknown remote preset '{other}' (expected auto|ultra_smooth|smooth|balanced|sharp|lossless)"
                     )));
                 }
             };
@@ -5711,12 +5840,7 @@ impl Node {
             qp_max = q.clamp(10, 51);
         }
 
-        let playout = if preset_name == "sharp" {
-            tetherly_core::ScreenPlayoutMode::Adaptive
-        } else {
-            tetherly_core::ScreenPlayoutMode::ZeroLatency
-        };
-        self.screen_set_playout_mode(playout);
+        self.screen_set_playout_mode(tetherly_core::ScreenPlayoutMode::ZeroLatency);
 
         self.send_screen_control(ControlMsg::SetStreamEncoder {
             codec,
@@ -5732,6 +5856,107 @@ impl Node {
         Ok(preset_name)
     }
 
+    /// Apply viewer-side overlays (watermark, annotations, laser), present to
+    /// the local sink when non-embedded, publish to `/api/v1/screen/frame`, and
+    /// append to any active screen recording session.
+    pub(super) fn present_and_record_frame(
+        &self,
+        mut presented_frame: ScreenFrame,
+        now_us: u64,
+        log_codec_tag: u8,
+        first_frame_logged: &mut bool,
+    ) {
+        {
+            let wm_cfg = self.shared.screen_watermark.read().unwrap();
+            if wm_cfg.enabled {
+                let peer_id_str = self
+                    .shared
+                    .screen_peer
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "peer".to_string());
+                let time_str = format!("{}", now_us / 1_000_000);
+                if let Ok(applied) =
+                    presented_frame.apply_watermark(&wm_cfg, &peer_id_str, &time_str)
+                {
+                    if applied {
+                        self.shared
+                            .screen_watermark_frames
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        {
+            let now_ms = now_us / 1_000;
+            let annotations = self.shared.screen_annotations.read().unwrap();
+            if !annotations.is_empty() {
+                let _ = presented_frame.apply_annotations(&annotations, now_ms);
+            }
+            if let Some(laser) = self.shared.screen_laser_pointer.read().unwrap().as_ref() {
+                let _ = presented_frame.apply_laser_pointer(laser);
+            }
+        }
+        if !self
+            .shared
+            .screen_embedded_viewer
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let _ = self.shared.screen_sink.present(&presented_frame);
+        }
+        self.clear_screen_last_error();
+        if !*first_frame_logged {
+            *first_frame_logged = true;
+            let has_nonzero = presented_frame
+                .bytes
+                .chunks_exact(4)
+                .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+            tracing::info!(
+                seq = presented_frame.seq,
+                codec_tag = log_codec_tag,
+                w = presented_frame.rect.w,
+                h = presented_frame.rect.h,
+                non_zero = has_nonzero,
+                "first screen frame decoded and presented"
+            );
+        }
+        self.publish_screen_last_frame(presented_frame.clone());
+        if let Ok(mut slot) = self.shared.screen_recording.try_lock() {
+            if let Some(sess) = slot.as_mut() {
+                if sess.writer.is_none() {
+                    let meta =
+                        ScreenRecordingMeta::from_frame(&presented_frame, sess.started_at_us);
+                    match std::fs::File::create(&sess.path) {
+                        Ok(file) => {
+                            match ScreenRecordingWriter::new(meta, std::io::BufWriter::new(file)) {
+                                Ok(w) => sess.writer = Some(w),
+                                Err(e) => {
+                                    tracing::warn!(%e, "screen recording header write failed")
+                                }
+                            }
+                        }
+                        Err(e) => tracing::warn!(
+                            %e,
+                            path = %sess.path.display(),
+                            "screen recording file create failed"
+                        ),
+                    }
+                }
+                if let Some(w) = sess.writer.as_mut() {
+                    if w.append(&presented_frame, now_us).is_ok() {
+                        sess.frames = sess.frames.saturating_add(1);
+                        sess.bytes = sess
+                            .bytes
+                            .saturating_add(presented_frame.bytes.len() as u64 + 32);
+                        sess.last_seq = presented_frame.seq;
+                    }
+                }
+            }
+        }
+    }
+
     /// Publish a decoded frame into `screen_last_frame` with a strictly
     /// monotonic generation id so reconnects / seq=0 test frames never stall.
     pub(super) fn publish_screen_last_frame(&self, frame: ScreenFrame) {
@@ -5742,6 +5967,109 @@ impl Node {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         drop(guard);
         self.shared.screen_frame_notify.notify_waiters();
+    }
+
+    /// Publish an encoded H.264 Annex-B access unit into `screen_last_h264`
+    /// with a strictly monotonic generation id for WebCodecs pass-through.
+    pub(super) fn publish_screen_h264_unit(&self, unit: crate::runtime::H264AccessUnit) {
+        let mut guard = self.shared.screen_last_h264.lock().expect("last_h264");
+        *guard = Some(unit);
+        self.shared
+            .screen_h264_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(guard);
+        self.shared.screen_h264_notify.notify_waiters();
+    }
+
+    /// Wait up to `timeout` for an encoded H.264 Annex-B access unit newer
+    /// than `after_gen`, packing `[gen: u64 LE][seq: u64 LE][w: u32 LE][h: u32 LE][flags: u32 LE (bit0=is_idr, bit1=1)][ts_us: u64 LE][annex_b_bytes]`.
+    pub async fn wait_screen_h264_chunk(
+        &self,
+        after_gen: u64,
+        timeout: std::time::Duration,
+    ) -> Option<Vec<u8>> {
+        let now_mono = self.shared.clock.monotonic_ms().saturating_add(1);
+        self.shared
+            .screen_h264_consumer_last_ms
+            .store(now_mono, Ordering::Release);
+
+        if after_gen == 0 {
+            let needs_kf = {
+                let guard = self.shared.screen_last_h264.lock().expect("last_h264");
+                guard.as_ref().is_none_or(|u| !u.is_idr)
+            };
+            if needs_kf {
+                static LAST_KF_REQ: std::sync::OnceLock<
+                    std::sync::Mutex<std::collections::HashMap<usize, u64>>,
+                > = std::sync::OnceLock::new();
+                let key = std::sync::Arc::as_ptr(&self.shared) as usize;
+                let should_send = {
+                    let map = LAST_KF_REQ
+                        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                    let mut guard = map.lock().expect("kf debounce");
+                    let prev = guard.get(&key).copied();
+                    let ok = prev.is_none_or(|t| now_mono.saturating_sub(t) >= 500);
+                    if ok {
+                        if guard.len() >= 64 {
+                            guard.clear();
+                        }
+                        guard.insert(key, now_mono);
+                    }
+                    ok
+                };
+                if should_send {
+                    let _ = self.send_screen_control(ControlMsg::KeyframeRequest).await;
+                }
+            }
+        }
+
+        let take_if_newer = || -> Option<Vec<u8>> {
+            let guard = self.shared.screen_last_h264.lock().expect("last_h264");
+            let h264_gen = self.shared.screen_h264_gen.load(Ordering::Acquire);
+            let unit = guard.as_ref()?;
+            if h264_gen == 0 || h264_gen <= after_gen {
+                return None;
+            }
+            let flags: u32 = if unit.is_idr { 0b11 } else { 0b10 };
+            let mut out = Vec::with_capacity(36 + unit.data.len());
+            out.extend_from_slice(&h264_gen.to_le_bytes());
+            out.extend_from_slice(&unit.seq.to_le_bytes());
+            out.extend_from_slice(&(unit.width as u32).to_le_bytes());
+            out.extend_from_slice(&(unit.height as u32).to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&unit.ts_us.to_le_bytes());
+            out.extend_from_slice(&unit.data);
+            Some(out)
+        };
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.shared.screen_h264_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(pkt) = take_if_newer() {
+                self.shared.screen_h264_consumer_last_ms.store(
+                    self.shared.clock.monotonic_ms().saturating_add(1),
+                    Ordering::Release,
+                );
+                return Some(pkt);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            if tokio::time::timeout(deadline - now, &mut notified)
+                .await
+                .is_err()
+            {
+                let pkt = take_if_newer()?;
+                self.shared.screen_h264_consumer_last_ms.store(
+                    self.shared.clock.monotonic_ms().saturating_add(1),
+                    Ordering::Release,
+                );
+                return Some(pkt);
+            }
+        }
     }
 
     /// Wait up to `timeout` for a viewer-received uncompressed screen frame
@@ -5867,5 +6195,451 @@ impl Node {
         self.shared
             .screen_profile_applied
             .store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod wave2_track1_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tetherly_core::{
+        ScreenDisplayInfo, ScreenPlayoutMode, ScreenSquelchMode, TrustStore as _, TrustedPeer,
+    };
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-w2t1-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn start_test_node(tag: &str) -> (Node, std::path::PathBuf) {
+        let dir = temp_dir(tag);
+        let node = Node::start(NodeConfig {
+            data_dir: dir.clone(),
+            loopback_only: true,
+            ui_port: 0,
+            ..NodeConfig::default()
+        })
+        .unwrap();
+        (node, dir)
+    }
+
+    #[test]
+    fn squelch_before_encode_skips_compress_and_force_idr() {
+        struct CountingCodec {
+            compress_calls: AtomicUsize,
+            force_idr_calls: AtomicUsize,
+        }
+        impl ScreenCodec for CountingCodec {
+            fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, CoreError> {
+                self.compress_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(vec![0xAA; raw.len().clamp(1, 32)])
+            }
+            fn decompress(
+                &self,
+                compressed: &[u8],
+                expected_len: usize,
+            ) -> Result<Vec<u8>, CoreError> {
+                let _ = compressed;
+                Ok(vec![0u8; expected_len])
+            }
+            fn wire_tag(&self) -> u8 {
+                tetherly_core::SCREEN_COMPRESS_H264
+            }
+            fn force_idr(&self) {
+                self.force_idr_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let (node, dir) = start_test_node("squelch");
+        let counting = Arc::new(CountingCodec {
+            compress_calls: AtomicUsize::new(0),
+            force_idr_calls: AtomicUsize::new(0),
+        });
+        node.set_screen_full_frame_codec_for_test(Some(counting.clone()));
+        node.screen_set_squelch_mode(ScreenSquelchMode::Aggressive);
+        {
+            let now_us = node.shared.clock.unix_us();
+            let mut engine = node.shared.screen_engine.lock().unwrap();
+            engine.allow();
+            let _ = engine.on_control_with_time(ControlMsg::Start, now_us);
+        }
+
+        let rect = tetherly_core::ScreenRect::new(0, 0, 16, 16).unwrap();
+        let frame1 = ScreenFrame::raw(
+            1,
+            rect,
+            tetherly_core::PixelFormat::Bgra8,
+            vec![7u8; 16 * 16 * 4],
+        )
+        .unwrap();
+        let out1 = Node::encode_pump_outbound(
+            &node.shared,
+            frame1,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(out1.is_some(), "initial dirty frame must encode and send");
+        assert_eq!(counting.compress_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Advance past Aggressive squelch threshold (150ms) and push identical frame.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let frame2 = ScreenFrame::raw(
+            2,
+            rect,
+            tetherly_core::PixelFormat::Bgra8,
+            vec![7u8; 16 * 16 * 4],
+        )
+        .unwrap();
+        let out2 = Node::encode_pump_outbound(
+            &node.shared,
+            frame2,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(
+            out2.is_none(),
+            "static frame past squelch threshold must skip"
+        );
+        assert_eq!(
+            counting.compress_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "squelched static frame must not invoke compress_frame"
+        );
+        assert_eq!(
+            counting.force_idr_calls.load(AtomicOrdering::SeqCst),
+            0,
+            "squelched static frame must not call force_idr"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_screen_h264_chunk_packs_and_triggers_keyframe_request() {
+        let (node, dir) = start_test_node("h264-chunk");
+
+        let (ctl_tx, mut ctl_rx) = mpsc::channel::<ControlMsg>(8);
+        *node.shared.screen_ctl.lock().await = Some(ctl_tx);
+
+        // Absent cache + after_gen=0 triggers KeyframeRequest and updates consumer timestamp.
+        let empty = node
+            .wait_screen_h264_chunk(0, std::time::Duration::from_millis(10))
+            .await;
+        assert!(empty.is_none());
+        assert!(
+            node.shared
+                .screen_h264_consumer_last_ms
+                .load(Ordering::Acquire)
+                > 0
+        );
+        assert!(matches!(ctl_rx.try_recv(), Ok(ControlMsg::KeyframeRequest)));
+
+        // Publish non-IDR unit.
+        assert!(!h264_annex_b_is_idr(&[0, 0, 0, 1, 0x41, 1, 2, 3]));
+        node.publish_screen_h264_unit(crate::runtime::H264AccessUnit {
+            seq: 42,
+            width: 1280,
+            height: 720,
+            is_idr: false,
+            ts_us: 987_654,
+            data: vec![0, 0, 0, 1, 0x41, 1, 2, 3],
+        });
+        let pkt1 = node
+            .wait_screen_h264_chunk(0, std::time::Duration::from_millis(50))
+            .await
+            .expect("h264 chunk 1");
+        assert_eq!(u64::from_le_bytes(pkt1[0..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(pkt1[8..16].try_into().unwrap()), 42);
+        assert_eq!(u32::from_le_bytes(pkt1[16..20].try_into().unwrap()), 1280);
+        assert_eq!(u32::from_le_bytes(pkt1[20..24].try_into().unwrap()), 720);
+        assert_eq!(u32::from_le_bytes(pkt1[24..28].try_into().unwrap()), 0b10);
+        assert_eq!(
+            u64::from_le_bytes(pkt1[28..36].try_into().unwrap()),
+            987_654
+        );
+        assert_eq!(&pkt1[36..], &[0, 0, 0, 1, 0x41, 1, 2, 3]);
+
+        // Publish IDR unit (SPS + IDR) and wait after gen=1.
+        let idr_bytes = vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 9];
+        assert!(h264_annex_b_is_idr(&idr_bytes));
+        node.publish_screen_h264_unit(crate::runtime::H264AccessUnit {
+            seq: 43,
+            width: 1280,
+            height: 720,
+            is_idr: true,
+            ts_us: 999_000,
+            data: idr_bytes.clone(),
+        });
+        let pkt2 = node
+            .wait_screen_h264_chunk(1, std::time::Duration::from_millis(50))
+            .await
+            .expect("h264 chunk 2");
+        assert_eq!(u64::from_le_bytes(pkt2[0..8].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(pkt2[24..28].try_into().unwrap()), 0b11);
+        assert_eq!(&pkt2[36..], idr_bytes.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn zerolatency_immediate_playout_records_frames() {
+        let (node, dir) = start_test_node("zl-rec");
+        node.screen_set_playout_mode(ScreenPlayoutMode::ZeroLatency);
+        node.shared
+            .screen_embedded_viewer
+            .store(true, Ordering::Relaxed);
+
+        let rec_path = dir.join("capture.trec");
+        let rep_start = node
+            .screen_start_recording(Some(rec_path.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        assert!(rep_start.active);
+
+        let rect = tetherly_core::ScreenRect::new(0, 0, 8, 8).unwrap();
+        let frame = ScreenFrame::raw(
+            1,
+            rect,
+            tetherly_core::PixelFormat::Bgra8,
+            vec![9u8; 8 * 8 * 4],
+        )
+        .unwrap();
+        let mut receiver = ScreenReceiver::with_playout_mode(ScreenPlayoutMode::ZeroLatency);
+        let now_us = node.shared.clock.unix_us();
+        let ack = receiver.apply(&frame).unwrap();
+        assert_eq!(ack, Some(1));
+        receiver.push_playout(frame, now_us);
+
+        let mut first_logged = false;
+        let mut played = 0u64;
+        while let ScreenPlayoutAction::Play(ready) = receiver.pop_playout(now_us) {
+            let tag = ready.codec_tag;
+            node.present_and_record_frame(ready, now_us, tag, &mut first_logged);
+            played += 1;
+        }
+        assert_eq!(played, 1, "ZeroLatency must emit frame immediately");
+        assert_eq!(node.screen_recording_report().frames_recorded, 1);
+
+        let rep_stop = node.screen_stop_recording().await.unwrap();
+        assert!(!rep_stop.active);
+        assert!(std::fs::metadata(&rec_path).unwrap().len() > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn presets_include_auto_and_zerolatency_upgrades() {
+        let (node, dir) = start_test_node("presets");
+        let (ctl_tx, mut ctl_rx) = mpsc::channel::<ControlMsg>(8);
+        *node.shared.screen_ctl.lock().await = Some(ctl_tx);
+
+        // "auto" preset -> ZeroLatency + (2, 100, 60, 2, 6000, 30)
+        let applied = node
+            .screen_apply_remote_preset(&tetherly_api::RemoteSessionPresetRequest {
+                preset: Some("auto".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(applied, "auto");
+        assert_eq!(node.screen_playout_mode(), ScreenPlayoutMode::ZeroLatency);
+        assert_eq!(
+            ctl_rx.try_recv().unwrap(),
+            ControlMsg::SetStreamEncoder {
+                codec: 2,
+                scale_pct: 100,
+                fps: 60,
+                profile: 2,
+                bitrate_kbps: 6000,
+                qp_max: 30,
+            }
+        );
+
+        // "smooth" -> 30 FPS / 1500 kbps / ZeroLatency
+        node.screen_apply_remote_preset(&tetherly_api::RemoteSessionPresetRequest {
+            preset: Some("smooth".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            ctl_rx.try_recv().unwrap(),
+            ControlMsg::SetStreamEncoder {
+                codec: 2,
+                scale_pct: 75,
+                fps: 30,
+                profile: 2,
+                bitrate_kbps: 1500,
+                qp_max: 40,
+            }
+        );
+
+        // "balanced" -> 30 FPS / 2500 kbps / ZeroLatency
+        node.screen_apply_remote_preset(&tetherly_api::RemoteSessionPresetRequest {
+            preset: Some("balanced".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            ctl_rx.try_recv().unwrap(),
+            ControlMsg::SetStreamEncoder {
+                codec: 2,
+                scale_pct: 100,
+                fps: 30,
+                profile: 1,
+                bitrate_kbps: 2500,
+                qp_max: 34,
+            }
+        );
+
+        // "sharp" -> ZeroLatency
+        node.screen_apply_remote_preset(&tetherly_api::RemoteSessionPresetRequest {
+            preset: Some("sharp".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(node.screen_playout_mode(), ScreenPlayoutMode::ZeroLatency);
+        let _ = ctl_rx.try_recv();
+
+        // Unknown preset error mentions "auto"
+        let err = node
+            .screen_apply_remote_preset(&tetherly_api::RemoteSessionPresetRequest {
+                preset: Some("nonexistent".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("auto|"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn type_screen_displays_syncs_remote_displays_and_switch() {
+        let (host, dir_h) = start_test_node("disp-host");
+        let (viewer, dir_v) = start_test_node("disp-viewer");
+
+        let host_displays = vec![
+            ScreenDisplayInfo::new(0, "Host Primary", 2560, 1440, 100, true, false),
+            ScreenDisplayInfo::new(1, "Host Secondary", 1920, 1080, 100, false, false),
+        ];
+        host.screen_set_displays(host_displays);
+        host.screen_allow();
+
+        // Establish trust between host and viewer.
+        host.shared
+            .trust
+            .lock()
+            .unwrap()
+            .put(TrustedPeer {
+                device_id: viewer.identity().device_id().clone(),
+                id_pk: *viewer.identity().id_pk(),
+                n_pk: *viewer.identity().n_pk(),
+                alias: "viewer".into(),
+                paired_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+        viewer
+            .shared
+            .trust
+            .lock()
+            .unwrap()
+            .put(TrustedPeer {
+                device_id: host.identity().device_id().clone(),
+                id_pk: *host.identity().id_pk(),
+                n_pk: *host.identity().n_pk(),
+                alias: "host".into(),
+                paired_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let host_handle = host.clone_handle();
+        let accept_task = tokio::spawn(async move {
+            let (stream, peer_addr) = listener.accept().await.unwrap();
+            host_handle.accept_screen(stream, peer_addr).await.unwrap();
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = stream.set_nodelay(true);
+        let mut cfg = viewer.session_config_inner(true);
+        cfg.pin = None;
+        cfg.screen_only = true;
+        let sess = dial_session(stream, addr, &cfg).await.unwrap();
+        viewer.attach_screen_client(sess).await;
+        accept_task.await.unwrap();
+
+        // Before TYPE_SCREEN_DISPLAYS arrives, switching display 1 forwards directly without failing locally.
+        let early_sw = viewer.screen_switch_display(1).await.unwrap();
+        assert_eq!(early_sw.active_display_id, 1);
+
+        // Now start streaming -> host sends TYPE_SCREEN_DISPLAYS.
+        viewer.screen_start().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let rep = viewer.screen_display_report();
+            if rep.displays.len() == 2 && rep.displays[1].title == "Host Secondary" {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for remote displays sync: {rep:?}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Switching to a valid remote display succeeds and updates host.
+        let sw_ok = viewer.screen_switch_display(0).await.unwrap();
+        assert_eq!(sw_ok.active_display_id, 0);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while host.screen_active_display_id() != 0 {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("host did not switch back to display 0");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Switching to a non-existent remote display is rejected.
+        let sw_err = viewer.screen_switch_display(9).await.unwrap_err();
+        assert!(sw_err.to_string().contains("not found"), "{sw_err}");
+
+        // Stopping clears remote displays on disconnect.
+        let _ = viewer.screen_stop_reported().await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while viewer
+            .shared
+            .screen_remote_displays
+            .lock()
+            .unwrap()
+            .is_some()
+        {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("screen_remote_displays was not cleared on disconnect");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_h);
+        let _ = std::fs::remove_dir_all(&dir_v);
     }
 }

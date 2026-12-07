@@ -330,6 +330,13 @@ pub trait ScreenSource: Send + Sync {
     fn switch_display(&self, _display_id: u8) -> Result<(), CoreError> {
         Ok(())
     }
+
+    /// Virtual-screen desktop bounds `(left, top, width, height)` for the
+    /// currently active captured display, if known (used to map session input
+    /// coordinates accurately onto secondary displays).
+    fn active_display_rect(&self) -> Option<(i32, i32, u32, u32)> {
+        None
+    }
 }
 
 /// Transform a raw pixel body to or form the wire format carried in

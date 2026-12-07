@@ -266,6 +266,14 @@ impl Node {
         &self,
         events: &[tetherly_api::RemoteInputItem],
     ) -> Result<u32, CoreError> {
+        for item in events {
+            if let tetherly_api::RemoteInputItem::Text { text } = item {
+                Self::validate_remote_text(text)?;
+            }
+        }
+        let keymap = self.resolve_remote_session_keymap();
+        let wheel_speed = self.policy_wheel_speed();
+
         let mut slot = self
             .shared
             .remote_session_input
@@ -279,30 +287,39 @@ impl Node {
         let mut rem_y = ch.rem_y;
         let mut out = Vec::with_capacity(events.len() + 2);
         for item in events {
-            match *item {
+            match item {
                 tetherly_api::RemoteInputItem::Move { x, y } => {
-                    let cx = x.clamp(0, tetherly_core::SCREEN_UNITS);
-                    let cy = y.clamp(0, tetherly_core::SCREEN_UNITS);
+                    let cx = (*x).clamp(0, tetherly_core::SCREEN_UNITS);
+                    let cy = (*y).clamp(0, tetherly_core::SCREEN_UNITS);
                     rem_x = cx;
                     rem_y = cy;
                     out.push(InputEvent::move_to(next_seq, cx, cy));
                     next_seq = next_seq.saturating_add(1);
                 }
                 tetherly_api::RemoteInputItem::Button { mask, down } => {
-                    out.push(InputEvent::button(next_seq, mask, down));
+                    out.push(InputEvent::button(next_seq, *mask, *down));
                     next_seq = next_seq.saturating_add(1);
                 }
                 tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
-                    out.push(InputEvent::wheel(
-                        next_seq,
-                        dx.clamp(-20, 20),
-                        dy.clamp(-20, 20),
-                    ));
+                    let (sdx, sdy) = Self::scale_remote_wheel(*dx, *dy, wheel_speed);
+                    out.push(InputEvent::wheel(next_seq, sdx, sdy));
                     next_seq = next_seq.saturating_add(1);
                 }
                 tetherly_api::RemoteInputItem::Key { code, down, mods } => {
-                    out.push(InputEvent::key(next_seq, code, down, mods.unwrap_or(0)));
+                    let remapped = keymap.remap_vk(*code);
+                    out.push(InputEvent::key(
+                        next_seq,
+                        remapped,
+                        *down,
+                        mods.unwrap_or(0),
+                    ));
                     next_seq = next_seq.saturating_add(1);
+                }
+                tetherly_api::RemoteInputItem::Text { text } => {
+                    for ch_val in text.chars() {
+                        out.push(InputEvent::unicode(next_seq, ch_val as u32));
+                        next_seq = next_seq.saturating_add(1);
+                    }
                 }
                 tetherly_api::RemoteInputItem::ReleaseAll => {
                     let s1 = next_seq;
@@ -738,17 +755,22 @@ impl Node {
                 s.state.last_activity_ms = now_ms;
             }
         }
-        // Session-scoped keymap: for legacy full-grab sessions, the host's
-        // suggested preset drives how this controller's keystrokes are
-        // remapped for the lifetime of the session (cleared on close). Embedded
-        // sessions never alter physical roaming keymaps.
-        if !state.embedded {
-            if let Some(profile) = frame.keymap_profile.as_deref() {
-                if tetherly_core::KeyMapProfile::from_preset(profile).is_some() {
-                    *self.shared.remote_session_keymap.lock().expect("rs_keymap") =
-                        Some(profile.to_string());
-                }
+        // Session-scoped keymap: both embedded and native-viewer sessions
+        // initialize `remote_session_keymap` from the host's suggested preset
+        // (or platform-pair auto-detection), cleared on close. Embedded sessions
+        // keep this scoped to `remote_session_keymap` and never alter physical
+        // roaming keymaps.
+        let initial_keymap = match frame.keymap_profile.as_deref().map(str::trim) {
+            Some(profile) if profile.eq_ignore_ascii_case("auto") => {
+                self.auto_remote_session_keymap_for_peer(&peer_str)
             }
+            Some(profile) => tetherly_core::KeyMapProfile::from_preset(profile)
+                .map(|p| p.name)
+                .or_else(|| self.auto_remote_session_keymap_for_peer(&peer_str)),
+            None => self.auto_remote_session_keymap_for_peer(&peer_str),
+        };
+        *self.shared.remote_session_keymap.lock().expect("rs_keymap") = initial_keymap;
+        if !state.embedded {
             self.enter_session();
             {
                 let mut guard = self.shared.remote_session.lock().expect("remote_session");

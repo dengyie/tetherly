@@ -47,13 +47,26 @@ pub(super) async fn post_remote_session_stop(node: &Node, body: &[u8]) -> Handle
     }
 }
 
-/// `PATCH /remote/session/preset` (ADR-138): dynamically update encoder preset / parameters.
+/// `PATCH /remote/session/preset` (ADR-138): dynamically update encoder preset / parameters / keymap.
 pub(super) async fn patch_remote_session_preset(node: &Node, body: &[u8]) -> Handled {
     let req = parse_body::<RemoteSessionPresetRequest>(body)?;
-    match node.screen_apply_remote_preset(&req).await {
-        Ok(_) => Ok(json(200, &node.remote_session_status_v1())),
-        Err(e) => Err(core_error(e)),
+    if let Some(km) = req.keymap.as_deref() {
+        node.set_remote_session_keymap_override(Some(km))
+            .map_err(core_error)?;
     }
+    let has_encoder_fields = req.preset.is_some()
+        || req.codec.is_some()
+        || req.scale_pct.is_some()
+        || req.fps.is_some()
+        || req.bitrate_kbps.is_some()
+        || req.profile.is_some()
+        || req.qp_max.is_some();
+    if has_encoder_fields {
+        node.screen_apply_remote_preset(&req)
+            .await
+            .map_err(core_error)?;
+    }
+    Ok(json(200, &node.remote_session_status_v1()))
 }
 
 /// `POST /remote/session/input` (ADR-138): inject pointer/wheel/keyboard events into active session.

@@ -1,6 +1,9 @@
 // Helpers for interactive Remote Desktop canvas: DOM KeyboardEvent.code to
-// Windows VK mapping, normalized [0, 10000] coordinate projection, and
-// binary RGBA8 frame decoding ([gen: u64 LE][w: u32 LE][h: u32 LE][RGBA8]).
+// Windows VK mapping, normalized [0, 10000] coordinate projection,
+// fractional wheel accumulation, remote shortcut sequences, and
+// zero-copy binary RGBA8 frame decoding ([gen: u64 LE][w: u32 LE][h: u32 LE][RGBA8]).
+
+import type { RemoteInputItem } from "../api/gen/api";
 
 export const REMOTE_SCREEN_UNITS = 10000;
 export const FRAME_HEADER_BYTES = 16;
@@ -23,6 +26,9 @@ const NAMED_VK: Record<string, number> = {
   AltRight: 0xa5,
   Pause: 0x13,
   CapsLock: 0x14,
+  KanaMode: 0x15,
+  Lang1: 0x15,
+  Lang2: 0x19,
   Escape: 0x1b,
   Space: 0x20,
   PageUp: 0x21,
@@ -43,11 +49,18 @@ const NAMED_VK: Record<string, number> = {
   ContextMenu: 0x5d,
   NumLock: 0x90,
   ScrollLock: 0x91,
+  NumpadEqual: 0x92,
   NumpadMultiply: 0x6a,
   NumpadAdd: 0x6b,
   NumpadSubtract: 0x6d,
   NumpadDecimal: 0x6e,
   NumpadDivide: 0x6f,
+  BrowserBack: 0xa6,
+  BrowserForward: 0xa7,
+  AudioVolumeMute: 0xad,
+  AudioVolumeDown: 0xae,
+  AudioVolumeUp: 0xaf,
+  MediaPlayPause: 0xb3,
   Semicolon: 0xba,
   Equal: 0xbb,
   Comma: 0xbc,
@@ -55,8 +68,10 @@ const NAMED_VK: Record<string, number> = {
   Period: 0xbe,
   Slash: 0xbf,
   Backquote: 0xc0,
+  IntlRo: 0xc1,
   BracketLeft: 0xdb,
   Backslash: 0xdc,
+  IntlYen: 0xdc,
   BracketRight: 0xdd,
   Quote: 0xde,
   IntlBackslash: 0xe2,
@@ -87,6 +102,22 @@ export function domCodeToWinVk(code: string): number | null {
     if (Number.isInteger(n) && n >= 1 && n <= 24) return 0x70 + (n - 1);
   }
   return null;
+}
+
+/** Return true if `code` is a modifier key whose `repeat` events should not flood the link. */
+export function isModifierDomCode(code: string): boolean {
+  return (
+    code === "ShiftLeft" ||
+    code === "ShiftRight" ||
+    code === "ControlLeft" ||
+    code === "ControlRight" ||
+    code === "AltLeft" ||
+    code === "AltRight" ||
+    code === "MetaLeft" ||
+    code === "MetaRight" ||
+    code === "OSLeft" ||
+    code === "OSRight"
+  );
 }
 
 /** Encode Web modifier flags into Tetherly's compact 4-bit wire mask. */
@@ -130,7 +161,8 @@ export function computeContainRect(
 
 /**
  * Project DOM pointer coordinates inside `rect` onto normalized [0, 10000]
- * virtual screen coordinates, returning `null` if `rect` has non-positive size.
+ * virtual screen coordinates. Returns `null` if `rect` has non-positive size
+ * or the pointer lies outside the rendered video rectangle (e.g. letterbox bars).
  */
 export function mapClientPointToRemote(
   clientX: number,
@@ -138,13 +170,143 @@ export function mapClientPointToRemote(
   rect: { left: number; top: number; width: number; height: number },
 ): { x: number; y: number } | null {
   if (!(rect.width > 0) || !(rect.height > 0)) return null;
-  const nx = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-  const ny = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+  if (
+    clientX < rect.left ||
+    clientX > rect.left + rect.width ||
+    clientY < rect.top ||
+    clientY > rect.top + rect.height
+  ) {
+    return null;
+  }
+  const nx = (clientX - rect.left) / rect.width;
+  const ny = (clientY - rect.top) / rect.height;
   return {
     x: Math.round(nx * REMOTE_SCREEN_UNITS),
     y: Math.round(ny * REMOTE_SCREEN_UNITS),
   };
 }
+
+/**
+ * Accumulate fractional trackpad / wheel pixel deltas and emit integer remote
+ * scroll detents while preserving sub-step remainders for smooth precision.
+ */
+export class WheelAccumulator {
+  private accX = 0;
+  private accY = 0;
+  private readonly step: number;
+  private readonly maxDetents: number;
+
+  constructor(step = 40, maxDetents = 10) {
+    this.step = Math.max(1, step);
+    this.maxDetents = Math.max(1, maxDetents);
+  }
+
+  reset(): void {
+    this.accX = 0;
+    this.accY = 0;
+  }
+
+  push(deltaX: number, deltaY: number, deltaMode = 0): { dx: number; dy: number } | null {
+    const mult = deltaMode === 1 ? this.step : deltaMode === 2 ? this.step * 3 : 1;
+    this.accX += deltaX * mult;
+    this.accY += -deltaY * mult;
+
+    const rawDx = Math.trunc(this.accX / this.step);
+    const rawDy = Math.trunc(this.accY / this.step);
+    this.accX -= rawDx * this.step;
+    this.accY -= rawDy * this.step;
+
+    const dx = Math.max(-this.maxDetents, Math.min(this.maxDetents, rawDx));
+    const dy = Math.max(-this.maxDetents, Math.min(this.maxDetents, rawDy));
+    if (dx === 0 && dy === 0) return null;
+    return { dx, dy };
+  }
+}
+
+export type RemoteShortcut = {
+  id: string;
+  label: string;
+  hint: string;
+  events: () => RemoteInputItem[];
+};
+
+const VK_MOD_MASK: Record<number, number> = {
+  0xa0: MOD_SHIFT,
+  0xa1: MOD_SHIFT,
+  0xa2: MOD_CTRL,
+  0xa3: MOD_CTRL,
+  0xa4: MOD_ALT,
+  0xa5: MOD_ALT,
+  0x5b: MOD_META,
+  0x5c: MOD_META,
+};
+
+function buildKeyChord(codes: number[]): RemoteInputItem[] {
+  const out: RemoteInputItem[] = [];
+  let mods = 0;
+  for (const code of codes) {
+    mods |= VK_MOD_MASK[code] ?? 0;
+    out.push({ kind: "key", code, down: true, mods });
+  }
+  for (let i = codes.length - 1; i >= 0; i -= 1) {
+    const code = codes[i];
+    const releaseMods = mods;
+    mods &= ~(VK_MOD_MASK[code] ?? 0);
+    out.push({ kind: "key", code, down: false, mods: releaseMods });
+  }
+  return out;
+}
+
+export const REMOTE_SHORTCUTS: readonly RemoteShortcut[] = [
+  {
+    id: "ctrl_alt_del",
+    label: "Ctrl+Alt+Del",
+    hint: "发送系统安全组合键",
+    events: () => buildKeyChord([NAMED_VK.ControlLeft, NAMED_VK.AltLeft, NAMED_VK.Delete]),
+  },
+  {
+    id: "alt_tab",
+    label: "Alt+Tab",
+    hint: "切换远端窗口",
+    events: () => buildKeyChord([NAMED_VK.AltLeft, NAMED_VK.Tab]),
+  },
+  {
+    id: "win_cmd",
+    label: "Win / Cmd",
+    hint: "打开开始菜单或聚焦系统启动器",
+    events: () => buildKeyChord([NAMED_VK.MetaLeft]),
+  },
+  {
+    id: "win_d",
+    label: "Win+D",
+    hint: "显示或恢复远端桌面",
+    events: () => buildKeyChord([NAMED_VK.MetaLeft, 0x44]),
+  },
+  {
+    id: "ctrl_shift_esc",
+    label: "Ctrl+Shift+Esc",
+    hint: "打开任务管理器",
+    events: () => buildKeyChord([NAMED_VK.ControlLeft, NAMED_VK.ShiftLeft, NAMED_VK.Escape]),
+  },
+  {
+    id: "alt_f4",
+    label: "Alt+F4",
+    hint: "关闭当前远端窗口",
+    events: () => buildKeyChord([NAMED_VK.AltLeft, 0x73]),
+  },
+  {
+    id: "cmd_space",
+    label: "Cmd+Space",
+    hint: "打开 macOS Spotlight",
+    events: () => buildKeyChord([NAMED_VK.MetaLeft, NAMED_VK.Space]),
+  },
+  {
+    id: "print_screen",
+    label: "PrintScreen",
+    hint: "发送系统截屏按键",
+    events: () => buildKeyChord([NAMED_VK.PrintScreen]),
+  },
+];
 
 export type DecodedBinaryFrame = {
   seq: number;
@@ -156,6 +318,7 @@ export type DecodedBinaryFrame = {
 /**
  * Parse a binary frame returned by `GET /api/v1/screen/frame`:
  * `[seq: u64 LE][width: u32 LE][height: u32 LE][RGBA8 pixels]`.
+ * Uses a zero-copy `Uint8ClampedArray` view when backed by an `ArrayBuffer`.
  */
 export function parseBinaryFrame(bytes: Uint8Array): DecodedBinaryFrame | null {
   if (bytes.byteLength < FRAME_HEADER_BYTES) return null;
@@ -166,10 +329,12 @@ export function parseBinaryFrame(bytes: Uint8Array): DecodedBinaryFrame | null {
   const width = view.getUint32(8, true);
   const height = view.getUint32(12, true);
   if (width === 0 || height === 0) return null;
-  const expected = FRAME_HEADER_BYTES + width * height * 4;
+  const payloadBytes = width * height * 4;
+  const expected = FRAME_HEADER_BYTES + payloadBytes;
   if (bytes.byteLength !== expected) return null;
-  const slice = bytes.subarray(FRAME_HEADER_BYTES, expected);
-  const rgba = new Uint8ClampedArray(slice.byteLength);
-  rgba.set(slice);
+  const rgba =
+    bytes.buffer instanceof ArrayBuffer
+      ? new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + FRAME_HEADER_BYTES, payloadBytes)
+      : new Uint8ClampedArray(bytes.subarray(FRAME_HEADER_BYTES, expected));
   return { seq, width, height, rgba };
 }

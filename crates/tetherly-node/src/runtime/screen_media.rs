@@ -461,9 +461,9 @@ impl Node {
             .map(|f| f.trim().to_ascii_lowercase())
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| "bmp".to_string());
-        if fmt != "bmp" && fmt != "raw" && fmt != "json" {
+        if fmt != "bmp" && fmt != "png" && fmt != "raw" && fmt != "json" {
             return Err(CoreError::InvalidConfig(format!(
-                "unsupported snapshot format: {fmt} (supported: bmp, raw, json)"
+                "unsupported snapshot format: {fmt} (supported: bmp, png, raw, json)"
             )));
         }
 
@@ -558,6 +558,9 @@ impl Node {
         // 5. Encode image bytes
         let (bytes, final_fmt) = if fmt == "raw" {
             (frame.bytes.clone(), "raw".to_string())
+        } else if fmt == "png" {
+            let png_bytes = encode_frame_png_rgba(&frame, privacy_active)?;
+            (png_bytes, "png".to_string())
         } else {
             let bmp = frame.to_bmp()?;
             (bmp, "bmp".to_string())
@@ -1031,4 +1034,59 @@ impl Node {
             redo_count: redo_cnt,
         }
     }
+}
+
+fn encode_frame_png_rgba(frame: &ScreenFrame, force_opaque: bool) -> Result<Vec<u8>, CoreError> {
+    if frame.compressed() {
+        return Err(CoreError::ScreenRefused(
+            "cannot encode compressed frame directly to png; decode first".into(),
+        ));
+    }
+    let w = frame.rect.w as u32;
+    let h = frame.rect.h as u32;
+    if w == 0 || h == 0 {
+        return Err(CoreError::ScreenRefused("frame has zero dimensions".into()));
+    }
+    let pixel_bytes = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(CoreError::ScreenTooLarge)?;
+    if frame.bytes.len() < pixel_bytes {
+        return Err(CoreError::ScreenFrame);
+    }
+
+    let rgba_owned: Vec<u8>;
+    let rgba: &[u8] = match frame.format {
+        tetherly_core::PixelFormat::Rgba8 if !force_opaque => &frame.bytes[..pixel_bytes],
+        tetherly_core::PixelFormat::Rgba8 => {
+            let mut buf = frame.bytes[..pixel_bytes].to_vec();
+            for px in buf.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            rgba_owned = buf;
+            &rgba_owned
+        }
+        tetherly_core::PixelFormat::Bgra8 => {
+            let mut buf = Vec::with_capacity(pixel_bytes);
+            for px in frame.bytes[..pixel_bytes].chunks_exact(4) {
+                buf.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+            rgba_owned = buf;
+            &rgba_owned
+        }
+    };
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| CoreError::InvalidConfig(format!("png header: {e}")))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| CoreError::InvalidConfig(format!("png encode: {e}")))?;
+    }
+    Ok(out)
 }

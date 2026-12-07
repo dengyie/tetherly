@@ -32,6 +32,7 @@ use crate::traystate::{
 
 pub const MENU_PANEL: &str = "open-panel";
 pub const MENU_RECLAIM: &str = "reclaim-input";
+pub const MENU_SYNC_CLIP: &str = "sync-clip";
 pub const MENU_TOGGLE: &str = "toggle-share";
 pub const MENU_OPEN: &str = "open-main";
 pub const MENU_AUTOSTART: &str = "toggle-autostart";
@@ -41,6 +42,8 @@ pub const MENU_QUIT: &str = "quit";
 pub const TOGGLE_REQUEST: &str = "tetherly://toggle-share";
 /// Payload channel the tray uses to tell the app "user clicked reclaim keyboard/mouse".
 pub const RECLAIM_REQUEST: &str = "tetherly://reclaim-input";
+/// Payload channel the tray uses to tell the app "user clicked sync clipboard".
+pub const SYNC_CLIP_REQUEST: &str = "tetherly://sync-clip";
 /// Synthetic visibility signal pushed to a window on show/hide so WebView2 &
 /// WKWebView hydrate reliably even when native `document.hidden` lags.
 pub const WINDOW_VISIBILITY_CHANNEL: &str = "tetherly://window-visibility";
@@ -130,6 +133,7 @@ pub struct RenderedTray {
     pub state: TrayState,
     pub tooltip: String,
     pub status_text: String,
+    pub reclaim_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,7 +166,7 @@ pub fn tray_render_diff(prev: Option<&RenderedTray>, next: &RenderedTray) -> Tra
             status_text: p.status_text != next.status_text,
             toggle_state: (p.state == TrayState::Paused) != (next.state == TrayState::Paused)
                 || (p.state == TrayState::Offline) != (next.state == TrayState::Offline),
-            reclaim_enabled: (p.state == TrayState::Remote) != (next.state == TrayState::Remote),
+            reclaim_enabled: p.reclaim_enabled != next.reclaim_enabled,
         },
     }
 }
@@ -196,6 +200,7 @@ impl<R: Runtime> TrayUi<R> {
         let panel = MenuItem::with_id(app, MENU_PANEL, "打开快捷面板", true, None::<&str>)?;
         let open = MenuItem::with_id(app, MENU_OPEN, "打开主窗口", true, None::<&str>)?;
         let reclaim = MenuItem::with_id(app, MENU_RECLAIM, "收回键鼠", false, None::<&str>)?;
+        let sync_clip = MenuItem::with_id(app, MENU_SYNC_CLIP, "同步剪贴板", true, None::<&str>)?;
         let toggle = MenuItem::with_id(app, MENU_TOGGLE, "暂停共享", true, None::<&str>)?;
         let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
         let autostart = MenuItem::with_id(
@@ -214,6 +219,7 @@ impl<R: Runtime> TrayUi<R> {
                 &panel,
                 &open,
                 &reclaim,
+                &sync_clip,
                 &toggle,
                 &autostart,
                 &PredefinedMenuItem::separator(app)?,
@@ -232,6 +238,8 @@ impl<R: Runtime> TrayUi<R> {
                     show_panel_on_primary(app);
                 } else if id == MENU_RECLAIM {
                     let _ = app.emit(RECLAIM_REQUEST, ());
+                } else if id == MENU_SYNC_CLIP {
+                    let _ = app.emit(SYNC_CLIP_REQUEST, ());
                 } else if id == MENU_TOGGLE {
                     let _ = app.emit(TOGGLE_REQUEST, ());
                 } else if id == MENU_OPEN {
@@ -349,6 +357,7 @@ impl<R: Runtime> TrayUi<R> {
                     state: TrayState::Offline,
                     tooltip: TrayState::Offline.tooltip(None),
                     status_text: "daemon 未连接".to_string(),
+                    reclaim_enabled: false,
                 }),
             }),
         })
@@ -372,10 +381,12 @@ impl<R: Runtime> TrayUi<R> {
         if !inner.fold.apply(ty, data) {
             return was_remote;
         }
+        let state = inner.fold.state(link_up);
         let next = RenderedTray {
-            state: inner.fold.state(link_up),
+            state,
             tooltip: inner.fold.tooltip_line(link_up),
             status_text: inner.fold.status_line(link_up),
+            reclaim_enabled: state == TrayState::Remote && !inner.fold.is_target_driven(),
         };
         let diff = tray_render_diff(inner.last_rendered.as_ref(), &next);
         if !diff.any() {
@@ -394,10 +405,12 @@ impl<R: Runtime> TrayUi<R> {
 
     fn render(&self, link_up: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = inner.fold.state(link_up);
         let next = RenderedTray {
-            state: inner.fold.state(link_up),
+            state,
             tooltip: inner.fold.tooltip_line(link_up),
             status_text: inner.fold.status_line(link_up),
+            reclaim_enabled: state == TrayState::Remote && !inner.fold.is_target_driven(),
         };
         let diff = tray_render_diff(inner.last_rendered.as_ref(), &next);
         if !diff.any() {
@@ -436,9 +449,7 @@ impl<R: Runtime> TrayUi<R> {
                 .set_enabled(next.state != TrayState::Offline);
         }
         if diff.reclaim_enabled {
-            let _ = self
-                .reclaim_item
-                .set_enabled(next.state == TrayState::Remote);
+            let _ = self.reclaim_item.set_enabled(next.reclaim_enabled);
         }
     }
 }
@@ -1225,6 +1236,7 @@ mod tests {
             state: TrayState::Local,
             tooltip: "Tetherly · 键鼠在本机".into(),
             status_text: "键鼠在本机".into(),
+            reclaim_enabled: false,
         };
         assert_eq!(tray_render_diff(Some(&local), &local), TrayDiff::default());
 
@@ -1232,6 +1244,7 @@ mod tests {
             state: TrayState::Local,
             tooltip: "Tetherly · 键鼠在本机（1 台设备在线）".into(),
             status_text: "键鼠在本机".into(),
+            reclaim_enabled: false,
         };
         assert_eq!(
             tray_render_diff(Some(&local), &with_peer_count),
@@ -1248,11 +1261,29 @@ mod tests {
             state: TrayState::Remote,
             tooltip: "Tetherly · 键鼠在 win".into(),
             status_text: "键鼠在 win".into(),
+            reclaim_enabled: true,
         };
         assert_eq!(
             tray_render_diff(Some(&local), &remote),
             TrayDiff {
                 icon: true,
+                tooltip: true,
+                status_text: true,
+                toggle_state: false,
+                reclaim_enabled: true,
+            }
+        );
+
+        let target_driven = RenderedTray {
+            state: TrayState::Remote,
+            tooltip: "Tetherly · 由 win 控制本机".into(),
+            status_text: "由 win 控制本机".into(),
+            reclaim_enabled: false,
+        };
+        assert_eq!(
+            tray_render_diff(Some(&remote), &target_driven),
+            TrayDiff {
+                icon: false,
                 tooltip: true,
                 status_text: true,
                 toggle_state: false,

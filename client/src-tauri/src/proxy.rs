@@ -117,6 +117,75 @@ pub async fn request_bytes_with_timeouts(
     Ok(ProxyBytesReply { status, body })
 }
 
+const MAX_IDLE_CONNS_PER_PORT: usize = 4;
+const IDLE_CONN_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const READ_BUF_LEN: usize = 262_144;
+
+struct PooledConn {
+    port: u16,
+    stream: TcpStream,
+    returned_at: std::time::Instant,
+}
+
+static CONN_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<PooledConn>>> =
+    std::sync::OnceLock::new();
+
+fn conn_pool() -> &'static std::sync::Mutex<Vec<PooledConn>> {
+    CONN_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn take_pooled_conn(port: u16) -> Option<TcpStream> {
+    let now = std::time::Instant::now();
+    let mut guard = conn_pool().lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|c| now.duration_since(c.returned_at) < IDLE_CONN_TTL);
+    let idx = guard.iter().rposition(|c| c.port == port)?;
+    Some(guard.remove(idx).stream)
+}
+
+fn return_pooled_conn(port: u16, stream: TcpStream) {
+    let now = std::time::Instant::now();
+    let mut guard = conn_pool().lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|c| now.duration_since(c.returned_at) < IDLE_CONN_TTL);
+    let count_for_port = guard.iter().filter(|c| c.port == port).count();
+    if count_for_port >= MAX_IDLE_CONNS_PER_PORT {
+        if let Some(oldest) = guard.iter().position(|c| c.port == port) {
+            guard.remove(oldest);
+        }
+    }
+    guard.push(PooledConn {
+        port,
+        stream,
+        returned_at: now,
+    });
+}
+
+async fn dial_conn(
+    port: u16,
+    connect_timeout: std::time::Duration,
+) -> Result<TcpStream, ProxyError> {
+    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(("127.0.0.1", port)))
+        .await
+        .map_err(|_| {
+            ProxyError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "loopback proxy connect timed out",
+            ))
+        })?
+        .map_err(ProxyError::Io)?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+fn is_stale_conn_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
 async fn raw_request_with_timeouts(
     port: u16,
     token: &str,
@@ -136,22 +205,12 @@ async fn raw_request_with_timeouts(
         return Err(ProxyError::BadResponse("method not allowed"));
     }
 
-    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(("127.0.0.1", port)))
-        .await
-        .map_err(|_| {
-            ProxyError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "loopback proxy connect timed out",
-            ))
-        })?
-        .map_err(ProxyError::Io)?;
-
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
          Authorization: Bearer {token}\r\n\
          Tetherly-Client: tauri/1.0.0\r\n\
-         Connection: close\r\n"
+         Connection: keep-alive\r\n"
     );
     if let Some(b) = body_bytes {
         head.push_str(&format!(
@@ -161,14 +220,42 @@ async fn raw_request_with_timeouts(
     }
     head.push_str("\r\n");
 
-    let raw = tokio::time::timeout(request_timeout, async {
-        stream.write_all(head.as_bytes()).await?;
-        if let Some(b) = body_bytes {
-            stream.write_all(b).await?;
-        }
-        stream.flush().await?;
+    let (raw, stream, can_reuse) = tokio::time::timeout(request_timeout, async {
+        let mut from_pool = false;
+        let mut stream = match take_pooled_conn(port) {
+            Some(s) => {
+                from_pool = true;
+                s
+            }
+            None => dial_conn(port, connect_timeout).await?,
+        };
 
-        read_http_response(&mut stream).await
+        let first = send_and_read(&mut stream, head.as_bytes(), body_bytes).await;
+        match first {
+            Ok(outcome) if outcome.headers_complete => Ok((outcome.raw, stream, outcome.can_reuse)),
+            Ok(outcome) => {
+                // EOF before completing response headers: retry once only if the stream was pooled.
+                if from_pool {
+                    let mut fresh = dial_conn(port, connect_timeout).await?;
+                    match send_and_read(&mut fresh, head.as_bytes(), body_bytes).await {
+                        Ok(o) => Ok((o.raw, fresh, o.can_reuse)),
+                        Err((e, _)) => Err(ProxyError::Io(e)),
+                    }
+                } else {
+                    Ok((outcome.raw, stream, false))
+                }
+            }
+            Err((e, headers_complete))
+                if from_pool && !headers_complete && is_stale_conn_error(&e) =>
+            {
+                let mut fresh = dial_conn(port, connect_timeout).await?;
+                match send_and_read(&mut fresh, head.as_bytes(), body_bytes).await {
+                    Ok(o) => Ok((o.raw, fresh, o.can_reuse)),
+                    Err((e, _)) => Err(ProxyError::Io(e)),
+                }
+            }
+            Err((e, _)) => Err(ProxyError::Io(e)),
+        }
     })
     .await
     .map_err(|_| {
@@ -176,36 +263,80 @@ async fn raw_request_with_timeouts(
             std::io::ErrorKind::TimedOut,
             "loopback proxy request timed out",
         ))
-    })?
-    .map_err(ProxyError::Io)?;
+    })??;
+
+    if can_reuse {
+        return_pooled_conn(port, stream);
+    }
 
     parse_raw_reply_owned(raw)
+}
+
+struct HttpReadOutcome {
+    raw: Vec<u8>,
+    can_reuse: bool,
+    headers_complete: bool,
+}
+
+async fn send_and_read(
+    stream: &mut TcpStream,
+    head: &[u8],
+    body_bytes: Option<&[u8]>,
+) -> Result<HttpReadOutcome, (std::io::Error, bool)> {
+    stream.write_all(head).await.map_err(|e| (e, false))?;
+    if let Some(b) = body_bytes {
+        stream.write_all(b).await.map_err(|e| (e, false))?;
+    }
+    stream.flush().await.map_err(|e| (e, false))?;
+    read_http_response(stream).await
+}
+
+fn has_connection_token(head: &str, token: &str) -> bool {
+    head.split("\r\n").any(|line| {
+        let Some((k, v)) = line.split_once(':') else {
+            return false;
+        };
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
+    })
 }
 
 /// Read an HTTP response until `Content-Length` bytes arrive, 204 headers
 /// complete, or EOF closes the stream, so a server omitting `Connection: close`
 /// does not stall until timeout.
-async fn read_http_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+async fn read_http_response(
+    stream: &mut TcpStream,
+) -> Result<HttpReadOutcome, (std::io::Error, bool)> {
     let mut raw = Vec::with_capacity(16 * 1024);
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; READ_BUF_LEN];
     let mut expected_total: Option<usize> = None;
+    let mut headers_sep: Option<usize> = None;
+    let mut server_keep_alive = false;
+    let mut saw_eof = false;
     loop {
         if let Some(total) = expected_total {
             if raw.len() >= total {
                 break;
             }
         }
-        let n = stream.read(&mut buf).await?;
+        let n = match stream.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => return Err((e, headers_sep.is_some())),
+        };
         if n == 0 {
+            saw_eof = true;
             break;
         }
         raw.extend_from_slice(&buf[..n]);
-        if expected_total.is_none() {
+        if headers_sep.is_none() {
             if let Some(sep) = find_header_end(&raw) {
+                headers_sep = Some(sep);
                 let head = String::from_utf8_lossy(&raw[..sep]);
                 let mut lines = head.split("\r\n");
                 let status_line = lines.next().unwrap_or("");
                 let is_204 = status_line.split_whitespace().nth(1) == Some("204");
+                server_keep_alive =
+                    status_line.starts_with("HTTP/1.1") && !has_connection_token(&head, "close");
                 let cl = lines.find_map(|line| {
                     let (k, v) = line.split_once(':')?;
                     k.eq_ignore_ascii_case("content-length")
@@ -225,7 +356,14 @@ async fn read_http_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> 
             }
         }
     }
-    Ok(raw)
+    let headers_complete = headers_sep.is_some();
+    let can_reuse =
+        !saw_eof && headers_complete && server_keep_alive && expected_total == Some(raw.len());
+    Ok(HttpReadOutcome {
+        raw,
+        can_reuse,
+        headers_complete,
+    })
 }
 
 fn parse_raw_reply_owned(mut raw: Vec<u8>) -> Result<(u16, Vec<u8>), ProxyError> {
@@ -263,8 +401,8 @@ fn parse_raw_reply_owned(mut raw: Vec<u8>) -> Result<(u16, Vec<u8>), ProxyError>
         }
         raw.truncate(need);
     }
-    raw.drain(..body_start);
-    Ok((status, raw))
+    let body = raw.split_off(body_start);
+    Ok((status, body))
 }
 
 #[cfg(test)]
@@ -485,5 +623,125 @@ mod tests {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort";
         let err = parse_raw_reply(raw).unwrap_err();
         assert!(matches!(err, ProxyError::BadResponse("truncated body")));
+    }
+
+    #[test]
+    fn parse_raw_reply_owned_extracts_large_body_cleanly() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: keep-alive\r\n\r\n";
+        let mut raw = Vec::with_capacity(head.len() + 1_048_576);
+        raw.extend_from_slice(head);
+        let payload: Vec<u8> = (0..1_048_576).map(|i| (i % 251) as u8).collect();
+        raw.extend_from_slice(&payload);
+        let (status, body) = parse_raw_reply_owned(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body.len(), 1_048_576);
+        assert_eq!(body, payload);
+    }
+
+    #[tokio::test]
+    async fn keep_alive_pool_reuses_single_connection() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_count_srv = accept_count.clone();
+
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            accept_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            for idx in 1..=2 {
+                let mut req = Vec::new();
+                loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req);
+                assert!(
+                    req_str
+                        .to_ascii_lowercase()
+                        .contains("connection: keep-alive"),
+                    "{req_str}"
+                );
+                let body = format!("{{\"seq\":{idx}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                s.flush().await.unwrap();
+            }
+        });
+
+        let r1 = request(port, "tok", "GET", "/api/v1/health", None)
+            .await
+            .unwrap();
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body["seq"], 1);
+
+        let r2 = request(port, "tok", "GET", "/api/v1/health", None)
+            .await
+            .unwrap();
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body["seq"], 2);
+
+        assert_eq!(accept_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_pooled_connection_retries_once_on_fresh_dial() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Connection 1: serve first request with keep-alive, then close socket.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).await.unwrap();
+            let body1 = br#"{"attempt":1}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                body1.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+            s1.write_all(body1).await.unwrap();
+            s1.flush().await.unwrap();
+            drop(s1);
+
+            // Connection 2: accept fresh dial retry after s1 closes.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await.unwrap();
+            let body2 = br#"{"attempt":2}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body2.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+            s2.write_all(body2).await.unwrap();
+            s2.flush().await.unwrap();
+        });
+
+        let r1 = request(port, "tok", "GET", "/api/v1/health", None)
+            .await
+            .unwrap();
+        assert_eq!(r1.body["attempt"], 1);
+        // Yield briefly so server accepts/drops cleanly or closes s1 on retry.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let r2 = request(port, "tok", "GET", "/api/v1/health", None)
+            .await
+            .unwrap();
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body["attempt"], 2);
+        server.await.unwrap();
     }
 }

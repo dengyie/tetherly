@@ -3,10 +3,24 @@
 // daemon drives, then assert on what the real pages rendered. Browser-tier
 // Playwright runs land once the remaining pages exist.
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../App.svelte";
+import Devices from "../routes/Devices.svelte";
+import Diagnostics from "../routes/Diagnostics.svelte";
+import Overview from "../routes/Overview.svelte";
+import { Api } from "./api/client";
 import { MockTransport } from "../lib/transport/mock";
+import type { TauriBridge } from "./transport/tauri";
 import type { Device, Snapshot } from "../lib/api/gen/api";
+import { initialDevices } from "./stores/devices";
+import { initialInput } from "./stores/input";
+import { initialPairing } from "./stores/pairing";
+import { initialSystem } from "./stores/system";
+
+afterEach(() => {
+  (globalThis as { __TAURI__?: unknown }).__TAURI__ = undefined;
+  vi.restoreAllMocks();
+});
 
 const device = (id: string, name: string, over: Partial<Device> = {}): Device => ({
   id,
@@ -241,5 +255,509 @@ describe("app flows over MockTransport", () => {
         body: { addr: "10.144.144.11:45717", peer: null, pin: "12345678" },
       }),
     );
+  });
+
+  it("Devices: aliasDraft survives SSE RTT updates, allows clearing alias, clears/structures lastProbe, focuses PIN, isolates busyIds, and patches profile", async () => {
+    let resolvePing!: () => void;
+    const t = new MockTransport((method, path) => {
+      if (method === "POST" && path === "/api/v1/devices/d1/ping") {
+        return new Promise<Record<string, unknown>>((res) => {
+          resolvePing = () => res({ ok: true });
+        });
+      }
+      if (method === "POST" && path === "/api/v1/devices/d1/probe") {
+        return { ip: "10.0.0.5", port: 45717, rtt_ms: 8, reachable: true, grade: "good", packet_loss_rate: 0 };
+      }
+      if (method === "PATCH" && path === "/api/v1/profiles/d1") {
+        return { device_id: "d1", device_type: "laptop", tags: [], group: "office", notes: null, updated_ms: 1 };
+      }
+      return {};
+    });
+
+    const d1 = device("d1", "WIN-1", { alias: "工作站", addr: "10.0.0.5:45717" });
+    const d2 = device("d2", "MAC-2", { addr: "10.0.0.6:45717" });
+    const d3 = device("d3", "NEARBY", { trusted: false, online: false, addr: "10.0.0.9:45717" });
+    const view = render(Devices, { list: [d1, d2, d3], api: new Api(t) });
+
+    // fillDiscovered populates target and focuses PIN input.
+    await fireEvent.click(screen.getByRole("button", { name: "填入地址" }));
+    expect((screen.getByLabelText("对端地址或设备 ID") as HTMLInputElement).value).toBe("10.0.0.9:45717");
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("配对 PIN 码")));
+
+    // busyIds isolates d1 ping from d2 actions.
+    const pingBtns = screen.getAllByRole("button", { name: "Ping" }) as HTMLButtonElement[];
+    await fireEvent.click(pingBtns[0]);
+    expect(pingBtns[0].disabled).toBe(true);
+    expect(pingBtns[1].disabled).toBe(false);
+    resolvePing();
+    await waitFor(() => expect(pingBtns[0].disabled).toBe(false));
+
+    // Open d1 detail drawer and start typing alias.
+    const detailBtns = screen.getAllByRole("button", { name: "详情" });
+    await fireEvent.click(detailBtns[0]);
+    const aliasInput = (await screen.findByLabelText("设备备注名")) as HTMLInputElement;
+    expect(aliasInput.value).toBe("工作站");
+    await fireEvent.input(aliasInput, { target: { value: "新名字草稿" } });
+
+    // Simulate periodic SSE device.updated RTT refresh on d1: aliasDraft must NOT be overwritten.
+    await view.rerender({
+      list: [device("d1", "WIN-1", { alias: "工作站", rtt_ms: 19, addr: "10.0.0.5:45717" }), d2, d3],
+      api: new Api(t),
+    });
+    expect((screen.getByLabelText("设备备注名") as HTMLInputElement).value).toBe("新名字草稿");
+
+    // Clear alias back to "" and submit.
+    await fireEvent.input(aliasInput, { target: { value: "" } });
+    await fireEvent.submit(aliasInput.closest("form")!);
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "PATCH", path: "/api/v1/devices/d1", body: { alias: "" } }),
+    );
+
+    // Profile group + device_type wired to api.patchProfile.
+    const groupInput = screen.getByLabelText("设备分组") as HTMLInputElement;
+    const typeSelect = screen.getByLabelText("设备类型") as HTMLSelectElement;
+    await fireEvent.input(groupInput, { target: { value: "office" } });
+    await fireEvent.change(typeSelect, { target: { value: "laptop" } });
+    await fireEvent.click(screen.getByRole("button", { name: "保存档案" }));
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({
+        method: "PATCH",
+        path: "/api/v1/profiles/d1",
+        body: { device_type: "laptop", group: "office" },
+      }),
+    );
+
+    // Probe renders structured fields (not JSON.stringify) and clears when switching detailId.
+    await fireEvent.click(screen.getByRole("button", { name: /探测链路质量/ }));
+    const probeBox = await screen.findByTestId("probe-summary");
+    expect(probeBox.textContent).toContain("10.0.0.5");
+    expect(probeBox.textContent).toContain("45717");
+    expect(probeBox.textContent).toContain("8 ms");
+    expect(probeBox.textContent).toContain("可达");
+    expect(probeBox.textContent).not.toContain('{"ip"');
+
+    // Switch to d2 detail drawer -> lastProbe clears.
+    await fireEvent.keyDown(document, { key: "Escape" });
+    await fireEvent.click(detailBtns[1]);
+    await waitFor(() => expect(screen.queryByTestId("probe-summary")).toBeNull());
+  });
+
+  it("Overview: uses alias, filters blocked, provides quick actions and row buttons, and falls back copyPin gracefully", async () => {
+    const t = new MockTransport();
+    const remoteCalls: Array<string | undefined> = [];
+    const deviceCalls: string[] = [];
+    let layoutCalls = 0;
+
+    // Force navigator.clipboard failure and stub execCommand fallback.
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new Error("blocked")) },
+    });
+    const execMock = vi.fn().mockReturnValue(true);
+    (document as { execCommand?: (cmd: string) => boolean }).execCommand = execMock;
+
+    const dState = initialDevices();
+    dState.byId.set("d1", device("d1", "RAW-1", { alias: "客厅主机" }));
+    dState.byId.set("d2", device("d2", "BLOCKED-1", { blocked: true }));
+    const sys = initialSystem();
+    sys.system = snapshot([]).system;
+    const inp = initialInput();
+    inp.input = { seat: "local", channel_open: false, peer: null, role: null, cursor_here: true };
+    const pair = initialPairing();
+    pair.pairing = { pin_active: true, pin_expires_in_secs: 120 };
+
+    const tWithPin = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/pairing/pin") return { pin: "87654321", expires_in_secs: 120 };
+      return t.request(method, path);
+    });
+
+    render(Overview, {
+      devices: dState,
+      system: sys,
+      input: inp,
+      pairing: pair,
+      api: new Api(tWithPin),
+      onRemote: (id) => remoteCalls.push(id),
+      onDevices: (id) => deviceCalls.push(id),
+      onLayout: () => (layoutCalls += 1),
+    });
+
+    // Alias preferred, blocked excluded.
+    expect(screen.getByText("客厅主机")).toBeTruthy();
+    expect(screen.queryByText("BLOCKED-1")).toBeNull();
+
+    // Quick actions strip + row actions.
+    await fireEvent.click(screen.getByRole("button", { name: "远程桌面" }));
+    await fireEvent.click(screen.getByRole("button", { name: "布局拓扑" }));
+    await fireEvent.click(screen.getByRole("button", { name: "远程控制" }));
+    await fireEvent.click(screen.getByRole("button", { name: "设备详情" }));
+    expect(remoteCalls).toEqual([undefined, "d1"]);
+    expect(deviceCalls).toEqual(["d1"]);
+    expect(layoutCalls).toBe(1);
+
+    // copyPin fallback via execCommand when clipboard.writeText rejects.
+    await fireEvent.click(screen.getByRole("button", { name: "显示 PIN" }));
+    await waitFor(() => expect(screen.getByLabelText("复制 PIN")).toBeTruthy());
+    await fireEvent.click(screen.getByLabelText("复制 PIN"));
+    await waitFor(() => expect(execMock).toHaveBeenCalledWith("copy"));
+  });
+
+  it("Diagnostics: renders live screenStatus metrics alongside traffic stats on telemetry tab", async () => {
+    const t = new MockTransport((method, path) => {
+      if (method !== "GET") return {};
+      if (path === "/api/v1/diagnostics") return { event_seq: 12, legacy_routes: [] };
+      if (path === "/api/v1/diagnostics/logs?tail=300") return { lines: [] };
+      if (path === "/api/v1/diagnostics/sys") {
+        return {
+          ok: true,
+          node_name: "win",
+          device_id: "self",
+          process: { pid: 1, uptime_secs: 60, rss_bytes: 1024, virt_bytes: 2048, thread_count: 4, open_fds: null, cpu_time_ms: 10, memory_rss_formatted: "1 KB", memory_virt_formatted: "2 KB" },
+          host: { os: "windows", arch: "x86_64", num_cpus: 8, total_memory_bytes: null, total_memory_formatted: null },
+          timestamp_ms: 1,
+        };
+      }
+      if (path === "/api/v1/diagnostics/metrics") {
+        return {
+          uptime_secs: 60,
+          total_tx_bytes: 1024,
+          total_rx_bytes: 2048,
+          total_tx_frames: 10,
+          total_rx_frames: 20,
+          control: { tx_bytes: 100, rx_bytes: 200, tx_frames: 5, rx_frames: 6 },
+          input: { tx_bytes: 50, rx_bytes: 60, tx_frames: 7, rx_frames: 8 },
+          file: { tx_bytes: 400, rx_bytes: 500, tx_frames: 1, rx_frames: 2 },
+          screen: { tx_bytes: 474, rx_bytes: 1288, tx_frames: 30, rx_frames: 31 },
+          messages: { pings_sent: 0, pings_recv: 0, pongs_sent: 0, pongs_recv: 0, notifies_sent: 0, notifies_recv: 0, clips_sent: 0, clips_recv: 0, file_offers_sent: 0, file_offers_recv: 0 },
+          sessions_established: 1,
+          sessions_closed: 0,
+          handshakes_failed: 0,
+        };
+      }
+      if (path === "/api/v1/screen") {
+        return {
+          state: "streaming",
+          channel_open: true,
+          allowed: true,
+          sent: 120,
+          received: 0,
+          dropped: 2,
+          refused: 0,
+          bytes: 500000,
+          rx_bytes: 0,
+          acked: 118,
+          in_flight: 2,
+          rtt_latest_us: 4000,
+          is_congested: false,
+          keyframes_requested: 1,
+          gaps: 1,
+          bitrate_bps: 4500000,
+          fps_target: 30,
+          scale_pct: 75,
+          profile: "h264",
+          qp_min: 18,
+          qp_max: 36,
+          matrix_mode: "auto",
+          network_health: "good",
+          playout_mode: "low_latency",
+          playout_delay_ms: 8,
+          playout_jitter_ms: 2,
+          playout_buffered: 1,
+          playout_dropped_late: 0,
+          cursor_mode: "embedded",
+          cursor_x: 0,
+          cursor_y: 0,
+          cursor_visible: true,
+          cursor_shape: "arrow",
+          cursor_updates_sent: 0,
+          cursor_updates_received: 0,
+          squelch_mode: "off",
+          is_squelched: false,
+          squelched_frames: 0,
+          fec_mode: "off",
+          fec_redundancy_pct: 0,
+          fec_recovered_shards: 0,
+          fec_unrecoverable_blocks: 0,
+          pacer_mode: "off",
+          pacer_packets_paced: 0,
+          pacer_bursts_smoothed: 0,
+          pacer_avg_delay_us: 0,
+          trendline_mode: "off",
+          trendline_state: "normal",
+          trendline_slope_us: 0,
+          trendline_overuse_count: 0,
+          harq_mode: "off",
+          harq_nacks_sent: 0,
+          harq_nacks_received: 0,
+          harq_shards_retransmitted: 0,
+          harq_recovered_frames: 0,
+          harq_retransmit_timeouts: 0,
+          harq_buffer_occupancy: 0,
+          twcc_mode: "off",
+          twcc_feedbacks_sent: 0,
+          twcc_feedbacks_received: 0,
+          twcc_delivery_rate_bps: 0,
+          twcc_delay_gradient_us: 0,
+          twcc_loss_ratio: 0,
+          probe_mode: "off",
+          probe_state: "idle",
+          probes_triggered: 0,
+          probes_completed: 0,
+          probes_failed: 0,
+          probe_target_bps: 0,
+          probe_measured_bps: 0,
+          sync_mode: "off",
+          sync_beacons_sent: 0,
+          sync_beacons_received: 0,
+          sync_skew_us: 0,
+          sync_clock_drift_ppm: 0,
+          sync_adjustments_applied: 0,
+          in_sync: true,
+          active_display_id: 0,
+          display_count: 1,
+          display_switches_count: 0,
+          privacy_enabled: false,
+          privacy_input_locked: false,
+          privacy_blanking_method: "none",
+          latency_mode: "off",
+          latency_bottleneck: "none",
+          latency_total_e2e_us: 0,
+          latency_p95_e2e_us: 0,
+          latency_frames_profiled: 0,
+          tuning_mode: "off",
+          tuning_actions_total: 0,
+          tuning_recoveries: 0,
+          tuning_last_stage: "",
+          tuning_last_action: "",
+          recording_active: false,
+          peer_recording: false,
+          recording_frames: 0,
+          playback_active: false,
+          playback_state: "idle",
+          playback_frame: 0,
+          snapshot_count: 0,
+          watermark_enabled: false,
+          watermark_enforced: false,
+          watermark_frames: 0,
+          annotations_count: 0,
+          laser_active: false,
+          annotations_total: 0,
+          laser_updates_total: 0,
+          whiteboard_undo_count: 0,
+          whiteboard_redo_count: 0,
+          whiteboard_read_only: false,
+          whiteboard_max_items: 100,
+          roi_active: false,
+          roi_x: 0,
+          roi_y: 0,
+          roi_w: 0,
+          roi_h: 0,
+          roi_zoom_percent: 100,
+          roi_updates: 0,
+          color_mode: "420",
+          color_threshold: 0,
+          color_updates: 0,
+          delta_enabled: false,
+          delta_keyframe_interval: 60,
+          delta_frames_sent: 0,
+          delta_keyframes_sent: 0,
+          delta_frames_received: 0,
+          delta_keyframes_received: 0,
+          delta_saved_bytes: 0,
+          metric_enabled: false,
+          metric_sample_interval: 0,
+          metric_evaluated_frames: 0,
+          metric_psnr_db: 0,
+          metric_ssim: 0,
+          metric_quality_warning: false,
+          qoe_enabled: false,
+          qoe_mode: "off",
+          qoe_target_psnr_db: 0,
+          qoe_target_ssim_pct: 0,
+          qoe_actions_total: 0,
+          qoe_last_action: "",
+          pir_enabled: false,
+          pir_mode: "off",
+          pir_bands: 0,
+          pir_sweeps_completed: 0,
+          pir_slices_sent: 0,
+          ltr_enabled: false,
+          ltr_auto_interval: 0,
+          ltr_current_seq: 0,
+          ltr_anchors_established: 0,
+          ltr_recoveries_completed: 0,
+          svc_enabled: false,
+          svc_mode: "off",
+          svc_drop_t1: false,
+          svc_t0_sent: 0,
+          svc_t1_sent: 0,
+          svc_t1_dropped: 0,
+          motion_enabled: false,
+          motion_max_displacement: 0,
+          motion_frames_sent: 0,
+          motion_fallback_frames_sent: 0,
+          motion_saved_bytes: 0,
+          tile_enabled: false,
+          tile_size: 64,
+          tile_frames_sent: 0,
+          dirty_tiles_sent: 0,
+          skipped_tiles_count: 0,
+          tile_saved_bytes: 0,
+          tile_cache_enabled: false,
+          tile_cache_max_entries: 0,
+          tile_cache_entries: 0,
+          tile_cache_hits: 0,
+          tile_cache_misses: 0,
+          tile_cache_hit_ratio_pct: 0,
+          tile_cache_saved_bytes: 0,
+          focus_enabled: false,
+          focus_mode: "off",
+          focus_radius: 0,
+          focus_peripheral_skip_ratio: 0,
+          focus_box_x: 0,
+          focus_box_y: 0,
+          focus_box_w: 0,
+          focus_box_h: 0,
+          focus_tiles_sent: 0,
+          peripheral_tiles_sent: 0,
+          peripheral_tiles_skipped: 0,
+          focus_saved_bandwidth_bytes: 0,
+          tile_palette_enabled: false,
+          tile_palette_max_colors: 0,
+          tile_palette_enable_rle: false,
+          tile_palette_solid_tiles: 0,
+          tile_palette_bilevel_tiles: 0,
+          tile_palette_palette_tiles: 0,
+          tile_palette_truecolor_tiles: 0,
+          tile_palette_saved_bytes: 0,
+          tile_predict_enabled: false,
+          tile_predict_filter_mode: "none",
+          tile_predict_enable_rct: false,
+          tile_predict_tiles_sent: 0,
+          tile_predict_saved_bytes: 0,
+          tile_present_enabled: false,
+          tile_present_vsync_mode: "off",
+          tile_present_double_buffer: false,
+          tile_present_tear_prevention: false,
+          tile_present_committed_transactions: 0,
+          tile_present_swapped_frames: 0,
+          tile_present_torn_frames_prevented: 0,
+          tile_present_avg_swap_latency_us: 0,
+          tile_nack_enabled: false,
+          tile_nack_timeout_ms: 0,
+          tile_nack_max_retries: 0,
+          tile_nack_requests_sent: 0,
+          tile_nack_tiles_retransmitted: 0,
+          tile_nack_degraded_commits: 0,
+          tile_saliency_enabled: false,
+          tile_saliency_high_threshold: 0,
+          tile_saliency_low_threshold: 0,
+          tile_saliency_drop_background_on_congestion: false,
+          tile_saliency_critical_tiles: 0,
+          tile_saliency_normal_tiles: 0,
+          tile_saliency_background_tiles: 0,
+          tile_saliency_background_skipped: 0,
+          tile_lod_enabled: false,
+          tile_lod_max_lod: 0,
+          tile_lod_auto_lod_on_congestion: false,
+          tile_lod0_tiles: 0,
+          tile_lod1_tiles: 0,
+          tile_lod2_tiles: 0,
+          tile_lod_bytes_saved: 0,
+          tile_batch_enabled: false,
+          tile_batch_target_chunk_bytes: 0,
+          tile_batch_pacing_interval_us: 0,
+          tile_batches_sent: 0,
+          tile_chunks_sent: 0,
+          tile_batch_avg_chunk_bytes: 0,
+          tile_batch_pacing_pauses: 0,
+          tile_motion_enabled: false,
+          tile_motion_max_displacement: 0,
+          tile_motion_min_match_ratio: 0,
+          tile_motion_tiles_sent: 0,
+          tile_motion_fallback_tiles_sent: 0,
+          tile_motion_bytes_saved: 0,
+        };
+      }
+      if (path === "/api/v1/audit?limit=100") return { total: 0, returned: 0, capacity: 100, entries: [] };
+      return {};
+    });
+
+    render(Diagnostics, { api: new Api(t) });
+    await fireEvent.click(screen.getByRole("tab", { name: /审计与系统遥测/ }));
+
+    const screenCard = await screen.findByTestId("screen-telemetry");
+    expect(screenCard.textContent).toContain("streaming");
+    expect(screenCard.textContent).toContain("h264");
+    expect(screenCard.textContent).toContain("4500 kbps");
+    expect(screenCard.textContent).toContain("30 FPS");
+    expect(screenCard.textContent).toContain("drops 2 · gaps 1");
+    expect(screenCard.textContent).toContain("good");
+  });
+
+  it("App shell: queries daemonInfo & sync-clip in Tauri, removes max-w-[1180px] and suppresses global ?/Ctrl+K on remote route, filters blocked count, and shows remote live dot", async () => {
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    const apiCalls: Array<{ method: string; path: string }> = [];
+    const baseSnap = snapshot([
+      device("d1", "ONLINE_DEV"),
+      device("d2", "BLOCKED_DEV", { blocked: true }),
+    ]);
+    const snap: Snapshot = {
+      ...baseSnap,
+      input: { seat: "remote", channel_open: true, peer: "d1", role: "session_controller", cursor_here: false },
+    };
+
+    const bridge: TauriBridge = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "link_state") return "live" as T;
+          if (cmd === "daemon_info") return { port: 49123 } as T;
+          if (cmd === "api") {
+            const method = String(args?.method ?? "GET");
+            const path = String(args?.path ?? "");
+            apiCalls.push({ method, path });
+            if (path === "/api/v1/system") return { status: 200, body: snap.system } as T;
+            if (path === "/api/v1/devices") return { status: 200, body: snap.devices } as T;
+            if (path === "/api/v1/pairing") return { status: 200, body: snap.pairing } as T;
+            if (path === "/api/v1/input") return { status: 200, body: snap.input } as T;
+            if (path === "/api/v1/remote/session") return { status: 200, body: { active: true, peer_id: "d1" } } as T;
+            return { status: 200, body: {} } as T;
+          }
+          return {} as T;
+        },
+      },
+      event: {
+        listen(event, handler) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = bridge;
+    location.hash = "";
+
+    const { container } = render(App);
+
+    // Real daemon port from daemon_info and filtered online count (1, excluding blocked).
+    await waitFor(() => expect(screen.getByText("127.0.0.1:49123")).toBeTruthy());
+    const devicesNavBtn = screen.getByRole("button", { name: "设备" });
+    expect(devicesNavBtn.textContent).toContain("1");
+    expect(screen.getByTestId("remote-live-dot")).toBeTruthy();
+
+    // Tauri tetherly://sync-clip triggers POST /api/v1/clip/sync.
+    for (const h of listeners.get("tetherly://sync-clip") ?? []) h({ payload: null });
+    await waitFor(() => expect(apiCalls).toContainEqual({ method: "POST", path: "/api/v1/clip/sync" }));
+
+    // Switch to remote route: container drops max-w-[1180px], and global ? / Ctrl+K are suppressed.
+    await fireEvent.click(screen.getAllByRole("button", { name: "远程桌面" })[0]);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "远程桌面" })).toBeTruthy());
+    expect(container.innerHTML).not.toContain("max-w-[1180px]");
+
+    await fireEvent.keyDown(window, { key: "?" });
+    await fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(screen.queryByTestId("shortcuts-overlay")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

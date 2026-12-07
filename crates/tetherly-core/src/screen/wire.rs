@@ -26,9 +26,15 @@ pub const TYPE_SCREEN_SYNC: u16 = 0x0508;
 pub const TYPE_SCREEN_PROFILE: u16 = 0x0509;
 /// Screen collaborative annotations and whiteboard overlay channel inner type (v2.19 / ADR-105).
 pub const TYPE_SCREEN_ANNOTATION: u16 = 0x050a;
+/// Screen host display list & active display synchronization frame (v0.6.0 / ADR-097).
+pub const TYPE_SCREEN_DISPLAYS: u16 = 0x050b;
 
 pub const SCREEN_MAGIC: [u8; 4] = *b"TMV1";
 pub const SCREEN_PROTO: u8 = 1;
+
+pub const DISPLAYS_MAGIC: [u8; 4] = *b"TDIS";
+pub const DISPLAYS_PROTO: u8 = 1;
+pub const SCREEN_MAX_DISPLAYS: usize = 16;
 
 pub const ANNOTATION_MAGIC: [u8; 4] = *b"TANN";
 pub const ANNOTATION_PROTO: u8 = 1;
@@ -384,6 +390,7 @@ pub fn is_screen_type(ty: u16) -> bool {
             | TYPE_SCREEN_SYNC
             | TYPE_SCREEN_PROFILE
             | TYPE_SCREEN_ANNOTATION
+            | TYPE_SCREEN_DISPLAYS
     )
 }
 
@@ -1921,5 +1928,124 @@ impl ScreenFrame {
             stride,
             bytes,
         })
+    }
+}
+
+/// Host -> viewer snapshot of discovered displays & active captured display ID (v0.6.0 / ADR-097).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScreenDisplaysFrame {
+    pub active_display_id: u8,
+    pub displays: Vec<ScreenDisplayInfo>,
+}
+
+impl ScreenDisplaysFrame {
+    pub fn encode_payload(&self) -> Result<Vec<u8>, CoreError> {
+        let mut normalized = self.clone();
+        if normalized.displays.len() > SCREEN_MAX_DISPLAYS {
+            normalized.displays.truncate(SCREEN_MAX_DISPLAYS);
+        }
+        for d in &mut normalized.displays {
+            if d.title.len() > 64 {
+                let mut end = 64;
+                while !d.title.is_char_boundary(end) {
+                    end -= 1;
+                }
+                d.title.truncate(end);
+            }
+        }
+        let body =
+            serde_json::to_vec(&normalized.displays).map_err(|e| CoreError::Json(e.to_string()))?;
+        let mut out = Vec::with_capacity(6 + body.len());
+        out.extend_from_slice(&DISPLAYS_MAGIC);
+        out.push(DISPLAYS_PROTO);
+        out.push(normalized.active_display_id);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    pub fn to_frame(&self) -> Result<InnerFrame, CoreError> {
+        let payload = self.encode_payload()?;
+        if payload.len() > INNER_PAYLOAD_MAX {
+            return Err(CoreError::PayloadTooLarge);
+        }
+        Ok(InnerFrame {
+            ty: TYPE_SCREEN_DISPLAYS,
+            flags: FLAG_MUST_UNDERSTAND,
+            msg_id: 0,
+            payload,
+        })
+    }
+
+    pub fn from_frame(frame: &InnerFrame) -> Result<Self, CoreError> {
+        if frame.ty != TYPE_SCREEN_DISPLAYS {
+            return Err(CoreError::ScreenFrame);
+        }
+        Self::decode_payload(&frame.payload)
+    }
+
+    pub fn decode_payload(payload: &[u8]) -> Result<Self, CoreError> {
+        const HEADER: usize = 6;
+        if payload.len() < HEADER {
+            return Err(CoreError::TruncatedFrame);
+        }
+        if payload[0..4] != DISPLAYS_MAGIC {
+            return Err(CoreError::ScreenFrame);
+        }
+        if payload[4] != DISPLAYS_PROTO {
+            return Err(CoreError::UnsupportedProto);
+        }
+        let active_display_id = payload[5];
+        let mut displays: Vec<ScreenDisplayInfo> = serde_json::from_slice(&payload[HEADER..])
+            .map_err(|e| CoreError::Json(e.to_string()))?;
+        if displays.len() > SCREEN_MAX_DISPLAYS {
+            return Err(CoreError::ScreenFrame);
+        }
+        for d in &mut displays {
+            if d.title.len() > 64 {
+                let mut end = 64;
+                while !d.title.is_char_boundary(end) {
+                    end -= 1;
+                }
+                d.title.truncate(end);
+            }
+        }
+        Ok(Self {
+            active_display_id,
+            displays,
+        })
+    }
+}
+
+#[cfg(test)]
+mod displays_wire_tests {
+    use super::*;
+
+    #[test]
+    fn screen_displays_frame_roundtrips_and_enforces_bounds() {
+        let displays: Vec<ScreenDisplayInfo> = (0..20u8)
+            .map(|i| {
+                ScreenDisplayInfo::new(
+                    i,
+                    "A very long monitor description name exceeding sixty four bytes!!",
+                    1920,
+                    1080,
+                    100,
+                    i == 0,
+                    false,
+                )
+            })
+            .collect();
+        let frame = ScreenDisplaysFrame {
+            active_display_id: 1,
+            displays,
+        }
+        .to_frame()
+        .unwrap();
+        assert_eq!(frame.ty, TYPE_SCREEN_DISPLAYS);
+        assert!(is_screen_type(frame.ty));
+        let decoded = ScreenDisplaysFrame::from_frame(&frame).unwrap();
+        assert_eq!(decoded.active_display_id, 1);
+        assert_eq!(decoded.displays.len(), SCREEN_MAX_DISPLAYS);
+        assert!(decoded.displays.iter().all(|d| d.title.len() <= 64));
     }
 }

@@ -9,7 +9,15 @@
     Settings,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
-  import { getShellPrefs, isTauri, setShellPrefs, type ShellPrefs, type TrayClickAction } from "../lib/transport/tauri";
+  import type { Transport } from "../lib/transport/transport";
+  import {
+    TauriTransport,
+    getShellPrefs,
+    isTauri,
+    setShellPrefs,
+    type ShellPrefs,
+    type TrayClickAction,
+  } from "../lib/transport/tauri";
   import { withToast } from "../lib/ui/toast";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
@@ -17,7 +25,15 @@
   import Tabs from "../lib/ui/Tabs.svelte";
   import ThemeToggle from "../lib/ui/ThemeToggle.svelte";
 
-  let { data, api }: { data: Settings | null; api: Api } = $props();
+  let {
+    data,
+    api,
+    transport = null,
+  }: {
+    data: Settings | null;
+    api: Api;
+    transport?: Transport | null;
+  } = $props();
 
   let tab = $state("general");
   let gestureMap = $state<GestureMapDto | null>(null);
@@ -25,6 +41,11 @@
   let autoAccept = $state<AutoAcceptPolicyDto | null>(null);
   let notifyCfg = $state<NotifyConfigReportDto | null>(null);
   let shellPrefs = $state<ShellPrefs | null>(null);
+  let autostart = $state<boolean | null>(null);
+  let autostartBusy = $state(false);
+  let autostartBridge: Pick<Transport, "autostartGet" | "autostartSet"> | null = null;
+  let clipAutoClearDraft = $state<string | number>("0");
+  let maxFileMbDraft = $state<string | number>("");
   let confirmAction: "restart" | "shutdown" | null = $state(null);
 
   // Preserve exact mount contract tested in `settings.test.ts`: only `gestureMap` fetches eagerly on mount.
@@ -33,7 +54,35 @@
     if (isTauri()) {
       void getShellPrefs().then((p) => (shellPrefs = p)).catch(() => {});
     }
+    const tAuto =
+      transport?.autostartGet && transport?.autostartSet
+        ? transport
+        : isTauri()
+          ? new TauriTransport()
+          : null;
+    autostartBridge = tAuto;
+    if (tAuto?.autostartGet) {
+      void tAuto
+        .autostartGet()
+        .then((enabled) => {
+          autostart = Boolean(enabled);
+        })
+        .catch(() => {});
+    }
   });
+
+  async function toggleAutostart(next: boolean) {
+    if (!autostartBridge?.autostartSet || autostartBusy) return;
+    autostartBusy = true;
+    try {
+      await withToast(async () => {
+        const res = await autostartBridge!.autostartSet!(next);
+        autostart = Boolean(res);
+      }, next ? "已开启开机自启" : "已关闭开机自启");
+    } finally {
+      autostartBusy = false;
+    }
+  }
 
   async function loadPolicies() {
     if (tab !== "policies") return;
@@ -42,9 +91,46 @@
       api.clipPolicy().catch(() => null),
       api.notifyConfig().catch(() => null),
     ]);
-    if (aa) autoAccept = aa;
-    if (cp) clipPolicy = cp;
+    if (aa) {
+      autoAccept = aa;
+      maxFileMbDraft = aa.max_file_size != null ? String(Math.round(aa.max_file_size / (1024 * 1024))) : "";
+    }
+    if (cp) {
+      clipPolicy = cp;
+      clipAutoClearDraft = String(cp.auto_clear_timeout_secs ?? 0);
+    }
     if (nc) notifyCfg = nc;
+  }
+
+  async function saveClipAutoClear() {
+    const secs = Math.max(0, Math.floor(Number(clipAutoClearDraft) || 0));
+    await withToast(
+      () =>
+        api.patchClipPolicy({ auto_clear_timeout_secs: secs }).then((c) => {
+          clipPolicy = c;
+          clipAutoClearDraft = String(c.auto_clear_timeout_secs ?? secs);
+        }),
+      secs > 0 ? `剪贴板将在 ${secs} 秒后自动清除` : "已关闭剪贴板自动清除",
+    );
+  }
+
+  async function saveAutoAcceptMaxSize() {
+    const raw = String(maxFileMbDraft ?? "").trim();
+    const mb = raw ? Number(raw) : 0;
+    const maxBytes = Number.isFinite(mb) && mb > 0 ? Math.round(mb * 1024 * 1024) : null;
+    await withToast(
+      () =>
+        api.patchAutoAcceptPolicy({ max_file_size: maxBytes }).then((aa) => {
+          autoAccept = aa;
+          maxFileMbDraft = aa.max_file_size != null ? String(Math.round(aa.max_file_size / (1024 * 1024))) : "";
+        }),
+      maxBytes != null ? `单文件上限已设为 ${Math.round(maxBytes / (1024 * 1024))} MB` : "已取消单文件大小限制",
+    );
+  }
+
+  async function clearAutoAcceptMaxSize() {
+    maxFileMbDraft = "";
+    await saveAutoAcceptMaxSize();
   }
 
   $effect(() => {
@@ -144,6 +230,12 @@
         </select>
       </div>
     {/if}
+    {#if (isTauri() || transport?.autostartGet) && autostart !== null}
+      <div class="row">
+        <div class="main"><div class="name">开机自启</div><div class="sub">登录系统后自动启动桌面客户端与后台服务。</div></div>
+        <Switch checked={autostart} aria-busy={autostartBusy} label="开机自启" onchange={(v) => void toggleAutostart(v)} />
+      </div>
+    {/if}
   </div>
 
   <div class="list-title">常规</div>
@@ -234,7 +326,7 @@
     {:else}
       <div class="row">
         <div class="main"><div class="name">同步模式</div><div class="sub">自动同步或仅手动推送。</div></div>
-        <select class="field" value={clipPolicy.mode} onchange={(e) => void withToast(() => api.patchClipPolicy({ mode: e.currentTarget.value }).then((c) => (clipPolicy = c)), "剪贴板模式已更新")}>
+        <select class="field" aria-label="剪贴板同步模式" value={clipPolicy.mode} onchange={(e) => void withToast(() => api.patchClipPolicy({ mode: e.currentTarget.value }).then((c) => (clipPolicy = c)), "剪贴板模式已更新")}>
           <option value="auto">自动 (auto)</option>
           <option value="manual">仅手动 (manual)</option>
           <option value="off">关闭 (off)</option>
@@ -244,6 +336,29 @@
         <div class="main"><div class="name">敏感内容拦截</div><div class="sub">自动拦截密钥、Token 或高敏文本出站。</div></div>
         <Switch checked={clipPolicy.sensitive_guard} label="敏感内容拦截" onchange={(v) => void withToast(() => api.patchClipPolicy({ sensitive_guard: v }).then((c) => (clipPolicy = c)), "已更新")} />
       </div>
+      <form
+        class="row"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void saveClipAutoClear();
+        }}
+      >
+        <div class="main">
+          <label class="name" for="clip-auto-clear">剪贴板自动清除（秒）</label>
+          <div class="sub">写入远端内容后倒计时清空剪贴板，0 表示关闭。</div>
+        </div>
+        <input
+          id="clip-auto-clear"
+          type="number"
+          min="0"
+          max="86400"
+          step="10"
+          class="input w-24 mono"
+          aria-label="剪贴板自动清除秒数"
+          bind:value={clipAutoClearDraft}
+        />
+        <button type="submit" class="btn btn-sm">应用</button>
+      </form>
     {/if}
   </div>
 
@@ -258,7 +373,7 @@
       </div>
       <div class="row">
         <div class="main"><div class="name">免打扰模式</div></div>
-        <select class="field" value={notifyCfg.config.dnd_mode} onchange={(e) => void withToast(() => api.patchNotifyConfig({ dnd_mode: e.currentTarget.value as NotifyDndMode }).then((n) => (notifyCfg = n)), "已更新免打扰模式")}>
+        <select class="field" aria-label="免打扰模式" value={notifyCfg.config.dnd_mode} onchange={(e) => void withToast(() => api.patchNotifyConfig({ dnd_mode: e.currentTarget.value as NotifyDndMode }).then((n) => (notifyCfg = n)), "已更新免打扰模式")}>
           <option value="off">关闭</option>
           <option value="silent">静音免打扰 (silent)</option>
           <option value="all">完全免打扰 (all)</option>
@@ -276,8 +391,38 @@
   </div>
 
   {#if autoAccept}
-    <div class="list-title">文件自动接收统计</div>
+    <div class="list-title">文件自动接收策略与统计</div>
     <div class="list">
+      <form
+        class="row"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void saveAutoAcceptMaxSize();
+        }}
+      >
+        <div class="main">
+          <label class="name" for="auto-accept-max-mb">单文件大小上限（MB）</label>
+          <div class="sub">
+            当前上限：{autoAccept.max_file_size != null
+              ? `${(autoAccept.max_file_size / (1024 * 1024)).toFixed(autoAccept.max_file_size % (1024 * 1024) === 0 ? 0 : 1)} MB`
+              : "不限制"}
+          </div>
+        </div>
+        <input
+          id="auto-accept-max-mb"
+          type="number"
+          min="0"
+          step="1"
+          class="input w-24 mono"
+          placeholder="不限制"
+          aria-label="自动接收单文件大小上限（MB）"
+          bind:value={maxFileMbDraft}
+        />
+        <button type="submit" class="btn btn-sm">应用</button>
+        {#if autoAccept.max_file_size != null}
+          <button type="button" class="btn btn-sm btn-text" onclick={() => void clearAutoAcceptMaxSize()}>不限制</button>
+        {/if}
+      </form>
       <div class="row compact"><div class="main name">累计自动接收数</div><span class="val mono">{autoAccept.auto_accepted_count}</span></div>
     </div>
   {/if}

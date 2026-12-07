@@ -6,6 +6,50 @@ use super::*;
 // SystemInputSink — real key/mouse injection (controlled side of 45719)
 // ---------------------------------------------------------------------------
 
+/// Target monitor rect `(left, top, width, height)` in virtual screen
+/// coordinates for multi-monitor remote desktop sessions (`None` = roaming
+/// primary-monitor behavior).
+static TARGET_MONITOR_RECT: std::sync::Mutex<Option<(i32, i32, u32, u32)>> =
+    std::sync::Mutex::new(None);
+
+/// Map normalized `0..=10000` coordinates within `mon = (ox, oy, mw, mh)` to
+/// virtual desktop pixel coordinates `(px, py)`.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) fn monitor_norm_to_pixel(
+    norm_x: i32,
+    norm_y: i32,
+    mon: (i32, i32, u32, u32),
+) -> (i32, i32) {
+    let (ox, oy, mw, mh) = mon;
+    let w = mw.max(1) as i64;
+    let h = mh.max(1) as i64;
+    let su = tetherly_core::SCREEN_UNITS as i64;
+    let nx = norm_x.clamp(0, tetherly_core::SCREEN_UNITS) as i64;
+    let ny = norm_y.clamp(0, tetherly_core::SCREEN_UNITS) as i64;
+    let px = ox as i64 + (nx * (w - 1) + su / 2) / su;
+    let py = oy as i64 + (ny * (h - 1) + su / 2) / su;
+    (px as i32, py as i32)
+}
+
+/// Map normalized `0..=10000` coordinates inside target monitor `mon = (ox, oy, mw, mh)`
+/// into Windows `0..=65535` virtual-desktop normalized space relative to
+/// `virt_origin_size = (SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn map_monitor_norm_to_virtual_desktop(
+    norm_x: i32,
+    norm_y: i32,
+    mon: (i32, i32, u32, u32),
+    virt_origin_size: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (px, py) = monitor_norm_to_pixel(norm_x, norm_y, mon);
+    let (vx, vy, vw, vh) = virt_origin_size;
+    let span_x = (vw.max(1) - 1).max(1) as i64;
+    let span_y = (vh.max(1) - 1).max(1) as i64;
+    let abs_x = (((px as i64 - vx as i64) * 65_535 + span_x / 2) / span_x).clamp(0, 65_535);
+    let abs_y = (((py as i64 - vy as i64) * 65_535 + span_y / 2) / span_y).clamp(0, 65_535);
+    (abs_x as i32, abs_y as i32)
+}
+
 /// Convert `TIN1` screen units (0..=1000, tenths of a percent) to the absolute
 /// coordinates `SendInput` expects (0..=65535 across the primary monitor).
 #[cfg(windows)]
@@ -14,7 +58,8 @@ pub(super) fn units_to_abs(v: i32) -> i32 {
 }
 
 /// Real injection for the controlled side. `move_abs` receives TIN1 screen
-/// units and maps them onto this machine's primary monitor; `key` codes are
+/// units and maps them onto this machine's primary monitor (or the active
+/// target monitor rect during a remote desktop session); `key` codes are
 /// Win32 virtual-key codes (SSOT §9.5). `mods` is informational: modifier
 /// keys arrive as their own key events.
 #[derive(Debug, Default, Clone, Copy)]
@@ -24,29 +69,57 @@ pub struct SystemInputSink;
 impl tetherly_core::InputSink for SystemInputSink {
     fn move_abs(&mut self, x: i32, y: i32) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
         };
-        use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
-        let (w, h) = screen_size();
-        // Round to nearest: must mirror the controller engine's rounded
-        // norm/denorm, else each round trip truncates in one direction and
-        // repeated crossings walk the cursor (production bug).
-        let px = (x.clamp(0, tetherly_core::SCREEN_UNITS) as i64 * (w.saturating_sub(1) as i64)
-            + tetherly_core::SCREEN_UNITS as i64 / 2)
-            / (tetherly_core::SCREEN_UNITS as i64);
-        let py = (y.clamp(0, tetherly_core::SCREEN_UNITS) as i64 * (h.saturating_sub(1) as i64)
-            + tetherly_core::SCREEN_UNITS as i64 / 2)
-            / (tetherly_core::SCREEN_UNITS as i64);
-        let (px, py) = (px as i32, py as i32);
-        unsafe {
-            let _ = SetCursorPos(px, py);
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+        let target_rect = *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect");
+        if let Some(mon) = target_rect {
+            let (px, py) = monitor_norm_to_pixel(x, y, mon);
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let (abs_x, abs_y) = map_monitor_norm_to_virtual_desktop(x, y, mon, (vx, vy, vw, vh));
+            unsafe {
+                let _ = SetCursorPos(px, py);
+            }
+            inject_mouse(
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                abs_x,
+                abs_y,
+                0,
+            );
+        } else {
+            let (w, h) = screen_size();
+            // Round to nearest: must mirror the controller engine's rounded
+            // norm/denorm, else each round trip truncates in one direction and
+            // repeated crossings walk the cursor (production bug).
+            let px = (x.clamp(0, tetherly_core::SCREEN_UNITS) as i64
+                * (w.saturating_sub(1) as i64)
+                + tetherly_core::SCREEN_UNITS as i64 / 2)
+                / (tetherly_core::SCREEN_UNITS as i64);
+            let py = (y.clamp(0, tetherly_core::SCREEN_UNITS) as i64
+                * (h.saturating_sub(1) as i64)
+                + tetherly_core::SCREEN_UNITS as i64 / 2)
+                / (tetherly_core::SCREEN_UNITS as i64);
+            let (px, py) = (px as i32, py as i32);
+            unsafe {
+                let _ = SetCursorPos(px, py);
+            }
+            inject_mouse(
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                units_to_abs(x),
+                units_to_abs(y),
+                0,
+            );
         }
-        inject_mouse(
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-            units_to_abs(x),
-            units_to_abs(y),
-            0,
-        );
     }
 
     fn button(&mut self, mask: u8, down: bool) {
@@ -151,6 +224,61 @@ impl tetherly_core::InputSink for SystemInputSink {
             );
         }
     }
+
+    fn unicode(&mut self, codepoint: u32) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE,
+        };
+        let Some(ch) = char::from_u32(codepoint) else {
+            return;
+        };
+        if ch == '\0' {
+            return;
+        }
+        let mut utf16 = [0u16; 2];
+        let units = ch.encode_utf16(&mut utf16);
+        let mut inputs = Vec::with_capacity(units.len() * 2);
+        for &unit in units.iter() {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        if !inputs.is_empty() {
+            unsafe {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_mut_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+        }
+    }
+
+    fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
+        *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect") = rect;
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -164,16 +292,25 @@ impl tetherly_core::InputSink for SystemInputSink {
             CGEvent, CGEventField, CGEventTapLocation, CGEventType, CGMouseButton,
         };
 
-        let (w, h) = screen_size();
-        // Round to nearest: must mirror the controller engine's rounded
-        // norm/denorm, else each round trip truncates in one direction and
-        // repeated crossings walk the cursor (production bug).
-        let px = (x.clamp(0, tetherly_core::SCREEN_UNITS) as f64 * (w.saturating_sub(1) as f64)
-            / (tetherly_core::SCREEN_UNITS as f64))
-            .round();
-        let py = (y.clamp(0, tetherly_core::SCREEN_UNITS) as f64 * (h.saturating_sub(1) as f64)
-            / (tetherly_core::SCREEN_UNITS as f64))
-            .round();
+        let target_rect = *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect");
+        let (px, py) = if let Some(mon) = target_rect {
+            let (ix, iy) = monitor_norm_to_pixel(x, y, mon);
+            (ix as f64, iy as f64)
+        } else {
+            let (w, h) = screen_size();
+            // Round to nearest: must mirror the controller engine's rounded
+            // norm/denorm, else each round trip truncates in one direction and
+            // repeated crossings walk the cursor (production bug).
+            let cx = (x.clamp(0, tetherly_core::SCREEN_UNITS) as f64
+                * (w.saturating_sub(1) as f64)
+                / (tetherly_core::SCREEN_UNITS as f64))
+                .round();
+            let cy = (y.clamp(0, tetherly_core::SCREEN_UNITS) as f64
+                * (h.saturating_sub(1) as f64)
+                / (tetherly_core::SCREEN_UNITS as f64))
+                .round();
+            (cx, cy)
+        };
         let pt = CGPoint { x: px, y: py };
 
         // v0.2.31: a move while an injected button is held is a DRAG to
@@ -205,7 +342,9 @@ impl tetherly_core::InputSink for SystemInputSink {
             CGEvent, CGEventField, CGEventTapLocation, CGEventType, CGMouseButton,
         };
 
-        let (ev_type, btn) = match mask {
+        const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+
+        let (ev_type, btn, button_number) = match mask {
             m if m & tetherly_core::BTN_LEFT != 0 => (
                 if down {
                     CGEventType::LeftMouseDown
@@ -213,6 +352,7 @@ impl tetherly_core::InputSink for SystemInputSink {
                     CGEventType::LeftMouseUp
                 },
                 CGMouseButton::Left,
+                None,
             ),
             m if m & tetherly_core::BTN_RIGHT != 0 => (
                 if down {
@@ -221,6 +361,7 @@ impl tetherly_core::InputSink for SystemInputSink {
                     CGEventType::RightMouseUp
                 },
                 CGMouseButton::Right,
+                None,
             ),
             m if m & tetherly_core::BTN_MIDDLE != 0 => (
                 if down {
@@ -229,6 +370,25 @@ impl tetherly_core::InputSink for SystemInputSink {
                     CGEventType::OtherMouseUp
                 },
                 CGMouseButton::Center,
+                Some(2i64),
+            ),
+            m if m & tetherly_core::BTN_X1 != 0 => (
+                if down {
+                    CGEventType::OtherMouseDown
+                } else {
+                    CGEventType::OtherMouseUp
+                },
+                CGMouseButton::Center,
+                Some(3i64),
+            ),
+            m if m & tetherly_core::BTN_X2 != 0 => (
+                if down {
+                    CGEventType::OtherMouseDown
+                } else {
+                    CGEventType::OtherMouseUp
+                },
+                CGMouseButton::Center,
+                Some(4i64),
             ),
             _ => return,
         };
@@ -244,6 +404,13 @@ impl tetherly_core::InputSink for SystemInputSink {
             y: cy as objc2_core_foundation::CGFloat,
         };
         if let Some(event) = CGEvent::new_mouse_event(None, ev_type, pt, btn) {
+            if let Some(btn_num) = button_number {
+                CGEvent::set_integer_value_field(
+                    Some(&event),
+                    CGEventField(K_CG_MOUSE_EVENT_BUTTON_NUMBER),
+                    btn_num,
+                );
+            }
             CGEvent::set_integer_value_field(
                 Some(&event),
                 CGEventField::EventSourceUserData,
@@ -303,6 +470,58 @@ impl tetherly_core::InputSink for SystemInputSink {
             INJECTED_MODIFIER_KEYS.store(new_keys, std::sync::atomic::Ordering::SeqCst);
         }
     }
+
+    fn unicode(&mut self, codepoint: u32) {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventCreateKeyboardEvent(
+                source: *const std::ffi::c_void,
+                virtual_key: u16,
+                key_down: bool,
+            ) -> *mut std::ffi::c_void;
+            fn CGEventKeyboardSetUnicodeString(
+                event: *mut std::ffi::c_void,
+                string_length: usize,
+                unicode_string: *const u16,
+            );
+            fn CGEventSetIntegerValueField(event: *mut std::ffi::c_void, field: u32, value: i64);
+            fn CGEventPost(tap: u32, event: *mut std::ffi::c_void);
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFRelease(cf: *const std::ffi::c_void);
+        }
+        const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+        const K_CG_HID_EVENT_TAP: u32 = 0;
+
+        let Some(ch) = char::from_u32(codepoint) else {
+            return;
+        };
+        if ch == '\0' {
+            return;
+        }
+        let mut utf16 = [0u16; 2];
+        let units = ch.encode_utf16(&mut utf16);
+        unsafe {
+            for down in [true, false] {
+                let ev = CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
+                if !ev.is_null() {
+                    CGEventKeyboardSetUnicodeString(ev, units.len(), units.as_ptr());
+                    CGEventSetIntegerValueField(
+                        ev,
+                        K_CG_EVENT_SOURCE_USER_DATA,
+                        TETHERLY_INJECTED_MAGIC,
+                    );
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast_const());
+                }
+            }
+        }
+    }
+
+    fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
+        *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect") = rect;
+    }
 }
 
 /// Mouse buttons currently held by the INJECTED pointer stream on this mac
@@ -333,7 +552,10 @@ pub(super) fn injected_move_kind(buttons_down: u8) -> InjectedMoveKind {
         InjectedMoveKind::LeftDragged
     } else if buttons_down & tetherly_core::BTN_RIGHT != 0 {
         InjectedMoveKind::RightDragged
-    } else if buttons_down & tetherly_core::BTN_MIDDLE != 0 {
+    } else if buttons_down
+        & (tetherly_core::BTN_MIDDLE | tetherly_core::BTN_X1 | tetherly_core::BTN_X2)
+        != 0
+    {
         InjectedMoveKind::OtherDragged
     } else {
         InjectedMoveKind::Moved
@@ -462,4 +684,79 @@ impl tetherly_core::InputSink for SystemInputSink {
     fn button(&mut self, _mask: u8, _down: bool) {}
     fn wheel(&mut self, _dx: i16, _dy: i16) {}
     fn key(&mut self, _code: u16, _down: bool, _mods: u8) {}
+    fn unicode(&mut self, _codepoint: u32) {}
+    fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
+        *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect") = rect;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_monitor_norm_to_virtual_desktop_covers_primary_right_and_negative_left() {
+        // 1. Single primary monitor (0, 0, 1920, 1080)
+        let virt_single = (0, 0, 1920, 1080);
+        let mon_primary = (0, 0, 1920, 1080);
+        assert_eq!(
+            map_monitor_norm_to_virtual_desktop(0, 0, mon_primary, virt_single),
+            (0, 0)
+        );
+        assert_eq!(
+            map_monitor_norm_to_virtual_desktop(10_000, 10_000, mon_primary, virt_single),
+            (65_535, 65_535)
+        );
+        let mid = map_monitor_norm_to_virtual_desktop(5_000, 5_000, mon_primary, virt_single);
+        assert!((mid.0 - 32_768).abs() <= 20, "mid.0={}", mid.0);
+        assert!((mid.1 - 32_768).abs() <= 35, "mid.1={}", mid.1);
+
+        // 2. Right-secondary monitor (1920, 0, 1920, 1080) in (0, 0, 3840, 1080)
+        let virt_right = (0, 0, 3840, 1080);
+        let mon_right = (1920, 0, 1920, 1080);
+        let r0 = map_monitor_norm_to_virtual_desktop(0, 0, mon_right, virt_right);
+        assert!((r0.0 - 32_768).abs() <= 20 && r0.1 == 0, "r0={r0:?}");
+        let r_mid = map_monitor_norm_to_virtual_desktop(5_000, 5_000, mon_right, virt_right);
+        assert!((r_mid.0 - 49_152).abs() <= 20, "r_mid={r_mid:?}");
+        assert_eq!(
+            map_monitor_norm_to_virtual_desktop(10_000, 10_000, mon_right, virt_right),
+            (65_535, 65_535)
+        );
+
+        // 3. Negative left-secondary monitor (-1920, 0, 1920, 1080) in (-1920, 0, 3840, 1080)
+        let virt_left = (-1920, 0, 3840, 1080);
+        let mon_left = (-1920, 0, 1920, 1080);
+        assert_eq!(
+            map_monitor_norm_to_virtual_desktop(0, 0, mon_left, virt_left),
+            (0, 0)
+        );
+        let l_mid = map_monitor_norm_to_virtual_desktop(5_000, 5_000, mon_left, virt_left);
+        assert!((l_mid.0 - 16_384).abs() <= 20, "l_mid={l_mid:?}");
+        let l_end = map_monitor_norm_to_virtual_desktop(10_000, 10_000, mon_left, virt_left);
+        assert!(
+            (l_end.0 - 32_768).abs() <= 20 && l_end.1 == 65_535,
+            "l_end={l_end:?}"
+        );
+
+        // macOS monitor pixel offset helper
+        assert_eq!(monitor_norm_to_pixel(0, 0, mon_left), (-1920, 0));
+        assert_eq!(monitor_norm_to_pixel(10_000, 10_000, mon_left), (-1, 1079));
+        assert_eq!(monitor_norm_to_pixel(0, 0, mon_right), (1920, 0));
+        assert_eq!(
+            monitor_norm_to_pixel(10_000, 10_000, mon_right),
+            (3839, 1079)
+        );
+    }
+
+    #[test]
+    fn injected_move_kind_covers_xbuttons() {
+        assert_eq!(
+            injected_move_kind(tetherly_core::BTN_X1),
+            InjectedMoveKind::OtherDragged
+        );
+        assert_eq!(
+            injected_move_kind(tetherly_core::BTN_X2),
+            InjectedMoveKind::OtherDragged
+        );
+    }
 }

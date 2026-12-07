@@ -10,6 +10,8 @@
     step = 10,
     presets = [50, 75, 100, 125, 150, 200],
     showFit = true,
+    fitActive = false,
+    menuDirection = "up",
     onchange,
     onfit,
   }: {
@@ -19,6 +21,8 @@
     step?: number;
     presets?: number[];
     showFit?: boolean;
+    fitActive?: boolean;
+    menuDirection?: "up" | "down";
     onchange?: (value: number) => void;
     onfit?: () => void;
   } = $props();
@@ -58,7 +62,10 @@
       {value}%
     </button>
     {#if menuOpen}
-      <div class="menu absolute bottom-full right-0 z-30 mb-1 w-24" role="menu">
+      <div
+        class="menu absolute right-0 z-30 w-24 {menuDirection === 'down' ? 'top-full mt-1' : 'bottom-full mb-1'}"
+        role="menu"
+      >
         {#each presets as p (p)}
           <button
             type="button"
@@ -89,7 +96,10 @@
     <span class="mx-0.5 h-3.5 w-px bg-[var(--line)]"></span>
     <button
       type="button"
-      class="flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--muted)] transition-colors hover:bg-[var(--pill)] hover:text-[var(--fg)] cursor-pointer border-0 bg-transparent"
+      aria-pressed={fitActive}
+      class="flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] transition-colors cursor-pointer border-0 {fitActive
+        ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+        : 'bg-transparent text-[var(--muted)] hover:bg-[var(--pill)] hover:text-[var(--fg)]'}"
       title="自适应画布"
       aria-label="自适应画布"
       onclick={() => {

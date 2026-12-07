@@ -34,7 +34,14 @@
   import { isShelfInvalidation } from "./lib/shelf";
   import { onMount } from "svelte";
   import { HttpTransport, setApiToken } from "./lib/transport/http";
-  import { TauriTransport, isTauri, listenNavigate, listenTrayShown, listenWindowVisibility } from "./lib/transport/tauri";
+  import {
+    TauriTransport,
+    isTauri,
+    listenNavigate,
+    listenSyncClip,
+    listenTrayShown,
+    listenWindowVisibility,
+  } from "./lib/transport/tauri";
   import { linkState, lastSeq } from "./lib/stores/connection";
   import { applyEvent, applySnapshot, initialDevices, type DevicesState } from "./lib/stores/devices";
   import { applyEvent as sysEvent, applySnapshot as sysSnapshot, initialSystem, type SystemState } from "./lib/stores/system";
@@ -109,22 +116,37 @@
   let activity: ActivityState = $state.raw(initialActivity());
   let sseEvents = $state.raw<SseEventRecord[]>([]);
   let api = $state<Api | null>(null);
+  let activeTransport = $state<Transport | null>(null);
+  let daemonPort = $state<number | null>(null);
+  let remoteSessionActive = $state(false);
   let mobileNavOpen = $state(false);
   let bannerDismissed = $state(false);
 
   type Page = "overview" | "devices" | "remote" | "transfers" | "inbox" | "activity" | "settings" | "layout" | "diagnostics";
   let page: Page = $state("overview");
   let pendingRemotePeer: string | null = $state(null);
+  let pendingDeviceId: string | null = $state(null);
   let paletteOpen = $state(false);
   let shortcutsOpen = $state(false);
+
+  const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const cmdShortcut = isMac ? "⌘K" : "Ctrl+K";
 
   const shortcutGroups: ShortcutGroup[] = [
     {
       label: "全局控制",
       items: [
-        { label: "打开命令面板", keys: ["⌘/Ctrl", "K"] },
+        { label: "打开命令面板", keys: isMac ? ["⌘", "K"] : ["Ctrl", "K"] },
         { label: "显示快捷键指南", keys: ["?"] },
         { label: "紧急收回键鼠", keys: ["Ctrl", "Alt", "Esc"] },
+      ],
+    },
+    {
+      label: "远程桌面",
+      items: [
+        { label: "退出全屏", keys: ["Shift", "Esc"] },
+        { label: "释放全部按键（防粘滞）", keys: ["画布失焦"] },
+        { label: "键盘直通远端", keys: ["点击画布聚焦"] },
       ],
     },
     {
@@ -165,7 +187,7 @@
   const current = $derived(nav.find((n) => n.id === page) ?? nav[0]);
 
   const macOverlay = isTauri() && /Mac/i.test(navigator.platform);
-  const daemonAddr = isTauri() ? "127.0.0.1:45716" : location.host;
+  const daemonAddr = $derived(isTauri() ? `127.0.0.1:${daemonPort ?? system.system?.ports?.ui ?? 45716}` : location.host);
 
   const paletteItems: PaletteItem[] = $derived([
     ...nav.map((n) => ({ id: `go:${n.id}`, label: n.label, hint: n.hint, group: "页面", icon: n.icon })),
@@ -196,15 +218,21 @@
       }
     }
   }
-  function openRemote(peerId: string) {
-    pendingRemotePeer = peerId;
+  function openRemote(peerId?: string) {
+    pendingRemotePeer = peerId ?? null;
     page = "remote";
+    mobileNavOpen = false;
+  }
+  function openDeviceDetail(peerId: string) {
+    pendingDeviceId = peerId;
+    page = "devices";
     mobileNavOpen = false;
   }
   let refreshImpl: (() => void) | null = null;
   const refreshTray = () => refreshImpl?.();
 
   function onShellKey(e: KeyboardEvent) {
+    if (page === "remote") return;
     const target = e.target as HTMLElement | null;
     if (
       target?.closest?.('[data-remote-canvas="1"]') ||
@@ -245,6 +273,7 @@
     setApiToken(readFragmentToken() ?? sessionStorage.getItem("tetherly_token"));
     const t: Transport = transport ?? (isTauri() ? new TauriTransport() : new HttpTransport());
     const client = new Api(t);
+    activeTransport = t;
     api = client;
 
     let d = initialDevices();
@@ -314,6 +343,16 @@
         const runCore = () => {
           if (!stopped && (!sawRealSnapshot || force)) {
             hydrationInFlight += 1;
+            if (!isTrayPanel) {
+              void client
+                .remoteSession()
+                .then((rs) => {
+                  if (!stopped && rs && typeof rs.active === "boolean") {
+                    remoteSessionActive = rs.active;
+                  }
+                })
+                .catch(() => {});
+            }
             void hydrateCoreSnapshot(client, () => stopped || (sawRealSnapshot && !force), apply, seq)
               .then((ok) => {
                 if (!stopped && !ok && !sawRealSnapshot) {
@@ -479,6 +518,17 @@
       document.addEventListener("visibilitychange", onVisChange);
     }
 
+    if (!isTrayPanel && isTauri() && typeof t.daemonInfo === "function") {
+      void t
+        .daemonInfo()
+        .then((info) => {
+          if (!stopped && info && typeof info.port === "number" && info.port > 0) {
+            daemonPort = info.port;
+          }
+        })
+        .catch(() => {});
+    }
+
     const unsubVis = isTauri()
       ? listenWindowVisibility((visible) => {
           if (!visible) {
@@ -491,6 +541,12 @@
         })
       : null;
     const unsubTrayShown = isTauri() && isTrayPanel ? listenTrayShown(() => wakeHydrate()) : null;
+    const unsubSyncClip =
+      isTauri() && !isTrayPanel
+        ? listenSyncClip(() => {
+            void withToast(() => client.syncClip({}), "剪贴板同步请求已发送");
+          })
+        : null;
     const unsubNav = isTauri()
       ? listenNavigate((navPayload) => {
           if (navPayload.route === "remote" && navPayload.peer) {
@@ -511,6 +567,7 @@
       }
       unsubVis?.();
       unsubTrayShown?.();
+      unsubSyncClip?.();
       unsubNav?.();
       unsubscribe();
     };
@@ -529,7 +586,24 @@
     resyncing: "同步中",
     offline: "已断开",
   };
-  const onlineCount = $derived([...devices.byId.values()].filter((d) => d.online && d.trusted).length);
+  const onlineCount = $derived([...devices.byId.values()].filter((d) => d.online && d.trusted && !d.blocked).length);
+  const inputRemoteActive = $derived(input.input?.role === "session_controller" || input.input?.role === "session_target");
+  const isRemoteSessionLive = $derived(remoteSessionActive || inputRemoteActive);
+  let prevPage: Page = "overview";
+  $effect(() => {
+    const cur = page;
+    const wasRemote = prevPage === "remote";
+    prevPage = cur;
+    if (isTrayPanel || !api) return;
+    if (wasRemote && cur !== "remote") {
+      void api
+        .remoteSession()
+        .then((rs) => {
+          remoteSessionActive = Boolean(rs?.active);
+        })
+        .catch(() => {});
+    }
+  });
   const activeTransfers = $derived(
     transfers.transfers?.transfers.filter((t) => t.phase === "transferring" || t.phase === "verifying").length ?? 0,
   );
@@ -573,6 +647,7 @@
               <span class="nav-ic"><Icon name={n.icon} size={15} /></span>
               {n.label}
               {#if n.id === "devices" && onlineCount > 0}<span class="cnt" aria-hidden="true">{onlineCount}</span>{/if}
+              {#if n.id === "remote" && isRemoteSessionLive}<span class="dot ml-auto" data-state="online" title="远程桌面会话进行中" data-testid="remote-live-dot"></span>{/if}
               {#if n.id === "transfers" && activeTransfers > 0}<span class="cnt" aria-hidden="true">{activeTransfers}</span>{/if}
               {#if n.id === "inbox" && inboxCount > 0}<span class="cnt" aria-hidden="true">{inboxCount}</span>{/if}
               {#if n.id === "activity" && unreadActivityCount > 0}<span class="cnt" aria-hidden="true">{unreadActivityCount}</span>{/if}
@@ -619,15 +694,15 @@
           <button type="button" class="icon" aria-label="快捷键指南" title="快捷键指南 (?)" onclick={() => (shortcutsOpen = true)}>
             <Icon name="keyboard" size={14} />
           </button>
-          <button type="button" class="search-pill" aria-label="命令面板" title="命令面板 (⌘K)" onclick={() => (paletteOpen = true)}>
+          <button type="button" class="search-pill" aria-label="命令面板" title="命令面板 ({cmdShortcut})" onclick={() => (paletteOpen = true)}>
             <Icon name="search" size={13} />
             <span>搜索或跳转</span>
-            <kbd class="kbd">⌘K</kbd>
+            <kbd class="kbd">{cmdShortcut}</kbd>
           </button>
         </div>
       </header>
       <div class="min-h-0 flex-1 overflow-y-auto px-5 pb-6 pt-1">
-        <div class="w-full max-w-[1180px] flex flex-col gap-3">
+        <div class="w-full {page === 'remote' ? '' : 'max-w-[1180px]'} flex flex-col gap-3">
           {#if ($linkState === "offline" || $linkState === "resyncing") && !bannerDismissed}
             <AlertBanner
               tone={$linkState === "offline" ? "danger" : "warning"}
@@ -635,15 +710,35 @@
               description={$linkState === "offline" ? "控制面暂不可用，重连后将自动恢复实时数据流。" : "SSE 连接正在补全断线期间的增量事件。"}
               actionText="刷新"
               dismissible
-              onaction={() => location.reload()}
+              onaction={() => refreshImpl?.()}
               ondismiss={() => (bannerDismissed = true)}
             />
           {/if}
 
           {#if page === "overview" && api}
-            <Overview {devices} {system} {input} {pairing} transfers={transfers.transfers} inbox={inbox.inbox} {api} />
+            <Overview
+              {devices}
+              {system}
+              {input}
+              {pairing}
+              transfers={transfers.transfers}
+              inbox={inbox.inbox}
+              {api}
+              onRemote={openRemote}
+              onDevices={openDeviceDetail}
+              onLayout={() => {
+                page = "layout";
+                mobileNavOpen = false;
+              }}
+            />
           {:else if page === "devices" && api}
-            <Devices list={[...devices.byId.values()]} {api} onRemote={openRemote} />
+            <Devices
+              list={[...devices.byId.values()]}
+              {api}
+              onRemote={openRemote}
+              initialDeviceId={pendingDeviceId}
+              onDeviceConsumed={() => (pendingDeviceId = null)}
+            />
           {:else if page === "remote" && api}
             <RemoteDesktop
               devices={[...devices.byId.values()]}
@@ -658,7 +753,7 @@
           {:else if page === "activity" && api}
             <Activity data={activity.activity} devices={[...devices.byId.values()]} {api} domainTick={activityTick} />
           {:else if page === "settings" && api}
-            <Settings data={settings.settings} {api} />
+            <Settings data={settings.settings} {api} transport={activeTransport} />
           {:else if page === "layout" && api}
             <Layout data={layout.layout} {devices} {input} {system} {api} domainTick={layoutTick} />
           {:else if page === "diagnostics" && api}

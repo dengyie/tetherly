@@ -19,6 +19,7 @@ pub const TYPE_INPUT_WHEEL: u16 = 0x0405;
 pub const TYPE_INPUT_KEY: u16 = 0x0406;
 pub const TYPE_INPUT_CLIP_HINT: u16 = 0x0407;
 pub const TYPE_INPUT_MOVE_FINE: u16 = 0x0408;
+pub const TYPE_INPUT_UNICODE: u16 = 0x0409;
 
 pub const INPUT_MAGIC: [u8; 4] = *b"TIN1";
 pub const INPUT_PROTO: u8 = 1;
@@ -60,6 +61,7 @@ pub enum InputKind {
     Wheel { dx: i16, dy: i16 },
     Key { code: u16, down: bool, mods: u8 },
     ClipHint,
+    Unicode { codepoint: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,13 @@ impl InputEvent {
         }
     }
 
+    pub fn unicode(seq: u64, codepoint: u32) -> Self {
+        Self {
+            seq,
+            kind: InputKind::Unicode { codepoint },
+        }
+    }
+
     fn type_id(&self) -> u16 {
         match self.kind {
             InputKind::Enter => TYPE_INPUT_ENTER,
@@ -127,6 +136,7 @@ impl InputEvent {
             InputKind::Wheel { .. } => TYPE_INPUT_WHEEL,
             InputKind::Key { .. } => TYPE_INPUT_KEY,
             InputKind::ClipHint => TYPE_INPUT_CLIP_HINT,
+            InputKind::Unicode { .. } => TYPE_INPUT_UNICODE,
         }
     }
 
@@ -153,6 +163,9 @@ impl InputEvent {
                 out.extend_from_slice(&code.to_be_bytes());
                 out.push(if down { KEY_DOWN } else { KEY_UP });
                 out.push(mods);
+            }
+            InputKind::Unicode { codepoint } => {
+                out.extend_from_slice(&codepoint.to_be_bytes());
             }
         }
         out
@@ -230,6 +243,7 @@ pub fn is_input_type(ty: u16) -> bool {
             | TYPE_INPUT_WHEEL
             | TYPE_INPUT_KEY
             | TYPE_INPUT_CLIP_HINT
+            | TYPE_INPUT_UNICODE
     )
 }
 
@@ -318,6 +332,16 @@ fn decode_event(ty: u16, payload: &[u8]) -> Result<InputEvent, CoreError> {
                 down: rest[2] == KEY_DOWN,
                 mods: rest[3],
             }
+        }
+        TYPE_INPUT_UNICODE => {
+            if rest.len() != 4 {
+                return Err(CoreError::TruncatedFrame);
+            }
+            let codepoint = u32::from_be_bytes(rest[0..4].try_into().unwrap());
+            if codepoint == 0 || char::from_u32(codepoint).is_none() {
+                return Err(CoreError::InputFrame);
+            }
+            InputKind::Unicode { codepoint }
         }
         _ => return Err(CoreError::InputFrame),
     };
@@ -436,6 +460,8 @@ pub trait InputSink: Send + Sync {
     fn button(&mut self, mask: u8, down: bool);
     fn wheel(&mut self, dx: i16, dy: i16);
     fn key(&mut self, code: u16, down: bool, mods: u8);
+    fn unicode(&mut self, _codepoint: u32) {}
+    fn set_target_monitor_rect(&mut self, _rect: Option<(i32, i32, u32, u32)>) {}
 }
 
 /// In-memory sink for tests. Never talks to the OS.
@@ -444,6 +470,8 @@ pub struct MemorySink {
     pub cursor: (i32, i32),
     pub buttons: u8,
     pub keys_down: Vec<u16>,
+    pub unicode_chars: Vec<u32>,
+    pub target_monitor_rect: Option<(i32, i32, u32, u32)>,
     pub applied: VecDeque<InputKind>,
 }
 
@@ -502,6 +530,18 @@ impl InputSink for MemorySink {
             self.keys_down.retain(|c| *c != code);
         }
         self.record(InputKind::Key { code, down, mods });
+    }
+
+    fn unicode(&mut self, codepoint: u32) {
+        if self.unicode_chars.len() >= INPUT_SINK_TRACE_MAX {
+            self.unicode_chars.remove(0);
+        }
+        self.unicode_chars.push(codepoint);
+        self.record(InputKind::Unicode { codepoint });
+    }
+
+    fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
+        self.target_monitor_rect = rect;
     }
 }
 
@@ -1890,6 +1930,15 @@ impl<S: InputSink> InputClient<S> {
             }
             InputKind::ClipHint => {
                 self.applied = self.applied.saturating_add(1);
+                Ok(None)
+            }
+            InputKind::Unicode { codepoint } => {
+                if self.focused && self.allow_keyboard {
+                    self.sink.unicode(codepoint);
+                    self.applied = self.applied.saturating_add(1);
+                } else {
+                    self.dropped = self.dropped.saturating_add(1);
+                }
                 Ok(None)
             }
         }
@@ -3373,5 +3422,32 @@ mod tests {
                 InputKind::Move { x: 7500, y: 7500 },
             ]
         );
+    }
+
+    #[test]
+    fn unicode_input_roundtrips_validates_and_respects_keyboard_policy() {
+        let ev = InputEvent::unicode(11, '中' as u32);
+        let frame = ev.to_frame().unwrap();
+        assert!(is_input_type(frame.ty));
+        assert_eq!(frame.ty, TYPE_INPUT_UNICODE);
+        assert_eq!(InputEvent::from_frame(&frame).unwrap(), ev);
+
+        let nul = InputEvent::unicode(12, 0).to_frame().unwrap();
+        assert!(InputEvent::from_frame(&nul).is_err());
+
+        let mut bad_surrogate = ev.to_frame().unwrap();
+        bad_surrogate.payload[13..17].copy_from_slice(&0xD800u32.to_be_bytes());
+        assert!(InputEvent::from_frame(&bad_surrogate).is_err());
+
+        let mut cli = InputClient::new(MemorySink::default());
+        cli.apply(InputEvent::enter(1)).unwrap();
+        cli.set_allow_keyboard(false);
+        cli.apply(InputEvent::unicode(2, '文' as u32)).unwrap();
+        assert!(cli.sink().unicode_chars.is_empty());
+        assert_eq!(cli.dropped(), 1);
+
+        cli.set_allow_keyboard(true);
+        cli.apply(InputEvent::unicode(3, '字' as u32)).unwrap();
+        assert_eq!(cli.sink().unicode_chars, vec!['字' as u32]);
     }
 }

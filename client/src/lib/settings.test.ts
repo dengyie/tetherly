@@ -1,12 +1,13 @@
 // Settings page over the MockTransport-backed Api: switches and the name
 // form must become the exact PATCH the daemon expects, and controls stay
 // focusable while a save is in flight (aria-busy, never `disabled`).
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { describe, expect, it } from "vitest";
 import Settings from "../routes/Settings.svelte";
 import { Api } from "./api/client";
 import { MockTransport } from "./transport/mock";
 import type { Settings as SettingsData } from "./api/gen/api";
+import type { Transport } from "./transport/transport";
 
 const settings = (over: Partial<SettingsData> = {}): SettingsData => ({
   general: { name: "mac-studio", advertise: true, reconnect: true, loopback_only: false, overlay_enabled: true, tray_owner: "daemon" },
@@ -65,5 +66,125 @@ describe("settings page", () => {
     mount(null);
     // One placeholder per card (常规 + 传输) until the store fills.
     expect(screen.getAllByText("等待设置数据…")).toHaveLength(2);
+  });
+
+  it("renders 开机自启 toggle when transport provides autostartGet/Set and updates state", async () => {
+    let autostartState = false;
+    const setCalls: boolean[] = [];
+    const base = new MockTransport();
+    const t: Transport = {
+      request: (m, p, b) => base.request(m, p, b),
+      subscribe: (l, o, s) => base.subscribe(l, o, s),
+      autostartGet: async () => autostartState,
+      autostartSet: async (enabled: boolean) => {
+        setCalls.push(enabled);
+        autostartState = enabled;
+        return autostartState;
+      },
+    };
+    render(Settings, { data: settings(), api: new Api(t), transport: t });
+
+    const sw = await screen.findByRole("switch", { name: "开机自启" });
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    await fireEvent.click(sw);
+    await waitFor(() => expect(setCalls).toEqual([true]));
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("exposes accessible policy selects, auto_clear_timeout_secs, and autoAccept.max_file_size", async () => {
+    const t = new MockTransport((method, path, body) => {
+      if (method === "GET" && path === "/api/v1/policy/auto-accept") {
+        return {
+          enabled: true,
+          allowed_groups: [],
+          allowed_tags: [],
+          allowed_types: [],
+          max_file_size: 10 * 1024 * 1024,
+          auto_accepted_count: 3,
+        };
+      }
+      if (method === "PATCH" && path === "/api/v1/policy/auto-accept") {
+        return {
+          enabled: true,
+          allowed_groups: [],
+          allowed_tags: [],
+          allowed_types: [],
+          max_file_size: (body as { max_file_size: number | null }).max_file_size ?? undefined,
+          auto_accepted_count: 3,
+        };
+      }
+      if (method === "GET" && path === "/api/v1/clip/policy") {
+        return {
+          mode: "auto",
+          sensitive_guard: true,
+          allowed_groups: [],
+          allowed_tags: [],
+          allowed_types: [],
+          max_payload_bytes: 65536,
+          auto_clear_timeout_secs: 60,
+          auto_synced_out_count: 1,
+          auto_synced_in_count: 2,
+          sensitive_blocked_count: 0,
+        };
+      }
+      if (method === "PATCH" && path === "/api/v1/clip/policy") {
+        return {
+          mode: "auto",
+          sensitive_guard: true,
+          allowed_groups: [],
+          allowed_tags: [],
+          allowed_types: [],
+          max_payload_bytes: 65536,
+          auto_clear_timeout_secs: 60,
+          auto_synced_out_count: 1,
+          auto_synced_in_count: 2,
+          sensitive_blocked_count: 0,
+          ...(body as Record<string, unknown>),
+        };
+      }
+      if (method === "GET" && path === "/api/v1/notify/config") {
+        return {
+          config: { banners_enabled: true, dnd_mode: "off", sound_enabled: true, mask_otp: true, allow_otp_in_dnd: false },
+          totals: { dispatched: 0, suppressed: 0 },
+        };
+      }
+      return {};
+    });
+
+    render(Settings, { data: settings(), api: new Api(t) });
+    await fireEvent.click(screen.getByRole("tab", { name: /同步与通知策略/ }));
+
+    const clipSelect = await screen.findByLabelText("剪贴板同步模式");
+    const dndSelect = screen.getByLabelText("免打扰模式");
+    expect((clipSelect as HTMLSelectElement).value).toBe("auto");
+    expect((dndSelect as HTMLSelectElement).value).toBe("off");
+
+    const autoClearInput = screen.getByLabelText("剪贴板自动清除秒数") as HTMLInputElement;
+    expect(autoClearInput.value).toBe("60");
+    await fireEvent.input(autoClearInput, { target: { value: "120" } });
+    await fireEvent.submit(autoClearInput.closest("form")!);
+
+    const maxFileInput = screen.getByLabelText("自动接收单文件大小上限（MB）") as HTMLInputElement;
+    expect(maxFileInput.value).toBe("10");
+    await fireEvent.input(maxFileInput, { target: { value: "25" } });
+    await fireEvent.submit(maxFileInput.closest("form")!);
+
+    expect(t.calls).toContainEqual({
+      method: "PATCH",
+      path: "/api/v1/clip/policy",
+      body: { auto_clear_timeout_secs: 120 },
+    });
+    expect(t.calls).toContainEqual({
+      method: "PATCH",
+      path: "/api/v1/policy/auto-accept",
+      body: { max_file_size: 25 * 1024 * 1024 },
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "不限制" }));
+    expect(t.calls).toContainEqual({
+      method: "PATCH",
+      path: "/api/v1/policy/auto-accept",
+      body: { max_file_size: null },
+    });
   });
 });

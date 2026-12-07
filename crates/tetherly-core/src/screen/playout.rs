@@ -124,7 +124,7 @@ impl ScreenPlayoutBuffer {
     pub fn new(mode: ScreenPlayoutMode) -> Self {
         let initial_delay = match mode {
             ScreenPlayoutMode::Adaptive => SCREEN_PLAYOUT_ADAPTIVE_BASE_DELAY_US,
-            ScreenPlayoutMode::ZeroLatency => SCREEN_PLAYOUT_MIN_DELAY_US,
+            ScreenPlayoutMode::ZeroLatency => 0,
             ScreenPlayoutMode::Smooth => SCREEN_PLAYOUT_SMOOTH_BASE_DELAY_US,
         };
         Self {
@@ -199,12 +199,14 @@ impl ScreenPlayoutBuffer {
             self.target_delay_us = custom;
             return;
         }
+        if self.mode == ScreenPlayoutMode::ZeroLatency {
+            self.target_delay_us = 0;
+            return;
+        }
         let calculated = match self.mode {
             ScreenPlayoutMode::Adaptive => SCREEN_PLAYOUT_ADAPTIVE_BASE_DELAY_US
                 .saturating_add(self.jitter_us.saturating_mul(2)),
-            ScreenPlayoutMode::ZeroLatency => {
-                SCREEN_PLAYOUT_MIN_DELAY_US.saturating_add(self.jitter_us / 4)
-            }
+            ScreenPlayoutMode::ZeroLatency => 0,
             ScreenPlayoutMode::Smooth => {
                 SCREEN_PLAYOUT_SMOOTH_BASE_DELAY_US.saturating_add(self.jitter_us.saturating_mul(3))
             }
@@ -229,15 +231,18 @@ impl ScreenPlayoutBuffer {
         self.recompute_target_delay();
 
         // 2. Schedule playout time.
-        let min_playout = arrival_us.saturating_add(self.target_delay_us);
-        let scheduled_playout_us =
+        let scheduled_playout_us = if self.target_delay_us == 0 {
+            arrival_us
+        } else {
+            let min_playout = arrival_us.saturating_add(self.target_delay_us);
             if self.last_scheduled_playout_us > 0 && self.last_scheduled_playout_us >= arrival_us {
                 let spaced = self.last_scheduled_playout_us.saturating_add(10_000);
                 let max_allowed = arrival_us.saturating_add(self.target_delay_us.saturating_mul(2));
                 spaced.clamp(min_playout, max_allowed)
             } else {
                 min_playout
-            };
+            }
+        };
         self.last_scheduled_playout_us = scheduled_playout_us;
 
         // 3. Overflow protection: if queue exceeds capacity, drop the oldest frame.

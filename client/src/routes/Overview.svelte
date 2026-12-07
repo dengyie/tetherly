@@ -23,6 +23,9 @@
     transfers = null,
     inbox = null,
     api,
+    onRemote,
+    onDevices,
+    onLayout,
   }: {
     devices: DevicesState;
     system: SystemState;
@@ -31,10 +34,13 @@
     transfers?: Transfers | null;
     inbox?: Inbox | null;
     api: Api;
+    onRemote?: (peerId?: string) => void;
+    onDevices?: (peerId: string) => void;
+    onLayout?: () => void;
   } = $props();
 
   const all = $derived([...devices.byId.values()]);
-  const online = $derived(all.filter((d) => d.online && d.trusted));
+  const online = $derived(all.filter((d) => d.online && d.trusted && !d.blocked));
   const trusted = $derived(all.filter((d) => d.trusted && !d.blocked));
 
   const away = $derived(cursorAway(input.input));
@@ -55,6 +61,8 @@
 
   let pin = $state("");
   let pinBusy = $state(false);
+  let clipBusy = $state(false);
+  let pinInputEl: HTMLInputElement | undefined = $state();
   let totalWindowSecs = $state(180);
   let remainingSecs = $state(0);
 
@@ -103,9 +111,52 @@
       return null;
     });
 
-  function copyPin() {
-    if (!pin || typeof navigator === "undefined" || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(pin).then(() => pushToast("PIN 已复制到剪贴板", "success"));
+  async function copyPin() {
+    if (!pin) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(pin);
+        pushToast("PIN 已复制到剪贴板", "success");
+        return;
+      } catch {
+        // Fall through to execCommand / manual selection fallback.
+      }
+    }
+    if (typeof document !== "undefined") {
+      let ok = false;
+      const ta = document.createElement("textarea");
+      ta.value = pin;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      try {
+        ta.select();
+        ta.setSelectionRange(0, pin.length);
+        ok = typeof document.execCommand === "function" && document.execCommand("copy");
+      } catch {
+        ok = false;
+      } finally {
+        ta.remove();
+      }
+      if (ok) {
+        pushToast("PIN 已复制到剪贴板", "success");
+        return;
+      }
+      pinInputEl?.focus();
+      pinInputEl?.select();
+    }
+    pushToast("自动复制失败，已选中 PIN 请按 Ctrl/Cmd+C 手动复制", "warning", 5000);
+  }
+
+  async function syncClipboard() {
+    if (clipBusy) return;
+    clipBusy = true;
+    try {
+      await withToast(() => api.syncClip({}), "剪贴板同步请求已发送");
+    } finally {
+      clipBusy = false;
+    }
   }
 
   let wasActive = false;
@@ -130,6 +181,23 @@
   <div class="list row stat">
     <span class="k">运行时长</span>
     <span class="v truncate" style="font-size: 16px">{system.system ? uptime(system.system.uptime_secs) : "…"}</span>
+  </div>
+</div>
+
+<div class="list" data-testid="overview-quick-actions">
+  <div class="row compact flex-wrap gap-2">
+    <span class="dim text-[12px]">快捷操作</span>
+    <div class="acts flex-wrap">
+      <button type="button" class="btn btn-sm btn-primary" onclick={() => onRemote?.()}>
+        <Icon name="desktop" size={13} />远程桌面
+      </button>
+      <button type="button" class="btn btn-sm" disabled={clipBusy} onclick={() => void syncClipboard()}>
+        <Icon name="clipboard" size={13} />同步剪贴板
+      </button>
+      <button type="button" class="btn btn-sm" onclick={() => onLayout?.()}>
+        <Icon name="layout" size={13} />布局拓扑
+      </button>
+    </div>
   </div>
 </div>
 
@@ -189,8 +257,17 @@
         <div class="row justify-center py-4">
           <div class="text-center">
             <div class="flex items-center justify-center gap-2">
-              <div class="pin">{pin}</div>
-              <button type="button" class="icon" aria-label="复制 PIN" title="复制 PIN" onclick={copyPin}>
+              <div class="pin select-all">{pin}</div>
+              <input
+                bind:this={pinInputEl}
+                type="text"
+                readonly
+                value={pin}
+                aria-label="当前配对 PIN"
+                class="sr-only"
+                tabindex="-1"
+              />
+              <button type="button" class="icon" aria-label="复制 PIN" title="复制 PIN" onclick={() => void copyPin()}>
                 <Icon name="copy" size={14} />
               </button>
             </div>
@@ -220,18 +297,29 @@
     <EmptyState compact icon="monitor" title="没有在线设备" description="已配对设备上线后会出现在这里。" />
   {:else}
     {#each online as d (d.id)}
-      <div class="row hov">
+      <div class="row hov flex-wrap" data-testid="overview-online-device">
         <span class="dot" data-state="online"></span>
         <div class="main">
           <div class="flex items-center gap-2">
-            <span class="name">{d.name}</span>
+            <span class="name">{d.alias || d.name}</span>
+            {#if d.alias && d.alias !== d.name}
+              <span class="dim text-[11px]">({d.name})</span>
+            {/if}
             {#if d.caps.includes("draghop")}
               <span class="badge badge-accent text-[10px]">多跳中继</span>
             {/if}
           </div>
           <div class="sub">{d.platform ?? "?"}{d.path ? ` · ${d.path}` : ""}{d.addr ? ` · ${d.addr}` : ""}</div>
         </div>
-        <span class="val mono">{d.rtt_ms ?? "—"} ms</span>
+        <div class="acts">
+          <span class="val mono mr-1">{d.rtt_ms ?? "—"} ms</span>
+          <button type="button" class="btn btn-sm btn-primary" onclick={() => onRemote?.(d.id)}>
+            <Icon name="desktop" size={12} />远程控制
+          </button>
+          <button type="button" class="btn btn-sm" onclick={() => onDevices?.(d.id)}>
+            设备详情
+          </button>
+        </div>
       </div>
     {/each}
   {/if}

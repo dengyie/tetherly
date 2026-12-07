@@ -541,6 +541,8 @@ pub struct RemoteSessionPresetRequest {
     pub profile: Option<String>,
     #[cfg_attr(test, ts(optional, type = "number"))]
     pub qp_max: Option<u8>,
+    #[cfg_attr(test, ts(optional))]
+    pub keymap: Option<String>,
 }
 
 /// One input action forwarded over an active remote desktop session.
@@ -567,6 +569,9 @@ pub enum RemoteInputItem {
         down: bool,
         #[cfg_attr(test, ts(optional))]
         mods: Option<u8>,
+    },
+    Text {
+        text: String,
     },
     ReleaseAll,
 }
@@ -615,6 +620,9 @@ pub struct RemoteSessionStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub keymap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "number"))]
     pub rtt_ms: Option<u32>,

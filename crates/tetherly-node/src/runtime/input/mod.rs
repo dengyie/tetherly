@@ -331,6 +331,24 @@ impl InputSink for DualInputSink {
             }
         }
     }
+
+    fn unicode(&mut self, codepoint: u32) {
+        self.memory.unicode(codepoint);
+        if let Some(r) = &self.real {
+            if let Ok(mut sink) = r.lock() {
+                sink.unicode(codepoint);
+            }
+        }
+    }
+
+    fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
+        self.memory.set_target_monitor_rect(rect);
+        if let Some(r) = &self.real {
+            if let Ok(mut sink) = r.lock() {
+                sink.set_target_monitor_rect(rect);
+            }
+        }
+    }
 }
 
 mod capture;

@@ -954,10 +954,15 @@ fn screen_playout_modes_and_target_delays() {
     assert_eq!(buf.mode(), ScreenPlayoutMode::Adaptive);
     assert_eq!(buf.target_delay_us(), SCREEN_PLAYOUT_ADAPTIVE_BASE_DELAY_US);
 
-    // Switch to ZeroLatency
+    // Switch to ZeroLatency (immediate 0us release)
     buf.set_mode(ScreenPlayoutMode::ZeroLatency);
     assert_eq!(buf.mode(), ScreenPlayoutMode::ZeroLatency);
-    assert_eq!(buf.target_delay_us(), SCREEN_PLAYOUT_MIN_DELAY_US);
+    assert_eq!(buf.target_delay_us(), 0);
+    buf.push_frame(raw_frame(99), 12_345);
+    match buf.pop_frame(12_345) {
+        ScreenPlayoutAction::Play(f) => assert_eq!(f.seq, 99),
+        other => panic!("expected immediate Play in ZeroLatency, got {other:?}"),
+    }
 
     // Switch to Smooth
     buf.set_mode(ScreenPlayoutMode::Smooth);

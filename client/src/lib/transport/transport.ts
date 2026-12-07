@@ -48,6 +48,11 @@ export function unwrapEventData(type: string, data: unknown): unknown {
 export interface Transport {
   request<T>(method: Method, path: string, body?: unknown): Promise<T>;
   fetchFrame?(afterSeq: number, timeoutMs?: number, signal?: AbortSignal): Promise<Uint8Array | null>;
+  fetchH264Frame?(afterSeq: number, timeoutMs?: number, signal?: AbortSignal): Promise<ArrayBuffer | null>;
+  daemonInfo?(): Promise<{ port: number }>;
+  autostartGet?(): Promise<boolean>;
+  autostartSet?(enabled: boolean): Promise<boolean>;
+  setFullscreen?(fullscreen: boolean): Promise<void>;
   subscribe(
     lastSeq: number | null,
     on: (e: ServerEvent) => void,

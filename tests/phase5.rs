@@ -1898,11 +1898,11 @@ async fn m6_11_embedded_remote_session_preset_and_binary_frame() {
     assert!(visitor.is_embedded_remote_session());
     wait_session_controlling(&visitor, Duration::from_secs(10)).await;
 
-    // Host receives SetStreamEncoder(smooth: scale=75, fps=24, bitrate=1000kbps, Manual).
+    // Host receives SetStreamEncoder(smooth: scale=75, fps=30, bitrate=1500kbps, Manual).
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while host.screen_scale_pct() != 75
-        || host.screen_fps() != 24
-        || host.screen_bitrate_bps() != 1_000_000
+        || host.screen_fps() != 30
+        || host.screen_bitrate_bps() != 1_500_000
         || host.screen_state() != ScreenState::Streaming
     {
         if std::time::Instant::now() > deadline {

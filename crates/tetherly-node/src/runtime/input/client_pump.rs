@@ -180,7 +180,7 @@ impl Node {
                                                 .input_rx_wheel
                                                 .fetch_add(1, Ordering::SeqCst);
                                         }
-                                        InputKind::Key { .. } => {
+                                        InputKind::Key { .. } | InputKind::Unicode { .. } => {
                                             node.shared
                                                 .input_rx_keys
                                                 .fetch_add(1, Ordering::SeqCst);
@@ -223,17 +223,28 @@ impl Node {
                                     client.set_allow_mouse(allow_mouse);
                                     let is_move = matches!(ev.kind, InputKind::Move { .. });
                                     let is_leave = matches!(ev.kind, InputKind::Leave);
-                                    let is_session_target = is_leave
-                                        && node
-                                            .shared
-                                            .remote_session
-                                            .lock()
-                                            .expect("remote_session")
-                                            .as_ref()
-                                            .is_some_and(|s| {
-                                                s.state.role.is_receiving()
-                                                    && s.state.peer_id == peer_id.as_str()
-                                            });
+                                    let session_role = node
+                                        .shared
+                                        .remote_session
+                                        .lock()
+                                        .expect("remote_session")
+                                        .as_ref()
+                                        .filter(|s| s.state.peer_id == peer_id.as_str())
+                                        .map(|s| s.state.role);
+                                    let is_session_target =
+                                        session_role == Some(InputTunnelRole::SessionTarget);
+                                    if is_move {
+                                        let target_rect = if is_session_target {
+                                            *node
+                                                .shared
+                                                .screen_active_display_rect
+                                                .lock()
+                                                .expect("active_display_rect")
+                                        } else {
+                                            None
+                                        };
+                                        client.sink_mut().set_target_monitor_rect(target_rect);
+                                    }
                                     let ev_kind_clone = if !is_move && !is_leave {
                                         Some(ev.kind)
                                     } else {
@@ -366,9 +377,12 @@ impl Node {
                                         }
                                         if is_move {
                                             let (x, y) = client.sink().memory().cursor;
+                                            let target_rect =
+                                                client.sink().memory().target_monitor_rect;
                                             let mut sink =
                                                 node.shared.input_sink.lock().expect("sink");
                                             sink.cursor = (x, y);
+                                            sink.target_monitor_rect = target_rect;
                                             // The Move fast-path skips the full
                                             // memory clone, so the shared trace
                                             // would never see move-only sequences
@@ -505,6 +519,7 @@ impl Node {
             // Always release held buttons and modifier keys on the physical
             // sink when an inbound session closes, even if a reverse takeover
             // already promoted this node to Controller (`!still_current`).
+            client.sink_mut().set_target_monitor_rect(None);
             client.release_all_inputs();
             if still_current {
                 client.on_peer_gone();

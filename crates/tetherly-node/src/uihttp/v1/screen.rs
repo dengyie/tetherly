@@ -46,6 +46,37 @@ pub(super) async fn get_screen_frame(node: &Node, query: Option<&str>) -> Handle
     ))
 }
 
+/// `GET /screen/frame/h264` (ADR-138): long-poll for the latest encoded H.264
+/// Annex-B viewer chunk newer than `?after_seq=` (`?timeout_ms=`, max 5000ms).
+///
+/// Returns `200 application/octet-stream` when a newer chunk is ready, or
+/// `204 No Content` on timeout.
+pub(super) async fn get_screen_frame_h264(node: &Node, query: Option<&str>) -> Handled {
+    let qmap = query
+        .map(crate::uihttp::parse_query_map)
+        .unwrap_or_default();
+    let after_seq = qmap
+        .get("after_seq")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let timeout_ms = qmap
+        .get("timeout_ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(200)
+        .min(5000);
+    let Some(pkt) = node
+        .wait_screen_h264_chunk(after_seq, std::time::Duration::from_millis(timeout_ms))
+        .await
+    else {
+        return Ok(no_content());
+    };
+    Ok(versioned(UiResponse::new(
+        200,
+        "application/octet-stream",
+        pkt,
+    )))
+}
+
 // ==== §167: screen streaming handlers ====
 
 /// `POST /screen/start` (§167): body `{peer}` optional.
@@ -353,10 +384,10 @@ pub(super) async fn post_screen_snapshot(node: &Node, body: &[u8]) -> Handled {
         ));
     };
     let format = req.format.unwrap_or_else(|| "bmp".to_string());
-    if !matches!(format.to_ascii_lowercase().as_str(), "bmp" | "raw") {
+    if !matches!(format.to_ascii_lowercase().as_str(), "bmp" | "png" | "raw") {
         return Err(error(
             ErrorCode::BadRequest,
-            "screen snapshot export format must be bmp or raw",
+            "screen snapshot export format must be bmp, png, or raw",
         ));
     }
     let (bytes, report) = node

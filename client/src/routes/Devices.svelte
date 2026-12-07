@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Device } from "../lib/api/gen/api";
+  import { untrack } from "svelte";
+  import type { Device, PeerProfilePatch } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { withToast } from "../lib/ui/toast";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
@@ -10,17 +11,30 @@
   import SegmentedControl from "../lib/ui/SegmentedControl.svelte";
   import StatusIndicator from "../lib/ui/StatusIndicator.svelte";
 
-  let { list, api, onRemote }: { list: Device[]; api: Api; onRemote?: (peerId: string) => void } = $props();
+  let {
+    list,
+    api,
+    onRemote,
+    initialDeviceId = null,
+    onDeviceConsumed,
+  }: {
+    list: Device[];
+    api: Api;
+    onRemote?: (peerId: string) => void;
+    initialDeviceId?: string | null;
+    onDeviceConsumed?: () => void;
+  } = $props();
   const trusted = $derived(list.filter((d) => d.trusted && !d.blocked));
   const untrusted = $derived(list.filter((d) => !d.trusted && !d.blocked));
   const blocked = $derived(list.filter((d) => d.blocked));
 
-  let busyId: string | null = $state(null);
+  let busyIds = $state(new Set<string>());
   let query = $state("");
   let statusFilter = $state("all");
   let lastProbe: Record<string, unknown> | null = $state(null);
   let dialTarget = $state("");
   let dialPin = $state("");
+  let dialPinEl: HTMLInputElement | undefined = $state();
   let dialBusy = $state(false);
 
   const visibleTrusted = $derived.by(() => {
@@ -40,12 +54,29 @@
 
   let detailId: string | null = $state(null);
   const selectedDevice = $derived(detailId ? (list.find((d) => d.id === detailId) ?? null) : null);
+  let aliasDraftId: string | null = null;
   let aliasDraft = $state("");
+  let groupDraft = $state("");
+  let deviceTypeDraft = $state("other");
   let confirmForget: Device | null = $state(null);
 
   $effect(() => {
-    if (selectedDevice) {
-      aliasDraft = selectedDevice.alias ?? selectedDevice.name;
+    if (initialDeviceId) {
+      detailId = initialDeviceId;
+      onDeviceConsumed?.();
+    }
+  });
+
+  // Keyed solely on detailId change so periodic SSE RTT/status refreshes never overwrite user drafts.
+  $effect(() => {
+    const id = detailId;
+    if (id !== aliasDraftId) {
+      aliasDraftId = id;
+      lastProbe = null;
+      const dev = id ? untrack(() => list.find((d) => d.id === id) ?? null) : null;
+      aliasDraft = dev?.alias ?? "";
+      groupDraft = dev?.group ?? "";
+      deviceTypeDraft = dev?.device_type ?? "other";
     }
   });
 
@@ -77,11 +108,21 @@
 
   function fillDiscovered(d: Device) {
     dialTarget = d.addr ?? d.id;
+    queueMicrotask(() => dialPinEl?.focus());
+  }
+  function setBusy(id: string, on: boolean) {
+    const next = new Set(busyIds);
+    if (on) next.add(id);
+    else next.delete(id);
+    busyIds = next;
   }
   async function run(id: string, op: () => Promise<unknown>, ok: string) {
-    busyId = id;
-    await withToast(op, ok);
-    busyId = null;
+    setBusy(id, true);
+    try {
+      await withToast(op, ok);
+    } finally {
+      setBusy(id, false);
+    }
   }
   const connect = (d: Device) => run(d.id, () => api.connectDevice(d.id), `正在连接 ${d.name}…`);
   const disconnect = (d: Device) => run(d.id, () => api.disconnectDevice(d.id), `已断开 ${d.name}`);
@@ -104,9 +145,75 @@
   };
   const saveAlias = (d: Device) => {
     const next = aliasDraft.trim();
-    if (!next) return;
-    void run(d.id, () => api.patchDevice(d.id, { alias: next }), `已更新备注为 ${next}`);
+    void run(
+      d.id,
+      () => api.patchDevice(d.id, { alias: next }),
+      next ? `已更新备注为 ${next}` : "已清除设备备注",
+    );
   };
+  const DEVICE_TYPES: ReadonlyArray<{ value: string; label: string }> = [
+    { value: "desktop", label: "桌面主机" },
+    { value: "laptop", label: "笔记本" },
+    { value: "phone", label: "手机" },
+    { value: "tablet", label: "平板" },
+    { value: "server", label: "服务器" },
+    { value: "cloud", label: "云主机" },
+    { value: "other", label: "其他" },
+  ];
+  const saveProfile = (d: Device) => {
+    const group = groupDraft.trim() || null;
+    const patch = {
+      device_type: deviceTypeDraft || "other",
+      group,
+    } as unknown as PeerProfilePatch;
+    void run(d.id, () => api.patchProfile(d.id, patch), "设备档案已更新");
+  };
+  function parseProbeSummary(probeRep: Record<string, unknown>, dev: Device) {
+    const rawAddr =
+      (typeof probeRep.addr === "string" && probeRep.addr) ||
+      (typeof probeRep.ip === "string" && probeRep.ip) ||
+      dev.addr ||
+      "";
+    let ip = typeof probeRep.ip === "string" ? probeRep.ip : "";
+    let port: string | number =
+      typeof probeRep.port === "number" || typeof probeRep.port === "string" ? probeRep.port : "";
+    if (!ip && rawAddr) {
+      const idx = rawAddr.lastIndexOf(":");
+      if (idx > 0 && !rawAddr.endsWith("]")) {
+        ip = rawAddr.slice(0, idx);
+        if (!port) port = rawAddr.slice(idx + 1);
+      } else {
+        ip = rawAddr;
+      }
+    }
+    const rtt =
+      typeof probeRep.avg_rtt_ms === "number"
+        ? `${probeRep.avg_rtt_ms.toFixed(1)} ms`
+        : typeof probeRep.rtt_ms === "number"
+          ? `${probeRep.rtt_ms} ms`
+          : dev.rtt_ms != null
+            ? `${dev.rtt_ms} ms`
+            : "—";
+    const reachable =
+      typeof probeRep.reachable === "boolean"
+        ? probeRep.reachable
+        : typeof probeRep.ok === "boolean"
+          ? probeRep.ok
+          : typeof probeRep.recv_count === "number"
+            ? probeRep.recv_count > 0
+            : dev.online;
+    const grade = typeof probeRep.grade === "string" ? probeRep.grade : null;
+    const lossPct =
+      typeof probeRep.packet_loss_rate === "number" ? `${Math.round(probeRep.packet_loss_rate * 100)}%` : null;
+    return {
+      ip: ip || "—",
+      port: port ? String(port) : "—",
+      rtt,
+      reachable,
+      grade,
+      lossPct,
+    };
+  }
 
   const CAP_LABEL: Record<string, string> = {
     draghop: "跨屏拖拽 draghop",
@@ -150,6 +257,7 @@
         placeholder="IP:45717 或设备名"
       />
       <input
+        bind:this={dialPinEl}
         aria-label="配对 PIN 码"
         class="input w-32 mono"
         bind:value={dialPin}
@@ -225,18 +333,18 @@
         </div>
         <div class="acts flex-wrap">
           {#if !d.online}
-            <button type="button" class="btn btn-sm btn-primary" disabled={busyId === d.id} onclick={() => connect(d)}>连接</button>
+            <button type="button" class="btn btn-sm btn-primary" disabled={busyIds.has(d.id)} onclick={() => connect(d)}>连接</button>
           {:else}
-            <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => ping(d)}>Ping</button>
-            <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => attach(d)}>切入键鼠</button>
+            <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => ping(d)}>Ping</button>
+            <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => attach(d)}>切入键鼠</button>
             {#if onRemote}
-              <button type="button" class="btn btn-sm btn-primary" disabled={busyId === d.id} onclick={() => onRemote(d.id)}>远程桌面</button>
+              <button type="button" class="btn btn-sm btn-primary" disabled={busyIds.has(d.id)} onclick={() => onRemote(d.id)}>远程桌面</button>
             {/if}
-            <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => disconnect(d)}>断开</button>
+            <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => disconnect(d)}>断开</button>
           {/if}
           <button type="button" class="btn btn-sm" onclick={() => (detailId = d.id)}>详情</button>
-          <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => block(d)}>屏蔽</button>
-          <button type="button" class="btn btn-sm btn-text btn-danger" disabled={busyId === d.id} onclick={() => (confirmForget = d)}>忘记</button>
+          <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => block(d)}>屏蔽</button>
+          <button type="button" class="btn btn-sm btn-text btn-danger" disabled={busyIds.has(d.id)} onclick={() => (confirmForget = d)}>忘记</button>
         </div>
       </div>
     {/each}
@@ -253,7 +361,7 @@
           <div class="name">{d.name}</div>
           {#if d.block_reason}<div class="sub">{d.block_reason}</div>{/if}
         </div>
-        <button type="button" class="btn btn-sm" disabled={busyId === d.id} onclick={() => unblock(d)}>解除屏蔽</button>
+        <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => unblock(d)}>解除屏蔽</button>
       </div>
     {/each}
   </div>
@@ -270,8 +378,26 @@
       </div>
 
       <form class="flex items-center gap-2" onsubmit={(e) => { e.preventDefault(); saveAlias(selectedDevice); }}>
-        <input class="input flex-1" bind:value={aliasDraft} placeholder="设备备注名" aria-label="设备备注名" />
-        <button type="submit" class="btn btn-sm btn-primary" disabled={busyId === selectedDevice.id || !aliasDraft.trim()}>保存备注</button>
+        <input class="input flex-1" bind:value={aliasDraft} placeholder="设备备注名（留空可清除）" aria-label="设备备注名" />
+        <button type="submit" class="btn btn-sm btn-primary" disabled={busyIds.has(selectedDevice.id)}>
+          {aliasDraft.trim() ? "保存备注" : "清除备注"}
+        </button>
+      </form>
+
+      <form class="list" onsubmit={(e) => { e.preventDefault(); saveProfile(selectedDevice); }}>
+        <div class="row compact gap-2">
+          <label class="text-[12px] text-[var(--muted)] shrink-0" for="profile-group">分组</label>
+          <input id="profile-group" class="input flex-1 min-w-0" bind:value={groupDraft} placeholder="例如 office / lab" aria-label="设备分组" />
+        </div>
+        <div class="row compact gap-2">
+          <label class="text-[12px] text-[var(--muted)] shrink-0" for="profile-type">类型</label>
+          <select id="profile-type" class="field flex-1" bind:value={deviceTypeDraft} aria-label="设备类型">
+            {#each DEVICE_TYPES as dt (dt.value)}
+              <option value={dt.value}>{dt.label}</option>
+            {/each}
+          </select>
+          <button type="submit" class="btn btn-sm" disabled={busyIds.has(selectedDevice.id)}>保存档案</button>
+        </div>
       </form>
 
       <div>
@@ -288,9 +414,21 @@
       </div>
 
       {#if lastProbe}
-        <div class="rounded-lg border border-[var(--line-2)] bg-[var(--card-2)] p-2.5 text-[11.5px] mono">
-          <div class="mb-1 text-[10.5px] font-sans font-medium text-[var(--muted)]">最近探测结果</div>
-          <div class="break-words">{JSON.stringify(lastProbe)}</div>
+        {@const ps = parseProbeSummary(lastProbe, selectedDevice)}
+        <div class="list" data-testid="probe-summary">
+          <div class="row compact">
+            <div class="main name">最近探测结果</div>
+            <span class="badge {ps.reachable ? 'badge-ok' : 'badge-err'}">{ps.reachable ? "可达" : "不可达"}</span>
+          </div>
+          <div class="row compact"><div class="main name">目标 IP</div><span class="val mono">{ps.ip}</span></div>
+          <div class="row compact"><div class="main name">端口</div><span class="val mono">{ps.port}</span></div>
+          <div class="row compact"><div class="main name">往返延迟 (RTT)</div><span class="val mono">{ps.rtt}</span></div>
+          {#if ps.grade || ps.lossPct}
+            <div class="row compact">
+              <div class="main name">链路质量</div>
+              <span class="val mono">{[ps.grade, ps.lossPct ? `丢包 ${ps.lossPct}` : ""].filter(Boolean).join(" · ")}</span>
+            </div>
+          {/if}
         </div>
       {/if}
     </div>
@@ -312,7 +450,7 @@
               <Icon name="desktop" size={12} />远程桌面
             </button>
           {/if}
-          <button type="button" class="btn btn-sm" disabled={busyId === selectedDevice.id || !selectedDevice.online} onclick={() => probe(selectedDevice)}>
+          <button type="button" class="btn btn-sm" disabled={busyIds.has(selectedDevice.id) || !selectedDevice.online} onclick={() => probe(selectedDevice)}>
             <Icon name="activity" size={12} />探测链路质量
           </button>
         </div>

@@ -74,6 +74,8 @@ import type {
   OutboxClearReport,
   OutboxResendReport,
   Pairing,
+  PeerProfileDto,
+  PeerProfilePatch,
   PeerTopologies,
   PinGrant,
   RemoteSessionInputReport,
@@ -82,6 +84,10 @@ import type {
   RemoteSessionStartRequest,
   RemoteSessionStatus,
   RemoteSessionStopRequest,
+  ScreenControl,
+  ScreenDisplays,
+  ScreenSnapshot,
+  ScreenStatus,
   Settings,
   SettingsPatch,
   Shelf,
@@ -276,6 +282,30 @@ export class Api {
   }
   fetchScreenFrame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<Uint8Array | null> {
     return this.t.fetchFrame ? this.t.fetchFrame(afterSeq, timeoutMs, signal) : Promise.resolve(null);
+  }
+  fetchScreenH264Frame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<ArrayBuffer | null> {
+    return this.t.fetchH264Frame
+      ? this.t.fetchH264Frame(afterSeq, timeoutMs, signal)
+      : Promise.resolve(null);
+  }
+  screenStatus(): Promise<ScreenStatus> {
+    return this.t.request("GET", "/api/v1/screen");
+  }
+  screenDisplays(): Promise<ScreenDisplays> {
+    return this.t.request("GET", "/api/v1/screen/displays");
+  }
+  screenSwitchDisplay(display_id: number): Promise<ScreenDisplays> {
+    return this.t.request("POST", "/api/v1/screen/switch", { display_id });
+  }
+  screenKeyframe(): Promise<ScreenControl> {
+    return this.t.request("POST", "/api/v1/screen/keyframe", {});
+  }
+  screenSnapshot(format: "png" | "bmp_base64" = "png"): Promise<ScreenSnapshot> {
+    const q = format === "png" ? "?format=png" : "";
+    return this.t.request("GET", `/api/v1/screen/snapshot${q}`);
+  }
+  patchProfile(id: string, patch: PeerProfilePatch): Promise<PeerProfileDto> {
+    return this.t.request("PATCH", `/api/v1/profiles/${encodeURIComponent(id)}`, patch);
   }
 
   transfers(): Promise<Transfers> {

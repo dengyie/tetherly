@@ -1,7 +1,15 @@
 <script lang="ts">
   import type { SseEventRecord } from "../App.svelte";
   import type { Api, SysTelemetry } from "../lib/api/client";
-  import type { AuditTrail, Diagnostics, DoctorReport, InputTrace, LogTail, TrafficTelemetry } from "../lib/api/gen/api";
+  import type {
+    AuditTrail,
+    Diagnostics,
+    DoctorReport,
+    InputTrace,
+    LogTail,
+    ScreenStatus,
+    TrafficTelemetry,
+  } from "../lib/api/gen/api";
   import type { DevicesState } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
   import { bytes, uptime, whenMs } from "../lib/fmt";
@@ -32,6 +40,7 @@
   let inputTrace = $state<InputTrace | null>(null);
   let sysTel = $state<SysTelemetry | null>(null);
   let traffic = $state<TrafficTelemetry | null>(null);
+  let screenStat = $state<ScreenStatus | null>(null);
   let audit = $state<AuditTrail | null>(null);
   let filterInput = $state("");
   let sseTopicFilter = $state("");
@@ -62,23 +71,36 @@
   async function refresh() {
     busy = true;
     await withToast(async () => {
+      const screenPromise = api.screenStatus().catch(() => null);
       if (tab === "logs") {
-        [diag, logs] = await Promise.all([api.diagnostics(), api.logs(300)]);
+        const [d, l, sc] = await Promise.all([api.diagnostics(), api.logs(300), screenPromise]);
+        diag = d;
+        logs = l;
+        if (sc) screenStat = sc;
       } else if (tab === "doctor") {
-        doctor = await api.doctor().catch(() => null);
+        const [doc, sc] = await Promise.all([api.doctor().catch(() => null), screenPromise]);
+        doctor = doc;
+        if (sc) screenStat = sc;
       } else if (tab === "input") {
-        inputTrace = await api.inputTrace().catch(() => null);
+        const [it, sc] = await Promise.all([api.inputTrace().catch(() => null), screenPromise]);
+        inputTrace = it;
+        if (sc) screenStat = sc;
       } else if (tab === "telemetry") {
-        const [d, st, tr, au] = await Promise.all([
+        const [d, st, tr, au, sc] = await Promise.all([
           diag ? Promise.resolve(diag) : api.diagnostics().catch(() => null),
           api.sysTelemetry().catch(() => null),
           api.trafficMetrics().catch(() => null),
           api.audit(100).catch(() => null),
+          screenPromise,
         ]);
         if (d) diag = d;
         if (st) sysTel = st;
         if (tr) traffic = tr;
         if (au) audit = au;
+        if (sc) screenStat = sc;
+      } else {
+        const sc = await screenPromise;
+        if (sc) screenStat = sc;
       }
     });
     busy = false;
@@ -110,6 +132,7 @@
       diagnostics: diag,
       system: sysTel,
       traffic,
+      screen: screenStat,
       input: input?.input ?? null,
       peers: devices ? [...devices.byId.values()].map((d) => ({ id: d.id, name: d.name, online: d.online, rtt_ms: d.rtt_ms, caps: d.caps })) : [],
       recent_sse: sseEvents.slice(0, 40),
@@ -261,7 +284,38 @@
       <div class="row compact"><div class="main name">总发送 / 接收</div><span class="val mono">{bytes(traffic.total_tx_bytes)} / {bytes(traffic.total_rx_bytes)}</span></div>
       <div class="row compact"><div class="main name">控制通道 (tx/rx frames)</div><span class="val mono">{traffic.control.tx_frames} / {traffic.control.rx_frames}</span></div>
       <div class="row compact"><div class="main name">键鼠通道 (tx/rx frames)</div><span class="val mono">{traffic.input.tx_frames} / {traffic.input.rx_frames}</span></div>
+      <div class="row compact"><div class="main name">屏幕通道 (tx/rx frames)</div><span class="val mono">{traffic.screen.tx_frames} / {traffic.screen.rx_frames}</span></div>
       <div class="row compact"><div class="main name">文件通道 (tx/rx bytes)</div><span class="val mono">{bytes(traffic.file.tx_bytes)} / {bytes(traffic.file.rx_bytes)}</span></div>
+    </div>
+  {/if}
+  {#if screenStat}
+    {@const screenCodec = (screenStat as ScreenStatus & { codec?: string }).codec ?? screenStat.profile}
+    <div class="list-title">屏幕流媒体指标</div>
+    <div class="list" data-testid="screen-telemetry">
+      <div class="row compact">
+        <div class="main name">流状态</div>
+        <span class="val mono">{screenStat.state} · {screenStat.channel_open ? "通道开启" : "空闲"}</span>
+      </div>
+      <div class="row compact">
+        <div class="main name">编码 / 档位</div>
+        <span class="val mono uppercase">{screenCodec} · {screenStat.scale_pct}%</span>
+      </div>
+      <div class="row compact">
+        <div class="main name">目标码率 / 帧率</div>
+        <span class="val mono">{Math.round(screenStat.bitrate_bps / 1000)} kbps · {screenStat.fps_target} FPS</span>
+      </div>
+      <div class="row compact">
+        <div class="main name">丢帧 / 帧缺口</div>
+        <span class="val mono">drops {screenStat.dropped} · gaps {screenStat.gaps}</span>
+      </div>
+      <div class="row compact">
+        <div class="main name">网络健康度</div>
+        <span class="val mono">
+          {screenStat.network_health}
+          {screenStat.is_congested ? " · 拥塞" : ""}
+          {screenStat.rtt_latest_us != null ? ` · ${Math.round(screenStat.rtt_latest_us / 1000)} ms` : ""}
+        </span>
+      </div>
     </div>
   {/if}
   <div class="list-title">安全审计日志 <span class="acts dim">{audit?.returned ?? 0} 条</span></div>

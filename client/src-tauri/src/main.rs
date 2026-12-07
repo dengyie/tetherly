@@ -316,14 +316,14 @@ fn set_shell_prefs(
     store.set(prefs).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-async fn screen_frame(
-    daemon: State<'_, Daemon>,
+async fn fetch_screen_bytes(
+    daemon: &Daemon,
+    endpoint: &str,
     after_seq: u64,
     timeout_ms: Option<u64>,
 ) -> Result<tauri::ipc::Response, String> {
     let wait_ms = timeout_ms.unwrap_or(200).min(5000);
-    let path = format!("/api/v1/screen/frame?after_seq={after_seq}&timeout_ms={wait_ms}");
+    let path = format!("{endpoint}?after_seq={after_seq}&timeout_ms={wait_ms}");
     let req_timeout = std::time::Duration::from_millis((wait_ms + 2500).clamp(3000, 10_000));
     let reply = daemon
         .request_bytes(&path, req_timeout)
@@ -340,6 +340,59 @@ async fn screen_frame(
         return Err(msg);
     }
     Ok(tauri::ipc::Response::new(reply.body))
+}
+
+#[tauri::command]
+async fn screen_frame(
+    daemon: State<'_, Daemon>,
+    after_seq: u64,
+    timeout_ms: Option<u64>,
+) -> Result<tauri::ipc::Response, String> {
+    fetch_screen_bytes(&daemon, "/api/v1/screen/frame", after_seq, timeout_ms).await
+}
+
+#[tauri::command]
+async fn screen_h264(
+    state: State<'_, Daemon>,
+    after_seq: u64,
+    timeout_ms: Option<u64>,
+) -> Result<tauri::ipc::Response, String> {
+    fetch_screen_bytes(&state, "/api/v1/screen/frame/h264", after_seq, timeout_ms).await
+}
+
+#[tauri::command]
+fn daemon_info(state: State<'_, Daemon>) -> serde_json::Value {
+    serde_json::json!({ "port": state.port })
+}
+
+#[tauri::command]
+fn autostart_status(app: AppHandle) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt as _;
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt as _;
+    let mgr = app.autolaunch();
+    if enabled {
+        mgr.enable().map_err(|e| e.to_string())?;
+    } else {
+        mgr.disable().map_err(|e| e.to_string())?;
+    }
+    let actual = mgr.is_enabled().unwrap_or(enabled);
+    if let Some(ui) = app.try_state::<TrayUi<tauri::Wry>>() {
+        ui.set_autostart_label(actual);
+    }
+    Ok(actual)
+}
+
+#[tauri::command]
+fn set_fullscreen(app: AppHandle, fullscreen: bool) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(trayui::MAIN_LABEL) {
+        w.set_fullscreen(fullscreen).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn run() {
@@ -406,6 +459,11 @@ fn run() {
             api,
             link_state,
             screen_frame,
+            screen_h264,
+            daemon_info,
+            autostart_status,
+            set_autostart,
+            set_fullscreen,
             stage_send_files,
             get_shell_prefs,
             set_shell_prefs

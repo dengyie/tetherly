@@ -38,6 +38,11 @@ const RESPONSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+/// Idle read timeout between reused HTTP/1.1 Keep-Alive requests on loopback.
+#[cfg(not(test))]
+const KEEP_ALIVE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const KEEP_ALIVE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 // ---- feature submodules (v0.1.64 / ADR-128) ----
 mod dto;
@@ -215,197 +220,312 @@ async fn handle(
     client_token: Option<&str>,
     hub: &Arc<EventHub>,
 ) -> std::io::Result<()> {
-    let deadline = tokio::time::Instant::now() + REQUEST_READ_TIMEOUT;
+    let _ = stream.set_nodelay(true);
+    let mut stop = node.shutdown_signal();
     let mut buf = vec![0u8; 4096];
     let mut n = 0usize;
+    let mut reused = false;
+
     loop {
-        if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+        if reused && n == 0 {
+            let idle_read = tokio::select! {
+                _ = stop.changed() => {
+                    if *stop.borrow() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                res = tokio::time::timeout(KEEP_ALIVE_IDLE_TIMEOUT, stream.read(&mut buf)) => res,
+            };
+            let Ok(read) = idle_read else {
+                return Ok(());
+            };
+            let k = read?;
+            if k == 0 {
+                return Ok(());
+            }
+            n = k;
         }
-        if n >= MAX_HEADER {
-            write_http(&mut stream, 413, "text/plain", b"headers too large").await?;
-            return Ok(());
+
+        let deadline = tokio::time::Instant::now() + REQUEST_READ_TIMEOUT;
+        loop {
+            if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            if n >= MAX_HEADER {
+                write_http(&mut stream, 413, "text/plain", b"headers too large").await?;
+                return Ok(());
+            }
+            if n >= buf.len() {
+                buf.resize((buf.len() * 2).min(MAX_HEADER), 0);
+            }
+            let Ok(read) = tokio::time::timeout_at(deadline, stream.read(&mut buf[n..])).await
+            else {
+                return request_timed_out(&mut stream).await;
+            };
+            let k = read?;
+            if k == 0 {
+                return Ok(());
+            }
+            n += k;
         }
-        if n >= buf.len() {
-            buf.resize((buf.len() * 2).min(MAX_HEADER), 0);
-        }
-        let Ok(read) = tokio::time::timeout_at(deadline, stream.read(&mut buf[n..])).await else {
-            return request_timed_out(&mut stream).await;
-        };
-        let k = read?;
-        if k == 0 {
-            return Ok(());
-        }
-        n += k;
-    }
-    let head_end = buf[..n]
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
-        .unwrap_or(n);
-    let header = String::from_utf8_lossy(&buf[..head_end]);
-    let mut lines = header.split("\r\n");
-    let req = lines.next().unwrap_or("");
-    let mut parts = req.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("/");
-    let mut content_len: Option<usize> = None;
-    let mut bad_content_length = false;
-    let mut host_ok = false;
-    let mut origin: Option<String> = None;
-    let mut sec_fetch_site: Option<String> = None;
-    let mut presented: Option<String> = None;
-    let mut last_event_id: Option<u64> = None;
-    let mut user_agent: Option<String> = None;
-    let mut tetherly_client: Option<String> = None;
-    for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let key = k.trim().to_ascii_lowercase();
-        let value = v.trim();
-        match key.as_str() {
-            "content-length" => {
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    bad_content_length = true;
-                } else if let Ok(parsed) = value.parse::<usize>() {
-                    if let Some(prev) = content_len {
-                        if prev != parsed {
+        let head_end = buf[..n]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| i + 4)
+            .unwrap_or(n);
+        let (
+            method,
+            path,
+            http_version,
+            content_len,
+            bad_content_length,
+            host_ok,
+            origin,
+            sec_fetch_site,
+            presented,
+            last_event_id,
+            user_agent,
+            tetherly_client,
+            conn_keep_alive,
+            conn_close,
+            has_transfer_encoding,
+        ) = {
+            let header = String::from_utf8_lossy(&buf[..head_end]);
+            let mut lines = header.split("\r\n");
+            let req = lines.next().unwrap_or("");
+            let mut parts = req.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+            let http_version = parts.next().unwrap_or("").to_string();
+            let mut content_len: Option<usize> = None;
+            let mut bad_content_length = false;
+            let mut host_ok = false;
+            let mut origin: Option<String> = None;
+            let mut sec_fetch_site: Option<String> = None;
+            let mut presented: Option<String> = None;
+            let mut last_event_id: Option<u64> = None;
+            let mut user_agent: Option<String> = None;
+            let mut tetherly_client: Option<String> = None;
+            let mut conn_keep_alive = false;
+            let mut conn_close = false;
+            let mut has_transfer_encoding = false;
+            for line in lines {
+                let Some((k, v)) = line.split_once(':') else {
+                    continue;
+                };
+                let key = k.trim().to_ascii_lowercase();
+                let value = v.trim();
+                match key.as_str() {
+                    "content-length" => {
+                        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                            bad_content_length = true;
+                        } else if let Ok(parsed) = value.parse::<usize>() {
+                            if let Some(prev) = content_len {
+                                if prev != parsed {
+                                    bad_content_length = true;
+                                }
+                            } else {
+                                content_len = Some(parsed);
+                            }
+                        } else {
                             bad_content_length = true;
                         }
-                    } else {
-                        content_len = Some(parsed);
                     }
-                } else {
-                    bad_content_length = true;
+                    "connection" => {
+                        for tok in value.split(',') {
+                            let t = tok.trim();
+                            if t.eq_ignore_ascii_case("keep-alive") {
+                                conn_keep_alive = true;
+                            } else if t.eq_ignore_ascii_case("close") {
+                                conn_close = true;
+                            }
+                        }
+                    }
+                    "transfer-encoding" => has_transfer_encoding = true,
+                    "host" => {
+                        host_ok = matches!(
+                            host_name(value).as_deref(),
+                            Some("127.0.0.1") | Some("localhost") | Some("::1")
+                        );
+                    }
+                    "origin" => origin = Some(value.to_string()),
+                    "sec-fetch-site" => sec_fetch_site = Some(value.to_ascii_lowercase()),
+                    "last-event-id" => last_event_id = value.parse().ok(),
+                    "user-agent" => user_agent = Some(value.to_string()),
+                    "tetherly-client" => tetherly_client = Some(value.to_string()),
+                    crate::apitoken::TOKEN_HEADER => presented = Some(value.to_string()),
+                    "authorization" => {
+                        if let Some(t) = value.strip_prefix("Bearer ") {
+                            presented.get_or_insert_with(|| t.trim().to_string());
+                        }
+                    }
+                    _ => {}
                 }
             }
-            "host" => {
-                host_ok = matches!(
-                    host_name(value).as_deref(),
-                    Some("127.0.0.1") | Some("localhost") | Some("::1")
-                );
-            }
-            "origin" => origin = Some(value.to_string()),
-            "sec-fetch-site" => sec_fetch_site = Some(value.to_ascii_lowercase()),
-            "last-event-id" => last_event_id = value.parse().ok(),
-            "user-agent" => user_agent = Some(value.to_string()),
-            "tetherly-client" => tetherly_client = Some(value.to_string()),
-            crate::apitoken::TOKEN_HEADER => presented = Some(value.to_string()),
-            "authorization" => {
-                if let Some(t) = value.strip_prefix("Bearer ") {
-                    presented.get_or_insert_with(|| t.trim().to_string());
-                }
-            }
-            _ => {}
+            (
+                method,
+                path,
+                http_version,
+                content_len,
+                bad_content_length,
+                host_ok,
+                origin,
+                sec_fetch_site,
+                presented,
+                last_event_id,
+                user_agent,
+                tetherly_client,
+                conn_keep_alive,
+                conn_close,
+                has_transfer_encoding,
+            )
+        };
+        if !host_ok {
+            write_http(&mut stream, 403, "text/plain", b"loopback only").await?;
+            return Ok(());
         }
-    }
-    if !host_ok {
-        write_http(&mut stream, 403, "text/plain", b"loopback only").await?;
-        return Ok(());
-    }
-    // CSRF / DNS-rebinding gate: a browser page on any other origin cannot
-    // forge loopback requests. curl/CLI send no Origin and stay allowed;
-    // `Sec-Fetch-Site: cross-site` rejects even Origin-less browser requests.
-    if sec_fetch_site.as_deref() == Some("cross-site") {
-        write_http(
-            &mut stream,
-            403,
-            "text/plain",
-            b"cross-site request rejected",
-        )
-        .await?;
-        return Ok(());
-    }
-    if let Some(o) = &origin {
-        if !origin_allowed(o, ui_port) {
+        // CSRF / DNS-rebinding gate: a browser page on any other origin cannot
+        // forge loopback requests. curl/CLI send no Origin and stay allowed;
+        // `Sec-Fetch-Site: cross-site` rejects even Origin-less browser requests.
+        if sec_fetch_site.as_deref() == Some("cross-site") {
             write_http(
                 &mut stream,
                 403,
                 "text/plain",
-                b"cross-origin request rejected",
+                b"cross-site request rejected",
             )
             .await?;
             return Ok(());
         }
-    }
-    if bad_content_length {
-        write_http(&mut stream, 400, "text/plain", b"invalid content-length").await?;
-        return Ok(());
-    }
-    let content_len = content_len.unwrap_or(0);
-    hub.legacy.record(method, path, user_agent.as_deref());
-    let granted =
-        crate::apitoken::granted_tier(token, client_token, presented.as_deref().unwrap_or(""));
-    if path == tetherly_api::PREFIX || path.starts_with("/api/v1/") || path.starts_with("/api/v1?")
-    {
-        if let Some(need) = crate::apitoken::v1_required_tier(method, path) {
-            if granted < Some(need) {
-                warn!(
-                    method,
-                    path = path.split_once('?').map_or(path, |(p, _)| p),
-                    presented = presented.is_some(),
-                    ?need,
-                    "v1 route refused: insufficient api token tier"
-                );
-                drain_request_body(&mut stream, content_len.saturating_sub(n - head_end)).await;
-                let resp = if granted.is_none() {
-                    v1::error(tetherly_api::ErrorCode::Unauthorized, "api token required")
-                } else {
-                    v1::error(tetherly_api::ErrorCode::Forbidden, "token tier too low")
-                };
-                write_http_response(&mut stream, &resp).await?;
+        if let Some(o) = &origin {
+            if !origin_allowed(o, ui_port) {
+                write_http(
+                    &mut stream,
+                    403,
+                    "text/plain",
+                    b"cross-origin request rejected",
+                )
+                .await?;
                 return Ok(());
             }
         }
-    }
-    if method == "GET" {
-        let (path_only, query) = path
-            .split_once('?')
-            .map_or((path, None), |(p, q)| (p, Some(q)));
-        if path_only == "/api/v1/events" {
-            let is_tray_client = tetherly_client
-                .as_deref()
-                .is_some_and(|v| v.to_ascii_lowercase().starts_with("tauri/"));
-            return v1::events(
-                &mut stream,
-                &node,
-                hub,
-                query,
-                last_event_id,
-                is_tray_client,
-                granted,
-            )
-            .await;
+        if bad_content_length {
+            write_http(&mut stream, 400, "text/plain", b"invalid content-length").await?;
+            return Ok(());
         }
-    }
-    let body_cap = if method == "POST"
-        && path.split_once('?').map_or(path, |(p, _)| p) == "/api/v1/transfers/client"
-    {
-        MAX_CLIENT_UPLOAD_BODY
-    } else {
-        MAX_BODY
-    };
-    if content_len > body_cap {
-        write_http(&mut stream, 413, "text/plain", b"too large").await?;
-        return Ok(());
-    }
-    let mut body = buf[head_end..n].to_vec();
-    while body.len() < content_len {
-        let to_read = (content_len - body.len()).min(64 * 1024);
-        let mut more = vec![0u8; to_read];
-        let Ok(read) = tokio::time::timeout_at(deadline, stream.read(&mut more)).await else {
-            return request_timed_out(&mut stream).await;
+        let content_len = content_len.unwrap_or(0);
+        hub.legacy.record(&method, &path, user_agent.as_deref());
+        let granted =
+            crate::apitoken::granted_tier(token, client_token, presented.as_deref().unwrap_or(""));
+        if path == tetherly_api::PREFIX
+            || path.starts_with("/api/v1/")
+            || path.starts_with("/api/v1?")
+        {
+            if let Some(need) = crate::apitoken::v1_required_tier(&method, &path) {
+                if granted < Some(need) {
+                    warn!(
+                        method = %method,
+                        path = path.split_once('?').map_or(path.as_str(), |(p, _)| p),
+                        presented = presented.is_some(),
+                        ?need,
+                        "v1 route refused: insufficient api token tier"
+                    );
+                    drain_request_body(&mut stream, content_len.saturating_sub(n - head_end)).await;
+                    let resp = if granted.is_none() {
+                        v1::error(tetherly_api::ErrorCode::Unauthorized, "api token required")
+                    } else {
+                        v1::error(tetherly_api::ErrorCode::Forbidden, "token tier too low")
+                    };
+                    write_http_response(&mut stream, &resp).await?;
+                    return Ok(());
+                }
+            }
+        }
+        if method == "GET" {
+            let (path_only, query) = path
+                .split_once('?')
+                .map_or((path.as_str(), None), |(p, q)| (p, Some(q)));
+            if path_only == "/api/v1/events" {
+                let is_tray_client = tetherly_client
+                    .as_deref()
+                    .is_some_and(|v| v.to_ascii_lowercase().starts_with("tauri/"));
+                return v1::events(
+                    &mut stream,
+                    &node,
+                    hub,
+                    query,
+                    last_event_id,
+                    is_tray_client,
+                    granted,
+                )
+                .await;
+            }
+        }
+        let body_cap = if method == "POST"
+            && path.split_once('?').map_or(path.as_str(), |(p, _)| p) == "/api/v1/transfers/client"
+        {
+            MAX_CLIENT_UPLOAD_BODY
+        } else {
+            MAX_BODY
         };
-        let k = read?;
-        if k == 0 {
-            break;
+        if content_len > body_cap {
+            write_http(&mut stream, 413, "text/plain", b"too large").await?;
+            return Ok(());
         }
-        body.extend_from_slice(&more[..k]);
+        let avail = n - head_end;
+        let mut body = Vec::with_capacity(content_len.min(64 * 1024));
+        let mut eof_in_body = false;
+        if avail >= content_len {
+            body.extend_from_slice(&buf[head_end..head_end + content_len]);
+            let rem = avail - content_len;
+            if rem > 0 {
+                buf.copy_within(head_end + content_len..n, 0);
+            }
+            n = rem;
+        } else {
+            body.extend_from_slice(&buf[head_end..n]);
+            n = 0;
+            while body.len() < content_len {
+                let to_read = (content_len - body.len()).min(64 * 1024);
+                let mut more = vec![0u8; to_read];
+                let Ok(read) = tokio::time::timeout_at(deadline, stream.read(&mut more)).await
+                else {
+                    return request_timed_out(&mut stream).await;
+                };
+                let k = read?;
+                if k == 0 {
+                    eof_in_body = true;
+                    break;
+                }
+                let need = content_len - body.len();
+                let take = k.min(need);
+                body.extend_from_slice(&more[..take]);
+                if k > take {
+                    let rem = k - take;
+                    if buf.len() < rem {
+                        buf.resize(rem.max(4096), 0);
+                    }
+                    buf[..rem].copy_from_slice(&more[take..k]);
+                    n = rem;
+                }
+            }
+        }
+        let allow_keep_alive = http_version == "HTTP/1.1"
+            && conn_keep_alive
+            && !conn_close
+            && !has_transfer_encoding
+            && !eof_in_body;
+        let resp = route(&method, &path, &body, &node, hub, granted).await;
+        let keep_alive = allow_keep_alive
+            && resp.file.is_none()
+            && !matches!(resp.code, 400 | 401 | 403 | 408 | 413);
+        write_http_response_with_connection(&mut stream, &resp, keep_alive).await?;
+        if !keep_alive {
+            return Ok(());
+        }
+        reused = true;
     }
-    body.truncate(content_len);
-    let resp = route(method, path, &body, &node, hub, granted).await;
-    write_http_response(&mut stream, &resp).await
 }
 
 async fn request_timed_out(stream: &mut TcpStream) -> std::io::Result<()> {
@@ -502,6 +622,14 @@ impl From<(u16, &'static str, Vec<u8>)> for UiResponse {
 }
 
 async fn write_http_response(stream: &mut TcpStream, resp: &UiResponse) -> std::io::Result<()> {
+    write_http_response_with_connection(stream, resp, false).await
+}
+
+async fn write_http_response_with_connection(
+    stream: &mut TcpStream,
+    resp: &UiResponse,
+    keep_alive: bool,
+) -> std::io::Result<()> {
     let reason = match resp.code {
         200 => "OK",
         201 => "Created",
@@ -518,20 +646,22 @@ async fn write_http_response(stream: &mut TcpStream, resp: &UiResponse) -> std::
         503 => "Service Unavailable",
         _ => "Error",
     };
+    let conn_val = if keep_alive { "keep-alive" } else { "close" };
     // RFC 9110 §8.6: no Content-Length (or body) on a 204.
     let content_len = resp
         .file
         .as_ref()
         .map_or(resp.body.len() as u64, |file| file.len);
     let mut head = if resp.code == 204 {
-        format!("HTTP/1.1 204 {reason}\r\nConnection: close\r\nCache-Control: no-store\r\n")
+        format!("HTTP/1.1 204 {reason}\r\nConnection: {conn_val}\r\nCache-Control: no-store\r\n")
     } else {
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nCache-Control: no-store\r\n",
             resp.code,
             reason,
             resp.ctype,
-            content_len
+            content_len,
+            conn_val
         )
     };
     for (k, v) in &resp.headers {
@@ -2365,6 +2495,178 @@ mod tests {
         )
         .await;
         assert_eq!(code, 400);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn read_one_http_response(stream: &mut TcpStream) -> (String, u16, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let sep = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let k = stream.read(&mut buf).await.unwrap();
+            assert!(k > 0, "unexpected EOF reading headers");
+            raw.extend_from_slice(&buf[..k]);
+        };
+        let head = String::from_utf8_lossy(&raw[..sep]).to_string();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let cl: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())?
+            })
+            .unwrap_or(0);
+        let need = sep + 4 + cl;
+        while raw.len() < need {
+            let k = stream.read(&mut buf).await.unwrap();
+            assert!(k > 0, "unexpected EOF reading body");
+            raw.extend_from_slice(&buf[..k]);
+        }
+        (head, status, raw[sep + 4..need].to_vec())
+    }
+
+    #[tokio::test]
+    async fn http11_keep_alive_reuses_socket_and_closes_on_errors_or_omit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (node, dir) = temp_test_node("keep_alive");
+        let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
+        let token = crate::apitoken::read(&dir).expect("api.token");
+
+        // 1. Explicit Connection: keep-alive serves multiple requests on one socket.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req1 = format!(
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        s.write_all(req1.as_bytes()).await.unwrap();
+        let (h1, c1, b1) = read_one_http_response(&mut s).await;
+        assert_eq!(c1, 200);
+        assert!(
+            h1.to_ascii_lowercase().contains("connection: keep-alive"),
+            "{h1}"
+        );
+        assert!(!b1.is_empty());
+
+        let req2 = format!(
+            "GET /api/v1/system HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        s.write_all(req2.as_bytes()).await.unwrap();
+        let (h2, c2, _) = read_one_http_response(&mut s).await;
+        assert_eq!(c2, 200);
+        assert!(
+            h2.to_ascii_lowercase().contains("connection: keep-alive"),
+            "{h2}"
+        );
+
+        // 2. Unauthorized (401) closes even if Connection: keep-alive was sent.
+        let req3 = format!(
+            "GET /api/v1/system HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        s.write_all(req3.as_bytes()).await.unwrap();
+        let (h3, c3, _) = read_one_http_response(&mut s).await;
+        assert_eq!(c3, 401);
+        assert!(
+            h3.to_ascii_lowercase().contains("connection: close"),
+            "{h3}"
+        );
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(s.read(&mut eof_buf).await.unwrap(), 0);
+
+        // 3. Client omitting Connection: keep-alive gets Connection: close.
+        let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req_plain = format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        s2.write_all(req_plain.as_bytes()).await.unwrap();
+        let (hp, cp, _) = read_one_http_response(&mut s2).await;
+        assert_eq!(cp, 200);
+        assert!(
+            hp.to_ascii_lowercase().contains("connection: close"),
+            "{hp}"
+        );
+        assert_eq!(s2.read(&mut eof_buf).await.unwrap(), 0);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn png_snapshot_get_json_and_post_export_work() {
+        use base64::Engine as _;
+        struct FixedFrameSource;
+        impl tetherly_core::ScreenSource for FixedFrameSource {
+            fn grab(&self) -> Result<Option<tetherly_core::ScreenFrame>, tetherly_core::CoreError> {
+                let rect = tetherly_core::ScreenRect::new(0, 0, 2, 2)?;
+                let pixels = vec![
+                    10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+                ];
+                Ok(Some(tetherly_core::ScreenFrame::raw(
+                    1,
+                    rect,
+                    tetherly_core::PixelFormat::Rgba8,
+                    pixels,
+                )?))
+            }
+        }
+
+        let (node, dir) =
+            temp_test_node_with_source("png_snapshot", Some(Arc::new(FixedFrameSource)));
+        let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
+        let token = crate::apitoken::read(&dir).expect("api.token");
+        let auth = format!("Authorization: Bearer {token}");
+
+        let (code, body) = raw_request(
+            port,
+            "GET",
+            "/api/v1/screen/snapshot?format=png",
+            Some(&auth),
+            b"",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let snap: tetherly_api::ScreenSnapshot = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snap.format, "png");
+        assert_eq!(snap.width, 2);
+        assert_eq!(snap.height, 2);
+        let b64 = snap.data_base64.expect("data_base64 present");
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut decoded).unwrap();
+        assert_eq!(info.width, 2);
+        assert_eq!(info.height, 2);
+        assert_eq!(&decoded[..4], &[10, 20, 30, 255]);
+
+        let (code, post_body) = raw_request(
+            port,
+            "POST",
+            "/api/v1/screen/snapshot",
+            Some(&auth),
+            br#"{"format":"png","out":"snap.png"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let exported: tetherly_api::ScreenSnapshot = serde_json::from_slice(&post_body).unwrap();
+        assert_eq!(exported.format, "png");
+        assert_eq!(exported.path.as_deref(), Some("snap.png"));
+        assert!(exported.data_base64.is_none());
+        let file_bytes = std::fs::read(dir.join("exports").join("snap.png")).unwrap();
+        assert!(file_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

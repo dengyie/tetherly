@@ -22,17 +22,121 @@
 //! crate-wide. Screen Recording permission is a hard runtime requirement of the
 //! OS: with it denied, this returns `ScreenRefused`, not a blank frame.
 
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBlendMode,
-    CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGImage,
-    CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID,
+    CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayBounds, CGDisplayPixelsHigh,
+    CGDisplayPixelsWide, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID,
 };
 // Imported apart from the rest so the soft-deprecation warning is allowed at
 // this one line instead of being silenced across the whole module.
 #[allow(deprecated)]
 use objc2_core_graphics::CGDisplayCreateImage;
-use tetherly_core::{CoreError, PixelFormat, ScreenFrame, ScreenRect, ScreenSource};
+use tetherly_core::{
+    CoreError, PixelFormat, ScreenDisplayInfo, ScreenFrame, ScreenRect, ScreenSource,
+};
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C-unwind" {
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut CGDirectDisplayID,
+        display_count: *mut u32,
+    ) -> i32;
+}
+
+static ACTIVE_CG_DISPLAY_ID: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_DISPLAY_ID: AtomicU8 = AtomicU8::new(0);
+
+fn cg_bounds_rect(bounds: CGRect, fallback_w: u32, fallback_h: u32) -> (i32, i32, u32, u32) {
+    let left = bounds.origin.x.round() as i32;
+    let top = bounds.origin.y.round() as i32;
+    let pt_w = bounds.size.width.round().max(0.0) as u32;
+    let pt_h = bounds.size.height.round().max(0.0) as u32;
+    let w = if pt_w > 0 { pt_w } else { fallback_w };
+    let h = if pt_h > 0 { pt_h } else { fallback_h };
+    (left, top, w, h)
+}
+
+fn enumerate_cg_displays() -> Vec<(CGDirectDisplayID, ScreenDisplayInfo, (i32, i32, u32, u32))> {
+    let mut count: u32 = 0;
+    let mut ids: Vec<CGDirectDisplayID> = Vec::new();
+    let err = unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) };
+    if err == 0 && count > 0 {
+        ids.resize(count as usize, 0);
+        let mut actual: u32 = 0;
+        let err2 = unsafe { CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut actual) };
+        if err2 == 0 && actual > 0 {
+            ids.truncate(actual as usize);
+        } else {
+            ids.clear();
+        }
+    }
+    let main_id = CGMainDisplayID();
+    if ids.is_empty() {
+        ids.push(main_id);
+    }
+    ids.sort_by_key(|&id| id != main_id);
+
+    ids.into_iter()
+        .enumerate()
+        .map(|(idx, cg_id)| {
+            let display_id = idx.min(255) as u8;
+            let is_primary = cg_id == main_id;
+            let bounds = CGDisplayBounds(cg_id);
+            let px_w = CGDisplayPixelsWide(cg_id);
+            let px_h = CGDisplayPixelsHigh(cg_id);
+            let pt_w = bounds.size.width.round().max(0.0) as u32;
+            let pt_h = bounds.size.height.round().max(0.0) as u32;
+            let width = if px_w > 0 {
+                px_w.min(u32::MAX as usize) as u32
+            } else {
+                pt_w.max(1)
+            };
+            let height = if px_h > 0 {
+                px_h.min(u32::MAX as usize) as u32
+            } else {
+                pt_h.max(1)
+            };
+            let scale_factor_pct = if pt_w > 0 && px_w > 0 {
+                ((px_w as f64 / pt_w as f64) * 100.0)
+                    .round()
+                    .clamp(50.0, 400.0) as u32
+            } else {
+                100
+            };
+            let title = if is_primary {
+                format!("Display {} (Primary)", display_id + 1)
+            } else {
+                format!("Display {}", display_id + 1)
+            };
+            let info = ScreenDisplayInfo::new(
+                display_id,
+                title,
+                width,
+                height,
+                scale_factor_pct,
+                is_primary,
+                false,
+            );
+            let rect = cg_bounds_rect(bounds, width, height);
+            (cg_id, info, rect)
+        })
+        .collect()
+}
+
+fn active_cg_display() -> CGDirectDisplayID {
+    let stored = ACTIVE_CG_DISPLAY_ID.load(Ordering::Acquire);
+    if stored != 0 {
+        let displays = enumerate_cg_displays();
+        if displays.iter().any(|(cg_id, _, _)| *cg_id == stored) {
+            return stored;
+        }
+    }
+    CGMainDisplayID()
+}
 
 /// Bytes per pixel for every v1 screen format.
 const BPP: usize = 4;
@@ -91,7 +195,7 @@ fn pack_rows(data: &[u8], stride: usize, w: usize, h: usize) -> Result<Vec<u8>, 
 /// is locked), which the runtime treats as "no new frame" exactly the way
 /// DXGI's `WAIT_TIMEOUT` is treated.
 pub fn grab() -> Result<Option<ScreenFrame>, CoreError> {
-    let display: CGDirectDisplayID = CGMainDisplayID();
+    let display: CGDirectDisplayID = active_cg_display();
     let w = CGDisplayPixelsWide(display);
     let h = CGDisplayPixelsHigh(display);
     if w == 0 || h == 0 {
@@ -192,6 +296,55 @@ impl MacSource {
 impl ScreenSource for MacSource {
     fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
         grab()
+    }
+
+    fn displays(&self) -> Vec<ScreenDisplayInfo> {
+        let list: Vec<ScreenDisplayInfo> = enumerate_cg_displays()
+            .into_iter()
+            .map(|(_, info, _)| info)
+            .collect();
+        if list.is_empty() {
+            vec![ScreenDisplayInfo::primary_default()]
+        } else {
+            list
+        }
+    }
+
+    fn active_display_id(&self) -> u8 {
+        let cg_id = active_cg_display();
+        enumerate_cg_displays()
+            .into_iter()
+            .find(|(id, _, _)| *id == cg_id)
+            .map(|(_, info, _)| info.display_id)
+            .unwrap_or_else(|| ACTIVE_DISPLAY_ID.load(Ordering::Acquire))
+    }
+
+    fn switch_display(&self, id: u8) -> Result<(), CoreError> {
+        let displays = enumerate_cg_displays();
+        let Some((cg_id, _, _)) = displays
+            .into_iter()
+            .find(|(_, info, _)| info.display_id == id)
+        else {
+            return Err(CoreError::ScreenRefused(format!(
+                "macOS display {id} not found"
+            )));
+        };
+        ACTIVE_CG_DISPLAY_ID.store(cg_id, Ordering::Release);
+        ACTIVE_DISPLAY_ID.store(id, Ordering::Release);
+        Ok(())
+    }
+
+    fn active_display_rect(&self) -> Option<(i32, i32, u32, u32)> {
+        let cg_id = active_cg_display();
+        let bounds = CGDisplayBounds(cg_id);
+        let px_w = CGDisplayPixelsWide(cg_id).min(u32::MAX as usize) as u32;
+        let px_h = CGDisplayPixelsHigh(cg_id).min(u32::MAX as usize) as u32;
+        let rect = cg_bounds_rect(bounds, px_w, px_h);
+        if rect.2 > 0 && rect.3 > 0 {
+            Some(rect)
+        } else {
+            None
+        }
     }
 }
 

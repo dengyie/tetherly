@@ -127,6 +127,90 @@ impl ScreenCodecPort for ZstdCodec {
 // H.264 codec (OpenH264, ADR-079)
 // ---------------------------------------------------------------------------
 
+/// Convert tightly packed BGRA8 (`w * h * 4` bytes) into BT.601 limited-range
+/// I420 planes inside caller-owned scratch buffers so repeated frames reuse
+/// allocations. Odd dimensions are padded by clamping edge pixels.
+fn bgra_to_i420_into(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+    y: &mut Vec<u8>,
+    u: &mut Vec<u8>,
+    v: &mut Vec<u8>,
+) -> Result<(usize, usize), CoreError> {
+    if w == 0 || h == 0 || bgra.len() != w * h * 4 {
+        return Err(CoreError::ScreenCodec(
+            "bgra buffer does not match dims".into(),
+        ));
+    }
+    let ew = w + (w & 1);
+    let eh = h + (h & 1);
+    let cw = ew / 2;
+    let ch = eh / 2;
+    y.resize(ew * eh, 0);
+    u.resize(cw * ch, 0);
+    v.resize(cw * ch, 0);
+    for erow in 0..eh {
+        let row = erow.min(h - 1);
+        for ecol in 0..ew {
+            let col = ecol.min(w - 1);
+            let px = (row * w + col) * 4;
+            let (b, g, r) = (bgra[px] as u32, bgra[px + 1] as u32, bgra[px + 2] as u32);
+            let luma = 16 + (16763 * r + 32909 * g + 6391 * b) / 65536;
+            y[erow * ew + ecol] = luma.min(255) as u8;
+            if erow % 2 == 0 && ecol % 2 == 0 {
+                // 2×2 box average of the chroma of the four covering
+                // pixels (clamped at source edges for odd dimensions).
+                let mut us = 0i64;
+                let mut vs = 0i64;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let rr = (erow + dy).min(h - 1);
+                        let cc = (ecol + dx).min(w - 1);
+                        let q = (rr * w + cc) * 4;
+                        let (bb, gg, rr2) =
+                            (bgra[q] as i64, bgra[q + 1] as i64, bgra[q + 2] as i64);
+                        us += -9676 * rr2 - 18988 * gg + 28672 * bb;
+                        vs += 28672 * rr2 - 24001 * gg - 4663 * bb;
+                    }
+                }
+                let cu = 128 + (us / 4) / 65536;
+                let cv = 128 + (vs / 4) / 65536;
+                let idx = (erow / 2) * cw + (ecol / 2);
+                u[idx] = cu.clamp(0, 255) as u8;
+                v[idx] = cv.clamp(0, 255) as u8;
+            }
+        }
+    }
+    Ok((ew, eh))
+}
+
+struct I420Ref<'a> {
+    w: usize,
+    h: usize,
+    y: &'a [u8],
+    u: &'a [u8],
+    v: &'a [u8],
+}
+
+impl openh264::formats::YUVSource for I420Ref<'_> {
+    fn dimensions(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+    fn strides(&self) -> (usize, usize, usize) {
+        (self.w, self.w.div_ceil(2), self.w.div_ceil(2))
+    }
+    fn y(&self) -> &[u8] {
+        self.y
+    }
+    fn u(&self) -> &[u8] {
+        self.u
+    }
+    fn v(&self) -> &[u8] {
+        self.v
+    }
+}
+
 /// Packed I420 planar frame, the format the OpenH264 encoder consumes.
 /// Built from BGRA with BT.601 limited-range coefficients and 2×2 box
 /// chroma subsampling — deterministic pure integer math, no external
@@ -144,50 +228,10 @@ impl I420 {
     /// packed BGRA input of exactly `w * h * 4` bytes. Pads odd dimensions to
     /// even width/height by clamping edge coordinates so OpenH264 never fails.
     pub fn from_bgra(bgra: &[u8], w: usize, h: usize) -> Result<Self, CoreError> {
-        if w == 0 || h == 0 || bgra.len() != w * h * 4 {
-            return Err(CoreError::ScreenCodec(
-                "bgra buffer does not match dims".into(),
-            ));
-        }
-        let ew = w + (w & 1);
-        let eh = h + (h & 1);
-        let cw = ew / 2;
-        let ch = eh / 2;
-        let mut y = vec![0u8; ew * eh];
-        let mut u = vec![0u8; cw * ch];
-        let mut v = vec![0u8; cw * ch];
-        for erow in 0..eh {
-            let row = erow.min(h - 1);
-            for ecol in 0..ew {
-                let col = ecol.min(w - 1);
-                let px = (row * w + col) * 4;
-                let (b, g, r) = (bgra[px] as u32, bgra[px + 1] as u32, bgra[px + 2] as u32);
-                let luma = 16 + (16763 * r + 32909 * g + 6391 * b) / 65536;
-                y[erow * ew + ecol] = luma.min(255) as u8;
-                if erow % 2 == 0 && ecol % 2 == 0 {
-                    // 2×2 box average of the chroma of the four covering
-                    // pixels (clamped at source edges for odd dimensions).
-                    let mut us = 0i64;
-                    let mut vs = 0i64;
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            let rr = (erow + dy).min(h - 1);
-                            let cc = (ecol + dx).min(w - 1);
-                            let q = (rr * w + cc) * 4;
-                            let (bb, gg, rr2) =
-                                (bgra[q] as i64, bgra[q + 1] as i64, bgra[q + 2] as i64);
-                            us += -9676 * rr2 - 18988 * gg + 28672 * bb;
-                            vs += 28672 * rr2 - 24001 * gg - 4663 * bb;
-                        }
-                    }
-                    let cu = 128 + (us / 4) / 65536;
-                    let cv = 128 + (vs / 4) / 65536;
-                    let idx = (erow / 2) * cw + (ecol / 2);
-                    u[idx] = cu.clamp(0, 255) as u8;
-                    v[idx] = cv.clamp(0, 255) as u8;
-                }
-            }
-        }
+        let mut y = Vec::new();
+        let mut u = Vec::new();
+        let mut v = Vec::new();
+        let (ew, eh) = bgra_to_i420_into(bgra, w, h, &mut y, &mut u, &mut v)?;
         Ok(Self {
             w: ew,
             h: eh,
@@ -241,6 +285,10 @@ struct H264EncoderState {
     built_min_qp: u8,
     /// Maximum QP the live encoder was built with.
     built_max_qp: u8,
+    /// Reusable planar I420 scratch buffers (avoid per-frame Vec allocations).
+    y_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    v_buf: Vec<u8>,
 }
 
 /// Lossy H.264 codec (ADR-079). BGRA in, annex-B out; the decoder side
@@ -371,22 +419,19 @@ impl H264Codec {
 
     fn encode_with(
         state: &mut H264EncoderState,
-        yuv: &I420,
+        w: usize,
+        h: usize,
         need_idr: bool,
     ) -> Result<Vec<u8>, CoreError> {
-        use openh264::formats::YUVSource as _;
-
-        let (w, h) = yuv.dimensions();
-        if state.w != w
+        let config_changed = state.w != w
             || state.h != h
             || state.built_bitrate_bps != state.bitrate_bps
             || state.built_fps != state.fps
             || state.built_profile != state.profile
             || state.built_min_qp != state.min_qp
-            || state.built_max_qp != state.max_qp
-            || need_idr
-        {
-            // Geometry, bitrate, fps, profile, QP change, or on-demand IDR request: a fresh encoder emits SPS/PPS + IDR
+            || state.built_max_qp != state.max_qp;
+        if config_changed {
+            // Geometry, bitrate, fps, profile, or QP change: a fresh encoder emits SPS/PPS + IDR
             // for the new parameters, and P-frames never reference the old one.
             let qp_range = openh264::encoder::QpRange::new(state.min_qp, state.max_qp);
             let config = openh264::encoder::EncoderConfig::new()
@@ -412,8 +457,19 @@ impl H264Codec {
             state.built_profile = state.profile;
             state.built_min_qp = state.min_qp;
             state.built_max_qp = state.max_qp;
+        } else if need_idr {
+            // Only an IDR was requested and parameters match: force an intra frame
+            // without destroying and rebuilding the live OpenH264 encoder context.
+            state.encoder.force_intra_frame();
         }
-        match state.encoder.encode(yuv) {
+        let yuv = I420Ref {
+            w,
+            h,
+            y: &state.y_buf,
+            u: &state.u_buf,
+            v: &state.v_buf,
+        };
+        match state.encoder.encode(&yuv) {
             Ok(stream) => Ok(stream.to_vec()),
             Err(e) => Err(CoreError::ScreenCodec(format!("openh264 encode: {e}"))),
         }
@@ -570,7 +626,6 @@ impl ScreenCodecPort for H264Codec {
     }
 
     fn compress_frame(&self, raw: &[u8], w: u16, h: u16) -> Result<Vec<u8>, CoreError> {
-        let yuv = I420::from_bgra(raw, w as usize, h as usize)?;
         let need_idr = self
             .force_idr
             .swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -593,16 +648,36 @@ impl ScreenCodecPort for H264Codec {
                 max_qp,
                 built_min_qp: 0,
                 built_max_qp: 0,
+                y_buf: Vec::new(),
+                u_buf: Vec::new(),
+                v_buf: Vec::new(),
             });
         }
         let state = guard.as_mut().expect("encoder just inserted");
+        let (ew, eh) = match bgra_to_i420_into(
+            raw,
+            w as usize,
+            h as usize,
+            &mut state.y_buf,
+            &mut state.u_buf,
+            &mut state.v_buf,
+        ) {
+            Ok(dims) => dims,
+            Err(e) => {
+                if need_idr {
+                    self.force_idr
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+        };
         state.bitrate_bps = self.bitrate_bps();
         state.fps = self.fps();
         state.profile = self.content_profile();
         let (min_qp, max_qp) = self.qp_range();
         state.min_qp = min_qp;
         state.max_qp = max_qp;
-        let res = Self::encode_with(state, &yuv, need_idr);
+        let res = Self::encode_with(state, ew, eh, need_idr);
         if res.is_err() {
             *guard = None;
         }
@@ -1002,6 +1077,10 @@ impl<S: ScreenSource> ScreenSource for ScaledSource<S> {
     fn switch_display(&self, display_id: u8) -> Result<(), CoreError> {
         self.inner.switch_display(display_id)
     }
+
+    fn active_display_rect(&self) -> Option<(i32, i32, u32, u32)> {
+        self.inner.active_display_rect()
+    }
 }
 
 /// Wraps a raw capture source so every frame body is losslessly compressed
@@ -1100,6 +1179,10 @@ impl<S: ScreenSource> ScreenSource for EncodedSource<S> {
 
     fn switch_display(&self, display_id: u8) -> Result<(), CoreError> {
         self.scaled.switch_display(display_id)
+    }
+
+    fn active_display_rect(&self) -> Option<(i32, i32, u32, u32)> {
+        self.scaled.active_display_rect()
     }
 }
 
@@ -1937,6 +2020,7 @@ mod dxgi {
     enum CaptureCmd {
         Grab(mpsc::SyncSender<Result<Option<ScreenFrame>, CoreError>>),
         Displays(mpsc::SyncSender<Vec<ScreenDisplayInfo>>),
+        ActiveDisplayRect(mpsc::SyncSender<Option<(i32, i32, u32, u32)>>),
         SwitchDisplay {
             display_id: u8,
             reply: mpsc::SyncSender<Result<(), CoreError>>,
@@ -1965,6 +2049,9 @@ mod dxgi {
                                 }
                                 CaptureCmd::Displays(reply) => {
                                     let _ = reply.send(mgr.displays());
+                                }
+                                CaptureCmd::ActiveDisplayRect(reply) => {
+                                    let _ = reply.send(mgr.active_display_rect());
                                 }
                                 CaptureCmd::SwitchDisplay { display_id, reply } => {
                                     let _ = reply.send(mgr.switch_display(display_id));
@@ -2333,6 +2420,35 @@ mod dxgi {
                 return self.displays.clone();
             }
             vec![ScreenDisplayInfo::primary_default()]
+        }
+
+        pub(super) fn active_display_rect(&mut self) -> Option<(i32, i32, u32, u32)> {
+            let r = if let Some(r) = self.preferred_rect {
+                Some(r)
+            } else if let Ok((candidates, infos)) = enumerate_outputs() {
+                if !infos.is_empty() {
+                    self.displays = infos;
+                }
+                let req_id = ACTIVE_DISPLAY_ID.load(Ordering::Relaxed);
+                candidates
+                    .iter()
+                    .find(|c| c.display_id == req_id)
+                    .or_else(|| candidates.iter().find(|c| c.is_primary))
+                    .or_else(|| candidates.first())
+                    .map(|c| {
+                        self.preferred_rect = Some(c.rect);
+                        c.rect
+                    })
+            } else {
+                None
+            }?;
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w > 0 && h > 0 {
+                Some((r.left, r.top, w as u32, h as u32))
+            } else {
+                None
+            }
         }
 
         pub(super) fn switch_display(&mut self, display_id: u8) -> Result<(), CoreError> {
@@ -2822,6 +2938,17 @@ mod dxgi {
             ACTIVE_DISPLAY_ID.load(Ordering::Relaxed)
         }
 
+        fn active_display_rect(&self) -> Option<(i32, i32, u32, u32)> {
+            let Ok(tx) = capture_sender() else {
+                return None;
+            };
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if tx.send(CaptureCmd::ActiveDisplayRect(reply_tx)).is_err() {
+                return None;
+            }
+            reply_rx.recv().ok().flatten()
+        }
+
         fn switch_display(&self, display_id: u8) -> Result<(), CoreError> {
             ACTIVE_DISPLAY_ID.store(display_id, Ordering::Relaxed);
             FORCE_REFRESH.store(true, Ordering::Release);
@@ -3273,19 +3400,24 @@ impl ScreenSource for SystemSource {
         self.inner.force_idr();
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn displays(&self) -> Vec<tetherly_core::screen::ScreenDisplayInfo> {
         self.inner.displays()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn active_display_id(&self) -> u8 {
         self.inner.active_display_id()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn switch_display(&self, display_id: u8) -> Result<(), CoreError> {
         self.inner.switch_display(display_id)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn active_display_rect(&self) -> Option<(i32, i32, u32, u32)> {
+        self.inner.active_display_rect()
     }
 
     #[cfg(not(any(windows, target_os = "macos", unix)))]
@@ -4501,5 +4633,90 @@ mod h264_tests {
         assert_eq!(infos[1].display_id, 1);
         assert_eq!(infos[2].title, "Secondary Right");
         assert_eq!(infos[2].display_id, 2);
+    }
+
+    #[test]
+    fn h264_force_idr_uses_force_intra_frame_and_reuses_i420_scratch_buffers() {
+        let (w, h) = (96usize, 64usize);
+        let codec = H264Codec::new(2_000_000);
+        let f0 = synthetic_frame(w, h, 0);
+        let f1 = synthetic_frame(w, h, 1);
+        let f2 = synthetic_frame(w, h, 2);
+
+        let p0 = codec.compress_frame(&f0, w as u16, h as u16).unwrap();
+        assert_eq!(first_vcl_nal_type(&p0), 5, "first frame must be IDR");
+
+        let (y_ptr, u_ptr, v_ptr, y_cap) = {
+            let guard = codec.enc.lock().unwrap();
+            let st = guard.as_ref().unwrap();
+            (
+                st.y_buf.as_ptr(),
+                st.u_buf.as_ptr(),
+                st.v_buf.as_ptr(),
+                st.y_buf.capacity(),
+            )
+        };
+
+        let p1 = codec.compress_frame(&f1, w as u16, h as u16).unwrap();
+        assert_eq!(first_vcl_nal_type(&p1), 1, "second frame must be P-frame");
+
+        codec.force_idr();
+        let p2 = codec.compress_frame(&f2, w as u16, h as u16).unwrap();
+        assert_eq!(
+            first_vcl_nal_type(&p2),
+            5,
+            "force_idr must emit IDR via force_intra_frame"
+        );
+
+        let guard = codec.enc.lock().unwrap();
+        let st = guard.as_ref().unwrap();
+        assert_eq!(
+            st.y_buf.as_ptr(),
+            y_ptr,
+            "y_buf must reuse scratch allocation"
+        );
+        assert_eq!(
+            st.u_buf.as_ptr(),
+            u_ptr,
+            "u_buf must reuse scratch allocation"
+        );
+        assert_eq!(
+            st.v_buf.as_ptr(),
+            v_ptr,
+            "v_buf must reuse scratch allocation"
+        );
+        assert_eq!(st.y_buf.capacity(), y_cap);
+
+        // Ensure decoder decodes all three packets cleanly.
+        assert!(codec
+            .decompress_frame(&p0, w as u16, h as u16, f0.len())
+            .is_ok());
+        assert!(codec
+            .decompress_frame(&p1, w as u16, h as u16, f1.len())
+            .is_ok());
+        assert!(codec
+            .decompress_frame(&p2, w as u16, h as u16, f2.len())
+            .is_ok());
+    }
+
+    #[test]
+    fn scaled_and_encoded_source_delegate_active_display_rect() {
+        struct RectSource;
+        impl ScreenSource for RectSource {
+            fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
+                Ok(None)
+            }
+            fn active_display_rect(&self) -> Option<(i32, i32, u32, u32)> {
+                Some((-1920, 120, 1920, 1080))
+            }
+        }
+        let codec: Arc<dyn ScreenCodecPort> = Arc::new(ZstdCodec::default());
+        let scaled = ScaledSource::new(RectSource, codec.clone());
+        assert_eq!(scaled.active_display_rect(), Some((-1920, 120, 1920, 1080)));
+        let encoded = EncodedSource::new(RectSource, codec);
+        assert_eq!(
+            encoded.active_display_rect(),
+            Some((-1920, 120, 1920, 1080))
+        );
     }
 }

@@ -153,4 +153,113 @@ describe("layout editor", () => {
     mountLayout(null);
     expect(screen.getByText("等待布局数据…")).toBeTruthy();
   });
+
+  it("prefers d.alias || d.name everywhere and closes edge picker on Escape and outside click", async () => {
+    const t = new MockTransport();
+    const devices: DevicesState = {
+      byId: new Map([
+        ["d1", device("d1", "WIN-RAW", { alias: "办公台式机" })],
+        ["d2", device("d2", "PAD-RAW", { alias: "客厅平板" })],
+      ]),
+      loaded: true,
+    };
+    render(Layout, { data: layout(), devices, api: new Api(t) });
+
+    expect(screen.getByRole("group", { name: "右侧" }).textContent).toContain("办公台式机");
+    const chip = document.querySelector('[data-device-chip="d2"]');
+    expect(chip?.textContent).toContain("客厅平板");
+
+    // Canvas is responsive full-width rather than fixed 560px max width.
+    const canvas = screen.getByTestId("spatial-canvas");
+    expect(canvas.className).toContain("max-w-full");
+
+    await fireEvent.click(screen.getByRole("button", { name: /左侧 · 未配置/ }));
+    expect(screen.getByRole("menu").textContent).toContain("客厅平板");
+
+    // Escape closes dropdown.
+    await fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    // Outside click closes dropdown.
+    await fireEvent.click(screen.getByRole("button", { name: /左侧 · 未配置/ }));
+    expect(screen.getByRole("menu")).toBeTruthy();
+    await fireEvent.click(document.body);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("renders input policy keymap and hotkey_release_enabled controls and PATCHes /api/v1/input/policy", async () => {
+    const t = new MockTransport((method, path, body) => {
+      if (method === "GET" && path === "/api/v1/input/policy") {
+        return {
+          enabled: true,
+          allow_inbound_control: true,
+          allow_keyboard: true,
+          allow_mouse: true,
+          hotkey_release_enabled: true,
+          idle_timeout_secs: 0,
+          allowed_groups: [],
+          allowed_tags: [],
+          allowed_types: [],
+          keymap: "auto",
+          wheel_speed: 1.0,
+        };
+      }
+      if (method === "PATCH" && path === "/api/v1/input/policy") {
+        return {
+          enabled: true,
+          allow_inbound_control: true,
+          allow_keyboard: true,
+          allow_mouse: true,
+          hotkey_release_enabled: true,
+          idle_timeout_secs: 0,
+          allowed_groups: [],
+          allowed_tags: [],
+          allowed_types: [],
+          keymap: "auto",
+          wheel_speed: 1.0,
+          ...(body as Record<string, unknown>),
+        };
+      }
+      return {};
+    });
+    const devices: DevicesState = {
+      byId: new Map([["d1", device("d1", "WIN")]]),
+      loaded: true,
+    };
+    const system = {
+      system: {
+        device_id: "self",
+        name: "mac",
+        platform: "macos",
+        version: "0.5.7",
+        api: 1,
+        pid: 1,
+        uptime_secs: 10,
+        ports: { control: 45717, file: 45718, input: 45719, screen: 45720, ui: 45716 },
+        peers: { live: 1, trusted: 1 },
+        caps: [],
+        features: [],
+        lan_only: false,
+      },
+    };
+    render(Layout, { data: layout(), devices, system, api: new Api(t) });
+
+    const keymapSelect = await screen.findByLabelText("按键映射策略");
+    expect((keymapSelect as HTMLSelectElement).value).toBe("auto");
+    await fireEvent.change(keymapSelect, { target: { value: "mac_to_windows" } });
+
+    const hotkeySwitch = screen.getByRole("switch", { name: "快捷键紧急收回" });
+    await fireEvent.click(hotkeySwitch);
+
+    expect(t.calls).toContainEqual({
+      method: "PATCH",
+      path: "/api/v1/input/policy",
+      body: { keymap: "mac_to_windows" },
+    });
+    expect(t.calls).toContainEqual({
+      method: "PATCH",
+      path: "/api/v1/input/policy",
+      body: { hotkey_release_enabled: false },
+    });
+  });
 });

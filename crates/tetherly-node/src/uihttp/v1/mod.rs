@@ -372,7 +372,7 @@ pub(super) fn allowed(path: &str) -> Option<&'static [&'static str]> {
         | "/api/v1/remote/session/stop"
         | "/api/v1/remote/session/input" => Some(&["POST"]),
         "/api/v1/remote/session/preset" => Some(&["PATCH"]),
-        "/api/v1/screen/frame" => Some(&["GET"]),
+        "/api/v1/screen/frame" | "/api/v1/screen/frame/h264" => Some(&["GET"]),
         // §165: handoff (URL/resource inbox) domain.
         "/api/v1/handoff" | "/api/v1/handoff/inbox" => Some(&["GET", "DELETE"]),
         "/api/v1/handoff/send" | "/api/v1/handoff/send/multi" => Some(&["POST"]),
@@ -1036,6 +1036,7 @@ pub(super) async fn route(
         // §167: screen streaming domain.
         ("GET", "/api/v1/screen") => get_screen_status(node).await,
         ("GET", "/api/v1/screen/frame") => get_screen_frame(node, query).await,
+        ("GET", "/api/v1/screen/frame/h264") => get_screen_frame_h264(node, query).await,
         ("POST", "/api/v1/screen/allow") => Ok(json(
             200,
             &crate::apiv1::model::screen_control_of(node.screen_allow_reported()),

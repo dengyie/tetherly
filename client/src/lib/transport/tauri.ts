@@ -62,6 +62,14 @@ export function listenTrayShown(cb: () => void): () => void {
   );
 }
 
+export function listenSyncClip(cb: () => void): () => void {
+  return listenChannel(
+    "tetherly://sync-clip",
+    () => true,
+    () => cb(),
+  );
+}
+
 export function listenNavigate(cb: (nav: NavigatePayload) => void): () => void {
   return listenChannel(
     "tetherly://navigate",
@@ -100,11 +108,34 @@ export class TauriTransport implements Transport {
     return reply.body as T;
   }
 
-  async fetchFrame(afterSeq: number, timeoutMs = 200): Promise<Uint8Array | null> {
-    const buf = await tauri().core.invoke<ArrayBuffer | Uint8Array>("screen_frame", {
-      afterSeq,
-      timeoutMs,
+  private async invokeFrameCommand(
+    cmd: string,
+    afterSeq: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<ArrayBuffer | Uint8Array | null> {
+    if (signal?.aborted) return null;
+    const inv = tauri().core.invoke<ArrayBuffer | Uint8Array>(cmd, { afterSeq, timeoutMs });
+    if (!signal) return inv;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => resolve(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+      inv.then(
+        (v) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        },
+      );
     });
+  }
+
+  async fetchFrame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<Uint8Array | null> {
+    const buf = await this.invokeFrameCommand("screen_frame", afterSeq, timeoutMs, signal);
+    if (!buf) return null;
     const bytes =
       buf instanceof ArrayBuffer
         ? new Uint8Array(buf)
@@ -112,6 +143,40 @@ export class TauriTransport implements Transport {
           ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
           : new Uint8Array(0);
     return bytes.byteLength === 0 ? null : bytes;
+  }
+
+  async fetchH264Frame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<ArrayBuffer | null> {
+    const buf = await this.invokeFrameCommand("screen_h264", afterSeq, timeoutMs, signal);
+    if (!buf) return null;
+    if (buf instanceof ArrayBuffer) {
+      return buf.byteLength === 0 ? null : buf;
+    }
+    if (ArrayBuffer.isView(buf)) {
+      if (buf.byteLength === 0) return null;
+      if (buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength && buf.buffer instanceof ArrayBuffer) {
+        return buf.buffer;
+      }
+      const copy = new Uint8Array(buf.byteLength);
+      copy.set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+      return copy.buffer;
+    }
+    return null;
+  }
+
+  daemonInfo(): Promise<{ port: number }> {
+    return tauri().core.invoke<{ port: number }>("daemon_info");
+  }
+
+  autostartGet(): Promise<boolean> {
+    return tauri().core.invoke<boolean>("autostart_status");
+  }
+
+  autostartSet(enabled: boolean): Promise<boolean> {
+    return tauri().core.invoke<boolean>("set_autostart", { enabled });
+  }
+
+  setFullscreen(fullscreen: boolean): Promise<void> {
+    return tauri().core.invoke<void>("set_fullscreen", { fullscreen });
   }
 
   subscribe(

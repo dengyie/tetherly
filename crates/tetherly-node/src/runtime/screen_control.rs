@@ -263,6 +263,11 @@ impl Node {
         self.shared
             .screen_privacy_last_change_us
             .store(now_us, Ordering::Relaxed);
+        *self
+            .shared
+            .screen_active_display_rect
+            .lock()
+            .expect("active_display_rect") = None;
         self.shared
             .screen_start_refused
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1288,8 +1293,7 @@ impl Node {
         self.shared.screen_active_display_id.load(Ordering::Relaxed)
     }
 
-    /// List enumerated displays available on this host (ADR-097).
-    pub fn screen_displays(&self) -> Vec<tetherly_core::ScreenDisplayInfo> {
+    pub(crate) fn local_screen_displays(&self) -> Vec<tetherly_core::ScreenDisplayInfo> {
         let displays = self
             .shared
             .screen_displays
@@ -1301,6 +1305,35 @@ impl Node {
         } else {
             self.shared.screen_source.displays()
         }
+    }
+
+    fn is_remote_viewer_session(&self) -> bool {
+        self.remote_session_active()
+            || self
+                .shared
+                .screen_ctl
+                .try_lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+    }
+
+    /// List enumerated displays available on this host (or on the connected
+    /// remote host when viewing a remote screen session) (ADR-097).
+    pub fn screen_displays(&self) -> Vec<tetherly_core::ScreenDisplayInfo> {
+        if self.is_remote_viewer_session() {
+            if let Some((_, remote)) = self
+                .shared
+                .screen_remote_displays
+                .lock()
+                .expect("remote_displays")
+                .clone()
+            {
+                if !remote.is_empty() {
+                    return remote;
+                }
+            }
+        }
+        self.local_screen_displays()
     }
 
     /// Update available displays list (e.g. when physical displays plug/unplug or virtual displays are created) (ADR-097).
@@ -1345,16 +1378,24 @@ impl Node {
     ) -> Result<tetherly_core::ScreenDisplayReport, CoreError> {
         let now_us = self.shared.clock.unix_us();
 
-        let displays = self.screen_displays();
-        if !displays.is_empty() && !displays.iter().any(|d| d.display_id == display_id) {
-            return Err(CoreError::ScreenRefused(format!(
-                "Display {display_id} not found"
-            )));
-        }
-
         // 1. If connected as visitor/controller, send SwitchDisplay control message across ctl channel
         let ctl_opt = self.shared.screen_ctl.lock().await.clone();
         if let Some(ctl) = ctl_opt {
+            let remote_opt = self
+                .shared
+                .screen_remote_displays
+                .lock()
+                .expect("remote_displays")
+                .clone();
+            if let Some((_, remote_displays)) = remote_opt {
+                if !remote_displays.is_empty()
+                    && !remote_displays.iter().any(|d| d.display_id == display_id)
+                {
+                    return Err(CoreError::ScreenRefused(format!(
+                        "Display {display_id} not found"
+                    )));
+                }
+            }
             let msg = ControlMsg::SwitchDisplay { display_id };
             if ctl.send(msg).await.is_err() {
                 return Err(CoreError::NoConnectedPeer);
@@ -1362,6 +1403,11 @@ impl Node {
             self.shared
                 .screen_active_display_id
                 .store(display_id, Ordering::Relaxed);
+            if let Ok(mut guard) = self.shared.screen_remote_displays.lock() {
+                if let Some((ref mut active_id, _)) = *guard {
+                    *active_id = display_id;
+                }
+            }
             self.shared
                 .screen_display_switches_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -1371,8 +1417,20 @@ impl Node {
             return Ok(self.screen_display_report());
         }
 
-        // 2. Otherwise (host or standalone), switch source directly
+        // 2. Otherwise (host or standalone), validate against local displays and switch source directly
+        let displays = self.local_screen_displays();
+        if !displays.is_empty() && !displays.iter().any(|d| d.display_id == display_id) {
+            return Err(CoreError::ScreenRefused(format!(
+                "Display {display_id} not found"
+            )));
+        }
+
         self.shared.screen_source.switch_display(display_id)?;
+        *self
+            .shared
+            .screen_active_display_rect
+            .lock()
+            .expect("active_display_rect") = self.shared.screen_source.active_display_rect();
         self.shared.screen_source.force_idr();
         if let Some(sel) = &self.shared.screen_encode_codec {
             sel.force_idr();
@@ -1469,6 +1527,11 @@ impl Node {
         self.shared
             .screen_privacy_last_change_us
             .store(now_us, Ordering::Relaxed);
+        *self
+            .shared
+            .screen_active_display_rect
+            .lock()
+            .expect("active_display_rect") = None;
 
         Ok(self.screen_privacy_report())
     }

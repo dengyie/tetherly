@@ -466,6 +466,18 @@ pub(crate) enum OverlayPeerScanEntry {
     },
 }
 
+/// Latest H.264 Annex-B access unit delivered to `/api/v1/screen/frame/h264`
+/// for GPU-accelerated WebCodecs `VideoDecoder` playback without CPU decode.
+#[derive(Debug, Clone)]
+pub(crate) struct H264AccessUnit {
+    pub seq: u64,
+    pub width: u16,
+    pub height: u16,
+    pub is_idr: bool,
+    pub ts_us: u64,
+    pub data: Vec<u8>,
+}
+
 struct Shared {
     identity: Identity,
     cfg: NodeConfig,
@@ -562,6 +574,18 @@ struct Shared {
     pub(crate) screen_frame_notify: Arc<tokio::sync::Notify>,
     /// Monotonic generation counter for `screen_last_frame` (never resets across sessions).
     pub(crate) screen_frame_gen: AtomicU64,
+    /// Latest H.264 Annex-B access unit received from the remote peer (for WebCodecs pass-through).
+    pub(crate) screen_last_h264: Mutex<Option<H264AccessUnit>>,
+    /// Monotonic generation counter for `screen_last_h264`.
+    pub(crate) screen_h264_gen: AtomicU64,
+    /// Wakes `/api/v1/screen/frame/h264` waiters whenever an H.264 access unit lands.
+    pub(crate) screen_h264_notify: Arc<tokio::sync::Notify>,
+    /// Monotonic millisecond timestamp when a WebCodecs client last polled `/api/v1/screen/frame/h264`.
+    pub(crate) screen_h264_consumer_last_ms: AtomicU64,
+    /// Host displays + active display ID pushed over port 45720 (`TYPE_SCREEN_DISPLAYS`).
+    pub(crate) screen_remote_displays: Mutex<Option<(u8, Vec<tetherly_core::ScreenDisplayInfo>)>>,
+    /// Active captured monitor rect on THIS host `(left, top, width, height)` in virtual screen coords.
+    pub(crate) screen_active_display_rect: Mutex<Option<(i32, i32, u32, u32)>>,
     /// Wire codec tag of the most recently decoded viewer frame.
     pub(crate) screen_last_rx_codec_tag: AtomicU8,
     /// Visitor-side control channel. None until a visitor attaches.

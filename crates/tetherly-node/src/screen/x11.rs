@@ -38,11 +38,33 @@ use x11rb::rust_connection::RustConnection;
 /// Bytes per pixel for every v1 screen format.
 const BPP: usize = 4;
 
+/// Cached MIT-SHM segment kept attached across frames of identical dimensions.
+struct CachedShm {
+    shm_id: u32,
+    seg: ShmSegment,
+    w: u16,
+    h: u16,
+}
+
+impl std::fmt::Debug for CachedShm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedShm")
+            .field("shm_id", &self.shm_id)
+            .field("shm_addr", &self.seg.addr)
+            .field("len", &self.seg.len)
+            .field("w", &self.w)
+            .field("h", &self.h)
+            .finish()
+    }
+}
+
 /// Connection plus the default screen number it refers to.
 #[derive(Debug)]
 struct X11 {
     conn: RustConnection,
     screen_num: usize,
+    shm: Option<CachedShm>,
+    shm_usable: Option<bool>,
 }
 
 impl X11 {
@@ -52,7 +74,19 @@ impl X11 {
                 "no X11 display ({e}); a Wayland session without XWayland has no capture path"
             ))
         })?;
-        Ok(Self { conn, screen_num })
+        Ok(Self {
+            conn,
+            screen_num,
+            shm: None,
+            shm_usable: None,
+        })
+    }
+
+    fn detach_shm(&mut self) {
+        if let Some(cached) = self.shm.take() {
+            let _ = self.conn.shm_detach(cached.shm_id);
+            let _ = self.conn.flush();
+        }
     }
 
     /// Root window, size and depth of the default screen.
@@ -82,6 +116,12 @@ impl X11 {
             screen.height_in_pixels,
             screen.root_depth,
         ))
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        self.detach_shm();
     }
 }
 
@@ -143,11 +183,15 @@ fn to_frame(
 }
 
 /// A mapped MIT-SHM segment. `munmap` runs on drop, so the mapping never
-/// outlives the grab that made it.
+/// outlives the cached segment.
 struct ShmSegment {
     addr: *mut u8,
     len: usize,
 }
+
+// Safety: `ShmSegment` uniquely owns its read-only `mmap` range and is only
+// accessed while holding the `capture_slot()` mutex.
+unsafe impl Send for ShmSegment {}
 
 impl ShmSegment {
     /// Map `fd` for `len` bytes read-only.
@@ -208,12 +252,13 @@ impl Drop for ShmSegment {
     }
 }
 
-/// Grab the whole screen through MIT-SHM.
+/// Grab the whole screen through MIT-SHM, caching and reusing the mapped
+/// segment across frames of identical dimensions.
 ///
 /// `Ok(None)` means SHM is unavailable or unusable and the caller should fall
 /// back to plain `GetImage`; an `Err` means SHM was actually used and failed,
 /// which is a capture failure rather than a missing capability.
-fn grab_shm(x11: &X11) -> Result<Option<ScreenFrame>, CoreError> {
+fn grab_shm(x11: &mut X11) -> Result<Option<ScreenFrame>, CoreError> {
     let (root, w, h, depth) = x11.root()?;
     if w == 0 || h == 0 {
         return Ok(None);
@@ -229,40 +274,72 @@ fn grab_shm(x11: &X11) -> Result<Option<ScreenFrame>, CoreError> {
 
     // Presence of the extension is not the same as fd passing being allowed:
     // split segments arrived with MIT-SHM 1.2.
-    let usable = match x11.conn.extension_information(shm::X11_EXTENSION_NAME) {
-        Ok(Some(_)) => match x11
-            .conn
-            .shm_query_version()
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-        {
-            Some(v) => v.major_version > 1 || (v.major_version == 1 && v.minor_version >= 2),
-            None => false,
-        },
-        _ => false,
+    let usable = match x11.shm_usable {
+        Some(u) => u,
+        None => {
+            let u = match x11.conn.extension_information(shm::X11_EXTENSION_NAME) {
+                Ok(Some(_)) => match x11
+                    .conn
+                    .shm_query_version()
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                {
+                    Some(v) => {
+                        v.major_version > 1 || (v.major_version == 1 && v.minor_version >= 2)
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+            x11.shm_usable = Some(u);
+            u
+        }
     };
     if !usable {
         return Ok(None);
     }
 
-    let shmseg = x11
-        .conn
-        .generate_id()
-        .map_err(|e| CoreError::ScreenRefused(format!("generate shmseg id: {e}")))?;
-    // `read_only = false`: the server is the writer. A failure here is the
-    // server refusing fd passing (container/sandbox policy), which is a
-    // capability gap, not a capture error.
-    let segment = match x11
-        .conn
-        .shm_create_segment(shmseg, size_u32, false)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
+    if x11
+        .shm
+        .as_ref()
+        .is_some_and(|cached| cached.w != w || cached.h != h)
     {
-        Some(reply) => reply,
-        None => return Ok(None),
-    };
+        x11.detach_shm();
+    }
 
-    let seg = ShmSegment::map(&segment.shm_fd, size)?;
+    if x11.shm.is_none() {
+        let shm_id = x11
+            .conn
+            .generate_id()
+            .map_err(|e| CoreError::ScreenRefused(format!("generate shmseg id: {e}")))?;
+        // `read_only = false`: the server is the writer. A failure here is the
+        // server refusing fd passing (container/sandbox policy), which is a
+        // capability gap, not a capture error.
+        let segment = match x11
+            .conn
+            .shm_create_segment(shm_id, size_u32, false)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        {
+            Some(reply) => reply,
+            None => {
+                x11.shm_usable = Some(false);
+                return Ok(None);
+            }
+        };
+
+        let seg = match ShmSegment::map(&segment.shm_fd, size) {
+            Ok(seg) => seg,
+            Err(e) => {
+                let _ = x11.conn.shm_detach(shm_id);
+                let _ = x11.conn.flush();
+                return Err(e);
+            }
+        };
+        x11.shm = Some(CachedShm { shm_id, seg, w, h });
+    }
+
+    let shm_id = x11.shm.as_ref().expect("cached shm just inserted").shm_id;
     let image = x11.conn.shm_get_image(
         root,
         0,
@@ -271,25 +348,22 @@ fn grab_shm(x11: &X11) -> Result<Option<ScreenFrame>, CoreError> {
         h,
         u32::MAX,
         u8::from(ImageFormat::Z_PIXMAP),
-        shmseg,
+        shm_id,
         0,
     );
     let reply = match image {
         Ok(cookie) => match cookie.reply() {
             Ok(r) => r,
             Err(e) => {
-                let _ = x11.conn.shm_detach(shmseg);
+                x11.detach_shm();
                 return Err(CoreError::ScreenRefused(format!("shm_get_image: {e}")));
             }
         },
         Err(e) => {
-            let _ = x11.conn.shm_detach(shmseg);
+            x11.detach_shm();
             return Err(CoreError::ScreenRefused(format!("shm_get_image: {e}")));
         }
     };
-    // The server keeps a reference to the segment until it detaches, so this
-    // must happen before the fd and the mapping go away.
-    let _ = x11.conn.shm_detach(shmseg);
 
     // Read `reply.size` bytes, not the whole segment: the server reports how
     // much it actually wrote, and a short count would otherwise leave stale
@@ -303,7 +377,10 @@ fn grab_shm(x11: &X11) -> Result<Option<ScreenFrame>, CoreError> {
                 "shm_get_image reported {written} bytes for {w}x{h}"
             ))
         })?;
-    seg.with_bytes(written, |data| to_frame(data, w, h, depth, stride))?
+    let cached = x11.shm.as_ref().expect("cached shm live");
+    cached
+        .seg
+        .with_bytes(written, |data| to_frame(data, w, h, depth, stride))?
         .map(Some)
 }
 
@@ -343,6 +420,12 @@ impl X11Source {
     }
 }
 
+impl Drop for X11 {
+    fn drop(&mut self) {
+        self.detach_shm();
+    }
+}
+
 impl ScreenSource for X11Source {
     fn grab(&self) -> Result<Option<ScreenFrame>, CoreError> {
         let mut guard = capture_slot()
@@ -352,7 +435,7 @@ impl ScreenSource for X11Source {
             *guard = Some(X11::connect()?);
         }
         let x11 = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| CoreError::ScreenRefused("no x11 connection".into()))?;
         let res = match grab_shm(x11) {
             Ok(Some(frame)) => Ok(Some(frame)),
@@ -363,6 +446,12 @@ impl ScreenSource for X11Source {
             *guard = None;
         }
         res
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        self.detach_shm();
     }
 }
 
@@ -500,11 +589,23 @@ impl Sink {
     }
 }
 
+impl Drop for X11 {
+    fn drop(&mut self) {
+        self.detach_shm();
+    }
+}
+
 impl Drop for Sink {
     fn drop(&mut self) {
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.destroy_window(self.window);
         let _ = self.conn.flush();
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        self.detach_shm();
     }
 }
 
@@ -549,6 +650,12 @@ pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
 pub fn close() {
     if let Ok(mut guard) = sink_slot().lock() {
         *guard = None;
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        self.detach_shm();
     }
 }
 
@@ -627,5 +734,11 @@ mod tests {
         }
         assert_eq!(next_y, 2160);
         assert_eq!(next_off, 3840 * 2160 * 4);
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        self.detach_shm();
     }
 }

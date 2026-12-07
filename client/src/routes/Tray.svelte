@@ -74,6 +74,7 @@
   import type { TransfersState } from "../lib/stores/transfers";
   import type { LinkState } from "../lib/transport/transport";
   import type { SettingsState } from "../lib/stores/settings";
+  import type { RemoteSessionStatus } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { onMount } from "svelte";
   import { emitter } from "../lib/transport/traybridge";
@@ -99,7 +100,7 @@
     onRefresh?: () => void;
   } = $props();
 
-  const online = $derived([...devices.byId.values()].filter((d) => d.online && d.trusted));
+  const online = $derived([...devices.byId.values()].filter((d) => d.online && d.trusted && !d.blocked));
   const activeTransfers = $derived(
     transfers.transfers?.transfers.filter((t) => t.phase === "transferring" || t.phase === "verifying") ?? [],
   );
@@ -128,17 +129,75 @@
   let toggling = $state(false);
   let reclaiming = $state(false);
   let syncing = $state(false);
+  let stoppingRemote = $state(false);
   let attachingPeer = $state<string | null>(null);
   let actionError = $state<string | null>(null);
+  let actionStatus = $state<string | null>(null);
+  let statusTimer: ReturnType<typeof setTimeout> | null = null;
+  let remoteSession = $state<RemoteSessionStatus | null>(null);
+  let lastRemoteCheckMs = 0;
+  let remoteFetchInFlight = false;
+  let lastInputRole: string | null | undefined = undefined;
+  const REMOTE_SESSION_STALE_MS = 15_000;
+
+  function showStatus(msg: string) {
+    actionStatus = msg;
+    if (statusTimer !== null) clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => {
+      statusTimer = null;
+      actionStatus = null;
+    }, 2500);
+  }
+
+  const remotePeerLabel = $derived.by(() => {
+    const pid = remoteSession?.peer_id;
+    if (!pid) return "远端主机";
+    const d = devices.byId.get(pid);
+    return d ? d.alias || d.name : pid;
+  });
+
+  async function refreshRemoteSession(force = false) {
+    if (!api || link !== "live" || remoteFetchInFlight) return;
+    const now = Date.now();
+    if (!force && !remoteSession?.active && lastRemoteCheckMs > 0 && now - lastRemoteCheckMs <= REMOTE_SESSION_STALE_MS) {
+      return;
+    }
+    remoteFetchInFlight = true;
+    lastRemoteCheckMs = now;
+    try {
+      const res = await api.remoteSession();
+      if (res && typeof res.active === "boolean") {
+        remoteSession = res;
+      }
+    } catch {
+      // ignore transient errors in compact tray panel
+    } finally {
+      remoteFetchInFlight = false;
+    }
+  }
+
+  $effect(() => {
+    const role = input.input?.role ?? null;
+    if (api && link === "live") {
+      const roleChanged = lastInputRole !== undefined && role !== lastInputRole;
+      lastInputRole = role;
+      if (lastRemoteCheckMs === 0 || roleChanged) {
+        void refreshRemoteSession(true);
+      }
+    } else {
+      lastInputRole = role;
+    }
+  });
 
   async function toggleShare() {
-    if (!api || toggling) return;
+    if (!api || toggling || link !== "live") return;
     const on = settings.settings?.general.advertise ?? true;
     toggling = true;
     actionError = null;
     try {
       await api.patchSettings({ advertise: !on });
       emitter.send("tray-action", { action: "toggled", value: !on });
+      showStatus(!on ? "已恢复局域网设备发现" : "已暂停局域网设备发现");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       actionError = msg;
@@ -154,6 +213,7 @@
     actionError = null;
     try {
       await api.releaseInput();
+      showStatus("已收回键鼠控制");
     } catch (e) {
       actionError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -167,6 +227,7 @@
     actionError = null;
     try {
       await api.syncClip({});
+      showStatus("剪贴板同步请求已发送");
     } catch (e) {
       actionError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -180,6 +241,8 @@
     actionError = null;
     try {
       await api.attachInput({ peer: id });
+      const dev = devices.byId.get(id);
+      showStatus(`已请求切入 ${dev ? dev.alias || dev.name : id}`);
     } catch (e) {
       actionError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -187,16 +250,30 @@
     }
   }
 
+  async function stopRemote() {
+    if (!api || stoppingRemote) return;
+    stoppingRemote = true;
+    actionError = null;
+    try {
+      const next = await api.stopRemoteSession({ reason: "tray disconnect" });
+      remoteSession = next;
+      showStatus("已断开远程桌面");
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
+    } finally {
+      stoppingRemote = false;
+    }
+  }
+
   const pct = (t: { transferred: number; total: number }) => (t.total > 0 ? Math.floor((t.transferred / t.total) * 100) : 0);
   const openMain = () => emitter.send("tray-action", { action: "open-main" });
+  const openRemoteMain = (peerId?: string | null) =>
+    emitter.send("tray-action", peerId ? { action: "open-main", route: "remote", peer: peerId } : { action: "open-main", route: "remote" });
   const quit = () => emitter.send("tray-action", { action: "quit" });
   const refresh = () => {
-    if (onRefresh) {
-      onRefresh();
-      reportHeight();
-    } else {
-      location.reload();
-    }
+    onRefresh?.();
+    void refreshRemoteSession(true);
+    reportHeight();
   };
 
   let panelEl = $state<HTMLElement | null>(null);
@@ -228,14 +305,22 @@
       }
     };
     const onWake = () => {
-      if (typeof document === "undefined" || !document.hidden) reportHeight();
+      if (typeof document === "undefined" || !document.hidden) {
+        reportHeight();
+        void refreshRemoteSession(false);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("focus", onWake);
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onWake);
     }
-    const unsubShown = isTauri() ? listenTrayShown(() => reportHeight()) : null;
+    const unsubShown = isTauri()
+      ? listenTrayShown(() => {
+          reportHeight();
+          void refreshRemoteSession(false);
+        })
+      : null;
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => reportHeight()) : null;
     if (ro) {
       for (const el of [topEl, stackEl, footEl]) if (el) ro.observe(el);
@@ -243,6 +328,7 @@
     }
     return () => {
       scheduleResize = null;
+      if (statusTimer !== null) clearTimeout(statusTimer);
       coalescer.dispose();
       ro?.disconnect();
       unsubShown?.();
@@ -273,6 +359,39 @@
           操作失败：{actionError}
         </div>
       {/if}
+      {#if actionStatus}
+        <div class="rounded-lg border border-[var(--ok)]/40 bg-[var(--ok)]/10 px-2.5 py-1.5 text-[11.5px] text-[var(--fg)]" role="status" data-testid="tray-status">
+          {actionStatus}
+        </div>
+      {/if}
+      {#if remoteSession?.active}
+        <section class="list" data-testid="tray-remote-bar">
+          <div class="row compact">
+            <span class="tp-dot info"></span>
+            <div class="main">
+              <div class="name truncate">远程桌面 · {remotePeerLabel}</div>
+              <div class="sub">
+                {remoteSession.preset ? `${remoteSession.preset}` : "会话进行中"}{remoteSession.rtt_ms != null ? ` · ${remoteSession.rtt_ms}ms` : ""}
+              </div>
+            </div>
+            <div class="acts">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                data-testid="tray-remote-view"
+                onclick={() => openRemoteMain(remoteSession?.peer_id)}
+              >查看画面</button>
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                disabled={!api || stoppingRemote}
+                data-testid="tray-remote-stop"
+                onclick={stopRemote}
+              >断开远程</button>
+            </div>
+          </div>
+        </section>
+      {/if}
       <section class="list">
         <div class="row">
           <span class="tp-dot {tone}"></span>
@@ -284,7 +403,15 @@
             {#if away && driving}
               <button type="button" class="btn btn-primary" disabled={!api || reclaiming} onclick={reclaimInput} data-testid="tray-reclaim">收回键鼠</button>
             {/if}
-            <button type="button" class="btn {paused ? 'btn-primary' : ''}" disabled={!api} aria-busy={toggling} onclick={toggleShare} data-testid="tray-toggle">{paused ? "恢复共享" : "暂停共享"}</button>
+            <button
+              type="button"
+              class="btn {paused ? 'btn-primary' : ''}"
+              disabled={!api || toggling || link !== "live"}
+              aria-busy={toggling}
+              title={paused ? "恢复局域网 mDNS 设备发现广播" : "暂停局域网 mDNS 设备发现广播（不影响已配对连接）"}
+              onclick={toggleShare}
+              data-testid="tray-toggle"
+            >{paused ? "恢复发现" : "暂停发现"}</button>
           </div>
         </div>
       </section>

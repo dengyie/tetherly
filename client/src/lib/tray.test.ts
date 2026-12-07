@@ -92,7 +92,7 @@ describe("tray panel compact route", () => {
     expect(screen.getByText("DESKTOP")).toBeTruthy();
     expect(screen.getByText("3ms")).toBeTruthy();
     expect(screen.getByText("没有进行中的传输")).toBeTruthy();
-    expect(screen.getByTestId("tray-toggle").textContent).toBe("暂停共享");
+    expect(screen.getByTestId("tray-toggle").textContent).toBe("暂停发现");
   });
 
   it("takeover + advertise=off wording matches the Rust tray fold", async () => {
@@ -118,7 +118,7 @@ describe("tray panel compact route", () => {
       },
     });
     await waitFor(() => expect(screen.getByTestId("tray-state").textContent).toBe("共享已暂停"));
-    expect(screen.getByTestId("tray-toggle").textContent).toBe("恢复共享");
+    expect(screen.getByTestId("tray-toggle").textContent).toBe("恢复发现");
   });
 
   it("target side labels by physical cursor, not by seat (§229)", async () => {
@@ -186,6 +186,7 @@ describe("tray panel compact route", () => {
     );
     location.hash = "#tray";
     render(App, { transport: t });
+    t.setLinkState("live");
     t.emit({ id: 1, type: "snapshot", data: snapshot([]) });
     await waitFor(() => expect(screen.getByTestId("tray-toggle")).toBeTruthy());
 
@@ -579,5 +580,91 @@ describe("tray panel compact route", () => {
     vi.fn();
     queued.shift()!();
     expect(emitted).toEqual([320, 368]);
+  });
+
+  it("filters out blocked peers and disables discovery toggle when link is not live", async () => {
+    const t = mountTray();
+    t.setLinkState("offline");
+    t.emit({
+      id: 1,
+      type: "snapshot",
+      data: snapshot([
+        device("d1", "GOOD"),
+        device("d2", "BLOCKED_PEER", { blocked: true }),
+      ]),
+    });
+
+    await waitFor(() => expect(screen.getByText("GOOD")).toBeTruthy());
+    expect(screen.queryByText("BLOCKED_PEER")).toBeNull();
+    expect((screen.getByTestId("tray-toggle") as HTMLButtonElement).disabled).toBe(true);
+
+    t.setLinkState("live");
+    await waitFor(() => expect((screen.getByTestId("tray-toggle") as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("shows active remote session live bar with 查看画面 & 断开远程 and transient feedback", async () => {
+    const posted: string[] = [];
+    (globalThis as { tetherlyTray?: unknown }).tetherlyTray = {
+      postMessage: (m: string) => posted.push(m),
+    };
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/remote/session") {
+        return {
+          ok: true,
+          active: true,
+          phase: "streaming",
+          peer_id: "d1",
+          preset: "smooth",
+          rtt_ms: 4,
+          rx_frames: 12,
+          rx_bytes: 4096,
+          message: "ok",
+          timestamp_ms: 1,
+        };
+      }
+      if (method === "POST" && path === "/api/v1/remote/session/stop") {
+        return {
+          ok: true,
+          active: false,
+          phase: "idle",
+          rx_frames: 0,
+          rx_bytes: 0,
+          message: "stopped",
+          timestamp_ms: 2,
+        };
+      }
+      return {};
+    });
+    location.hash = "#tray";
+    render(App, { transport: t });
+    t.setLinkState("live");
+    t.emit({
+      id: 1,
+      type: "snapshot",
+      data: snapshot([device("d1", "WIN_HOST", { alias: "主力机" })]),
+    });
+
+    await waitFor(() => expect(screen.getByTestId("tray-remote-bar")).toBeTruthy());
+    expect(screen.getByTestId("tray-remote-bar").textContent).toContain("主力机");
+
+    screen.getByTestId("tray-remote-view").click();
+    expect(posted.map((m) => JSON.parse(m))).toContainEqual({
+      action: "open-main",
+      route: "remote",
+      peer: "d1",
+    });
+
+    screen.getByLabelText("同步剪贴板").click();
+    await waitFor(() => expect(screen.getByTestId("tray-status").textContent).toContain("剪贴板"));
+
+    screen.getByTestId("tray-remote-stop").click();
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({
+        method: "POST",
+        path: "/api/v1/remote/session/stop",
+        body: { reason: "tray disconnect" },
+      }),
+    );
+    await waitFor(() => expect(screen.queryByTestId("tray-remote-bar")).toBeNull());
   });
 });

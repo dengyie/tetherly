@@ -36,10 +36,24 @@ export class HttpTransport implements Transport {
   }
 
   async fetchFrame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<Uint8Array | null> {
+    const buf = await this.fetchBinaryFrame("/api/v1/screen/frame", afterSeq, timeoutMs, signal);
+    return buf ? new Uint8Array(buf) : null;
+  }
+
+  async fetchH264Frame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<ArrayBuffer | null> {
+    return this.fetchBinaryFrame("/api/v1/screen/frame/h264", afterSeq, timeoutMs, signal);
+  }
+
+  private async fetchBinaryFrame(
+    path: string,
+    afterSeq: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<ArrayBuffer | null> {
     const headers: Record<string, string> = { "Tetherly-Client": "web/1.0.0" };
     if (token) headers.Authorization = `Bearer ${token}`;
     const qs = new URLSearchParams({ after_seq: String(afterSeq), timeout_ms: String(timeoutMs) });
-    const resp = await fetch(`/api/v1/screen/frame?${qs.toString()}`, {
+    const resp = await fetch(`${path}?${qs.toString()}`, {
       method: "GET",
       headers,
       signal,
@@ -54,7 +68,7 @@ export class HttpTransport implements Transport {
       }
       throw new ApiError(resp.status, err?.code ?? "internal", err?.message ?? resp.statusText);
     }
-    return new Uint8Array(await resp.arrayBuffer());
+    return await resp.arrayBuffer();
   }
 
   subscribe(

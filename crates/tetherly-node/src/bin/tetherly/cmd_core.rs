@@ -452,7 +452,7 @@ pub(crate) async fn run(
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(16));
         // A blocking grab overruns the 16ms tick constantly: skip
         // missed ticks instead of bursting catch-up grabs.
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut backoff = std::time::Duration::from_millis(250);
         loop {
             if !pump.screen_is_streaming() {

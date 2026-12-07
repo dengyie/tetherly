@@ -105,7 +105,8 @@ impl TrayFold {
                     for d in v.devices {
                         self.device_online
                             .insert(d.id.clone(), d.online && d.trusted && !d.blocked);
-                        self.device_names.insert(d.id, d.name);
+                        self.device_names
+                            .insert(d.id, preferred_device_name(&d.name, d.alias.as_deref()));
                     }
                     return true;
                 }
@@ -128,12 +129,14 @@ impl TrayFold {
                 if let Ok(d) = <tetherly_api::Device as Deserialize>::deserialize(src) {
                     self.device_online
                         .insert(d.id.clone(), d.online && d.trusted && !d.blocked);
-                    self.device_names.insert(d.id, d.name);
+                    self.device_names
+                        .insert(d.id, preferred_device_name(&d.name, d.alias.as_deref()));
                     return true;
                 } else if let Ok(d) = <DeviceSlice as Deserialize>::deserialize(src) {
                     self.device_online
                         .insert(d.id.clone(), d.online && d.trusted);
-                    self.device_names.insert(d.id, d.name);
+                    self.device_names
+                        .insert(d.id, preferred_device_name(&d.name, d.alias.as_deref()));
                     return true;
                 }
                 false
@@ -183,7 +186,7 @@ impl TrayFold {
         Some(self.device_names.get(id).map(String::as_str).unwrap_or(id))
     }
 
-    fn is_target_driven(&self) -> bool {
+    pub fn is_target_driven(&self) -> bool {
         self.cursor_here == Some(true)
             && matches!(self.role.as_deref(), Some("target" | "session_target"))
     }
@@ -235,10 +238,20 @@ struct SnapshotSlice {
     general: Option<GeneralSlice>,
 }
 
+fn preferred_device_name(name: &str, alias: Option<&str>) -> String {
+    alias
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+        .to_string()
+}
+
 #[derive(Deserialize)]
 struct DeviceSlice {
     id: String,
     name: String,
+    #[serde(default)]
+    alias: Option<String>,
     #[serde(default)]
     online: bool,
     #[serde(default = "TrayFold::default_true")]
@@ -855,5 +868,51 @@ mod tests {
         assert!(!seen.insert(format!("msg:m{}", MAX_NOTICE_SEEN + 9)));
         assert!(seen.insert("msg:m0".to_string()));
         assert_eq!(seen.len(), MAX_NOTICE_SEEN);
+    }
+
+    #[test]
+    fn device_names_prefer_non_empty_alias_and_reclaim_gates_target_driven() {
+        let mut f = TrayFold::default();
+        f.apply(
+            "snapshot",
+            &json!({
+                "devices": [
+                    {"id": "d1", "name": "DESKTOP-123", "alias": "Studio Mac", "online": true, "trusted": true},
+                    {"id": "d2", "name": "Laptop-X", "alias": "   ", "online": true, "trusted": true}
+                ],
+                "input": {
+                    "seat": "remote",
+                    "peer": "d1",
+                    "role": "target",
+                    "cursor_here": true
+                }
+            }),
+        );
+        assert_eq!(f.peer_display(), Some("Studio Mac"));
+        assert!(f.is_target_driven());
+        assert_eq!(f.state(true), TrayState::Remote);
+        // Target-driven must NOT allow reclaim; controller roaming DOES allow reclaim.
+        let reclaim_allowed = |fold: &TrayFold, link_up: bool| {
+            fold.state(link_up) == TrayState::Remote && !fold.is_target_driven()
+        };
+        assert!(!reclaim_allowed(&f, true));
+
+        f.apply(
+            "device.updated",
+            &json!({"id": "d1", "name": "DESKTOP-123", "alias": "Workstation", "online": true, "trusted": true}),
+        );
+        f.apply(
+            "input.changed",
+            &json!({"seat": "remote", "peer": "d1", "role": "controller", "cursor_here": false}),
+        );
+        assert_eq!(f.peer_display(), Some("Workstation"));
+        assert!(!f.is_target_driven());
+        assert!(reclaim_allowed(&f, true));
+
+        f.apply(
+            "input.changed",
+            &json!({"seat": "remote", "peer": "d2", "role": "controller", "cursor_here": false}),
+        );
+        assert_eq!(f.peer_display(), Some("Laptop-X"));
     }
 }

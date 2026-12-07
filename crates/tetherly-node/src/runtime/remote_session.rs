@@ -707,6 +707,132 @@ impl Node {
         }
     }
 
+    /// Validate viewer-originated Unicode text input (`RemoteInputItem::Text`).
+    pub(crate) fn validate_remote_text(text: &str) -> Result<(), CoreError> {
+        if text.is_empty() {
+            return Err(CoreError::InvalidPayload(
+                "text input must not be empty".to_string(),
+            ));
+        }
+        if text.chars().count() > 256 {
+            return Err(CoreError::InvalidPayload(
+                "text input exceeds 256 characters".to_string(),
+            ));
+        }
+        if text.contains('\0') {
+            return Err(CoreError::InvalidPayload(
+                "text input must not contain NUL bytes".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Scale and clamp remote session wheel deltas using `InputTunnelPolicy::wheel_speed`.
+    pub(crate) fn scale_remote_wheel(dx: i16, dy: i16, speed: f64) -> (i16, i16) {
+        let dx = dx.clamp(-20, 20);
+        let dy = dy.clamp(-20, 20);
+        if (speed - 1.0).abs() > 0.001 && speed > 0.0 {
+            let sx = ((dx as f64) * speed).round().clamp(-120.0, 120.0) as i16;
+            let sy = ((dy as f64) * speed).round().clamp(-120.0, 120.0) as i16;
+            (
+                if dx != 0 && sx == 0 { dx.signum() } else { sx },
+                if dy != 0 && sy == 0 { dy.signum() } else { sy },
+            )
+        } else {
+            (dx, dy)
+        }
+    }
+
+    /// Best-effort peer platform string for a device id string (from live peers
+    /// or persisted peer_platforms).
+    pub(crate) fn peer_platform_by_str(&self, peer_id: &str) -> Option<String> {
+        let id = DeviceId::parse(peer_id).ok()?;
+        self.shared
+            .live
+            .lock()
+            .ok()?
+            .get(&id)
+            .map(|p| p.platform.clone())
+            .or_else(|| self.shared.peer_platforms.lock().ok()?.get(&id).cloned())
+    }
+
+    /// Resolve the automatic keymap profile name for `peer_id` based on the
+    /// local/peer platform pair, or `None` if the peer's platform is unknown.
+    pub(crate) fn auto_remote_session_keymap_for_peer(&self, peer_id: &str) -> Option<String> {
+        let peer_os = self.peer_platform_by_str(peer_id)?;
+        let probe = crate::store::InputTunnelPolicy {
+            keymap: Some("auto".to_string()),
+            ..crate::store::InputTunnelPolicy::default()
+        };
+        Some(probe.resolved_keymap_profile(Some(&peer_os)).name)
+    }
+
+    /// Resolve the active `KeyMapProfile` for the current remote desktop session.
+    pub(crate) fn resolve_remote_session_keymap(&self) -> tetherly_core::KeyMapProfile {
+        let configured = self
+            .shared
+            .remote_session_keymap
+            .lock()
+            .expect("rs_keymap")
+            .clone();
+        match configured.as_deref() {
+            Some(name) if !name.eq_ignore_ascii_case("auto") => {
+                tetherly_core::KeyMapProfile::from_preset(name).unwrap_or_default()
+            }
+            _ => {
+                let peer_os = self
+                    .shared
+                    .remote_session
+                    .lock()
+                    .expect("remote_session")
+                    .as_ref()
+                    .map(|s| s.state.peer_id.clone())
+                    .and_then(|pid| self.peer_platform_by_str(&pid));
+                let probe = crate::store::InputTunnelPolicy {
+                    keymap: Some("auto".to_string()),
+                    ..crate::store::InputTunnelPolicy::default()
+                };
+                probe.resolved_keymap_profile(peer_os.as_deref())
+            }
+        }
+    }
+
+    /// Override the active remote desktop session keymap profile (`"auto"`,
+    /// `"identity"`, `"mac_to_windows"`, `"windows_to_mac"`). Passing `None`
+    /// leaves the current override untouched and returns it.
+    pub fn set_remote_session_keymap_override(
+        &self,
+        keymap: Option<&str>,
+    ) -> Result<Option<String>, CoreError> {
+        let Some(raw) = keymap else {
+            return Ok(self
+                .shared
+                .remote_session_keymap
+                .lock()
+                .expect("rs_keymap")
+                .clone());
+        };
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        let next = if norm == "auto" {
+            let peer_id = self
+                .shared
+                .remote_session
+                .lock()
+                .expect("remote_session")
+                .as_ref()
+                .map(|s| s.state.peer_id.clone());
+            peer_id.and_then(|pid| self.auto_remote_session_keymap_for_peer(&pid))
+        } else if let Some(profile) = tetherly_core::KeyMapProfile::from_preset(&norm) {
+            Some(profile.name)
+        } else {
+            return Err(CoreError::InvalidPayload(format!(
+                "unknown keymap '{raw}' (expected auto|identity|mac_to_windows|windows_to_mac)"
+            )));
+        };
+        *self.shared.remote_session_keymap.lock().expect("rs_keymap") = next.clone();
+        Ok(next)
+    }
+
     /// Inject viewer-originated pointer/wheel/key events directly into an
     /// active `SessionController` channel without arming local OS hooks.
     pub fn remote_session_inject_input(
@@ -744,14 +870,21 @@ impl Node {
         let count = if embedded {
             self.send_remote_session_input_items(events)?
         } else {
+            for item in events {
+                if let tetherly_api::RemoteInputItem::Text { text } = item {
+                    Self::validate_remote_text(text)?;
+                }
+            }
+            let keymap = self.resolve_remote_session_keymap();
+            let wheel_speed = self.policy_wheel_speed();
             let wire_events = {
                 let mut engine = self.shared.input_engine.lock().expect("engine");
                 let mut out = Vec::with_capacity(events.len() + 2);
                 for item in events {
-                    match *item {
+                    match item {
                         tetherly_api::RemoteInputItem::Move { x, y } => {
-                            let cx = x.clamp(0, tetherly_core::SCREEN_UNITS);
-                            let cy = y.clamp(0, tetherly_core::SCREEN_UNITS);
+                            let cx = (*x).clamp(0, tetherly_core::SCREEN_UNITS);
+                            let cy = (*y).clamp(0, tetherly_core::SCREEN_UNITS);
                             engine.set_remote_position(cx, cy);
                             let seq = engine.next_seq();
                             engine.note_seq(seq);
@@ -760,26 +893,31 @@ impl Node {
                         tetherly_api::RemoteInputItem::Button { mask, down } => {
                             let seq = engine.next_seq();
                             engine.note_seq(seq);
-                            out.push(tetherly_core::InputEvent::button(seq, mask, down));
+                            out.push(tetherly_core::InputEvent::button(seq, *mask, *down));
                         }
                         tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
+                            let (sdx, sdy) = Self::scale_remote_wheel(*dx, *dy, wheel_speed);
                             let seq = engine.next_seq();
                             engine.note_seq(seq);
-                            out.push(tetherly_core::InputEvent::wheel(
-                                seq,
-                                dx.clamp(-20, 20),
-                                dy.clamp(-20, 20),
-                            ));
+                            out.push(tetherly_core::InputEvent::wheel(seq, sdx, sdy));
                         }
                         tetherly_api::RemoteInputItem::Key { code, down, mods } => {
+                            let remapped = keymap.remap_vk(*code);
                             let seq = engine.next_seq();
                             engine.note_seq(seq);
                             out.push(tetherly_core::InputEvent::key(
                                 seq,
-                                code,
-                                down,
+                                remapped,
+                                *down,
                                 mods.unwrap_or(0),
                             ));
+                        }
+                        tetherly_api::RemoteInputItem::Text { text } => {
+                            for ch_val in text.chars() {
+                                let seq = engine.next_seq();
+                                engine.note_seq(seq);
+                                out.push(tetherly_core::InputEvent::unicode(seq, ch_val as u32));
+                            }
                         }
                         tetherly_api::RemoteInputItem::ReleaseAll => {
                             engine.refresh_remote_session();
@@ -850,6 +988,12 @@ impl Node {
             viewer_pid: rep.viewer_pid,
             preset,
             codec,
+            keymap: self
+                .shared
+                .remote_session_keymap
+                .lock()
+                .expect("rs_keymap")
+                .clone(),
             rtt_ms,
             rx_frames: rx_stats.received,
             rx_bytes: rx_stats.bytes,
@@ -1040,5 +1184,430 @@ impl Node {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::input::RemoteSessionInputChannel;
+    use tetherly_core::{InputClient, InputEvent, InputKind, MemorySink, RemoteSessionRespFrame};
+
+    #[tokio::test]
+    async fn embedded_remote_session_initializes_keymap_and_override_works() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("rs-keymap-init-override");
+        let peer = DeviceId::from_id_pk(&[91u8; 32]);
+        let mut pol = node.input_policy();
+        pol.keymap = Some("windows_to_mac".to_string());
+        node.set_input_policy(pol).unwrap();
+
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_km_emb".into(),
+                peer_id: peer.to_string(),
+                role: CoreRole::SessionController,
+                screen_width: 0,
+                screen_height: 0,
+                started_at_ms: 10,
+                last_activity_ms: 10,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        node.receive_remote_session_resp(
+            &peer,
+            RemoteSessionRespFrame {
+                session_id: "rs_km_emb".into(),
+                accepted: true,
+                reject_reason: None,
+                screen_width: 1920,
+                screen_height: 1080,
+                keymap_profile: Some("mac_to_windows".into()),
+                timestamp_ms: 20,
+            },
+        )
+        .await;
+
+        assert_eq!(
+            node.remote_session_status_v1().keymap.as_deref(),
+            Some("mac_to_windows")
+        );
+        // Embedded session must not leak its keymap into physical roaming.
+        assert_eq!(node.policy_keymap_name().as_deref(), Some("windows_to_mac"));
+
+        // Override to windows_to_mac, then None (no-op), then invalid (Err), then auto.
+        assert_eq!(
+            node.set_remote_session_keymap_override(Some("windows_to_mac"))
+                .unwrap()
+                .as_deref(),
+            Some("windows_to_mac")
+        );
+        assert_eq!(
+            node.remote_session_status_v1().keymap.as_deref(),
+            Some("windows_to_mac")
+        );
+        assert_eq!(
+            node.set_remote_session_keymap_override(None)
+                .unwrap()
+                .as_deref(),
+            Some("windows_to_mac")
+        );
+        assert!(matches!(
+            node.set_remote_session_keymap_override(Some("bogus_profile")),
+            Err(CoreError::InvalidPayload(_))
+        ));
+
+        // Reset via "auto" with unknown peer platform clears override -> resolves to identity.
+        assert_eq!(
+            node.set_remote_session_keymap_override(Some("auto"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(node.resolve_remote_session_keymap().name, "identity");
+
+        // With a known peer platform, "auto" resolves the platform pair.
+        node.shared
+            .peer_platforms
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), "macos".to_string());
+        let auto_res = node
+            .set_remote_session_keymap_override(Some("auto"))
+            .unwrap();
+        #[cfg(windows)]
+        assert_eq!(auto_res.as_deref(), Some("windows_to_mac"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(auto_res.as_deref(), Some("identity"));
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remote_session_input_remaps_keys_scales_wheel_and_emits_unicode_text() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("rs-text-remap-wheel");
+        let peer = DeviceId::from_id_pk(&[92u8; 32]);
+        let mut pol = node.input_policy();
+        pol.wheel_speed = 2.0;
+        node.set_input_policy(pol).unwrap();
+
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        sm.accepted().unwrap();
+        sm.input_enabled().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_input_fidelity".into(),
+                peer_id: peer.to_string(),
+                role: CoreRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: true,
+        });
+        node.set_remote_session_keymap_override(Some("mac_to_windows"))
+            .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<InnerFrame>(64);
+        *node.shared.remote_session_input.lock().unwrap() = Some(RemoteSessionInputChannel {
+            gen_id: 1,
+            peer_id: peer,
+            peer_addr: "127.0.0.1:45719".parse().unwrap(),
+            tx,
+            next_seq: 1,
+            rem_x: 5000,
+            rem_y: 5000,
+        });
+
+        // Invalid text payloads must fail with InvalidPayload.
+        assert!(matches!(
+            node.remote_session_inject_input(&[tetherly_api::RemoteInputItem::Text {
+                text: String::new()
+            }]),
+            Err(CoreError::InvalidPayload(_))
+        ));
+        assert!(matches!(
+            node.remote_session_inject_input(&[tetherly_api::RemoteInputItem::Text {
+                text: "a\0b".to_string()
+            }]),
+            Err(CoreError::InvalidPayload(_))
+        ));
+        assert!(matches!(
+            node.remote_session_inject_input(&[tetherly_api::RemoteInputItem::Text {
+                text: "x".repeat(257)
+            }]),
+            Err(CoreError::InvalidPayload(_))
+        ));
+
+        // Valid Key (VK_LWIN -> VK_LCONTROL under mac_to_windows), Wheel (2.0x), and Text ("Hi中😀").
+        let sent = node
+            .remote_session_inject_input(&[
+                tetherly_api::RemoteInputItem::Key {
+                    code: tetherly_core::VK_LWIN,
+                    down: true,
+                    mods: Some(0),
+                },
+                tetherly_api::RemoteInputItem::Wheel { dx: 1, dy: -3 },
+                tetherly_api::RemoteInputItem::Text {
+                    text: "Hi中😀".to_string(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(sent, 6);
+
+        let mut client = InputClient::new(MemorySink::default());
+        client.apply(InputEvent::enter(1)).unwrap();
+        let mut seq_offset = 1u64;
+        while let Ok(frame) = rx.try_recv() {
+            let mut ev = InputEvent::from_frame(&frame).unwrap();
+            seq_offset += 1;
+            ev.seq = seq_offset;
+            client.apply(ev).unwrap();
+        }
+        let sink = client.sink();
+        assert!(sink.applied.iter().any(|k| matches!(
+            k,
+            InputKind::Key {
+                code,
+                down: true,
+                ..
+            } if *code == tetherly_core::VK_LCONTROL
+        )));
+        assert!(sink
+            .applied
+            .iter()
+            .any(|k| matches!(k, InputKind::Wheel { dx: 2, dy: -6 })));
+        assert_eq!(
+            sink.unicode_chars,
+            vec!['H' as u32, 'i' as u32, '中' as u32, '😀' as u32]
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_embedded_remote_session_inject_input_remaps_scales_wheel_and_emits_unicode() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("rs-non-emb-fidelity");
+        let peer = DeviceId::from_id_pk(&[93u8; 32]);
+        let mut pol = node.input_policy();
+        pol.wheel_speed = 2.0;
+        node.set_input_policy(pol).unwrap();
+
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        sm.accepted().unwrap();
+        sm.input_enabled().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_non_emb".into(),
+                peer_id: peer.to_string(),
+                role: CoreRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: false,
+        });
+        node.set_remote_session_keymap_override(Some("windows_to_mac"))
+            .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<InnerFrame>(64);
+        *node.shared.input_out.lock().unwrap() = Some((1, tx));
+        *node.shared.input_out_peer.lock().unwrap() = Some(peer);
+
+        let sent = node
+            .remote_session_inject_input(&[
+                tetherly_api::RemoteInputItem::Key {
+                    code: tetherly_core::VK_LCONTROL,
+                    down: true,
+                    mods: Some(0),
+                },
+                tetherly_api::RemoteInputItem::Wheel { dx: 0, dy: 2 },
+                tetherly_api::RemoteInputItem::Text {
+                    text: "测".to_string(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(sent, 3);
+
+        let mut client = InputClient::new(MemorySink::default());
+        client.apply(InputEvent::enter(1)).unwrap();
+        let mut seq_offset = 1u64;
+        while let Ok(frame) = rx.try_recv() {
+            let mut ev = InputEvent::from_frame(&frame).unwrap();
+            seq_offset += 1;
+            ev.seq = seq_offset;
+            client.apply(ev).unwrap();
+        }
+        let sink = client.sink();
+        assert!(sink.applied.iter().any(|k| matches!(
+            k,
+            InputKind::Key {
+                code,
+                down: true,
+                ..
+            } if *code == tetherly_core::VK_LWIN
+        )));
+        assert!(sink
+            .applied
+            .iter()
+            .any(|k| matches!(k, InputKind::Wheel { dx: 0, dy: 4 })));
+        assert_eq!(sink.unicode_chars, vec!['测' as u32]);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn ephemeral_test_cfg(name: &str) -> (NodeConfig, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-rs-test-{name}-{}-{}",
+            std::process::id(),
+            tetherly_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = NodeConfig {
+            name: name.into(),
+            data_dir: dir.clone(),
+            control_port: 0,
+            file_port: 0,
+            input_port: 0,
+            screen_port: 0,
+            ui_port: 0,
+            advertise: false,
+            memory_clip: true,
+            memory_notifier: true,
+            loopback_only: true,
+            reconnect: false,
+            ..NodeConfig::default()
+        };
+        (cfg, dir)
+    }
+
+    #[tokio::test]
+    async fn client_pump_syncs_target_monitor_rect_and_unicode_stats() {
+        let (host_cfg, d_host) = ephemeral_test_cfg("cp-rect-host");
+        let host = Node::start(host_cfg).unwrap();
+        let host_run = host.clone_handle();
+        tokio::spawn(async move {
+            let _ = host_run.run().await;
+        });
+
+        let (ctrl_cfg, d_ctrl) = ephemeral_test_cfg("cp-rect-ctrl");
+        let ctrl = Node::start(ctrl_cfg).unwrap();
+        let ctrl_run = ctrl.clone_handle();
+        tokio::spawn(async move {
+            let _ = ctrl_run.run().await;
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while (host.control_port() == 0 || host.input_port() == 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let pin = [8, 8, 8, 8, 8, 8, 8, 8];
+        host.set_pin(pin);
+        ctrl.set_pin(pin);
+        ctrl.dial(host.control_addr()).await.unwrap();
+        let host_id = host.identity().device_id().clone();
+        let ctrl_id = ctrl.identity().device_id().clone();
+
+        let cap_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < cap_deadline {
+            if ctrl
+                .shared
+                .live
+                .lock()
+                .unwrap()
+                .get(&host_id)
+                .and_then(|l| l.input_port)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_received().unwrap();
+        sm.accepted().unwrap();
+        *host.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_cp_rect".into(),
+                peer_id: ctrl_id.to_string(),
+                role: CoreRole::SessionTarget,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: false,
+        });
+        *host.shared.screen_active_display_rect.lock().unwrap() = Some((1920, 0, 1920, 1080));
+
+        ctrl.open_remote_session_input(&host_id).await.unwrap();
+        ctrl.send_remote_session_enter().unwrap();
+        ctrl.send_remote_session_input_items(&[
+            tetherly_api::RemoteInputItem::Move { x: 2500, y: 5000 },
+            tetherly_api::RemoteInputItem::Text {
+                text: "中😀".to_string(),
+            },
+        ])
+        .unwrap();
+
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let snap = host.input_sink_snapshot();
+            if snap.unicode_chars == vec!['中' as u32, '😀' as u32]
+                && snap.target_monitor_rect == Some((1920, 0, 1920, 1080))
+            {
+                break;
+            }
+            if tokio::time::Instant::now() > dl {
+                panic!("host did not receive rect/unicode: {snap:?}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(
+            host.shared
+                .input_rx_keys
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2
+        );
+
+        // Clearing SessionTarget (roaming mode) resets target_monitor_rect to None on next Move.
+        *host.shared.remote_session.lock().unwrap() = None;
+        ctrl.send_remote_session_input_items(&[tetherly_api::RemoteInputItem::Move {
+            x: 3000,
+            y: 3000,
+        }])
+        .unwrap();
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while host.input_sink_snapshot().target_monitor_rect.is_some()
+            && tokio::time::Instant::now() < dl2
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(host.input_sink_snapshot().target_monitor_rect, None);
+
+        host.shutdown();
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(d_host);
+        let _ = std::fs::remove_dir_all(d_ctrl);
     }
 }

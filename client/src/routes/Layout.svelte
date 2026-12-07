@@ -190,20 +190,38 @@
     }),
   );
 
-  // Fit 2D spatial stage cleanly inside a 560x260 canvas.
-  const STAGE_W = 560;
-  const STAGE_H = 260;
+  // Fit 2D spatial stage cleanly inside a responsive full-width canvas.
+  const STAGE_H = 300;
+  let stageEl = $state<HTMLDivElement | null>(null);
+  let stageWidth = $state(0);
+  const stageW = $derived(Math.max(560, stageWidth || 760));
+
+  $effect(() => {
+    const el = stageEl;
+    if (!el) return;
+    const syncWidth = () => {
+      if (el.clientWidth > 0) stageWidth = el.clientWidth;
+    };
+    syncWidth();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncWidth) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", syncWidth);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncWidth);
+    };
+  });
   const stageScale = $derived.by(() => {
     const bw = Math.max(1, spatial.bounds.width);
     const bh = Math.max(1, spatial.bounds.height);
-    return Math.min((STAGE_W - 28) / bw, (STAGE_H - 28) / bh) * (zoomPct / 100);
+    return Math.min((stageW - 28) / bw, (STAGE_H - 28) / bh) * (zoomPct / 100);
   });
 
   function stageRect(n: SpatialNode) {
     const s = stageScale;
     const contentW = spatial.bounds.width * s;
     const contentH = spatial.bounds.height * s;
-    const ox = Math.round((STAGE_W - contentW) / 2);
+    const ox = Math.round((stageW - contentW) / 2);
     const oy = Math.round((STAGE_H - contentH) / 2);
     return {
       left: Math.round(ox + (n.x - spatial.bounds.minX) * s),
@@ -303,7 +321,8 @@
 
   function peerName(id: string | null): string {
     if (!id) return "";
-    return devices.byId.get(id)?.name ?? id;
+    const dev = devices.byId.get(id);
+    return dev ? dev.alias || dev.name : id;
   }
   const linkedEdges = $derived(EDGES.filter((e) => peerOf.get(e)));
   const box = $derived.by(() => {
@@ -315,7 +334,7 @@
 
   const away = $derived(cursorAway(input?.input ?? null));
   const seatPeerId = $derived(input?.input?.peer ?? null);
-  const seatPeerLabel = $derived(activePeerName(input?.input ?? null, devices.byId));
+  const seatPeerLabel = $derived(seatPeerId ? peerName(seatPeerId) : activePeerName(input?.input ?? null, devices.byId));
 
   let busy = $state(false);
   let picking: EdgeName | null = $state(null);
@@ -323,6 +342,28 @@
   let dragOver: EdgeName | null = $state(null);
   let offsetDraft = $state(0);
   let peerEdgeDraft = $state<EdgeName>("left");
+
+  $effect(() => {
+    if (!picking || typeof document === "undefined") return;
+    const activeEdge = picking;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        picking = null;
+      }
+    };
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest?.(`[data-edge="${activeEdge}"]`)) {
+        picking = null;
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("click", onClick);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("click", onClick);
+    };
+  });
 
   $effect(() => {
     const meta = neighborMeta.get(selectedEdge);
@@ -378,7 +419,13 @@
   }
   const cfg = (patch: Parameters<Api["patchTopologyConfig"]>[0]) => run(() => api.patchTopologyConfig(patch));
   const pol = (patch: Parameters<Api["patchTopologyPolicy"]>[0]) => run(() => api.patchTopologyPolicy(patch));
-  const ipol = (patch: Parameters<Api["patchInputPolicy"]>[0]) => run(() => api.patchInputPolicy(patch));
+  const ipol = (patch: Parameters<Api["patchInputPolicy"]>[0]) =>
+    run(() =>
+      api.patchInputPolicy(patch).then((ip) => {
+        if (ip && typeof ip.allow_keyboard === "boolean") inputPol = ip;
+        return ip;
+      }),
+    );
   const cfgTyped = $derived(data?.config as CrossingConfig | undefined);
 </script>
 
@@ -417,8 +464,9 @@
   </div>
   <div class="list pad">
     <div
-      class="relative mx-auto overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card-2)] select-none touch-none"
-      style="width: 100%; max-width: {STAGE_W}px; height: {STAGE_H}px"
+      bind:this={stageEl}
+      class="relative w-full max-w-full min-h-[300px] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card-2)] select-none touch-none"
+      style="height: {STAGE_H}px"
       role="region"
       aria-label="2D 空间拓扑画布"
       data-testid="spatial-canvas"
@@ -533,7 +581,7 @@
                   {:else}
                     {#each trusted as d (d.id)}
                       <button type="button" role="menuitem" class="menu-item" onclick={() => link(edge, d.id)}>
-                        <span class="dot" data-state={d.online ? "online" : ""}></span>{d.name}
+                        <span class="dot" data-state={d.online ? "online" : ""}></span>{d.alias || d.name}
                       </button>
                     {/each}
                   {/if}
@@ -602,7 +650,7 @@
           {#each trusted as d (d.id)}
             <div class="row hov cursor-grab active:cursor-grabbing" draggable="true" ondragstart={(e) => onDragStart(e, d.id)} data-device-chip={d.id} role="listitem">
               <span class="dot" data-state={d.online ? "online" : ""}></span>
-              <span class="name truncate">{d.name}</span>
+              <span class="name truncate">{d.alias || d.name}</span>
               <span class="val">{EDGES.filter((e) => peerOf.get(e) === d.id).map((e) => edgeLabel[e]).join("") || ""}</span>
             </div>
           {/each}
@@ -697,6 +745,24 @@
           <div class="row">
             <div class="main"><div class="name">滚轮速度倍率</div><div class="sub mono">{inputPol.wheel_speed.toFixed(2)}x</div></div>
             <input type="range" class="w-32" min="0.25" max="3" step="0.25" value={inputPol.wheel_speed} aria-busy={busy} onchange={(e) => ipol({ wheel_speed: num(e) })} aria-label="滚轮速度倍率" />
+          </div>
+          <div class="row">
+            <div class="main"><div class="name">快捷键紧急收回</div><div class="sub">允许通过 Ctrl+Alt+Esc 立即将键鼠焦点收归本机。</div></div>
+            <Switch checked={inputPol.hotkey_release_enabled} aria-busy={busy} label="快捷键紧急收回" onchange={(v) => ipol({ hotkey_release_enabled: v })} />
+          </div>
+          <div class="row">
+            <div class="main"><div class="name">按键映射策略</div><div class="sub">跨系统漫游时修饰键（Command / Ctrl）的转换方式。</div></div>
+            <select
+              class="field"
+              aria-label="按键映射策略"
+              value={inputPol.keymap || "identity"}
+              onchange={(e) => ipol({ keymap: e.currentTarget.value })}
+            >
+              <option value="auto">默认自动</option>
+              <option value="identity">原样</option>
+              <option value="mac_to_windows">Mac→Win</option>
+              <option value="windows_to_mac">Win→Mac</option>
+            </select>
           </div>
         </div>
       {/if}
