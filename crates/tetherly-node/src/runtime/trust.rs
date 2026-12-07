@@ -432,6 +432,11 @@ impl Node {
             .as_ref()
             .is_some_and(|s| s.peer_id == id_str);
         if held_input {
+            let was_remote =
+                self.shared.input_engine.lock().expect("engine").seat() == CursorSeat::Remote;
+            if was_remote {
+                self.rescue_seat_to_local(false);
+            }
             let _ = self.release_input_tunnel_local("peer untrusted or disconnected");
             let mut seat = self.shared.input_seat.lock().expect("seat");
             if *seat == Some(CursorSeat::Remote) {
@@ -751,6 +756,11 @@ impl Node {
             .as_ref()
             .is_some_and(|s| s.peer_id == target_id.as_str());
         if held_input {
+            let was_remote =
+                self.shared.input_engine.lock().expect("engine").seat() == CursorSeat::Remote;
+            if was_remote {
+                self.rescue_seat_to_local(false);
+            }
             let _ = self.release_input_tunnel_local("peer untrusted or disconnected");
             if *self.shared.input_seat.lock().expect("seat") == Some(CursorSeat::Remote) {
                 *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);

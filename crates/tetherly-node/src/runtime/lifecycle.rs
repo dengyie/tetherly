@@ -1728,8 +1728,13 @@ impl Node {
         old
     }
 
-    /// Clear `input_seat` (and matching `input_peer`) only when `peer` owns
-    /// the active roaming seat, never clobbering an unrelated peer's seat.
+    /// Clear `input_seat` only when `peer` owns the active roaming seat,
+    /// never clobbering an unrelated peer's seat.
+    ///
+    /// Leaves `input_peer` intact so the input channel pump
+    /// (`server_pump.rs`) still passes its `still_current` ownership guard,
+    /// runs the 2.5s reconnect grace window / rescues `input_engine` back to
+    /// `Local`, and clears `input_peer` itself.
     pub(super) fn clear_input_seat_if_owned_by(&self, peer: &DeviceId) {
         let owns_seat = {
             let ip = self.shared.input_peer.lock().expect("input_peer");
@@ -1744,10 +1749,6 @@ impl Node {
                     .is_some_and(|s| s.peer_id == peer.as_str())
         };
         if owns_seat {
-            let mut ip = self.shared.input_peer.lock().expect("input_peer");
-            if ip.as_ref() == Some(peer) {
-                *ip = None;
-            }
             *self.shared.input_seat.lock().expect("seat") = None;
         }
     }
@@ -3574,10 +3575,14 @@ mod tests {
             Some(peer_b.clone())
         );
 
-        // Active peer B going down clears its own roaming seat and input_peer.
+        // Active peer B going down clears its own roaming seat while
+        // preserving `input_peer` so `server_pump` can run grace/rescue teardown.
         node.clear_input_seat_if_owned_by(&peer_b);
         assert_eq!(*node.shared.input_seat.lock().unwrap(), None);
-        assert_eq!(*node.shared.input_peer.lock().unwrap(), None);
+        assert_eq!(
+            *node.shared.input_peer.lock().unwrap(),
+            Some(peer_b.clone())
+        );
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);

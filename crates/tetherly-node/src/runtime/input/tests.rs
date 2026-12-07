@@ -4792,4 +4792,39 @@ mod multi_peer_coexistence_tests {
         let _ = std::fs::remove_dir_all(d_host);
         let _ = std::fs::remove_dir_all(d_ctrl);
     }
+
+    #[test]
+    fn forget_rescues_remote_input_engine_seat_only_for_owning_peer() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("forget-rescue");
+        let owner = DeviceId::from_id_pk(&[31u8; 32]);
+        let unrelated = DeviceId::from_id_pk(&[32u8; 32]);
+
+        {
+            let mut engine = node.shared.input_engine.lock().unwrap();
+            engine.set_edge(tetherly_core::ScreenEdge::Right);
+            let crossed = engine.local_move_delta(1919, 500, 4, 0);
+            assert_eq!(crossed, Some(tetherly_core::ScreenEdge::Right));
+            engine.drain();
+        }
+        *node.shared.input_peer.lock().unwrap() = Some(owner.clone());
+        *node.shared.input_seat.lock().unwrap() = Some(CursorSeat::Remote);
+        assert_eq!(node.input_engine_seat(), CursorSeat::Remote);
+
+        // Forgetting an unrelated peer must not disturb `owner`'s live Remote seat.
+        node.forget(&unrelated);
+        assert_eq!(node.input_engine_seat(), CursorSeat::Remote);
+        assert_eq!(*node.shared.input_peer.lock().unwrap(), Some(owner.clone()));
+
+        // Forgetting the peer that owns `input_peer` must rescue `input_engine` back to Local.
+        node.forget(&owner);
+        assert_eq!(node.input_engine_seat(), CursorSeat::Local);
+        assert_eq!(
+            *node.shared.input_seat.lock().unwrap(),
+            Some(CursorSeat::Local)
+        );
+        assert_eq!(*node.shared.input_peer.lock().unwrap(), None);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
