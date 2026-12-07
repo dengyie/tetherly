@@ -86,11 +86,14 @@ fn appkit_to_ns_rect(r: AppKitRect) -> NSRect {
 }
 
 fn all_appkit_screens(mtm: MainThreadMarker) -> Vec<AppKitScreen> {
-    NSScreen::screens(mtm)
-        .iter()
-        .map(|s| AppKitScreen {
-            frame: ns_rect_to_appkit(s.frame()),
-            visible_frame: ns_rect_to_appkit(s.visibleFrame()),
+    let screens = NSScreen::screens(mtm);
+    (0..screens.count())
+        .map(|i| {
+            let s = screens.objectAtIndex(i);
+            AppKitScreen {
+                frame: ns_rect_to_appkit(s.frame()),
+                visible_frame: ns_rect_to_appkit(s.visibleFrame()),
+            }
         })
         .collect()
 }

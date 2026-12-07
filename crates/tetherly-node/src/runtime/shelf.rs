@@ -106,8 +106,12 @@ fn strip_win_verbatim(s: &str) -> &str {
 
 #[cfg(any(windows, test))]
 fn win_path_starts_with(path: &Path, root: &Path) -> bool {
-    let p_str = strip_win_verbatim(&path.to_string_lossy()).to_ascii_lowercase();
-    let r_str = strip_win_verbatim(&root.to_string_lossy()).to_ascii_lowercase();
+    let p_str = strip_win_verbatim(&path.to_string_lossy())
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let r_str = strip_win_verbatim(&root.to_string_lossy())
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     let p_norm = Path::new(&p_str);
     let r_norm = Path::new(&r_str);
     p_norm.starts_with(r_norm)
@@ -785,14 +789,33 @@ mod tests {
         let item = st.add(&non_canon, 42).unwrap();
         assert_eq!(item.path, std::fs::canonicalize(&f).unwrap());
 
-        assert!(path_denied(
-            Path::new(r"C:\$Recycle.Bin\secret.txt"),
-            Some(&dir.join("data"))
-        ));
-        assert!(path_denied(
-            Path::new(r"C:\System Volume Information\x"),
-            Some(&dir.join("data"))
-        ));
+        #[cfg(windows)]
+        {
+            assert!(path_denied(
+                Path::new(r"C:\$Recycle.Bin\secret.txt"),
+                Some(&dir.join("data"))
+            ));
+            assert!(path_denied(
+                Path::new(r"C:\System Volume Information\x"),
+                Some(&dir.join("data"))
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(path_denied(
+                Path::new("/mnt/$Recycle.Bin/secret.txt"),
+                Some(&dir.join("data"))
+            ));
+            assert!(path_denied(
+                Path::new("/mnt/System Volume Information/x"),
+                Some(&dir.join("data"))
+            ));
+            let etc_canon = std::fs::canonicalize("/etc").unwrap_or_else(|_| PathBuf::from("/etc"));
+            assert!(path_denied(
+                &etc_canon.join("passwd"),
+                Some(&dir.join("data"))
+            ));
+        }
         assert!(win_users_profile_denied(
             Path::new(r"\\?\C:\Users\other\secret.txt"),
             Path::new(r"C:\Users"),
