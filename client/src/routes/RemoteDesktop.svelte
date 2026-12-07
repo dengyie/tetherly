@@ -170,7 +170,7 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import type { Device, RemoteInputItem, RemoteSessionStatus } from "../lib/api/gen/api";
+  import type { Device, RemoteSessionStatus } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import {
     computeContainRect,

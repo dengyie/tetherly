@@ -713,6 +713,13 @@ mod tests {
     }
 
     fn temp_test_node(tag: &str) -> (Node, std::path::PathBuf) {
+        temp_test_node_with_source(tag, None)
+    }
+
+    fn temp_test_node_with_source(
+        tag: &str,
+        screen_source: Option<Arc<dyn tetherly_core::ScreenSource>>,
+    ) -> (Node, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "tetherly-uihttp-test-{tag}-{}-{}",
             std::process::id(),
@@ -739,7 +746,7 @@ mod tests {
             overlay: OverlayConfig::default(),
             ancs: None,
             ancs_peripheral: "test".into(),
-            screen_source: None,
+            screen_source,
             screen_codec: None,
             screen_codec_h264: false,
             screen_bitrate_kbps: 4000,
@@ -2303,7 +2310,14 @@ mod tests {
 
     #[tokio::test]
     async fn failed_screen_export_leaves_no_empty_file_and_logs_accepts_tail_and_lines() {
-        let (node, dir) = temp_test_node("export_cleanup_logs");
+        struct NoFrameScreenSource;
+        impl tetherly_core::ScreenSource for NoFrameScreenSource {
+            fn grab(&self) -> Result<Option<tetherly_core::ScreenFrame>, tetherly_core::CoreError> {
+                Ok(None)
+            }
+        }
+        let (node, dir) =
+            temp_test_node_with_source("export_cleanup_logs", Some(Arc::new(NoFrameScreenSource)));
         let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
         let token = crate::apitoken::read(&dir).expect("api.token");
         let auth = format!("Authorization: Bearer {token}");

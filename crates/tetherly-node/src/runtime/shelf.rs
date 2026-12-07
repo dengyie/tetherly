@@ -212,19 +212,23 @@ fn path_denied(canon: &Path, data_dir: Option<&Path>) -> bool {
             canon.starts_with(root)
         }
     });
-    if root_hit {
-        return true;
-    }
     #[cfg(windows)]
-    if crate::cred::process_runs_as_local_system() {
-        if let Some(users_root) = windows_users_root() {
-            let active = active_console_user_profile();
-            if win_users_profile_denied(canon, &users_root, active.as_deref()) {
-                return true;
+    {
+        if root_hit {
+            return true;
+        }
+        if crate::cred::process_runs_as_local_system() {
+            if let Some(users_root) = windows_users_root() {
+                let active = active_console_user_profile();
+                return win_users_profile_denied(canon, &users_root, active.as_deref());
             }
         }
+        false
     }
-    false
+    #[cfg(not(windows))]
+    {
+        root_hit
+    }
 }
 
 fn check_no_symlinks_or_reparse_points(path: &Path) -> Result<(), String> {
