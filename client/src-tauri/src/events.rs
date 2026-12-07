@@ -141,15 +141,35 @@ const BACKOFF_MS: [u64; 4] = [1000, 2000, 5000, 10000];
 const SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
-fn emit_to_visible<S: Serialize + Clone>(app: &AppHandle, channel: &str, payload: &S) {
+/// Whether an SSE frame of `event_type` should be forwarded to window `label`.
+/// Keeps hidden `"tray-panel"` subscribed ONLY to tray-relevant state frames so
+/// noisy diagnostics/activity/layout events never wake its WebView while hidden.
+pub fn should_forward_event_to_window(label: &str, visible: bool, event_type: &str) -> bool {
+    if label == "drag-badge" {
+        return false;
+    }
+    if label == crate::trayui::TRAY_PANEL_LABEL {
+        if visible {
+            return true;
+        }
+        return matches!(
+            event_type,
+            "snapshot"
+                | "device.updated"
+                | "device.removed"
+                | "input.changed"
+                | "transfers.changed"
+                | "settings.changed"
+        );
+    }
+    visible
+}
+
+fn emit_to_visible(app: &AppHandle, channel: &str, ev: &WireEvent) {
     for label in app.webview_windows().keys() {
-        // Keep the lightweight `"tray-panel"` subscribed to SSE even while
-        // hidden so opening it does not trigger a 7-request HTTP hydration stampede.
-        if label != "drag-badge"
-            && (label == crate::trayui::TRAY_PANEL_LABEL
-                || crate::trayui::is_window_visible_cached(label))
-        {
-            let _ = app.emit_to(label, channel, payload.clone());
+        let visible = crate::trayui::is_window_visible_cached(label);
+        if should_forward_event_to_window(label, visible, &ev.ty) {
+            let _ = app.emit_to(label, channel, ev.clone());
         }
     }
 }
@@ -530,6 +550,48 @@ mod tests {
         ];
         let ev = parse_frame(&lines).unwrap();
         assert_eq!(ev.data, serde_json::json!(1));
+    }
+
+    #[test]
+    fn hidden_tray_panel_whitelists_only_tray_events() {
+        let panel = crate::trayui::TRAY_PANEL_LABEL;
+        for allowed in [
+            "snapshot",
+            "device.updated",
+            "device.removed",
+            "input.changed",
+            "transfers.changed",
+            "settings.changed",
+        ] {
+            assert!(
+                should_forward_event_to_window(panel, false, allowed),
+                "hidden tray-panel must receive {allowed}"
+            );
+        }
+        for filtered in [
+            "diagnostic",
+            "activity.changed",
+            "inbox.changed",
+            "layout.changed",
+            "pairing.changed",
+            "system.changed",
+        ] {
+            assert!(
+                !should_forward_event_to_window(panel, false, filtered),
+                "hidden tray-panel must filter {filtered}"
+            );
+            assert!(
+                should_forward_event_to_window(panel, true, filtered),
+                "visible tray-panel receives {filtered}"
+            );
+        }
+        assert!(!should_forward_event_to_window(
+            "drag-badge",
+            true,
+            "snapshot"
+        ));
+        assert!(!should_forward_event_to_window("main", false, "snapshot"));
+        assert!(should_forward_event_to_window("main", true, "diagnostic"));
     }
 
     #[test]

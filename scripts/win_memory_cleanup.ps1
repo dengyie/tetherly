@@ -16,9 +16,9 @@
 #      fault back on next use.
 #
 # Never touched: protected production processes (SRBMiner-MULTI, verge-mihomo,
-# komari-agent) and their descendants, tetherly itself, system-critical
-# processes, and this script's own ancestor chain. Inbound sshd sessions are
-# never killed (port-forward sessions legitimately have no children).
+# komari-agent, easytier-core, sshd) and their descendants, tetherly itself,
+# system-critical processes, and this script's own ancestor chain. Inbound sshd
+# sessions are never killed (port-forward sessions legitimately have no children).
 #
 # Usage: powershell -NoProfile -File win_memory_cleanup.ps1 [-DryRun] [-MinAgeHours 6]
 
@@ -33,10 +33,10 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$protectedNames = @('SRBMiner-MULTI', 'verge-mihomo', 'komari-agent')
+$protectedNames = @('SRBMiner-MULTI', 'verge-mihomo', 'komari-agent', 'easytier-core', 'sshd')
 $noTrimNames = @('System', 'Idle', 'Registry', 'Memory Compression', 'smss', 'csrss',
     'wininit', 'winlogon', 'services', 'lsass', 'dwm', 'audiodg', 'explorer',
-    'tetherly', 'tetherly-cli') + $protectedNames
+    'tetherly', 'tetherly-cli', 'tetherly-shell') + $protectedNames
 
 Add-Type -Namespace TetherlyMem -Name Native -MemberDefinition @'
 [DllImport("psapi.dll", SetLastError = true)]

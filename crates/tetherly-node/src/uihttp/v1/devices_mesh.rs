@@ -594,7 +594,7 @@ pub(super) async fn log_tail(query: Option<&str>) -> Handled {
     let params = query
         .map(crate::uihttp::parse_query_map)
         .unwrap_or_default();
-    let lines = match params.get("tail") {
+    let lines = match params.get("tail").or_else(|| params.get("lines")) {
         None => 200,
         Some(v) => v
             .parse::<usize>()

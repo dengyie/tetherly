@@ -298,6 +298,19 @@ describe("tray panel compact route", () => {
     const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
     const apiCalls: Array<{ method: string; path: string; body: unknown }> = [];
     const snap = snapshot([device("d1", "DESKTOP")]);
+    const validLayout = { display: { width: 1920, height: 1080 }, edges: [], config: {}, policy: {} };
+    const validSettings = {
+      general: { name: "mac", advertise: true, reconnect: true, loopback_only: true, overlay_enabled: true, tray_owner: "daemon" },
+      transfer: { auto_accept: false },
+    };
+    const validTransfers = {
+      active_count: 0,
+      terminal_count: 0,
+      transfers: [],
+      stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 },
+    };
+    const validInbox = { count: 0, files: [] };
+    const validActivity = { candidates: [], replies: [], messages: [], handoffs: [] };
     const bridge: TauriBridge = {
       core: {
         invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
@@ -310,6 +323,11 @@ describe("tray panel compact route", () => {
             if (path === "/api/v1/devices") return { status: 200, body: snap.devices } as T;
             if (path === "/api/v1/pairing") return { status: 200, body: snap.pairing } as T;
             if (path === "/api/v1/input") return { status: 200, body: snap.input } as T;
+            if (path === "/api/v1/layout") return { status: 200, body: validLayout } as T;
+            if (path === "/api/v1/settings") return { status: 200, body: validSettings } as T;
+            if (path === "/api/v1/transfers") return { status: 200, body: validTransfers } as T;
+            if (path === "/api/v1/inbox") return { status: 200, body: validInbox } as T;
+            if (path === "/api/v1/activity") return { status: 200, body: validActivity } as T;
             if (path === "/api/v1/remote/session") return { status: 200, body: { active: false } } as T;
             if (path === "/api/v1/remote/session/start") {
               return { status: 200, body: { active: true, peer_id: "d1", preset: "smooth", rx_bytes: 0 } } as T;
@@ -349,6 +367,14 @@ describe("tray panel compact route", () => {
     emit("tetherly://window-visibility", { visible: true });
     await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/system")).toHaveLength(2));
 
+    // When main window becomes hidden, lastSyncMs resets so next wake re-hydrates even if live.
+    emit("tetherly://link", "live");
+    await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/system")).toHaveLength(2));
+    emit("tetherly://window-visibility", { visible: false });
+    await new Promise((r) => setTimeout(r, 260));
+    emit("tetherly://window-visibility", { visible: true });
+    await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/system")).toHaveLength(3));
+
     emit("tetherly://navigate", { route: "remote", peer: "d1" });
     await waitFor(() => expect(screen.getByRole("heading", { name: "远程桌面" })).toBeTruthy());
     await waitFor(() =>
@@ -358,6 +384,121 @@ describe("tray panel compact route", () => {
         body: { peer: "d1", preset: "smooth", embedded_viewer: true },
       }),
     );
+  });
+
+  it("tray panel uses fast wake on tray-shown when live with sections loaded, and re-hydrates on failed section or disconnect", async () => {
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    const apiCalls: Array<{ method: string; path: string }> = [];
+    const snap = snapshot([device("d1", "DESKTOP")]);
+    let failTransfers = true;
+    const validSettings = {
+      general: { name: "mac", advertise: true, reconnect: true, loopback_only: true, overlay_enabled: true, tray_owner: "daemon" },
+      transfer: { auto_accept: false },
+    };
+    const validTransfers = {
+      active_count: 0,
+      terminal_count: 0,
+      transfers: [],
+      stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 },
+    };
+    const bridge: TauriBridge = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "link_state") return "live" as T;
+          if (cmd === "api") {
+            const method = String(args?.method ?? "GET");
+            const path = String(args?.path ?? "");
+            apiCalls.push({ method, path });
+            if (path === "/api/v1/system") return { status: 200, body: snap.system } as T;
+            if (path === "/api/v1/devices") return { status: 200, body: snap.devices } as T;
+            if (path === "/api/v1/pairing") return { status: 200, body: snap.pairing } as T;
+            if (path === "/api/v1/input") return { status: 200, body: snap.input } as T;
+            if (path === "/api/v1/settings") return { status: 200, body: validSettings } as T;
+            if (path === "/api/v1/transfers") {
+              return (failTransfers ? { status: 500, body: {} } : { status: 200, body: validTransfers }) as T;
+            }
+            return { status: 200, body: {} } as T;
+          }
+          return {} as T;
+        },
+      },
+      event: {
+        listen(event, handler) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    const emit = (channel: string, payload: unknown) => {
+      for (const h of listeners.get(channel) ?? []) h({ payload });
+    };
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = bridge;
+    location.hash = "#tray";
+
+    render(App);
+    await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/transfers")).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Because transfers hydration failed on mount, tray-shown must re-hydrate even while live.
+    failTransfers = false;
+    emit("tetherly://tray-shown", null);
+    await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/transfers")).toHaveLength(2));
+    await new Promise((r) => setTimeout(r, 270));
+
+    // Now all required sections are loaded and SSE stayed live -> fast wake skips REST GETs.
+    const countBeforeFastWake = apiCalls.length;
+    emit("tetherly://tray-shown", null);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(apiCalls.length).toBe(countBeforeFastWake);
+
+    // If SSE went offline and returned to live without a snapshot, tray-shown re-hydrates.
+    emit("tetherly://link", "offline");
+    emit("tetherly://link", "live");
+    await new Promise((r) => setTimeout(r, 270));
+    emit("tetherly://tray-shown", null);
+    await waitFor(() => expect(apiCalls.filter((c) => c.path === "/api/v1/system")).toHaveLength(3));
+  });
+
+  it("Tray measureTraySize works when document.hidden is true and tray-shown triggers resize", async () => {
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    const bridge: TauriBridge = {
+      core: {
+        invoke: async <T,>() => "live" as T,
+      },
+      event: {
+        listen(event, handler) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    const posted: string[] = [];
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = bridge;
+    (globalThis as { tetherlyTray?: unknown }).tetherlyTray = {
+      postMessage: (m: string) => posted.push(m),
+    };
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    const offsetSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(120);
+    const rafSpy = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+      return setTimeout(() => cb(0), 0) as unknown as number;
+    });
+    try {
+      const t = mountTray();
+      t.setLinkState("live");
+      t.emit({ id: 1, type: "snapshot", data: snapshot([]) });
+      for (const h of listeners.get("tetherly://tray-shown") ?? []) h({ payload: null });
+      await waitFor(() =>
+        expect(posted.map((m) => JSON.parse(m))).toContainEqual({ action: "resize", height: 360 }),
+      );
+    } finally {
+      hiddenSpy.mockRestore();
+      offsetSpy.mockRestore();
+      rafSpy.mockRestore();
+    }
   });
 
   it("shouldWakeHydrate skips when SSE is live and fresh, and hydrates when disconnected or stale", () => {

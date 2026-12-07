@@ -35,6 +35,8 @@ impl Node {
             // roaming tunnel request must not stack a second controller. Embedded
             // viewer sessions are decoupled and allow inbound roaming freely.
             Some("remote desktop session active".to_string())
+        } else if self.embedded_remote_session_peer().as_deref() == Some(peer_str.as_str()) {
+            Some("embedded remote desktop session active with peer".to_string())
         } else {
             None
         };

@@ -199,10 +199,32 @@ impl ScreenSource for MacSource {
 /// windows must live on a main thread running NSApplication — impossible
 /// inside the daemon's tokio frame pump — so `present` spawns
 /// `tetherly-viewer` (installed next to this binary) and pipes decoded BGRA
-/// frames to its stdin. Wire format per frame, big-endian:
-/// `u32 w | u32 h | u32 body_len | BGRA`.
+/// frames to its stdin via a bounded latest-frame queue + background writer
+/// thread so a blocked/slow pipe never stalls Tokio workers. Wire format per
+/// frame, big-endian: `u32 w | u32 h | u32 body_len | BGRA`.
+const VIEWER_QUEUE_CAP: usize = 2;
+
+#[derive(Default)]
+struct ViewerQueue {
+    frames: std::collections::VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+impl ViewerQueue {
+    fn push_dropping_stale(&mut self, msg: Vec<u8>) {
+        if self.closed {
+            return;
+        }
+        while self.frames.len() >= VIEWER_QUEUE_CAP {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(msg);
+    }
+}
+
 struct ViewerChild {
-    child: std::process::Child,
+    shared: std::sync::Arc<(std::sync::Mutex<ViewerQueue>, std::sync::Condvar)>,
+    dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 static VIEWER: std::sync::Mutex<Option<ViewerChild>> = std::sync::Mutex::new(None);
@@ -214,10 +236,63 @@ fn viewer_exe() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("tetherly-viewer"))
 }
 
+fn spawn_viewer_writer(
+    mut child: std::process::Child,
+    shared: std::sync::Arc<(std::sync::Mutex<ViewerQueue>, std::sync::Condvar)>,
+    dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
+    std::thread::Builder::new()
+        .name("tetherly-viewer-writer".into())
+        .spawn(move || {
+            let mut stdin = child.stdin.take();
+            if stdin.is_none() {
+                dead.store(true, Ordering::Release);
+            } else {
+                let (lock, cvar) = &*shared;
+                loop {
+                    let msg = {
+                        let mut q = lock.lock().expect("viewer queue");
+                        while q.frames.is_empty() && !q.closed {
+                            q = cvar.wait(q).expect("viewer queue");
+                        }
+                        if q.closed {
+                            break;
+                        }
+                        q.frames.pop_front()
+                    };
+                    if let Some(bytes) = msg {
+                        if let Some(ref mut pipe) = stdin {
+                            if pipe.write_all(&bytes).is_err() {
+                                dead.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // Drop stdin so `tetherly-viewer` observes EOF and tears down cleanly.
+            drop(stdin);
+            for _ in 0..25 {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .ok();
+}
+
 /// Present a decoded frame in the viewer window. Refuses honestly (the old
 /// behaviour) whenever the viewer cannot be spawned or written to: a
 /// headless session must never fake success.
 pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
+    use std::sync::atomic::Ordering;
+
     if frame.format != PixelFormat::Bgra8 {
         return Err(CoreError::ScreenRefused(format!(
             "viewer presents tightly packed BGRA8 only, got {:?}",
@@ -229,7 +304,27 @@ pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
             "viewer frame body does not match its rect".into(),
         ));
     }
+    let mut msg = Vec::with_capacity(12 + frame.bytes.len());
+    msg.extend_from_slice(&(frame.rect.w as u32).to_be_bytes());
+    msg.extend_from_slice(&(frame.rect.h as u32).to_be_bytes());
+    msg.extend_from_slice(&(frame.bytes.len() as u32).to_be_bytes());
+    msg.extend_from_slice(&frame.bytes);
+
     let mut guard = VIEWER.lock().expect("viewer");
+    if let Some(existing) = guard.as_ref() {
+        if existing.dead.load(Ordering::Acquire) {
+            if let Some(old) = guard.take() {
+                let (lock, cvar) = &*old.shared;
+                let mut q = lock.lock().expect("viewer queue");
+                q.closed = true;
+                q.frames.clear();
+                cvar.notify_all();
+            }
+            return Err(CoreError::ScreenRefused(
+                "tetherly-viewer went away; it will restart on the next frame".into(),
+            ));
+        }
+    }
     if guard.is_none() {
         let child = std::process::Command::new(viewer_exe())
             .arg("--title")
@@ -243,61 +338,42 @@ pub fn present(frame: &ScreenFrame) -> Result<(), CoreError> {
                     "spawning tetherly-viewer failed ({e}); macOS present needs the AppKit viewer subprocess"
                 ))
             })?;
-        *guard = Some(ViewerChild { child });
-    }
-    let viewer = guard.as_mut().expect("just inserted");
-    let Some(stdin) = viewer.child.stdin.as_mut() else {
-        let _ = viewer.child.kill();
-        let _ = viewer.child.wait();
-        *guard = None;
-        return Err(CoreError::ScreenRefused(
-            "viewer stdin vanished; restarting on the next frame".into(),
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(ViewerQueue::default()),
+            std::sync::Condvar::new(),
         ));
-    };
-    use std::io::Write as _;
-    let mut msg = Vec::with_capacity(12 + frame.bytes.len());
-    msg.extend_from_slice(&(frame.rect.w as u32).to_be_bytes());
-    msg.extend_from_slice(&(frame.rect.h as u32).to_be_bytes());
-    msg.extend_from_slice(&(frame.bytes.len() as u32).to_be_bytes());
-    msg.extend_from_slice(&frame.bytes);
-    if stdin.write_all(&msg).is_err() {
-        // Dead viewer (window closed): kill and reap so no `<defunct>` child remains.
-        let _ = viewer.child.kill();
-        let _ = viewer.child.wait();
-        *guard = None;
-        return Err(CoreError::ScreenRefused(
-            "tetherly-viewer went away; it will restart on the next frame".into(),
-        ));
+        let dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spawn_viewer_writer(child, shared.clone(), dead.clone());
+        *guard = Some(ViewerChild { shared, dead });
     }
+    let viewer = guard.as_ref().expect("just inserted");
+    let (lock, cvar) = &*viewer.shared;
+    {
+        let mut q = lock.lock().expect("viewer queue");
+        q.push_dropping_stale(msg);
+    }
+    cvar.notify_one();
     Ok(())
 }
 
 /// Close the AppKit viewer subprocess (`tetherly-viewer`), if running, by
-/// closing its stdin (which causes its reader loop to reach EOF and exit) and
-/// reaping/killing on a short background thread so the daemon stays non-blocking.
+/// signalling the writer thread to close stdin and reap the child without
+/// blocking the caller.
 pub fn close() {
     let viewer = {
         let mut guard = VIEWER.lock().expect("viewer");
         guard.take()
     };
-    let Some(mut viewer) = viewer else {
+    let Some(viewer) = viewer else {
         return;
     };
-    // Drop stdin so `tetherly-viewer` observes EOF and tears down cleanly.
-    drop(viewer.child.stdin.take());
-    std::thread::Builder::new()
-        .name("tetherly-viewer-close".into())
-        .spawn(move || {
-            for _ in 0..25 {
-                match viewer.child.try_wait() {
-                    Ok(Some(_)) | Err(_) => return,
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                }
-            }
-            let _ = viewer.child.kill();
-            let _ = viewer.child.wait();
-        })
-        .ok();
+    let (lock, cvar) = &*viewer.shared;
+    {
+        let mut q = lock.lock().expect("viewer queue");
+        q.closed = true;
+        q.frames.clear();
+    }
+    cvar.notify_all();
 }
 
 #[cfg(test)]
@@ -380,5 +456,16 @@ mod tests {
             }
             other => panic!("short body must refuse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn viewer_queue_drops_oldest_stale_frame_when_full() {
+        let mut q = ViewerQueue::default();
+        q.push_dropping_stale(vec![1]);
+        q.push_dropping_stale(vec![2]);
+        q.push_dropping_stale(vec![3]);
+        assert_eq!(q.frames.len(), VIEWER_QUEUE_CAP);
+        assert_eq!(q.frames.front().unwrap(), &vec![2]);
+        assert_eq!(q.frames.back().unwrap(), &vec![3]);
     }
 }

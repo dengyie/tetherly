@@ -7,7 +7,8 @@
 //! this module
 //! parses it, shows/hides the badge and moves it with the cursor.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager, Runtime};
@@ -95,6 +96,83 @@ fn query_encode(s: &str) -> String {
 
 /// Each show bumps the generation; a follow loop stops once it is stale.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static BADGE_CREATING: AtomicBool = AtomicBool::new(false);
+static COORD_STATE: Mutex<BadgeCoordState> = Mutex::new(BadgeCoordState {
+    creating: false,
+    desired: None,
+    generation: 0,
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BadgeCoordState {
+    pub creating: bool,
+    pub desired: Option<Carry>,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyAction {
+    DeferredToInflightBuild,
+    ShowOrFollow { generation: u64, label: String },
+    HideAndReclaim { generation: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostBuildAction {
+    HideAndReclaim { generation: u64 },
+    ShowAndFollow { generation: u64, label: String },
+}
+
+/// Pure state transition when a new `Carry` update arrives.
+pub fn apply_transition(
+    state: &mut BadgeCoordState,
+    carry: Carry,
+    window_exists: bool,
+) -> ApplyAction {
+    state.generation += 1;
+    let generation = state.generation;
+    state.desired = Some(carry.clone());
+    if state.creating {
+        return ApplyAction::DeferredToInflightBuild;
+    }
+    match carry {
+        Carry::Inactive => ApplyAction::HideAndReclaim { generation },
+        Carry::Active {
+            file_count,
+            first_file_name,
+        } => {
+            if !window_exists {
+                state.creating = true;
+            }
+            ApplyAction::ShowOrFollow {
+                generation,
+                label: badge_label(file_count, &first_file_name),
+            }
+        }
+    }
+}
+
+/// Pure state transition when an in-flight WebView build completes.
+pub fn post_build_transition(
+    state: &mut BadgeCoordState,
+    build_ok: bool,
+) -> Option<PostBuildAction> {
+    state.creating = false;
+    if !build_ok {
+        return None;
+    }
+    let generation = state.generation;
+    match &state.desired {
+        Some(Carry::Active {
+            file_count,
+            first_file_name,
+        }) => Some(PostBuildAction::ShowAndFollow {
+            generation,
+            label: badge_label(*file_count, first_file_name),
+        }),
+        Some(Carry::Inactive) | None => Some(PostBuildAction::HideAndReclaim { generation }),
+    }
+}
 
 fn schedule_badge_reclaim<R: Runtime>(app: AppHandle<R>, generation: u64) {
     tauri::async_runtime::spawn(async move {
@@ -117,12 +195,48 @@ fn schedule_badge_reclaim<R: Runtime>(app: AppHandle<R>, generation: u64) {
     });
 }
 
+fn set_badge_label<R: Runtime>(w: &tauri::WebviewWindow<R>, label: &str) {
+    let text = serde_json::to_string(label).unwrap_or_else(|_| "\"\"".into());
+    let _ = w.eval(format!("window.__setBadge && window.__setBadge({text})"));
+}
+
+async fn run_follow_loop<R: Runtime>(
+    app_h: AppHandle<R>,
+    w: tauri::WebviewWindow<R>,
+    generation: u64,
+) {
+    if GENERATION.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    let mut last = place(&app_h, &w, None);
+    let _ = w.show();
+    let started = std::time::Instant::now();
+    while GENERATION.load(Ordering::SeqCst) == generation {
+        if started.elapsed() >= MAX_SHOWN {
+            tracing::info!("drag badge: safety timeout -> hide");
+            let _ = w.hide();
+            schedule_badge_reclaim(app_h.clone(), generation);
+            break;
+        }
+        last = place(&app_h, &w, last);
+        tokio::time::sleep(FOLLOW_EVERY).await;
+    }
+}
+
 /// Apply one carry update without blocking the SSE reader task.
 pub fn apply<R: Runtime>(app: &AppHandle<R>, carry: Carry) {
-    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let window_exists = app.get_webview_window(LABEL).is_some();
+    let action = {
+        let mut state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let action = apply_transition(&mut state, carry, window_exists);
+        GENERATION.store(state.generation, Ordering::SeqCst);
+        BADGE_CREATING.store(state.creating, Ordering::SeqCst);
+        action
+    };
     let app_h = app.clone();
-    match carry {
-        Carry::Inactive => {
+    match action {
+        ApplyAction::DeferredToInflightBuild => {}
+        ApplyAction::HideAndReclaim { generation } => {
             tauri::async_runtime::spawn(async move {
                 let app_m = app_h.clone();
                 let _ = app_h.run_on_main_thread(move || {
@@ -136,32 +250,58 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, carry: Carry) {
                 });
             });
         }
-        Carry::Active {
-            file_count,
-            first_file_name,
-        } => {
-            tauri::async_runtime::spawn(async move {
-                let label = badge_label(file_count, &first_file_name);
-                let Some(w) = badge_window(&app_h, &label) else {
-                    return;
-                };
-                if GENERATION.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                let mut last = place(&app_h, &w, None);
-                let _ = w.show();
-                let started = std::time::Instant::now();
-                while GENERATION.load(Ordering::SeqCst) == generation {
-                    if started.elapsed() >= MAX_SHOWN {
-                        tracing::info!("drag badge: safety timeout -> hide");
-                        let _ = w.hide();
-                        schedule_badge_reclaim(app_h.clone(), generation);
-                        break;
+        ApplyAction::ShowOrFollow { generation, label } => {
+            if window_exists {
+                tauri::async_runtime::spawn(async move {
+                    if let Some(w) = app_h.get_webview_window(LABEL) {
+                        set_badge_label(&w, &label);
+                        run_follow_loop(app_h, w, generation).await;
                     }
-                    last = place(&app_h, &w, last);
-                    tokio::time::sleep(FOLLOW_EVERY).await;
-                }
-            });
+                });
+            } else {
+                tauri::async_runtime::spawn(async move {
+                    let initial_label = {
+                        let state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        match &state.desired {
+                            Some(Carry::Active {
+                                file_count,
+                                first_file_name,
+                            }) => badge_label(*file_count, first_file_name),
+                            _ => label,
+                        }
+                    };
+                    let built = build_badge_window(&app_h, &initial_label);
+                    let post = {
+                        let mut state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        let post = post_build_transition(&mut state, built.is_some());
+                        BADGE_CREATING.store(state.creating, Ordering::SeqCst);
+                        post
+                    };
+                    if let (Some(w), Some(post)) = (built, post) {
+                        match post {
+                            PostBuildAction::HideAndReclaim { generation: gen_id } => {
+                                let app_m = app_h.clone();
+                                let _ = app_h.run_on_main_thread(move || {
+                                    if GENERATION.load(Ordering::SeqCst) != gen_id {
+                                        return;
+                                    }
+                                    let _ = w.hide();
+                                    schedule_badge_reclaim(app_m, gen_id);
+                                });
+                            }
+                            PostBuildAction::ShowAndFollow {
+                                generation: gen_id,
+                                label: latest_label,
+                            } => {
+                                if latest_label != initial_label {
+                                    set_badge_label(&w, &latest_label);
+                                }
+                                run_follow_loop(app_h, w, gen_id).await;
+                            }
+                        }
+                    }
+                });
+            }
         }
     }
 }
@@ -188,12 +328,14 @@ fn badge_origin(x: f64, y: f64) -> (i32, i32) {
     ((x + OFFSET.0).round() as i32, (y + OFFSET.1).round() as i32)
 }
 
-/// The badge window, created on first use with `label` preloaded (the page
-/// may not have loaded yet), relabelled via `__setBadge` afterwards.
-fn badge_window<R: Runtime>(app: &AppHandle<R>, label: &str) -> Option<tauri::WebviewWindow<R>> {
+/// Build the badge window on first use with `label` preloaded (the page may
+/// not have loaded yet), relabelled via `__setBadge` afterwards.
+fn build_badge_window<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+) -> Option<tauri::WebviewWindow<R>> {
     if let Some(w) = app.get_webview_window(LABEL) {
-        let text = serde_json::to_string(label).unwrap_or_else(|_| "\"\"".into());
-        let _ = w.eval(format!("window.__setBadge && window.__setBadge({text})"));
+        set_badge_label(&w, label);
         return Some(w);
     }
     let url = format!("drag-badge.html?t={}", query_encode(label));
@@ -275,5 +417,79 @@ mod tests {
     fn query_values_are_percent_encoded() {
         assert_eq!(query_encode("a b&c"), "a%20b%26c");
         assert_eq!(query_encode("文"), "%E6%96%87");
+    }
+
+    #[test]
+    fn active_to_inactive_during_build_schedules_reclaim() {
+        let mut state = BadgeCoordState::default();
+        let a1 = apply_transition(
+            &mut state,
+            Carry::Active {
+                file_count: 1,
+                first_file_name: "a.txt".into(),
+            },
+            false,
+        );
+        assert_eq!(
+            a1,
+            ApplyAction::ShowOrFollow {
+                generation: 1,
+                label: "a.txt".into()
+            }
+        );
+        assert!(state.creating);
+
+        // Inactive arrives while WebView is still building: deferred to post-build.
+        let a2 = apply_transition(&mut state, Carry::Inactive, false);
+        assert_eq!(a2, ApplyAction::DeferredToInflightBuild);
+        assert!(state.creating);
+        assert_eq!(state.generation, 2);
+
+        // Build completes -> must hide and schedule reclaim for generation 2.
+        let post = post_build_transition(&mut state, true);
+        assert!(!state.creating);
+        assert_eq!(
+            post,
+            Some(PostBuildAction::HideAndReclaim { generation: 2 })
+        );
+    }
+
+    #[test]
+    fn rapid_active_to_active_during_build_applies_latest_label_without_duplicate_build() {
+        let mut state = BadgeCoordState::default();
+        let a1 = apply_transition(
+            &mut state,
+            Carry::Active {
+                file_count: 1,
+                first_file_name: "first.txt".into(),
+            },
+            false,
+        );
+        assert!(matches!(
+            a1,
+            ApplyAction::ShowOrFollow { generation: 1, .. }
+        ));
+        assert!(state.creating);
+
+        // Rapid second Active while building must NOT spawn a duplicate build.
+        let a2 = apply_transition(
+            &mut state,
+            Carry::Active {
+                file_count: 3,
+                first_file_name: "latest.pdf".into(),
+            },
+            false,
+        );
+        assert_eq!(a2, ApplyAction::DeferredToInflightBuild);
+
+        let post = post_build_transition(&mut state, true);
+        assert!(!state.creating);
+        assert_eq!(
+            post,
+            Some(PostBuildAction::ShowAndFollow {
+                generation: 2,
+                label: "latest.pdf 等 3 个文件".into(),
+            })
+        );
     }
 }

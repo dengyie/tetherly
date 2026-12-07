@@ -30,10 +30,9 @@ fn tray_visible() -> bool {
 
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let origin = EPOCH.get_or_init(std::time::Instant::now);
+    origin.elapsed().as_millis() as u64 + 1
 }
 
 pub struct TrayHandle {

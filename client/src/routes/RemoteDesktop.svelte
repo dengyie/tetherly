@@ -1,7 +1,44 @@
 <script module lang="ts">
+  import type { RemoteInputItem } from "../lib/api/gen/api";
   import type { DecodedBinaryFrame } from "../lib/remote/keymap";
+  import { ApiError } from "../lib/transport/transport";
 
   export const STREAM_STALL_MS = 6000;
+  const IDLE_BACKOFF_MS = [50, 150, 500];
+  const ERROR_BACKOFF_MS = [150, 300, 600, 1500];
+
+  /**
+   * Append remote input events to the outbound queue. On `release_all`, strip
+   * any pending `move` or down events first so stuck keys/buttons cannot trail
+   * behind the reset. On queue overflow (> maxQueue), evict oldest `move`
+   * events only and never drop `key`, `button`, or `release_all`.
+   */
+  export function enqueueRemoteInput(
+    queue: RemoteInputItem[],
+    incoming: RemoteInputItem[],
+    maxQueue = 64,
+  ): void {
+    if (incoming.some((e) => e.kind === "release_all")) {
+      for (let i = queue.length - 1; i >= 0; i -= 1) {
+        const ev = queue[i];
+        if (ev.kind === "move" || ((ev.kind === "key" || ev.kind === "button") && ev.down)) {
+          queue.splice(i, 1);
+        }
+      }
+    }
+    queue.push(...incoming);
+    if (queue.length > maxQueue) {
+      let excess = queue.length - maxQueue;
+      for (let i = 0; i < queue.length && excess > 0; ) {
+        if (queue[i].kind === "move") {
+          queue.splice(i, 1);
+          excess -= 1;
+        } else {
+          i += 1;
+        }
+      }
+    }
+  }
 
   export type RemoteErrorBanner = {
     title: string;
@@ -57,6 +94,7 @@
     parseFrame: (bytes: Uint8Array) => DecodedBinaryFrame | null;
     paintFrame: (decoded: DecodedBinaryFrame) => boolean;
     onPainted: (decoded: DecodedBinaryFrame, fps: number | null) => void;
+    onError?: (err: unknown) => void;
     isCancelled: () => boolean;
     signal: AbortSignal;
     now?: () => number;
@@ -67,14 +105,29 @@
     let cursorSeq = opts.initialSeq;
     let windowCount = 0;
     let windowStart = now();
+    let spinStreak = 0;
+    let errStreak = 0;
 
     while (!opts.isCancelled() && !opts.signal.aborted) {
       try {
+        const fetchStart = now();
         const pkt = await opts.fetchFrame(cursorSeq, 250, opts.signal);
         if (opts.isCancelled() || opts.signal.aborted) break;
-        if (!pkt) continue;
+        if (!pkt) {
+          if (now() - fetchStart < 10) {
+            await sleep(IDLE_BACKOFF_MS[Math.min(spinStreak, IDLE_BACKOFF_MS.length - 1)]);
+            spinStreak += 1;
+          } else {
+            spinStreak = 0;
+          }
+          continue;
+        }
         const decoded = opts.parseFrame(pkt);
-        if (!decoded) continue;
+        if (!decoded) {
+          await sleep(IDLE_BACKOFF_MS[Math.min(spinStreak, IDLE_BACKOFF_MS.length - 1)]);
+          spinStreak += 1;
+          continue;
+        }
 
         // Paint before updating reactive seq/FPS counters so UI never claims
         // a frame is displayed before putImageData actually ran.
@@ -83,6 +136,8 @@
           continue;
         }
 
+        spinStreak = 0;
+        errStreak = 0;
         cursorSeq = decoded.seq;
         windowCount += 1;
         const t = now();
@@ -95,8 +150,19 @@
         opts.onPainted(decoded, fps);
       } catch (err) {
         if (opts.isCancelled() || opts.signal.aborted) break;
-        if (err instanceof DOMException && err.name === "AbortError") break;
-        await sleep(150);
+        if (
+          (err instanceof DOMException || (typeof err === "object" && err !== null && "name" in err)) &&
+          (err as { name?: string }).name === "AbortError"
+        ) {
+          break;
+        }
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          opts.onError?.(err);
+          break;
+        }
+        const delay = ERROR_BACKOFF_MS[Math.min(errStreak, ERROR_BACKOFF_MS.length - 1)];
+        errStreak += 1;
+        await sleep(delay);
       }
     }
   }
@@ -174,9 +240,12 @@
   let imageDataCache: { w: number; h: number; img: ImageData } | null = null;
 
   // Pointer coalescing (~60Hz max) so mouse tracking never floods loopback POSTs.
+  const INPUT_RETRY_DELAYS_MS = [50, 100, 200];
   let pendingMove: { x: number; y: number } | null = null;
   let moveRafId: number | null = null;
   let inputInFlight = false;
+  let inputRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let inputRetryCount = 0;
   let queuedEvents: RemoteInputItem[] = [];
 
   const active = $derived(Boolean(status?.active));
@@ -197,7 +266,7 @@
   const sessionIndicator = $derived.by((): { tone: Status; label: string } => {
     if (busy) return { tone: "connecting", label: "连接中…" };
     if (active) {
-      if (status?.stream_error?.trim()) return { tone: "error", label: "画面流异常" };
+      if (status?.stream_error?.trim() || lastStreamError?.trim()) return { tone: "error", label: "画面流异常" };
       if (streamStalled && !hasFirstFrame) return { tone: "error", label: "画面响应超时" };
       return frameWidth > 0 ? { tone: "online", label: "实时控制中" } : { tone: "connecting", label: "等待首帧…" };
     }
@@ -228,6 +297,7 @@
 
   // Sync existing active session on page mount.
   $effect(() => {
+    if (untrack(() => initialPeer) || untrack(() => busy)) return;
     let alive = true;
     const epoch = sessionEpoch;
     void api
@@ -287,7 +357,7 @@
             streamStalled = false;
             unexpectedDisconnect = true;
             lastErrorPeer = peerId;
-            lastStreamError = next.stream_error?.trim() || null;
+            lastStreamError = next.stream_error?.trim() || lastStreamError;
             pushToast("远端桌面会话已断开", "warning");
           }
         })
@@ -343,6 +413,11 @@
           measuredFps = fps;
         }
       },
+      onError: (err) => {
+        if (cancelled) return;
+        lastErrorPeer = peerId;
+        lastStreamError = err instanceof Error ? err.message : String(err);
+      },
       isCancelled: () => cancelled,
       signal: ctrl.signal,
     });
@@ -350,12 +425,7 @@
     return () => {
       cancelled = true;
       ctrl.abort();
-      if (moveRafId !== null) {
-        cancelAnimationFrame(moveRafId);
-        moveRafId = null;
-      }
-      pendingMove = null;
-      queuedEvents = [];
+      clearInputQueueState();
       imageDataCache = null;
       void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
     };
@@ -406,16 +476,58 @@
     return true;
   }
 
+  function cancelPendingMove() {
+    if (moveRafId !== null) {
+      cancelAnimationFrame(moveRafId);
+      moveRafId = null;
+    }
+    pendingMove = null;
+  }
+
+  function clearInputQueueState() {
+    cancelPendingMove();
+    if (inputRetryTimer !== null) {
+      clearTimeout(inputRetryTimer);
+      inputRetryTimer = null;
+    }
+    inputRetryCount = 0;
+    queuedEvents = [];
+  }
+
   async function flushInputQueue() {
     if (inputInFlight || queuedEvents.length === 0) return;
+    if (inputRetryTimer !== null) {
+      clearTimeout(inputRetryTimer);
+      inputRetryTimer = null;
+    }
     inputInFlight = true;
+    let batch: RemoteInputItem[] = [];
     try {
       while (queuedEvents.length > 0 && active) {
-        const batch = queuedEvents.splice(0, 32);
+        batch = queuedEvents.splice(0, 32);
         await api.sendRemoteInput({ events: batch });
+        batch = [];
+        inputRetryCount = 0;
       }
     } catch {
-      // Transient drop is ignored so interactive loop stays responsive.
+      const keep = batch.filter((e) => e.kind !== "move");
+      if (keep.length > 0) {
+        queuedEvents.unshift(...keep);
+      }
+      if (
+        active &&
+        queuedEvents.some((e) => e.kind !== "move") &&
+        inputRetryCount < INPUT_RETRY_DELAYS_MS.length
+      ) {
+        const delay = INPUT_RETRY_DELAYS_MS[inputRetryCount];
+        inputRetryCount += 1;
+        inputRetryTimer = setTimeout(() => {
+          inputRetryTimer = null;
+          void flushInputQueue();
+        }, delay);
+      } else {
+        inputRetryCount = 0;
+      }
     } finally {
       inputInFlight = false;
     }
@@ -423,10 +535,15 @@
 
   function sendImmediate(events: RemoteInputItem[]) {
     if (!active || events.length === 0) return;
-    if (queuedEvents.length > 64) {
-      queuedEvents.splice(0, queuedEvents.length - 32);
+    if (events.some((e) => e.kind === "release_all")) {
+      cancelPendingMove();
+      if (inputRetryTimer !== null) {
+        clearTimeout(inputRetryTimer);
+        inputRetryTimer = null;
+      }
+      inputRetryCount = 0;
     }
-    queuedEvents.push(...events);
+    enqueueRemoteInput(queuedEvents, events);
     void flushInputQueue();
   }
 
@@ -467,6 +584,7 @@
 
   function onPointerDown(e: PointerEvent) {
     if (!active || !canvasEl) return;
+    cancelPendingMove();
     canvasEl.focus();
     try {
       canvasEl.setPointerCapture(e.pointerId);
@@ -487,6 +605,7 @@
 
   function onPointerUp(e: PointerEvent) {
     if (!active || !canvasEl) return;
+    cancelPendingMove();
     try {
       if (canvasEl.hasPointerCapture(e.pointerId)) {
         canvasEl.releasePointerCapture(e.pointerId);
@@ -508,6 +627,7 @@
 
   function onPointerCancel(e: PointerEvent) {
     if (!canvasEl) return;
+    cancelPendingMove();
     try {
       if (canvasEl.hasPointerCapture(e.pointerId)) {
         canvasEl.releasePointerCapture(e.pointerId);
@@ -544,7 +664,7 @@
   async function doStartSession(peer: string) {
     busy = true;
     sessionEpoch += 1;
-    sessionGen += 1;
+    clearInputQueueState();
     frameSeq = 0;
     frameWidth = 0;
     frameHeight = 0;
@@ -557,6 +677,7 @@
       status = next;
       if (next.preset) preset = next.preset;
       if (next.active) {
+        sessionGen += 1;
         pushToast(`已连接到 ${activeDeviceName}`, "success");
         queueMicrotask(() => canvasEl?.focus());
       } else if (next.stream_error?.trim()) {
@@ -564,6 +685,7 @@
         lastStreamError = next.stream_error.trim();
       }
     } catch (err) {
+      status = null;
       lastErrorPeer = peer;
       lastStreamError = err instanceof Error ? err.message : String(err);
       pushToast(lastStreamError, "error", 6000);
@@ -590,6 +712,7 @@
         // best-effort teardown before re-establishing the stream
       }
     }
+    status = null;
     await doStartSession(peer);
   }
 
@@ -598,6 +721,7 @@
     busy = true;
     sessionEpoch += 1;
     sessionGen += 1;
+    clearInputQueueState();
     unexpectedDisconnect = false;
     streamStalled = false;
     lastStreamError = null;
@@ -744,14 +868,14 @@
 <div
   bind:this={stageEl}
   data-remote-stage="1"
-  class="panel relative flex w-full flex-1 flex-col items-center justify-center overflow-auto bg-[#0b0e14] p-2 {isFullscreen
+  class="panel relative flex w-full flex-1 flex-col overflow-auto bg-[#0b0e14] p-2 {isFullscreen
     ? 'h-full min-h-full'
     : 'min-h-[440px] h-[clamp(440px,calc(100vh-240px),860px)]'}"
 >
   {#if errorBanner}
     <div
       data-testid="remote-error-banner"
-      class="{active ? 'absolute inset-x-3 top-3 z-20' : 'mb-3 w-full max-w-[680px] z-20'} shadow-lg"
+      class="{active ? 'absolute inset-x-3 top-3 z-20' : 'mx-auto mb-3 w-full max-w-[680px] z-20'} shadow-lg"
     >
       <AlertBanner
         tone="danger"
@@ -764,38 +888,40 @@
   {/if}
 
   {#if !active}
-    <EmptyState
-      icon="desktop"
-      title={onlineTrusted.length > 0 ? "准备就绪，选择设备即可开启远程桌面" : "暂无在线的可信设备"}
-      description={onlineTrusted.length > 0
-        ? "默认使用 H.264 流畅模式（75% 缩放 · 24 FPS），可随时无感切换清晰度或极速流畅。"
-        : "请先在「设备」页面连接一台已配对的 Windows 或 macOS 主机。"}
-    >
-    </EmptyState>
-    {#if onlineTrusted.length > 0}
-      <div class="mt-3 flex flex-wrap justify-center gap-2">
-        {#each onlineTrusted as d (d.id)}
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            disabled={busy}
-            onclick={() => {
-              selectedPeer = d.id;
-              void startSession(d.id);
-            }}
-          >
-            <Icon name="desktop" size={12} />连接 {d.alias || d.name}
-          </button>
-        {/each}
-      </div>
-    {/if}
+    <div class="m-auto flex w-full flex-col items-center">
+      <EmptyState
+        icon="desktop"
+        title={onlineTrusted.length > 0 ? "准备就绪，选择设备即可开启远程桌面" : "暂无在线的可信设备"}
+        description={onlineTrusted.length > 0
+          ? "默认使用 H.264 流畅模式（75% 缩放 · 24 FPS），可随时无感切换清晰度或极速流畅。"
+          : "请先在「设备」页面连接一台已配对的 Windows 或 macOS 主机。"}
+      >
+      </EmptyState>
+      {#if onlineTrusted.length > 0}
+        <div class="mt-3 flex flex-wrap justify-center gap-2">
+          {#each onlineTrusted as d (d.id)}
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              disabled={busy}
+              onclick={() => {
+                selectedPeer = d.id;
+                void startSession(d.id);
+              }}
+            >
+              <Icon name="desktop" size={12} />连接 {d.alias || d.name}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
   {:else}
     <canvas
       bind:this={canvasEl}
       tabindex="0"
       data-remote-canvas="1"
       aria-label="{activeDeviceName} 远程桌面画布"
-      class="block cursor-crosshair rounded border border-white/10 outline-none focus:ring-2 focus:ring-[var(--accent)] {fitToContainer
+      class="m-auto block cursor-crosshair rounded border border-white/10 outline-none focus:ring-2 focus:ring-[var(--accent)] {fitToContainer
         ? 'max-h-full max-w-full object-contain'
         : ''}"
       style={fitToContainer

@@ -20,11 +20,14 @@ use tauri_plugin_autostart::ManagerExt as _;
 
 use crate::tray::{TrayFold, TrayState};
 use crate::traystate::{
-    decide_panel_click, monitor_contains_physical_point, monotonic_now_ms, panel_origin_for_edge,
-    panel_refit_in_place, resolve_tray_anchor_px, settle_grace_recheck_delay_ms,
-    should_hide_on_blur, CachedMonitor, MonitorCache, MonitorGeometry, PanelClickDecision, PxRect,
-    ShellPrefsStore, TrayClickAction, TrayDoubleGuard, FOCUS_SETTLE_GRACE_MS, PANEL_ANCHOR,
-    PANEL_GAP, PANEL_H, PANEL_MAX_H, PANEL_MIN_H, PANEL_W,
+    decide_panel_click, monotonic_now_ms, settle_grace_recheck_delay_ms, should_hide_on_blur,
+    MonitorCache, PanelClickDecision, ShellPrefsStore, TrayClickAction, TrayDoubleGuard,
+    FOCUS_SETTLE_GRACE_MS, PANEL_H, PANEL_MAX_H, PANEL_MIN_H, PANEL_W,
+};
+#[cfg(not(target_os = "macos"))]
+use crate::traystate::{
+    monitor_contains_physical_point, panel_origin_for_edge, panel_refit_in_place,
+    resolve_tray_anchor_px, CachedMonitor, MonitorGeometry, PxRect, PANEL_ANCHOR, PANEL_GAP,
 };
 
 pub const MENU_PANEL: &str = "open-panel";
@@ -65,12 +68,17 @@ pub struct PendingNav {
     pub peer: Option<String>,
 }
 
+#[cfg(not(target_os = "macos"))]
 #[derive(Debug, Clone, Copy)]
 struct PendingPanelShow {
     cursor: (f64, f64),
     icon_rect: Option<PxRect>,
     monitor: Option<MonitorGeometry>,
 }
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+struct PendingPanelShow;
 
 #[derive(Debug, Clone, Serialize)]
 struct WindowVisibilityPayload {
@@ -80,6 +88,14 @@ struct WindowVisibilityPayload {
 static PENDING_PANEL_SHOW: Mutex<Option<PendingPanelShow>> = Mutex::new(None);
 static PENDING_MAIN_NAV: Mutex<Option<PendingNav>> = Mutex::new(None);
 static MONITOR_CACHE: MonitorCache = MonitorCache::new();
+
+pub fn invalidate_monitor_cache() {
+    MONITOR_CACHE.invalidate();
+}
+
+pub fn is_main_window_visible() -> bool {
+    MAIN_VISIBLE.load(Ordering::Acquire)
+}
 
 /// O(1) lock-free cached window visibility for [`events::emit_to_visible`] so
 /// the Tokio SSE reader never blocks waiting on the main UI thread.
@@ -262,7 +278,7 @@ impl<R: Runtime> TrayUi<R> {
                                 .try_state::<TrayUi<R>>()
                                 .and_then(|ui| ui.menu.hpopupmenu().ok())
                                 .unwrap_or(0);
-                            crate::traywin::show_windows_tray_context_menu(
+                            crate::traywin::request_windows_tray_context_menu(
                                 tray_hwnd,
                                 hmenu,
                                 position.x.round() as i32,
@@ -305,7 +321,10 @@ impl<R: Runtime> TrayUi<R> {
             .build(app)?;
 
         #[cfg(windows)]
-        let _ = icon.with_inner_tray_icon(|inner| inner.set_show_menu_on_right_click(false));
+        let _ = icon.with_inner_tray_icon(|inner| {
+            inner.set_show_menu_on_right_click(false);
+            crate::traywin::install_tray_hwnd_subclass(inner.window_handle() as isize);
+        });
         #[cfg(target_os = "macos")]
         let _ = icon.with_inner_tray_icon(|inner| {
             if let Some(status_item) = inner.ns_status_item() {
@@ -599,15 +618,18 @@ pub fn prewarm_tray_panel<R: Runtime>(app: &AppHandle<R>) {
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take());
-            if let Some(req) = pending {
+            if let Some(_req) = pending {
                 let app_m = handle.clone();
                 let _ = handle.run_on_main_thread(move || {
+                    #[cfg(target_os = "macos")]
+                    show_panel_with_geometry(&app_m, &panel);
+                    #[cfg(not(target_os = "macos"))]
                     show_panel_with_geometry(
                         &app_m,
                         &panel,
-                        Some(req.cursor),
-                        req.icon_rect,
-                        req.monitor,
+                        Some(_req.cursor),
+                        _req.icon_rect,
+                        _req.monitor,
                     );
                 });
             }
@@ -682,56 +704,7 @@ fn build_tray_panel_off_handler<R: Runtime>(app: &AppHandle<R>) -> Option<tauri:
             let app_for_blur = app.clone();
             w.on_window_event(move |e| match e {
                 tauri::WindowEvent::Focused(false) => {
-                    let visible = PANEL_VISIBLE.load(Ordering::Acquire);
-                    let now = monotonic_now_ms();
-                    let last_show = LAST_PANEL_SHOW_MS.load(Ordering::SeqCst);
-                    if !should_hide_on_blur(visible, now, last_show, FOCUS_SETTLE_GRACE_MS) {
-                        tracing::debug!(
-                            elapsed_ms = now.saturating_sub(last_show),
-                            "tray panel: ignoring early blur inside focus-settle grace"
-                        );
-                        if visible {
-                            let delay_ms = settle_grace_recheck_delay_ms(
-                                now,
-                                last_show,
-                                FOCUS_SETTLE_GRACE_MS,
-                            );
-                            let show_stamp = last_show;
-                            let app_recheck = app_for_blur.clone();
-                            let wh_recheck = wh.clone();
-                            tauri::async_runtime::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                let app_m = app_recheck.clone();
-                                let _ = app_recheck.run_on_main_thread(move || {
-                                    if !PANEL_VISIBLE.load(Ordering::Acquire) {
-                                        return;
-                                    }
-                                    if LAST_PANEL_SHOW_MS.load(Ordering::SeqCst) != show_stamp {
-                                        return;
-                                    }
-                                    if !is_panel_actually_focused(&wh_recheck) {
-                                        LAST_BLUR_HIDE_MS
-                                            .store(monotonic_now_ms(), Ordering::SeqCst);
-                                        tracing::info!(
-                                            "tray panel: focus still lost after settle grace -> hide"
-                                        );
-                                        hide_panel_window(&app_m, &wh_recheck);
-                                    }
-                                });
-                            });
-                        }
-                        return;
-                    }
-                    #[cfg(windows)]
-                    if crate::traywin::is_window_or_child_foreground(&wh) {
-                        tracing::debug!(
-                            "tray panel: focus moved to WebView2 child HWND, keeping open"
-                        );
-                        return;
-                    }
-                    LAST_BLUR_HIDE_MS.store(now, Ordering::SeqCst);
-                    tracing::info!("tray panel: focus lost -> hide");
-                    hide_panel_window(&app_for_blur, &wh);
+                    handle_panel_focus_loss(&app_for_blur);
                 }
                 tauri::WindowEvent::ScaleFactorChanged { .. } => {
                     MONITOR_CACHE.invalidate();
@@ -751,6 +724,55 @@ fn build_tray_panel_off_handler<R: Runtime>(app: &AppHandle<R>) -> Option<tauri:
     }
 }
 
+/// Shared focus-loss handler for `WindowEvent::Focused(false)` and macOS
+/// `NSApplicationDidResignActiveNotification` / `NSWorkspaceDidActivateApplicationNotification`.
+pub fn handle_panel_focus_loss<R: Runtime>(app: &AppHandle<R>) {
+    let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) else {
+        return;
+    };
+    let visible = PANEL_VISIBLE.load(Ordering::Acquire);
+    let now = monotonic_now_ms();
+    let last_show = LAST_PANEL_SHOW_MS.load(Ordering::SeqCst);
+    if !should_hide_on_blur(visible, now, last_show, FOCUS_SETTLE_GRACE_MS) {
+        tracing::debug!(
+            elapsed_ms = now.saturating_sub(last_show),
+            "tray panel: ignoring early blur inside focus-settle grace"
+        );
+        if visible {
+            let delay_ms = settle_grace_recheck_delay_ms(now, last_show, FOCUS_SETTLE_GRACE_MS);
+            let show_stamp = last_show;
+            let app_recheck = app.clone();
+            let wh_recheck = panel.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let app_m = app_recheck.clone();
+                let _ = app_recheck.run_on_main_thread(move || {
+                    if !PANEL_VISIBLE.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if LAST_PANEL_SHOW_MS.load(Ordering::SeqCst) != show_stamp {
+                        return;
+                    }
+                    if !is_panel_actually_focused(&wh_recheck) {
+                        LAST_BLUR_HIDE_MS.store(monotonic_now_ms(), Ordering::SeqCst);
+                        tracing::info!("tray panel: focus still lost after settle grace -> hide");
+                        hide_panel_window(&app_m, &wh_recheck);
+                    }
+                });
+            });
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if crate::traywin::is_window_or_child_foreground(&panel) {
+        tracing::debug!("tray panel: focus moved to WebView2 child HWND, keeping open");
+        return;
+    }
+    LAST_BLUR_HIDE_MS.store(now, Ordering::SeqCst);
+    tracing::info!("tray panel: focus lost -> hide");
+    hide_panel_window(app, &panel);
+}
+
 fn is_panel_actually_focused<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -766,6 +788,7 @@ fn is_panel_actually_focused<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> boo
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn monitor_geometry(m: &tauri::Monitor) -> MonitorGeometry {
     let (monitor, work, scale) = monitor_rects(m);
     MonitorGeometry {
@@ -775,6 +798,7 @@ fn monitor_geometry(m: &tauri::Monitor) -> MonitorGeometry {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn resolve_monitor_geometry<R: Runtime>(
     app: &AppHandle<R>,
     pt: Option<(f64, f64)>,
@@ -817,6 +841,7 @@ fn resolve_monitor_geometry<R: Runtime>(
         .map(|m| m.geom)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn rect_to_px(r: &tauri::Rect, scale: f64) -> PxRect {
     let pos = r.position.to_physical::<f64>(scale);
     let size = r.size.to_physical::<f64>(scale);
@@ -828,6 +853,7 @@ fn rect_to_px(r: &tauri::Rect, scale: f64) -> PxRect {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn monitor_rects(m: &tauri::Monitor) -> (PxRect, PxRect, f64) {
     let scale = m.scale_factor();
     let mp = m.position();
@@ -862,6 +888,19 @@ fn current_panel_height<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> f64 {
         .unwrap_or(PANEL_H)
 }
 
+#[cfg(target_os = "macos")]
+fn show_panel_with_geometry<R: Runtime>(app: &AppHandle<R>, panel: &tauri::WebviewWindow<R>) {
+    let h = current_panel_height(panel);
+    LAST_PANEL_SHOW_MS.store(monotonic_now_ms(), Ordering::SeqCst);
+    set_window_visible_cached(app, TRAY_PANEL_LABEL, true);
+    if !MAIN_VISIBLE.load(Ordering::Acquire) {
+        crate::traymac::set_policy_if_needed(app, true);
+    }
+    crate::traymac::show_macos_panel(panel, h);
+    let _ = app.emit_to(TRAY_PANEL_LABEL, "tetherly://tray-shown", ());
+}
+
+#[cfg(not(target_os = "macos"))]
 fn show_panel_with_geometry<R: Runtime>(
     app: &AppHandle<R>,
     panel: &tauri::WebviewWindow<R>,
@@ -898,25 +937,6 @@ fn show_panel_with_geometry<R: Runtime>(
     LAST_PANEL_SHOW_MS.store(monotonic_now_ms(), Ordering::SeqCst);
     set_window_visible_cached(app, TRAY_PANEL_LABEL, true);
 
-    #[cfg(target_os = "macos")]
-    {
-        let main_visible = MAIN_VISIBLE.load(Ordering::Acquire);
-        if !main_visible {
-            crate::traymac::set_policy_if_needed(app, true);
-        }
-        let open_anchor_logical = icon_rect.map(|r| {
-            let k = scale.max(1.0);
-            (r.x / k, r.y / k, r.w / k, r.h / k)
-        });
-        crate::traymac::show_macos_panel(
-            panel,
-            x / scale,
-            y / scale,
-            PANEL_W,
-            h,
-            open_anchor_logical,
-        );
-    }
     #[cfg(windows)]
     {
         crate::traywin::show_windows_panel(
@@ -927,7 +947,7 @@ fn show_panel_with_geometry<R: Runtime>(
             h_px.round() as i32,
         );
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(windows))]
     {
         let _ = panel.set_size(tauri::PhysicalSize::new(
             w_px.round() as u32,
@@ -940,6 +960,7 @@ fn show_panel_with_geometry<R: Runtime>(
         let _ = panel.show();
         let _ = panel.set_focus();
     }
+    let _ = app.emit_to(TRAY_PANEL_LABEL, "tetherly://tray-shown", ());
 }
 
 fn hide_panel_window<R: Runtime>(app: &AppHandle<R>, panel: &tauri::WebviewWindow<R>) {
@@ -969,67 +990,75 @@ pub fn resize_panel<R: Runtime>(app: &AppHandle<R>, height: f64) {
     }
     PENDING_PANEL_H.store(0, Ordering::SeqCst);
 
-    let app_m = app.clone();
-    let panel_m = panel.clone();
-    let _ = app.run_on_main_thread(move || {
-        if !PANEL_VISIBLE.load(Ordering::Acquire) {
-            return;
-        }
-        let Ok(pos) = panel_m.outer_position() else {
-            return;
-        };
-        let Ok(sz) = panel_m.outer_size() else {
-            return;
-        };
-        let current = PxRect {
-            x: f64::from(pos.x),
-            y: f64::from(pos.y),
-            w: f64::from(sz.width),
-            h: f64::from(sz.height),
-        };
-        let geom = resolve_monitor_geometry(&app_m, Some((current.x + 1.0, current.y + 1.0)))
-            .or_else(|| {
-                panel_m
-                    .current_monitor()
-                    .ok()
-                    .flatten()
-                    .map(|m| monitor_geometry(&m))
-            });
-        let Some(geom) = geom else {
-            return;
-        };
-        let (mon_rect, work, scale) = (geom.monitor, geom.work, geom.scale);
-        let anchor_top = if cfg!(target_os = "macos") {
-            true
-        } else {
-            crate::traystate::detect_taskbar_edge(mon_rect, work)
-                == crate::traystate::TaskbarEdge::Top
-        };
-        let (nw, nh) = (PANEL_W * scale, h * scale);
-        let (nx, ny) = panel_refit_in_place(current, work, (nw, nh), anchor_top, PANEL_GAP * scale);
+    #[cfg(target_os = "macos")]
+    {
+        let panel_m = panel.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !PANEL_VISIBLE.load(Ordering::Acquire) {
+                return;
+            }
+            crate::traymac::resize_macos_panel(&panel_m, h);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let app_m = app.clone();
+        let panel_m = panel.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !PANEL_VISIBLE.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(pos) = panel_m.outer_position() else {
+                return;
+            };
+            let Ok(sz) = panel_m.outer_size() else {
+                return;
+            };
+            let current = PxRect {
+                x: f64::from(pos.x),
+                y: f64::from(pos.y),
+                w: f64::from(sz.width),
+                h: f64::from(sz.height),
+            };
+            let geom = resolve_monitor_geometry(&app_m, Some((current.x + 1.0, current.y + 1.0)))
+                .or_else(|| {
+                    panel_m
+                        .current_monitor()
+                        .ok()
+                        .flatten()
+                        .map(|m| monitor_geometry(&m))
+                });
+            let Some(geom) = geom else {
+                return;
+            };
+            let (mon_rect, work, scale) = (geom.monitor, geom.work, geom.scale);
+            let anchor_top = crate::traystate::detect_taskbar_edge(mon_rect, work)
+                == crate::traystate::TaskbarEdge::Top;
+            let (nw, nh) = (PANEL_W * scale, h * scale);
+            let (nx, ny) =
+                panel_refit_in_place(current, work, (nw, nh), anchor_top, PANEL_GAP * scale);
 
-        #[cfg(target_os = "macos")]
-        crate::traymac::set_panel_frame_sync(&panel_m, nx / scale, ny / scale, PANEL_W, h);
-        #[cfg(windows)]
-        crate::traywin::resize_windows_panel_atomic(
-            &panel_m,
-            nx.round() as i32,
-            ny.round() as i32,
-            nw.round() as i32,
-            nh.round() as i32,
-        );
-        #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            let _ = panel_m.set_size(tauri::PhysicalSize::new(
-                nw.round() as u32,
-                nh.round() as u32,
-            ));
-            let _ = panel_m.set_position(tauri::PhysicalPosition::new(
+            #[cfg(windows)]
+            crate::traywin::resize_windows_panel_atomic(
+                &panel_m,
                 nx.round() as i32,
                 ny.round() as i32,
-            ));
-        }
-    });
+                nw.round() as i32,
+                nh.round() as i32,
+            );
+            #[cfg(not(windows))]
+            {
+                let _ = panel_m.set_size(tauri::PhysicalSize::new(
+                    nw.round() as u32,
+                    nh.round() as u32,
+                ));
+                let _ = panel_m.set_position(tauri::PhysicalPosition::new(
+                    nx.round() as i32,
+                    ny.round() as i32,
+                ));
+            }
+        });
+    }
 }
 
 /// Explicitly hide the tray popover (Esc / open-main / right-click menu).
@@ -1051,7 +1080,29 @@ pub fn hide_tray_panel<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// Hide the tray popover due to external click-away / focus loss, recording
+/// `LAST_BLUR_HIDE_MS` so an immediate tray-icon click up does not reopen it.
+pub fn hide_tray_panel_from_blur<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) {
+        #[cfg(target_os = "macos")]
+        let visible =
+            PANEL_VISIBLE.load(Ordering::Acquire) || crate::traymac::is_macos_window_open(&panel);
+        #[cfg(windows)]
+        let visible = PANEL_VISIBLE.load(Ordering::Acquire)
+            || crate::traywin::is_windows_window_visible(&panel);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let visible = PANEL_VISIBLE.load(Ordering::Acquire) || panel.is_visible().unwrap_or(false);
+        if visible {
+            LAST_BLUR_HIDE_MS.store(monotonic_now_ms(), Ordering::SeqCst);
+            hide_panel_window(app, &panel);
+        }
+    }
+}
+
 pub fn show_panel_on_primary<R: Runtime>(app: &AppHandle<R>) {
+    #[cfg(target_os = "macos")]
+    let cursor = tauri::PhysicalPosition::new(0.0, 0.0);
+    #[cfg(not(target_os = "macos"))]
     let cursor = resolve_monitor_geometry(app, None)
         .map(|g| tauri::PhysicalPosition::new(g.work.x + g.work.w - 40.0, g.work.y + 12.0))
         .unwrap_or_else(|| tauri::PhysicalPosition::new(400.0, 24.0));
@@ -1065,7 +1116,11 @@ pub fn toggle_panel<R: Runtime>(
     cursor: &tauri::PhysicalPosition<f64>,
     icon_rect: Option<&tauri::Rect>,
 ) {
+    #[cfg(target_os = "macos")]
+    let _ = icon_rect;
+    #[cfg(not(target_os = "macos"))]
     let monitor = resolve_monitor_geometry(app, Some((cursor.x, cursor.y)));
+    #[cfg(not(target_os = "macos"))]
     let icon_px = icon_rect.and_then(|r| monitor.map(|g| rect_to_px(r, g.scale)));
 
     let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) else {
@@ -1075,11 +1130,18 @@ pub fn toggle_panel<R: Runtime>(
             "tray panel: click before pre-warm complete -> queuing"
         );
         if let Ok(mut slot) = PENDING_PANEL_SHOW.lock() {
-            *slot = Some(PendingPanelShow {
-                cursor: (cursor.x, cursor.y),
-                icon_rect: icon_px,
-                monitor,
-            });
+            #[cfg(target_os = "macos")]
+            {
+                *slot = Some(PendingPanelShow);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                *slot = Some(PendingPanelShow {
+                    cursor: (cursor.x, cursor.y),
+                    icon_rect: icon_px,
+                    monitor,
+                });
+            }
         }
         if !PANEL_CREATING.swap(true, Ordering::SeqCst) {
             let handle = app.clone();
@@ -1091,15 +1153,18 @@ pub fn toggle_panel<R: Runtime>(
                         .lock()
                         .ok()
                         .and_then(|mut slot| slot.take());
-                    if let Some(req) = pending {
+                    if let Some(_req) = pending {
                         let app_m = handle.clone();
                         let _ = handle.run_on_main_thread(move || {
+                            #[cfg(target_os = "macos")]
+                            show_panel_with_geometry(&app_m, &panel);
+                            #[cfg(not(target_os = "macos"))]
                             show_panel_with_geometry(
                                 &app_m,
                                 &panel,
-                                Some(req.cursor),
-                                req.icon_rect,
-                                req.monitor,
+                                Some(_req.cursor),
+                                _req.icon_rect,
+                                _req.monitor,
                             );
                         });
                     }
@@ -1134,6 +1199,9 @@ pub fn toggle_panel<R: Runtime>(
         PanelClickDecision::Ignore => {}
         PanelClickDecision::Hide => hide_panel_window(app, &panel),
         PanelClickDecision::Show => {
+            #[cfg(target_os = "macos")]
+            show_panel_with_geometry(app, &panel);
+            #[cfg(not(target_os = "macos"))]
             show_panel_with_geometry(app, &panel, Some((cursor.x, cursor.y)), icon_px, monitor);
         }
     }

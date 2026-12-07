@@ -3,7 +3,7 @@
 //! `memtarget_windows.go`, `webviewmend_windows.go`, `lightweight_rule.go`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager, Runtime};
@@ -15,7 +15,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
 };
 use webview2_com::ProcessFailedEventHandler;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
@@ -24,13 +24,16 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_VALUE_TYPE,
 };
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EndMenu, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
     IsChild, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, HMENU, HWND_TOPMOST,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_NULL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_SYSMENU,
+    SW_HIDE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_DISPLAYCHANGE, WM_NCDESTROY, WM_NULL,
+    WM_SETTINGCHANGE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_SYSMENU,
 };
 use windows_core::{w, Interface, BOOL, PCWSTR};
 
@@ -356,7 +359,19 @@ pub fn hide_windows_window<R: Runtime>(win: &tauri::WebviewWindow<R>) {
     let _ = win.hide();
 }
 
+const TRAY_SUBCLASS_ID: usize = 0x5445_5448;
+const WM_APP_SHOW_TRAY_MENU: u32 = WM_APP + 0x71;
+
 static TRAY_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct PendingTrayMenu {
+    hmenu: isize,
+    fallback_x: i32,
+    fallback_y: i32,
+}
+
+static PENDING_TRAY_MENU: Mutex<Option<PendingTrayMenu>> = Mutex::new(None);
 
 struct TrayMenuGuard;
 
@@ -366,9 +381,84 @@ impl Drop for TrayMenuGuard {
     }
 }
 
-/// Show the native Win32 tray context menu safely: cancels any prior menu and
-/// prevents re-entrant nested `TrackPopupMenu` stacking.
-pub fn show_windows_tray_context_menu(
+unsafe extern "system" fn tray_hwnd_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uidsubclass: usize,
+    _dwrefdata: usize,
+) -> LRESULT {
+    match msg {
+        WM_APP_SHOW_TRAY_MENU => {
+            if TRAY_MENU_OPEN.swap(true, Ordering::SeqCst) {
+                unsafe {
+                    let _ = EndMenu();
+                }
+                return LRESULT(0);
+            }
+            let _guard = TrayMenuGuard;
+            let pending = PENDING_TRAY_MENU
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(req) = pending {
+                if req.hmenu != 0 {
+                    let menu = HMENU(req.hmenu as *mut core::ffi::c_void);
+                    let mut pt = POINT {
+                        x: req.fallback_x,
+                        y: req.fallback_y,
+                    };
+                    unsafe {
+                        let _ = EndMenu();
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = TrackPopupMenu(
+                            menu,
+                            TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                            pt.x,
+                            pt.y,
+                            None,
+                            hwnd,
+                            None,
+                        );
+                        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            crate::trayui::invalidate_monitor_cache();
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCDESTROY => unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(tray_hwnd_subclass_proc), uidsubclass);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        },
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Idempotently install the Win32 subclass on `tray_hwnd` so right-click
+/// `TrackPopupMenu` runs off `tao`'s event handler and display/setting changes
+/// invalidate the monitor cache immediately.
+pub fn install_tray_hwnd_subclass(tray_hwnd: isize) {
+    if tray_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(tray_hwnd as *mut core::ffi::c_void);
+    unsafe {
+        if !GetWindowSubclass(hwnd, Some(tray_hwnd_subclass_proc), TRAY_SUBCLASS_ID, None).as_bool()
+        {
+            let _ = SetWindowSubclass(hwnd, Some(tray_hwnd_subclass_proc), TRAY_SUBCLASS_ID, 0);
+        }
+    }
+}
+
+/// Queue the native Win32 tray context menu onto `tray_hwnd`'s Win32 message
+/// loop and return immediately without blocking `tao`'s event handler.
+pub fn request_windows_tray_context_menu(
     tray_hwnd: isize,
     hmenu: isize,
     fallback_x: i32,
@@ -377,34 +467,17 @@ pub fn show_windows_tray_context_menu(
     if tray_hwnd == 0 || hmenu == 0 {
         return;
     }
-    if TRAY_MENU_OPEN.swap(true, Ordering::SeqCst) {
-        unsafe {
-            let _ = EndMenu();
-        }
-        return;
+    if let Ok(mut slot) = PENDING_TRAY_MENU.lock() {
+        *slot = Some(PendingTrayMenu {
+            hmenu,
+            fallback_x,
+            fallback_y,
+        });
     }
-    let _guard = TrayMenuGuard;
-
+    install_tray_hwnd_subclass(tray_hwnd);
     let hwnd = HWND(tray_hwnd as *mut core::ffi::c_void);
-    let menu = HMENU(hmenu as *mut core::ffi::c_void);
-    let mut pt = POINT {
-        x: fallback_x,
-        y: fallback_y,
-    };
     unsafe {
-        let _ = EndMenu();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            menu,
-            TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_TRAY_MENU, WPARAM(0), LPARAM(0));
     }
 }
 

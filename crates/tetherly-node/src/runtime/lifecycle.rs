@@ -35,6 +35,55 @@ use tetherly_net::session::ActiveSession;
 use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
 use tracing::{debug, info, warn};
 
+/// Maximum number of LAN candidate IPs parsed from a peer's `lanips=` cap.
+const MAX_LAN_PROMOTION_IPS: usize = 8;
+
+/// Returns true when `ip` is a valid non-loopback, non-unspecified,
+/// non-multicast, non-public-routable local LAN address suitable for overlay->LAN
+/// promotion dialing (RFC1918 IPv4, IPv4 link-local outside EasyTier overlay,
+/// or IPv6 ULA/unicast link-local).
+pub(crate) fn is_valid_lan_promotion_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !tetherly_core::bind::is_easytier_default_overlay(v4)
+                && (v4.is_private() || v4.is_link_local())
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let first = v6.segments()[0];
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            is_ula || is_link_local
+        }
+    }
+}
+
+/// Parse, deduplicate, validate, and cap a peer-advertised `lanips=` list.
+pub(crate) fn parse_valid_lan_promotion_ips(lan_ips_str: &str) -> Vec<std::net::IpAddr> {
+    let mut out = Vec::new();
+    for raw in lan_ips_str.split(',').take(32) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            if is_valid_lan_promotion_ip(ip) && !out.contains(&ip) {
+                out.push(ip);
+                if out.len() >= MAX_LAN_PROMOTION_IPS {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Node {
     pub fn start(cfg: NodeConfig) -> Result<Self, crate::store::NodeStoreError> {
         Self::start_with_clock(cfg, Arc::new(SystemClock))
@@ -736,6 +785,9 @@ impl Node {
             tray_owner: Mutex::new(tetherly_api::TrayOwner::Daemon),
             tray_keepalive: Mutex::new(None),
             tray_sse_seen: std::sync::atomic::AtomicBool::new(false),
+            active_tray_sse: std::sync::atomic::AtomicUsize::new(0),
+            reconcile_listeners_lock: AsyncMutex::new(()),
+            bound_listener_handles: Mutex::new(HashMap::new()),
         });
         Ok(Self { shared })
     }
@@ -875,24 +927,36 @@ impl Node {
         }
 
         for l in listeners {
-            node_accept_loop(self.clone_handle(), l, "control", |node, s, a| async move {
-                node.accept_one(s, a).await
-            });
+            let addr = l.local_addr().ok();
+            let handle =
+                node_accept_loop(self.clone_handle(), l, "control", |node, s, a| async move {
+                    node.accept_one(s, a).await
+                });
+            self.record_listener_handle(addr, handle);
         }
         for l in file_listeners {
-            node_file_accept_loop(self.clone_handle(), l, "file", |node, s, a| async move {
-                node.accept_file(s, a).await
-            });
+            let addr = l.local_addr().ok();
+            let handle =
+                node_file_accept_loop(self.clone_handle(), l, "file", |node, s, a| async move {
+                    node.accept_file(s, a).await
+                });
+            self.record_listener_handle(addr, handle);
         }
         for l in input_listeners {
-            node_accept_loop(self.clone_handle(), l, "input", |node, s, a| async move {
-                node.accept_input(s, a).await
-            });
+            let addr = l.local_addr().ok();
+            let handle =
+                node_accept_loop(self.clone_handle(), l, "input", |node, s, a| async move {
+                    node.accept_input(s, a).await
+                });
+            self.record_listener_handle(addr, handle);
         }
         for l in screen_listeners {
-            node_accept_loop(self.clone_handle(), l, "screen", |node, s, a| async move {
-                node.accept_screen(s, a).await
-            });
+            let addr = l.local_addr().ok();
+            let handle =
+                node_accept_loop(self.clone_handle(), l, "screen", |node, s, a| async move {
+                    node.accept_screen(s, a).await
+                });
+            self.record_listener_handle(addr, handle);
         }
         Ok(())
     }
@@ -903,6 +967,24 @@ impl Node {
             .lock()
             .expect("bound_listen_addrs")
             .insert(addr);
+    }
+
+    pub(super) fn record_listener_handle(
+        &self,
+        addr: Option<SocketAddr>,
+        handle: tokio::task::AbortHandle,
+    ) {
+        if let Some(addr) = addr {
+            if let Some(prev) = self
+                .shared
+                .bound_listener_handles
+                .lock()
+                .expect("bound_listener_handles")
+                .insert(addr, handle)
+            {
+                prev.abort();
+            }
+        }
     }
 
     pub(super) fn build_local_caps_frame(&self) -> Option<InnerFrame> {
@@ -939,9 +1021,58 @@ impl Node {
         if self.shared.cfg.loopback_only || *self.shared.shutdown.borrow() {
             return;
         }
+        let _guard = self.shared.reconcile_listeners_lock.lock().await;
+        if *self.shared.shutdown.borrow() {
+            return;
+        }
         crate::lan::invalidate_interface_cache();
         let lan_ips = crate::lan::lan_ips();
         let overlay_ips = crate::sidecar::overlay_bind_ips(&self.shared.cfg.overlay);
+
+        let aborted_any = {
+            let mut bound = self
+                .shared
+                .bound_listen_addrs
+                .lock()
+                .expect("bound_listen_addrs");
+            let mut handles = self
+                .shared
+                .bound_listener_handles
+                .lock()
+                .expect("bound_listener_handles");
+            let mut evicted = Vec::new();
+            bound.retain(|a| {
+                let keep = a.ip().is_loopback()
+                    || lan_ips.contains(&a.ip())
+                    || overlay_ips.contains(&a.ip());
+                if !keep {
+                    evicted.push(*a);
+                }
+                keep
+            });
+            let mut any = false;
+            for addr in evicted {
+                if let Some(h) = handles.remove(&addr) {
+                    h.abort();
+                    any = true;
+                }
+            }
+            let stale_keys: Vec<SocketAddr> = handles
+                .keys()
+                .filter(|a| !bound.contains(*a))
+                .copied()
+                .collect();
+            for addr in stale_keys {
+                if let Some(h) = handles.remove(&addr) {
+                    h.abort();
+                    any = true;
+                }
+            }
+            any
+        };
+        if aborted_any {
+            tokio::task::yield_now().await;
+        }
 
         let ctl_port = self.control_port();
         let file_port = self.file_port();
@@ -952,14 +1083,11 @@ impl Node {
             if port == 0 {
                 return Vec::new();
             }
-            let mut bound = self
+            let bound = self
                 .shared
                 .bound_listen_addrs
                 .lock()
                 .expect("bound_listen_addrs");
-            bound.retain(|a| {
-                a.ip().is_loopback() || lan_ips.contains(&a.ip()) || overlay_ips.contains(&a.ip())
-            });
             ips.iter()
                 .map(|ip| SocketAddr::new(*ip, port))
                 .filter(|a| !bound.contains(a))
@@ -976,89 +1104,77 @@ impl Node {
             let lan_missing = missing(&lan_ips, port);
             if !lan_missing.is_empty() {
                 for l in bind_many_optional(&lan_missing).await {
-                    if let Ok(a) = l.local_addr() {
+                    let addr = l.local_addr().ok();
+                    if let Some(a) = addr {
                         self.record_bound_listener(a);
                         if !a.ip().is_loopback() && role == "control" {
                             new_lan_bound = true;
                         }
                     }
-                    match role {
-                        "control" => {
-                            node_accept_loop(
-                                self.clone_handle(),
-                                l,
-                                "control",
-                                |n, s, a| async move { n.accept_one(s, a).await },
-                            );
-                        }
-                        "file" => {
-                            node_file_accept_loop(
-                                self.clone_handle(),
-                                l,
-                                "file",
-                                |n, s, a| async move { n.accept_file(s, a).await },
-                            );
-                        }
-                        "input" => {
-                            node_accept_loop(
-                                self.clone_handle(),
-                                l,
-                                "input",
-                                |n, s, a| async move { n.accept_input(s, a).await },
-                            );
-                        }
-                        _ => {
-                            node_accept_loop(
-                                self.clone_handle(),
-                                l,
-                                "screen",
-                                |n, s, a| async move { n.accept_screen(s, a).await },
-                            );
-                        }
-                    }
+                    let handle = match role {
+                        "control" => node_accept_loop(
+                            self.clone_handle(),
+                            l,
+                            "control",
+                            |n, s, a| async move { n.accept_one(s, a).await },
+                        ),
+                        "file" => node_file_accept_loop(
+                            self.clone_handle(),
+                            l,
+                            "file",
+                            |n, s, a| async move { n.accept_file(s, a).await },
+                        ),
+                        "input" => node_accept_loop(
+                            self.clone_handle(),
+                            l,
+                            "input",
+                            |n, s, a| async move { n.accept_input(s, a).await },
+                        ),
+                        _ => node_accept_loop(
+                            self.clone_handle(),
+                            l,
+                            "screen",
+                            |n, s, a| async move { n.accept_screen(s, a).await },
+                        ),
+                    };
+                    self.record_listener_handle(addr, handle);
                 }
             }
 
             let ov_missing = missing(&overlay_ips, port);
             if !ov_missing.is_empty() {
                 for l in crate::lan::bind_overlay(&ov_missing).await {
-                    if let Ok(a) = l.local_addr() {
+                    let addr = l.local_addr().ok();
+                    if let Some(a) = addr {
                         self.record_bound_listener(a);
                     }
-                    match role {
-                        "control" => {
-                            node_accept_loop(
-                                self.clone_handle(),
-                                l,
-                                "overlay control",
-                                |n, s, a| async move { n.accept_one(s, a).await },
-                            );
-                        }
-                        "file" => {
-                            node_file_accept_loop(
-                                self.clone_handle(),
-                                l,
-                                "overlay file",
-                                |n, s, a| async move { n.accept_file(s, a).await },
-                            );
-                        }
-                        "input" => {
-                            node_accept_loop(
-                                self.clone_handle(),
-                                l,
-                                "overlay input",
-                                |n, s, a| async move { n.accept_input(s, a).await },
-                            );
-                        }
-                        _ => {
-                            node_accept_loop(
-                                self.clone_handle(),
-                                l,
-                                "overlay screen",
-                                |n, s, a| async move { n.accept_screen(s, a).await },
-                            );
-                        }
-                    }
+                    let handle = match role {
+                        "control" => node_accept_loop(
+                            self.clone_handle(),
+                            l,
+                            "overlay control",
+                            |n, s, a| async move { n.accept_one(s, a).await },
+                        ),
+                        "file" => node_file_accept_loop(
+                            self.clone_handle(),
+                            l,
+                            "overlay file",
+                            |n, s, a| async move { n.accept_file(s, a).await },
+                        ),
+                        "input" => node_accept_loop(
+                            self.clone_handle(),
+                            l,
+                            "overlay input",
+                            |n, s, a| async move { n.accept_input(s, a).await },
+                        ),
+                        _ => node_accept_loop(
+                            self.clone_handle(),
+                            l,
+                            "overlay screen",
+                            |n, s, a| async move { n.accept_screen(s, a).await },
+                        ),
+                    };
+                    self.record_listener_handle(addr, handle);
                 }
             }
         }
@@ -1445,24 +1561,29 @@ impl Node {
             let node = self.clone_handle();
             let clock = self.shared.clock.clone();
             let mut stop = self.shared.shutdown.subscribe();
-            self.spawn_session_keepalive(&peer_id, &tx);
+            let wake_grace_until_mono = Arc::new(AtomicU64::new(0));
+            self.spawn_session_keepalive_with_grace(
+                &peer_id,
+                &tx,
+                Some(wake_grace_until_mono.clone()),
+            );
             let my_tx = tx.downgrade();
             self.shared.telemetry.record_session_established();
             tokio::spawn(async move {
+                const POST_WAKE_GRACE_MS: u64 = 15_000;
                 let hb = node.shared.heartbeat_config.lock().expect("hb").clone();
                 let mut live = Liveness::with(
                     std::time::Duration::from_secs(hb.interval_secs.max(1)),
                     std::time::Duration::from_secs(hb.deadline_secs.max(hb.interval_secs)),
-                    clock.unix_ms(),
+                    clock.monotonic_ms(),
                 );
+                let mut last_tick_mono_ms = clock.monotonic_ms();
+                let mut last_tick_wall_ms = clock.unix_ms();
                 loop {
-                    let current_deadline = node
-                        .shared
-                        .heartbeat_config
-                        .lock()
-                        .expect("hb")
-                        .deadline_secs
-                        .max(1);
+                    let (interval_secs, current_deadline) = {
+                        let cfg = node.shared.heartbeat_config.lock().expect("hb");
+                        (cfg.interval_secs.max(1), cfg.deadline_secs.max(1))
+                    };
                     if live.deadline().as_secs() != current_deadline {
                         live.set_deadline(std::time::Duration::from_secs(current_deadline));
                     }
@@ -1475,7 +1596,21 @@ impl Node {
                         outbound = rx.recv() => {
                             match outbound {
                                 Some(frame) => {
-                                    if live.is_expired(clock.unix_ms()) {
+                                    let now_mono = clock.monotonic_ms();
+                                    let now_wall = clock.unix_ms();
+                                    let wake_threshold = interval_secs.saturating_mul(1000).saturating_add(10_000);
+                                    if now_mono.saturating_sub(last_tick_mono_ms) > wake_threshold
+                                        || now_wall.saturating_sub(last_tick_wall_ms) > wake_threshold
+                                    {
+                                        let grace_ms = interval_secs.saturating_mul(1000).max(POST_WAKE_GRACE_MS);
+                                        let new_grace = now_mono.saturating_add(grace_ms);
+                                        wake_grace_until_mono.fetch_max(new_grace, Ordering::AcqRel);
+                                    }
+                                    last_tick_mono_ms = now_mono;
+                                    last_tick_wall_ms = now_wall;
+
+                                    let grace_until = wake_grace_until_mono.load(Ordering::Acquire);
+                                    if now_mono >= grace_until && live.is_expired(now_mono) {
                                         warn!(peer = %peer_id, "session liveness lost");
                                         break;
                                     }
@@ -1493,11 +1628,15 @@ impl Node {
                         inbound = sess.recv_event() => {
                             match inbound {
                                 Ok(ev) => {
-                                    live.on_inbound(clock.unix_ms());
+                                    let now_mono = clock.monotonic_ms();
+                                    let now_wall = clock.unix_ms();
+                                    last_tick_mono_ms = now_mono;
+                                    last_tick_wall_ms = now_wall;
+                                    live.on_inbound(now_mono);
                                     {
                                         let mut live_map = node.shared.live.lock().expect("live");
                                         if let Some(p) = live_map.get_mut(&peer_id) {
-                                            p.last_seen_ms = clock.unix_ms();
+                                            p.last_seen_ms = now_wall;
                                         }
                                     }
                                     if let Err(e) = node.handle_event(&peer_id, ev, &mut sess).await {
@@ -1522,7 +1661,14 @@ impl Node {
                         .lock()
                         .expect("ping_waiters")
                         .remove(&peer_id);
-                    *node.shared.input_seat.lock().expect("seat") = None;
+                    node.clear_input_seat_if_owned_by(&peer_id);
+                    node.teardown_remote_session_for_peer(&peer_id, "peer down")
+                        .await;
+                    node.shared
+                        .pending_out
+                        .lock()
+                        .expect("pending")
+                        .retain(|_, outbound| outbound.peer != peer_id);
                     // Drag reverse path: a peer going down must not leave
                     // pending drop registrations or an in-flight target
                     // session behind — a stale registration would mis-claim
@@ -1582,6 +1728,30 @@ impl Node {
         old
     }
 
+    /// Clear `input_seat` (and matching `input_peer`) only when `peer` owns
+    /// the active roaming seat, never clobbering an unrelated peer's seat.
+    pub(super) fn clear_input_seat_if_owned_by(&self, peer: &DeviceId) {
+        let owns_seat = {
+            let ip = self.shared.input_peer.lock().expect("input_peer");
+            let active_tun = self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel");
+            ip.as_ref() == Some(peer)
+                || active_tun
+                    .as_ref()
+                    .is_some_and(|s| s.peer_id == peer.as_str())
+        };
+        if owns_seat {
+            let mut ip = self.shared.input_peer.lock().expect("input_peer");
+            if ip.as_ref() == Some(peer) {
+                *ip = None;
+            }
+            *self.shared.input_seat.lock().expect("seat") = None;
+        }
+    }
+
     /// Drop the peer's registration if it still belongs to the exiting
     /// session. Returns whether it did (and so whether PeerDown is due).
     pub(super) async fn release_session(
@@ -1614,13 +1784,25 @@ impl Node {
     /// strong owner, so removing or replacing it (forget, block, reconnect)
     /// closes the channel and ends the session task. A strong clone here kept
     /// every superseded session alive as a pinging zombie.
+    #[cfg(test)]
     pub(super) fn spawn_session_keepalive(&self, peer: &DeviceId, tx: &mpsc::Sender<InnerFrame>) {
+        self.spawn_session_keepalive_with_grace(peer, tx, None);
+    }
+
+    fn spawn_session_keepalive_with_grace(
+        &self,
+        peer: &DeviceId,
+        tx: &mpsc::Sender<InnerFrame>,
+        wake_grace_until_mono: Option<Arc<AtomicU64>>,
+    ) {
         let keep_tx = tx.downgrade();
         let keep_clock = self.shared.clock.clone();
         let mut keep_stop = self.shared.shutdown.subscribe();
         let keep_node = self.clone_handle();
         let keep_peer = peer.clone();
         tokio::spawn(async move {
+            const POST_WAKE_GRACE_MS: u64 = 15_000;
+            let mut last_mono_ms = keep_clock.monotonic_ms();
             let mut last_wall_ms = keep_clock.unix_ms();
             loop {
                 let interval_secs = keep_node
@@ -1637,15 +1819,24 @@ impl Node {
                         }
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(interval_secs)) => {
+                        let now_mono_ms = keep_clock.monotonic_ms();
                         let now_ms = keep_clock.unix_ms();
+                        let elapsed_mono_ms = now_mono_ms.saturating_sub(last_mono_ms);
                         let elapsed_wall_ms = now_ms.saturating_sub(last_wall_ms);
+                        last_mono_ms = now_mono_ms;
                         last_wall_ms = now_ms;
-                        if elapsed_wall_ms > interval_secs.saturating_mul(1000).saturating_add(10_000) {
+                        let wake_threshold_ms = interval_secs.saturating_mul(1000).saturating_add(10_000);
+                        if elapsed_mono_ms > wake_threshold_ms || elapsed_wall_ms > wake_threshold_ms {
                             tracing::info!(
+                                elapsed_mono_ms,
                                 elapsed_wall_ms,
                                 interval_secs,
-                                "wall clock jump detected (system wake); reconciling listeners and waking reconnect"
+                                "clock jump detected (system wake); granting grace, reconciling listeners and waking reconnect"
                             );
+                            if let Some(ref grace) = wake_grace_until_mono {
+                                let grace_ms = interval_secs.saturating_mul(1000).max(POST_WAKE_GRACE_MS);
+                                grace.fetch_max(now_mono_ms.saturating_add(grace_ms), Ordering::AcqRel);
+                            }
                             keep_node.reconcile_listeners().await;
                             keep_node.shared.reconnect_wake.notify_one();
                         }
@@ -2173,11 +2364,10 @@ impl Node {
                             .unwrap_or(false)
                     };
                     if is_overlay {
-                        let ips: Vec<String> = lan_ips_str
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
+                        let ips = parse_valid_lan_promotion_ips(lan_ips_str);
+                        if ips.is_empty() {
+                            return Ok(());
+                        }
                         let node = self.clone_handle();
                         let peer_cloned = peer.clone();
                         let Some(guard) = self.shared.lan_promotions.try_begin(peer) else {
@@ -2191,32 +2381,29 @@ impl Node {
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
-                            for ip_str in ips {
+                            for ip in ips {
                                 if !node.peer_on_overlay(&peer_cloned) {
                                     debug!(peer = %peer_cloned, "peer already promoted; skip lan probe");
                                     break;
                                 }
-                                if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
-                                    let target_addr =
-                                        SocketAddr::new(ip, tetherly_net::CONTROL_PORT);
-                                    if let Ok(Ok(stream)) = tokio::time::timeout(
-                                        std::time::Duration::from_millis(200),
-                                        tokio::net::TcpStream::connect(target_addr),
-                                    )
-                                    .await
+                                let target_addr = SocketAddr::new(ip, tetherly_net::CONTROL_PORT);
+                                if let Ok(Ok(stream)) = tokio::time::timeout(
+                                    std::time::Duration::from_millis(200),
+                                    tokio::net::TcpStream::connect(target_addr),
+                                )
+                                .await
+                                {
+                                    let _ = stream.set_nodelay(true);
+                                    info!(peer = %peer_cloned, %target_addr, "lan probe succeeded; promoting from overlay to direct lan");
+                                    if let Some(sess) = node
+                                        .dial_lan_promotion(stream, target_addr, &peer_cloned)
+                                        .await
                                     {
-                                        let _ = stream.set_nodelay(true);
-                                        info!(peer = %peer_cloned, %target_addr, "lan probe succeeded; promoting from overlay to direct lan");
-                                        if let Some(sess) = node
-                                            .dial_lan_promotion(stream, target_addr, &peer_cloned)
-                                            .await
-                                        {
-                                            node.attach(sess).await;
-                                            if node.input_channel_open().await {
-                                                let _ = node.open_input(&peer_cloned).await;
-                                            }
-                                            break;
+                                        node.attach(sess).await;
+                                        if node.input_channel_open().await {
+                                            let _ = node.open_input(&peer_cloned).await;
                                         }
+                                        break;
                                     }
                                 }
                             }
@@ -2655,6 +2842,7 @@ mod tests {
                     name: "payload.bin".into(),
                     source: OutboundSource::Bytes(vec![1, 2, 3]),
                     size: 3,
+                    created_mono_ms: node.shared.clock.monotonic_ms(),
                 },
             );
             node.shared
@@ -3340,6 +3528,56 @@ mod tests {
 
         // Exactly one failure counted overall.
         assert_eq!(node.transfer_stats().failed_count, 1);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lanips_promotion_filters_invalid_and_caps_addresses() {
+        let raw = "127.0.0.1, ::1, 0.0.0.0, ::, 224.0.0.1, ff02::1, 255.255.255.255, \
+                   8.8.8.8, 1.1.1.1, 100.64.0.1, 10.144.144.5, 2001:db8::1, not-an-ip, \
+                   192.168.1.10, 192.168.1.10, 10.0.0.1, 172.16.0.2, 169.254.1.2, \
+                   fd12:3456:789a::1, fe80::1, 192.168.2.1, 192.168.2.2, 192.168.2.3, 192.168.2.4";
+        let parsed = super::parse_valid_lan_promotion_ips(raw);
+        assert_eq!(parsed.len(), super::MAX_LAN_PROMOTION_IPS);
+        let expected: Vec<std::net::IpAddr> = vec![
+            "192.168.1.10".parse::<std::net::IpAddr>().unwrap(),
+            "10.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+            "172.16.0.2".parse::<std::net::IpAddr>().unwrap(),
+            "169.254.1.2".parse::<std::net::IpAddr>().unwrap(),
+            "fd12:3456:789a::1".parse::<std::net::IpAddr>().unwrap(),
+            "fe80::1".parse::<std::net::IpAddr>().unwrap(),
+            "192.168.2.1".parse::<std::net::IpAddr>().unwrap(),
+            "192.168.2.2".parse::<std::net::IpAddr>().unwrap(),
+        ];
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn peer_down_preserves_unrelated_peer_roaming_seat() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("peer-down-seat");
+        let peer_a = DeviceId::from_id_pk(&[11u8; 32]);
+        let peer_b = DeviceId::from_id_pk(&[22u8; 32]);
+
+        *node.shared.input_peer.lock().unwrap() = Some(peer_b.clone());
+        *node.shared.input_seat.lock().unwrap() = Some(tetherly_core::CursorSeat::Remote);
+
+        // Unrelated peer A going down must not clobber peer B's roaming seat.
+        node.clear_input_seat_if_owned_by(&peer_a);
+        assert_eq!(
+            *node.shared.input_seat.lock().unwrap(),
+            Some(tetherly_core::CursorSeat::Remote)
+        );
+        assert_eq!(
+            *node.shared.input_peer.lock().unwrap(),
+            Some(peer_b.clone())
+        );
+
+        // Active peer B going down clears its own roaming seat and input_peer.
+        node.clear_input_seat_if_owned_by(&peer_b);
+        assert_eq!(*node.shared.input_seat.lock().unwrap(), None);
+        assert_eq!(*node.shared.input_peer.lock().unwrap(), None);
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);

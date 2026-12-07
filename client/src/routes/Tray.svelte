@@ -77,7 +77,7 @@
   import type { Api } from "../lib/api/client";
   import { onMount } from "svelte";
   import { emitter } from "../lib/transport/traybridge";
-  import { isTauri, listenWindowVisibility } from "../lib/transport/tauri";
+  import { isTauri, listenTrayShown } from "../lib/transport/tauri";
   import { brandLogo, brandName } from "../lib/brand";
   import Icon from "../lib/ui/Icon.svelte";
 
@@ -209,7 +209,6 @@
     scheduleResize?.();
   }
   function measureTraySize(): TraySize | null {
-    if (typeof document !== "undefined" && document.hidden) return null;
     if (!topEl || !viewEl || !stackEl || !footEl) return null;
     const cs = getComputedStyle(viewEl);
     const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
@@ -236,11 +235,7 @@
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onWake);
     }
-    const unsubVis = isTauri()
-      ? listenWindowVisibility((visible) => {
-          if (visible) reportHeight();
-        })
-      : null;
+    const unsubShown = isTauri() ? listenTrayShown(() => reportHeight()) : null;
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => reportHeight()) : null;
     if (ro) {
       for (const el of [topEl, stackEl, footEl]) if (el) ro.observe(el);
@@ -250,7 +245,7 @@
       scheduleResize = null;
       coalescer.dispose();
       ro?.disconnect();
-      unsubVis?.();
+      unsubShown?.();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("focus", onWake);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);

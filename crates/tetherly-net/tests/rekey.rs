@@ -230,3 +230,129 @@ async fn send_cancelled_mid_write_keeps_the_stream_and_rekey_intact() {
         "every completed frame plus the cancelled-but-committed one must arrive exactly once"
     );
 }
+
+async fn raw_trusted_responder_handshake(
+    stream: TcpStream,
+    server_id: &Identity,
+    server_hello: &tetherly_core::hello::Hello,
+) -> (
+    tokio::net::tcp::OwnedReadHalf,
+    tokio::net::tcp::OwnedWriteHalf,
+    tetherly_crypto::noise::NoiseTransport,
+) {
+    use tetherly_crypto::noise::{prologue, NoiseHandshake};
+    use tetherly_net::codec::{read_len_prefixed, write_len_prefixed};
+
+    let (mut reader, mut writer) = stream.into_split();
+    let client_bytes = read_len_prefixed(&mut reader).await.unwrap();
+    let client_hello = tetherly_core::hello::Hello::from_bytes(&client_bytes).unwrap();
+    write_len_prefixed(&mut writer, &server_hello.to_canonical_bytes().unwrap())
+        .await
+        .unwrap();
+
+    let p = prologue(server_hello, &client_hello).unwrap();
+    let mut hs = NoiseHandshake::responder(server_id, &p).unwrap();
+    let m1 = read_len_prefixed(&mut reader).await.unwrap();
+    hs.read_message(&m1).unwrap();
+    let m2 = hs.write_message(b"").unwrap();
+    write_len_prefixed(&mut writer, &m2).await.unwrap();
+    (reader, writer, hs.into_transport().unwrap())
+}
+
+#[tokio::test]
+async fn initiator_rejects_unsolicited_tag_rekey() {
+    use tetherly_core::session::commit_trust;
+    use tetherly_net::codec::{write_tagged, TAG_REKEY};
+    use tetherly_net::NetError;
+
+    let server_cfg = cfg(0x61, "server");
+    let server_hello = server_cfg.identity.hello(
+        "server",
+        "linux",
+        &["notify", "clip", "file", "input", "screen"],
+    );
+    let mut client_cfg = cfg(0x62, "client");
+    {
+        let mut store = client_cfg.trust.lock().unwrap();
+        commit_trust(
+            &mut *store,
+            &server_hello,
+            SystemClock.unix_ms(),
+            "server".into(),
+        )
+        .unwrap();
+    }
+    client_cfg.pin = None;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_id = server_cfg.identity.clone();
+    let sh = server_hello.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_r, mut w, _tr) = raw_trusted_responder_handshake(stream, &server_id, &sh).await;
+        write_tagged(&mut w, TAG_REKEY, b"unsolicited")
+            .await
+            .unwrap();
+    });
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let mut sess = dial_session(stream, addr, &client_cfg).await.unwrap();
+    let err = sess.recv_inner().await.unwrap_err();
+    assert!(matches!(err, NetError::Handshake), "{err:?}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn initiator_rejects_rekey_pending_overflow() {
+    use tetherly_core::session::commit_trust;
+    use tetherly_net::codec::{write_tagged, TaggedReader, TAG_DATA, TAG_REKEY};
+    use tetherly_net::NetError;
+
+    let server_cfg = cfg(0x71, "server");
+    let server_hello = server_cfg.identity.hello(
+        "server",
+        "linux",
+        &["notify", "clip", "file", "input", "screen"],
+    );
+    let mut client_cfg = cfg(0x72, "client");
+    {
+        let mut store = client_cfg.trust.lock().unwrap();
+        commit_trust(
+            &mut *store,
+            &server_hello,
+            SystemClock.unix_ms(),
+            "server".into(),
+        )
+        .unwrap();
+    }
+    client_cfg.pin = None;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_id = server_cfg.identity.clone();
+    let sh = server_hello.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut r, mut w, mut tr) = raw_trusted_responder_handshake(stream, &server_id, &sh).await;
+        let mut tr_reader = TaggedReader::new();
+        let (tag, _) = tr_reader.read_tagged(&mut r).await.unwrap();
+        assert_eq!(tag, TAG_REKEY);
+        // Flood > MAX_REKEY_PENDING_FRAMES (128) old-transport frames without sending m2.
+        for i in 1..=130u64 {
+            let mut f = ping(i);
+            f.msg_id = i;
+            let ct = tr.encrypt(&f.encode().unwrap()).unwrap();
+            if write_tagged(&mut w, TAG_DATA, &ct).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let mut sess = dial_session(stream, addr, &client_cfg).await.unwrap();
+    sess.debug_force_rekey_due();
+    let err = sess.send_inner(ping(1)).await.unwrap_err();
+    assert!(matches!(err, NetError::Handshake), "{err:?}");
+    server.await.unwrap();
+}

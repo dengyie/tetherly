@@ -22,6 +22,7 @@ class NotifyListener : NotificationListenerService() {
     private val handler = Handler(Looper.getMainLooper())
     private val pendingReplies = QuickReplyQueue()
     private var drainScheduled = false
+    private var listenerConnected = false
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -29,10 +30,12 @@ class NotifyListener : NotificationListenerService() {
         // Android 15 timeout recovery path. Starting it here avoids a second
         // attach that could replace the service-owned session.
         ForegroundKeep.start(this)
+        listenerConnected = true
         scheduleDrain()
     }
 
     override fun onDestroy() {
+        listenerConnected = false
         handler.removeCallbacksAndMessages(null)
         drainScheduled = false
         pendingReplies.clear()
@@ -52,6 +55,7 @@ class NotifyListener : NotificationListenerService() {
         // session and foreground service running; the rebind lands in
         // onListenerConnected, whose start is idempotent.
         // (SessionOwnershipPolicy: LISTENER_DISCONNECTED -> no teardown.)
+        listenerConnected = false
         drainReplies()
         handler.removeCallbacksAndMessages(null)
         drainScheduled = false
@@ -109,13 +113,13 @@ class NotifyListener : NotificationListenerService() {
             // There is no native callback when a reply arrives; keep polling
             // while the listener is connected so a reply does not depend on a
             // later notification-post event.
-            scheduleDrain()
+            if (listenerConnected) scheduleDrain()
             return
         }
         val active = try {
             activeNotifications
         } catch (_: Exception) {
-            scheduleDrain()
+            if (listenerConnected) scheduleDrain()
             return
         }
         for (pending in pendingReplies.takeAttempts(now)) {
@@ -130,7 +134,7 @@ class NotifyListener : NotificationListenerService() {
                 Log.i(TAG, "quick reply expired before delivery")
             }
         }
-        if (pendingReplies.hasPending(now)) scheduleDrain()
+        if (listenerConnected || pendingReplies.hasPending(now)) scheduleDrain()
     }
 
     private fun scheduleDrain(delayMs: Long = REPLY_RETRY_INTERVAL_MS) {

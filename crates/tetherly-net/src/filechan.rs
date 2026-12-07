@@ -432,10 +432,18 @@ where
         let nonce = counter_nonce(counter);
         update_chunk_aad(&mut aad, id_len, chan_offset);
         cipher.open_into(&nonce, &aad, &ct_buf, &mut pt_buf)?;
-        out.extend_from_slice(&pt_buf);
-        if out.len() as u64 > total {
+        let chunk_len = pt_buf.len();
+        if chunk_len == 0 {
+            return Err(NetError::Handshake);
+        }
+        let next_len = out.len() as u64 + chunk_len as u64;
+        if next_len > total {
             return Err(NetError::TooLarge);
         }
+        if next_len < total && chunk_len != CHUNK {
+            return Err(NetError::Handshake);
+        }
+        out.extend_from_slice(&pt_buf);
         on_chunk(out, out.len() as u64)?;
     }
     if out.len() as u64 != total {
@@ -523,12 +531,19 @@ where
         update_chunk_aad(&mut aad, id_len, chan_offset);
         cipher.open_into(&nonce, &aad, &ct_buf, &mut pt_buf)?;
         let chunk_len = pt_buf.len();
-        if received + chunk_len as u64 > total {
+        if chunk_len == 0 {
+            return Err(NetError::Handshake);
+        }
+        let next_received = received + chunk_len as u64;
+        if next_received > total {
             return Err(NetError::TooLarge);
+        }
+        if next_received < total && chunk_len != CHUNK {
+            return Err(NetError::Handshake);
         }
         hasher.update(&pt_buf);
         timed_write_all(w, &pt_buf, FILE_CHUNK_TIMEOUT).await?;
-        received += chunk_len as u64;
+        received = next_received;
         on_chunk(chan_offset, chunk_len)?;
     }
     if received != total {
@@ -1030,5 +1045,50 @@ mod tests {
             .await
             .unwrap();
         assert!(recv_digest_trailer(&mut b, &token, "tr_a").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_chunk_and_short_non_final_chunk_are_rejected() {
+        let token = [4u8; 32];
+
+        // 1. Empty chunk (chunk_len == 0) must be rejected so counter/offset cannot stall.
+        let (mut w, mut r) = duplex(64 * 1024);
+        let empty_ct = aead_seal(&token, &counter_nonce(1), &aad_for("tr_z", 0), b"").unwrap();
+        tokio::spawn(async move {
+            w.write_all(&FILE_MAGIC_V2).await.unwrap();
+            write_len_prefixed(&mut w, b"tr_z").await.unwrap();
+            write_len_prefixed(&mut w, &10u64.to_be_bytes())
+                .await
+                .unwrap();
+            write_len_prefixed(&mut w, &0u64.to_be_bytes())
+                .await
+                .unwrap();
+            write_len_prefixed(&mut w, &empty_ct).await.unwrap();
+        });
+        let mut out = Vec::new();
+        let err = recv_chunks_into(&mut r, &token, "tr_z", u64::MAX, &mut out, |_, _| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NetError::Handshake), "{err:?}");
+
+        // 2. Short non-final chunk (chunk_len != CHUNK while next < total) must be rejected.
+        let (mut w, mut r) = duplex(64 * 1024);
+        let short_ct = aead_seal(&token, &counter_nonce(1), &aad_for("tr_s", 0), b"short").unwrap();
+        tokio::spawn(async move {
+            w.write_all(&FILE_MAGIC_V2).await.unwrap();
+            write_len_prefixed(&mut w, b"tr_s").await.unwrap();
+            write_len_prefixed(&mut w, &(CHUNK as u64 + 5).to_be_bytes())
+                .await
+                .unwrap();
+            write_len_prefixed(&mut w, &0u64.to_be_bytes())
+                .await
+                .unwrap();
+            write_len_prefixed(&mut w, &short_ct).await.unwrap();
+        });
+        let mut out = Vec::new();
+        let err = recv_chunks_into(&mut r, &token, "tr_s", u64::MAX, &mut out, |_, _| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NetError::Handshake), "{err:?}");
     }
 }

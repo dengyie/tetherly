@@ -2146,12 +2146,31 @@ impl Node {
                                         } else {
                                             node.shared.screen_codec.clone()
                                         };
-                                        match codec.decompress_frame(
-                                            &sf.bytes,
-                                            sf.rect.w,
-                                            sf.rect.h,
-                                            sf.raw_len(),
-                                        ) {
+                                        let (sf, decomp_res) = match tokio::task::spawn_blocking(
+                                            move || {
+                                                let expected_len = sf.raw_len();
+                                                let res = codec.decompress_frame(
+                                                    &sf.bytes,
+                                                    sf.rect.w,
+                                                    sf.rect.h,
+                                                    expected_len,
+                                                );
+                                                (sf, res)
+                                            },
+                                        )
+                                        .await
+                                        {
+                                            Ok(pair) => pair,
+                                            Err(join) => {
+                                                tracing::warn!(%join, "screen decode task panicked; closing viewer");
+                                                node.set_screen_last_error(format!(
+                                                    "screen decode task: {join}"
+                                                ));
+                                                close_reason = "decode_task_error";
+                                                break;
+                                            }
+                                        };
+                                        match decomp_res {
                                             Ok(raw) if raw.is_empty() => {
                                                 // Decoder buffered SPS/PPS or reference frame (Ok(None));
                                                 // ACK the sequence so sender in_flight never leaks.
@@ -2184,17 +2203,6 @@ impl Node {
                                                     "screen decode error on seq {}: {e}",
                                                     sf.seq
                                                 ));
-                                                if let Ok(Some(ack_seq)) = receiver.apply(&sf) {
-                                                    *node.shared.screen_rx_stats.lock().expect("screen rx") =
-                                                        receiver.stats();
-                                                    let ack = ControlMsg::Ack { seq: ack_seq };
-                                                    if let Ok(f) = ack.to_frame() {
-                                                        let a_len = (f.payload.len() + 12) as u64;
-                                                        if sess.send_bounded(f).await.is_ok() {
-                                                            node.shared.telemetry.record_screen_tx(a_len);
-                                                        }
-                                                    }
-                                                }
                                                 let req = ControlMsg::KeyframeRequest;
                                                 if let Ok(f) = req.to_frame() {
                                                     let r_len = (f.payload.len() + 12) as u64;
@@ -2209,7 +2217,10 @@ impl Node {
                                         sf
                                     };
                                     let present_frame = if codec_tag == tetherly_core::SCREEN_COMPRESS_TILE_GRID {
-                                        let (need_recovery, frame_opt, nack_opt) = {
+                                        let node_dec = node.clone_handle();
+                                        let (need_recovery, frame_opt, nack_opt) =
+                                            match tokio::task::spawn_blocking(move || {
+                                                let node = node_dec;
                                             match present_frame.decode_tile_grid() {
                                                 Ok((_tile_size, total_tiles, dirty_tiles)) => {
                                                     let mut canvas_guard = node.shared.screen_receiver_canvas.write().unwrap();
@@ -2404,6 +2415,15 @@ impl Node {
                                                     (true, None, None)
                                                 }
                                             }
+                                        })
+                                        .await
+                                        {
+                                            Ok(res) => res,
+                                            Err(join) => {
+                                                tracing::warn!(%join, "tile grid decode task failed; closing viewer");
+                                                close_reason = "decode_task_error";
+                                                break;
+                                            }
                                         };
                                         if let Some((s, tidx)) = nack_opt {
                                             let nack = ControlMsg::TileNackRequest {
@@ -2430,7 +2450,10 @@ impl Node {
                                         }
                                         frame_opt.unwrap()
                                     } else if codec_tag == tetherly_core::SCREEN_COMPRESS_TILE_BATCH {
-                                        let (need_recovery, frame_opt) = {
+                                        let node_dec = node.clone_handle();
+                                        let (need_recovery, frame_opt) =
+                                            match tokio::task::spawn_blocking(move || {
+                                                let node = node_dec;
                                             match present_frame.decode_tile_batch() {
                                                 Ok((batch_id, chunk_index, total_chunks, _tile_size, _total_tiles, dirty_tiles)) => {
                                                     let mut canvas_guard = node.shared.screen_receiver_canvas.write().unwrap();
@@ -2594,6 +2617,15 @@ impl Node {
                                                     (true, None)
                                                 }
                                             }
+                                        })
+                                        .await
+                                        {
+                                            Ok(res) => res,
+                                            Err(join) => {
+                                                tracing::warn!(%join, "tile batch decode task failed; closing viewer");
+                                                close_reason = "decode_task_error";
+                                                break;
+                                            }
                                         };
                                         if need_recovery {
                                             let req = ControlMsg::KeyframeRequest;
@@ -2610,7 +2642,10 @@ impl Node {
                                             None => continue,
                                         }
                                     } else if codec_tag == tetherly_core::SCREEN_COMPRESS_TILE_CACHE {
-                                        let (need_recovery, frame_opt) = {
+                                        let node_dec = node.clone_handle();
+                                        let (need_recovery, frame_opt) =
+                                            match tokio::task::spawn_blocking(move || {
+                                                let node = node_dec;
                                             match present_frame.decode_tile_cache() {
                                                 Ok((_tile_size, _total_tiles, entries)) => {
                                                     let mut canvas_guard = node.shared.screen_receiver_canvas.write().unwrap();
@@ -2803,6 +2838,15 @@ impl Node {
                                                     (true, None)
                                                 }
                                             }
+                                        })
+                                        .await
+                                        {
+                                            Ok(res) => res,
+                                            Err(join) => {
+                                                tracing::warn!(%join, "tile cache decode task failed; closing viewer");
+                                                close_reason = "decode_task_error";
+                                                break;
+                                            }
                                         };
                                         if need_recovery {
                                             let req = ControlMsg::KeyframeRequest;
@@ -2816,7 +2860,10 @@ impl Node {
                                         }
                                         frame_opt.unwrap()
                                     } else if codec_tag == tetherly_core::SCREEN_COMPRESS_MOTION_SCROLL {
-                                        let (need_recovery, frame_opt) = {
+                                        let node_dec = node.clone_handle();
+                                        let (need_recovery, frame_opt) =
+                                            match tokio::task::spawn_blocking(move || {
+                                                let node = node_dec;
                                             match present_frame.decode_motion_scroll() {
                                                 Ok((dx, dy, exposed_rect, compressed_patch)) => {
                                                     let patch_raw_len = (exposed_rect.width as usize) * (exposed_rect.height as usize) * 4;
@@ -2882,6 +2929,15 @@ impl Node {
                                                     tracing::warn!(%e, "decode_motion_scroll failed; requesting keyframe recovery");
                                                     (true, None)
                                                 }
+                                            }
+                                        })
+                                        .await
+                                        {
+                                            Ok(res) => res,
+                                            Err(join) => {
+                                                tracing::warn!(%join, "motion scroll decode task failed; closing viewer");
+                                                close_reason = "decode_task_error";
+                                                break;
                                             }
                                         };
                                         if need_recovery {
@@ -3292,26 +3348,30 @@ impl Node {
     /// in CI via `MemoryScreenSource`; real capture is Manual-required.
     pub async fn screen_send_frame(&self) -> Result<bool, CoreError> {
         // Grab is the expensive step (DXGI map, adb pipe read): skip it
-        // entirely unless a visitor is actually streaming.
-        if !self
-            .shared
-            .screen_engine
-            .lock()
-            .expect("screen")
-            .state()
-            .is_streaming()
-        {
-            return Ok(false);
+        // entirely unless a visitor is actually streaming. Reap stale in-flight
+        // entries on every pump tick before grab() so static desktops never
+        // stall congestion recovery.
+        let now_us = self.shared.clock.unix_us();
+        let (is_ready, stalled) = {
+            let mut engine = self.shared.screen_engine.lock().expect("screen");
+            if !engine.state().is_streaming() {
+                return Ok(false);
+            }
+            let stalled = engine.reap_stale_in_flight(now_us);
+            let ready = engine.is_pacing_ready(now_us);
+            (ready, stalled)
+        };
+        if stalled {
+            self.shared.screen_source.force_idr();
+            if let Some(sel) = &self.shared.screen_encode_codec {
+                sel.force_idr();
+            }
+            warn!(
+                "screen in-flight stall detected (>2s without ack); reset in_flight and requested IDR"
+            );
         }
         // ADR-083 / v1.97: Frame pacing check. Skip capture if pacing interval has not elapsed.
-        let now_us = self.shared.clock.unix_us();
-        if !self
-            .shared
-            .screen_engine
-            .lock()
-            .expect("screen")
-            .is_pacing_ready(now_us)
-        {
+        if !is_ready {
             return Ok(false);
         }
         // ADR-078 / v1.92: the first frame of a stream picks the H.264 tier
@@ -3555,9 +3615,68 @@ impl Node {
         // Executing means we are on the blocking pool by tokio's
         // spawn_blocking contract (see the FEC site note).
         Self::record_encode_thread("pump", &shared.screen_encode_thread);
-        let mut engine = shared.screen_engine.lock().expect("screen");
         let now_us = shared.clock.unix_us();
-        if engine.reap_stale_in_flight(now_us) {
+        let (stalled, is_congested) = {
+            let mut engine = shared.screen_engine.lock().expect("screen");
+            let stalled = engine.reap_stale_in_flight(now_us);
+            // Congestion control / adaptive backpressure (ADR-080 / ADR-082):
+            // When link is congested (in_flight >= 8 or RTT >= 250ms), drop non-initial frames
+            // to eliminate bufferbloat and socket stall while maintaining presentation continuity.
+            // On drop, AIMD multiplicative decrease cuts bitrate by 20% and arms an immediate IDR.
+            if engine.is_congested()
+                && engine.stats().sent > 0
+                && !saliency_cfg.enabled
+                && !lod_cfg.enabled
+            {
+                if svc_cfg.is_enabled() && (frame.seq % 2 != 0) {
+                    shared
+                        .screen_svc_t1_frames_dropped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let raw_bytes =
+                        (frame.rect.w as u64) * (frame.rect.h as u64) * (frame.format.bpp() as u64);
+                    shared
+                        .screen_svc_saved_bytes
+                        .fetch_add(raw_bytes, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(None);
+                }
+                engine.record_drop_with_time(now_us);
+                engine.consume_pacing(now_us);
+                let new_rate = engine.bitrate_bps();
+                let new_fps = engine.fps_target();
+                let new_scale = engine.scale_pct();
+                let in_flight_cnt = engine.in_flight_count();
+                let rtt_latest = engine.stats().rtt_latest_us;
+                let health_str = engine.network_health().as_str();
+                drop(engine);
+                if stalled {
+                    warn!(
+                        "screen in-flight stall detected (>2s without ack); reset in_flight and requested IDR"
+                    );
+                }
+                shared.screen_source.force_idr();
+                if let Some(sel) = &shared.screen_encode_codec {
+                    sel.force_idr();
+                    sel.set_bitrate_bps(new_rate);
+                    sel.set_fps(new_fps);
+                    sel.set_scale_pct(new_scale);
+                }
+                shared.screen_source.set_bitrate_bps(new_rate);
+                shared.screen_source.set_fps(new_fps);
+                shared.screen_source.set_scale_pct(new_scale);
+                warn!(
+                    in_flight = in_flight_cnt,
+                    rtt_latest = ?rtt_latest,
+                    bitrate_bps = new_rate,
+                    fps_target = new_fps,
+                    scale_pct = new_scale,
+                    health = %health_str,
+                    "screen channel congested; dropping non-initial capture frame; flagged IDR and adapted 4D matrix"
+                );
+                return Ok(None);
+            }
+            (stalled, engine.is_congested())
+        };
+        if stalled {
             shared.screen_source.force_idr();
             if let Some(sel) = &shared.screen_encode_codec {
                 sel.force_idr();
@@ -3565,52 +3684,6 @@ impl Node {
             warn!(
                 "screen in-flight stall detected (>2s without ack); reset in_flight and requested IDR"
             );
-        }
-        // Congestion control / adaptive backpressure (ADR-080 / ADR-082):
-        // When link is congested (in_flight >= 4 or RTT >= 250ms), drop non-initial frames
-        // to eliminate bufferbloat and socket stall while maintaining presentation continuity.
-        // On drop, AIMD multiplicative decrease cuts bitrate by 20% and arms an immediate IDR.
-        if engine.is_congested()
-            && engine.stats().sent > 0
-            && !saliency_cfg.enabled
-            && !lod_cfg.enabled
-        {
-            if svc_cfg.is_enabled() && (frame.seq % 2 != 0) {
-                shared
-                    .screen_svc_t1_frames_dropped
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let raw_bytes =
-                    (frame.rect.w as u64) * (frame.rect.h as u64) * (frame.format.bpp() as u64);
-                shared
-                    .screen_svc_saved_bytes
-                    .fetch_add(raw_bytes, std::sync::atomic::Ordering::Relaxed);
-                return Ok(None);
-            }
-            engine.record_drop_with_time(now_us);
-            engine.consume_pacing(now_us);
-            let new_rate = engine.bitrate_bps();
-            let new_fps = engine.fps_target();
-            let new_scale = engine.scale_pct();
-            shared.screen_source.force_idr();
-            if let Some(sel) = &shared.screen_encode_codec {
-                sel.force_idr();
-                sel.set_bitrate_bps(new_rate);
-                sel.set_fps(new_fps);
-                sel.set_scale_pct(new_scale);
-            }
-            shared.screen_source.set_bitrate_bps(new_rate);
-            shared.screen_source.set_fps(new_fps);
-            shared.screen_source.set_scale_pct(new_scale);
-            warn!(
-                in_flight = engine.in_flight_count(),
-                rtt_latest = ?engine.stats().rtt_latest_us,
-                bitrate_bps = new_rate,
-                fps_target = new_fps,
-                scale_pct = new_scale,
-                health = %engine.network_health().as_str(),
-                "screen channel congested; dropping non-initial capture frame; flagged IDR and adapted 4D matrix"
-            );
-            return Ok(None);
         }
 
         // ADR-089 Screen Damage Detection & Adaptive Squelch:
@@ -3747,7 +3820,6 @@ impl Node {
         let focus_cfg = *shared.screen_focus_config.read().unwrap();
         let palette_cfg = *shared.screen_tile_palette_config.read().unwrap();
         let predict_cfg = *shared.screen_tile_predict_config.read().unwrap();
-        let is_congested = engine.is_congested();
         let cursor_pos = if focus_cfg.enabled {
             let stats = shared
                 .screen_cursor_stats
@@ -4986,35 +5058,115 @@ impl Node {
                 sel.force_idr();
             }
         }
+        const SCREEN_FRAME_HEADER_LEN: usize = 31;
+        let fits_wire_budget = |f: &ScreenFrame| {
+            SCREEN_FRAME_HEADER_LEN.saturating_add(f.bytes.len())
+                <= tetherly_core::screen::SCREEN_PAYLOAD_MAX
+        };
         let mut frame = frame;
         let full_frame_codec = shared.screen_full_frame_codec.read().unwrap().clone();
         if !frame.compressed() {
-            if let Some(codec) = full_frame_codec {
+            let mut compressed_candidate: Option<ScreenFrame> = None;
+            if let Some(ref codec) = full_frame_codec {
                 let encoded = codec.compress_frame(&frame.bytes, frame.rect.w, frame.rect.h)?;
                 if encoded.is_empty() {
+                    let mut engine = shared.screen_engine.lock().expect("screen");
                     engine.consume_pacing(now_us);
                     return Ok(None);
                 }
                 if encoded.len() < frame.bytes.len() {
-                    frame = ScreenFrame {
+                    compressed_candidate = Some(ScreenFrame {
+                        seq: frame.seq,
+                        rect: frame.rect,
+                        format: frame.format,
                         codec_tag: codec.wire_tag(),
+                        stride: frame.stride,
                         bytes: encoded,
-                        ..frame
-                    };
+                    });
+                }
+            }
+            if let Some(cand) = compressed_candidate.take().filter(fits_wire_budget) {
+                frame = cand;
+            } else {
+                // Frame still exceeds SCREEN_PAYLOAD_MAX (or full-frame codec was unset/unshrunk).
+                // Try lossless Zstd fallback and progressive downscale + compress so Manual
+                // presets (e.g. lossless/sharp on 4K/5K) recover instead of dropping endlessly.
+                let fallback_codec = full_frame_codec
+                    .as_deref()
+                    .unwrap_or(shared.screen_codec.as_ref());
+                let mut recovered: Option<ScreenFrame> = None;
+                if !fits_wire_budget(&frame) {
+                    if let Ok(z) =
+                        shared
+                            .screen_codec
+                            .compress_frame(&frame.bytes, frame.rect.w, frame.rect.h)
+                    {
+                        if !z.is_empty() && z.len() < frame.bytes.len() {
+                            let cand = ScreenFrame {
+                                seq: frame.seq,
+                                rect: frame.rect,
+                                format: frame.format,
+                                codec_tag: shared.screen_codec.wire_tag(),
+                                stride: frame.stride,
+                                bytes: z,
+                            };
+                            if fits_wire_budget(&cand) {
+                                recovered = Some(cand);
+                            }
+                        }
+                    }
+                }
+                if recovered.is_none() && !fits_wire_budget(&frame) {
+                    for pct in [75u32, 50, 25] {
+                        let Ok(scaled) = tetherly_core::screen::downscale_frame(&frame, pct) else {
+                            continue;
+                        };
+                        if let Ok(enc) = fallback_codec.compress_frame(
+                            &scaled.bytes,
+                            scaled.rect.w,
+                            scaled.rect.h,
+                        ) {
+                            if !enc.is_empty() && enc.len() < scaled.bytes.len() {
+                                let cand = ScreenFrame {
+                                    seq: scaled.seq,
+                                    rect: scaled.rect,
+                                    format: scaled.format,
+                                    codec_tag: fallback_codec.wire_tag(),
+                                    stride: scaled.stride,
+                                    bytes: enc,
+                                };
+                                if fits_wire_budget(&cand) {
+                                    recovered = Some(cand);
+                                    break;
+                                }
+                            }
+                        }
+                        if fits_wire_budget(&scaled) {
+                            recovered = Some(scaled);
+                            break;
+                        }
+                    }
+                }
+                if let Some(rec) = recovered {
+                    frame = rec;
+                } else if let Some(cand) = compressed_candidate {
+                    frame = cand;
                 }
             }
         }
         // Guard against any single frame exceeding the compressed wire budget
         // (`SCREEN_PAYLOAD_MAX`) before queuing or advancing `in_flight`.
-        const SCREEN_FRAME_HEADER_LEN: usize = 31;
-        if SCREEN_FRAME_HEADER_LEN.saturating_add(frame.bytes.len())
-            > tetherly_core::screen::SCREEN_PAYLOAD_MAX
-        {
-            engine.record_drop_with_time(now_us);
-            engine.consume_pacing(now_us);
-            let new_rate = engine.bitrate_bps();
-            let new_fps = engine.fps_target();
-            let new_scale = engine.scale_pct();
+        if !fits_wire_budget(&frame) {
+            let (new_rate, new_fps, new_scale) = {
+                let mut engine = shared.screen_engine.lock().expect("screen");
+                engine.record_drop_with_time(now_us);
+                engine.consume_pacing(now_us);
+                (
+                    engine.bitrate_bps(),
+                    engine.fps_target(),
+                    engine.scale_pct(),
+                )
+            };
             shared.screen_source.force_idr();
             if let Some(sel) = &shared.screen_encode_codec {
                 sel.force_idr();
@@ -5048,18 +5200,29 @@ impl Node {
         let log_w = frame.rect.w;
         let log_h = frame.rect.h;
         let log_wire_bytes = frame.bytes.len();
-        let pushed = engine.push_with_damage_time(frame, effective_dirty, dirty_ratio, now_us);
+        let (pushed, sent_count, mut outbound) = {
+            let mut engine = shared.screen_engine.lock().expect("screen");
+            let pushed = engine.push_with_damage_time(frame, effective_dirty, dirty_ratio, now_us);
+            if pushed.is_none() {
+                engine.consume_pacing(now_us);
+                (None, 0, Vec::new())
+            } else {
+                let sent_count = engine.stats().sent;
+                engine.consume_pacing(now_us);
+                let outbound = engine.drain();
+                (pushed, sent_count, outbound)
+            }
+        };
         if pushed.is_none() {
             // Suppressed by adaptive squelch due to static screen; reset H.264
             // encoder reference if we compressed a frame that got dropped.
             if let Some(sel) = &shared.screen_encode_codec {
                 sel.force_idr();
             }
-            engine.consume_pacing(now_us);
             return Ok(None);
         }
         if let Some(pseq) = pushed {
-            if engine.stats().sent == 1 {
+            if sent_count == 1 {
                 tracing::info!(
                     seq = pseq,
                     codec_tag = log_codec_tag,
@@ -5077,8 +5240,6 @@ impl Node {
                 }
             }
         }
-        engine.consume_pacing(now_us);
-        let mut outbound = engine.drain();
         if let Some(chunks) = tile_batch_chunks_opt {
             if let Some(pseq) = pushed {
                 if let Some(first) = outbound.first_mut() {
@@ -5245,8 +5406,27 @@ impl Node {
                 match tx.try_send(frag) {
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        let mut engine = self.shared.screen_engine.lock().expect("screen");
-                        engine.rollback_in_flight(frame_seq);
+                        let now_us = self.shared.clock.unix_us();
+                        let (new_rate, new_fps, new_scale) = {
+                            let mut engine = self.shared.screen_engine.lock().expect("screen");
+                            engine.rollback_in_flight(frame_seq);
+                            engine.record_drop_with_time(now_us);
+                            (
+                                engine.bitrate_bps(),
+                                engine.fps_target(),
+                                engine.scale_pct(),
+                            )
+                        };
+                        self.shared.screen_source.force_idr();
+                        if let Some(sel) = &self.shared.screen_encode_codec {
+                            sel.force_idr();
+                            sel.set_bitrate_bps(new_rate);
+                            sel.set_fps(new_fps);
+                            sel.set_scale_pct(new_scale);
+                        }
+                        self.shared.screen_source.set_bitrate_bps(new_rate);
+                        self.shared.screen_source.set_fps(new_fps);
+                        self.shared.screen_source.set_scale_pct(new_scale);
                         warn!("screen queue saturated mid-frame; dropping tail fragments");
                         break;
                     }
@@ -5271,11 +5451,12 @@ impl Node {
             pf
         };
         for pf in probe_frames {
-            let p_len = (pf.payload.len() + 12) as u64;
-            if tx.try_send(pf).is_err() {
-                return Err(CoreError::Json("screen peer gone".into()));
+            match tx.try_send(pf) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(CoreError::Json("screen peer gone".into()));
+                }
             }
-            self.shared.telemetry.record_screen_tx(p_len);
         }
         let sync_frames: Vec<InnerFrame> = {
             let now_us = self.shared.clock.unix_us();
@@ -5291,11 +5472,12 @@ impl Node {
             sf
         };
         for sf in sync_frames {
-            let s_len = (sf.payload.len() + 12) as u64;
-            if tx.try_send(sf).is_err() {
-                return Err(CoreError::Json("screen peer gone".into()));
+            match tx.try_send(sf) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(CoreError::Json("screen peer gone".into()));
+                }
             }
-            self.shared.telemetry.record_screen_tx(s_len);
         }
         Ok(())
     }
@@ -5570,7 +5752,7 @@ impl Node {
         after_seq: u64,
         timeout: std::time::Duration,
     ) -> Option<Vec<u8>> {
-        let pack_if_newer = || -> Option<Vec<u8>> {
+        let take_if_newer = || -> Option<(u64, ScreenFrame)> {
             let guard = self.shared.screen_last_frame.lock().expect("last_frame");
             let frame_gen = self
                 .shared
@@ -5580,26 +5762,35 @@ impl Node {
             if frame_gen == 0 || frame_gen <= after_seq || f.compressed() {
                 return None;
             }
-            let w = f.rect.w as usize;
-            let h = f.rect.h as usize;
-            let expected = w.checked_mul(h)?.checked_mul(4)?;
+            let expected = (f.rect.w as usize)
+                .checked_mul(f.rect.h as usize)?
+                .checked_mul(4)?;
             if f.bytes.len() != expected {
                 return None;
             }
-            let mut out = Vec::with_capacity(16 + expected);
-            out.extend_from_slice(&frame_gen.to_le_bytes());
-            out.extend_from_slice(&(f.rect.w as u32).to_le_bytes());
-            out.extend_from_slice(&(f.rect.h as u32).to_le_bytes());
-            if matches!(f.format, tetherly_core::PixelFormat::Bgra8) {
-                for px in f.bytes.chunks_exact(4) {
-                    out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            Some((frame_gen, f.clone()))
+        };
+
+        let pack_rgba_blocking = |frame_gen: u64, f: ScreenFrame| async move {
+            tokio::task::spawn_blocking(move || {
+                let expected = (f.rect.w as usize) * (f.rect.h as usize) * 4;
+                let mut out = Vec::with_capacity(16 + expected);
+                out.extend_from_slice(&frame_gen.to_le_bytes());
+                out.extend_from_slice(&(f.rect.w as u32).to_le_bytes());
+                out.extend_from_slice(&(f.rect.h as u32).to_le_bytes());
+                if matches!(f.format, tetherly_core::PixelFormat::Bgra8) {
+                    for px in f.bytes.chunks_exact(4) {
+                        out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                    }
+                } else {
+                    for px in f.bytes.chunks_exact(4) {
+                        out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                    }
                 }
-            } else {
-                for px in f.bytes.chunks_exact(4) {
-                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-                }
-            }
-            Some(out)
+                out
+            })
+            .await
+            .ok()
         };
 
         let deadline = tokio::time::Instant::now() + timeout;
@@ -5607,8 +5798,8 @@ impl Node {
             let notified = self.shared.screen_frame_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(pkt) = pack_if_newer() {
-                return Some(pkt);
+            if let Some((frame_gen, f)) = take_if_newer() {
+                return pack_rgba_blocking(frame_gen, f).await;
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -5618,7 +5809,8 @@ impl Node {
                 .await
                 .is_err()
             {
-                return pack_if_newer();
+                let (frame_gen, f) = take_if_newer()?;
+                return pack_rgba_blocking(frame_gen, f).await;
             }
         }
     }

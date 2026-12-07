@@ -54,6 +54,14 @@ export function listenWindowVisibility(cb: (visible: boolean) => void): () => vo
   );
 }
 
+export function listenTrayShown(cb: () => void): () => void {
+  return listenChannel(
+    "tetherly://tray-shown",
+    () => true,
+    () => cb(),
+  );
+}
+
 export function listenNavigate(cb: (nav: NavigatePayload) => void): () => void {
   return listenChannel(
     "tetherly://navigate",

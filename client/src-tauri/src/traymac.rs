@@ -14,15 +14,20 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{msg_send, ClassType, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDidResignActiveNotification, NSColor, NSEvent, NSEventMask,
-    NSRunningApplication, NSScreen, NSStatusItem, NSStatusWindowLevel, NSWindow,
-    NSWindowCollectionBehavior, NSWorkspace, NSWorkspaceApplicationKey,
-    NSWorkspaceDidActivateApplicationNotification,
+    NSApplication, NSApplicationDidChangeScreenParametersNotification,
+    NSApplicationDidResignActiveNotification, NSColor, NSEvent, NSEventMask, NSRunningApplication,
+    NSScreen, NSStatusItem, NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWorkspace,
+    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSOperationQueue, NSPoint, NSRect, NSSize,
 };
 use tauri::{AppHandle, Manager, Runtime};
+
+use crate::traystate::{
+    appkit_panel_frame, appkit_panel_refit_in_place, appkit_screen_for_point, AppKitRect,
+    AppKitScreen, PANEL_GAP, PANEL_W,
+};
 
 const POLICY_UNSET: u8 = 0;
 const POLICY_ACCESSORY: u8 = 1;
@@ -34,6 +39,7 @@ struct DismissWatchers {
     mouse_monitor: Option<Retained<AnyObject>>,
     resign_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     workspace_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    screen_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 
 impl Drop for DismissWatchers {
@@ -47,7 +53,9 @@ impl Drop for DismissWatchers {
             }
         }
         unsafe {
-            NSNotificationCenter::defaultCenter().removeObserver(self.resign_observer.as_ref());
+            let center = NSNotificationCenter::defaultCenter();
+            center.removeObserver(self.resign_observer.as_ref());
+            center.removeObserver(self.screen_observer.as_ref());
             NSWorkspace::sharedWorkspace()
                 .notificationCenter()
                 .removeObserver(self.workspace_observer.as_ref());
@@ -61,27 +69,30 @@ thread_local! {
     static WATCHERS: RefCell<Option<DismissWatchers>> = const { RefCell::new(None) };
 }
 
-fn primary_screen_height(mtm: MainThreadMarker) -> f64 {
-    NSScreen::screens(mtm)
-        .firstObject()
-        .map(|s| s.frame().size.height)
-        .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.frame().size.height))
-        .unwrap_or(1080.0)
+fn ns_rect_to_appkit(r: NSRect) -> AppKitRect {
+    AppKitRect {
+        x: r.origin.x,
+        y: r.origin.y,
+        w: r.size.width,
+        h: r.size.height,
+    }
 }
 
-fn logical_top_down_to_appkit_rect(
-    mtm: MainThreadMarker,
-    logical_x: f64,
-    logical_y: f64,
-    logical_w: f64,
-    logical_h: f64,
-) -> NSRect {
-    let primary_h = primary_screen_height(mtm);
-    let appkit_y = primary_h - logical_y - logical_h;
+fn appkit_to_ns_rect(r: AppKitRect) -> NSRect {
     NSRect::new(
-        NSPoint::new(logical_x.round(), appkit_y.round()),
-        NSSize::new(logical_w.round(), logical_h.round()),
+        NSPoint::new(r.x.round(), r.y.round()),
+        NSSize::new(r.w.round(), r.h.round()),
     )
+}
+
+fn all_appkit_screens(mtm: MainThreadMarker) -> Vec<AppKitScreen> {
+    NSScreen::screens(mtm)
+        .iter()
+        .map(|s| AppKitScreen {
+            frame: ns_rect_to_appkit(s.frame()),
+            visible_frame: ns_rect_to_appkit(s.visibleFrame()),
+        })
+        .collect()
 }
 
 fn point_in_rect(pt: NSPoint, r: NSRect) -> bool {
@@ -147,14 +158,13 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
             return;
         }
         let loc = NSEvent::mouseLocation();
-        if point_in_rect(loc, ns_win.frame()) {
+        let on_status = status_item_screen_rect(mtm).is_some_and(|r| point_in_rect(loc, r));
+        let on_open_anchor =
+            OPEN_ANCHOR.with(|a| a.borrow().is_some_and(|r| point_in_rect(loc, r)));
+        if on_status || on_open_anchor {
             return;
         }
-        let anchor = status_item_screen_rect(mtm).or_else(|| OPEN_ANCHOR.with(|a| *a.borrow()));
-        if anchor.is_some_and(|r| point_in_rect(loc, r)) {
-            return;
-        }
-        crate::trayui::hide_tray_panel(&app_mouse);
+        crate::trayui::hide_tray_panel_from_blur(&app_mouse);
     });
     let mask =
         NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
@@ -164,11 +174,7 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
     let center = NSNotificationCenter::defaultCenter();
     let app_resign = app.clone();
     let resign_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
-        if let Some(panel) = app_resign.get_webview_window(crate::trayui::TRAY_PANEL_LABEL) {
-            if is_macos_window_open(&panel) {
-                crate::trayui::hide_tray_panel(&app_resign);
-            }
-        }
+        crate::trayui::handle_panel_focus_loss(&app_resign);
     });
     let resign_observer = unsafe {
         center.addObserverForName_object_queue_usingBlock(
@@ -192,11 +198,7 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
             .and_then(|obj| obj.downcast::<NSRunningApplication>().ok());
         let current = NSRunningApplication::currentApplication();
         if activated.map(|a| a.processIdentifier()) != Some(current.processIdentifier()) {
-            if let Some(panel) = app_ws.get_webview_window(crate::trayui::TRAY_PANEL_LABEL) {
-                if is_macos_window_open(&panel) {
-                    crate::trayui::hide_tray_panel(&app_ws);
-                }
-            }
+            crate::trayui::handle_panel_focus_loss(&app_ws);
         }
     });
     let workspace_observer = unsafe {
@@ -208,12 +210,28 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
         )
     };
 
+    let screen_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+        OPEN_ANCHOR.with(|a| {
+            *a.borrow_mut() = None;
+        });
+        crate::trayui::invalidate_monitor_cache();
+    });
+    let screen_observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+            Some(&main_queue),
+            &screen_block,
+        )
+    };
+
     let _ = mtm;
     WATCHERS.with(|w| {
         *w.borrow_mut() = Some(DismissWatchers {
             mouse_monitor,
             resign_observer,
             workspace_observer,
+            screen_observer,
         });
     });
 }
@@ -285,18 +303,9 @@ pub fn configure_macos_tray_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>) {
     }
 }
 
-/// Convert top-down logical coordinates `(x, y, w, h)` to AppKit's bottom-up
-/// screen coordinate space and apply `setFrame_display` synchronously on main thread.
-///
-/// This bypasses `tao`'s async `DispatchQueue::main` `set_position`/`set_size`
-/// race and fixes mixed-DPI 2x<->1x screen coordinate mismatches.
-pub fn set_panel_frame_sync<R: Runtime>(
-    panel: &tauri::WebviewWindow<R>,
-    logical_x: f64,
-    logical_y: f64,
-    logical_w: f64,
-    logical_h: f64,
-) {
+/// Refit the macOS tray panel in place directly in AppKit's unified logical
+/// point space, bypassing `tao`'s physical coordinate conversions.
+pub fn resize_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: f64) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -306,8 +315,23 @@ pub fn set_panel_frame_sync<R: Runtime>(
     let Some(ns_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
         return;
     };
-    let frame = logical_top_down_to_appkit_rect(mtm, logical_x, logical_y, logical_w, logical_h);
-    ns_win.setFrame_display(frame, true);
+    let current = ns_rect_to_appkit(ns_win.frame());
+    let visible_frame = ns_win
+        .screen()
+        .map(|s| ns_rect_to_appkit(s.visibleFrame()))
+        .or_else(|| {
+            let screens = all_appkit_screens(mtm);
+            let center = (current.x + current.w / 2.0, current.y + current.h / 2.0);
+            appkit_screen_for_point(&screens, center).map(|s| s.visible_frame)
+        })
+        .unwrap_or(AppKitRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1512.0,
+            h: 950.0,
+        });
+    let next = appkit_panel_refit_in_place(current, visible_frame, (PANEL_W, logical_h), PANEL_GAP);
+    ns_win.setFrame_display(appkit_to_ns_rect(next), true);
 }
 
 /// Magpie `windowOpen`: true iff window is visible and not miniaturized
@@ -325,7 +349,8 @@ pub fn is_macos_window_open<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> bool
     ns_win.isVisible() && !ns_win.isMiniaturized()
 }
 
-/// True iff the panel is visible, our app is active, and the panel is `keyWindow`.
+/// True iff the panel is visible and key (checking `isVisible && isKeyWindow`
+/// safely even under macOS 15/26 cooperative activation rules).
 pub fn is_macos_panel_key_or_front<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
@@ -339,66 +364,113 @@ pub fn is_macos_panel_key_or_front<R: Runtime>(panel: &tauri::WebviewWindow<R>) 
     if !ns_win.isVisible() || ns_win.isMiniaturized() {
         return false;
     }
-    let ns_app = NSApplication::sharedApplication(mtm);
-    if !ns_app.isActive() {
-        return false;
+    if ns_win.isKeyWindow() {
+        return true;
     }
-    ns_win.isKeyWindow()
-        || ns_app
+    let ns_app = NSApplication::sharedApplication(mtm);
+    ns_app.isActive()
+        && ns_app
             .keyWindow()
             .is_some_and(|kw| std::ptr::eq(&*kw, &*ns_win))
 }
 
-/// Hide the macOS tray panel synchronously via `orderOut:` on the main thread.
+/// Hide the macOS tray panel synchronously via `orderOut:` on the main thread,
+/// yielding focus back to the prior application when the main window is hidden.
 pub fn hide_macos_panel<R: Runtime>(app: &AppHandle<R>, panel: &tauri::WebviewWindow<R>) {
-    if MainThreadMarker::new().is_some() {
+    if let Some(mtm) = MainThreadMarker::new() {
         if let Ok(raw) = panel.ns_window() {
             if let Some(ns_win) = unsafe { Retained::retain(raw as *mut NSWindow) } {
                 ns_win.orderOut(None);
+                if !crate::trayui::is_main_window_visible() {
+                    NSApplication::sharedApplication(mtm).hide(None);
+                }
                 return;
             }
         }
         let _ = panel.hide();
+        if !crate::trayui::is_main_window_visible() {
+            NSApplication::sharedApplication(mtm).hide(None);
+        }
     } else {
         let panel_c = panel.clone();
         let _ = app.run_on_main_thread(move || {
+            let mtm = MainThreadMarker::new();
             if let Ok(raw) = panel_c.ns_window() {
                 if let Some(ns_win) = unsafe { Retained::retain(raw as *mut NSWindow) } {
                     ns_win.orderOut(None);
+                    if let Some(mtm) = mtm {
+                        if !crate::trayui::is_main_window_visible() {
+                            NSApplication::sharedApplication(mtm).hide(None);
+                        }
+                    }
                     return;
                 }
             }
             let _ = panel_c.hide();
+            if let Some(mtm) = mtm {
+                if !crate::trayui::is_main_window_visible() {
+                    NSApplication::sharedApplication(mtm).hide(None);
+                }
+            }
         });
     }
 }
 
-/// Synchronously position, activate, and bring the tray panel to front on main thread.
-pub fn show_macos_panel<R: Runtime>(
-    panel: &tauri::WebviewWindow<R>,
-    logical_x: f64,
-    logical_y: f64,
-    logical_w: f64,
-    logical_h: f64,
-    open_anchor_logical: Option<(f64, f64, f64, f64)>,
-) {
+/// Synchronously position in AppKit logical point space, activate, and bring
+/// the tray panel to front on the main thread.
+pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: f64) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    let Ok(raw) = panel.ns_window() else {
+        return;
+    };
+    let Some(ns_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
+        return;
+    };
+    let screens = all_appkit_screens(mtm);
+    let status_rect = status_item_screen_rect(mtm);
     OPEN_ANCHOR.with(|slot| {
-        *slot.borrow_mut() = open_anchor_logical
-            .map(|(ax, ay, aw, ah)| logical_top_down_to_appkit_rect(mtm, ax, ay, aw, ah));
+        *slot.borrow_mut() = status_rect;
     });
-    set_panel_frame_sync(panel, logical_x, logical_y, logical_w, logical_h);
+    let mouse = NSEvent::mouseLocation();
+    let anchor_pt = status_rect
+        .map(|r| {
+            (
+                r.origin.x + r.size.width / 2.0,
+                r.origin.y + r.size.height / 2.0,
+            )
+        })
+        .unwrap_or((mouse.x, mouse.y));
+    let screen = appkit_screen_for_point(&screens, anchor_pt).unwrap_or_else(|| {
+        let vf = NSScreen::mainScreen(mtm)
+            .map(|s| ns_rect_to_appkit(s.visibleFrame()))
+            .unwrap_or(AppKitRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1512.0,
+                h: 950.0,
+            });
+        AppKitScreen {
+            frame: vf,
+            visible_frame: vf,
+        }
+    });
+    let frame = appkit_panel_frame(
+        screen.visible_frame,
+        status_rect.map(ns_rect_to_appkit),
+        (mouse.x, mouse.y),
+        (PANEL_W, logical_h),
+        6.0,
+        PANEL_GAP,
+    );
+    ns_win.setFrame_display(appkit_to_ns_rect(frame), true);
     let ns_app = NSApplication::sharedApplication(mtm);
+    ns_app.unhide(None);
     #[allow(deprecated)]
     ns_app.activateIgnoringOtherApps(true);
-    if let Ok(raw) = panel.ns_window() {
-        if let Some(ns_win) = unsafe { Retained::retain(raw as *mut NSWindow) } {
-            ns_win.orderFrontRegardless();
-            ns_win.makeKeyAndOrderFront(None);
-        }
-    }
+    ns_win.orderFrontRegardless();
+    ns_win.makeKeyAndOrderFront(None);
 }
 
 /// Show and focus the main window strictly on the main thread, restoring Dock

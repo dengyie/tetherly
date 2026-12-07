@@ -172,30 +172,21 @@ pub(super) async fn screen_recording_snapshot(
             "recording snapshot output requires POST with an admin token",
         ));
     }
-    let mut export_file = if allow_output {
-        create_screen_export(node, out.as_deref())?
-    } else {
-        None
-    };
     let format = req.format.clone().or_else(|| q_str("format"));
     if format.as_deref().map(|f| f.eq_ignore_ascii_case("bmp")) == Some(true) {
         let (bytes, mut report) = node
             .screen_recording_snapshot_data(&path, frame, pts)
             .map_err(core_error)?;
-        if let Some(file) = export_file.as_mut() {
-            use std::io::Write;
-            file.write_all(&bytes).map_err(|e| {
-                error(
-                    ErrorCode::Internal,
-                    format!("cannot write recording export: {e}"),
-                )
-            })?;
-            report.path = out;
-            report.data_base64 = None;
+        if allow_output {
+            if let Some(export_file) = create_screen_export(node, out.as_deref())? {
+                export_file.write_and_commit(&bytes, "cannot write recording export")?;
+                report.path = out;
+                report.data_base64 = None;
+            }
         }
         Ok(UiResponse::new(200, "image/bmp", bytes))
     } else {
-        if export_file.is_some() {
+        if allow_output && out.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
             return Err(error(
                 ErrorCode::BadRequest,
                 "recording export output requires format=bmp",
@@ -226,10 +217,43 @@ pub(super) async fn post_screen_playback_start(node: &Node, body: &[u8]) -> Hand
     }
 }
 
+pub(super) struct ScreenExportFile {
+    file: Option<std::fs::File>,
+    path: std::path::PathBuf,
+    committed: bool,
+}
+
+impl ScreenExportFile {
+    pub(super) fn write_and_commit(
+        mut self,
+        bytes: &[u8],
+        context: &str,
+    ) -> Result<(), UiResponse> {
+        use std::io::Write;
+        if let Some(mut f) = self.file.take() {
+            f.write_all(bytes)
+                .map_err(|e| error(ErrorCode::Internal, format!("{context}: {e}")))?;
+            f.flush()
+                .map_err(|e| error(ErrorCode::Internal, format!("{context}: {e}")))?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ScreenExportFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            drop(self.file.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub(super) fn create_screen_export(
     node: &Node,
     out: Option<&str>,
-) -> Result<Option<std::fs::File>, UiResponse> {
+) -> Result<Option<ScreenExportFile>, UiResponse> {
     let Some(raw) = out.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -286,7 +310,11 @@ pub(super) fn create_screen_export(
             )
         }
     })?;
-    Ok(Some(file))
+    Ok(Some(ScreenExportFile {
+        file: Some(file),
+        path: destination,
+        committed: false,
+    }))
 }
 
 /// `GET /screen/snapshot` (§167): `?format=` only; no frame → 503.
@@ -331,18 +359,12 @@ pub(super) async fn post_screen_snapshot(node: &Node, body: &[u8]) -> Handled {
             "screen snapshot export format must be bmp or raw",
         ));
     }
-    let mut file = create_screen_export(node, Some(&out))?
-        .ok_or_else(|| error(ErrorCode::BadRequest, "screen snapshot export requires out"))?;
     let (bytes, report) = node
         .screen_snapshot_data(Some(format))
         .map_err(core_error)?;
-    use std::io::Write;
-    file.write_all(&bytes).map_err(|e| {
-        error(
-            ErrorCode::Internal,
-            format!("cannot write screen snapshot export: {e}"),
-        )
-    })?;
+    let export_file = create_screen_export(node, Some(&out))?
+        .ok_or_else(|| error(ErrorCode::BadRequest, "screen snapshot export requires out"))?;
+    export_file.write_and_commit(&bytes, "cannot write screen snapshot export")?;
     let mut report = crate::apiv1::model::screen_snapshot_of(report);
     report.path = Some(out);
     report.data_base64 = None;
@@ -589,15 +611,13 @@ pub(super) async fn post_screen_whiteboard_export(node: &Node, body: &[u8]) -> H
             "whiteboard export requires out",
         ));
     };
-    let mut file = create_screen_export(node, Some(&out))?
-        .ok_or_else(|| error(ErrorCode::BadRequest, "whiteboard export requires out"))?;
     let snapshot = node.screen_whiteboard_export().map_err(core_error)?;
     let dto = crate::apiv1::model::whiteboard_snapshot_dto_of(snapshot);
     let bytes = serde_json::to_vec_pretty(&dto)
         .map_err(|e| error(ErrorCode::Internal, format!("cannot encode export: {e}")))?;
-    use std::io::Write;
-    file.write_all(&bytes)
-        .map_err(|e| error(ErrorCode::Internal, format!("cannot write export: {e}")))?;
+    let export_file = create_screen_export(node, Some(&out))?
+        .ok_or_else(|| error(ErrorCode::BadRequest, "whiteboard export requires out"))?;
+    export_file.write_and_commit(&bytes, "cannot write export")?;
     Ok(json(
         200,
         &ScreenWhiteboardExportReport {

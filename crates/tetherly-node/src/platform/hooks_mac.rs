@@ -381,10 +381,7 @@ pub(super) mod dock_swipe {
                 // again to dismiss) — and the macOS>=26 progress-sign flip
                 // is unobservable in that semantics.
                 if motion == K_MOTION_VERTICAL {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
+                    let now_ms = super::now_mono_ms() as u128;
                     if now_ms.saturating_sub(state.last_fire_ms) >= 400 {
                         state.last_fire_ms = now_ms;
                         tracing::info!(
@@ -400,10 +397,7 @@ pub(super) mod dock_swipe {
                     if os_major() >= 26 {
                         direction = -direction;
                     }
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
+                    let now_ms = super::now_mono_ms() as u128;
                     if now_ms.saturating_sub(state.last_fire_ms) >= 400 {
                         state.last_fire_ms = now_ms;
                         tracing::info!(
@@ -829,10 +823,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                         std::sync::atomic::AtomicU64::new(0);
                     static ESC_TAP_COUNT: std::sync::atomic::AtomicU32 =
                         std::sync::atomic::AtomicU32::new(0);
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
+                    let now_ms = now_mono_ms();
                     let prev_esc = LAST_ESC_MS.swap(now_ms, Ordering::SeqCst);
                     let flags = CGEvent::flags(Some(cg_event));
                     let has_ctrl = flags.contains(CGEventFlags::MaskControl);

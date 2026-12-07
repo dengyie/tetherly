@@ -16,7 +16,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_DIR="${REPO_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+REPO_ROOT="$REPO_DIR"
 
 LOCAL_PORT=45716
 REMOTE_HOST="${REMOTE_HOST:-home-win}"
@@ -29,10 +30,43 @@ fi
 API_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 AUTH_HEADER="X-Tetherly-Token: ${API_TOKEN}"
 
+WIN_DATA_DIR="${WIN_DATA_DIR:-${TETHERLY_WIN_DATA_DIR:-}}"
+if [ -z "$WIN_DATA_DIR" ]; then
+    WIN_DATA_DIR=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\\s)run(\\s|\$)' } | Select-Object -First 1; \$dir=\$null; if (\$d -and \$d.CommandLine -match '--data-dir\\s+(?:\"([^\"]+)\"|(\\S+))') { \$dir=if (\$Matches[1]) { \$Matches[1] } else { \$Matches[2] } }; if (-not \$dir) { \$dir=Join-Path \$env:LOCALAPPDATA 'tetherly' }; Write-Output \$dir\"" 2>/dev/null | tr -d '\r\n' || true)
+fi
+if [ -z "$WIN_DATA_DIR" ]; then
+    echo "[FAIL] Could not resolve remote Windows data dir on ${REMOTE_HOST} (set WIN_DATA_DIR)" >&2
+    exit 2
+fi
+WIN_TOKEN_PATH="${WIN_DATA_DIR}\\api.token"
+
+WHEEL_RESTORE_NEEDED=0
+ORIGINAL_WHEEL_SPEED=""
+CLIP_RESTORE_NEEDED=0
+ORIG_MAC_CLIP=""
+ORIG_WIN_CLIP=""
+
+cleanup() {
+    if [ "$WHEEL_RESTORE_NEEDED" -eq 1 ] && [ -n "$ORIGINAL_WHEEL_SPEED" ]; then
+        curl -fsS -X PATCH -H "$AUTH_HEADER" "http://127.0.0.1:${LOCAL_PORT}/api/v1/input/policy" \
+            -H "Content-Type: application/json" -d "{\"wheel_speed\": ${ORIGINAL_WHEEL_SPEED}}" >/dev/null 2>&1 || true
+    fi
+    if [ "$CLIP_RESTORE_NEEDED" -eq 1 ]; then
+        if [ -n "$ORIG_MAC_CLIP" ]; then
+            MAC_RESTORE_B64=$(printf '%s' "$ORIG_MAC_CLIP" | base64 | tr -d '\r\n')
+            python3 -c 'import base64,json,sys,urllib.request; payload=json.dumps({"text":base64.b64decode(sys.argv[1]).decode("utf-8")}).encode(); req=urllib.request.Request(sys.argv[2], data=payload, headers={"X-Tetherly-Token":sys.argv[3],"Content-Type":"application/json"}, method="POST"); urllib.request.urlopen(req, timeout=3)' "$MAC_RESTORE_B64" "http://127.0.0.1:${LOCAL_PORT}/api/v1/clip/sync" "$API_TOKEN" >/dev/null 2>&1 || true
+        elif [ -n "$ORIG_WIN_CLIP" ]; then
+            WIN_RESTORE_B64=$(printf '%s' "$ORIG_WIN_CLIP" | base64 | tr -d '\r\n')
+            ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$txt=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${WIN_RESTORE_B64}')); \$token=(Get-Content -Raw '${WIN_TOKEN_PATH}').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync -Method Post -Headers \$h -Body (ConvertTo-Json @{text=\$txt}) -ContentType 'application/json' | Out-Null\"" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+trap cleanup EXIT
+
 remote_v1() {
     local path="$1"
     ssh -o ConnectTimeout=5 "${REMOTE_HOST}" \
-        "powershell -NoProfile -Command \"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \$token=(Get-Content -Raw 'C:\\Users\\mango\\AppData\\Local\\tetherly\\api.token').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}${path} -Headers \$h | ConvertTo-Json -Compress\""
+        "powershell -NoProfile -Command \"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \$token=(Get-Content -Raw '${WIN_TOKEN_PATH}').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}${path} -Headers \$h | ConvertTo-Json -Compress\""
 }
 
 GREEN='\033[0;32m'
@@ -148,11 +182,14 @@ fi
 
 # 2.2 Wheel Speed Dynamic Mutation and Restoral (to the ORIGINAL value, not
 # a hardcoded one: the operator's real policy must survive the smoke run)
+ORIGINAL_SPEED="${WHEEL_SPEED:-1.0}"
+ORIGINAL_WHEEL_SPEED="$ORIGINAL_SPEED"
+WHEEL_RESTORE_NEEDED=1
 MUTATE_RESP=$(curl -fsS -X PATCH -H "$AUTH_HEADER" "http://127.0.0.1:${LOCAL_PORT}/api/v1/input/policy" -H "Content-Type: application/json" -d '{"wheel_speed": 1.75}')
 MUTATED_SPEED=$(echo "$MUTATE_RESP" | jq -r '.wheel_speed // empty')
 if [ "$MUTATED_SPEED" = "1.75" ]; then
-    ORIGINAL_SPEED="${WHEEL_SPEED:-1.0}"
     curl -fsS -X PATCH -H "$AUTH_HEADER" "http://127.0.0.1:${LOCAL_PORT}/api/v1/input/policy" -H "Content-Type: application/json" -d "{\"wheel_speed\": ${ORIGINAL_SPEED}}" >/dev/null
+    WHEEL_RESTORE_NEEDED=0
     log_pass "Dynamic wheel speed mutation (1.75x) & restoral (${ORIGINAL_SPEED}x) verified"
 else
     log_fail "Wheel speed dynamic mutation failed: $MUTATE_RESP"
@@ -197,6 +234,7 @@ TEST_TOKEN_W2M="SmokeSync_WinToMac_${RANDOM}_$(date +%s)_VERIFIED"
 
 ORIG_MAC_CLIP=$(curl -fsS -H "$AUTH_HEADER" "http://127.0.0.1:${LOCAL_PORT}/api/v1/clip" 2>/dev/null | jq -r '.text // empty' || true)
 ORIG_WIN_CLIP=$(remote_v1 "/api/v1/clip" 2>/dev/null | jq -r '.text // empty' || true)
+CLIP_RESTORE_NEEDED=1
 
 # 4.1 Mac -> Windows Sync
 SYNC_M2W=$(curl -fsS -X POST -H "$AUTH_HEADER" "http://127.0.0.1:${LOCAL_PORT}/api/v1/clip/sync" \
@@ -219,7 +257,7 @@ fi
 
 # 4.2 Windows -> Mac Sync (base64 transport to prevent Windows console CP936 transcoding)
 W2M_B64=$(echo -n "${TEST_TOKEN_W2M}" | base64)
-SYNC_W2M=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$bytes = [System.Convert]::FromBase64String('${W2M_B64}'); \$txt = [System.Text.Encoding]::UTF8.GetString(\$bytes); \$token=(Get-Content -Raw 'C:\\Users\\mango\\AppData\\Local\\tetherly\\api.token').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; (Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync -Method Post -Headers \$h -Body (ConvertTo-Json @{text=\$txt}) -ContentType 'application/json') | ConvertTo-Json -Compress\"")
+SYNC_W2M=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$bytes = [System.Convert]::FromBase64String('${W2M_B64}'); \$txt = [System.Text.Encoding]::UTF8.GetString(\$bytes); \$token=(Get-Content -Raw '${WIN_TOKEN_PATH}').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; (Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync -Method Post -Headers \$h -Body (ConvertTo-Json @{text=\$txt}) -ContentType 'application/json') | ConvertTo-Json -Compress\"")
 WIN_SENT_HASH=$(echo "$SYNC_W2M" | jq -r '.hash // empty')
 
 sleep 0.2
@@ -239,8 +277,9 @@ if [ -n "$ORIG_MAC_CLIP" ]; then
     python3 -c 'import base64,json,sys,urllib.request; payload=json.dumps({"text":base64.b64decode(sys.argv[1]).decode("utf-8")}).encode(); req=urllib.request.Request(sys.argv[2], data=payload, headers={"X-Tetherly-Token":sys.argv[3],"Content-Type":"application/json"}, method="POST"); urllib.request.urlopen(req, timeout=3)' "$MAC_RESTORE_B64" "http://127.0.0.1:${LOCAL_PORT}/api/v1/clip/sync" "$API_TOKEN" >/dev/null 2>&1 || true
 elif [ -n "$ORIG_WIN_CLIP" ]; then
     WIN_RESTORE_B64=$(printf '%s' "$ORIG_WIN_CLIP" | base64 | tr -d '\r\n')
-    ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$txt=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${WIN_RESTORE_B64}')); \$token=(Get-Content -Raw 'C:\\Users\\mango\\AppData\\Local\\tetherly\\api.token').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync -Method Post -Headers \$h -Body (ConvertTo-Json @{text=\$txt}) -ContentType 'application/json' | Out-Null\"" >/dev/null 2>&1 || true
+    ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$txt=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${WIN_RESTORE_B64}')); \$token=(Get-Content -Raw '${WIN_TOKEN_PATH}').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync -Method Post -Headers \$h -Body (ConvertTo-Json @{text=\$txt}) -ContentType 'application/json' | Out-Null\"" >/dev/null 2>&1 || true
 fi
+CLIP_RESTORE_NEEDED=0
 
 # 4.3 Passive sync mode guard: forced /api/v1/clip/sync works even when the
 # passive clipboard watcher is dead (mode=manual). That masking is exactly

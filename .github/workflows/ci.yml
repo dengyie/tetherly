@@ -60,6 +60,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
         run: cargo test --workspace --locked
+      - name: check tetherly-shell
+        run: cargo check --manifest-path client/src-tauri/Cargo.toml --locked
+      - name: test tetherly-shell
+        run: cargo test --manifest-path client/src-tauri/Cargo.toml --locked
 
   android:
     runs-on: ubuntu-latest

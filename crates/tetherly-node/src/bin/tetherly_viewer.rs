@@ -78,7 +78,8 @@ mod viewer {
     };
     use objc2_core_foundation::kCFRunLoopDefaultMode;
     use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage,
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
+        CGImageByteOrderInfo,
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use std::io::Read;
@@ -86,9 +87,10 @@ mod viewer {
     use std::sync::mpsc::SyncSender;
     use std::sync::mpsc::{self};
 
-    /// Premultiplied-first alpha + little-endian 32-bit words: B,G,R,A in
-    /// memory — the exact layout the capture side produces.
-    const BGRA8: u32 = 2 | (2 << 12);
+    /// Non-premultiplied skip-first alpha (`kCGImageAlphaNoneSkipFirst`) +
+    /// little-endian 32-bit words (`kCGBitmapByteOrder32Little`): B,G,R,X in
+    /// memory — keeps `alpha=0` DXGI/BGRX frames opaque instead of transparent.
+    const BGRA8: u32 = CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0;
 
     /// Reader thread: stdin → frames → channel. `done` flips on EOF or a
     /// malformed stream; either way the main loop winds down.
@@ -286,5 +288,19 @@ mod tests {
         let huge = wire(5000, 5000, &[0u8; 4]);
         // (w*h*4 > 64 MiB; body_len 4 ≠ expected → rejected)
         assert!(parse_frame(&huge).is_none());
+    }
+
+    #[test]
+    fn bgra8_uses_none_skip_first_so_zero_alpha_renders_opaque() {
+        assert_eq!(objc2_core_graphics::CGImageAlphaInfo::NoneSkipFirst.0, 6);
+        assert_eq!(
+            objc2_core_graphics::CGImageByteOrderInfo::Order32Little.0,
+            2 << 12
+        );
+        assert_eq!(
+            objc2_core_graphics::CGImageAlphaInfo::NoneSkipFirst.0
+                | objc2_core_graphics::CGImageByteOrderInfo::Order32Little.0,
+            6 | (2 << 12)
+        );
     }
 }

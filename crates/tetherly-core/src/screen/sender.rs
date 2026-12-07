@@ -785,13 +785,9 @@ impl ScreenSender {
         if now_us == 0 || self.in_flight_records.is_empty() {
             return false;
         }
-        while let Some(&(_, sent_us)) = self.in_flight_records.front() {
-            if sent_us > 0 && now_us.saturating_sub(sent_us) >= SCREEN_IN_FLIGHT_TTL_US {
-                self.in_flight_records.pop_front();
-            } else {
-                break;
-            }
-        }
+        // Check 2s Ack stall on the oldest in-flight entry BEFORE popping >= 5s
+        // TTL entries so an unacked frame jumping past 5s still triggers stall
+        // recovery and IDR wakeup.
         let stalled = if let Some(&(_, oldest_sent_us)) = self.in_flight_records.front() {
             let oldest_age = if oldest_sent_us > 0 {
                 now_us.saturating_sub(oldest_sent_us)
@@ -818,7 +814,17 @@ impl ScreenSender {
             self.stats.keyframes_requested = self.stats.keyframes_requested.saturating_add(1);
             return true;
         }
+        while let Some(&(_, sent_us)) = self.in_flight_records.front() {
+            if sent_us > 0 && now_us.saturating_sub(sent_us) >= SCREEN_IN_FLIGHT_TTL_US {
+                self.in_flight_records.pop_front();
+            } else {
+                break;
+            }
+        }
         self.stats.in_flight = self.in_flight_records.len() as u64;
+        if self.in_flight_records.is_empty() {
+            self.stats.rtt_latest_us = None;
+        }
         false
     }
 

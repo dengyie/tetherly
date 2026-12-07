@@ -17,11 +17,13 @@
     nowMs: number;
     staleMs?: number;
     debounceMs?: number;
+    allowFastWake?: boolean;
   }): boolean {
     const staleMs = opts.staleMs ?? WAKE_HYDRATE_STALE_MS;
     const debounceMs = opts.debounceMs ?? WAKE_HYDRATE_DEBOUNCE_MS;
     if (opts.nowMs - opts.lastWakeMs < debounceMs) return false;
     if (!opts.hydratedOnce) return true;
+    if (opts.allowFastWake === false) return true;
     if (opts.linkState !== "live") return true;
     if (opts.lastSyncMs <= 0) return true;
     return opts.nowMs - opts.lastSyncMs > staleMs;
@@ -32,7 +34,7 @@
   import { isShelfInvalidation } from "./lib/shelf";
   import { onMount } from "svelte";
   import { HttpTransport, setApiToken } from "./lib/transport/http";
-  import { TauriTransport, isTauri, listenNavigate, listenWindowVisibility } from "./lib/transport/tauri";
+  import { TauriTransport, isTauri, listenNavigate, listenTrayShown, listenWindowVisibility } from "./lib/transport/tauri";
   import { linkState, lastSeq } from "./lib/stores/connection";
   import { applyEvent, applySnapshot, initialDevices, type DevicesState } from "./lib/stores/devices";
   import { applyEvent as sysEvent, applySnapshot as sysSnapshot, initialSystem, type SystemState } from "./lib/stores/system";
@@ -43,7 +45,7 @@
   import { applyEvent as layoutEvent, initialLayout, type LayoutState } from "./lib/stores/layout";
   import { applyEvent as settingsEvent, initialSettings, type SettingsState } from "./lib/stores/settings";
   import { applyEvent as activityEvent, initialActivity, type ActivityState } from "./lib/stores/activity";
-  import { hydrateCoreSnapshot, hydrateSections, sectionOf, type HydratedSection } from "./lib/stores/hydrate";
+  import { HYDRATED_SECTIONS, hydrateCoreSnapshot, hydrateSections, sectionOf, type HydratedSection } from "./lib/stores/hydrate";
   import type { Snapshot } from "./lib/api/gen/api";
   import { Api } from "./lib/api/client";
   import type { Transport } from "./lib/transport/transport";
@@ -259,9 +261,12 @@
     let currentLinkState: LinkState = "connecting";
     let lastSyncMs = 0;
     let hydrationInFlight = 0;
+    const loadedSections = new Set<HydratedSection>();
 
     const apply = (ev: { id: number; type: string; data: unknown }) => {
-      lastSyncMs = Date.now();
+      const sec = sectionOf(ev.type);
+      if (sec) loadedSections.add(sec);
+      lastSyncMs = currentLinkState === "live" ? Date.now() : 0;
       if (ev.type === "snapshot") {
         const snap = ev.data as Snapshot;
         d = applySnapshot(d, snap);
@@ -300,6 +305,8 @@
     const targetSections: readonly HydratedSection[] | undefined = isTrayPanel
       ? (["settings", "transfers"] as const)
       : undefined;
+    const requiredSections: readonly HydratedSection[] = targetSections ?? HYDRATED_SECTIONS;
+    const allRequiredSectionsLoaded = () => requiredSections.every((sec) => loadedSections.has(sec));
 
     const triggerHydration = (seq: number, needCore: boolean, force = false) => {
       const before = { ...changed };
@@ -307,9 +314,15 @@
         const runCore = () => {
           if (!stopped && (!sawRealSnapshot || force)) {
             hydrationInFlight += 1;
-            void hydrateCoreSnapshot(client, () => stopped || (sawRealSnapshot && !force), apply, seq).finally(() => {
-              hydrationInFlight = Math.max(0, hydrationInFlight - 1);
-            });
+            void hydrateCoreSnapshot(client, () => stopped || (sawRealSnapshot && !force), apply, seq)
+              .then((ok) => {
+                if (!stopped && !ok && !sawRealSnapshot) {
+                  lastSyncMs = 0;
+                }
+              })
+              .finally(() => {
+                hydrationInFlight = Math.max(0, hydrationInFlight - 1);
+              });
           }
         };
         if (isTauri()) {
@@ -335,9 +348,19 @@
         apply,
         seq,
         targetSections,
-      ).finally(() => {
-        hydrationInFlight = Math.max(0, hydrationInFlight - 1);
-      });
+      )
+        .then((applied) => {
+          if (stopped) return;
+          const loaded = requiredSections.every(
+            (sec) => applied.includes(sec) || changed[sec] !== before[sec],
+          );
+          if (!loaded) {
+            lastSyncMs = 0;
+          }
+        })
+        .finally(() => {
+          hydrationInFlight = Math.max(0, hydrationInFlight - 1);
+        });
     };
     refreshImpl = () => triggerHydration(0, true, true);
 
@@ -408,7 +431,11 @@
       (st) => {
         currentLinkState = st;
         linkState.set(st);
-        if (st === "live") bannerDismissed = false;
+        if (st === "live") {
+          bannerDismissed = false;
+        } else {
+          lastSyncMs = 0;
+        }
         if ((st === "live" || st === "resyncing") && !hydratedOnce) {
           hydratedOnce = true;
           triggerHydration(0, !sawRealSnapshot);
@@ -427,6 +454,7 @@
           lastSyncMs,
           lastWakeMs: lastWakeHydrateMs,
           nowMs: now,
+          allowFastWake: allRequiredSectionsLoaded(),
         })
       ) {
         return;
@@ -439,6 +467,9 @@
       if (typeof document === "undefined") return;
       if (document.hidden) {
         hiddenSinceMs = Date.now();
+        if (!isTrayPanel) {
+          lastSyncMs = 0;
+        }
       } else if (hiddenSinceMs > 0 && Date.now() - hiddenSinceMs > 250) {
         hiddenSinceMs = 0;
         wakeHydrate();
@@ -450,9 +481,16 @@
 
     const unsubVis = isTauri()
       ? listenWindowVisibility((visible) => {
-          if (visible) wakeHydrate();
+          if (!visible) {
+            if (!isTrayPanel) {
+              lastSyncMs = 0;
+            }
+          } else {
+            wakeHydrate();
+          }
         })
       : null;
+    const unsubTrayShown = isTauri() && isTrayPanel ? listenTrayShown(() => wakeHydrate()) : null;
     const unsubNav = isTauri()
       ? listenNavigate((navPayload) => {
           if (navPayload.route === "remote" && navPayload.peer) {
@@ -472,6 +510,7 @@
         document.removeEventListener("visibilitychange", onVisChange);
       }
       unsubVis?.();
+      unsubTrayShown?.();
       unsubNav?.();
       unsubscribe();
     };

@@ -11,5 +11,15 @@ rem     read ACEs on the file, so this process can actually read it.
 rem Do NOT point this at E:\code\tetherly\data: that directory holds an old,
 rem retired identity and starting from it would present a different device id
 rem to every paired peer (production 2026-11-12).
-cd /d C:\Users\mango\AppData\Local\tetherly
-E:\code\tetherly\target\release\tetherly.exe --data-dir C:\Users\mango\AppData\Local\tetherly run >> C:\Users\mango\AppData\Local\tetherly\tetherly_system.log 2>&1
+setlocal
+set "REPO_DIR=%~dp0.."
+if defined TETHERLY_DATA_DIR (
+    set "DATA_DIR=%TETHERLY_DATA_DIR%"
+) else if not "%~1"=="" (
+    set "DATA_DIR=%~1"
+) else (
+    set "DATA_DIR=%LOCALAPPDATA%\tetherly"
+)
+if not exist "%DATA_DIR%" mkdir "%DATA_DIR%"
+cd /d "%DATA_DIR%"
+"%REPO_DIR%\target\release\tetherly.exe" --data-dir "%DATA_DIR%" run >> "%DATA_DIR%\tetherly_system.log" 2>&1

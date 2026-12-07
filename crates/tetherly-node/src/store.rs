@@ -432,21 +432,40 @@ fn sid_from_string(s: &str) -> Vec<u8> {
     out
 }
 
+static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ROUTES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         ensure_dir(parent)?;
     }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut f = fs::File::create(&tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Private files (especially identity.bin) must never briefly exist
+        // with relaxed umask permissions before rename + restrict_file.
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
     restrict_file(path);
     Ok(())
 }
@@ -496,21 +515,38 @@ pub struct Route {
     pub addr: String,
 }
 
-pub fn load_routes(dir: &Path) -> RouteTable {
+pub fn try_load_routes(dir: &Path) -> Result<RouteTable, NodeStoreError> {
     let path = dir.join(ROUTES_FILE);
-    fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    match fs::read(&path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RouteTable::default()),
+        Err(e) => Err(NodeStoreError::Io(e)),
+    }
 }
 
-pub fn save_routes(dir: &Path, table: &RouteTable) -> Result<(), NodeStoreError> {
+pub fn load_routes(dir: &Path) -> RouteTable {
+    match try_load_routes(dir) {
+        Ok(table) => table,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load routes.json; returning empty view");
+            RouteTable::default()
+        }
+    }
+}
+
+fn save_routes_locked(dir: &Path, table: &RouteTable) -> Result<(), NodeStoreError> {
     atomic_write(&dir.join(ROUTES_FILE), &serde_json::to_vec_pretty(table)?)?;
     Ok(())
 }
 
+pub fn save_routes(dir: &Path, table: &RouteTable) -> Result<(), NodeStoreError> {
+    let _guard = ROUTES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_routes_locked(dir, table)
+}
+
 pub fn remember_route(dir: &Path, device_id: &str, addr: &str) -> Result<bool, NodeStoreError> {
-    let mut table = load_routes(dir);
+    let _guard = ROUTES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = try_load_routes(dir)?;
     let is_update = if let Some(r) = table.routes.iter_mut().find(|r| r.device_id == device_id) {
         r.addr = addr.to_string();
         true
@@ -521,17 +557,18 @@ pub fn remember_route(dir: &Path, device_id: &str, addr: &str) -> Result<bool, N
         });
         false
     };
-    save_routes(dir, &table)?;
+    save_routes_locked(dir, &table)?;
     Ok(is_update)
 }
 
 pub fn forget_route(dir: &Path, device_id: &str) -> Result<bool, NodeStoreError> {
-    let mut table = load_routes(dir);
+    let _guard = ROUTES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = try_load_routes(dir)?;
     let initial_len = table.routes.len();
     table.routes.retain(|r| r.device_id != device_id);
     let removed = table.routes.len() < initial_len;
     if removed {
-        save_routes(dir, &table)?;
+        save_routes_locked(dir, &table)?;
     }
     Ok(removed)
 }
@@ -4628,6 +4665,60 @@ mod tests {
         assert!(table.get("tdev_003").is_none());
         assert!(table.get("tdev_004").is_some());
         assert!(table.get("tdev_067").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_cleans_temp_file_on_error_and_sets_private_mode() {
+        let dir = std::env::temp_dir().join(format!("tetherly-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_dir(&dir).unwrap();
+
+        let id_path = dir.join(IDENTITY_FILE);
+        atomic_write(&id_path, b"secret-key-material").unwrap();
+        assert_eq!(fs::read(&id_path).unwrap(), b"secret-key-material");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&id_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Force rename failure by writing onto an existing directory target and
+        // ensure no `.tmp` artifact is left behind.
+        let dir_target = dir.join("blocked_target");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(atomic_write(&dir_target, b"should-fail").is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leaked temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_routes_file_propagates_error_and_is_preserved() {
+        let dir = std::env::temp_dir().join(format!("tetherly-routes-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_dir(&dir).unwrap();
+
+        let routes_path = dir.join(ROUTES_FILE);
+        fs::write(&routes_path, b"{corrupt-json").unwrap();
+
+        assert!(try_load_routes(&dir).is_err());
+        assert!(remember_route(&dir, "tdev_peer1", "127.0.0.1:45717").is_err());
+        assert!(forget_route(&dir, "tdev_peer1").is_err());
+        assert_eq!(
+            fs::read(&routes_path).unwrap(),
+            b"{corrupt-json",
+            "corrupt routes.json must not be wiped on error"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

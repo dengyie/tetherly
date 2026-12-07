@@ -125,7 +125,8 @@ elif [ -n "$FROM_TAG" ]; then
     [ -f "$TMP_CLEANUP/tetherly-viewer-macos-arm64" ] && VIEWER_PATH="$TMP_CLEANUP/tetherly-viewer-macos-arm64"
 elif [ "$BUILD_LOCAL" = true ]; then
     echo "==> Building release binary locally via cargo..."
-    cargo build --release -p tetherly-node -p tetherly-cli -p tetherly-viewer
+    cargo build --release -p tetherly-node -p tetherly-cli
+    cargo build --release -p tetherly-node --bin tetherly-viewer
     BINARY_PATH="$REPO_ROOT/target/release/tetherly"
     [ -f "$REPO_ROOT/target/release/tetherly-viewer" ] && VIEWER_PATH="$REPO_ROOT/target/release/tetherly-viewer"
 else
@@ -170,46 +171,6 @@ if [ -n "$TMP_CLEANUP" ]; then
                 exit 1
             fi
         fi
-    fi
-fi
-
-if [ "$RESTART" = true ]; then
-    # Shut the previous daemon down BEFORE replacing its binary: overwriting
-    # a running (signed) image can get the live process SIGKILLed by
-    # code-signing validation. A daemon that refuses to exit is a hard
-    # failure — proceeding would truncate a live image and brick the install.
-    echo "==> Stopping previous daemon before replacing its binary..."
-    # v0.2.99: a launchd-managed daemon must leave launchd first — with a
-    # KeepAlive plist the shutdown below would just be respawned (old
-    # binary) and the pgrep wait would abort the deploy. `service install`
-    # re-bootstraps it after the swap. Not loaded => harmless error.
-    LAUNCHD_LABEL="dev.tetherly.tetherly"
-    launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
-    # v0.2.52 (P0-1): shutdown needs the daemon's per-start API token
-    # (0600 file in the user's data dir). §169: the endpoint moved to
-    # `POST /api/v1/system/shutdown` (Admin tier) in v0.2.64.
-    API_TOKEN_FILE="${TETHERLY_DATA_DIR:-$HOME/.local/share/tetherly}/api.token"
-    API_TOKEN=""
-    [ -r "$API_TOKEN_FILE" ] && API_TOKEN=$(tr -d '[:space:]' < "$API_TOKEN_FILE")
-    # Token reaches curl via stdin config, never argv: a same-user `ps` must
-    # not observe the API token while the request is in flight.
-    curl -s --config - >/dev/null 2>&1 <<CURLCFG || true
-header = "X-Tetherly-Token: ${API_TOKEN}"
-request = "POST"
-url = "http://127.0.0.1:45716/api/v1/system/shutdown"
-CURLCFG
-    daemon_stopped=""
-    for _ in $(seq 1 20); do
-        if ! pgrep -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1; then
-            daemon_stopped=1
-            break
-        fi
-        sleep 0.25
-    done
-    if [ -z "$daemon_stopped" ]; then
-        echo "Error: previous daemon did not stop within 5s — aborting so the" >&2
-        echo "       running binary is not truncated. Kill it manually and retry." >&2
-        exit 1
     fi
 fi
 
@@ -303,6 +264,36 @@ codesign -f -s - \
 echo "==> Verifying signature and DR of the staged bundle:"
 codesign -d -r- "$STAGED_APP"
 
+if [ "$RESTART" = true ]; then
+    # Shut the previous daemon down ONLY AFTER building, staging, and signing
+    # succeed, and BEFORE replacing the live bundle: overwriting a running
+    # signed image can get the live process SIGKILLed by code-signing validation.
+    echo "==> Stopping previous daemon before swapping bundle..."
+    LAUNCHD_LABEL="dev.tetherly.tetherly"
+    launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+    API_TOKEN_FILE="${TETHERLY_DATA_DIR:-$HOME/.local/share/tetherly}/api.token"
+    API_TOKEN=""
+    [ -r "$API_TOKEN_FILE" ] && API_TOKEN=$(tr -d '[:space:]' < "$API_TOKEN_FILE")
+    curl -s --config - >/dev/null 2>&1 <<CURLCFG || true
+header = "X-Tetherly-Token: ${API_TOKEN}"
+request = "POST"
+url = "http://127.0.0.1:45716/api/v1/system/shutdown"
+CURLCFG
+    daemon_stopped=""
+    for _ in $(seq 1 20); do
+        if ! pgrep -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1; then
+            daemon_stopped=1
+            break
+        fi
+        sleep 0.25
+    done
+    if [ -z "$daemon_stopped" ]; then
+        echo "Error: previous daemon did not stop within 5s — aborting so the" >&2
+        echo "       running binary is not truncated. Kill it manually and retry." >&2
+        exit 1
+    fi
+fi
+
 echo "==> Swapping staged bundle into $APP_DIR..."
 OLD_APP=""
 # Same-volume rename keeps this near-atomic; move the old bundle aside first
@@ -343,10 +334,36 @@ if [ "$RESTART" = true ]; then
             echo "==> Rolling back to previous bundle $OLD_APP..." >&2
             launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
             pkill -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1 || true
+            for _ in $(seq 1 20); do
+                if ! pgrep -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1; then
+                    break
+                fi
+                sleep 0.25
+            done
+            if pgrep -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1; then
+                pkill -KILL -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1 || true
+                for _ in $(seq 1 10); do
+                    pgrep -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1 || break
+                    sleep 0.2
+                done
+            fi
             rm -rf "$APP_DIR"
             mv "$OLD_APP" "$APP_DIR"
             "$APP_DIR/Contents/MacOS/Tetherly" service install >/dev/null 2>&1 || true
             launchctl kickstart "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || open "$APP_DIR"
+            rollback_health=""
+            for _ in $(seq 1 40); do
+                if curl -fs http://127.0.0.1:45716/api/v1/health >/dev/null 2>&1; then
+                    rollback_health=1
+                    break
+                fi
+                sleep 0.25
+            done
+            if [ -n "$rollback_health" ]; then
+                echo "==> Rollback verified: previous daemon recovered /api/v1/health." >&2
+            else
+                echo "Error: rollback completed, but previous daemon did not pass /api/v1/health within 10s!" >&2
+            fi
         fi
         exit 1
     fi

@@ -4296,4 +4296,500 @@ mod multi_peer_coexistence_tests {
         hub.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// P0-1: calling `remote_session_start_with_options` while a session is already
+    /// active must return an error WITHOUT leaking `remote_session_starting = true`.
+    #[tokio::test]
+    async fn remote_session_start_when_already_active_does_not_leak_starting_flag() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("rs-p0-1-no-leak");
+        let peer = DeviceId::from_id_pk(&[81u8; 32]);
+        node.shared
+            .live
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), dummy_live_peer(&peer));
+
+        let mut sm = RemoteSessionStateMachine::new();
+        let _ = sm.request_sent();
+        let _ = sm.accepted();
+        let _ = sm.input_enabled();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_existing".into(),
+                peer_id: peer.to_string(),
+                role: InputTunnelRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        let err = node
+            .remote_session_start_with_options(
+                &peer.to_string(),
+                tetherly_core::RemoteSessionReason::UserInitiated,
+                true,
+                Some("smooth"),
+            )
+            .await
+            .expect_err("already active session must fail");
+        assert!(
+            err.to_string().contains("already active"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            !node.shared.remote_session_starting.load(Ordering::SeqCst),
+            "remote_session_starting must be reset when SessionStartGuard drops"
+        );
+        assert_eq!(
+            node.remote_session_status().map(|s| s.session_id),
+            Some("rs_existing".to_string()),
+            "failed start must not clobber the existing active session"
+        );
+
+        // Concurrent `remote_session_starting = true` is rejected with "already starting".
+        node.shared
+            .remote_session_starting
+            .store(true, Ordering::SeqCst);
+        let err2 = node
+            .remote_session_start_with_options(
+                &peer.to_string(),
+                tetherly_core::RemoteSessionReason::UserInitiated,
+                true,
+                Some("smooth"),
+            )
+            .await
+            .expect_err("concurrent start must fail");
+        assert!(
+            err2.to_string().contains("already starting"),
+            "unexpected err2: {err2}"
+        );
+        assert!(
+            node.remote_session_status().is_some(),
+            "already starting check must not clear existing session"
+        );
+        node.shared
+            .remote_session_starting
+            .store(false, Ordering::SeqCst);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// P1-1: for an embedded session whose 45719 `remote_session_input` is not open
+    /// yet when `RemoteSessionRespFrame(accepted=true)` arrives, the state machine
+    /// stops at `Streaming` instead of trying to send `Enter` on an unopened channel
+    /// and prematurely claiming `Controlling`.
+    #[tokio::test]
+    async fn embedded_remote_session_resp_before_45719_open_transitions_to_streaming() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("rs-p1-1-two-stage");
+        let peer = DeviceId::from_id_pk(&[82u8; 32]);
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_twostage".into(),
+                peer_id: peer.to_string(),
+                role: InputTunnelRole::SessionController,
+                screen_width: 0,
+                screen_height: 0,
+                started_at_ms: 10,
+                last_activity_ms: 10,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        node.receive_remote_session_resp(
+            &peer,
+            RemoteSessionRespFrame {
+                session_id: "rs_twostage".into(),
+                accepted: true,
+                reject_reason: None,
+                screen_width: 1920,
+                screen_height: 1080,
+                keymap_profile: None,
+                timestamp_ms: 20,
+            },
+        )
+        .await;
+
+        let guard = node.shared.remote_session.lock().unwrap();
+        let st = guard.as_ref().expect("session remains active");
+        assert_eq!(
+            st.machine.phase,
+            tetherly_core::RemoteSessionPhase::Streaming,
+            "embedded resp without open 45719 must land in Streaming, not Controlling"
+        );
+        assert_eq!(
+            (st.state.screen_width, st.state.screen_height),
+            (1920, 1080)
+        );
+        drop(guard);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// P1-2 & P2-5: closed `remote_session_input` returns Err (instead of swallowing
+    /// dead channel) and clears the dead slot; `receive_remote_session_close` clears
+    /// `screen_last_error` for "operator", "operator ...", and "user disconnected";
+    /// `rescue_seat_to_local` and `input_stop` cancel active `drag_handoff` state.
+    #[tokio::test]
+    async fn remote_session_input_closed_errors_and_close_clears_error_and_drag_cancel() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("rs-p1-2-p2-5");
+        let peer = DeviceId::from_id_pk(&[83u8; 32]);
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        sm.accepted().unwrap();
+        sm.input_enabled().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_err".into(),
+                peer_id: peer.to_string(),
+                role: InputTunnelRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        let (tx, rx) = mpsc::channel::<InnerFrame>(8);
+        drop(rx);
+        *node.shared.remote_session_input.lock().unwrap() = Some(RemoteSessionInputChannel {
+            gen_id: 99,
+            peer_id: peer.clone(),
+            peer_addr: "127.0.0.1:45719".parse().unwrap(),
+            tx,
+            next_seq: 1,
+            rem_x: 5000,
+            rem_y: 5000,
+        });
+        let err = node
+            .remote_session_inject_input(&[tetherly_api::RemoteInputItem::Move {
+                x: 1000,
+                y: 1000,
+            }])
+            .expect_err("closed remote_session_input must return Err");
+        assert!(err.to_string().contains("closed"), "unexpected err: {err}");
+        assert!(
+            !node.remote_session_input_open_sync(),
+            "dead channel must be cleared from remote_session_input"
+        );
+
+        for reason in ["operator", "operator stopped", "user disconnected"] {
+            *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+                state: ActiveRemoteSessionState {
+                    session_id: "rs_close_err".into(),
+                    peer_id: peer.to_string(),
+                    role: InputTunnelRole::SessionController,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                    started_at_ms: 1,
+                    last_activity_ms: 1,
+                },
+                machine: sm,
+                embedded: true,
+            });
+            *node.shared.screen_last_error.lock().unwrap() = Some("stale error".to_string());
+            node.receive_remote_session_close(
+                &peer,
+                RemoteSessionCloseFrame {
+                    session_id: "rs_close_err".into(),
+                    reason: reason.into(),
+                    timestamp_ms: 2,
+                },
+            )
+            .await;
+            assert_eq!(
+                *node.shared.screen_last_error.lock().unwrap(),
+                None,
+                "reason '{reason}' must clear screen_last_error"
+            );
+        }
+
+        // `rescue_seat_to_local` and `input_stop` cancel active `drag_handoff` state.
+        {
+            let mut dh = node.shared.drag_handoff.lock().unwrap();
+            dh.local_lmb_down = true;
+            dh.out = Some(crate::runtime::drag_handoff::OutgoingDrag {
+                peer: peer.clone(),
+                files: None,
+                released: false,
+                announced: Some(555),
+                pulled: false,
+            });
+            dh.relayed = Some(crate::runtime::drag_handoff::RelayedDrag {
+                source_peer: peer.clone(),
+                target_peer: peer.clone(),
+            });
+        }
+        node.rescue_seat_to_local(false);
+        {
+            let dh = node.shared.drag_handoff.lock().unwrap();
+            assert!(!dh.local_lmb_down);
+            assert!(dh.out.is_none());
+            assert!(dh.relayed.is_none());
+        }
+
+        {
+            let mut dh = node.shared.drag_handoff.lock().unwrap();
+            dh.local_lmb_down = true;
+            dh.out = Some(crate::runtime::drag_handoff::OutgoingDrag {
+                peer: peer.clone(),
+                files: None,
+                released: false,
+                announced: Some(556),
+                pulled: false,
+            });
+        }
+        node.input_stop().await.unwrap();
+        {
+            let dh = node.shared.drag_handoff.lock().unwrap();
+            assert!(!dh.local_lmb_down);
+            assert!(dh.out.is_none());
+            assert!(dh.relayed.is_none());
+        }
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// P1-10: embedded viewer rejects reverse `InputTunnelRequest` from the RD host,
+    /// and `block_peer` / `unpair` / `disconnect_peer` tear down RD with that peer
+    /// while preserving an unrelated peer's active roaming `input_seat`.
+    #[tokio::test]
+    async fn embedded_viewer_rejects_reverse_tunnel_and_block_unpair_preserve_unrelated_seat() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("rs-p1-10-trust");
+        let rd_host = DeviceId::from_id_pk(&[84u8; 32]);
+        let roam_peer = DeviceId::from_id_pk(&[85u8; 32]);
+        {
+            let mut trust = node.shared.trust.lock().unwrap();
+            trust.peers.insert(
+                rd_host.clone(),
+                tetherly_core::TrustedPeer {
+                    device_id: rd_host.clone(),
+                    id_pk: [84u8; 32],
+                    n_pk: [84u8; 32],
+                    alias: "rd_host".into(),
+                    paired_at: 1,
+                    revoked: false,
+                },
+            );
+            trust.peers.insert(
+                roam_peer.clone(),
+                tetherly_core::TrustedPeer {
+                    device_id: roam_peer.clone(),
+                    id_pk: [85u8; 32],
+                    n_pk: [85u8; 32],
+                    alias: "roam_peer".into(),
+                    paired_at: 1,
+                    revoked: false,
+                },
+            );
+        }
+        {
+            let mut live = node.shared.live.lock().unwrap();
+            live.insert(rd_host.clone(), dummy_live_peer(&rd_host));
+            live.insert(roam_peer.clone(), dummy_live_peer(&roam_peer));
+        }
+
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        sm.accepted().unwrap();
+        sm.input_enabled().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_rev".into(),
+                peer_id: rd_host.to_string(),
+                role: InputTunnelRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        // Reverse InputTunnelRequest from rd_host is rejected.
+        node.receive_input_tunnel_request(
+            &rd_host,
+            InputTunnelRequestFrame {
+                session_id: "tun_rev".into(),
+                client_device_id: rd_host.to_string(),
+                requested_edge: Some(DisplayEdge::Right),
+                entry_x: None,
+                entry_y: None,
+                timestamp_ms: 1,
+            },
+        )
+        .await;
+        assert!(
+            node.active_tunnel_role().is_none(),
+            "reverse InputTunnelRequest from embedded RD host must be rejected"
+        );
+
+        // Active roaming seat owned by roam_peer.
+        *node.shared.input_peer.lock().unwrap() = Some(roam_peer.clone());
+        *node.shared.input_seat.lock().unwrap() = Some(CursorSeat::Remote);
+
+        // `block_peer` on rd_host tears down RD while preserving roam_peer's Remote seat.
+        node.block_peer(&rd_host.to_string(), Some("test block"))
+            .await
+            .unwrap();
+        assert!(!node.remote_session_active());
+        assert_eq!(node.input_seat(), Some(CursorSeat::Remote));
+        assert_eq!(
+            *node.shared.input_peer.lock().unwrap(),
+            Some(roam_peer.clone())
+        );
+
+        // Re-register RD session and test `unpair` also tears down RD while preserving roam_peer's seat.
+        node.unblock_peer(&rd_host.to_string()).await.unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_unpair".into(),
+                peer_id: rd_host.to_string(),
+                role: InputTunnelRole::SessionController,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 2,
+                last_activity_ms: 2,
+            },
+            machine: sm,
+            embedded: true,
+        });
+        node.unpair(&rd_host).await;
+        assert!(!node.remote_session_active());
+        assert_eq!(node.input_seat(), Some(CursorSeat::Remote));
+        assert_eq!(
+            *node.shared.input_peer.lock().unwrap(),
+            Some(roam_peer.clone())
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// P1-10: on a `SessionTarget` host, `Leave` (`ReleaseAll`) flushes held
+    /// buttons/keys via `release_all_inputs()` and skips drag probe / cursor parking.
+    #[tokio::test]
+    async fn session_target_leave_flushes_held_inputs_and_skips_drag_probe_and_park() {
+        let (host_cfg, d_host) = ephemeral_cfg("st-leave-host");
+        let host = Node::start(host_cfg).unwrap();
+        let host_run = host.clone_handle();
+        tokio::spawn(async move {
+            let _ = host_run.run().await;
+        });
+
+        let (ctrl_cfg, d_ctrl) = ephemeral_cfg("st-leave-ctrl");
+        let ctrl = Node::start(ctrl_cfg).unwrap();
+        let ctrl_run = ctrl.clone_handle();
+        tokio::spawn(async move {
+            let _ = ctrl_run.run().await;
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while (host.control_port() == 0 || host.input_port() == 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let pin = [7, 7, 7, 7, 7, 7, 7, 7];
+        host.set_pin(pin);
+        ctrl.set_pin(pin);
+        ctrl.dial(host.control_addr()).await.unwrap();
+        let host_id = host.identity().device_id().clone();
+        let ctrl_id = ctrl.identity().device_id().clone();
+
+        let cap_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < cap_deadline {
+            if ctrl
+                .shared
+                .live
+                .lock()
+                .unwrap()
+                .get(&host_id)
+                .and_then(|l| l.input_port)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_received().unwrap();
+        sm.accepted().unwrap();
+        *host.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_st_leave".into(),
+                peer_id: ctrl_id.to_string(),
+                role: InputTunnelRole::SessionTarget,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 1,
+                last_activity_ms: 1,
+            },
+            machine: sm,
+            embedded: false,
+        });
+
+        ctrl.open_remote_session_input(&host_id).await.unwrap();
+        ctrl.send_remote_session_enter().unwrap();
+        ctrl.send_remote_session_input_items(&[
+            tetherly_api::RemoteInputItem::Button {
+                mask: tetherly_core::BTN_LEFT,
+                down: true,
+            },
+            tetherly_api::RemoteInputItem::Key {
+                code: 0x41,
+                down: true,
+                mods: Some(0),
+            },
+        ])
+        .unwrap();
+
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while host.input_sink_snapshot().buttons == 0 && tokio::time::Instant::now() < dl {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_ne!(host.input_sink_snapshot().buttons, 0);
+
+        ctrl.send_remote_session_input_items(&[tetherly_api::RemoteInputItem::ReleaseAll])
+            .unwrap();
+
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let snap = host.input_sink_snapshot();
+            if snap.buttons == 0 && snap.keys_down.is_empty() {
+                break;
+            }
+            if tokio::time::Instant::now() > dl2 {
+                panic!("SessionTarget ReleaseAll did not flush held inputs: {snap:?}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !host
+                .input_trace_snapshot()
+                .iter()
+                .any(|e| e.kind == "target_park"),
+            "SessionTarget Leave must skip roaming edge cursor parking"
+        );
+
+        host.shutdown();
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(d_host);
+        let _ = std::fs::remove_dir_all(d_ctrl);
+    }
 }

@@ -2087,3 +2087,119 @@ fn sender_reaps_stalled_in_flight_and_rolls_back_dropped_frames() {
     s.rollback_in_flight(seq5);
     assert_eq!(s.in_flight_count(), 0);
 }
+
+#[test]
+fn sender_reap_checks_2s_stall_before_5s_ttl_pop_and_clears_stale_rtt() {
+    let mut s = ScreenSender::new();
+    s.on_peer_connected();
+    s.allow();
+    s.on_control_with_time(ControlMsg::Start, 1_000_000)
+        .unwrap();
+
+    // Seed high RTT (400ms) on frame 1, then leave frame 2 unacked for 6s (>= 5s TTL).
+    let seq1 = s.push_with_time(raw_frame(1), 1_000_000).unwrap();
+    s.on_control_with_time(ControlMsg::Ack { seq: seq1 }, 1_400_000)
+        .unwrap();
+    let _seq2 = s.push_with_time(raw_frame(2), 2_000_000).unwrap();
+    assert!(s.is_congested());
+
+    // Jumping straight past the 5s TTL must still detect the 2s Ack stall first.
+    assert!(s.reap_stale_in_flight(8_000_000));
+    assert_eq!(s.in_flight_count(), 0);
+    assert_eq!(s.stats().rtt_latest_us, None);
+    assert_eq!(s.stats().keyframes_requested, 1);
+    assert!(!s.is_congested());
+
+    // If a recent Ack keeps stall inactive and the 5s TTL pops the last in-flight
+    // entry, stale rtt_latest_us must still be cleared.
+    let seq3 = s.push_with_time(raw_frame(3), 9_000_000).unwrap();
+    s.on_control_with_time(ControlMsg::Ack { seq: seq3 }, 9_400_000)
+        .unwrap();
+    let _seq4 = s.push_with_time(raw_frame(4), 9_500_000).unwrap();
+    assert_eq!(s.stats().rtt_latest_us, Some(400_000));
+    // Keep last_ack_us within 2s of 15_000_000 via an older-seq Ack.
+    s.on_control_with_time(ControlMsg::Ack { seq: seq3 }, 14_000_000)
+        .unwrap();
+    assert!(!s.reap_stale_in_flight(15_000_000));
+    assert_eq!(s.in_flight_count(), 0);
+    assert_eq!(s.stats().rtt_latest_us, None);
+    assert!(!s.is_congested());
+}
+
+#[test]
+fn fec_assembler_rejects_replayed_seq_at_or_below_delivered_watermark() {
+    let f1 = raw_frame(1);
+    let p1 = f1.encode_payload().unwrap();
+    let mid1 = p1.len() / 2;
+    let shards1 =
+        ScreenFecEncoder::encode_block(1, 0, &[p1[..mid1].to_vec(), p1[mid1..].to_vec()], 1)
+            .unwrap();
+
+    let f2 = raw_frame(2);
+    let p2 = f2.encode_payload().unwrap();
+    let mid2 = p2.len() / 2;
+    let shards2 =
+        ScreenFecEncoder::encode_block(2, 0, &[p2[..mid2].to_vec(), p2[mid2..].to_vec()], 1)
+            .unwrap();
+
+    let f3 = raw_frame(3);
+    let p3 = f3.encode_payload().unwrap();
+    let mid3 = p3.len() / 2;
+    let shards3 =
+        ScreenFecEncoder::encode_block(3, 0, &[p3[..mid3].to_vec(), p3[mid3..].to_vec()], 1)
+            .unwrap();
+
+    let mut asm = ScreenFecAssembler::new();
+    assert!(asm.push_shard(shards1[0].clone()).unwrap().is_none());
+    assert_eq!(asm.push_shard(shards1[1].clone()).unwrap().unwrap().seq, 1);
+
+    assert!(asm.push_shard(shards2[0].clone()).unwrap().is_none());
+    assert_eq!(asm.push_shard(shards2[1].clone()).unwrap().unwrap().seq, 2);
+
+    // Replaying frame 1 (older than delivered_seq=2) or frame 2 must be ignored.
+    assert!(asm.push_shard(shards1[0].clone()).unwrap().is_none());
+    assert!(asm.push_shard(shards1[1].clone()).unwrap().is_none());
+    assert!(asm.push_shard(shards2[0].clone()).unwrap().is_none());
+    assert!(asm.push_shard(shards2[2].clone()).unwrap().is_none());
+    assert_eq!(asm.unrecoverable_blocks(), 0);
+
+    // Newer frame 3 decodes normally.
+    assert!(asm.push_shard(shards3[0].clone()).unwrap().is_none());
+    assert_eq!(asm.push_shard(shards3[1].clone()).unwrap().unwrap().seq, 3);
+
+    // Reset clears watermark so seq=1 works on a fresh session.
+    asm.reset();
+    assert!(asm.push_shard(shards1[0].clone()).unwrap().is_none());
+    assert_eq!(asm.push_shard(shards1[1].clone()).unwrap().unwrap().seq, 1);
+}
+
+#[test]
+fn fec_rejects_mismatched_shard_payload_length() {
+    let f = raw_frame(5);
+    let payload = f.encode_payload().unwrap();
+    let mid = payload.len() / 2;
+    let mut shards = ScreenFecEncoder::encode_block(
+        5,
+        0,
+        &[payload[..mid].to_vec(), payload[mid..].to_vec()],
+        1,
+    )
+    .unwrap();
+
+    let mut bad_shard = shards[1].clone();
+    bad_shard.data.push(0xAA);
+
+    assert_eq!(
+        ScreenFecDecoder::decode_block(&[shards[0].clone(), bad_shard.clone()]).unwrap_err(),
+        CoreError::ScreenFrame
+    );
+
+    let mut asm = ScreenFecAssembler::new();
+    assert!(asm.push_shard(shards[0].clone()).unwrap().is_none());
+    assert_eq!(
+        asm.push_shard(bad_shard).unwrap_err(),
+        CoreError::ScreenFrame
+    );
+    // Valid second shard still completes the block cleanly.
+    assert_eq!(asm.push_shard(shards.remove(1)).unwrap().unwrap().seq, 5);
+}

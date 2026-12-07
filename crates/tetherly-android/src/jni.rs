@@ -24,6 +24,9 @@ static SESSION: Mutex<Option<SessionHandle>> = Mutex::new(None);
 static LOCAL_ID: Mutex<Option<(String, [u8; 32])>> = Mutex::new(None);
 
 fn read(env: &mut JNIEnv<'_>, s: &JString<'_>) -> String {
+    if s.is_null() {
+        return String::new();
+    }
     match env.get_string(s) {
         Ok(j) => j.into(),
         Err(_) => {
@@ -33,6 +36,10 @@ fn read(env: &mut JNIEnv<'_>, s: &JString<'_>) -> String {
             String::new()
         }
     }
+}
+
+fn jni_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
 fn new_jstring<'local>(env: &mut JNIEnv<'local>, s: &str) -> JString<'local> {
@@ -90,15 +97,17 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeAttach<'local>(
     port: jint,
     pin: JString<'local>,
 ) -> JString<'local> {
-    let data_dir = read(&mut env, &data_dir);
-    let host = read(&mut env, &host);
-    let pin = read(&mut env, &pin);
-    let port = u16::try_from(port).unwrap_or(45717);
-    let msg = match attach_inner(&data_dir, &host, port, &pin) {
-        Ok(_) => String::new(),
-        Err(e) => e,
-    };
-    new_jstring(&mut env, &msg)
+    jni_guard(JString::default(), || {
+        let data_dir = read(&mut env, &data_dir);
+        let host = read(&mut env, &host);
+        let pin = read(&mut env, &pin);
+        let port = u16::try_from(port).unwrap_or(45717);
+        let msg = match attach_inner(&data_dir, &host, port, &pin) {
+            Ok(_) => String::new(),
+            Err(e) => e,
+        };
+        new_jstring(&mut env, &msg)
+    })
 }
 
 /// Queue one notification. Ignored when no session is connected.
@@ -113,18 +122,20 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeSendNotify<'local>(
     body: JString<'local>,
     ts: jlong,
 ) {
-    let push = NotifyPush {
-        uid: read(&mut env, &uid),
-        app_id: read(&mut env, &app_id),
-        app_name: read(&mut env, &app_name),
-        title: read(&mut env, &title),
-        body: read(&mut env, &body),
-        ts: ts.max(0) as u64,
-        actions: vec!["copy".into(), "dismiss".into()],
-    };
-    if let Some(handle) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let _ = handle.notify(push);
-    }
+    jni_guard((), || {
+        let push = NotifyPush {
+            uid: read(&mut env, &uid),
+            app_id: read(&mut env, &app_id),
+            app_name: read(&mut env, &app_name),
+            title: read(&mut env, &title),
+            body: read(&mut env, &body),
+            ts: ts.max(0) as u64,
+            actions: vec!["copy".into(), "dismiss".into()],
+        };
+        if let Some(handle) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = handle.notify(push);
+        }
+    });
 }
 
 /// Local device_id, or empty before `nativeAttach`.
@@ -133,13 +144,15 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeDeviceId<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    let id = LOCAL_ID
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|(d, _)| d.clone())
-        .unwrap_or_default();
-    new_jstring(&mut env, &id)
+    jni_guard(JString::default(), || {
+        let id = LOCAL_ID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(d, _)| d.clone())
+            .unwrap_or_default();
+        new_jstring(&mut env, &id)
+    })
 }
 
 /// Local Ed25519 public key (32 bytes), or an empty array before `nativeAttach`.
@@ -148,21 +161,23 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeIdPk<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JByteArray<'local> {
-    let pk = LOCAL_ID
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|(_, pk)| pk.to_vec())
-        .unwrap_or_default();
-    match env.byte_array_from_slice(&pk) {
-        Ok(arr) => arr,
-        Err(_) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
+    jni_guard(JByteArray::default(), || {
+        let pk = LOCAL_ID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, pk)| pk.to_vec())
+            .unwrap_or_default();
+        match env.byte_array_from_slice(&pk) {
+            Ok(arr) => arr,
+            Err(_) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                JByteArray::default()
             }
-            JByteArray::default()
         }
-    }
+    })
 }
 
 /// Connection state code (0 idle, 1 connecting, 2 connected, 3 error).
@@ -171,12 +186,14 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeState(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jint {
-    SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|h| h.state_code())
-        .unwrap_or(crate::client::STATE_IDLE)
+    jni_guard(crate::client::STATE_ERROR, || {
+        SESSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.state_code())
+            .unwrap_or(crate::client::STATE_IDLE)
+    })
 }
 
 /// Last connection error, or empty. Never contains secret material.
@@ -185,13 +202,15 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeLastError<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    let e = SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|h| h.last_error())
-        .unwrap_or_default();
-    new_jstring(&mut env, &e)
+    jni_guard(JString::default(), || {
+        let e = SESSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|h| h.last_error())
+            .unwrap_or_default();
+        new_jstring(&mut env, &e)
+    })
 }
 
 /// Stop the session and clear the handle.
@@ -200,9 +219,11 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeStop(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    if let Some(handle) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        handle.stop();
-    }
+    jni_guard((), || {
+        if let Some(handle) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.stop();
+        }
+    });
 }
 
 /// Drain quick replies typed on the desktop since the last call, as a JSON
@@ -214,16 +235,18 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeTakeReplies<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    let replies = SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|h| h.take_replies())
-        .unwrap_or_default();
-    let json = if replies.is_empty() {
-        String::new()
-    } else {
-        serde_json::to_string(&replies).unwrap_or_default()
-    };
-    new_jstring(&mut env, &json)
+    jni_guard(JString::default(), || {
+        let replies = SESSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.take_replies())
+            .unwrap_or_default();
+        let json = if replies.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&replies).unwrap_or_default()
+        };
+        new_jstring(&mut env, &json)
+    })
 }

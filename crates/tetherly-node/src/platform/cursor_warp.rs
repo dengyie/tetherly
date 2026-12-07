@@ -161,11 +161,9 @@ pub(super) fn mark_pending_warp(x: i32, y: i32) {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn now_mono_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let origin = EPOCH.get_or_init(std::time::Instant::now);
+    origin.elapsed().as_millis() as u64 + 1
 }
 
 /// True while the warp marker is still fresh. A

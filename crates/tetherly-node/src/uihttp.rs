@@ -249,7 +249,8 @@ async fn handle(
     let mut parts = req.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
+    let mut bad_content_length = false;
     let mut host_ok = false;
     let mut origin: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
@@ -264,7 +265,21 @@ async fn handle(
         let key = k.trim().to_ascii_lowercase();
         let value = v.trim();
         match key.as_str() {
-            "content-length" => content_len = value.parse().unwrap_or(0),
+            "content-length" => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    bad_content_length = true;
+                } else if let Ok(parsed) = value.parse::<usize>() {
+                    if let Some(prev) = content_len {
+                        if prev != parsed {
+                            bad_content_length = true;
+                        }
+                    } else {
+                        content_len = Some(parsed);
+                    }
+                } else {
+                    bad_content_length = true;
+                }
+            }
             "host" => {
                 host_ok = matches!(
                     host_name(value).as_deref(),
@@ -314,15 +329,17 @@ async fn handle(
             return Ok(());
         }
     }
+    if bad_content_length {
+        write_http(&mut stream, 400, "text/plain", b"invalid content-length").await?;
+        return Ok(());
+    }
+    let content_len = content_len.unwrap_or(0);
     hub.legacy.record(method, path, user_agent.as_deref());
+    let granted =
+        crate::apitoken::granted_tier(token, client_token, presented.as_deref().unwrap_or(""));
     if path == tetherly_api::PREFIX || path.starts_with("/api/v1/") || path.starts_with("/api/v1?")
     {
         if let Some(need) = crate::apitoken::v1_required_tier(method, path) {
-            let granted = crate::apitoken::granted_tier(
-                token,
-                client_token,
-                presented.as_deref().unwrap_or(""),
-            );
             if granted < Some(need) {
                 warn!(
                     method,
@@ -357,6 +374,7 @@ async fn handle(
                 query,
                 last_event_id,
                 is_tray_client,
+                granted,
             )
             .await;
         }
@@ -386,8 +404,6 @@ async fn handle(
         body.extend_from_slice(&more[..k]);
     }
     body.truncate(content_len);
-    let granted =
-        crate::apitoken::granted_tier(token, client_token, presented.as_deref().unwrap_or(""));
     let resp = route(method, path, &body, &node, hub, granted).await;
     write_http_response(&mut stream, &resp).await
 }
@@ -2258,6 +2274,83 @@ mod tests {
             .lines()
             .filter(|l| l.to_ascii_lowercase().starts_with("content-disposition:"))
             .all(|l| !l.contains('\n') && !l.contains('\r')));
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_overflowing_content_length_returns_400() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (node, dir) = temp_test_node("bad_content_length");
+        let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
+        for bad in ["abc", "-5", "99999999999999999999999999999", "+10"] {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let req = format!(
+                "POST /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {bad}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            let (code, _) = tetherly_loopback::parse_http_response(&out);
+            assert_eq!(code, 400, "Content-Length: {bad}");
+        }
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_screen_export_leaves_no_empty_file_and_logs_accepts_tail_and_lines() {
+        let (node, dir) = temp_test_node("export_cleanup_logs");
+        let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
+        let token = crate::apitoken::read(&dir).expect("api.token");
+        let auth = format!("Authorization: Bearer {token}");
+
+        // No active screen frame -> POST /api/v1/screen/snapshot fails (503) and must NOT leave empty export file.
+        let (code, _) = raw_request(
+            port,
+            "POST",
+            "/api/v1/screen/snapshot",
+            Some(&auth),
+            br#"{"format":"bmp","out":"should_not_exist.bmp"}"#,
+        )
+        .await;
+        assert_eq!(code, 503);
+        assert!(!dir.join("exports").join("should_not_exist.bmp").exists());
+
+        // Bad format on recording snapshot export -> 400 and must NOT leave empty export file.
+        let (code, _) = raw_request(
+            port,
+            "POST",
+            "/api/v1/screen/recording/snapshot",
+            Some(&auth),
+            br#"{"path":"rec.trec","format":"json","out":"rec_bad.bmp"}"#,
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(!dir.join("exports").join("rec_bad.bmp").exists());
+
+        // Invalid tail/lines query parameter returns 400 on both ?tail= and ?lines=.
+        let (code, _) = raw_request(
+            port,
+            "GET",
+            "/api/v1/diagnostics/logs?tail=notanumber",
+            Some(&auth),
+            b"",
+        )
+        .await;
+        assert_eq!(code, 400);
+        let (code, _) = raw_request(
+            port,
+            "GET",
+            "/api/v1/diagnostics/logs?lines=notanumber",
+            Some(&auth),
+            b"",
+        )
+        .await;
+        assert_eq!(code, 400);
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

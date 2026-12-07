@@ -329,6 +329,15 @@ impl ScreenFecDecoder {
         if k == 0 || k > FEC_MAX_DATA_SHARDS || m > FEC_MAX_PARITY_SHARDS {
             return Err(CoreError::ScreenFrame);
         }
+        let shard_len = shards[0].data.len();
+        for shard in shards {
+            if shard.k_data_shards as usize != k
+                || shard.m_parity_shards as usize != m
+                || shard.data.len() != shard_len
+            {
+                return Err(CoreError::ScreenFrame);
+            }
+        }
 
         let mut data_shards_map: std::collections::BTreeMap<u8, Vec<u8>> =
             std::collections::BTreeMap::new();
@@ -387,8 +396,6 @@ impl ScreenFecDecoder {
             .take(num_missing)
             .map(|(idx, data)| (idx as usize, data))
             .collect();
-
-        let shard_len = shards[0].data.len();
 
         // Construct linear system: A * X = V
         // A is num_missing x num_missing matrix in GF(2^8)
@@ -585,6 +592,7 @@ pub struct ScreenFecAssembler {
     pub(super) current_block_id: u16,
     pub(super) received_shards: Vec<ScreenFecShard>,
     pub(super) delivered: Option<(u64, u16)>,
+    pub(super) delivered_seq: u64,
     pub(super) recovered_shards_total: u64,
     pub(super) unrecoverable_blocks_total: u64,
 }
@@ -595,7 +603,9 @@ impl ScreenFecAssembler {
     }
 
     pub fn push_shard(&mut self, shard: ScreenFecShard) -> Result<Option<ScreenFrame>, CoreError> {
-        if self.delivered == Some((shard.frame_seq, shard.block_id)) {
+        if self.delivered == Some((shard.frame_seq, shard.block_id))
+            || (self.delivered_seq > 0 && shard.frame_seq <= self.delivered_seq)
+        {
             return Ok(None);
         }
         // Stream rollover or new frame sequence
@@ -607,6 +617,15 @@ impl ScreenFecAssembler {
             self.current_seq = shard.frame_seq;
             self.current_block_id = shard.block_id;
             self.received_shards.clear();
+        }
+
+        if let Some(first) = self.received_shards.first() {
+            if shard.data.len() != first.data.len()
+                || shard.k_data_shards != first.k_data_shards
+                || shard.m_parity_shards != first.m_parity_shards
+            {
+                return Err(CoreError::ScreenFrame);
+            }
         }
 
         // Dedup shard
@@ -628,6 +647,7 @@ impl ScreenFecAssembler {
                         self.recovered_shards_total.saturating_add(recovered as u64);
                 }
                 self.delivered = Some((self.current_seq, self.current_block_id));
+                self.delivered_seq = self.delivered_seq.max(self.current_seq);
                 self.received_shards.clear();
 
                 // Concatenate data buffers
@@ -700,6 +720,7 @@ impl ScreenFecAssembler {
         self.current_block_id = 0;
         self.received_shards.clear();
         self.delivered = None;
+        self.delivered_seq = 0;
     }
 }
 

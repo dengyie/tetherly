@@ -17,10 +17,14 @@ val defaultVersionCode = workspaceParts[0] * 1_000_000 + workspaceParts[1] * 1_0
 val tetherlyVersion = providers.gradleProperty("tetherlyVersion").orElse(workspaceVersion).get()
 val tetherlyVersionCode = providers.gradleProperty("tetherlyVersionCode").map(String::toInt).orElse(defaultVersionCode).get()
 require(tetherlyVersion == workspaceVersion) { "Android version must match Cargo workspace version" }
-val releaseKeystore = providers.gradleProperty("releaseKeystore").orNull
-val releaseStorePassword = providers.gradleProperty("releaseStorePassword").orNull
-val releaseKeyAlias = providers.gradleProperty("releaseKeyAlias").orNull
-val releaseKeyPassword = providers.gradleProperty("releaseKeyPassword").orNull
+val releaseKeystore = System.getenv("RELEASE_KEYSTORE")?.takeIf { it.isNotEmpty() }
+    ?: providers.gradleProperty("releaseKeystore").orNull
+val releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")?.takeIf { it.isNotEmpty() }
+    ?: providers.gradleProperty("releaseStorePassword").orNull
+val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")?.takeIf { it.isNotEmpty() }
+    ?: providers.gradleProperty("releaseKeyAlias").orNull
+val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
+    ?: providers.gradleProperty("releaseKeyPassword").orNull
 
 android {
     namespace = "app.tetherly"

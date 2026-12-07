@@ -159,6 +159,7 @@ pub(super) struct OutboundFile {
     pub(super) name: String,
     pub(super) source: OutboundSource,
     pub(super) size: u64,
+    pub(super) created_mono_ms: u64,
 }
 
 /// An already-validated inbox file ready for a bounded HTTP download.
@@ -472,7 +473,8 @@ impl Node {
     }
 
     /// Remove stale `.part` / orphaned `.resume.json` files older than 48h in
-    /// `inbox/` and staged client upload files older than 6h in `send/ui/`.
+    /// `inbox/` and staged upload/drag files older than 6h in `send/ui/` and
+    /// `send/drag/`, and sweep expired pending outbound offers.
     pub(super) fn sweep_stale_temp_files(&self) -> usize {
         use std::time::Duration;
         let now = std::time::SystemTime::now();
@@ -550,6 +552,14 @@ impl Node {
                 }
             }
         }
+
+        let now_ms = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let drag_dir = self.shared.cfg.data_dir.join("send").join("drag");
+        removed += super::drag_handoff::sweep_stale_stages(&drag_dir, now_ms);
+        let _ = self.sweep_pending_out();
 
         removed
     }

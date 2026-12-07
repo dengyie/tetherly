@@ -118,9 +118,9 @@ describe("HttpTransport request", () => {
       new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }),
     );
     const t = new HttpTransport();
-    await t.request("GET", "/api/v1/diagnostics/logs?lines=200");
+    await t.request("GET", "/api/v1/diagnostics/logs?tail=200");
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe("/api/v1/diagnostics/logs?lines=200");
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe("/api/v1/diagnostics/logs?tail=200");
   });
 });
 
@@ -240,6 +240,47 @@ describe("HttpTransport SSE", () => {
       { id: 8, type: "snapshot", data: { gen: 2 } },
     ]);
     expect(String(fetchMock.mock.calls[1]?.[0])).toContain("last_event_id=7");
+    stop();
+  });
+
+  it("allows first snapshot frame on reconnect to rewind lastSeq (e.g. daemon restart)", async () => {
+    const firstReader = {
+      read: vi
+        .fn()
+        .mockResolvedValueOnce({ done: false, value: new TextEncoder().encode(frame(50, "snapshot", { gen: 1 })) })
+        .mockResolvedValueOnce({ done: true, value: undefined }),
+      cancel: vi.fn(async () => {}),
+    };
+    const secondReader = {
+      read: vi
+        .fn()
+        .mockResolvedValueOnce({
+          done: false,
+          value: new TextEncoder().encode(
+            frame(2, "snapshot", { gen: 2 }) +
+              frame(1, "snapshot", { gen: 0 }) +
+              frame(3, "device.updated", { id: "d1" }),
+          ),
+        })
+        .mockResolvedValueOnce({ done: true, value: undefined }),
+      cancel: vi.fn(async () => {}),
+    };
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(streamResponse(firstReader))
+      .mockResolvedValueOnce(streamResponse(secondReader));
+    const events: unknown[] = [];
+    const stop = new HttpTransport().subscribe(null, (event) => events.push(event), () => {});
+
+    await flush();
+    expect(events).toEqual([{ id: 50, type: "snapshot", data: { gen: 1 } }]);
+    await vi.advanceTimersByTimeAsync(1000);
+    await flush();
+
+    expect(events).toEqual([
+      { id: 50, type: "snapshot", data: { gen: 1 } },
+      { id: 2, type: "snapshot", data: { gen: 2 } },
+      { id: 3, type: "device.updated", data: { id: "d1" } },
+    ]);
     stop();
   });
 });

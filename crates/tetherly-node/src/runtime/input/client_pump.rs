@@ -223,6 +223,17 @@ impl Node {
                                     client.set_allow_mouse(allow_mouse);
                                     let is_move = matches!(ev.kind, InputKind::Move { .. });
                                     let is_leave = matches!(ev.kind, InputKind::Leave);
+                                    let is_session_target = is_leave
+                                        && node
+                                            .shared
+                                            .remote_session
+                                            .lock()
+                                            .expect("remote_session")
+                                            .as_ref()
+                                            .is_some_and(|s| {
+                                                s.state.role.is_receiving()
+                                                    && s.state.peer_id == peer_id.as_str()
+                                            });
                                     let ev_kind_clone = if !is_move && !is_leave {
                                         Some(ev.kind)
                                     } else {
@@ -232,8 +243,12 @@ impl Node {
                                     // physical LMB and probe the OS drag in a DETACHED task so a quick
                                     // reconnect/pre-arm on `45719` (`input_client_task` abort) cannot
                                     // cancel the in-flight probe (the HTTP 404 probe-waiter bug).
-                                    let probe_lmb =
-                                        is_leave && client.take_left_button_for_drag_probe();
+                                    // During a remote desktop `SessionTarget` stint, `Leave` /
+                                    // `ReleaseAll` only flushes held keys and never triggers drag
+                                    // probes, Esc injection, or edge cursor parking.
+                                    let probe_lmb = is_leave
+                                        && !is_session_target
+                                        && client.take_left_button_for_drag_probe();
                                     let ev_seq = ev.seq;
                                     let apply_res = client.apply(ev);
                                     node.shared
@@ -244,96 +259,100 @@ impl Node {
                                         .store(client.dropped(), Ordering::SeqCst);
                                     if let Ok(leave_opt) = apply_res {
                                         if is_leave {
-                                            node.release_input_tunnel_local("controller left roaming");
-                                            node.note_controller_left();
-                                            if probe_lmb {
-                                                let baseline = node.drag_baseline();
-                                                let probe_node = node.clone_handle();
-                                                let ctrl_peer = peer_id.clone();
-                                                tokio::spawn(async move {
-                                                    let mut handoff_files =
-                                                        probe_node.probe_drag_files(baseline).await;
-                                                    if !handoff_files.is_empty() {
-                                                        probe_node.cancel_local_drag();
-                                                        tokio::time::sleep(
-                                                            std::time::Duration::from_millis(30),
-                                                        )
-                                                        .await;
-                                                    }
-                                                    probe_node.release_local_lmb();
-                                                    if !handoff_files.is_empty() {
-                                                        let mut relay = probe_node
-                                                            .take_pending_drag_relay(&ctrl_peer);
-                                                        if relay.is_none()
-                                                            && probe_node.peer_has_cap(
-                                                                &ctrl_peer,
-                                                                DRAG_HOP_CAP,
-                                                            )
-                                                        {
+                                            if is_session_target {
+                                                client.release_all_inputs();
+                                            } else {
+                                                node.release_input_tunnel_local("controller left roaming");
+                                                node.note_controller_left();
+                                                if probe_lmb {
+                                                    let baseline = node.drag_baseline();
+                                                    let probe_node = node.clone_handle();
+                                                    let ctrl_peer = peer_id.clone();
+                                                    tokio::spawn(async move {
+                                                        let mut handoff_files =
+                                                            probe_node.probe_drag_files(baseline).await;
+                                                        if !handoff_files.is_empty() {
+                                                            probe_node.cancel_local_drag();
                                                             tokio::time::sleep(
-                                                                std::time::Duration::from_millis(
-                                                                    15,
-                                                                ),
+                                                                std::time::Duration::from_millis(30),
                                                             )
                                                             .await;
-                                                            relay = probe_node
-                                                                .take_pending_drag_relay(
-                                                                    &ctrl_peer,
-                                                                );
                                                         }
-                                                        if let Some((hop_target, already_released)) =
-                                                            relay
-                                                        {
-                                                            probe_node
-                                                                .start_relayed_outgoing_drag(
-                                                                    hop_target,
-                                                                    std::mem::take(
-                                                                        &mut handoff_files,
+                                                        probe_node.release_local_lmb();
+                                                        if !handoff_files.is_empty() {
+                                                            let mut relay = probe_node
+                                                                .take_pending_drag_relay(&ctrl_peer);
+                                                            if relay.is_none()
+                                                                && probe_node.peer_has_cap(
+                                                                    &ctrl_peer,
+                                                                    DRAG_HOP_CAP,
+                                                                )
+                                                            {
+                                                                tokio::time::sleep(
+                                                                    std::time::Duration::from_millis(
+                                                                        15,
                                                                     ),
-                                                                    already_released,
                                                                 )
                                                                 .await;
-                                                        } else {
-                                                            info!(
-                                                                peer = %ctrl_peer,
-                                                                count = handoff_files.len(),
-                                                                "file drag carried back to the controller"
-                                                            );
-                                                            probe_node.spawn_handoff(
-                                                                ctrl_peer,
-                                                                std::mem::take(&mut handoff_files),
-                                                                None,
-                                                            );
-                                                        }
-                                                    }
-                                                    if probe_node.input_seat()
-                                                        != Some(CursorSeat::Remote)
-                                                    {
-                                                        let screen = crate::platform::screen_size();
-                                                        if probe_node
-                                                            .park_target_cursor_after_leave(
-                                                                Node::TARGET_PARK_ON_LEAVE,
-                                                                screen,
-                                                            )
-                                                            .is_none()
-                                                        {
-                                                            probe_node
-                                                                .inset_target_cursor_after_leave(
-                                                                    screen,
+                                                                relay = probe_node
+                                                                    .take_pending_drag_relay(
+                                                                        &ctrl_peer,
+                                                                    );
+                                                            }
+                                                            if let Some((hop_target, already_released)) =
+                                                                relay
+                                                            {
+                                                                probe_node
+                                                                    .start_relayed_outgoing_drag(
+                                                                        hop_target,
+                                                                        std::mem::take(
+                                                                            &mut handoff_files,
+                                                                        ),
+                                                                        already_released,
+                                                                    )
+                                                                    .await;
+                                                            } else {
+                                                                info!(
+                                                                    peer = %ctrl_peer,
+                                                                    count = handoff_files.len(),
+                                                                    "file drag carried back to the controller"
                                                                 );
+                                                                probe_node.spawn_handoff(
+                                                                    ctrl_peer,
+                                                                    std::mem::take(&mut handoff_files),
+                                                                    None,
+                                                                );
+                                                            }
                                                         }
+                                                        if probe_node.input_seat()
+                                                            != Some(CursorSeat::Remote)
+                                                        {
+                                                            let screen = crate::platform::screen_size();
+                                                            if probe_node
+                                                                .park_target_cursor_after_leave(
+                                                                    Node::TARGET_PARK_ON_LEAVE,
+                                                                    screen,
+                                                                )
+                                                                .is_none()
+                                                            {
+                                                                probe_node
+                                                                    .inset_target_cursor_after_leave(
+                                                                        screen,
+                                                                    );
+                                                            }
+                                                        }
+                                                    });
+                                                } else {
+                                                    let screen = crate::platform::screen_size();
+                                                    if node
+                                                        .park_target_cursor_after_leave(
+                                                            Node::TARGET_PARK_ON_LEAVE,
+                                                            screen,
+                                                        )
+                                                        .is_none()
+                                                    {
+                                                        node.inset_target_cursor_after_leave(screen);
                                                     }
-                                                });
-                                            } else {
-                                                let screen = crate::platform::screen_size();
-                                                if node
-                                                    .park_target_cursor_after_leave(
-                                                        Node::TARGET_PARK_ON_LEAVE,
-                                                        screen,
-                                                    )
-                                                    .is_none()
-                                                {
-                                                    node.inset_target_cursor_after_leave(screen);
                                                 }
                                             }
                                         }

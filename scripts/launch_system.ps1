@@ -105,7 +105,8 @@ Add-Type -TypeDefinition $code
 
 $cmd = $args[0]
 if ([string]::IsNullOrEmpty($cmd)) {
-    $cmd = 'cmd.exe /c E:\code\run_tetherly_system.bat'
+    $batPath = Join-Path $PSScriptRoot 'run_tetherly_system.bat'
+    $cmd = "cmd.exe /c `"$batPath`""
 }
 
 $res = [SessionLauncher]::LaunchInActiveSession($cmd)

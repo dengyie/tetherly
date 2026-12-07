@@ -445,7 +445,7 @@ export class Api {
     return this.t.request("GET", "/api/v1/doctor");
   }
   logs(lines = 200): Promise<LogTail> {
-    return this.t.request("GET", `/api/v1/diagnostics/logs?lines=${lines}`);
+    return this.t.request("GET", `/api/v1/diagnostics/logs?tail=${lines}`);
   }
   setLogLevel(req: LogLevelRequest): Promise<LogLevel> {
     return this.t.request("PATCH", "/api/v1/diagnostics/log-level", req);

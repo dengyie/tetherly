@@ -565,7 +565,9 @@ pub(super) fn core_error(e: CoreError) -> UiResponse {
         E::FileTooLarge(_) | E::PayloadTooLarge | E::HelloTooLarge | E::ClipboardTooLarge => {
             ErrorCode::PayloadTooLarge
         }
-        E::NoTargetsMatched(_) | E::NoAncsTransport | E::NoOtp => ErrorCode::Unavailable,
+        E::NoTargetsMatched(_) | E::NoAncsTransport | E::NoOtp | E::ScreenRefused(_) => {
+            ErrorCode::Unavailable
+        }
         _ => ErrorCode::Internal,
     };
     error(code, e.to_string())
@@ -1537,6 +1539,7 @@ pub(super) async fn events(
     query: Option<&str>,
     header_last_id: Option<u64>,
     is_tray_client: bool,
+    tier: Option<crate::apitoken::Tier>,
 ) -> std::io::Result<()> {
     let params = query.map(super::parse_query_map).unwrap_or_default();
     let topics = match params.get("topics").map(|t| Topic::parse_list(t)) {
@@ -1555,10 +1558,13 @@ pub(super) async fn events(
         header_last_id.or_else(|| params.get("last_event_id").and_then(|v| v.parse().ok()));
     let mut sub = hub.subscribe(last_id);
 
-    // §6.3 tray takeover: only the Tauri shell SSE subscriber IS shell
-    // activity. Mark it seen and feed the reclaim watchdog once per accepted
-    // connection; the frame and ping loops below keep feeding it while the
-    // Tauri stream lives. Dashboard/CLI SSE clients must not spoof keepalive.
+    // §6.3 tray takeover: only a Write-tier Tauri shell SSE subscriber IS shell
+    // activity. Mark it seen, hold the active-SSE guard, and feed the reclaim
+    // watchdog once per accepted connection; the frame and ping loops below
+    // keep feeding it while the Tauri stream lives. Dashboard/CLI/Read-only
+    // SSE clients must not spoof keepalive.
+    let is_tray_client = is_tray_client && tier >= Some(crate::apitoken::Tier::Write);
+    let _tray_guard = is_tray_client.then(|| node.enter_tray_sse());
     if is_tray_client {
         node.tray_keepalive();
         node.mark_tray_sse_seen();
@@ -1577,7 +1583,7 @@ pub(super) async fn events(
         tetherly_api::VERSION_HEADER,
         env!("CARGO_PKG_VERSION"),
     );
-    stream.write_all(head.as_bytes()).await?;
+    write_sse_timeout(stream, head.as_bytes()).await?;
 
     let mut sent = sub.current;
     match sub.replay.take() {

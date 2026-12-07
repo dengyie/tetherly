@@ -108,6 +108,8 @@ impl Node {
         let peer_str = peer_id.to_string();
 
         // Single-session invariant: one session per node, either side.
+        // CAS first and construct SessionStartGuard immediately before checking
+        // `remote_session`, so an already-active failure never leaks `remote_session_starting`.
         if self
             .shared
             .remote_session_starting
@@ -118,27 +120,82 @@ impl Node {
                 std::sync::atomic::Ordering::SeqCst,
             )
             .is_err()
-            || self.remote_session_active()
         {
             return Err(CoreError::InvalidPayload(
-                "a remote desktop session is already active".to_string(),
+                "a remote desktop session is already starting".to_string(),
             ));
         }
 
         struct SessionStartGuard<'a> {
             node: &'a Node,
+            session_id: Option<String>,
+            peer_id: Option<DeviceId>,
+            embedded: bool,
+            request_sent: bool,
             committed: bool,
         }
         impl Drop for SessionStartGuard<'_> {
             fn drop(&mut self) {
                 if !self.committed {
-                    *self
-                        .node
-                        .shared
-                        .remote_session
-                        .lock()
-                        .expect("remote_session") = None;
-                    self.node.reset_embedded_session_flags();
+                    let cleared = if let Some(ref sid) = self.session_id {
+                        let mut slot = self
+                            .node
+                            .shared
+                            .remote_session
+                            .lock()
+                            .expect("remote_session");
+                        if slot.as_ref().is_some_and(|s| &s.state.session_id == sid) {
+                            *slot = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if cleared {
+                        *self
+                            .node
+                            .shared
+                            .remote_session_keymap
+                            .lock()
+                            .expect("rs_keymap") = None;
+                        self.node
+                            .shared
+                            .remote_session_auto_allowed
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    if self.embedded && self.session_id.is_some() {
+                        self.node.close_remote_session_input();
+                        self.node.reset_embedded_session_flags();
+                    }
+                    if self.request_sent && cleared {
+                        if let (Some(sid), Some(peer)) =
+                            (self.session_id.clone(), self.peer_id.clone())
+                        {
+                            let node = self.node.clone_handle();
+                            let embedded = self.embedded;
+                            let rt = tokio::runtime::Handle::try_current().ok().or_else(|| {
+                                node.shared.rt_handle.lock().expect("rt_handle").clone()
+                            });
+                            if let Some(h) = rt {
+                                h.spawn(async move {
+                                    let close = tetherly_core::RemoteSessionCloseFrame {
+                                        session_id: sid,
+                                        reason: "viewer-side start cancelled".to_string(),
+                                        timestamp_ms: node.shared.clock.unix_ms(),
+                                    };
+                                    if let Ok(inner) = close.to_frame() {
+                                        let _ = node.send_to(&peer, inner).await;
+                                    }
+                                    let _ = node.screen_stop().await;
+                                    if !embedded {
+                                        let _ = node.input_stop().await;
+                                    }
+                                });
+                            }
+                        }
+                    }
                 }
                 self.node
                     .shared
@@ -146,8 +203,12 @@ impl Node {
                     .store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        let mut _start_guard = SessionStartGuard {
+        let mut start_guard = SessionStartGuard {
             node: self,
+            session_id: None,
+            peer_id: Some(peer_id.clone()),
+            embedded: embedded_viewer,
+            request_sent: false,
             committed: false,
         };
 
@@ -157,23 +218,29 @@ impl Node {
         let session_id = format!("rs_{}", now_ms);
         let my_id = self.shared.identity.device_id().to_string();
         {
+            let mut slot = self.shared.remote_session.lock().expect("remote_session");
+            if slot.is_some() {
+                return Err(CoreError::InvalidPayload(
+                    "a remote desktop session is already active".to_string(),
+                ));
+            }
             let mut sm = RemoteSessionStateMachine::new();
             sm.request_sent()
                 .map_err(|e| CoreError::InvalidPayload(e.to_string()))?;
-            *self.shared.remote_session.lock().expect("remote_session") =
-                Some(RemoteSessionState {
-                    state: ActiveRemoteSessionState {
-                        session_id: session_id.clone(),
-                        peer_id: peer_str.clone(),
-                        role: CoreRole::SessionController,
-                        screen_width: 0,
-                        screen_height: 0,
-                        started_at_ms: now_ms,
-                        last_activity_ms: now_ms,
-                    },
-                    machine: sm,
-                    embedded: embedded_viewer,
-                });
+            *slot = Some(RemoteSessionState {
+                state: ActiveRemoteSessionState {
+                    session_id: session_id.clone(),
+                    peer_id: peer_str.clone(),
+                    role: CoreRole::SessionController,
+                    screen_width: 0,
+                    screen_height: 0,
+                    started_at_ms: now_ms,
+                    last_activity_ms: now_ms,
+                },
+                machine: sm,
+                embedded: embedded_viewer,
+            });
+            start_guard.session_id = Some(session_id.clone());
         }
 
         // 1. Channel isolation / polite takeover:
@@ -291,11 +358,54 @@ impl Node {
                 "failed to send remote session request: {e}"
             )));
         }
+        start_guard.request_sent = true;
 
-        // 3. Input channel. Embedded sessions open a dedicated
-        //    `RemoteSessionInputChannel` on 45719 completely separate from
-        //    roaming `input_out`; legacy full-grab sessions reuse `open_input_settled`.
-        if embedded_viewer {
+        // 3 & 4. Two-stage startup for embedded sessions vs legacy full-grab:
+        //    - Legacy (`embedded_viewer == false`) opens the roaming 45719 channel
+        //      and waits for `receive_remote_session_resp` to drive `enter_session`
+        //      and `Controlling`.
+        //    - Embedded (`embedded_viewer == true`) waits for the host's accept
+        //      (`Streaming`) BEFORE dialing the dedicated `RemoteSessionInputChannel`
+        //      on 45719, avoiding leaked 45719 tasks on fast rejects and avoiding
+        //      sending `Enter` before the channel is open.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let resp_state = if embedded_viewer {
+            let (state, resp_phase) = loop {
+                let snap = self
+                    .shared
+                    .remote_session
+                    .lock()
+                    .expect("remote_session")
+                    .as_ref()
+                    .filter(|s| s.state.session_id == session_id)
+                    .map(|s| (s.state.clone(), s.machine.phase));
+                match snap {
+                    None => {
+                        self.close_remote_session_input();
+                        self.reset_embedded_session_flags();
+                        start_guard.request_sent = false;
+                        return Err(CoreError::InvalidPayload(format!(
+                            "remote session rejected or closed by peer {peer_str}"
+                        )));
+                    }
+                    Some((state, phase))
+                        if matches!(
+                            phase,
+                            RemoteSessionPhase::Streaming | RemoteSessionPhase::Controlling
+                        ) =>
+                    {
+                        break (state, phase);
+                    }
+                    Some(_) => {}
+                }
+                if std::time::Instant::now() > deadline {
+                    self.teardown_session_silent(&session_id).await;
+                    start_guard.request_sent = false;
+                    return Err(CoreError::PingTimeout);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+
             if self.open_remote_session_input(&peer_id).await.is_err()
                 || !self.remote_session_input_open_sync()
             {
@@ -311,66 +421,104 @@ impl Node {
                 }
                 if let Some(e) = last_err {
                     self.teardown_session_silent(&session_id).await;
+                    start_guard.request_sent = false;
                     return Err(CoreError::InvalidPayload(format!(
                         "input channel open for session failed: {e}"
                     )));
                 }
             }
-        } else if self.open_input_settled(&peer_id).await.is_err()
-            || !self.input_channel_open_sync()
-        {
-            let mut last_err = Some(tetherly_net::NetError::Handshake);
-            for _ in 0..3u8 {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                if self.open_input_settled(&peer_id).await.is_ok() && self.input_channel_open_sync()
-                {
-                    last_err = None;
-                    break;
-                }
-            }
-            if let Some(e) = last_err {
-                self.teardown_session_silent(&session_id).await;
-                return Err(CoreError::InvalidPayload(format!(
-                    "input channel open for session failed: {e}"
-                )));
-            }
-        }
 
-        // 4. Wait for the host's resp. The resp handler sends the session
-        //    Enter through 45719 and flips this node's phase to Controlling.
-        //    Ordering note: the 45720 screen dial MUST wait until the host
-        //    has *processed* the request — its accept handler auto-allows
-        //    screen consent only from ScreenState::Idle, and this dial itself
-        //    moves the host to Requested (on_peer_connected). Dialing first
-        //    races the handler and permanently wedges consent at Requested
-        //    (production trace: host stuck Requested, viewer PingTimeout).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let (resp_state, _resp_phase) = loop {
-            let snap = self
-                .shared
-                .remote_session
-                .lock()
-                .expect("remote_session")
-                .as_ref()
-                .map(|s| (s.state.clone(), s.machine.phase));
-            match snap {
-                None => {
+            if resp_phase == RemoteSessionPhase::Streaming {
+                if let Err(e) = self.send_remote_session_enter() {
+                    self.teardown_session_silent(&session_id).await;
+                    start_guard.request_sent = false;
+                    return Err(CoreError::InvalidPayload(format!(
+                        "remote session enter failed: {e}"
+                    )));
+                }
+                let transitioned = {
+                    let mut guard = self.shared.remote_session.lock().expect("remote_session");
+                    match guard.as_mut() {
+                        Some(s) if s.state.session_id == session_id => {
+                            if s.machine.phase == RemoteSessionPhase::Streaming {
+                                let _ = s.machine.input_enabled();
+                            }
+                            Some(s.state.clone())
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(updated_state) = transitioned else {
+                    self.close_remote_session_input();
                     self.reset_embedded_session_flags();
+                    start_guard.request_sent = false;
                     return Err(CoreError::InvalidPayload(format!(
                         "remote session rejected or closed by peer {peer_str}"
                     )));
-                }
-                Some((state, phase)) => {
-                    if phase == RemoteSessionPhase::Controlling {
-                        break (state, phase);
+                };
+                self.record_audit(
+                    AuditCategory::Security,
+                    AuditSeverity::Notice,
+                    "remote_session_controlling",
+                    Some(peer_str.clone()),
+                    format!("Remote session {session_id} entered Controlling"),
+                    true,
+                );
+                updated_state
+            } else {
+                state
+            }
+        } else {
+            if self.open_input_settled(&peer_id).await.is_err() || !self.input_channel_open_sync() {
+                let mut last_err = Some(tetherly_net::NetError::Handshake);
+                for _ in 0..3u8 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    if self.open_input_settled(&peer_id).await.is_ok()
+                        && self.input_channel_open_sync()
+                    {
+                        last_err = None;
+                        break;
                     }
                 }
+                if let Some(e) = last_err {
+                    self.teardown_session_silent(&session_id).await;
+                    start_guard.request_sent = false;
+                    return Err(CoreError::InvalidPayload(format!(
+                        "input channel open for session failed: {e}"
+                    )));
+                }
             }
-            if std::time::Instant::now() > deadline {
-                self.teardown_session_silent(&session_id).await;
-                return Err(CoreError::PingTimeout);
+
+            loop {
+                let snap = self
+                    .shared
+                    .remote_session
+                    .lock()
+                    .expect("remote_session")
+                    .as_ref()
+                    .filter(|s| s.state.session_id == session_id)
+                    .map(|s| (s.state.clone(), s.machine.phase));
+                match snap {
+                    None => {
+                        self.reset_embedded_session_flags();
+                        start_guard.request_sent = false;
+                        return Err(CoreError::InvalidPayload(format!(
+                            "remote session rejected or closed by peer {peer_str}"
+                        )));
+                    }
+                    Some((state, phase)) => {
+                        if phase == RemoteSessionPhase::Controlling {
+                            break state;
+                        }
+                    }
+                }
+                if std::time::Instant::now() > deadline {
+                    self.teardown_session_silent(&session_id).await;
+                    start_guard.request_sent = false;
+                    return Err(CoreError::PingTimeout);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
 
         // 5. Screen flow: dial the host's 45720 and ask it to stream. The
@@ -396,8 +544,11 @@ impl Node {
             if !(ctl_open && open_peer.as_ref() == Some(&peer_id)) {
                 if let Err(e) = self.open_screen(&peer_id).await {
                     self.teardown_session_silent(&session_id).await;
+                    start_guard.request_sent = false;
                     return Err(CoreError::InvalidPayload(format!("screen open: {e}")));
                 }
+            } else {
+                self.clear_screen_last_error();
             }
         }
         *self.shared.screen_last_frame.lock().expect("last_frame") = None;
@@ -411,14 +562,16 @@ impl Node {
             };
             if let Err(e) = self.screen_apply_remote_preset(&preset_req).await {
                 self.teardown_session_silent(&session_id).await;
+                start_guard.request_sent = false;
                 return Err(e);
             }
         }
         if let Err(e) = self.screen_start().await {
             self.teardown_session_silent(&session_id).await;
+            start_guard.request_sent = false;
             return Err(CoreError::InvalidPayload(format!("screen start: {e}")));
         }
-        _start_guard.committed = true;
+        start_guard.committed = true;
 
         let viewer_pid = if embedded_viewer {
             None
@@ -468,9 +621,30 @@ impl Node {
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
         self.reset_embedded_session_flags();
         self.clear_screen_last_error();
-        self.shared
+        if self
+            .shared
             .remote_session_auto_allowed
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.shared.screen_engine.lock().expect("screen").revoke();
+            let screen_state = self.screen_state();
+            let allowed = matches!(
+                screen_state,
+                tetherly_core::ScreenState::Allowed | tetherly_core::ScreenState::Streaming
+            );
+            let screen_peer = self
+                .shared
+                .screen_peer
+                .lock()
+                .expect("screen_peer")
+                .as_ref()
+                .map(|p| p.to_string());
+            self.emit(UiEvent::screen_state_changed(
+                screen_state.as_str(),
+                allowed,
+                screen_peer,
+            ));
+        }
 
         if let Some(ref peer) = peer_id {
             let close = tetherly_core::RemoteSessionCloseFrame {
@@ -486,12 +660,13 @@ impl Node {
         // embedded sessions tear down `remote_session_input` and leave active
         // physical roaming untouched; target sessions exit only the peer's
         // inbound pump; legacy full-grab sessions tear down `input_stop`.
-        let _ = self.screen_stop().await;
         if state.state.role.is_receiving() {
             self.exit_session_for_peer(peer_id.as_ref());
         } else if state.embedded {
+            let _ = self.screen_stop().await;
             self.close_remote_session_input();
         } else {
+            let _ = self.screen_stop().await;
             let _ = self.input_stop().await;
         }
         if state.state.role != CoreRole::SessionController {
@@ -516,6 +691,20 @@ impl Node {
             message: format!("remote session stopped: {reason}"),
             timestamp_ms: now_ms,
         })
+    }
+
+    /// Tear down an active remote desktop session if it currently belongs to `peer`.
+    pub(crate) async fn teardown_remote_session_for_peer(&self, peer: &DeviceId, reason: &str) {
+        let matches = self
+            .shared
+            .remote_session
+            .lock()
+            .expect("remote_session")
+            .as_ref()
+            .is_some_and(|s| s.state.peer_id == peer.as_str());
+        if matches {
+            let _ = self.remote_session_stop(reason).await;
+        }
     }
 
     /// Inject viewer-originated pointer/wheel/key events directly into an

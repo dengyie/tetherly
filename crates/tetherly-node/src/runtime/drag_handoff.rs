@@ -370,15 +370,13 @@ pub(crate) fn prepare_drag_item(
     stage_drag_item(staging_root, src, now_ms).map(PreparedItem::Staged)
 }
 
-fn sweep_stale_stages(drag_root: &Path, now_ms: u64) {
+pub(super) fn sweep_stale_stages(drag_root: &Path, now_ms: u64) -> usize {
     let Ok(rd) = std::fs::read_dir(drag_root) else {
-        return;
+        return 0;
     };
+    let mut removed = 0usize;
     for entry in rd.flatten() {
         let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_dir() {
-            continue;
-        }
         let modified_ms = meta
             .modified()
             .ok()
@@ -386,9 +384,16 @@ fn sweep_stale_stages(drag_root: &Path, now_ms: u64) {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         if now_ms.saturating_sub(modified_ms) > STAGE_SWEEP_MS {
-            let _ = std::fs::remove_dir_all(entry.path());
+            if meta.is_dir() {
+                if std::fs::remove_dir_all(entry.path()).is_ok() {
+                    removed += 1;
+                }
+            } else if meta.is_file() && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
         }
     }
+    removed
 }
 
 impl Node {

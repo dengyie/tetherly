@@ -535,11 +535,13 @@ deploy_windows() {
     echo "Protected processes 100% intact: $WIN_POST_AUDIT"
     WIN_OWNER=$(win_ps "\$p = Get-CimInstance Win32_Process -Filter \"Name='tetherly.exe'\" | Select-Object -First 1; if (\$p) { (Invoke-CimMethod -InputObject \$p -MethodName GetOwner).User }" || true)
     WIN_OWNER=$(printf '%s' "${WIN_OWNER}" | tr -d '\r\n')
-    if [ -n "${WIN_OWNER}" ] && [ "${WIN_OWNER}" != "SYSTEM" ]; then
+    if [ "${WIN_OWNER}" = "SYSTEM" ]; then
+        echo "Daemon privilege: SYSTEM (UAC/elevated-window injection OK)"
+    elif [ -z "${WIN_OWNER}" ]; then
+        echo "WARN: could not determine tetherly.exe owner on ${REMOTE_HOST} (empty WIN_OWNER) — verify SYSTEM privilege manually." >&2
+    else
         echo "WARN: tetherly daemon runs as ${WIN_OWNER}, not SYSTEM — UAC/elevated-window clicks will be dropped by UIPI." >&2
         echo "WARN: restore with: ssh ${REMOTE_HOST} \"powershell -NoProfile -Command 'Start-ScheduledTask -TaskName TetherlySystemLauncher'\"" >&2
-    else
-        echo "Daemon privilege: SYSTEM (UAC/elevated-window injection OK)"
     fi
     install_client_windows || echo "WARN: desktop client install failed on ${REMOTE_HOST}; daemon deploy is unaffected." >&2
     echo "==> Windows deployment complete."

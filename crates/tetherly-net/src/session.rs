@@ -76,6 +76,9 @@ pub struct ActiveSession {
 /// buffer for the rest of the session.
 const OUTBOX_RETAIN: usize = 512 * 1024;
 
+/// Maximum number of old-transport frames buffered while awaiting a rekey reply.
+const MAX_REKEY_PENDING_FRAMES: usize = 128;
+
 /// Static material for an in-band rekey. `Identity` and `Hello` are cheap to
 /// clone and the values are fixed for the whole session.
 struct RekeyContext {
@@ -206,6 +209,9 @@ impl ActiveSession {
                     break InnerFrame::decode(&plain)?;
                 }
                 TAG_REKEY => {
+                    if self.rekey.we_initiate_noise {
+                        return Err(NetError::Handshake);
+                    }
                     // Only the initiator starts a rekey, so an inbound
                     // handshake message reaches us exclusively as `m1`.
                     self.accept_rekey_start(body).await?;
@@ -242,7 +248,10 @@ impl ActiveSession {
         }
         // `m1` must be on the wire before waiting for the reply.
         self.flush_outbox_bounded().await?;
-        self.await_rekey_reply().await
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, self.await_rekey_reply()).await {
+            Ok(res) => res,
+            Err(_) => Err(NetError::Timeout),
+        }
     }
 
     /// Initiator: wait for `m2` and swap transports. The handshake stays in
@@ -265,6 +274,9 @@ impl ActiveSession {
                     return Ok(());
                 }
                 TAG_DATA => {
+                    if self.pending.len() >= MAX_REKEY_PENDING_FRAMES {
+                        return Err(NetError::Handshake);
+                    }
                     // Old-transport frame racing ahead of the peer's `m2`:
                     // decrypt under the old transport, deliver after the swap.
                     let plain = self.transport.decrypt(&body)?;

@@ -148,13 +148,34 @@ impl Node {
                     }
                 }
             }
-            let mut slot = node
-                .shared
-                .remote_session_input
-                .lock()
-                .expect("remote_session_input");
-            if slot.as_ref().is_some_and(|c| c.gen_id == gen_id) {
-                *slot = None;
+            let cleared = {
+                let mut slot = node
+                    .shared
+                    .remote_session_input
+                    .lock()
+                    .expect("remote_session_input");
+                if slot.as_ref().is_some_and(|c| c.gen_id == gen_id) {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared && !*node.shared.shutdown.subscribe().borrow() {
+                let still_embedded_ctrl = node
+                    .shared
+                    .remote_session
+                    .lock()
+                    .expect("remote_session")
+                    .as_ref()
+                    .is_some_and(|s| {
+                        s.embedded
+                            && s.state.role == InputTunnelRole::SessionController
+                            && s.state.peer_id == peer_id.as_str()
+                    });
+                if still_embedded_ctrl {
+                    node.set_screen_last_error("remote input channel closed");
+                }
             }
         });
     }
@@ -209,29 +230,33 @@ impl Node {
     /// Send initial `[Enter, Move(center)]` over the dedicated embedded RD
     /// channel without touching physical roaming state.
     pub(crate) fn send_remote_session_enter(&self) -> Result<(), CoreError> {
-        let (tx, events) = {
-            let mut slot = self
-                .shared
-                .remote_session_input
-                .lock()
-                .expect("remote_session_input");
-            let ch = slot
-                .as_mut()
-                .ok_or_else(|| CoreError::Json("input channel closed".into()))?;
-            let cx = tetherly_core::SCREEN_UNITS / 2;
-            let cy = tetherly_core::SCREEN_UNITS / 2;
-            ch.rem_x = cx;
-            ch.rem_y = cy;
-            let s1 = ch.next_seq;
-            ch.next_seq = ch.next_seq.saturating_add(1);
-            let s2 = ch.next_seq;
-            ch.next_seq = ch.next_seq.saturating_add(1);
-            (
-                ch.tx.clone(),
-                vec![InputEvent::enter(s1), InputEvent::move_to(s2, cx, cy)],
-            )
-        };
-        Self::send_remote_session_frames(&tx, &events)
+        let mut slot = self
+            .shared
+            .remote_session_input
+            .lock()
+            .expect("remote_session_input");
+        let ch = slot
+            .as_mut()
+            .ok_or_else(|| CoreError::Json("input channel closed".into()))?;
+        let cx = tetherly_core::SCREEN_UNITS / 2;
+        let cy = tetherly_core::SCREEN_UNITS / 2;
+        let s1 = ch.next_seq;
+        let s2 = s1.saturating_add(1);
+        let events = [InputEvent::enter(s1), InputEvent::move_to(s2, cx, cy)];
+        match Self::send_remote_session_frames(&ch.tx, &events) {
+            Ok(()) => {
+                ch.rem_x = cx;
+                ch.rem_y = cy;
+                ch.next_seq = s2.saturating_add(1);
+                Ok(())
+            }
+            Err(e) => {
+                if ch.tx.is_closed() {
+                    *slot = None;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Translate WebView DOM `RemoteInputItem`s into wire frames on the
@@ -241,60 +266,70 @@ impl Node {
         &self,
         events: &[tetherly_api::RemoteInputItem],
     ) -> Result<u32, CoreError> {
-        let (tx, wire_events) = {
-            let mut slot = self
-                .shared
-                .remote_session_input
-                .lock()
-                .expect("remote_session_input");
-            let ch = slot
-                .as_mut()
-                .ok_or_else(|| CoreError::Json("input channel closed".into()))?;
-            let mut out = Vec::with_capacity(events.len() + 2);
-            for item in events {
-                match *item {
-                    tetherly_api::RemoteInputItem::Move { x, y } => {
-                        let cx = x.clamp(0, tetherly_core::SCREEN_UNITS);
-                        let cy = y.clamp(0, tetherly_core::SCREEN_UNITS);
-                        ch.rem_x = cx;
-                        ch.rem_y = cy;
-                        let seq = ch.next_seq;
-                        ch.next_seq = ch.next_seq.saturating_add(1);
-                        out.push(InputEvent::move_to(seq, cx, cy));
-                    }
-                    tetherly_api::RemoteInputItem::Button { mask, down } => {
-                        let seq = ch.next_seq;
-                        ch.next_seq = ch.next_seq.saturating_add(1);
-                        out.push(InputEvent::button(seq, mask, down));
-                    }
-                    tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
-                        let seq = ch.next_seq;
-                        ch.next_seq = ch.next_seq.saturating_add(1);
-                        out.push(InputEvent::wheel(seq, dx.clamp(-20, 20), dy.clamp(-20, 20)));
-                    }
-                    tetherly_api::RemoteInputItem::Key { code, down, mods } => {
-                        let seq = ch.next_seq;
-                        ch.next_seq = ch.next_seq.saturating_add(1);
-                        out.push(InputEvent::key(seq, code, down, mods.unwrap_or(0)));
-                    }
-                    tetherly_api::RemoteInputItem::ReleaseAll => {
-                        let s1 = ch.next_seq;
-                        ch.next_seq = ch.next_seq.saturating_add(1);
-                        let s2 = ch.next_seq;
-                        ch.next_seq = ch.next_seq.saturating_add(1);
-                        let s3 = ch.next_seq;
-                        ch.next_seq = ch.next_seq.saturating_add(1);
-                        out.push(InputEvent::leave(s1));
-                        out.push(InputEvent::enter(s2));
-                        out.push(InputEvent::move_to(s3, ch.rem_x, ch.rem_y));
-                    }
+        let mut slot = self
+            .shared
+            .remote_session_input
+            .lock()
+            .expect("remote_session_input");
+        let ch = slot
+            .as_mut()
+            .ok_or_else(|| CoreError::Json("input channel closed".into()))?;
+        let mut next_seq = ch.next_seq;
+        let mut rem_x = ch.rem_x;
+        let mut rem_y = ch.rem_y;
+        let mut out = Vec::with_capacity(events.len() + 2);
+        for item in events {
+            match *item {
+                tetherly_api::RemoteInputItem::Move { x, y } => {
+                    let cx = x.clamp(0, tetherly_core::SCREEN_UNITS);
+                    let cy = y.clamp(0, tetherly_core::SCREEN_UNITS);
+                    rem_x = cx;
+                    rem_y = cy;
+                    out.push(InputEvent::move_to(next_seq, cx, cy));
+                    next_seq = next_seq.saturating_add(1);
+                }
+                tetherly_api::RemoteInputItem::Button { mask, down } => {
+                    out.push(InputEvent::button(next_seq, mask, down));
+                    next_seq = next_seq.saturating_add(1);
+                }
+                tetherly_api::RemoteInputItem::Wheel { dx, dy } => {
+                    out.push(InputEvent::wheel(
+                        next_seq,
+                        dx.clamp(-20, 20),
+                        dy.clamp(-20, 20),
+                    ));
+                    next_seq = next_seq.saturating_add(1);
+                }
+                tetherly_api::RemoteInputItem::Key { code, down, mods } => {
+                    out.push(InputEvent::key(next_seq, code, down, mods.unwrap_or(0)));
+                    next_seq = next_seq.saturating_add(1);
+                }
+                tetherly_api::RemoteInputItem::ReleaseAll => {
+                    let s1 = next_seq;
+                    let s2 = s1.saturating_add(1);
+                    let s3 = s2.saturating_add(1);
+                    next_seq = s3.saturating_add(1);
+                    out.push(InputEvent::leave(s1));
+                    out.push(InputEvent::enter(s2));
+                    out.push(InputEvent::move_to(s3, rem_x, rem_y));
                 }
             }
-            (ch.tx.clone(), out)
-        };
-        let count = wire_events.len() as u32;
-        Self::send_remote_session_frames(&tx, &wire_events)?;
-        Ok(count)
+        }
+        let count = out.len() as u32;
+        match Self::send_remote_session_frames(&ch.tx, &out) {
+            Ok(()) => {
+                ch.next_seq = next_seq;
+                ch.rem_x = rem_x;
+                ch.rem_y = rem_y;
+                Ok(count)
+            }
+            Err(e) => {
+                if ch.tx.is_closed() {
+                    *slot = None;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Target side: enter Session mode. A single permanent Enter puts the
@@ -419,6 +454,71 @@ impl Node {
         let _ = sm.request_received();
         let _ = sm.accepted();
 
+        // Pre-check before evicting any active roaming tunnel so a rejected request
+        // (Busy / PolicyDisabled) never disturbs an ongoing roaming session.
+        let pre_reject_reason = if self.remote_session_active() {
+            Some(RemoteSessionRejectReason::Busy)
+        } else if !policy.enabled
+            || !policy.allow_inbound_control
+            || !policy.is_peer_eligible(&profile)
+        {
+            Some(RemoteSessionRejectReason::PolicyDisabled)
+        } else {
+            None
+        };
+        if let Some(reason) = pre_reject_reason {
+            let resp = RemoteSessionRespFrame {
+                session_id: frame.session_id.clone(),
+                accepted: false,
+                reject_reason: Some(reason.as_str().to_string()),
+                screen_width: 0,
+                screen_height: 0,
+                keymap_profile: None,
+                timestamp_ms: now_ms,
+            };
+            if let Ok(inner) = resp.to_frame() {
+                let _ = self.send_to(peer, inner).await;
+            }
+            self.record_audit(
+                AuditCategory::Security,
+                AuditSeverity::Warning,
+                "remote_session_rejected",
+                Some(peer_str.clone()),
+                format!(
+                    "Rejected remote session request from {}: {}",
+                    peer_str,
+                    reason.as_str()
+                ),
+                false,
+            );
+            return;
+        }
+
+        // Evict any existing roaming tunnel (Controller OR 3rd-peer Target) BEFORE
+        // accepting SessionTarget, flushing held keys on any evicted Target.
+        if self.active_tunnel_role() == Some(InputTunnelRole::Controller)
+            || self.input_engine_seat() == CursorSeat::Remote
+        {
+            let _ = self.input_stop().await;
+        }
+        if self.active_tunnel_role() == Some(InputTunnelRole::Target) {
+            let roaming_target_peer = self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel")
+                .as_ref()
+                .and_then(|s| DeviceId::parse(&s.peer_id).ok());
+            let _ = self
+                .input_tunnel_release(Some("remote session taking over"))
+                .await;
+            if let Some(tp) = roaming_target_peer {
+                if tp != *peer {
+                    self.exit_session_for_peer(Some(&tp));
+                }
+            }
+        }
+
         let (accept, reject_reason) = {
             let mut guard = self.shared.remote_session.lock().expect("remote_session");
             if guard.is_some() {
@@ -443,7 +543,7 @@ impl Node {
                     self.screen_allow();
                     self.shared
                         .remote_session_auto_allowed
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
                 *guard = Some(RemoteSessionState {
                     state: state.clone(),
@@ -484,16 +584,6 @@ impl Node {
             return;
         }
 
-        // Ensure we are not simultaneously acting as a roaming controller before
-        // accepting inbound remote-session control.
-        if self.active_tunnel_role() == Some(InputTunnelRole::Controller)
-            || self.input_engine_seat() == CursorSeat::Remote
-        {
-            let _ = self.input_stop().await;
-        }
-
-        // Registered optimistically under `remote_session` above before `.await`.
-
         // Screen flow gate: consent is already open (or auto-allowed above);
         // the controller drives Start via the existing screen control path.
         let resp = RemoteSessionRespFrame {
@@ -505,8 +595,42 @@ impl Node {
             keymap_profile: policy.keymap.clone(),
             timestamp_ms: now_ms,
         };
-        if let Ok(inner) = resp.to_frame() {
-            let _ = self.send_to(peer, inner).await;
+        let send_ok = match resp.to_frame() {
+            Ok(inner) => self.send_to(peer, inner).await.is_ok(),
+            Err(_) => false,
+        };
+        if !send_ok {
+            warn!(peer = %peer, session_id = %frame.session_id, "failed to send remote session accept resp; rolling back");
+            {
+                let mut guard = self.shared.remote_session.lock().expect("remote_session");
+                if guard
+                    .as_ref()
+                    .is_some_and(|s| s.state.session_id == frame.session_id)
+                {
+                    *guard = None;
+                }
+            }
+            *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+            self.reset_embedded_session_flags();
+            if self
+                .shared
+                .remote_session_auto_allowed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.shared.screen_engine.lock().expect("screen").revoke();
+                let st = self.screen_state();
+                let allowed = matches!(st, ScreenState::Allowed | ScreenState::Streaming);
+                let sp = self
+                    .shared
+                    .screen_peer
+                    .lock()
+                    .expect("screen_peer")
+                    .as_ref()
+                    .map(|p| p.to_string());
+                self.emit(UiEvent::screen_state_changed(st.as_str(), allowed, sp));
+            }
+            self.exit_session_for_peer(Some(peer));
+            return;
         }
 
         self.emit(UiEvent::input_tunnel_session_started(
@@ -625,25 +749,46 @@ impl Node {
                         Some(profile.to_string());
                 }
             }
-        }
-        self.enter_session();
-        {
-            let mut guard = self.shared.remote_session.lock().expect("remote_session");
-            if let Some(s) = guard.as_mut() {
-                // enter_session sent the Enter frames — the session is now
-                // controlling. A concurrent close may have cleared the slot;
-                // that close wins and the transition is dropped.
-                let _ = s.machine.input_enabled();
+            self.enter_session();
+            {
+                let mut guard = self.shared.remote_session.lock().expect("remote_session");
+                if let Some(s) = guard.as_mut() {
+                    if s.state.session_id == frame.session_id {
+                        let _ = s.machine.input_enabled();
+                    }
+                }
+            }
+            self.record_audit(
+                AuditCategory::Security,
+                AuditSeverity::Notice,
+                "remote_session_controlling",
+                Some(peer_str.clone()),
+                format!("Remote session {} entered Controlling", frame.session_id),
+                true,
+            );
+        } else if self.remote_session_input_open_sync() {
+            // Backwards compatibility when a caller/test pre-opened 45719 before resp arrived.
+            if self.send_remote_session_enter().is_ok() {
+                let mut guard = self.shared.remote_session.lock().expect("remote_session");
+                if let Some(s) = guard.as_mut() {
+                    if s.state.session_id == frame.session_id {
+                        let _ = s.machine.input_enabled();
+                    }
+                }
+                drop(guard);
+                self.record_audit(
+                    AuditCategory::Security,
+                    AuditSeverity::Notice,
+                    "remote_session_controlling",
+                    Some(peer_str.clone()),
+                    format!("Remote session {} entered Controlling", frame.session_id),
+                    true,
+                );
             }
         }
-        self.record_audit(
-            AuditCategory::Security,
-            AuditSeverity::Notice,
-            "remote_session_controlling",
-            Some(peer_str.clone()),
-            format!("Remote session {} entered Controlling", frame.session_id),
-            true,
-        );
+        // Otherwise (`embedded == true` and 45719 is not open yet): stay in
+        // `RemoteSessionPhase::Streaming`; `remote_session_start_with_options`
+        // opens `remote_session_input`, sends Enter, and advances to `Controlling`.
     }
 
     /// Either side: gracefully end the session. Flushes held inputs on the
@@ -675,7 +820,11 @@ impl Node {
         *self.shared.remote_session.lock().expect("remote_session") = None;
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
         self.reset_embedded_session_flags();
-        if InputTunnelValidator::sanitize_reason(&frame.reason) == "operator" {
+        let clean_reason = InputTunnelValidator::sanitize_reason(&frame.reason);
+        if clean_reason == "operator"
+            || clean_reason.starts_with("operator ")
+            || clean_reason == "user disconnected"
+        {
             self.clear_screen_last_error();
         }
         // Session-scoped screen consent: the accept path may have auto-allowed
@@ -692,7 +841,7 @@ impl Node {
         if self
             .shared
             .remote_session_auto_allowed
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             self.shared.screen_engine.lock().expect("screen").revoke();
             let state = self.screen_state();

@@ -355,7 +355,20 @@ impl Node {
         }
     }
 
+    fn abort_input_client_for_peer(&self, device_id: &DeviceId) {
+        let task = self
+            .shared
+            .input_client_task
+            .lock()
+            .expect("input_client_task")
+            .remove(device_id);
+        if let Some((_, handle)) = task {
+            handle.abort();
+        }
+    }
+
     fn clear_per_peer_runtime_state(&self, device_id: &DeviceId) {
+        self.abort_input_client_for_peer(device_id);
         self.shared
             .link_trackers
             .lock()
@@ -411,8 +424,15 @@ impl Node {
             } else {
                 false
             }
-        };
+        } || self
+            .shared
+            .active_input_tunnel
+            .lock()
+            .expect("active_input_tunnel")
+            .as_ref()
+            .is_some_and(|s| s.peer_id == id_str);
         if held_input {
+            let _ = self.release_input_tunnel_local("peer untrusted or disconnected");
             let mut seat = self.shared.input_seat.lock().expect("seat");
             if *seat == Some(CursorSeat::Remote) {
                 *seat = Some(CursorSeat::Local);
@@ -440,6 +460,74 @@ impl Node {
             .lock()
             .expect("ping_waiters")
             .remove(device_id);
+        let rs_state = {
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
+            if guard
+                .as_ref()
+                .is_some_and(|s| s.state.peer_id == device_id.as_str())
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(rs) = rs_state {
+            *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+            self.reset_embedded_session_flags();
+            self.clear_screen_last_error();
+            if self
+                .shared
+                .remote_session_auto_allowed
+                .swap(false, Ordering::AcqRel)
+            {
+                self.shared.screen_engine.lock().expect("screen").revoke();
+                let st = self.screen_state();
+                let allowed = matches!(
+                    st,
+                    tetherly_core::ScreenState::Allowed | tetherly_core::ScreenState::Streaming
+                );
+                let sp = self
+                    .shared
+                    .screen_peer
+                    .lock()
+                    .expect("screen_peer")
+                    .as_ref()
+                    .map(|p| p.to_string());
+                self.emit(UiEvent::screen_state_changed(st.as_str(), allowed, sp));
+            }
+            if rs.state.role.is_receiving() {
+                self.exit_session_for_peer(Some(device_id));
+            } else if rs.embedded {
+                self.close_remote_session_input();
+            }
+            if rs.state.role != tetherly_core::InputTunnelRole::SessionController {
+                self.reset_screen_encoder_to_cfg();
+            }
+            let rt = tokio::runtime::Handle::try_current()
+                .ok()
+                .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
+            if let Some(h) = rt {
+                let node = self.clone_handle();
+                let peer = device_id.clone();
+                let sid = rs.state.session_id.clone();
+                let embedded = rs.embedded;
+                let receiving = rs.state.role.is_receiving();
+                h.spawn(async move {
+                    let close = tetherly_core::RemoteSessionCloseFrame {
+                        session_id: sid,
+                        reason: "peer untrusted or disconnected".to_string(),
+                        timestamp_ms: node.shared.clock.unix_ms(),
+                    };
+                    if let Ok(inner) = close.to_frame() {
+                        let _ = node.send_to(&peer, inner).await;
+                    }
+                    let _ = node.screen_stop().await;
+                    if !receiving && !embedded {
+                        let _ = node.input_stop().await;
+                    }
+                });
+            }
+        }
         // A forgotten device must not keep its live session, its capability
         // state, or (if it held input) the remote seat. Dropping the outbound
         // sender closes the channel, which ends the session task and its TCP.
@@ -476,6 +564,9 @@ impl Node {
         };
         self.persist_trust();
         let _ = crate::store::forget_route(&self.shared.cfg.data_dir, device_id.as_str());
+
+        self.teardown_remote_session_for_peer(device_id, "peer untrusted or disconnected")
+            .await;
 
         let had_session = self
             .shared
@@ -625,6 +716,9 @@ impl Node {
         };
         let name = live_name.or_else(|| alias.clone());
 
+        self.teardown_remote_session_for_peer(&target_id, "peer untrusted or disconnected")
+            .await;
+
         let had_session = self
             .shared
             .sessions
@@ -639,20 +733,33 @@ impl Node {
             .expect("live")
             .remove(&target_id)
             .is_some();
+        self.abort_input_client_for_peer(&target_id);
 
-        if *self.shared.input_seat.lock().expect("seat") == Some(CursorSeat::Remote) {
-            *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+        let held_input = {
+            let mut ip = self.shared.input_peer.lock().expect("input_peer");
+            if ip.as_ref() == Some(&target_id) {
+                *ip = None;
+                true
+            } else {
+                false
+            }
+        } || self
+            .shared
+            .active_input_tunnel
+            .lock()
+            .expect("active_input_tunnel")
+            .as_ref()
+            .is_some_and(|s| s.peer_id == target_id.as_str());
+        if held_input {
+            let _ = self.release_input_tunnel_local("peer untrusted or disconnected");
+            if *self.shared.input_seat.lock().expect("seat") == Some(CursorSeat::Remote) {
+                *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+            }
         }
         {
             let mut sp = self.shared.screen_peer.lock().expect("screen_peer");
             if sp.as_ref() == Some(&target_id) {
                 *sp = None;
-            }
-        }
-        {
-            let mut ip = self.shared.input_peer.lock().expect("input_peer");
-            if ip.as_ref() == Some(&target_id) {
-                *ip = None;
             }
         }
         {
@@ -814,6 +921,19 @@ impl Node {
             is_already
         };
 
+        self.teardown_remote_session_for_peer(&target_id, "peer untrusted or disconnected")
+            .await;
+
+        let input_to_target = self.shared.input_peer.lock().expect("input_peer").as_ref()
+            == Some(&target_id)
+            || self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel")
+                .as_ref()
+                .is_some_and(|s| s.peer_id == target_id.as_str());
+
         let disconnected_active = {
             let mut sessions = self.shared.sessions.lock().await;
             let had_session = sessions.remove(&target_id).is_some();
@@ -822,7 +942,9 @@ impl Node {
                 live.remove(&target_id).is_some()
             };
             if had_session || had_live {
-                if *self.shared.input_seat.lock().expect("seat") == Some(CursorSeat::Remote) {
+                if input_to_target
+                    && *self.shared.input_seat.lock().expect("seat") == Some(CursorSeat::Remote)
+                {
                     *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
                 }
                 self.emit(UiEvent::PeerDown {
@@ -836,11 +958,10 @@ impl Node {
 
         // Side channels are separate sockets: cut them too. The inbound input
         // loop also re-checks the blocklist per frame.
-        let input_to_target =
-            self.shared.input_peer.lock().expect("input_peer").as_ref() == Some(&target_id);
         if input_to_target {
             let _ = self.input_stop().await;
         }
+        self.abort_input_client_for_peer(&target_id);
         {
             let mut rsi = self
                 .shared

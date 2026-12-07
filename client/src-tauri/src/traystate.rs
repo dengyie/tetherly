@@ -386,6 +386,102 @@ pub fn panel_origin_for_edge(
     }
 }
 
+/// Logical point rectangle in AppKit's unified bottom-up screen space
+/// (`(x, y)` is bottom-left; `+y` points upward).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppKitRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Logical AppKit screen bounds (`frame` and `visibleFrame`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppKitScreen {
+    pub frame: AppKitRect,
+    pub visible_frame: AppKitRect,
+}
+
+pub fn appkit_rect_contains_point(r: AppKitRect, pt: (f64, f64)) -> bool {
+    r.w > 0.0 && r.h > 0.0 && pt.0 >= r.x && pt.0 <= r.x + r.w && pt.1 >= r.y && pt.1 <= r.y + r.h
+}
+
+/// Select the AppKit screen containing `pt` in unified logical points, using
+/// half-open bounds first so adjacent displays (e.g. `1512` seam) never overlap,
+/// then inclusive fallback for far edges, then primary (`screens[0]`).
+pub fn appkit_screen_for_point(screens: &[AppKitScreen], pt: (f64, f64)) -> Option<AppKitScreen> {
+    screens
+        .iter()
+        .find(|s| {
+            let f = s.frame;
+            f.w > 0.0
+                && f.h > 0.0
+                && pt.0 >= f.x
+                && pt.0 < f.x + f.w
+                && pt.1 >= f.y
+                && pt.1 < f.y + f.h
+        })
+        .or_else(|| {
+            screens
+                .iter()
+                .find(|s| appkit_rect_contains_point(s.frame, pt))
+        })
+        .or_else(|| screens.first())
+        .copied()
+}
+
+/// Compute panel frame in AppKit's unified bottom-up logical point space,
+/// centered under `anchor_rect` (or `cursor_pt`) and clamped inside `visible_frame`.
+pub fn appkit_panel_frame(
+    visible_frame: AppKitRect,
+    anchor_rect: Option<AppKitRect>,
+    cursor_pt: (f64, f64),
+    panel_size: (f64, f64),
+    gap_y: f64,
+    margin: f64,
+) -> AppKitRect {
+    let (w, h) = panel_size;
+    let (anchor_cx, raw_top) = match anchor_rect {
+        Some(ar) if ar.w > 0.0 && ar.h > 0.0 => (ar.x + ar.w / 2.0, ar.y - gap_y),
+        _ => (
+            cursor_pt.0,
+            (cursor_pt.1 - gap_y).min(visible_frame.y + visible_frame.h - gap_y),
+        ),
+    };
+    let min_x = visible_frame.x + margin;
+    let max_x = (visible_frame.x + visible_frame.w - w - margin).max(visible_frame.x);
+    let x = (anchor_cx - w / 2.0).clamp(min_x.min(max_x), max_x);
+
+    let min_y = visible_frame.y + margin;
+    let max_y = (visible_frame.y + visible_frame.h - h).max(visible_frame.y);
+    let y = (raw_top - h).clamp(min_y.min(max_y), max_y);
+
+    AppKitRect { x, y, w, h }
+}
+
+/// Refit an already-visible macOS tray panel in place in AppKit logical point
+/// space, keeping its top edge and horizontal center stable within `visible_frame`.
+pub fn appkit_panel_refit_in_place(
+    current: AppKitRect,
+    visible_frame: AppKitRect,
+    new_size: (f64, f64),
+    margin: f64,
+) -> AppKitRect {
+    let (nw, nh) = new_size;
+    let min_x = visible_frame.x + margin;
+    let max_x = (visible_frame.x + visible_frame.w - nw - margin).max(visible_frame.x);
+    let min_y = visible_frame.y + margin;
+    let max_y = (visible_frame.y + visible_frame.h - nh).max(visible_frame.y);
+
+    let cx = current.x + current.w / 2.0;
+    let x = (cx - nw / 2.0).clamp(min_x.min(max_x), max_x);
+    let top = current.y + current.h;
+    let y = (top - nh).clamp(min_y.min(max_y), max_y);
+
+    AppKitRect { x, y, w: nw, h: nh }
+}
+
 /// Refit an ALREADY visible panel to `new_size` in place (Magpie `panelrefit.go`),
 /// keeping its horizontal center and anchored edge stable so overflow panels
 /// never jump when Windows closes the overflow flyout, and bottom-anchored panels
@@ -774,5 +870,134 @@ mod tests {
 
         cache.invalidate();
         assert_eq!(cache.lookup(1500, None), None);
+    }
+
+    #[test]
+    fn appkit_mixed_dpi_primary_and_external_placement_and_refit() {
+        // 2x Retina Primary (0, 0, 1512x982) + 1x External (1512, 0, 1920x1080)
+        // in AppKit unified bottom-up logical point space.
+        let primary = AppKitScreen {
+            frame: AppKitRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1512.0,
+                h: 982.0,
+            },
+            visible_frame: AppKitRect {
+                x: 0.0,
+                y: 70.0, // Dock at bottom
+                w: 1512.0,
+                h: 880.0, // Top at 950 (32pt menu bar)
+            },
+        };
+        let external = AppKitScreen {
+            frame: AppKitRect {
+                x: 1512.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+            visible_frame: AppKitRect {
+                x: 1512.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1055.0, // Top at 1055 (25pt menu bar)
+            },
+        };
+        let screens = [primary, external];
+
+        // Seam x = 1512.0 belongs strictly to the external monitor (no overlap).
+        assert_eq!(
+            appkit_screen_for_point(&screens, (1511.5, 960.0)),
+            Some(primary)
+        );
+        assert_eq!(
+            appkit_screen_for_point(&screens, (1512.0, 1060.0)),
+            Some(external)
+        );
+
+        // Status item near right edge of 1x External display: clamps inside external visibleFrame.
+        let ext_status = AppKitRect {
+            x: 3400.0,
+            y: 1055.0,
+            w: 28.0,
+            h: 25.0,
+        };
+        let placed_ext = appkit_panel_frame(
+            external.visible_frame,
+            Some(ext_status),
+            (3414.0, 1067.0),
+            (PANEL_W, PANEL_H),
+            6.0,
+            PANEL_GAP,
+        );
+        assert_eq!(
+            placed_ext,
+            AppKitRect {
+                x: 1512.0 + 1920.0 - PANEL_W - PANEL_GAP, // 3040.0
+                y: 1055.0 - 6.0 - PANEL_H,                // 581.0
+                w: PANEL_W,
+                h: PANEL_H,
+            }
+        );
+
+        // Status item near left edge of External display must NOT bleed onto Primary (< 1512).
+        let ext_left_status = AppKitRect {
+            x: 1520.0,
+            y: 1055.0,
+            w: 28.0,
+            h: 25.0,
+        };
+        let placed_ext_left = appkit_panel_frame(
+            external.visible_frame,
+            Some(ext_left_status),
+            (1534.0, 1067.0),
+            (PANEL_W, PANEL_H),
+            6.0,
+            PANEL_GAP,
+        );
+        assert_eq!(placed_ext_left.x, 1512.0 + PANEL_GAP);
+
+        // In-place resize refit on External keeps top edge (1049.0) fixed and grows/shrinks downward.
+        let refit_shorter = appkit_panel_refit_in_place(
+            placed_ext,
+            external.visible_frame,
+            (PANEL_W, 300.0),
+            PANEL_GAP,
+        );
+        assert_eq!(
+            refit_shorter,
+            AppKitRect {
+                x: placed_ext.x,
+                y: 1049.0 - 300.0,
+                w: PANEL_W,
+                h: 300.0,
+            }
+        );
+
+        // Placement on 2x Primary respects Dock bottom inset (y >= 70 + 12) and top menubar.
+        let pri_status = AppKitRect {
+            x: 1200.0,
+            y: 950.0,
+            w: 28.0,
+            h: 32.0,
+        };
+        let placed_pri = appkit_panel_frame(
+            primary.visible_frame,
+            Some(pri_status),
+            (1214.0, 966.0),
+            (PANEL_W, PANEL_H),
+            6.0,
+            PANEL_GAP,
+        );
+        assert_eq!(
+            placed_pri,
+            AppKitRect {
+                x: 1214.0 - PANEL_W / 2.0,
+                y: 950.0 - 6.0 - PANEL_H,
+                w: PANEL_W,
+                h: PANEL_H,
+            }
+        );
     }
 }

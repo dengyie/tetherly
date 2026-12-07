@@ -17,6 +17,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
 
+/// Bound the lifetime of one file data stream.
+/// Maximum bytes read from a single loopback HTTP response (32 MiB).
+pub const MAX_LOOPBACK_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Deadline for establishing the loopback TCP connection itself.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -92,7 +96,16 @@ async fn exchange(
         }
         stream.flush().await?;
         let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await?;
+        (&mut stream)
+            .take((MAX_LOOPBACK_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .await?;
+        if buf.len() > MAX_LOOPBACK_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("loopback response exceeded {MAX_LOOPBACK_RESPONSE_BYTES} bytes"),
+            ));
+        }
         Ok::<_, io::Error>(parse_http_response(&buf))
     };
     match tokio::time::timeout(request_timeout, fut).await {
@@ -142,25 +155,34 @@ pub fn api_token_for(port: u16) -> Option<String> {
         .or_else(api_token)
 }
 
-fn auth_line(token: Option<&str>) -> String {
-    token
-        .map(|t| format!("X-Tetherly-Token: {t}\r\n"))
-        .unwrap_or_default()
+fn auth_line(token: Option<&str>) -> io::Result<String> {
+    match token {
+        Some(t) => {
+            if t.contains(['\r', '\n', '\0']) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid control character in API token",
+                ));
+            }
+            Ok(format!("X-Tetherly-Token: {t}\r\n"))
+        }
+        None => Ok(String::new()),
+    }
 }
 
-fn body_head(method: &str, path: &str, body: &[u8], token: Option<&str>) -> String {
-    format!(
+fn body_head(method: &str, path: &str, body: &[u8], token: Option<&str>) -> io::Result<String> {
+    Ok(format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        auth_line(token),
+        auth_line(token)?,
         body.len()
-    )
+    ))
 }
 
-fn headless_head(method: &str, path: &str, token: Option<&str>) -> String {
-    format!(
+fn headless_head(method: &str, path: &str, token: Option<&str>) -> io::Result<String> {
+    Ok(format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}Connection: close\r\n\r\n",
-        auth_line(token)
-    )
+        auth_line(token)?
+    ))
 }
 
 /// One request with an explicit token (`None` sends none), ignoring the
@@ -174,8 +196,8 @@ pub async fn loopback_request(
     token: Option<&str>,
 ) -> io::Result<(u16, Vec<u8>)> {
     let head = match body {
-        Some(b) => body_head(method, path, b, token),
-        None => headless_head(method, path, token),
+        Some(b) => body_head(method, path, b, token)?,
+        None => headless_head(method, path, token)?,
     };
     exchange(port, head, body, CONNECT_TIMEOUT, REQUEST_TIMEOUT).await
 }
@@ -184,7 +206,7 @@ pub async fn loopback_request(
 pub async fn loopback_get(port: u16, path: &str) -> io::Result<(u16, Vec<u8>)> {
     exchange(
         port,
-        headless_head("GET", path, api_token_for(port).as_deref()),
+        headless_head("GET", path, api_token_for(port).as_deref())?,
         None,
         CONNECT_TIMEOUT,
         REQUEST_TIMEOUT,
@@ -196,7 +218,7 @@ pub async fn loopback_get(port: u16, path: &str) -> io::Result<(u16, Vec<u8>)> {
 pub async fn loopback_delete(port: u16, path: &str) -> io::Result<(u16, Vec<u8>)> {
     exchange(
         port,
-        headless_head("DELETE", path, api_token_for(port).as_deref()),
+        headless_head("DELETE", path, api_token_for(port).as_deref())?,
         None,
         CONNECT_TIMEOUT,
         REQUEST_TIMEOUT,
@@ -211,7 +233,7 @@ pub async fn loopback_delete(port: u16, path: &str) -> io::Result<(u16, Vec<u8>)
 pub async fn loopback_post(port: u16, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
     exchange(
         port,
-        body_head("POST", path, body, api_token_for(port).as_deref()),
+        body_head("POST", path, body, api_token_for(port).as_deref())?,
         Some(body),
         CONNECT_TIMEOUT,
         REQUEST_TIMEOUT,
@@ -235,7 +257,7 @@ pub async fn loopback_post_with_deadlines(
 ) -> io::Result<(u16, Vec<u8>)> {
     exchange(
         port,
-        body_head("POST", path, body, api_token_for(port).as_deref()),
+        body_head("POST", path, body, api_token_for(port).as_deref())?,
         Some(body),
         connect_timeout,
         request_timeout,
@@ -247,7 +269,7 @@ pub async fn loopback_post_with_deadlines(
 pub async fn loopback_put(port: u16, path: &str, body: &[u8]) -> io::Result<(u16, Vec<u8>)> {
     exchange(
         port,
-        body_head("PUT", path, body, api_token_for(port).as_deref()),
+        body_head("PUT", path, body, api_token_for(port).as_deref())?,
         Some(body),
         CONNECT_TIMEOUT,
         REQUEST_TIMEOUT,
@@ -325,7 +347,7 @@ async fn loopback_sse_connect_path_with_deadlines(
         let token = api_token_for(port);
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}Accept: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
-            auth_line(token.as_deref())
+            auth_line(token.as_deref())?
         );
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
@@ -439,7 +461,7 @@ mod tests {
 
         let err = exchange(
             port,
-            headless_head("GET", "/api/health", None),
+            headless_head("GET", "/api/health", None).unwrap(),
             None,
             Duration::from_secs(1),
             Duration::from_millis(100),
@@ -624,13 +646,70 @@ mod tests {
 
     #[test]
     fn request_heads_carry_the_api_token_only_when_known() {
-        assert!(!body_head("POST", "/a", b"{}", None).contains("X-Tetherly-Token"));
-        assert!(!headless_head("GET", "/a", None).contains("X-Tetherly-Token"));
-        let h = body_head("POST", "/a", b"{}", Some("t0k"));
+        assert!(!body_head("POST", "/a", b"{}", None)
+            .unwrap()
+            .contains("X-Tetherly-Token"));
+        assert!(!headless_head("GET", "/a", None)
+            .unwrap()
+            .contains("X-Tetherly-Token"));
+        let h = body_head("POST", "/a", b"{}", Some("t0k")).unwrap();
         assert!(h.contains("\r\nX-Tetherly-Token: t0k\r\n"), "{h}");
         assert!(h.ends_with("\r\n\r\n"));
-        let h = headless_head("DELETE", "/a", Some("t0k"));
+        let h = headless_head("DELETE", "/a", Some("t0k")).unwrap();
         assert!(h.contains("\r\nX-Tetherly-Token: t0k\r\n"), "{h}");
+    }
+
+    #[test]
+    fn auth_line_rejects_crlf_and_nul_injection() {
+        for bad in ["tok\r\nEvil: 1", "tok\nEvil: 1", "tok\0"] {
+            let err = auth_line(Some(bad)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_loopback_response_is_rejected() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                MAX_LOOPBACK_RESPONSE_BYTES + 64
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent <= MAX_LOOPBACK_RESPONSE_BYTES {
+                if stream.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                sent += chunk.len();
+            }
+            let _ = stream.shutdown().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let err = exchange(
+            port,
+            headless_head("GET", "/api/v1/health", None).unwrap(),
+            None,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        server.abort();
     }
 
     #[test]

@@ -87,6 +87,7 @@ export class HttpTransport implements Transport {
           }
           onState("live");
           attempt = 0;
+          let isFirstFrame = true;
           const reader = resp.body.getReader();
           const decoder = new TextDecoder();
           let buf = "";
@@ -115,7 +116,9 @@ export class HttpTransport implements Transport {
                 buf = buf.slice(boundary.index + boundary.length);
                 const ev = parseFrame(frame);
                 if (ev) {
-                  if (lastSeq !== null && ev.id <= lastSeq) continue;
+                  const allowRewind = isFirstFrame && ev.type === "snapshot";
+                  isFirstFrame = false;
+                  if (!allowRewind && lastSeq !== null && ev.id <= lastSeq) continue;
                   lastSeq = ev.id;
                   on(ev);
                 }

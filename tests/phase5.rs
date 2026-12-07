@@ -2825,3 +2825,282 @@ async fn m6_16_embedded_rd_webview_input_delivers_to_target_without_corrupting_r
     rd_host.shutdown();
     roam_peer.shutdown();
 }
+
+/// m6_17 — Embedded RD two-stage startup (P1-1):
+/// 1) Fast reject (`allow_inbound_control=false`) returns an error cleanly without
+///    opening `remote_session_input` or leaking 45719 tasks on either side.
+/// 2) When accepted, 45719 opens first and `send_remote_session_enter` always
+///    lands `Move(center)` + `seat=Remote` on the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_17_embedded_rd_fast_reject_and_two_stage_enter_never_fails() {
+    let (host, viewer, _ga, _gb) = pair_view().await;
+    let host_id = host.identity().device_id().to_string();
+
+    let mut policy = host.input_policy();
+    policy.allow_inbound_control = false;
+    host.set_input_policy(policy).unwrap();
+
+    let err = viewer
+        .remote_session_start_with_options(
+            &host_id,
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect_err("policy-disabled host must reject embedded RD");
+    assert!(
+        err.to_string().contains("rejected or closed by peer"),
+        "unexpected reject error: {err}"
+    );
+    wait_session_gone(&viewer, Duration::from_secs(2)).await;
+    wait_session_gone(&host, Duration::from_secs(2)).await;
+    assert!(!viewer.is_embedded_remote_session());
+    assert_ne!(host.input_seat(), Some(tetherly_core::CursorSeat::Remote));
+
+    // Re-enable and start embedded RD: two-stage Enter must land on host sink.
+    let mut policy = host.input_policy();
+    policy.allow_inbound_control = true;
+    host.set_input_policy(policy).unwrap();
+
+    let rep = viewer
+        .remote_session_start_with_options(
+            &host_id,
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("embedded RD start after re-enable");
+    assert!(rep.ok);
+    wait_session_controlling(&viewer, Duration::from_secs(10)).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sink = host.input_sink_snapshot();
+        let centered = sink.applied.iter().any(|k| {
+            matches!(
+                k,
+                tetherly_core::InputKind::Move { x, y }
+                    if *x == tetherly_core::SCREEN_UNITS / 2
+                        && *y == tetherly_core::SCREEN_UNITS / 2
+            )
+        });
+        if centered && host.input_seat() == Some(tetherly_core::CursorSeat::Remote) {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!(
+                "embedded Enter+Move(center) never landed on host: seat={:?} applied={:?}",
+                host.input_seat(),
+                sink.applied
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    viewer
+        .remote_session_stop("m6_17 done")
+        .await
+        .expect("stop embedded RD");
+    wait_session_gone(&host, Duration::from_secs(5)).await;
+    host.shutdown();
+    viewer.shutdown();
+}
+
+/// m6_18 — Host-initiated `remote_session_stop` revokes auto-allowed screen
+/// consent back to `ScreenState::Requested` (P1-12a).
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_18_host_remote_session_stop_revokes_auto_allowed_screen() {
+    let (host, viewer, _ga, _gb) = pair_view().await;
+    let host_id = host.identity().device_id().to_string();
+
+    viewer
+        .remote_session_start_with_options(
+            &host_id,
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("embedded RD start");
+    wait_session_controlling(&viewer, Duration::from_secs(10)).await;
+    assert!(
+        matches!(
+            host.screen_state(),
+            ScreenState::Allowed | ScreenState::Streaming
+        ),
+        "host screen must be auto-allowed during session, got {:?}",
+        host.screen_state()
+    );
+
+    host.remote_session_stop("host ended session")
+        .await
+        .expect("host remote_session_stop");
+    wait_session_gone(&host, Duration::from_secs(3)).await;
+    wait_session_gone(&viewer, Duration::from_secs(5)).await;
+
+    assert_eq!(
+        host.screen_state(),
+        ScreenState::Requested,
+        "host remote_session_stop must revoke auto-allowed screen consent"
+    );
+
+    host.shutdown();
+    viewer.shutdown();
+}
+
+/// m6_19 — Accepting `SessionTarget` evicts an active 3rd-peer roaming `Target`
+/// tunnel (flushing its held keys) before accepting; embedded viewer rejects
+/// reverse `input_tunnel_attach` from the RD host; `ReleaseAll` on `SessionTarget`
+/// flushes held inputs without cursor parking (P1-10).
+#[tokio::test(flavor = "multi_thread")]
+async fn m6_19_session_target_evicts_3rd_peer_roaming_and_release_all_skips_park() {
+    let (viewer, rd_host, roam_peer, _ga, _gb, _gc) = spawn_trio_mesh().await;
+    let rd_id = rd_host.identity().device_id().clone();
+    let roam_id = roam_peer.identity().device_id().clone();
+    let viewer_id = viewer.identity().device_id().clone();
+
+    // Pair roam_peer <-> rd_host and link topology Left <-> Right so roam_peer can roam onto rd_host.
+    let pin_bc = tetherly_core::pin::parse_pin("47392516").unwrap();
+    rd_host.set_pin(pin_bc);
+    roam_peer.set_pin(pin_bc);
+    roam_peer.dial(rd_host.control_addr()).await.unwrap();
+    wait_input_port(&roam_peer, &rd_id, Duration::from_secs(5)).await;
+    wait_input_port(&rd_host, &roam_id, Duration::from_secs(5)).await;
+    roam_peer
+        .topology_link_neighbor(
+            tetherly_core::DisplayEdge::Left,
+            &rd_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Right),
+            None,
+        )
+        .await
+        .unwrap();
+    rd_host
+        .topology_link_neighbor(
+            tetherly_core::DisplayEdge::Right,
+            &roam_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Left),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Third peer `roam_peer` roams onto `rd_host` and holds a key down.
+    roam_peer
+        .input_tunnel_attach(
+            &rd_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Left),
+            None,
+            None,
+        )
+        .await
+        .expect("roam_peer attach onto rd_host");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while rd_host.active_tunnel_role() != Some(tetherly_core::InputTunnelRole::Target) {
+        if std::time::Instant::now() > deadline {
+            panic!("rd_host did not accept roam_peer Target tunnel");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        roam_peer
+            .drive_input_delta(0, 540, -10, 0, 1920, 1080)
+            .unwrap(),
+        Some(tetherly_core::ScreenEdge::Left)
+    );
+    roam_peer.drive_input_key(0x1E, true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while rd_host.input_sink_snapshot().keys_down.is_empty() {
+        if std::time::Instant::now() > deadline {
+            panic!("rd_host never received roam_peer held key");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 2. Viewer opens embedded RD onto rd_host -> rd_host evicts roam_peer's Target tunnel
+    //    and flushes held key 0x1E before accepting SessionTarget.
+    viewer
+        .remote_session_start_with_options(
+            &rd_id.to_string(),
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("viewer embedded RD start");
+    wait_session_controlling(&viewer, Duration::from_secs(10)).await;
+
+    assert!(
+        rd_host.active_tunnel_role().is_none(),
+        "rd_host must evict 3rd-peer roaming tunnel on SessionTarget accept"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !rd_host.input_sink_snapshot().keys_down.is_empty() {
+        if std::time::Instant::now() > deadline {
+            panic!(
+                "evicted roaming peer's held key was not flushed: {:?}",
+                rd_host.input_sink_snapshot().keys_down
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 3. Reverse `input_tunnel_attach` from rd_host back to viewer is rejected.
+    let _ = rd_host
+        .input_tunnel_attach(
+            &viewer_id.to_string(),
+            Some(tetherly_core::DisplayEdge::Right),
+            None,
+            None,
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        viewer.active_tunnel_role().is_none(),
+        "embedded RD viewer must reject reverse roaming tunnel from RD host"
+    );
+
+    // 4. `ReleaseAll` over embedded RD flushes held buttons/keys without cursor parking.
+    viewer
+        .remote_session_inject_input(&[
+            tetherly_api::RemoteInputItem::Button {
+                mask: tetherly_core::BTN_LEFT,
+                down: true,
+            },
+            tetherly_api::RemoteInputItem::Key {
+                code: 0x44,
+                down: true,
+                mods: Some(0),
+            },
+        ])
+        .expect("inject held button/key");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while rd_host.input_sink_snapshot().buttons == 0
+        || rd_host.input_sink_snapshot().keys_down.is_empty()
+    {
+        if std::time::Instant::now() > deadline {
+            panic!("rd_host did not observe held button/key");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    viewer
+        .remote_session_inject_input(&[tetherly_api::RemoteInputItem::ReleaseAll])
+        .expect("inject ReleaseAll");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while rd_host.input_sink_snapshot().buttons != 0
+        || !rd_host.input_sink_snapshot().keys_down.is_empty()
+    {
+        if std::time::Instant::now() > deadline {
+            panic!("ReleaseAll did not flush held button/key on SessionTarget");
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let _ = viewer.remote_session_stop("m6_19 done").await;
+    wait_session_gone(&rd_host, Duration::from_secs(5)).await;
+    viewer.shutdown();
+    rd_host.shutdown();
+    roam_peer.shutdown();
+}

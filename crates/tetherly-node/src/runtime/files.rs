@@ -33,6 +33,19 @@ const TEST_CHUNK_IDLE_INERT_MS: u64 = 31_536_000_000;
 /// How long a dedupe-satisfied transfer id still answers an older sender's
 /// header-only data channel quietly.
 const DEDUPED_TTL_MS: u64 = 10 * 60 * 1000;
+/// Maximum lifetime for an unaccepted outbound offer in `pending_out` (10 minutes).
+const PENDING_OUT_TTL_MS: u64 = 600 * 1000;
+/// Maximum number of concurrent unaccepted outbound offers in `pending_out`.
+const PENDING_OUT_MAX_ENTRIES: usize = 64;
+/// Maximum total in-memory byte buffers held across `pending_out` (256 MiB).
+const PENDING_OUT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+fn outbound_mem_bytes(entry: &OutboundFile) -> u64 {
+    match &entry.source {
+        OutboundSource::Bytes(b) => b.len() as u64,
+        OutboundSource::Path(_) | OutboundSource::Dir(_) => 0,
+    }
+}
 
 /// Single target dispatch outcome for multi-peer file offer fan-out.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1388,15 +1401,16 @@ impl Node {
                 sha256_trailer: false,
             }],
         };
-        self.shared.pending_out.lock().expect("pending").insert(
+        self.insert_pending_out(
             transfer_id.clone(),
             OutboundFile {
                 peer: peer.clone(),
                 name: name.into(),
                 source: OutboundSource::Bytes(data.to_vec()),
                 size: data.len() as u64,
+                created_mono_ms: 0,
             },
-        );
+        )?;
         let now = self.shared.clock.unix_ms();
         self.shared
             .active_transfers
@@ -1588,15 +1602,16 @@ impl Node {
             transfer_id: transfer_id.clone(),
             files: vec![meta],
         };
-        self.shared.pending_out.lock().expect("pending").insert(
+        self.insert_pending_out(
             transfer_id.clone(),
             OutboundFile {
                 peer: peer.clone(),
                 name: safe_name.clone(),
                 source,
                 size,
+                created_mono_ms: 0,
             },
-        );
+        )?;
         let now = self.shared.clock.unix_ms();
         self.shared
             .active_transfers
@@ -1750,15 +1765,16 @@ impl Node {
                 }],
             };
 
-            self.shared.pending_out.lock().expect("pending").insert(
+            self.insert_pending_out(
                 transfer_id.clone(),
                 OutboundFile {
                     peer: peer_id.clone(),
                     name: safe_name.clone(),
                     source: OutboundSource::Path(path.to_path_buf()),
                     size,
+                    created_mono_ms: 0,
                 },
-            );
+            )?;
 
             self.shared
                 .active_transfers
@@ -1950,15 +1966,16 @@ impl Node {
                 }],
             };
 
-            self.shared.pending_out.lock().expect("pending").insert(
+            self.insert_pending_out(
                 transfer_id.clone(),
                 OutboundFile {
                     peer: peer_id.clone(),
                     name: safe_name.clone(),
                     source: OutboundSource::Bytes(data.to_vec()),
                     size,
+                    created_mono_ms: 0,
                 },
-            );
+            )?;
 
             self.shared
                 .active_transfers
@@ -2338,6 +2355,96 @@ impl Node {
             total_bytes,
             items: reports,
         })
+    }
+
+    pub(super) fn sweep_pending_out(&self) -> usize {
+        let now_mono = self.shared.clock.monotonic_ms();
+        let expired: Vec<String> = {
+            let mut pending = self.shared.pending_out.lock().expect("pending");
+            let ids: Vec<String> = pending
+                .iter()
+                .filter(|(_, e)| now_mono.saturating_sub(e.created_mono_ms) >= PENDING_OUT_TTL_MS)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                pending.remove(id);
+            }
+            ids
+        };
+        let count = expired.len();
+        for tid in expired {
+            self.set_transfer_phase(&tid, TransferPhase::Failed, Some("offer expired".into()));
+        }
+        count
+    }
+
+    fn insert_pending_out(
+        &self,
+        transfer_id: String,
+        entry: OutboundFile,
+    ) -> Result<(), CoreError> {
+        self.insert_pending_out_with_limits(
+            transfer_id,
+            entry,
+            PENDING_OUT_MAX_ENTRIES,
+            PENDING_OUT_MAX_BYTES,
+        )
+    }
+
+    fn insert_pending_out_with_limits(
+        &self,
+        transfer_id: String,
+        mut entry: OutboundFile,
+        max_entries: usize,
+        max_bytes: u64,
+    ) -> Result<(), CoreError> {
+        let new_mem_bytes = outbound_mem_bytes(&entry);
+        if new_mem_bytes > max_bytes {
+            return Err(CoreError::FileTooLarge(max_bytes));
+        }
+        let now_mono = self.shared.clock.monotonic_ms();
+        entry.created_mono_ms = now_mono;
+        let evicted: Vec<(String, &'static str)> = {
+            let mut pending = self.shared.pending_out.lock().expect("pending");
+            let mut out = Vec::new();
+            let expired_ids: Vec<String> = pending
+                .iter()
+                .filter(|(_, e)| now_mono.saturating_sub(e.created_mono_ms) >= PENDING_OUT_TTL_MS)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in expired_ids {
+                pending.remove(&id);
+                out.push((id, "offer expired"));
+            }
+            // Replacing an existing entry should not double-count its bytes/slot.
+            pending.remove(&transfer_id);
+            let mut mem_bytes: u64 = pending.values().map(outbound_mem_bytes).sum();
+            while !pending.is_empty()
+                && (pending.len() >= max_entries
+                    || (new_mem_bytes > 0 && mem_bytes.saturating_add(new_mem_bytes) > max_bytes))
+            {
+                let oldest = pending
+                    .iter()
+                    .min_by(|(id_a, a), (id_b, b)| {
+                        a.created_mono_ms
+                            .cmp(&b.created_mono_ms)
+                            .then_with(|| id_a.cmp(id_b))
+                    })
+                    .map(|(id, e)| (id.clone(), outbound_mem_bytes(e)));
+                let Some((oldest_id, oldest_bytes)) = oldest else {
+                    break;
+                };
+                pending.remove(&oldest_id);
+                mem_bytes = mem_bytes.saturating_sub(oldest_bytes);
+                out.push((oldest_id, "offer evicted due to pending queue limit"));
+            }
+            pending.insert(transfer_id, entry);
+            out
+        };
+        for (tid, reason) in evicted {
+            self.set_transfer_phase(&tid, TransferPhase::Failed, Some(reason.into()));
+        }
+        Ok(())
     }
 
     pub(super) async fn on_peer_accepted_file(&self, decision: &tetherly_core::FileDecision) {
@@ -3767,6 +3874,7 @@ mod dedupe_tests {
                 name: "x.bin".into(),
                 source: OutboundSource::Bytes(vec![1, 2, 3]),
                 size: 3,
+                created_mono_ms: node.shared.clock.monotonic_ms(),
             },
         );
         node.shared.active_transfers.lock().unwrap().insert(
@@ -3796,6 +3904,153 @@ mod dedupe_tests {
         assert_eq!(t.phase, TransferPhase::Completed);
         assert_eq!(t.transferred, 3);
         assert!(node.shared.pending_out.lock().unwrap().get(&tid).is_none());
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_out_expires_entries_after_ttl() {
+        let (node, dir, clock) = crate::runtime::clipboard_policy_tests::temp_test_node_tweaked(
+            "pending-out-ttl",
+            10_000,
+            |_| {},
+        );
+        let peer = DeviceId::from_id_pk(&[94u8; 32]);
+        node.insert_pending_out(
+            "tr_old".into(),
+            OutboundFile {
+                peer: peer.clone(),
+                name: "old.bin".into(),
+                source: OutboundSource::Bytes(vec![1; 16]),
+                size: 16,
+                created_mono_ms: 0,
+            },
+        )
+        .unwrap();
+        node.shared.active_transfers.lock().unwrap().insert(
+            "tr_old".into(),
+            ActiveTransfer {
+                transfer_id: "tr_old".into(),
+                peer: peer.clone(),
+                direction: TransferDirection::Outbound,
+                filename: "old.bin".into(),
+                total: 16,
+                transferred: 0,
+                speed_bps: 0,
+                phase: TransferPhase::Transferring,
+                error: None,
+                started_ms: 10_000,
+                updated_ms: 10_000,
+                resume_offset: None,
+                is_resumed: false,
+            },
+        );
+
+        // Before TTL expires, entry remains pending.
+        clock.advance_mono_ms(PENDING_OUT_TTL_MS - 1);
+        assert_eq!(node.sweep_pending_out(), 0);
+        assert!(node
+            .shared
+            .pending_out
+            .lock()
+            .unwrap()
+            .contains_key("tr_old"));
+
+        // Advancing past TTL sweeps the stale offer and fails its transfer.
+        clock.advance_mono_ms(1);
+        assert_eq!(node.sweep_pending_out(), 1);
+        assert!(!node
+            .shared
+            .pending_out
+            .lock()
+            .unwrap()
+            .contains_key("tr_old"));
+        assert_eq!(
+            node.transfer_by_id("tr_old").unwrap().phase,
+            TransferPhase::Failed
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_out_enforces_entry_and_byte_caps() {
+        let (node, dir, clock) = crate::runtime::clipboard_policy_tests::temp_test_node_tweaked(
+            "pending-out-cap",
+            1_000,
+            |_| {},
+        );
+        let peer = DeviceId::from_id_pk(&[95u8; 32]);
+
+        // Entry cap = 3, Byte cap = 100 bytes.
+        for i in 0..4u64 {
+            clock.advance_mono_ms(10);
+            node.insert_pending_out_with_limits(
+                format!("tr_cap_{i}"),
+                OutboundFile {
+                    peer: peer.clone(),
+                    name: format!("f{i}.bin"),
+                    source: OutboundSource::Bytes(vec![0u8; 10]),
+                    size: 10,
+                    created_mono_ms: 0,
+                },
+                3,
+                100,
+            )
+            .unwrap();
+        }
+        {
+            let pending = node.shared.pending_out.lock().unwrap();
+            assert_eq!(pending.len(), 3);
+            assert!(!pending.contains_key("tr_cap_0"), "oldest entry must evict");
+            assert!(pending.contains_key("tr_cap_1"));
+            assert!(pending.contains_key("tr_cap_2"));
+            assert!(pending.contains_key("tr_cap_3"));
+        }
+
+        // Inserting a 95-byte buffer evicts older buffered offers to stay <= 100 bytes.
+        clock.advance_mono_ms(10);
+        node.insert_pending_out_with_limits(
+            "tr_big".into(),
+            OutboundFile {
+                peer: peer.clone(),
+                name: "big.bin".into(),
+                source: OutboundSource::Bytes(vec![0u8; 95]),
+                size: 95,
+                created_mono_ms: 0,
+            },
+            10,
+            100,
+        )
+        .unwrap();
+        {
+            let pending = node.shared.pending_out.lock().unwrap();
+            let total_mem: u64 = pending.values().map(outbound_mem_bytes).sum();
+            assert!(
+                total_mem <= 100,
+                "total buffered bytes exceeded cap: {total_mem}"
+            );
+            assert!(pending.contains_key("tr_big"));
+        }
+
+        // Single buffer exceeding max_bytes is rejected.
+        let err = node
+            .insert_pending_out_with_limits(
+                "tr_too_big".into(),
+                OutboundFile {
+                    peer,
+                    name: "huge.bin".into(),
+                    source: OutboundSource::Bytes(vec![0u8; 101]),
+                    size: 101,
+                    created_mono_ms: 0,
+                },
+                10,
+                100,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CoreError::FileTooLarge(100)));
+
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

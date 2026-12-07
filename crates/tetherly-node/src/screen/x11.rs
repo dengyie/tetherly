@@ -366,6 +366,30 @@ impl ScreenSource for X11Source {
     }
 }
 
+/// Maximum payload bytes sent in a single X11 `PutImage` request (2 MiB).
+const MAX_PUT_IMAGE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Slice a packed BGRA8 `w`x`h` frame into scanline-aligned horizontal bands so
+/// each `PutImage` request stays within `max_chunk_bytes` (or at least 1 row).
+/// Returns `(dst_y, chunk_h, byte_start, byte_end)`.
+fn put_image_row_chunks(w: u16, h: u16, max_chunk_bytes: usize) -> Vec<(u16, u16, usize, usize)> {
+    let row_bytes = (w as usize).saturating_mul(BPP);
+    if row_bytes == 0 || h == 0 {
+        return Vec::new();
+    }
+    let rows_per_chunk = (max_chunk_bytes / row_bytes).max(1).min(h as usize);
+    let mut chunks = Vec::with_capacity((h as usize).div_ceil(rows_per_chunk));
+    let mut y = 0usize;
+    while y < h as usize {
+        let chunk_h = (h as usize - y).min(rows_per_chunk);
+        let start = y * row_bytes;
+        let end = (y + chunk_h) * row_bytes;
+        chunks.push((y as u16, chunk_h as u16, start, end));
+        y += chunk_h;
+    }
+    chunks
+}
+
 /// A presentation window with its graphics context.
 #[derive(Debug)]
 struct Sink {
@@ -432,20 +456,39 @@ impl Sink {
     }
 
     fn blit(&self, frame: &ScreenFrame) -> Result<(), CoreError> {
-        self.conn
-            .put_image(
-                ImageFormat::Z_PIXMAP,
-                self.window,
-                self.gc,
-                frame.rect.w,
-                frame.rect.h,
-                0,
-                0,
-                0,
-                self.depth,
-                &frame.bytes,
-            )
-            .map_err(|e| CoreError::ScreenRefused(format!("put_image: {e}")))?;
+        let expected = (frame.rect.w as usize)
+            .checked_mul(frame.rect.h as usize)
+            .and_then(|px| px.checked_mul(BPP))
+            .ok_or_else(|| CoreError::ScreenRefused("x11 frame size overflows".into()))?;
+        if frame.bytes.len() != expected {
+            return Err(CoreError::ScreenRefused(
+                "x11 frame body does not match its rect".into(),
+            ));
+        }
+        let row_bytes = frame.rect.w as usize * BPP;
+        let server_max = self
+            .conn
+            .maximum_request_bytes()
+            .saturating_sub(64)
+            .max(row_bytes);
+        let max_chunk = MAX_PUT_IMAGE_CHUNK_BYTES.min(server_max);
+        for (y, chunk_h, start, end) in put_image_row_chunks(frame.rect.w, frame.rect.h, max_chunk)
+        {
+            self.conn
+                .put_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.window,
+                    self.gc,
+                    frame.rect.w,
+                    chunk_h,
+                    0,
+                    y as i16,
+                    0,
+                    self.depth,
+                    &frame.bytes[start..end],
+                )
+                .map_err(|e| CoreError::ScreenRefused(format!("put_image: {e}")))?;
+        }
         self.conn
             .flush()
             .map_err(|e| CoreError::ScreenRefused(format!("x11 flush: {e}")))
@@ -565,5 +608,24 @@ mod tests {
             CoreError::ScreenRefused(msg) => assert!(msg.contains("Bgra8"), "{msg}"),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn put_image_row_chunks_slices_4k_frames_within_budget() {
+        let chunks = put_image_row_chunks(3840, 2160, MAX_PUT_IMAGE_CHUNK_BYTES);
+        assert!(chunks.len() > 1);
+        let mut next_y = 0u16;
+        let mut next_off = 0usize;
+        for (y, ch, start, end) in chunks {
+            assert_eq!(y, next_y);
+            assert_eq!(start, next_off);
+            let len = end - start;
+            assert!(len > 0 && len <= MAX_PUT_IMAGE_CHUNK_BYTES);
+            assert_eq!(len, 3840 * 4 * ch as usize);
+            next_y += ch;
+            next_off = end;
+        }
+        assert_eq!(next_y, 2160);
+        assert_eq!(next_off, 3840 * 2160 * 4);
     }
 }

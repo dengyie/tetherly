@@ -389,6 +389,21 @@ pub(super) async fn post_client_file_send(node: &Node, body: &[u8]) -> Handled {
             ));
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let f = std::fs::File::open(&canonical)
+            .map_err(|_| error(ErrorCode::NotFound, "staged file not readable"))?;
+        let meta = f
+            .metadata()
+            .map_err(|_| error(ErrorCode::NotFound, "staged file not readable"))?;
+        if meta.nlink() != 1 {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "refusing hardlinked staged file",
+            ));
+        }
+    }
     let display_name = req.name.clone().unwrap_or_else(|| {
         canonical
             .file_name()

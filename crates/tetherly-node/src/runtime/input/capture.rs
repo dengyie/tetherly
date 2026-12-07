@@ -119,6 +119,9 @@ impl Node {
             let port = p.input_port.ok_or(tetherly_net::NetError::Handshake)?;
             SocketAddr::new(p.addr.ip(), port)
         };
+        if self.embedded_remote_session_peer().as_deref() == Some(peer.as_str()) {
+            return Err(tetherly_net::NetError::Handshake);
+        }
         let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
         let _ = stream.set_nodelay(true);
         let mut cfg = self.session_config_inner(true);
@@ -132,8 +135,8 @@ impl Node {
             }
         };
         self.admit_channel(&sess, Some(peer), "input")?;
-        if self.embedded_remote_session_peer().as_deref() == Some(peer.to_string().as_str()) {
-            return Ok(());
+        if self.embedded_remote_session_peer().as_deref() == Some(peer.as_str()) {
+            return Err(tetherly_net::NetError::Handshake);
         }
         self.attach_input_server(sess);
         Ok(())
@@ -144,6 +147,9 @@ impl Node {
     /// returns Ok immediately, so wait (bounded) for that dial to finish
     /// before the caller inspects `input_out`.
     pub async fn open_input_settled(&self, peer: &DeviceId) -> Result<(), tetherly_net::NetError> {
+        if self.embedded_remote_session_peer().as_deref() == Some(peer.as_str()) {
+            return Err(tetherly_net::NetError::Handshake);
+        }
         self.open_input(peer).await?;
         // Connect (3 s) + handshake bound the other dial; 5 s covers both
         // without hanging the API on a wedged task.
@@ -152,6 +158,9 @@ impl Node {
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if self.embedded_remote_session_peer().as_deref() == Some(peer.as_str()) {
+            return Err(tetherly_net::NetError::Handshake);
         }
         Ok(())
     }
@@ -178,7 +187,31 @@ impl Node {
     /// mouse) while it is now the controlled target. The capture worker's
     /// tail only realigns armed-state on the next LOCAL physical event,
     /// which may never come while injected remote moves pass the tap.
+    fn cancel_active_drag_handoff(&self) {
+        let relayed = {
+            let mut st = self.shared.drag_handoff.lock().expect("drag_handoff");
+            st.local_lmb_down = false;
+            st.relayed.take()
+        };
+        self.drag_handoff_on_return();
+        if let Some(r) = relayed {
+            let node = self.clone_handle();
+            let rt = tokio::runtime::Handle::try_current()
+                .ok()
+                .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
+            if let Some(h) = rt {
+                h.spawn(async move {
+                    let msg = tetherly_core::drag::DragControlMsg::RemoteDragRelay {
+                        action: tetherly_core::drag::DragRelayAction::Cancel,
+                    };
+                    let _ = node.send_drag_control(&r.source_peer, &msg).await;
+                });
+            }
+        }
+    }
+
     pub async fn input_stop(&self) -> Result<(), CoreError> {
+        self.cancel_active_drag_handoff();
         *self
             .shared
             .input_reconnect_deadline
@@ -532,6 +565,7 @@ impl Node {
     /// alive — the peer's late ACCEPT still matches it (CI m3_11); releasing
     /// there dead-ends the takeover.
     pub(crate) fn rescue_seat_to_local(&self, release_grant: bool) -> (i32, i32) {
+        self.cancel_active_drag_handoff();
         // The engine guard must be dropped before the release: it relocks
         // the engine (`set_remote_screen(None)`) and a std Mutex relock on
         // the same thread deadlocks the watcher (v0.2.48).

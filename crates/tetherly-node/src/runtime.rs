@@ -1213,6 +1213,17 @@ struct Shared {
     /// Whether the SSE link had a shell subscriber since the last claim —
     /// the watchdog's fallback signal when the shell never speaks keepalive.
     pub(crate) tray_sse_seen: std::sync::atomic::AtomicBool,
+    /// Number of currently connected Tauri-shell SSE streams (Write-tier
+    /// `Tetherly-Client: tauri/...`). Used alongside monotonic `tray_keepalive`
+    /// so Windows Modern Standby / OS sleep does not falsely trigger daemon tray
+    /// reclaim while the shell's loopback SSE socket is still open.
+    pub(crate) active_tray_sse: std::sync::atomic::AtomicUsize,
+    /// Serializes `reconcile_listeners()` across startup, network poll, and OS wake.
+    pub(crate) reconcile_listeners_lock: AsyncMutex<()>,
+    /// Abort handles for active non-control / control TCP accept tasks keyed by
+    /// their bound `SocketAddr` so evicted/stale interfaces stop accepting and
+    /// drop their underlying OS listener before any rebind on the same IP.
+    pub(crate) bound_listener_handles: Mutex<HashMap<SocketAddr, tokio::task::AbortHandle>>,
 }
 
 /// Value of `Shared.pending_drag_drops`.
@@ -1386,7 +1397,12 @@ fn is_fatal_listener_error(err: &std::io::Error) -> bool {
 /// One accept loop, shared by every listener (control/file/input/screen, LAN
 /// and overlay). Each accepted stream is handed to `handler` on its own task;
 /// accept errors back off briefly. Ends when the node shuts down.
-fn node_accept_loop<F, Fut>(node: Node, listener: TcpListener, label: &'static str, handler: F)
+fn node_accept_loop<F, Fut>(
+    node: Node,
+    listener: TcpListener,
+    label: &'static str,
+    handler: F,
+) -> tokio::task::AbortHandle
 where
     F: Fn(Node, TcpStream, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<(), tetherly_net::NetError>> + Send,
@@ -1422,6 +1438,11 @@ where
                                         .lock()
                                         .expect("bound_listen_addrs")
                                         .remove(&addr);
+                                    node.shared
+                                        .bound_listener_handles
+                                        .lock()
+                                        .expect("bound_listener_handles")
+                                        .remove(&addr);
                                 }
                                 break;
                             }
@@ -1432,13 +1453,19 @@ where
                 }
             }
         }
-    });
+    })
+    .abort_handle()
 }
 
 /// File-channel accept loop with a process-wide admission budget. The permit is
 /// moved into the handler task and therefore covers header parsing and the full
 /// transfer lifetime. LAN and overlay listeners share the same semaphore.
-fn node_file_accept_loop<F, Fut>(node: Node, listener: TcpListener, label: &'static str, handler: F)
+fn node_file_accept_loop<F, Fut>(
+    node: Node,
+    listener: TcpListener,
+    label: &'static str,
+    handler: F,
+) -> tokio::task::AbortHandle
 where
     F: Fn(Node, TcpStream, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<(), tetherly_net::NetError>> + Send,
@@ -1505,6 +1532,11 @@ where
                                 .lock()
                                 .expect("bound_listen_addrs")
                                 .remove(&addr);
+                            node.shared
+                                .bound_listener_handles
+                                .lock()
+                                .expect("bound_listener_handles")
+                                .remove(&addr);
                         }
                         break;
                     }
@@ -1513,7 +1545,8 @@ where
                 }
             }
         }
-    });
+    })
+    .abort_handle()
 }
 
 /// Wait until shutdown is requested, including the already-shutdown state.

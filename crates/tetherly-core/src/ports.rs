@@ -3,12 +3,18 @@
 use crate::device_id::DeviceId;
 use crate::error::CoreError;
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub trait Clock: Send + Sync {
     fn unix_ms(&self) -> u64;
     fn unix_us(&self) -> u64 {
         self.unix_ms() * 1000
+    }
+    /// Monotonic process-uptime milliseconds (immune to NTP wall-clock jumps and
+    /// pauses across OS sleep on Unix/macOS). Defaults to `unix_ms()` for simple mocks.
+    fn monotonic_ms(&self) -> u64 {
+        self.unix_ms()
     }
     fn now(&self) -> SystemTime {
         UNIX_EPOCH + std::time::Duration::from_millis(self.unix_ms())
@@ -16,6 +22,11 @@ pub trait Clock: Send + Sync {
 }
 
 pub struct SystemClock;
+
+fn mono_epoch() -> Instant {
+    static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+    *MONO_EPOCH.get_or_init(Instant::now)
+}
 
 impl Clock for SystemClock {
     fn unix_ms(&self) -> u64 {
@@ -30,6 +41,10 @@ impl Clock for SystemClock {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
             .unwrap_or(0)
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        mono_epoch().elapsed().as_millis() as u64
     }
 }
 
@@ -50,23 +65,48 @@ pub fn now_secs() -> u64 {
 #[derive(Clone, Debug)]
 pub struct ManualClock {
     ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    mono_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ManualClock {
     pub fn new(ms: u64) -> Self {
         Self {
             ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(ms)),
+            mono_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(ms)),
         }
     }
 
     pub fn set(&self, ms: u64) {
         self.ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+        self.mono_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn set_wall_ms(&self, ms: u64) {
+        self.ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn set_mono_ms(&self, ms: u64) {
+        self.mono_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn advance_wall_ms(&self, delta: u64) {
+        self.ms
+            .fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn advance_mono_ms(&self, delta: u64) {
+        self.mono_ms
+            .fetch_add(delta, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 impl Clock for ManualClock {
     fn unix_ms(&self) -> u64 {
         self.ms.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.mono_ms.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

@@ -14,6 +14,7 @@ use std::time::Duration;
 use tetherly_core::frame::{
     decode_unix_ms, ping, pong, NotifyReply, TYPE_NOTIFY_REPLY, TYPE_PING, TYPE_PONG,
 };
+use tetherly_core::liveness::Liveness;
 use tetherly_core::ports::{Clock, MemoryTrustStore, SystemClock};
 use tetherly_core::session::LockoutTable;
 use tetherly_core::{DeviceId, NotifyPush, TcpLimiter};
@@ -33,8 +34,10 @@ const PHONE_CAPS: &[&str] = &["notify", "clip", "file"];
 /// notification egress latency well inside the M1.1 budget without a second
 /// task fighting the session's single `&mut`.
 const RECV_TICK: Duration = Duration::from_millis(150);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
+const INBOX_MAX_LEN: usize = 256;
 
 /// Connection state, mirrored to the UI. Codes are stable across the JNI edge.
 pub const STATE_IDLE: i32 = 0;
@@ -251,7 +254,10 @@ pub async fn rtt_bench(
     let identity = load_or_create_identity(&data_dir).map_err(|e| e.to_string())?;
     let trust = Arc::new(Mutex::new(load_trust(&data_dir)));
     let cfg = session_config(identity, name, pin, trust.clone());
-    let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| "tcp connect timed out".to_string())?
+        .map_err(|e| e.to_string())?;
     let _ = stream.set_nodelay(true);
     let peer_addr = stream.peer_addr().unwrap_or(addr);
     let mut sess = dial_session(stream, peer_addr, &cfg)
@@ -264,7 +270,7 @@ pub async fn rtt_bench(
     for i in 0..count {
         let sent_ms = SystemClock.unix_ms();
         let t0 = std::time::Instant::now();
-        sess.send_inner(ping(sent_ms))
+        sess.send_bounded(ping(sent_ms))
             .await
             .map_err(|e| e.to_string())?;
         // Wait for the pong that echoes sent_ms (ignore unrelated inbound).
@@ -378,10 +384,28 @@ impl Worker {
     }
 
     async fn dial(&self) -> Result<ActiveSession, NetError> {
-        let stream = TcpStream::connect(self.addr).await?;
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
+            .await
+            .map_err(|_| {
+                NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "tcp connect timed out",
+                ))
+            })??;
         let _ = stream.set_nodelay(true);
         let peer_addr = stream.peer_addr().unwrap_or(self.addr);
         dial_session(stream, peer_addr, &self.session_config()).await
+    }
+
+    fn push_inbox_reply(inbox: &Mutex<Vec<NotifyReply>>, reply: NotifyReply) {
+        let mut guard = inbox.lock().unwrap_or_else(|e| e.into_inner());
+        // Idempotent: last write wins for one uid+app.
+        guard.retain(|r| !(r.uid == reply.uid && r.app_id == reply.app_id));
+        if guard.len() >= INBOX_MAX_LEN {
+            let overflow = guard.len() + 1 - INBOX_MAX_LEN;
+            guard.drain(0..overflow);
+        }
+        guard.push(reply);
     }
 
     async fn serve(
@@ -389,6 +413,9 @@ impl Worker {
         sess: &mut ActiveSession,
         rx: &Receiver<NotifyPush>,
     ) -> Result<(), NetError> {
+        let clock = SystemClock;
+        let mut liveness = Liveness::new(clock.monotonic_ms());
+        let mut last_ping_ms = clock.monotonic_ms();
         let mut sent = 0u64;
         loop {
             if self.stop.load(Ordering::SeqCst) {
@@ -400,7 +427,7 @@ impl Worker {
             loop {
                 match rx.try_recv() {
                     Ok(push) => {
-                        sess.send_inner(push.to_frame()?).await?;
+                        sess.send_bounded(push.to_frame()?).await?;
                         sent += 1;
                     }
                     Err(TryRecvError::Empty) => break,
@@ -413,28 +440,34 @@ impl Worker {
             }
             match tokio::time::timeout(RECV_TICK, sess.recv_inner()).await {
                 Ok(Ok(frame)) => {
+                    liveness.on_inbound(clock.monotonic_ms());
                     if frame.ty == TYPE_PING {
                         let ts = decode_unix_ms(&frame.payload).unwrap_or(0);
-                        sess.send_inner(pong(ts)).await?;
+                        sess.send_bounded(pong(ts)).await?;
                     } else if frame.ty == TYPE_NOTIFY_REPLY {
                         // A quick reply typed on the desktop. Queue it for the
                         // JNI layer to fire the notification's reply action.
                         // The text is user content and is never logged.
                         match NotifyReply::from_payload(&frame.payload) {
-                            Ok(reply) => {
-                                let mut inbox =
-                                    self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-                                // Idempotent: last write wins for one uid+app.
-                                inbox.retain(|r| !(r.uid == reply.uid && r.app_id == reply.app_id));
-                                inbox.push(reply);
-                            }
+                            Ok(reply) => Self::push_inbox_reply(&self.inbox, reply),
                             Err(e) => warn!(%e, "malformed notify.reply dropped"),
                         }
                     }
                     // NotifyDismiss / Caps / Unknown: nothing for a phone to do.
                 }
                 Ok(Err(e)) => return Err(e),
-                Err(_) => {}
+                Err(_) => {
+                    let now_mono = clock.monotonic_ms();
+                    if liveness.is_expired(now_mono) {
+                        return Err(NetError::Timeout);
+                    }
+                    if now_mono.saturating_sub(last_ping_ms)
+                        >= liveness.heartbeat().as_millis() as u64
+                    {
+                        last_ping_ms = now_mono;
+                        sess.send_bounded(ping(clock.unix_ms())).await?;
+                    }
+                }
             }
         }
     }
@@ -481,5 +514,27 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(t0.elapsed() < Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inbox_reply_queue_is_bounded_at_max_len() {
+        let inbox = Mutex::new(Vec::new());
+        for i in 0..(INBOX_MAX_LEN + 10) {
+            Worker::push_inbox_reply(
+                &inbox,
+                NotifyReply {
+                    uid: format!("uid-{i}"),
+                    app_id: "app.test".into(),
+                    text: format!("msg-{i}"),
+                },
+            );
+        }
+        let guard = inbox.lock().unwrap();
+        assert_eq!(guard.len(), INBOX_MAX_LEN);
+        assert_eq!(guard.first().unwrap().uid, "uid-10");
+        assert_eq!(
+            guard.last().unwrap().uid,
+            format!("uid-{}", INBOX_MAX_LEN + 9)
+        );
     }
 }

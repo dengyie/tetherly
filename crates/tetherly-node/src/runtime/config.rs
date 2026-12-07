@@ -211,10 +211,11 @@ impl Node {
         }
         *slot = owner;
         match owner {
-            // Fresh claim: the keepalive window starts now.
+            // Fresh claim: the keepalive window starts now (monotonic clock so OS
+            // sleep/NTP wall-clock jumps never expire the tray prematurely).
             tetherly_api::TrayOwner::Client => {
                 *self.shared.tray_keepalive.lock().expect("tray_keepalive") =
-                    Some(self.shared.clock.unix_ms());
+                    Some(self.shared.clock.monotonic_ms());
             }
             // Release or reclaim: forget any stale keepalive.
             tetherly_api::TrayOwner::Daemon => {
@@ -232,7 +233,7 @@ impl Node {
     pub fn tray_keepalive(&self) {
         if self.tray_owner() == tetherly_api::TrayOwner::Client {
             *self.shared.tray_keepalive.lock().expect("tray_keepalive") =
-                Some(self.shared.clock.unix_ms());
+                Some(self.shared.clock.monotonic_ms());
         }
     }
 
@@ -243,24 +244,107 @@ impl Node {
         self.shared.tray_sse_seen.store(true, Ordering::Release);
     }
 
+    /// Enter a Tauri-shell SSE connection scope (`Tetherly-Client: tauri/...`).
+    /// Tracks active stream count via [`TraySseGuard`] so Windows Modern
+    /// Standby monotonic clock advance does not reclaim a live loopback stream.
+    pub(crate) fn enter_tray_sse(&self) -> TraySseGuard<'_> {
+        self.shared.active_tray_sse.fetch_add(1, Ordering::AcqRel);
+        self.mark_tray_sse_seen();
+        self.tray_keepalive();
+        TraySseGuard { node: self }
+    }
+
     /// Whether the claimed tray's keepalive window has expired: the claim
     /// (or last keepalive) is older than `TRAY_TAKEOVER_RECLAIM_MS` while
-    /// `tray_owner == client`. `false` while unclaimed.
+    /// `tray_owner == client` (extended to `3x` while a Tauri SSE socket is
+    /// still open for Modern Standby tolerance). `false` while unclaimed.
     pub fn tray_keepalive_expired(&self) -> bool {
         if self.tray_owner() != tetherly_api::TrayOwner::Client {
             return false;
         }
-        let now = self.shared.clock.unix_ms();
+        let now = self.shared.clock.monotonic_ms();
+        let active_sse = self.shared.active_tray_sse.load(Ordering::Acquire) > 0;
         self.shared
             .tray_keepalive
             .lock()
             .expect("tray_keepalive")
             .is_some_and(|last_ms| {
-                now.saturating_sub(last_ms) >= tetherly_api::TRAY_TAKEOVER_RECLAIM_MS
+                let elapsed = now.saturating_sub(last_ms);
+                if active_sse && elapsed < tetherly_api::TRAY_TAKEOVER_RECLAIM_MS * 3 {
+                    return false;
+                }
+                elapsed >= tetherly_api::TRAY_TAKEOVER_RECLAIM_MS
             })
     }
 
     pub fn lan_only(&self) -> bool {
         !self.overlay_status().present
+    }
+}
+
+/// RAII guard for an active Tauri-shell SSE subscription (`uihttp/v1`).
+pub(crate) struct TraySseGuard<'a> {
+    node: &'a Node,
+}
+
+impl Drop for TraySseGuard<'_> {
+    fn drop(&mut self) {
+        self.node
+            .shared
+            .active_tray_sse
+            .fetch_sub(1, Ordering::AcqRel);
+        self.node.tray_keepalive();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::clipboard_policy_tests::temp_test_node_manual_clock;
+    use tetherly_api::{TrayOwner, TRAY_TAKEOVER_RECLAIM_MS};
+
+    #[test]
+    fn tray_keepalive_uses_monotonic_clock_across_os_sleep_and_active_sse_guard() {
+        let (node, dir, clock) = temp_test_node_manual_clock("tray-mono-sleep", 100_000);
+        node.set_tray_owner(TrayOwner::Client).unwrap();
+
+        // Simulate OS sleep / NTP jump: wall clock advances 30s, monotonic only 2s.
+        clock.advance_wall_ms(30_000);
+        clock.advance_mono_ms(2_000);
+        assert!(
+            !node.tray_keepalive_expired(),
+            "wall-clock jump during OS sleep must not expire monotonic tray keepalive"
+        );
+
+        // Active Tauri SSE guard grants 3x grace window (Modern Standby tolerance).
+        let guard = node.enter_tray_sse();
+        assert_eq!(node.shared.active_tray_sse.load(Ordering::Acquire), 1);
+        assert!(node.shared.tray_sse_seen.load(Ordering::Acquire));
+
+        clock.advance_mono_ms(TRAY_TAKEOVER_RECLAIM_MS + 1_000);
+        assert!(
+            !node.tray_keepalive_expired(),
+            "active SSE guard must prevent reclaim up to 3x timeout"
+        );
+
+        clock.advance_mono_ms(TRAY_TAKEOVER_RECLAIM_MS * 2);
+        assert!(
+            node.tray_keepalive_expired(),
+            "active SSE guard still expires after 3x timeout"
+        );
+
+        // Refresh and drop guard -> active_tray_sse returns to 0 and normal 1x window applies.
+        node.tray_keepalive();
+        drop(guard);
+        assert_eq!(node.shared.active_tray_sse.load(Ordering::Acquire), 0);
+        assert!(!node.tray_keepalive_expired());
+
+        clock.advance_mono_ms(TRAY_TAKEOVER_RECLAIM_MS);
+        assert!(
+            node.tray_keepalive_expired(),
+            "expired after monotonic timeout once SSE guard dropped"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -67,12 +67,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW,
-    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, MSG, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, IsWindowVisible,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG,
+    SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use super::windows_tray::{to_wide, PANEL_H, PANEL_MAX_H, PANEL_MIN_H, PANEL_W, TRAY_ICON_ID};
@@ -86,10 +85,8 @@ const CLASS_NAME_ALT: &str = "TetherlyDaemonTrayPanel";
 /// Per-session named mutex preventing stacked duplicate daemon tray panels.
 const PANEL_MUTEX_NAME: &str = "Local\\TetherlyDaemonTrayPanelSingleInstance";
 
-fn is_panel_window_match(class_name: &str, title: &str) -> bool {
-    class_name == CLASS_NAME
-        || class_name == CLASS_NAME_ALT
-        || (class_name.starts_with("TetherlyTray") && title == "Tetherly")
+fn is_panel_window_match(class_name: &str) -> bool {
+    class_name == CLASS_NAME || class_name == CLASS_NAME_ALT
 }
 
 unsafe extern "system" fn enum_panel_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -99,14 +96,7 @@ unsafe extern "system" fn enum_panel_windows_proc(hwnd: HWND, lparam: LPARAM) ->
         return 1;
     }
     let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-    let mut title_buf = [0u16; 128];
-    let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
-    let title = if title_len > 0 {
-        String::from_utf16_lossy(&title_buf[..title_len as usize])
-    } else {
-        String::new()
-    };
-    if is_panel_window_match(&class_name, &title) {
+    if is_panel_window_match(&class_name) {
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -489,22 +479,13 @@ pub(super) mod launcher {
 
         #[test]
         fn panel_window_matcher_targets_only_daemon_tray_panel_classes() {
+            assert!(super::super::is_panel_window_match("TetherlyTrayPanel"));
             assert!(super::super::is_panel_window_match(
-                "TetherlyTrayPanel",
-                "Tetherly"
+                "TetherlyDaemonTrayPanel"
             ));
-            assert!(super::super::is_panel_window_match(
-                "TetherlyDaemonTrayPanel",
-                ""
-            ));
-            assert!(!super::super::is_panel_window_match(
-                "WRY_WEBVIEW",
-                "Tetherly"
-            ));
-            assert!(!super::super::is_panel_window_match(
-                "Chrome_WidgetWin_1",
-                "Tetherly"
-            ));
+            assert!(!super::super::is_panel_window_match("TetherlyTrayOther"));
+            assert!(!super::super::is_panel_window_match("WRY_WEBVIEW"));
+            assert!(!super::super::is_panel_window_match("Chrome_WidgetWin_1"));
         }
     }
 }
