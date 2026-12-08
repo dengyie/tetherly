@@ -233,6 +233,7 @@ pub(super) mod hook_move_state {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(in crate::platform) fn has_baseline() -> bool {
         LAST_MOVE_POS.with(|p| p.borrow().is_some())
     }
