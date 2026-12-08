@@ -338,7 +338,7 @@ impl Node {
     /// production share one path.
     #[cfg(any(windows, target_os = "macos"))]
     pub fn spawn_input_capture(&self) -> Result<(), CoreError> {
-        let (tx, rx) = std::sync::mpsc::channel::<crate::platform::RawInput>();
+        let (tx, rx) = crate::platform::input_hook_channel();
         let control = crate::platform::start_input_hooks(tx)?;
         // Move, never clone: HookControl is Copy on Windows (clippy
         // clone_on_copy) and Clone-only on macOS; `control` is not used again.
@@ -368,7 +368,9 @@ impl Node {
             engine.set_edge(initial_edge);
         }
         let node = self.clone_handle();
-        std::thread::spawn(move || {
+        std::thread::Builder::new()
+            .name("tetherly-input-capture".into())
+            .spawn(move || {
             // §218: the capture worker drains the hook queue and ships the
             // roaming frames; under high CPU it competes with the screen
             // pump's inline encode work on the same machine. Lift it above
@@ -378,7 +380,7 @@ impl Node {
                     "input capture worker: QoS lift declined; running at inherited class"
                 );
             }
-            while let Ok(ev) = rx.recv() {
+            while let Some(ev) = rx.recv() {
                 // A failed send means the remote input channel is not open (yet)
                 // or just closed. That is transient, not fatal: keep the hook
                 // alive so a later `open_input` starts delivering again, rather
@@ -395,7 +397,7 @@ impl Node {
                         } => {
                             // Coalesce backlogged consecutive Move frames to eliminate queue delay
                             let mut next_non_move = None;
-                            while let Ok(next) = rx.try_recv() {
+                            while let Some(next) = rx.try_recv() {
                                 match next {
                                     crate::platform::RawInput::Move {
                                         x: nx,
@@ -414,7 +416,7 @@ impl Node {
                                     }
                                 }
                             }
-                            let (mw, mh) = crate::platform::screen_size();
+                            let (mw, mh) = crate::platform::cached_screen_size();
                             let (w, h) = (mw.max(1), mh.max(1));
                             let res = node.drive_input_delta(x, y, dx, dy, w, h);
                             if let Err(e) = res {
@@ -543,7 +545,8 @@ impl Node {
                     }
                 }
             }
-        });
+        })
+        .map_err(|e| CoreError::Json(format!("spawn input capture worker: {e}")))?;
         self.shared
             .input_capture_active
             .store(true, Ordering::SeqCst);

@@ -11,6 +11,8 @@ pub(super) use tetherly_core::{
 pub mod cursor_shield;
 pub mod drag_probe;
 pub mod drag_source;
+pub mod input_queue;
+pub use input_queue::{input_hook_channel, InputHookReceiver, InputHookSender};
 pub mod tray;
 
 mod clipboard;

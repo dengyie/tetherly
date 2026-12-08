@@ -37,16 +37,29 @@ pub(super) static MOUSE_RELAY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
-static SCREEN_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-#[cfg(windows)]
-static SCREEN_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-#[cfg(windows)]
 pub(super) fn refresh_win_hook_screen_size() {
-    use std::sync::atomic::Ordering;
-    let (w, h) = screen_size();
-    SCREEN_W.store(w, Ordering::Relaxed);
-    SCREEN_H.store(h, Ordering::Relaxed);
+    let _ = refresh_screen_size();
+}
+
+/// Edges (outer 4 px) and cold baseline still consult `GetCursorPos` so held
+/// edge pushes measure movement past the clamped cursor; interior moves
+/// already know `mi.pt - prev_pt` with zero win32k syscall.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn win_local_move_needs_cursor_pos(
+    x: i32,
+    y: i32,
+    sw: i32,
+    sh: i32,
+    has_baseline: bool,
+) -> bool {
+    const EDGE_MARGIN_PX: i32 = 4;
+    if !has_baseline || sw <= EDGE_MARGIN_PX * 2 || sh <= EDGE_MARGIN_PX * 2 {
+        return true;
+    }
+    x <= EDGE_MARGIN_PX
+        || x >= sw - 1 - EDGE_MARGIN_PX
+        || y <= EDGE_MARGIN_PX
+        || y >= sh - 1 - EDGE_MARGIN_PX
 }
 
 #[cfg(windows)]
@@ -99,7 +112,7 @@ pub struct HookControl {
     pub(super) keyboard_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) tap_port: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(super) pressed_modifiers: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u16>>>,
-    pub(super) tx: std::sync::mpsc::Sender<RawInput>,
+    pub(super) tx: InputHookSender,
 }
 
 #[cfg(target_os = "macos")]
@@ -175,7 +188,7 @@ impl HookControl {
 /// armed later through the returned control handle, once the seat moves
 /// remote.
 #[cfg(windows)]
-pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookControl, CoreError> {
+pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -208,7 +221,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     // LL hooks deliver every event on `"tetherly-input-hooks"`, so thread-local
     // channel state is both lock-free and cleaned up on exit.
     std::thread_local! {
-        static HOOK_TX: std::cell::RefCell<Option<std::sync::mpsc::Sender<RawInput>>> =
+        static HOOK_TX: std::cell::RefCell<Option<InputHookSender>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -268,18 +281,14 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 // Never re-capture this node's own injected input.
                 if mi.flags & LLMHF_INJECTED == 0 {
                     let ev = wparam as u32;
-                    if MOUSE_RELAY.load(Ordering::SeqCst) && is_mouse_motion_event(ev) {
+                    if MOUSE_RELAY.load(Ordering::Acquire) && is_mouse_motion_event(ev) {
                         if ev == WM_MOUSEMOVE {
                             let mut cur = POINT { x: 0, y: 0 };
                             GetCursorPos(&mut cur);
                             let dx = mi.pt.x - cur.x;
                             let dy = mi.pt.y - cur.y;
-                            let bogus = hook_delta_is_bogus(
-                                dx,
-                                dy,
-                                SCREEN_W.load(Ordering::Relaxed),
-                                SCREEN_H.load(Ordering::Relaxed),
-                            );
+                            let (sw, sh) = cached_screen_size();
+                            let bogus = hook_delta_is_bogus(dx, dy, sw, sh);
                             if (dx != 0 || dy != 0) && !bogus {
                                 push(RawInput::Move {
                                     x: mi.pt.x,
@@ -354,15 +363,21 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                             if hook_move_state::take_warp_echo_reset_baseline(mi.pt.x, mi.pt.y) {
                                 return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
                             }
-                            let mut cur = POINT { x: 0, y: 0 };
-                            let cur = (GetCursorPos(&mut cur) != 0).then_some((cur.x, cur.y));
-                            let (mut dx, mut dy) = hook_move_state::advance(mi.pt.x, mi.pt.y, cur);
-                            if hook_delta_is_bogus(
-                                dx,
-                                dy,
-                                SCREEN_W.load(Ordering::Relaxed),
-                                SCREEN_H.load(Ordering::Relaxed),
+                            let (sw, sh) = cached_screen_size();
+                            let cur = if win_local_move_needs_cursor_pos(
+                                mi.pt.x,
+                                mi.pt.y,
+                                sw,
+                                sh,
+                                hook_move_state::has_baseline(),
                             ) {
+                                let mut pt = POINT { x: 0, y: 0 };
+                                (GetCursorPos(&mut pt) != 0).then_some((pt.x, pt.y))
+                            } else {
+                                None
+                            };
+                            let (mut dx, mut dy) = hook_move_state::advance(mi.pt.x, mi.pt.y, cur);
+                            if hook_delta_is_bogus(dx, dy, sw, sh) {
                                 dx = 0;
                                 dy = 0;
                             }
@@ -443,7 +458,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 if ki.flags & LLKHF_INJECTED == 0 {
                     let ev = wparam as u32;
                     let vk = ki.vkCode as u16;
-                    let armed = MOUSE_RELAY.load(Ordering::SeqCst);
+                    let armed = MOUSE_RELAY.load(Ordering::Acquire);
                     if matches!(ev, WM_KEYDOWN | WM_SYSKEYDOWN) {
                         let already_down = (vk as usize) < 256
                             && SWALLOWED_KEYS[vk as usize].load(Ordering::SeqCst);
@@ -479,6 +494,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                             if is_combo || is_triple_tap {
                                 ESC_TAP_COUNT.store(0, Ordering::SeqCst);
                                 MOUSE_RELAY.store(false, Ordering::SeqCst);
+                                hook_move_state::clear_baseline();
                                 system_cursor::restore_async();
                                 flush_swallowed_keys();
                                 push(RawInput::EmergencyEscape);
@@ -522,10 +538,9 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
             HOOK_TX.with(|cell| {
                 *cell.borrow_mut() = Some(tx);
             });
-            // §231: the LL hook callbacks are on the system's input path;
-            // starving them under CPU load stutters every pointer motion.
-            if !set_current_thread_user_interactive() {
-                tracing::debug!("input hook thread: priority lift declined");
+            // Real-time priority + lock-free hook ring prevent high-CPU pointer stutter.
+            if !promote_current_thread_realtime_input() {
+                tracing::debug!("input hook thread: realtime/priority lift declined");
             }
             let mouse_proc_fn: HOOKPROC = Some(mouse_proc);
             let keyboard_proc_fn: HOOKPROC = Some(keyboard_proc);
@@ -562,9 +577,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                 }
                 match msg.message {
                     WM_HOOK_KB_ON => {
-                        let (sw, sh) = screen_size();
-                        SCREEN_W.store(sw, Ordering::Relaxed);
-                        SCREEN_H.store(sh, Ordering::Relaxed);
+                        refresh_win_hook_screen_size();
                         // Remote seat: arm the keyboard hook AND switch the
                         // mouse hook into relay mode (swallow physical mouse
                         // & keyboard events; Deskflow kHOOK_RELAY_EVENTS).
@@ -582,6 +595,7 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
                         // Local seat: pass everything through again, and flush
                         // key-ups for any keys still held on the remote seat.
                         MOUSE_RELAY.store(false, Ordering::SeqCst);
+                        hook_move_state::clear_baseline();
                         flush_swallowed_keys();
                         if !keyboard.is_null() {
                             UnhookWindowsHookEx(keyboard);

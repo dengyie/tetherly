@@ -4832,4 +4832,61 @@ mod multi_peer_coexistence_tests {
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn coalesce_outbound_move_collapses_consecutive_moves_and_preserves_button_order() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mv1 = tetherly_core::InputEvent::move_to(1, 100, 100)
+            .to_frame()
+            .unwrap();
+        let mv2 = tetherly_core::InputEvent::move_to(2, 250, 300)
+            .to_frame()
+            .unwrap();
+        let mv3 = tetherly_core::InputEvent::move_to(3, 500, 600)
+            .to_frame()
+            .unwrap();
+        let btn_down = tetherly_core::InputEvent::button(4, tetherly_core::BTN_LEFT, true)
+            .to_frame()
+            .unwrap();
+        let mv4 = tetherly_core::InputEvent::move_to(5, 700, 800)
+            .to_frame()
+            .unwrap();
+
+        tx.try_send(mv2).unwrap();
+        tx.try_send(mv3).unwrap();
+        tx.try_send(btn_down).unwrap();
+        tx.try_send(mv4).unwrap();
+
+        let (selected, pending) = Node::coalesce_outbound_move(mv1, &mut rx);
+        let decoded = tetherly_core::InputEvent::from_frame(&selected).unwrap();
+        assert_eq!(decoded.seq, 3);
+        assert_eq!(
+            decoded.kind,
+            tetherly_core::InputKind::Move { x: 500, y: 600 }
+        );
+
+        let pending_frame = pending.expect("pending non-move button must follow move");
+        let decoded_btn = tetherly_core::InputEvent::from_frame(&pending_frame).unwrap();
+        assert_eq!(decoded_btn.seq, 4);
+        assert_eq!(
+            decoded_btn.kind,
+            tetherly_core::InputKind::Button {
+                mask: tetherly_core::BTN_LEFT,
+                down: true
+            }
+        );
+
+        // Next recv in rx preserves post-button Move(5) untouched.
+        let (tail_selected, tail_pending) = Node::coalesce_outbound_move(pending_frame, &mut rx);
+        assert_eq!(
+            tetherly_core::InputEvent::from_frame(&tail_selected)
+                .unwrap()
+                .seq,
+            4
+        );
+        assert!(tail_pending.is_none());
+
+        let rem = rx.try_recv().expect("tail move 5 must still sit in rx");
+        assert_eq!(tetherly_core::InputEvent::from_frame(&rem).unwrap().seq, 5);
+    }
 }

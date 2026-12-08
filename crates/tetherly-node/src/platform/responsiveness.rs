@@ -314,6 +314,194 @@ pub fn set_current_thread_user_interactive() -> bool {
     false
 }
 
+/// Convert `ms` milliseconds to Mach absolute time units given `mach_timebase_info` `(numer, denom)`.
+pub fn mach_ms_to_abs(ms: u64, numer: u32, denom: u32) -> Option<u32> {
+    if ms == 0 || numer == 0 || denom == 0 {
+        return None;
+    }
+    let ns = (ms as u128).checked_mul(1_000_000)?;
+    let abs = ns.checked_mul(denom as u128)? / (numer as u128);
+    u32::try_from(abs).ok().filter(|&v| v > 0)
+}
+
+/// Lift ONLY the lock-free OS input hook callback thread above heavy CPU loads.
+///
+/// On Windows, `THREAD_PRIORITY_HIGHEST` (base 12) can still be preempted under
+/// full-core CPU saturation or foreground boosts; `THREAD_PRIORITY_TIME_CRITICAL`
+/// (15) preempts normal and above-normal workloads without elevating the whole
+/// process to `REALTIME_PRIORITY_CLASS`.
+///
+/// On macOS, `pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE)` is capped
+/// at ~37T on LaunchAgent/Accessory processes while WindowServer/compositors run
+/// much higher. Promoting the tap thread via Mach `THREAD_TIME_CONSTRAINT_POLICY`
+/// lifts it to real-time (`97R`) so `CGEventTap` callbacks are never timed out
+/// under CPU saturation. Safe ONLY on bounded, lock-free, allocation-free threads.
+#[cfg(windows)]
+pub fn promote_current_thread_realtime_input() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0 {
+        return true;
+    }
+    set_current_thread_user_interactive()
+}
+
+#[cfg(target_os = "macos")]
+pub fn promote_current_thread_realtime_input() -> bool {
+    let qos_ok = set_current_thread_user_interactive();
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    #[repr(C)]
+    struct ThreadTimeConstraintPolicy {
+        period: u32,
+        computation: u32,
+        constraint: u32,
+        preemptible: i32,
+    }
+    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+    const THREAD_TIME_CONSTRAINT_POLICY_COUNT: u32 = 4;
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+        fn mach_thread_self() -> u32;
+        static mach_task_self_: u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn thread_policy_set(
+            thread: u32,
+            flavor: u32,
+            policy_info: *const ThreadTimeConstraintPolicy,
+            count: u32,
+        ) -> i32;
+    }
+    let mut tb = MachTimebaseInfo { numer: 0, denom: 0 };
+    let mut mach_ok = false;
+    unsafe {
+        if mach_timebase_info(&mut tb) == 0 {
+            if let (Some(computation), Some(constraint)) = (
+                mach_ms_to_abs(1, tb.numer, tb.denom),
+                mach_ms_to_abs(4, tb.numer, tb.denom),
+            ) {
+                let thread = mach_thread_self();
+                let policy = ThreadTimeConstraintPolicy {
+                    period: 0,
+                    computation,
+                    constraint,
+                    preemptible: 1,
+                };
+                mach_ok = thread_policy_set(
+                    thread,
+                    THREAD_TIME_CONSTRAINT_POLICY,
+                    &policy,
+                    THREAD_TIME_CONSTRAINT_POLICY_COUNT,
+                ) == 0;
+                let _ = mach_port_deallocate(mach_task_self_, thread);
+            }
+        }
+    }
+    mach_ok || qos_ok
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(super) fn is_current_thread_realtime_macos() -> bool {
+    #[repr(C)]
+    struct ThreadTimeConstraintPolicy {
+        period: u32,
+        computation: u32,
+        constraint: u32,
+        preemptible: i32,
+    }
+    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+    unsafe extern "C" {
+        fn mach_thread_self() -> u32;
+        static mach_task_self_: u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn thread_policy_get(
+            thread: u32,
+            flavor: u32,
+            policy_info: *mut ThreadTimeConstraintPolicy,
+            count: *mut u32,
+            get_default: *mut i32,
+        ) -> i32;
+    }
+    let mut policy = ThreadTimeConstraintPolicy {
+        period: 0,
+        computation: 0,
+        constraint: 0,
+        preemptible: 0,
+    };
+    let mut count = 4u32;
+    let mut get_default = 0i32;
+    unsafe {
+        let thread = mach_thread_self();
+        let rc = thread_policy_get(
+            thread,
+            THREAD_TIME_CONSTRAINT_POLICY,
+            &mut policy,
+            &mut count,
+            &mut get_default,
+        );
+        let _ = mach_port_deallocate(mach_task_self_, thread);
+        rc == 0
+            && get_default == 0
+            && policy.computation > 0
+            && policy.constraint >= policy.computation
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn promote_current_thread_realtime_input() -> bool {
+    false
+}
+
+/// Opt the daemon out of macOS App Nap / timer coalescing for process lifetime.
+#[cfg(target_os = "macos")]
+pub fn disable_process_app_nap() -> bool {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{msg_send, sel};
+    use objc2_foundation::NSString;
+    use std::sync::OnceLock;
+
+    // NSActivityUserInitiatedAllowingIdleSystemSleep (0x00EF_FFFF) | NSActivityLatencyCritical (0xFF00_0000_00)
+    const APP_NAP_OPT_OUT: u64 = 0x0000_00FF_00EF_FFFF;
+    static ACTIVITY_OK: OnceLock<bool> = OnceLock::new();
+    *ACTIVITY_OK.get_or_init(|| unsafe {
+        let Some(cls) = AnyClass::get(c"NSProcessInfo") else {
+            return false;
+        };
+        let info: Option<Retained<AnyObject>> = msg_send![cls, processInfo];
+        let Some(info) = info else {
+            return false;
+        };
+        let has_sel: bool =
+            msg_send![&*info, respondsToSelector: sel!(beginActivityWithOptions:reason:)];
+        if !has_sel {
+            return false;
+        }
+        let reason = NSString::from_str("Low-latency global mouse/keyboard sharing");
+        let token: Option<Retained<AnyObject>> = msg_send![
+            &*info,
+            beginActivityWithOptions: APP_NAP_OPT_OUT,
+            reason: &*reason
+        ];
+        match token {
+            Some(tok) => {
+                std::mem::forget(tok);
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn disable_process_app_nap() -> bool {
+    false
+}
+
 /// §218: tokio `on_thread_start` hook — per-WORKER-THREAD lift to
 /// `userInitiated` QoS. Deliberately NOT `raise_daemon_responsiveness`:
 /// on macOS that function is a per-thread QoS call, but on Windows it is a

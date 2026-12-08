@@ -203,7 +203,7 @@ pub fn open_accessibility_settings() -> Result<(), CoreError> {
 
 #[cfg(target_os = "macos")]
 pub(super) struct MacTapContext {
-    tx: std::sync::mpsc::Sender<RawInput>,
+    tx: InputHookSender,
     keyboard_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pressed_modifiers: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u16>>>,
     tap_port: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -217,6 +217,7 @@ pub(super) struct MacTapContext {
 /// layout is undocumented but stable across recent macOS releases).
 #[cfg(target_os = "macos")]
 pub(super) mod dock_swipe {
+    use crate::platform::InputHookSender;
     use objc2_core_foundation::CFMachPort;
     use objc2_core_graphics::{CGEvent, CGEventField};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -251,7 +252,7 @@ pub(super) mod dock_swipe {
 
     pub struct DockSwipeContext {
         pub armed: Arc<AtomicBool>,
-        pub tx: std::sync::mpsc::Sender<crate::platform::RawInput>,
+        pub tx: InputHookSender,
         pub state: Mutex<DockSwipeState>,
         pub tap_port: AtomicUsize,
     }
@@ -316,17 +317,20 @@ pub(super) mod dock_swipe {
             return event.as_ptr();
         }
 
-        // Horizontal dock swipes (Spaces switching) forward as the remote
-        // app switch; vertical (Mission Control / App Exposé) forward as the
-        // remote Task View toggle. Pinch passes through untouched.
         let motion = CGEvent::integer_value_field(Some(cg_event), CGEventField(F_SWIPE_MOTION));
         if motion != K_MOTION_HORIZONTAL && motion != K_MOTION_VERTICAL {
             return event.as_ptr();
         }
 
+        // When local, pass native macOS Spaces/Mission Control swipes straight
+        // through without taking the mutex or emitting per-event logs.
+        let armed = ctx.armed.load(Ordering::Acquire);
+        if !armed {
+            return event.as_ptr();
+        }
+
         let phase = CGEvent::integer_value_field(Some(cg_event), CGEventField(F_GESTURE_PHASE));
         let progress = CGEvent::double_value_field(Some(cg_event), CGEventField(F_SWIPE_PROGRESS));
-        let armed = ctx.armed.load(Ordering::SeqCst);
 
         let mut state = match ctx.state.lock() {
             Ok(s) => s,
@@ -435,7 +439,7 @@ pub(super) mod dock_swipe {
 #[cfg(target_os = "macos")]
 pub fn start_dock_swipe_tap(
     armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    tx: std::sync::mpsc::Sender<RawInput>,
+    tx: InputHookSender,
 ) -> Result<(), CoreError> {
     use objc2_core_foundation::{kCFRunLoopCommonModes, CFMachPort, CFRunLoop};
     use objc2_core_graphics::{
@@ -459,6 +463,7 @@ pub fn start_dock_swipe_tap(
     let builder = std::thread::Builder::new().name("dock-swipe-tap".into());
     builder
         .spawn(move || unsafe {
+            let _ = promote_current_thread_realtime_input();
             let ctx = Box::new(dock_swipe::DockSwipeContext {
                 armed,
                 tx,
@@ -531,7 +536,7 @@ pub fn start_dock_swipe_tap(
 }
 
 #[cfg(target_os = "macos")]
-pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookControl, CoreError> {
+pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> {
     use objc2_core_foundation::{kCFRunLoopCommonModes, CFMachPort, CFRunLoop};
     use objc2_core_graphics::{
         CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
@@ -1019,13 +1024,13 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     if let Err(e) = std::thread::Builder::new()
         .name("tetherly-input-tap".into())
         .spawn(move || {
-            // §218: the tap callback runs synchronously on WindowServer's
-            // HID delivery; under high CPU it must out-priority the
-            // daemon's own screen-encoder/pump load or mouse roams queue
-            // behind them. Applied before the runloop starts.
-            let qos_lifted = set_current_thread_user_interactive();
+            // §218 + real-time lift: Mach time-constraint policy puts the tap
+            // callback at priority 97R so high CPU cannot starve HID delivery.
+            let qos_lifted = promote_current_thread_realtime_input();
             if !qos_lifted {
-                tracing::debug!("input tap thread: QoS lift declined; running at inherited class");
+                tracing::debug!(
+                    "input tap thread: realtime/QoS lift declined; running at inherited class"
+                );
             }
             let _ = screen_size();
             let ctx = Box::new(MacTapContext {
@@ -1194,7 +1199,7 @@ static SWALLOWED_MAC_KEYS: [std::sync::atomic::AtomicBool; 256] =
     [const { std::sync::atomic::AtomicBool::new(false) }; 256];
 
 #[cfg(target_os = "macos")]
-pub(super) fn drain_swallowed_mac_keys(tx: &std::sync::mpsc::Sender<RawInput>) {
+pub(super) fn drain_swallowed_mac_keys(tx: &InputHookSender) {
     use std::sync::atomic::Ordering;
     for (vk, slot) in SWALLOWED_MAC_KEYS.iter().enumerate() {
         if slot.swap(false, Ordering::SeqCst) {
@@ -1219,7 +1224,7 @@ pub(super) fn mac_other_mouse_button_mask(button_number: i64) -> Option<u8> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn start_input_hooks(_tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookControl, CoreError> {
+pub fn start_input_hooks(_tx: InputHookSender) -> Result<HookControl, CoreError> {
     Err(CoreError::Json(
         "input hooks are currently supported on Windows and macOS".into(),
     ))

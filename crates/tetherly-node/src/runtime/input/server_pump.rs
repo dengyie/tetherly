@@ -169,6 +169,27 @@ impl Node {
         Err(CoreError::Json("input channel closed".into()))
     }
 
+    pub(super) fn coalesce_outbound_move(
+        first: InnerFrame,
+        rx: &mut mpsc::Receiver<InnerFrame>,
+    ) -> (InnerFrame, Option<InnerFrame>) {
+        let is_move = |f: &InnerFrame| {
+            f.ty == tetherly_core::TYPE_INPUT_MOVE_FINE || f.ty == tetherly_core::TYPE_INPUT_MOVE
+        };
+        if !is_move(&first) {
+            return (first, None);
+        }
+        let mut latest = first;
+        while let Ok(next) = rx.try_recv() {
+            if is_move(&next) {
+                latest = next;
+            } else {
+                return (latest, Some(next));
+            }
+        }
+        (latest, None)
+    }
+
     pub(crate) fn attach_input_server(&self, mut sess: ActiveSession) {
         let peer_id = sess.peer_id.clone();
         let (tx, mut rx) = mpsc::channel::<InnerFrame>(SESSION_QUEUE_DEPTH);
@@ -291,97 +312,111 @@ impl Node {
         let mut fine_ok = node.peer_supports_fine_input(&peer_id);
         let mut fine_probe_at = std::time::Instant::now();
         tokio::spawn(async move {
+            let mut pending_outbound: Option<InnerFrame> = None;
             loop {
-                tokio::select! {
-                    _ = stop.changed() => {
-                        if *stop.borrow() {
-                            break;
-                        }
+                let first_outbound = if let Some(pending) = pending_outbound.take() {
+                    if *stop.borrow() {
+                        break;
                     }
-                    outbound = rx.recv() => {
-                        match outbound {
-                            Some(mut frame) => {
-                                if frame.ty == tetherly_core::TYPE_INPUT_MOVE_FINE && !fine_ok {
-                                    if fine_probe_at.elapsed() >= std::time::Duration::from_secs(1) {
-                                        fine_probe_at = std::time::Instant::now();
-                                        fine_ok = node.peer_supports_fine_input(&peer_id);
-                                    }
-                                    if !fine_ok {
-                                        frame = tetherly_core::legacy_compat_frame(frame);
-                                    }
-                                }
-                                let f_len = (frame.payload.len() + 12) as u64;
-                                if sess.send_bounded(frame).await.is_err() {
-                                    tracing::warn!("input server: peer send failed; closing");
+                    Some(pending)
+                } else {
+                    tokio::select! {
+                        _ = stop.changed() => {
+                            if *stop.borrow() {
+                                break;
+                            }
+                            None
+                        }
+                        outbound = rx.recv() => {
+                            match outbound {
+                                Some(first) => Some(first),
+                                None => {
                                     node.trace_input(
                                         "pump_exit",
-                                        format!("controller pump send failed peer={peer_id}"),
+                                        format!("controller pump outbound slot dropped peer={peer_id}"),
                                     );
                                     break;
                                 }
-                                node.shared.telemetry.record_input_tx(f_len);
-                            }
-                            None => {
-                                node.trace_input(
-                                    "pump_exit",
-                                    format!("controller pump outbound slot dropped peer={peer_id}"),
-                                );
-                                break;
                             }
                         }
-                    }
-                    inbound = sess.recv_inner() => {
-                        match inbound {
-                            Ok(frame) => {
-                                let f_len = (frame.payload.len() + 12) as u64;
-                                node.shared.telemetry.record_input_rx(f_len);
-                                if let Ok(ev) = InputEvent::from_frame(&frame) {
-                                    if matches!(ev.kind, tetherly_core::InputKind::Leave) {
-                                        node.drag_handoff_on_return();
-                                        node.shared.input_engine.lock().expect("engine").on_remote_leave();
-                                        *node.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
-                                        node.release_input_tunnel_local("target returned to its local seat");
-                                        node.disarm_input_capture();
-                                        let (cx, cy) = node.shared.input_engine.lock().expect("engine").local_pos();
-                                        crate::platform::warp_mouse_position(cx, cy);
-                                        node.emit(UiEvent::input_seat_changed(
-                                            "local",
-                                            true,
-                                            Some(sess.peer_id.to_string()),
-                                        ));
+                        inbound = sess.recv_inner() => {
+                            match inbound {
+                                Ok(frame) => {
+                                    let f_len = (frame.payload.len() + 12) as u64;
+                                    node.shared.telemetry.record_input_rx(f_len);
+                                    if let Ok(ev) = InputEvent::from_frame(&frame) {
+                                        if matches!(ev.kind, tetherly_core::InputKind::Leave) {
+                                            node.drag_handoff_on_return();
+                                            node.shared.input_engine.lock().expect("engine").on_remote_leave();
+                                            *node.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+                                            node.release_input_tunnel_local("target returned to its local seat");
+                                            node.disarm_input_capture();
+                                            let (cx, cy) = node.shared.input_engine.lock().expect("engine").local_pos();
+                                            crate::platform::warp_mouse_position(cx, cy);
+                                            node.emit(UiEvent::input_seat_changed(
+                                                "local",
+                                                true,
+                                                Some(sess.peer_id.to_string()),
+                                            ));
+                                        }
                                     }
                                 }
-                            }
-                            Err(e) => {
-                                let err_s = e.to_string();
-                                if err_s.contains("stream closed during header")
-                                    || err_s.contains("Connection reset")
-                                    || err_s.contains("Broken pipe")
-                                {
-                                    tracing::info!("input server: peer session closed cleanly ({err_s})");
-                                } else {
-                                    tracing::warn!(%e, "input server: session recv ended; closing");
+                                Err(e) => {
+                                    let err_s = e.to_string();
+                                    if err_s.contains("stream closed during header")
+                                        || err_s.contains("Connection reset")
+                                        || err_s.contains("Broken pipe")
+                                    {
+                                        tracing::info!("input server: peer session closed cleanly ({err_s})");
+                                    } else {
+                                        tracing::warn!(%e, "input server: session recv ended; closing");
+                                    }
+                                    node.trace_input(
+                                        "pump_exit",
+                                        format!("controller pump recv error peer={peer_id}: {err_s}"),
+                                    );
+                                    break;
                                 }
-                                node.trace_input(
-                                    "pump_exit",
-                                    format!("controller pump recv error peer={peer_id}: {err_s}"),
-                                );
-                                break;
                             }
+                            None
                         }
                     }
-                }
-            }
-            {
-                let mut out = node.shared.input_out.lock().expect("input_out");
-                if let Some((gen, _)) = out.as_ref() {
-                    if *gen == channel_gen {
-                        *out = None;
-                        *node.shared.input_out_ip.lock().expect("input_out_ip") = None;
-                        *node.shared.input_out_peer.lock().expect("input_out_peer") = None;
+                };
+                if let Some(first) = first_outbound {
+                    let (mut frame, next_pending) = Self::coalesce_outbound_move(first, &mut rx);
+                    pending_outbound = next_pending;
+                    if frame.ty == tetherly_core::TYPE_INPUT_MOVE_FINE && !fine_ok {
+                        if fine_probe_at.elapsed() >= std::time::Duration::from_secs(1) {
+                            fine_probe_at = std::time::Instant::now();
+                            fine_ok = node.peer_supports_fine_input(&peer_id);
+                        }
+                        if !fine_ok {
+                            frame = tetherly_core::legacy_compat_frame(frame);
+                        }
                     }
+                    let f_len = (frame.payload.len() + 12) as u64;
+                    if sess.send_bounded(frame).await.is_err() {
+                        tracing::warn!("input server: peer send failed; closing");
+                        node.trace_input(
+                            "pump_exit",
+                            format!("controller pump send failed peer={peer_id}"),
+                        );
+                        break;
+                    }
+                    node.shared.telemetry.record_input_tx(f_len);
                 }
             }
+            let was_current_channel = {
+                let mut out = node.shared.input_out.lock().expect("input_out");
+                if out.as_ref().is_some_and(|(gen, _)| *gen == channel_gen) {
+                    *out = None;
+                    *node.shared.input_out_ip.lock().expect("input_out_ip") = None;
+                    *node.shared.input_out_peer.lock().expect("input_out_peer") = None;
+                    true
+                } else {
+                    false
+                }
+            };
 
             // Supersession guard: this teardown must only run while this
             // task's session is still the current one (same peer, same
@@ -407,8 +442,13 @@ impl Node {
                     (role, guard.as_ref().map(|s| s.pre_arm_epoch))
                 };
                 let peer_now = node.shared.input_peer.lock().expect("input_peer").clone();
+                let epoch_matches = match (grant_epoch, epoch_now) {
+                    (Some(g), Some(e)) => g == e,
+                    (None, Some(_)) | (Some(_), None) => was_current_channel,
+                    (None, None) => true,
+                };
                 role_now == InputTunnelRole::Controller
-                    && epoch_now == grant_epoch
+                    && epoch_matches
                     && peer_now.as_ref().map(|d| d.to_string()).as_deref() == Some(peer_id.as_str())
             };
             if !still_current {
