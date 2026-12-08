@@ -1081,14 +1081,18 @@ mod secure_input_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn promote_current_thread_realtime_input_succeeds_on_fresh_thread() {
-        let (promoted, qos) = std::thread::spawn(|| {
+        let (promoted, is_rt, qos) = std::thread::spawn(|| {
             let promoted = super::promote_current_thread_realtime_input();
+            let is_rt = super::is_current_thread_realtime_macos();
             let qos = unsafe { super::qos_sys::qos_class_self() };
-            (promoted, qos)
+            (promoted, is_rt, qos)
         })
         .join()
         .expect("worker thread joined");
         assert!(promoted, "realtime promotion should succeed on macOS");
-        assert!(qos >= super::qos_sys::QOS_CLASS_USER_INTERACTIVE);
+        assert!(
+            is_rt || qos >= super::qos_sys::QOS_CLASS_USER_INTERACTIVE,
+            "expected Mach time-constraint realtime (is_rt={is_rt}) or USER_INTERACTIVE QoS (qos={qos:#x})"
+        );
     }
 }

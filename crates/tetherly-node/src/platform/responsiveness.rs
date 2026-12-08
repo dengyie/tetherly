@@ -404,6 +404,53 @@ pub fn promote_current_thread_realtime_input() -> bool {
     mach_ok || qos_ok
 }
 
+#[cfg(all(target_os = "macos", test))]
+pub(super) fn is_current_thread_realtime_macos() -> bool {
+    #[repr(C)]
+    struct ThreadTimeConstraintPolicy {
+        period: u32,
+        computation: u32,
+        constraint: u32,
+        preemptible: i32,
+    }
+    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+    unsafe extern "C" {
+        fn mach_thread_self() -> u32;
+        static mach_task_self_: u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn thread_policy_get(
+            thread: u32,
+            flavor: u32,
+            policy_info: *mut ThreadTimeConstraintPolicy,
+            count: *mut u32,
+            get_default: *mut i32,
+        ) -> i32;
+    }
+    let mut policy = ThreadTimeConstraintPolicy {
+        period: 0,
+        computation: 0,
+        constraint: 0,
+        preemptible: 0,
+    };
+    let mut count = 4u32;
+    let mut get_default = 1i32;
+    unsafe {
+        let thread = mach_thread_self();
+        let rc = thread_policy_get(
+            thread,
+            THREAD_TIME_CONSTRAINT_POLICY,
+            &mut policy,
+            &mut count,
+            &mut get_default,
+        );
+        let _ = mach_port_deallocate(mach_task_self_, thread);
+        rc == 0
+            && get_default == 0
+            && policy.computation > 0
+            && policy.constraint >= policy.computation
+    }
+}
+
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn promote_current_thread_realtime_input() -> bool {
     false

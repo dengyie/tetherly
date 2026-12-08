@@ -406,16 +406,17 @@ impl Node {
                     node.shared.telemetry.record_input_tx(f_len);
                 }
             }
-            {
+            let was_current_channel = {
                 let mut out = node.shared.input_out.lock().expect("input_out");
-                if let Some((gen, _)) = out.as_ref() {
-                    if *gen == channel_gen {
-                        *out = None;
-                        *node.shared.input_out_ip.lock().expect("input_out_ip") = None;
-                        *node.shared.input_out_peer.lock().expect("input_out_peer") = None;
-                    }
+                if out.as_ref().is_some_and(|(gen, _)| *gen == channel_gen) {
+                    *out = None;
+                    *node.shared.input_out_ip.lock().expect("input_out_ip") = None;
+                    *node.shared.input_out_peer.lock().expect("input_out_peer") = None;
+                    true
+                } else {
+                    false
                 }
-            }
+            };
 
             // Supersession guard: this teardown must only run while this
             // task's session is still the current one (same peer, same
@@ -441,8 +442,13 @@ impl Node {
                     (role, guard.as_ref().map(|s| s.pre_arm_epoch))
                 };
                 let peer_now = node.shared.input_peer.lock().expect("input_peer").clone();
+                let epoch_matches = match (grant_epoch, epoch_now) {
+                    (Some(g), Some(e)) => g == e,
+                    (None, Some(_)) | (Some(_), None) => was_current_channel,
+                    (None, None) => true,
+                };
                 role_now == InputTunnelRole::Controller
-                    && epoch_now == grant_epoch
+                    && epoch_matches
                     && peer_now.as_ref().map(|d| d.to_string()).as_deref() == Some(peer_id.as_str())
             };
             if !still_current {
