@@ -4,7 +4,7 @@
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
   import type { PairingState } from "../lib/stores/pairing";
-  import type { Inbox, PinGrant, Transfers } from "../lib/api/gen/api";
+  import type { Inbox, LinkPath, PinGrant, Transfers } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qr";
   import type { LinkState } from "../lib/transport/transport";
@@ -86,6 +86,20 @@
   let pinInputEl: HTMLInputElement | undefined = $state();
   let totalWindowSecs = $state(180);
   let remainingSecs = $state(0);
+
+  const hasRelay = $derived(
+    online.some((d) => d.path === "relay") ||
+      Boolean(pinGrantMeta?.relay_addr) ||
+      Boolean(system.system?.features?.includes("relay")),
+  );
+  const PATH_LABEL: Record<LinkPath, string> = {
+    lan: "局域网",
+    overlay: "Overlay",
+    relay: "中继",
+  };
+  const pathLabel = (p: LinkPath | null | undefined) => (p ? (PATH_LABEL[p] ?? p) : "");
+  const pathBadgeClass = (p: LinkPath | null | undefined) =>
+    p === "relay" ? "badge-accent" : p === "overlay" ? "badge-ok" : "";
 
   const pinActive = $derived(pairing.pairing?.pin_active === true);
   $effect(() => {
@@ -369,6 +383,17 @@
         <div class="row compact"><div class="main name">版本</div><span class="val">{system.system.version} <span class="dim">· api {system.system.api}</span></span></div>
         <div class="row compact"><div class="main name">平台</div><span class="val">{system.system.platform}</span></div>
         <div class="row compact"><div class="main name">对端</div><span class="val">{system.system.peers.live} 在线 · {system.system.peers.trusted} 已信任</span></div>
+        {#if hasRelay}
+          <div class="row compact" data-testid="overview-relay-status">
+            <div class="main name">跨网中继</div>
+            <span class="val flex items-center gap-1.5">
+              <span class="badge badge-accent">含跨网中继</span>
+              {#if pinGrantMeta?.relay_addr}
+                <span class="mono text-[11px] dim">{pinGrantMeta.relay_addr}</span>
+              {/if}
+            </span>
+          </div>
+        {/if}
         <div class="row compact">
           <div class="main name">传输与收件</div>
           <span class="val mono text-[11.5px]">活跃 {transfers?.active_count ?? 0} · 收件 {inbox?.count ?? 0} ({bytes(inbox?.total_bytes ?? 0)})</span>
@@ -454,6 +479,12 @@
                     {/each}
                   </div>
                 {/if}
+                {#if pinGrantMeta.relay_addr}
+                  <div class="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[var(--muted)]" data-testid="pair-qr-relay">
+                    <span class="badge badge-accent"><Icon name="globe" size={11} />二维码含盲中继兜底</span>
+                    <span class="badge mono">{pinGrantMeta.relay_addr}</span>
+                  </div>
+                {/if}
                 <button type="button" class="btn btn-sm" onclick={() => void copyPairUri()}>
                   <Icon name="qr-code" size={13} />复制配对链接
                 </button>
@@ -495,8 +526,11 @@
             {#if d.caps.includes("draghop")}
               <span class="badge badge-accent text-[10px]">多跳中继</span>
             {/if}
+            {#if d.path === "relay"}
+              <span class="badge {pathBadgeClass(d.path)} text-[10px]">{pathLabel(d.path)}</span>
+            {/if}
           </div>
-          <div class="sub">{d.platform ?? "?"}{d.path ? ` · ${d.path}` : ""}{d.addr ? ` · ${d.addr}` : ""}</div>
+          <div class="sub">{d.platform ?? "?"}{d.path ? ` · ${pathLabel(d.path)}` : ""}{d.addr ? ` · ${d.addr}` : ""}</div>
         </div>
         <div class="acts">
           <span class="val mono mr-1">{d.rtt_ms ?? "—"} ms</span>

@@ -1,6 +1,6 @@
 # ADR-140: 移动端双向实时投屏与跨平台远程控制架构设计规范（Android & iOS）
 
-状态: 已定稿（PR #1 同步落地协议增量、桌面 Reverse-Role Attach 与 Android 双向客户端核心；Wave 2+ 落地桌面悬浮窗、硬编、自建中继与 iOS）  
+状态: 已定稿（已在 PR #27 落地 Wave 1–2 双向核心与悬浮小窗，以及 Wave 3 Android Pro 引导、Wave 4 `tetherly-relay` 盲中继、Wave 5 iOS SwiftUI/C-FFI 双轨与 GPL 隔离 AirPlay 2 侧车）  
 基准版本: v0.6.2 (`32b0df8`)  
 创建日期: 2026-12-08  
 关联 ADR: [ADR-138 远程桌面控制](138-remote-desktop-control.md) · [ADR-139 控制客户端架构](139-control-client-architecture.md) · [ADR-006 EasyTier](006-easytier.md)
@@ -204,6 +204,6 @@ flowchart LR
 |---|---|---|
 | **M0 + M1 + M2（PR #1 Wave 1）** | ① **ADR-140 架构定稿**；② **`tetherly-core` 协议扩展**（`TYPE_INPUT_TOUCH 0x040A`、`TYPE_INPUT_DEVICE_ACTION 0x040B`、`RemoteSessionDirection`、反向角色 capability）；③ **`tetherly-node` Reverse-Role Attach & Android keymap 修复 + `phase5` 集成测试**；④ **`crates/tetherly-android` 全重构**（多主机 `hosts.json`、扫码解析、`tokio::select!` 事件驱动、`rd_viewer`、`mirror_host`、完整 JNI）；⑤ **Android Compose 完整客户端**（多设备管理、`NsdManager` 发现、`MediaProjection` + `MediaCodec Surface` 投屏、`AccessibilityService` 反向控制、`MediaCodec` 低延迟硬解 `SurfaceView` 远控 Win/Mac、加速触控板/直触/中文 IME/热键条）。 | **✅ 已交付** |
 | **M2.5（PR #1 Wave 2）** | ① **`tetherly-api` + `tetherly-node` 桌面端桥接扩展**（`RemoteInputItem::{Touch, DeviceAction}`、`RemoteSessionStatus::{direction, allow_control, peer_platform}`、`PinGrant.pair_uri/addrs/port`、SSE `remote_mirror_requested`、`phase5 m7_5` HTTP E2E）；② **`tetherly-shell` (`mirrorwin.rs`)** 独立无边框置顶/比例锁定悬浮小窗生命周期；③ **桌面 SPA (`client/`)**：零依赖 ISO/IEC 18004 二维码扫码配对（概览页）、**scrcpy 风格独立可调纵横比悬浮手机小窗 `PhoneMirror.svelte`**（右键返回/中键主页/`Ctrl+滚轮`双指捏合/物理导航栏/窗口拖放直传文件与 APK）、`RemoteDesktop.svelte` `touch-none` & 移动端快捷操作条。 | **✅ 已交付** |
-| **M3（Wave 3）** | ① **桌面端原生硬件 H.264 编码**（Windows Media Foundation / macOS VideoToolbox）；② **Android Pro 模式**（Shizuku / 无线 ADB 一键免弹窗、熄屏投屏、`--new-display` 独立虚拟屏）；③ **双向音频路由**（手机内录到 PC + PC 音频回传手机，复用 `AudioRoutingFrame`）。 | 待排期 |
-| **M4（Wave 4）** | ① **自建盲中继 `tetherly-relay`**（解决 Clash 与 EasyTier VPN 互斥 + 外部公网一键穿透）；② **QUIC Datagram 视频通道**（激活 `tetherly-core` FEC/NACK/TWCC）。 | 待排期 |
-| **M5（Wave 5）** | ① **iOS SwiftUI 原生客户端**（UniFFI + `AVSampleBufferDisplayLayer` 远控 Win/Mac + ReplayKit 50MB 优化 / iOS 27 `SCStream` 投屏）；② **桌面端 GPL 隔离外部 AirPlay 2 侧车（`uxplay-mini`）** + 可选 ESP32-S3 HID 反控扩展。 | 待排期 |
+| **M3（Wave 3）** | ① **Android Pro 增强引导（`AndroidProHelper`）**：`PROJECT_MEDIA` `AppOpsManager` 授权检测、Shizuku 状态检测与一键复制 ADB `appops` 命令；② **后续演进**：桌面端原生硬件 H.264 编码（WMF / VideoToolbox）、Android Shell 侧车熄屏/`--new-display`、双向音频路由。 | **✅ PR #27 已落地（Android Pro 引导）**；硬编/熄屏/双音频待后续 |
+| **M4（Wave 4）** | ① **自建 E2E 盲中继 `tetherly-relay`**（`TRLY1` 协议、独立二进制、`PathKind::Relay`、桌面 `spawn_relay`、Android 直连→中继自动降级与 QR 内嵌中继）；② **后续演进**：QUIC Datagram 视频通道。 | **✅ PR #27 已落地（`tetherly-relay` 全链路）**；QUIC 待后续 |
+| **M5（Wave 5）** | ① **Track 1：iOS SwiftUI 原生客户端 + Rust C-FFI `staticlib`**（`tetherly_mobile.h` 40 个 `extern "C"` 符号、`AVSampleBufferDisplayLayer` 硬解远控 Win/Mac、ReplayKit 50MB App Group UDS 广播扩展与 `build-ios-xcframework.sh`）；② **Track 2：桌面端 GPL 隔离 AirPlay 2 侧车**（`uxplay-mini`/`uxplay` 外置进程管理 + RFC 6184 H.264 RTP 解包 + SPA 启停与只读镜像状态）；③ **后续演进**：macOS Xcode 真机打包签名与可选 ESP32-S3 HID 硬件反控扩展。 | **✅ PR #27 已落地（iOS SwiftUI/C-FFI & AirPlay 2 侧车）**；Xcode 构建与硬件 HID 待后续 |

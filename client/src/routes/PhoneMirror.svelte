@@ -90,6 +90,8 @@
   let lastKnownWinH = typeof window !== "undefined" ? window.innerHeight : 824;
 
   const active = $derived(Boolean(status?.active));
+  const readOnly = $derived(status?.allow_control === false);
+  const canControl = $derived(active && !readOnly);
   const activePeerId = $derived((status?.active && status.peer_id) || targetPeerId);
   const displayPeerName = $derived.by(() => {
     const dev = activePeerId ? devicesById.get(activePeerId) : undefined;
@@ -107,8 +109,8 @@
 
   const inputQueue = new RemoteInputQueue({
     send: (events) => api.sendRemoteInput({ events }),
-    isActive: () => active,
-    canSendMove: () => !touchMode,
+    isActive: () => canControl,
+    canSendMove: () => canControl && !touchMode,
   });
 
   function currentChromeHeight(): number {
@@ -125,11 +127,12 @@
   }
 
   function sendImmediate(events: RemoteInputItem[]) {
+    if (!canControl) return;
     inputQueue.enqueue(events);
   }
 
   function focusStageInput() {
-    if (!active) return;
+    if (!canControl) return;
     const target = imeInputEl ?? canvasEl;
     if (!target) return;
     try {
@@ -140,7 +143,7 @@
   }
 
   function sendDeviceAction(action: number) {
-    if (!active) return;
+    if (!canControl) return;
     sendImmediate([{ kind: "device_action", action }]);
     focusStageInput();
   }
@@ -219,11 +222,16 @@
 
   function attachSession(nextStatus: RemoteSessionStatus) {
     status = nextStatus;
+    if (nextStatus.allow_control === false) {
+      clearInputQueueState();
+    }
     if (nextStatus.active) {
       streamError = nextStatus.stream_error?.trim() || null;
       sessionGen += 1;
       void api.screenKeyframe().catch(() => {});
-      queueMicrotask(() => focusStageInput());
+      if (nextStatus.allow_control !== false) {
+        queueMicrotask(() => focusStageInput());
+      }
     } else if (nextStatus.stream_error?.trim()) {
       streamError = nextStatus.stream_error.trim();
     }
@@ -291,7 +299,7 @@
   }
 
   function onPointerMove(e: PointerEvent) {
-    if (!active || !canvasEl) return;
+    if (!canControl || !canvasEl) return;
     const rect = canvasContentRect();
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
     if (!pt) return;
@@ -305,7 +313,7 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (!active || !canvasEl) return;
+    if (!canControl || !canvasEl) return;
     focusStageInput();
     if (scrcpyShortcuts && e.button === 2) {
       e.preventDefault();
@@ -346,7 +354,7 @@
   }
 
   function onPointerUp(e: PointerEvent) {
-    if (!active || !canvasEl) return;
+    if (!canControl || !canvasEl) return;
     if (scrcpyShortcuts && (e.button === 2 || e.button === 1)) {
       e.preventDefault();
       return;
@@ -394,7 +402,7 @@
     } catch {
       // ignore
     }
-    if (!active) return;
+    if (!canControl) return;
     if (touchMode && activeTouchPointerId === e.pointerId) {
       activeTouchPointerId = null;
       sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.CANCEL, x: 5000, y: 5000, pressure: 0 }]);
@@ -404,7 +412,7 @@
   }
 
   function onWheel(e: WheelEvent) {
-    if (!active) return;
+    if (!canControl) return;
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) {
       const rect = canvasContentRect();
@@ -421,7 +429,7 @@
   }
 
   function onKeyEvent(e: KeyboardEvent, down: boolean) {
-    if (!active) return;
+    if (!canControl) return;
     if (imeCommitSuppressUntil > 0) {
       if (performance.now() <= imeCommitSuppressUntil && IME_COMMIT_SUPPRESS_CODES.has(e.code)) {
         if (!down) imeCommitSuppressUntil = 0;
@@ -457,7 +465,7 @@
     imeCommitSuppressUntil = performance.now() + 80;
     const text = e.data || imeInputEl?.value || "";
     if (imeInputEl) imeInputEl.value = "";
-    if (text && active) {
+    if (text && canControl) {
       sendImmediate([{ kind: "text", text }]);
     }
     focusStageInput();
@@ -469,7 +477,7 @@
     isImeComposing = false;
     canvasFocused = false;
     wheelAcc.reset();
-    if (active) {
+    if (canControl) {
       sendImmediate([{ kind: "release_all" }]);
     }
   }
@@ -697,7 +705,9 @@
         player.dispose();
         clearInputQueueState();
         imageDataCache = null;
-        void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+        if (status?.allow_control !== false) {
+          void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+        }
       };
     }
 
@@ -728,7 +738,9 @@
       ctrl.abort();
       clearInputQueueState();
       imageDataCache = null;
-      void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+      if (status?.allow_control !== false) {
+        void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+      }
     };
   });
 
@@ -851,14 +863,14 @@
 
     const onVis = () => {
       pageHidden = document.hidden;
-      if (document.hidden && active) {
+      if (document.hidden && canControl) {
         sendImmediate([{ kind: "release_all" }]);
       }
     };
 
     const onBlur = () => {
       canvasFocused = false;
-      if (active) sendImmediate([{ kind: "release_all" }]);
+      if (canControl) sendImmediate([{ kind: "release_all" }]);
     };
 
     window.addEventListener("hashchange", onHashChange);
@@ -919,6 +931,11 @@
           {measuredFps} FPS · {decoderMode === "HW/WebCodecs" ? "H264" : "RGBA"}
         </span>
       {/if}
+      {#if readOnly}
+        <span class="badge badge-warn shrink-0" data-testid="mirror-readonly-badge">
+          <Icon name="eye" size={11} />仅观看（无反控）
+        </span>
+      {/if}
     </div>
 
     <div class="flex shrink-0 items-center gap-1">
@@ -935,10 +952,11 @@
 
       <button
         type="button"
-        class="icon {scrcpyShortcuts ? 'text-[var(--accent)]' : ''}"
-        title={scrcpyShortcuts ? "scrcpy 快捷键开启（右键返回 / 中键主页）" : "scrcpy 快捷键关闭"}
+        class="icon {scrcpyShortcuts && !readOnly ? 'text-[var(--accent)]' : ''}"
+        title={readOnly ? "仅观看模式：已禁用快捷键反控" : scrcpyShortcuts ? "scrcpy 快捷键开启（右键返回 / 中键主页）" : "scrcpy 快捷键关闭"}
         aria-label="切换 scrcpy 快捷键模式"
-        aria-pressed={scrcpyShortcuts}
+        aria-pressed={scrcpyShortcuts && !readOnly}
+        disabled={readOnly}
         onclick={() => (scrcpyShortcuts = !scrcpyShortcuts)}
       >
         <Icon name="zap" size={14} />
@@ -946,10 +964,11 @@
 
       <button
         type="button"
-        class="icon {touchMode ? 'text-[var(--accent)]' : ''}"
-        title={touchMode ? "当前：直触模式（点击切换为鼠标模式）" : "当前：鼠标模式（点击切换为直触模式）"}
+        class="icon {touchMode && !readOnly ? 'text-[var(--accent)]' : ''}"
+        title={readOnly ? "仅观看模式：已禁用触控与鼠标输入" : touchMode ? "当前：直触模式（点击切换为鼠标模式）" : "当前：鼠标模式（点击切换为直触模式）"}
         aria-label="切换触控/鼠标模式"
-        aria-pressed={touchMode}
+        aria-pressed={touchMode && !readOnly}
+        disabled={readOnly}
         onclick={() => (touchMode = !touchMode)}
       >
         <Icon name={touchMode ? "smartphone" : "mouse"} size={14} />
@@ -981,10 +1000,10 @@
   <div class="relative flex flex-1 min-h-0 items-center justify-center bg-black touch-none">
     <canvas
       bind:this={canvasEl}
-      tabindex="0"
+      tabindex={readOnly ? -1 : 0}
       data-remote-canvas="1"
       aria-label="{displayPeerName} 手机投屏画面"
-      class="block max-h-full max-w-full object-contain outline-none {canvasFocused ? 'ring-1 ring-[var(--accent)]' : ''}"
+      class="block max-h-full max-w-full object-contain outline-none {readOnly ? 'cursor-default' : ''} {canvasFocused && !readOnly ? 'ring-1 ring-[var(--accent)]' : ''}"
       style="width: 100%; height: 100%; object-fit: contain;"
       onpointermove={onPointerMove}
       onpointerdown={onPointerDown}
@@ -1022,6 +1041,16 @@
       onblur={onCanvasFocusOut}
     ></textarea>
 
+    {#if readOnly && active}
+      <div
+        data-testid="mirror-readonly-banner"
+        class="pointer-events-none absolute left-1/2 top-2 z-10 -translate-x-1/2 flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--line)] bg-black/75 px-3 py-1 text-[11px] text-white backdrop-blur-xs"
+      >
+        <Icon name="eye" size={12} />
+        <span>当前为只读镜像（如 iOS ReplayKit 广播），已禁用触控与按键反控</span>
+      </div>
+    {/if}
+
     {#if dragOver}
       <div
         data-testid="mirror-drop-overlay"
@@ -1056,35 +1085,36 @@
 
   <div
     bind:this={bottomBarEl}
-    class="flex h-10 shrink-0 items-center justify-around gap-0.5 border-t border-[var(--line)] bg-[var(--card-2)] px-1.5"
+    class="flex h-10 shrink-0 items-center justify-around gap-0.5 border-t border-[var(--line)] bg-[var(--card-2)] px-1.5 {readOnly ? 'opacity-50' : ''}"
     role="toolbar"
     aria-label="手机硬件与导航按键"
+    aria-disabled={readOnly}
   >
-    <button type="button" class="icon" title="返回" aria-label="返回" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.BACK)}>
+    <button type="button" class="icon" title="返回" aria-label="返回" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.BACK)}>
       <Icon name="chevron-left" size={15} />
     </button>
-    <button type="button" class="icon" title="主页" aria-label="主页" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.HOME)}>
+    <button type="button" class="icon" title="主页" aria-label="主页" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.HOME)}>
       <Icon name="home" size={14} />
     </button>
-    <button type="button" class="icon" title="多任务 / 最近应用" aria-label="最近应用" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.RECENTS)}>
+    <button type="button" class="icon" title="多任务 / 最近应用" aria-label="最近应用" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.RECENTS)}>
       <Icon name="layers" size={14} />
     </button>
-    <button type="button" class="icon" title="旋转屏幕" aria-label="旋转屏幕" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.ROTATE)}>
+    <button type="button" class="icon" title="旋转屏幕" aria-label="旋转屏幕" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.ROTATE)}>
       <Icon name="rotate-cw" size={14} />
     </button>
-    <button type="button" class="icon" title="音量减" aria-label="音量减" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.VOLUME_DOWN)}>
+    <button type="button" class="icon" title="音量减" aria-label="音量减" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.VOLUME_DOWN)}>
       <Icon name="volume-down" size={14} />
     </button>
-    <button type="button" class="icon" title="音量加" aria-label="音量加" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.VOLUME_UP)}>
+    <button type="button" class="icon" title="音量加" aria-label="音量加" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.VOLUME_UP)}>
       <Icon name="volume-up" size={14} />
     </button>
-    <button type="button" class="icon" title="展开通知栏" aria-label="展开通知栏" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.NOTIFICATIONS)}>
+    <button type="button" class="icon" title="展开通知栏" aria-label="展开通知栏" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.NOTIFICATIONS)}>
       <Icon name="bell" size={14} />
     </button>
-    <button type="button" class="icon" title="电源 / 息屏" aria-label="电源 / 息屏" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.POWER)}>
+    <button type="button" class="icon" title="电源 / 息屏" aria-label="电源 / 息屏" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.POWER)}>
       <Icon name="power" size={14} />
     </button>
-    <button type="button" class="icon" title="锁屏" aria-label="锁屏" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.LOCK_SCREEN)}>
+    <button type="button" class="icon" title="锁屏" aria-label="锁屏" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.LOCK_SCREEN)}>
       <Icon name="lock" size={14} />
     </button>
   </div>

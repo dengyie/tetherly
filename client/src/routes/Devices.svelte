@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { untrack } from "svelte";
-  import type { Device, PeerProfilePatch } from "../lib/api/gen/api";
+  import { onMount, untrack } from "svelte";
+  import type { AirPlayStatus, Device, LinkPath, PeerProfilePatch } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { deviceDisplayName, effectiveAlias, validateDisplayName } from "../lib/stores/devices";
   import { supportsPhoneMirror } from "../lib/remote/phoneMirror";
@@ -40,6 +40,58 @@
   let dialPin = $state("");
   let dialPinEl: HTMLInputElement | undefined = $state();
   let dialBusy = $state(false);
+
+  let airplay = $state<AirPlayStatus | null>(null);
+  let airplayBusy = $state(false);
+  let airplayNameDraft = $state("");
+  let airplayNameSynced = $state(false);
+
+  async function loadAirplay(syncName = false) {
+    try {
+      const st = await api.airplayStatus();
+      airplay = st;
+      if ((!airplayNameSynced || syncName) && typeof st.service_name === "string") {
+        airplayNameDraft = st.service_name;
+        airplayNameSynced = true;
+      }
+    } catch {
+      // Keep non-blocking when sidecar endpoint is unavailable.
+    }
+  }
+
+  onMount(() => {
+    void loadAirplay(true);
+  });
+
+  async function handleStartAirplay() {
+    if (airplayBusy) return;
+    airplayBusy = true;
+    try {
+      const name = airplayNameDraft.trim();
+      await withToast(async () => {
+        const st = await api.startAirplay(name ? { service_name: name } : {});
+        airplay = st;
+        if (typeof st.service_name === "string" && st.service_name) {
+          airplayNameDraft = st.service_name;
+          airplayNameSynced = true;
+        }
+      }, "AirPlay 2 接收器已启动");
+    } finally {
+      airplayBusy = false;
+    }
+  }
+
+  async function handleStopAirplay() {
+    if (airplayBusy) return;
+    airplayBusy = true;
+    try {
+      await withToast(async () => {
+        airplay = await api.stopAirplay();
+      }, "AirPlay 2 接收器已停止");
+    } finally {
+      airplayBusy = false;
+    }
+  }
 
   const visibleTrusted = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -248,6 +300,14 @@
     handoff: "接力",
   };
   const capLabel = (c: string) => CAP_LABEL[c.toLowerCase()] ?? c;
+  const PATH_LABEL: Record<LinkPath, string> = {
+    lan: "局域网",
+    overlay: "Overlay",
+    relay: "中继",
+  };
+  const pathLabel = (p: LinkPath | null | undefined) => (p ? (PATH_LABEL[p] ?? p) : "");
+  const pathBadgeClass = (p: LinkPath | null | undefined) =>
+    p === "relay" ? "badge-accent" : p === "overlay" ? "badge-ok" : "";
   const platformIcon = (p: string | null) =>
     p === "macos" ? "apple" : p === "windows" ? "windows" : p === "android" || p === "ios" ? "smartphone" : "desktop";
 </script>
@@ -290,6 +350,92 @@
       </button>
     </div>
   </form>
+</div>
+
+<div class="list-title">
+  AirPlay 2 接收器（iOS 镜像）
+  <span class="acts">
+    <button type="button" class="btn btn-sm" disabled={airplayBusy} onclick={() => void loadAirplay(false)}>
+      <Icon name="refresh" size={12} />刷新状态
+    </button>
+  </span>
+</div>
+<div class="list" data-testid="airplay-receiver-card">
+  {#if !airplay}
+    <div class="empty">正在检测 AirPlay 接收器状态…</div>
+  {:else}
+    {@const binaryFound = Boolean(airplay.available)}
+    {@const isRunning = Boolean(airplay.running)}
+    {@const resolution = airplay.width > 0 && airplay.height > 0 ? `${airplay.width}×${airplay.height}` : "—"}
+    <div class="row flex-wrap gap-2">
+      <span class="ic lg"><Icon name="apple" size={16} /></span>
+      <div class="main min-w-[200px]">
+        <div class="name flex flex-wrap items-center gap-2">
+          <span>uxplay 镜像接收器</span>
+          <span class="badge {binaryFound ? 'badge-ok' : 'badge-warn'}">
+            {binaryFound ? "已检测到 uxplay" : "未检测到 uxplay"}
+          </span>
+          <span class="badge {isRunning ? 'badge-ok' : ''}">
+            {isRunning ? "运行中" : "未启动"}
+          </span>
+        </div>
+        <div class="sub flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5">
+          <span>广播名：<span class="mono">{airplay.service_name || "Tetherly AirPlay"}</span></span>
+          <span>端口：<span class="mono">{airplay.rtp_port ?? "—"}</span></span>
+          <span>分辨率：<span class="mono">{resolution}</span></span>
+          <span>接收帧：<span class="mono">{airplay.frames_rx ?? 0}</span></span>
+        </div>
+        {#if airplay.binary_path}
+          <div class="sub mono text-[11px] truncate">{airplay.binary_path}</div>
+        {/if}
+      </div>
+      <div class="acts flex-wrap">
+        {#if !isRunning}
+          <input
+            aria-label="AirPlay 广播名称"
+            class="input w-40"
+            bind:value={airplayNameDraft}
+            disabled={airplayBusy || !binaryFound}
+            placeholder="Tetherly AirPlay"
+          />
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={airplayBusy || !binaryFound}
+            onclick={() => void handleStartAirplay()}
+          >
+            <Icon name="play" size={12} />启动 AirPlay
+          </button>
+        {:else}
+          <button type="button" class="btn btn-sm btn-danger" disabled={airplayBusy} onclick={() => void handleStopAirplay()}>
+            <Icon name="square" size={12} />停止 AirPlay
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    {#if !binaryFound}
+      <div class="row">
+        <span class="ic text-[var(--warn)]"><Icon name="info" size={15} /></span>
+        <div class="main">
+          <div class="name">安装提示</div>
+          <div class="sub">
+            未找到 <span class="mono">uxplay-mini</span> / <span class="mono">uxplay</span> 可执行文件。安装并加入系统 <span class="mono">PATH</span> 后，iPhone/iPad 可通过控制中心「屏幕镜像」免装 App 投屏至本机；不会影响其他设备功能。
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    {#if airplay.last_error}
+      <div class="row" role="alert">
+        <span class="ic text-[var(--err)]"><Icon name="alert-triangle" size={15} /></span>
+        <div class="main">
+          <div class="name text-[var(--err)]">AirPlay 异常</div>
+          <div class="sub break-all text-[var(--err)]">{airplay.last_error}</div>
+        </div>
+      </div>
+    {/if}
+  {/if}
 </div>
 
 {#if untrusted.length > 0}
@@ -346,7 +492,7 @@
           </div>
           <div class="sub flex flex-wrap items-center gap-1.5">
             <span>{d.platform ?? "?"}</span>
-            {#if d.online && d.path}<span>· {d.path}</span>{/if}
+            {#if d.online && d.path}<span class="badge {pathBadgeClass(d.path)}">{pathLabel(d.path)}</span>{/if}
             {#if d.group}<span class="badge">{d.group}</span>{/if}
             {#each d.caps as c (c)}<span class="badge {c === 'draghop' ? 'badge-accent' : ''}">{capLabel(c)}</span>{/each}
           </div>
@@ -403,7 +549,7 @@
       <div class="list">
         <div class="row compact"><div class="main name">平台 / 类型</div><span class="val">{selectedDevice.platform} · {selectedDevice.device_type}</span></div>
         <div class="row compact"><div class="main name">地址</div><span class="val mono">{selectedDevice.addr ?? "—"}</span></div>
-        <div class="row compact"><div class="main name">传输路径</div><span class="val">{selectedDevice.path ?? "—"}</span></div>
+        <div class="row compact"><div class="main name">传输路径</div><span class="val">{selectedDevice.path ? pathLabel(selectedDevice.path) : "—"}</span></div>
         <div class="row compact"><div class="main name">往返延迟</div><span class="val mono">{selectedDevice.rtt_ms != null ? `${selectedDevice.rtt_ms} ms` : "—"}</span></div>
       </div>
 
