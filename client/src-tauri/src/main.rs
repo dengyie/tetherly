@@ -10,6 +10,7 @@
 
 pub mod dragbadge;
 pub mod events;
+pub mod mirrorwin;
 pub mod proxy;
 pub mod shelllog;
 pub mod token;
@@ -914,7 +915,11 @@ fn run() {
             set_fullscreen,
             stage_send_files,
             get_shell_prefs,
-            set_shell_prefs
+            set_shell_prefs,
+            mirrorwin::open_phone_mirror,
+            mirrorwin::resize_phone_mirror,
+            mirrorwin::set_phone_mirror_always_on_top,
+            mirrorwin::close_phone_mirror
         ])
         .setup(|app| {
             let start_minimized =

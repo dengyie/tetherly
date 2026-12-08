@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Floating phone mirror window (`phone-mirror`): scrcpy-style frameless
+//! always-on-top secondary WebView window management and geometry helpers.
+
+use std::fmt::Write as _;
+
+use tauri::{Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+
+pub const MIRROR_LABEL: &str = "phone-mirror";
+const DEFAULT_CHROME_HEIGHT_PX: f64 = 84.0;
+const MIRROR_PEER_CHANNEL: &str = "tetherly://mirror-peer";
+
+static OPEN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Clone, serde::Serialize)]
+struct MirrorPeerPayload {
+    peer_id: String,
+    peer_name: Option<String>,
+    auto_attach: bool,
+}
+
+/// Compute the initial logical `(width, height)` for the floating phone mirror
+/// window given source video dimensions and top/bottom chrome height.
+pub fn compute_mirror_window_size(src_w: u32, src_h: u32, chrome_h: f64) -> (f64, f64) {
+    let chrome = if chrome_h.is_finite() {
+        chrome_h.max(0.0)
+    } else {
+        0.0
+    };
+    if src_w == 0 || src_h == 0 {
+        return (360.0, 740.0 + chrome);
+    }
+
+    let wf = f64::from(src_w);
+    let hf = f64::from(src_h);
+    if src_h >= src_w {
+        let raw_w = 720.0 * (wf / hf);
+        let w = raw_w.clamp(260.0, 520.0);
+        let content_h = (w * (hf / wf)).clamp(320.0, 820.0);
+        (w.round(), (content_h + chrome).round())
+    } else {
+        let init_w = 780.0_f64.clamp(420.0, 960.0);
+        let content_h = (init_w * (hf / wf)).clamp(240.0, 620.0);
+        let w = (content_h * (wf / hf)).clamp(420.0, 960.0);
+        (w.round(), (content_h + chrome).round())
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Build the SPA hash route for opening the phone mirror window directly on
+/// a target peer.
+pub fn build_mirror_hash(peer_id: &str, peer_name: Option<&str>, auto_attach: bool) -> String {
+    let attach = if auto_attach { "1" } else { "0" };
+    format!(
+        "#phone-mirror&peer={}&name={}&attach={attach}",
+        percent_encode(peer_id),
+        percent_encode(peer_name.unwrap_or_default()),
+    )
+}
+
+fn resize_keeping_center<R: Runtime>(
+    w: &tauri::WebviewWindow<R>,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let scale = w.scale_factor().unwrap_or(1.0).max(0.5);
+    if let (Ok(pos), Ok(size)) = (w.outer_position(), w.inner_size()) {
+        let old_x = f64::from(pos.x) / scale;
+        let old_y = f64::from(pos.y) / scale;
+        let old_w = f64::from(size.width) / scale;
+        let old_h = f64::from(size.height) / scale;
+        let center_x = old_x + old_w * 0.5;
+        let center_y = old_y + old_h * 0.5;
+        let new_x = (center_x - width * 0.5).round();
+        let new_y = (center_y - height * 0.5).max(0.0).round();
+        let _ = w.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
+            new_x, new_y,
+        )));
+    }
+    w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, height)))
+        .map_err(|e| e.to_string())
+}
+
+fn build_mirror_window(
+    app: &tauri::AppHandle,
+    hash: String,
+    title: &str,
+    win_w: f64,
+    win_h: f64,
+) -> Result<(), String> {
+    let mut builder = WebviewWindowBuilder::new(app, MIRROR_LABEL, WebviewUrl::App(hash.into()))
+        .title(title)
+        .inner_size(win_w, win_h)
+        .min_inner_size(240.0, 320.0)
+        .max_inner_size(1600.0, 1200.0)
+        .resizable(true)
+        .always_on_top(true)
+        .decorations(false)
+        .visible(true);
+
+    #[cfg(windows)]
+    {
+        builder = builder
+            .additional_browser_args(crate::traywin::WINDOWS_WEBVIEW_ARGS)
+            .background_color(crate::traywin::initial_window_bg());
+    }
+
+    let w = builder.build().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    crate::traywin::install_webview2_recovery(app, &w);
+    let _ = w.set_focus();
+    Ok(())
+}
+
+/// Open (or focus and switch peer on) the floating scrcpy-style phone mirror
+/// window.
+#[tauri::command]
+pub async fn open_phone_mirror(
+    app: tauri::AppHandle,
+    peer_id: String,
+    peer_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    auto_attach: Option<bool>,
+) -> Result<(), String> {
+    let peer_id = peer_id.trim().to_string();
+    if peer_id.is_empty() {
+        return Err("peer_id is required".to_string());
+    }
+
+    let clean_name = peer_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let attach = auto_attach.unwrap_or(false);
+    let src_w = width.unwrap_or(0);
+    let src_h = height.unwrap_or(0);
+    let (win_w, win_h) = compute_mirror_window_size(src_w, src_h, DEFAULT_CHROME_HEIGHT_PX);
+    let title = match clean_name.as_deref() {
+        Some(n) => format!("{n} · Tetherly"),
+        None => "Phone Mirror · Tetherly".to_string(),
+    };
+
+    let _guard = OPEN_LOCK.lock().await;
+    if let Some(existing) = app.get_webview_window(MIRROR_LABEL) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_title(&title);
+        if src_w > 0 && src_h > 0 {
+            let _ = resize_keeping_center(&existing, win_w, win_h);
+        }
+        let _ = existing.set_focus();
+        let _ = app.emit_to(
+            MIRROR_LABEL,
+            MIRROR_PEER_CHANNEL,
+            MirrorPeerPayload {
+                peer_id,
+                peer_name: clean_name,
+                auto_attach: attach,
+            },
+        );
+        return Ok(());
+    }
+
+    let hash = build_mirror_hash(&peer_id, clean_name.as_deref(), attach);
+    let app_handle = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tauri::async_runtime::spawn(async move {
+        let res = build_mirror_window(&app_handle, hash, &title, win_w, win_h);
+        let _ = tx.send(res);
+    });
+    rx.await.map_err(|e| e.to_string())?
+}
+
+/// Resize the floating phone mirror window while keeping its logical center
+/// anchored.
+#[tauri::command]
+pub fn resize_phone_mirror(app: tauri::AppHandle, width: f64, height: f64) -> Result<(), String> {
+    if !width.is_finite() || !height.is_finite() {
+        return Err("width and height must be finite numbers".to_string());
+    }
+    let w_clamped = width.clamp(240.0, 1600.0);
+    let h_clamped = height.clamp(280.0, 1200.0);
+    let Some(win) = app.get_webview_window(MIRROR_LABEL) else {
+        return Ok(());
+    };
+    resize_keeping_center(&win, w_clamped, h_clamped)
+}
+
+/// Toggle whether the floating phone mirror window stays above other windows.
+#[tauri::command]
+pub fn set_phone_mirror_always_on_top(
+    app: tauri::AppHandle,
+    always_on_top: bool,
+) -> Result<(), String> {
+    let Some(win) = app.get_webview_window(MIRROR_LABEL) else {
+        return Ok(());
+    };
+    win.set_always_on_top(always_on_top)
+        .map_err(|e| e.to_string())
+}
+
+/// Close the floating phone mirror window if it is open.
+#[tauri::command]
+pub fn close_phone_mirror(app: tauri::AppHandle) -> Result<(), String> {
+    let Some(win) = app.get_webview_window(MIRROR_LABEL) else {
+        return Ok(());
+    };
+    win.close().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_size_handles_zero_and_default() {
+        assert_eq!(compute_mirror_window_size(0, 0, 84.0), (360.0, 824.0));
+        assert_eq!(compute_mirror_window_size(0, 1920, 84.0), (360.0, 824.0));
+        assert_eq!(compute_mirror_window_size(1080, 0, -20.0), (360.0, 740.0));
+    }
+
+    #[test]
+    fn compute_size_handles_portrait_and_landscape() {
+        // 1080x2400 -> 720 * 1080 / 2400 = 324; content_h = 720; +84 = 804
+        assert_eq!(compute_mirror_window_size(1080, 2400, 84.0), (324.0, 804.0));
+        // 2400x1080 -> w = 780; content_h = 780 * 1080 / 2400 = 351; +84 = 435
+        assert_eq!(compute_mirror_window_size(2400, 1080, 84.0), (780.0, 435.0));
+    }
+
+    #[test]
+    fn compute_size_clamps_extreme_aspects() {
+        // Ultra-tall portrait clamps width to 260 and content height to 820
+        assert_eq!(compute_mirror_window_size(100, 2000, 84.0), (260.0, 904.0));
+        // Ultra-wide landscape clamps content height to 240 and width to 960
+        assert_eq!(compute_mirror_window_size(4000, 400, 84.0), (960.0, 324.0));
+        // Square (treated as portrait branch since src_h >= src_w) clamps w to 520
+        assert_eq!(compute_mirror_window_size(1000, 1000, 84.0), (520.0, 604.0));
+    }
+
+    #[test]
+    fn build_mirror_hash_encodes_utf8_and_attach_flag() {
+        assert_eq!(
+            build_mirror_hash("peer-1_a.b~", Some("小明 Phone & Pro"), true),
+            "#phone-mirror&peer=peer-1_a.b~&name=%E5%B0%8F%E6%98%8E%20Phone%20%26%20Pro&attach=1"
+        );
+        assert_eq!(
+            build_mirror_hash("id/1", None, false),
+            "#phone-mirror&peer=id%2F1&name=&attach=0"
+        );
+    }
+}
