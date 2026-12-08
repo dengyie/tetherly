@@ -36,6 +36,25 @@ impl Node {
         stream: TcpStream,
         addr: SocketAddr,
     ) -> Result<(), tetherly_net::NetError> {
+        self.accept_one_inner(stream, addr, None, true).await
+    }
+
+    pub(super) async fn accept_one_relayed(
+        &self,
+        stream: TcpStream,
+        addr: SocketAddr,
+    ) -> Result<(), tetherly_net::NetError> {
+        self.accept_one_inner(stream, addr, Some(tetherly_core::PathKind::Relay), false)
+            .await
+    }
+
+    async fn accept_one_inner(
+        &self,
+        stream: TcpStream,
+        addr: SocketAddr,
+        path_override: Option<tetherly_core::PathKind>,
+        update_route: bool,
+    ) -> Result<(), tetherly_net::NetError> {
         let cfg = self.session_config();
         let sess = match accept_session(stream, addr, &cfg).await {
             Ok(s) => s,
@@ -52,8 +71,9 @@ impl Node {
         let peer_id_str = sess.peer_id.to_string();
         self.persist_trust();
         if self
-            .attach_with_direction(sess, super::SessionDirection::Inbound)
+            .attach_with_direction_and_path(sess, super::SessionDirection::Inbound, path_override)
             .await
+            && update_route
         {
             let existing = super::route_addr(
                 &crate::store::load_routes(&self.shared.cfg.data_dir),

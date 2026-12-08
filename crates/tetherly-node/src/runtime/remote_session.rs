@@ -1395,10 +1395,23 @@ impl Node {
         });
         let allow_control = active_meta.map(|(_, ac)| ac);
         let rep = self.remote_session_report();
-        let peer_platform = rep
-            .peer_id
-            .as_deref()
-            .and_then(|pid| self.peer_platform_by_str(pid));
+        let is_airplay = rep.peer_id.as_deref() == Some("airplay");
+        let airplay_st = is_airplay.then(|| self.airplay_status_v1());
+        let (frame_w, frame_h) = if let Some(ref st) = airplay_st {
+            (
+                (st.width > 0).then_some(st.width as u32).or(frame_w),
+                (st.height > 0).then_some(st.height as u32).or(frame_h),
+            )
+        } else {
+            (frame_w, frame_h)
+        };
+        let peer_platform = if is_airplay {
+            Some("ios".to_string())
+        } else {
+            rep.peer_id
+                .as_deref()
+                .and_then(|pid| self.peer_platform_by_str(pid))
+        };
         let peer_rtt_ms = rep.peer_id.as_deref().and_then(|pid| {
             let id = DeviceId::parse(pid).ok()?;
             self.live_peers()
@@ -1619,6 +1632,151 @@ impl Node {
                 }
             }
         });
+    }
+
+    /// Snapshot external GPL-isolated AirPlay 2 receiver sidecar status.
+    pub fn airplay_status_v1(&self) -> tetherly_api::AirPlayStatus {
+        let override_bin = self
+            .shared
+            .airplay_binary_override
+            .lock()
+            .expect("airplay_bin")
+            .clone();
+        let st = self
+            .shared
+            .airplay
+            .status(self.data_dir(), override_bin.as_deref());
+        tetherly_api::AirPlayStatus {
+            available: st.available,
+            binary_path: st.binary_path,
+            running: st.running,
+            service_name: st.service_name,
+            rtp_port: st.rtp_port,
+            frames_rx: st.frames_rx,
+            width: st.width,
+            height: st.height,
+            last_error: st.last_error,
+        }
+    }
+
+    /// Start external AirPlay 2 sidecar (`uxplay-mini` / `uxplay`) streaming into
+    /// Tetherly's H.264 viewer slot and opening a read-only floating phone mirror window.
+    pub async fn airplay_start_v1(
+        &self,
+        service_name: Option<String>,
+        binary_path: Option<String>,
+    ) -> Result<tetherly_api::AirPlayStatus, CoreError> {
+        {
+            let cleaned = binary_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            *self
+                .shared
+                .airplay_binary_override
+                .lock()
+                .expect("airplay_bin") = cleaned;
+        }
+        let node = self.clone_handle();
+        let advertised_name = service_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Tetherly AirPlay")
+            .to_string();
+        let announced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st = self
+            .shared
+            .airplay
+            .start_with_callback(
+                self.data_dir(),
+                service_name,
+                binary_path,
+                Arc::new(move |au| {
+                    node.push_external_h264_frame(
+                        au.seq, au.width, au.height, au.is_idr, au.ts_us, au.annex_b,
+                    );
+                    let w = (au.width as u32).max(1);
+                    let h = (au.height as u32).max(1);
+                    let now_ms = node.shared.clock.unix_ms();
+                    let mut guard = node.shared.remote_session.lock().expect("remote_session");
+                    let should_activate = match guard.as_ref() {
+                        None => true,
+                        Some(cur) if cur.state.peer_id == "airplay" => false,
+                        Some(_) => false,
+                    };
+                    if should_activate {
+                        let mut sm = RemoteSessionStateMachine::new();
+                        let _ = sm.request_received();
+                        let _ = sm.accepted();
+                        *guard = Some(RemoteSessionState {
+                            state: crate::runtime::input::ActiveRemoteSessionState {
+                                session_id: "rs_airplay".to_string(),
+                                peer_id: "airplay".to_string(),
+                                role: CoreRole::SessionController,
+                                direction: RemoteSessionDirection::PushMirror,
+                                allow_control: false,
+                                screen_width: w,
+                                screen_height: h,
+                                started_at_ms: now_ms,
+                                last_activity_ms: now_ms,
+                            },
+                            machine: sm,
+                            embedded: true,
+                        });
+                    } else if let Some(cur) = guard.as_mut() {
+                        if cur.state.peer_id == "airplay" {
+                            cur.state.screen_width = w;
+                            cur.state.screen_height = h;
+                            cur.state.last_activity_ms = now_ms;
+                        }
+                    }
+                    drop(guard);
+                    if !announced.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        node.emit(UiEvent::RemoteMirrorRequested {
+                            session_id: "rs_airplay".to_string(),
+                            peer_id: "airplay".to_string(),
+                            peer_name: advertised_name.clone(),
+                            peer_platform: "ios".to_string(),
+                            allow_control: false,
+                            screen_width: w,
+                            screen_height: h,
+                            timestamp_ms: now_ms,
+                        });
+                    }
+                }),
+            )
+            .await?;
+        Ok(tetherly_api::AirPlayStatus {
+            available: st.available,
+            binary_path: st.binary_path,
+            running: st.running,
+            service_name: st.service_name,
+            rtp_port: st.rtp_port,
+            frames_rx: st.frames_rx,
+            width: st.width,
+            height: st.height,
+            last_error: st.last_error,
+        })
+    }
+
+    /// Stop the external AirPlay 2 sidecar and clear any synthetic `"airplay"` session.
+    pub async fn airplay_stop_v1(&self) -> tetherly_api::AirPlayStatus {
+        self.shared.airplay.stop();
+        let should_clear = {
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
+            if guard.as_ref().is_some_and(|s| s.state.peer_id == "airplay") {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_clear {
+            self.reset_embedded_session_flags();
+        }
+        self.airplay_status_v1()
     }
 }
 

@@ -89,6 +89,7 @@ fn cfg(dir: PathBuf, ancs: Option<Arc<MemoryAncsTransport>>) -> NodeConfig {
         screen_display_id: 0,
         screen_sink: None,
         input_sink: None,
+        relay: tetherly_node::store::RelayConfig::default(),
     }
 }
 

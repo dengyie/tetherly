@@ -3,6 +3,7 @@
 
 // Win32 insert in platform.rs is the only unsafe. Core/net stay safe.
 
+pub mod airplay;
 pub mod ancs;
 pub mod apitoken;
 pub mod apiv1;

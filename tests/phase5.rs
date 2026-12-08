@@ -92,6 +92,7 @@ fn cfg(
         screen_display_id: 0,
         screen_sink: None,
         input_sink: None,
+        relay: tetherly_node::store::RelayConfig::default(),
     }
 }
 
@@ -4131,4 +4132,248 @@ async fn m7_5_v1_http_mobile_touch_device_action_and_pin_pair_uri() {
 
     desktop.remote_session_stop("m7_5 done").await.unwrap();
     desktop.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m8_1_relay_full_duplex_mobile_mirror_and_remote_control() {
+    // 1. Spin up a local blind TCP relay server.
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap().to_string();
+    let (relay_stop_tx, relay_stop_rx) = tokio::sync::watch::channel(false);
+    let relay_task = tokio::spawn(async move {
+        let cfg = tetherly_net::relay::RelayServerConfig {
+            token: Some("m8-secret".into()),
+            ..Default::default()
+        };
+        let _ = tetherly_net::relay::run_relay_server(relay_listener, cfg, relay_stop_rx).await;
+    });
+
+    // 2. Start desktop Node configured with the relay (never dialed directly by mobile).
+    let (da, _ga) = temp_dir("m8-1-desktop");
+    let mut desktop_cfg = cfg(da, "desktop-relay", None);
+    desktop_cfg.relay = tetherly_node::store::RelayConfig {
+        enabled: true,
+        addr: Some(relay_addr.clone()),
+        token: Some("m8-secret".into()),
+    };
+    let desktop = Node::start(desktop_cfg).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+    let desktop_id = desktop.identity().device_id().to_string();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !desktop.relay_status_v1().connected && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(desktop.relay_status_v1().connected);
+
+    // 3. Pair mobile phone strictly via TRLY1 relay Control channel.
+    let pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+    desktop.set_pin(pin);
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x81; 32], [0x82; 32]);
+    let trust = Arc::new(std::sync::Mutex::new(
+        tetherly_core::MemoryTrustStore::default(),
+    ));
+    let (ctrl_stream, ctrl_peer_addr) = tetherly_net::relay::relay_dial(
+        &relay_addr,
+        &desktop_id,
+        tetherly_net::relay::RelayChannel::Control,
+        Some("m8-secret"),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("relay control dial");
+    let ctrl_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Relay".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: Some(pin),
+        pin_created_ms: tetherly_core::Clock::unix_ms(&tetherly_core::ports::SystemClock),
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: false,
+        screen_only: false,
+        caps: Some(vec![
+            "notify".into(),
+            "screen".into(),
+            "screencodecs=h264".into(),
+            "input".into(),
+            tetherly_core::input_units_cap(),
+            tetherly_core::INPUT_TOUCH_CAP.into(),
+            tetherly_core::MOBILE_ACTIONS_CAP.into(),
+            tetherly_core::REVERSE_MIRROR_CAP.into(),
+        ]),
+    };
+    let mut ctrl_sess = dial_session(ctrl_stream, ctrl_peer_addr, &ctrl_cfg)
+        .await
+        .expect("pair via relay");
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    let peers = desktop.live_peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].path, tetherly_core::PathKind::Relay);
+    // Critical: relayed inbound must NEVER pollute routes.json with relay server IP.
+    assert!(
+        desktop.routes().is_empty(),
+        "relayed control session must not persist relay IP in routes.json: {:?}",
+        desktop.routes()
+    );
+
+    // 4. PushMirror signaling + relayed 45720 Screen + relayed 45719 Input.
+    let sid = "rs-relay-push-1";
+    let req = tetherly_core::RemoteSessionRequestFrame {
+        session_id: sid.into(),
+        client_device_id: mobile_id.device_id().to_string(),
+        reason: tetherly_core::RemoteSessionReason::UserInitiated,
+        timestamp_ms: 1000,
+        direction: Some(tetherly_core::RemoteSessionDirection::PushMirror),
+        allow_control: Some(true),
+        screen_width: Some(1080),
+        screen_height: Some(2400),
+        keymap_profile: Some("identity".into()),
+    };
+    ctrl_sess
+        .send_bounded(req.to_frame().unwrap())
+        .await
+        .unwrap();
+    let resp = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .unwrap()
+            .unwrap();
+        if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_RESP {
+            break tetherly_core::RemoteSessionRespFrame::from_frame(&f).unwrap();
+        }
+    };
+    assert!(resp.accepted);
+
+    let (scr_stream, scr_addr) = tetherly_net::relay::relay_dial(
+        &relay_addr,
+        &desktop_id,
+        tetherly_net::relay::RelayChannel::Screen,
+        Some("m8-secret"),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("relay screen dial");
+    let scr_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Relay".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: true,
+        caps: Some(vec![
+            "screen".into(),
+            "screencodecs=h264".into(),
+            tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg).await.unwrap();
+
+    let (inp_stream, inp_addr) = tetherly_net::relay::relay_dial(
+        &relay_addr,
+        &desktop_id,
+        tetherly_net::relay::RelayChannel::Input,
+        Some("m8-secret"),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("relay input dial");
+    let inp_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Relay".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: false,
+        caps: Some(vec![
+            "input".into(),
+            tetherly_core::input_units_cap(),
+            tetherly_core::INPUT_TOUCH_CAP.into(),
+            tetherly_core::MOBILE_ACTIONS_CAP.into(),
+            tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg).await.unwrap();
+
+    // Verify phone pushes H.264 IDR over relay -> desktop viewer receives it, and desktop sends DeviceAction back.
+    let desk_h264 = desktop.clone_handle();
+    let h264_wait = tokio::spawn(async move {
+        desk_h264
+            .wait_screen_h264_chunk(0, Duration::from_secs(5))
+            .await
+    });
+    let annex_b = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x65, 0x88,
+    ];
+    let rect = tetherly_core::ScreenRect::new(0, 0, 1080, 2400).unwrap();
+    let sf = tetherly_core::ScreenFrame {
+        seq: 1,
+        rect,
+        format: tetherly_core::PixelFormat::Rgba8,
+        codec_tag: tetherly_core::SCREEN_COMPRESS_H264,
+        stride: 0,
+        bytes: annex_b.clone(),
+    };
+    for f in sf.to_frames().unwrap() {
+        scr_sess.send_bounded(f).await.unwrap();
+    }
+    let chunk = h264_wait.await.unwrap().expect("relayed h264 chunk");
+    assert_eq!(&chunk[36..], annex_b.as_slice());
+
+    desktop
+        .remote_session_send_device_action(tetherly_core::DEVICE_ACTION_HOME)
+        .unwrap();
+    let mut got_home = false;
+    let dl = std::time::Instant::now() + Duration::from_secs(3);
+    while !got_home && std::time::Instant::now() < dl {
+        if let Ok(Ok(f)) =
+            tokio::time::timeout(Duration::from_millis(200), inp_sess.recv_inner()).await
+        {
+            if let Ok(ev) = tetherly_core::InputEvent::from_frame(&f) {
+                if matches!(
+                    ev.kind,
+                    tetherly_core::InputKind::DeviceAction {
+                        action: tetherly_core::DEVICE_ACTION_HOME
+                    }
+                ) {
+                    got_home = true;
+                }
+            }
+        }
+    }
+    assert!(got_home, "relayed phone must receive DeviceAction HOME");
+    let relay_st = desktop.relay_status_v1();
+    assert!(
+        relay_st.enabled
+            && relay_st.connected
+            && relay_st.has_token
+            && relay_st.last_error.is_none(),
+        "unexpected relay status: {relay_st:?}"
+    );
+
+    desktop.remote_session_stop("m8_1 done").await.unwrap();
+    desktop.shutdown();
+    let _ = relay_stop_tx.send(true);
+    let _ = relay_task.await;
 }

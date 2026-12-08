@@ -22,6 +22,10 @@ path = "src/bin/tetherly/main.rs"
 name = "tetherly-viewer"
 path = "src/bin/tetherly_viewer.rs"
 
+[[bin]]
+name = "tetherly-relay"
+path = "src/bin/tetherly_relay.rs"
+
 [dependencies]
 tetherly-core.workspace = true
 tetherly-crypto.workspace = true

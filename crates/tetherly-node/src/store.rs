@@ -50,6 +50,7 @@ pub const BENCH_POLICY_FILE: &str = "bench_policy.json";
 pub const BANDWIDTH_PROFILES_FILE: &str = "bandwidth_profiles.json";
 pub const GESTURE_MAP_FILE: &str = "gesture_map.json";
 pub const PEER_NAMES_FILE: &str = "peer_names.json";
+pub const RELAY_CONFIG_FILE: &str = "relay_config.json";
 pub const SEND_STAGING_DIR: &str = "send";
 pub const DEFAULT_MAX_HANDOFF_INBOX_ENTRIES: usize = 100;
 
@@ -2984,6 +2985,37 @@ pub fn save_bandwidth_profiles(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RelayConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub addr: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+pub fn load_relay_config(dir: &Path) -> RelayConfig {
+    let path = dir.join(RELAY_CONFIG_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return RelayConfig::default();
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load relay_config.json; using defaults");
+            RelayConfig::default()
+        }
+    }
+}
+
+pub fn save_relay_config(dir: &Path, cfg: &RelayConfig) -> Result<(), NodeStoreError> {
+    ensure_dir(dir)?;
+    let bytes = serde_json::to_vec_pretty(cfg)?;
+    atomic_write(&dir.join(RELAY_CONFIG_FILE), &bytes)?;
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NodeStoreError {
     #[error("io: {0}")]
@@ -4859,6 +4891,24 @@ mod tests {
             b"{corrupt-json",
             "corrupt routes.json must not be wiped on error"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_config_persistence_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tetherly-relay-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_dir(&dir).unwrap();
+
+        assert_eq!(load_relay_config(&dir), RelayConfig::default());
+        let cfg = RelayConfig {
+            enabled: true,
+            addr: Some("relay.example.com:45721".into()),
+            token: Some("secret-tok".into()),
+        };
+        save_relay_config(&dir, &cfg).unwrap();
+        assert_eq!(load_relay_config(&dir), cfg);
 
         let _ = fs::remove_dir_all(&dir);
     }

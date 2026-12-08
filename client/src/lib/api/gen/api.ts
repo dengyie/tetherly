@@ -31,7 +31,7 @@ features: Array<string>,
  */
 lan_only: boolean, };
 
-export type LinkPath = "lan" | "overlay";
+export type LinkPath = "lan" | "overlay" | "relay";
 
 export type Device = { id: string,
 /**
@@ -88,7 +88,7 @@ export type ConnectRequest = { addr?: string, };
 
 export type BlockRequest = { reason?: string, };
 
-export type PinGrant = { pin: string, expires_in_secs: number, pair_uri?: string, addrs?: Array<string>, port?: number, };
+export type PinGrant = { pin: string, expires_in_secs: number, pair_uri?: string, addrs?: Array<string>, port?: number, relay_addr?: string, device_id?: string, };
 
 export type LegacyRouteHits = { method: string, route: string,
 /**
@@ -1414,4 +1414,12 @@ export type RemoteSessionInputRequest = { events: Array<RemoteInputItem>, };
 export type RemoteSessionInputReport = { ok: boolean, sent: number, };
 
 export type RemoteSessionStatus = { ok: boolean, active: boolean, phase: string, session_id?: string, peer_id?: string, screen_width?: number, screen_height?: number, viewer_pid?: number, preset?: string, codec?: string, keymap?: string, rtt_ms?: number, rx_frames: number, rx_bytes: number, stream_error?: string, direction?: string, allow_control?: boolean, peer_platform?: string, message: string, timestamp_ms: number, };
+
+export type RelayStatus = { enabled: boolean, connected: boolean, addr?: string, has_token: boolean, last_error?: string, };
+
+export type RelayConfigPatch = { enabled?: boolean, addr?: string, token?: string, };
+
+export type AirPlayStatus = { available: boolean, binary_path?: string, running: boolean, service_name: string, rtp_port?: number, frames_rx: number, width: number, height: number, last_error?: string, };
+
+export type AirPlayStartRequest = { service_name?: string, binary_path?: string, };
 

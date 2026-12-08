@@ -520,12 +520,16 @@ mod commands {
             pair_uri: None,
             addrs: None,
             port: None,
+            relay_addr: None,
+            device_id: None,
         };
         let gv = serde_json::to_value(&g).unwrap();
         assert_eq!(gv["pin"], "1234-5678");
         assert!(gv.get("pair_uri").is_none());
         assert!(gv.get("addrs").is_none());
         assert!(gv.get("port").is_none());
+        assert!(gv.get("relay_addr").is_none());
+        assert!(gv.get("device_id").is_none());
 
         let g_full = PinGrant {
             pin: "1234-5678".into(),
@@ -535,10 +539,14 @@ mod commands {
             ),
             addrs: Some(vec!["192.168.1.50".into()]),
             port: Some(45717),
+            relay_addr: Some("relay.example.com:45721".into()),
+            device_id: Some("tdev_host1".into()),
         };
         let g_full_val = serde_json::to_value(&g_full).unwrap();
         assert_eq!(g_full_val["port"], 45717);
         assert_eq!(g_full_val["addrs"], json!(["192.168.1.50"]));
+        assert_eq!(g_full_val["relay_addr"], "relay.example.com:45721");
+        assert_eq!(g_full_val["device_id"], "tdev_host1");
         let g_full_back: PinGrant = serde_json::from_value(g_full_val).unwrap();
         assert_eq!(g_full_back, g_full);
     }
@@ -2476,4 +2484,64 @@ fn remote_desktop_and_profile_patch_contract_round_trips() {
             && api_ts.contains("peer_platform?: string"),
         "RemoteSessionStatus must export optional direction/allow_control/peer_platform in TS"
     );
+    assert!(
+        api_ts.contains("\"relay\"")
+            && api_ts.contains("relay_addr?: string")
+            && api_ts.contains("RelayStatus")
+            && api_ts.contains("RelayConfigPatch")
+            && api_ts.contains("AirPlayStatus")
+            && api_ts.contains("AirPlayStartRequest"),
+        "Relay and AirPlay Wave 3-5 contract types must be exported in TS"
+    );
+}
+
+#[test]
+fn relay_and_airplay_contracts_roundtrip_and_reject_unknown_fields() {
+    use serde_json::json;
+    use tetherly_api::*;
+
+    assert_eq!(
+        serde_json::to_value(LinkPath::Relay).unwrap(),
+        json!("relay")
+    );
+
+    let rs = RelayStatus {
+        enabled: true,
+        connected: true,
+        addr: Some("relay.example.com:45721".into()),
+        has_token: true,
+        last_error: None,
+    };
+    let rs_val = serde_json::to_value(&rs).unwrap();
+    assert!(rs_val.get("last_error").is_none());
+    let rs_back: RelayStatus = serde_json::from_value(rs_val).unwrap();
+    assert_eq!(rs_back, rs);
+
+    let patch: RelayConfigPatch =
+        serde_json::from_value(json!({"enabled": true, "addr": "1.2.3.4:45721"})).unwrap();
+    assert!(!patch.is_empty());
+    assert!(serde_json::from_value::<RelayConfigPatch>(json!({}))
+        .unwrap()
+        .is_empty());
+    assert!(serde_json::from_value::<RelayConfigPatch>(json!({"bogus": 1})).is_err());
+
+    let ap = AirPlayStatus {
+        available: true,
+        binary_path: Some("/usr/local/bin/uxplay-mini".into()),
+        running: false,
+        service_name: "Tetherly AirPlay".into(),
+        rtp_port: Some(5000),
+        frames_rx: 42,
+        width: 1920,
+        height: 1080,
+        last_error: None,
+    };
+    let ap_back: AirPlayStatus =
+        serde_json::from_value(serde_json::to_value(&ap).unwrap()).unwrap();
+    assert_eq!(ap_back, ap);
+
+    let start: AirPlayStartRequest =
+        serde_json::from_value(json!({"service_name": "Desk"})).unwrap();
+    assert_eq!(start.service_name.as_deref(), Some("Desk"));
+    assert!(serde_json::from_value::<AirPlayStartRequest>(json!({"unknown": true})).is_err());
 }

@@ -204,12 +204,33 @@ fn sort_and_dedup_pair_addrs(addrs: &[String]) -> Vec<String> {
 
 /// Build a `tetherly://pair?...` QR pairing URI aligned with
 /// `crates/tetherly-android/src/qr.rs`.
+#[cfg(test)]
 pub(crate) fn build_pair_uri(addrs: &[String], port: u16, pin: &str, name: &str) -> String {
+    build_pair_uri_with_relay(addrs, port, pin, name, None)
+}
+
+pub(crate) fn build_pair_uri_with_relay(
+    addrs: &[String],
+    port: u16,
+    pin: &str,
+    name: &str,
+    relay: Option<(&str, &str, Option<&str>)>,
+) -> String {
     let sorted = sort_and_dedup_pair_addrs(addrs);
     let csv = sorted.join(",");
     let enc_pin = percent_encode_query_value(pin);
     let enc_name = percent_encode_query_value(name);
-    format!("tetherly://pair?addrs={csv}&port={port}&pin={enc_pin}&name={enc_name}")
+    let mut uri = format!("tetherly://pair?addrs={csv}&port={port}&pin={enc_pin}&name={enc_name}");
+    if let Some((relay_addr, device_id, relay_token)) = relay {
+        let enc_relay = percent_encode_query_value(relay_addr);
+        let enc_dev = percent_encode_query_value(device_id);
+        uri.push_str(&format!("&relay={enc_relay}&device_id={enc_dev}"));
+        if let Some(tok) = relay_token.map(str::trim).filter(|s| !s.is_empty()) {
+            let enc_tok = percent_encode_query_value(tok);
+            uri.push_str(&format!("&relay_token={enc_tok}"));
+        }
+    }
+    uri
 }
 
 pub(super) fn pin_grant(node: &Node) -> Option<PinGrant> {
@@ -223,10 +244,39 @@ pub(super) fn pin_grant(node: &Node) -> Option<PinGrant> {
                 .collect();
             let addrs = sort_and_dedup_pair_addrs(&raw_addrs);
             let port = node.control_port();
-            let pair_uri = if addrs.is_empty() {
+            let relay_cfg = node.relay_config();
+            let relay_addr = if relay_cfg.enabled {
+                relay_cfg
+                    .addr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let device_id = relay_addr
+                .as_ref()
+                .map(|_| node.identity().device_id().to_string());
+            let relay_token = relay_cfg
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let relay_tuple = relay_addr
+                .as_deref()
+                .zip(device_id.as_deref())
+                .map(|(a, d)| (a, d, relay_token));
+            let pair_uri = if addrs.is_empty() && relay_tuple.is_none() {
                 None
             } else {
-                Some(build_pair_uri(&addrs, port, &pin, &node.name()))
+                Some(build_pair_uri_with_relay(
+                    &addrs,
+                    port,
+                    &pin,
+                    &node.name(),
+                    relay_tuple,
+                ))
             };
             Some(PinGrant {
                 pin,
@@ -234,10 +284,25 @@ pub(super) fn pin_grant(node: &Node) -> Option<PinGrant> {
                 pair_uri,
                 addrs: Some(addrs),
                 port: Some(port),
+                relay_addr,
+                device_id,
             })
         }
         _ => None,
     }
+}
+
+pub(super) fn get_relay(node: &Node) -> UiResponse {
+    json(200, &node.relay_status_v1())
+}
+
+pub(super) fn patch_relay(node: &Node, body: &[u8]) -> Handled {
+    let patch: RelayConfigPatch = parse_body(body)?;
+    if patch.is_empty() {
+        return Err(error(ErrorCode::BadRequest, "patch sets no field"));
+    }
+    let status = node.set_relay_config(patch).map_err(core_error)?;
+    Ok(json(200, &status))
 }
 
 pub(super) fn get_pin(node: &Node) -> UiResponse {
@@ -775,6 +840,34 @@ mod tests {
         assert_eq!(
             uri,
             "tetherly://pair?addrs=10.0.0.5,172.16.0.2,192.168.1.50,10.144.144.10,100.64.0.9,2001:db8::1&port=45717&pin=84920193&name=Mango%27s%20%E7%94%B5%E8%84%91%2FA"
+        );
+    }
+
+    #[test]
+    fn build_pair_uri_appends_relay_and_optional_token() {
+        let addrs = vec!["192.168.1.50".to_string()];
+        let without_tok = build_pair_uri_with_relay(
+            &addrs,
+            45717,
+            "12345678",
+            "Desk",
+            Some(("relay.example.com:45721", "tdev_abc", None)),
+        );
+        assert_eq!(
+            without_tok,
+            "tetherly://pair?addrs=192.168.1.50&port=45717&pin=12345678&name=Desk&relay=relay.example.com%3A45721&device_id=tdev_abc"
+        );
+
+        let with_tok = build_pair_uri_with_relay(
+            &[],
+            45717,
+            "12345678",
+            "Desk",
+            Some(("relay.example.com:45721", "tdev_abc", Some("tok+1/2"))),
+        );
+        assert_eq!(
+            with_tok,
+            "tetherly://pair?addrs=&port=45717&pin=12345678&name=Desk&relay=relay.example.com%3A45721&device_id=tdev_abc&relay_token=tok%2B1%2F2"
         );
     }
 }

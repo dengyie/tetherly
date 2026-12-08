@@ -70,6 +70,7 @@ pub(super) use tetherly_api::{
     PeerProfilePatch,
     PeerProfileUpdated,
     PinGrant,
+    RelayConfigPatch,
     RemoteActionRefreshRequest,
     RemoteSessionInputReport,
     RemoteSessionInputRequest,
@@ -300,6 +301,9 @@ pub(super) fn allowed(path: &str) -> Option<&'static [&'static str]> {
         "/api/v1/routes" => Some(&["GET", "POST", "DELETE"]),
         "/api/v1/net" => Some(&["GET"]),
         "/api/v1/net/refresh" => Some(&["POST"]),
+        "/api/v1/relay" => Some(&["GET", "PATCH"]),
+        "/api/v1/airplay" => Some(&["GET"]),
+        "/api/v1/airplay/start" | "/api/v1/airplay/stop" => Some(&["POST"]),
         // §160: discovery + daemon lifecycle (restart/shutdown are the
         // pre-classified Admin routes the tier table reserved).
         "/api/v1/discovery" => Some(&["GET", "POST"]),
@@ -630,6 +634,20 @@ pub(super) async fn route(
         }
         ("GET", "/api/v1/layout") => Ok(json(200, &crate::apiv1::model::layout(node))),
         ("GET", "/api/v1/settings") => Ok(json(200, &crate::apiv1::model::settings(node))),
+        ("GET", "/api/v1/relay") => Ok(get_relay(node)),
+        ("PATCH", "/api/v1/relay") => patch_relay(node, body),
+        ("GET", "/api/v1/airplay") => Ok(json(200, &node.airplay_status_v1())),
+        ("POST", "/api/v1/airplay/start") => {
+            match parse_body::<tetherly_api::AirPlayStartRequest>(body) {
+                Ok(req) => node
+                    .airplay_start_v1(req.service_name, req.binary_path)
+                    .await
+                    .map(|s| json(200, &s))
+                    .map_err(core_error),
+                Err(e) => Err(e),
+            }
+        }
+        ("POST", "/api/v1/airplay/stop") => Ok(json(200, &node.airplay_stop_v1().await)),
         ("GET", "/api/v1/link") => Ok(json(200, &crate::apiv1::model::link_quality(node))),
         ("GET", "/api/v1/link/heartbeat") => Ok(json(200, &crate::apiv1::model::heartbeat(node))),
         ("PATCH", "/api/v1/link/heartbeat") => patch_heartbeat(node, body),

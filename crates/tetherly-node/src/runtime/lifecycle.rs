@@ -268,6 +268,10 @@ impl Node {
         let initial_bandwidth_profiles = load_bandwidth_profiles(&cfg.data_dir);
         let initial_gesture_map = load_gesture_map(&cfg.data_dir);
         let initial_peer_names = crate::store::load_peer_names(&cfg.data_dir);
+        let mut initial_relay_config = crate::store::load_relay_config(&cfg.data_dir);
+        if cfg.relay.enabled || cfg.relay.addr.is_some() {
+            initial_relay_config = cfg.relay.clone();
+        }
         let shared = Arc::new(Shared {
             identity,
             cfg,
@@ -804,6 +808,12 @@ impl Node {
             active_tray_sse: std::sync::atomic::AtomicUsize::new(0),
             reconcile_listeners_lock: AsyncMutex::new(()),
             bound_listener_handles: Mutex::new(HashMap::new()),
+            relay_config: Mutex::new(initial_relay_config),
+            relay_status: Mutex::new(RelayRuntimeStatus::default()),
+            relay_notify: Arc::new(tokio::sync::Notify::new()),
+            relay_synth_seq: AtomicU32::new(1),
+            airplay: Arc::new(crate::airplay::AirPlayManager::new()),
+            airplay_binary_override: Mutex::new(None),
         });
         Ok(Self { shared })
     }
@@ -920,6 +930,7 @@ impl Node {
         } else {
             self.spawn_lan_listener_reconcile();
         }
+        self.spawn_relay();
         self.spawn_reconnect();
         self.spawn_clipboard_auto_sync();
         self.spawn_stale_temp_sweep();
@@ -1473,8 +1484,17 @@ impl Node {
 
     pub(super) fn attach_with_direction<'a>(
         &'a self,
+        sess: ActiveSession,
+        direction: super::SessionDirection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        self.attach_with_direction_and_path(sess, direction, None)
+    }
+
+    pub(super) fn attach_with_direction_and_path<'a>(
+        &'a self,
         mut sess: ActiveSession,
         direction: super::SessionDirection,
+        path_override: Option<PathKind>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let peer_id = sess.peer_id.clone();
@@ -1487,24 +1507,35 @@ impl Node {
                 .expect("peer_platforms")
                 .insert(peer_id.clone(), platform.clone());
             let addr = sess.peer_addr;
-            if let std::net::IpAddr::V4(v4) = addr.ip() {
-                if tetherly_core::in_overlay(v4, &self.shared.cfg.overlay.cidrs) {
-                    self.shared
-                        .overlay_peer_cache
-                        .lock()
-                        .expect("overlay_peer_cache")
-                        .insert(v4, super::OverlayPeerScanEntry::KnownPeer(peer_id.clone()));
+            if path_override != Some(PathKind::Relay) {
+                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                    if tetherly_core::in_overlay(v4, &self.shared.cfg.overlay.cidrs) {
+                        self.shared
+                            .overlay_peer_cache
+                            .lock()
+                            .expect("overlay_peer_cache")
+                            .insert(v4, super::OverlayPeerScanEntry::KnownPeer(peer_id.clone()));
+                    }
                 }
             }
-            let incoming = path_kind(addr, &self.shared.cfg.overlay.cidrs);
+            let incoming =
+                path_override.unwrap_or_else(|| path_kind(addr, &self.shared.cfg.overlay.cidrs));
             let (tx, mut rx) = mpsc::channel::<InnerFrame>(SESSION_QUEUE_DEPTH);
             let replaced = {
                 let mut sessions = self.shared.sessions.lock().await;
                 let carried = {
                     let live = self.shared.live.lock().expect("live");
                     if let Some(cur) = live.get(&peer_id) {
-                        if cur.path == PathKind::Lan && incoming == PathKind::Overlay {
-                            debug!(peer = %peer_id, %addr, "keep LAN; drop overlay attach");
+                        if tetherly_core::prefer_existing(cur.path, incoming) == cur.path
+                            && cur.path != incoming
+                        {
+                            debug!(
+                                peer = %peer_id,
+                                %addr,
+                                existing = ?cur.path,
+                                ?incoming,
+                                "keep higher-priority path; drop attach"
+                            );
                             return false;
                         }
                         let channel_alive =
@@ -1603,6 +1634,7 @@ impl Node {
             match incoming {
                 PathKind::Lan => info!(peer = %peer_id, %addr, "path lan"),
                 PathKind::Overlay => info!(peer = %peer_id, %addr, "path overlay"),
+                PathKind::Relay => info!(peer = %peer_id, %addr, "path relay"),
             }
             if let Some(frame) = self.build_local_caps_frame() {
                 let _ = tx.try_send(frame);
@@ -2447,16 +2479,8 @@ impl Node {
                 if let Some(lan_ips_str) =
                     update.caps.iter().find_map(|c| c.strip_prefix("lanips="))
                 {
-                    let is_overlay = {
-                        self.shared
-                            .live
-                            .lock()
-                            .expect("live")
-                            .get(peer)
-                            .map(|p| p.path == PathKind::Overlay)
-                            .unwrap_or(false)
-                    };
-                    if is_overlay {
+                    let can_promote = self.peer_on_overlay(peer);
+                    if can_promote {
                         let ips = parse_valid_lan_promotion_ips(lan_ips_str);
                         if ips.is_empty() {
                             return Ok(());
@@ -2658,14 +2682,14 @@ impl Node {
         Ok(())
     }
 
-    /// True while the live session to `peer` runs over the overlay path.
+    /// True while the live session to `peer` runs over overlay or relay (promotable to LAN).
     fn peer_on_overlay(&self, peer: &DeviceId) -> bool {
         self.shared
             .live
             .lock()
             .expect("live")
             .get(peer)
-            .is_some_and(|p| p.path == PathKind::Overlay)
+            .is_some_and(|p| matches!(p.path, PathKind::Overlay | PathKind::Relay))
     }
 
     /// Handshake for an overlay→LAN promotion on an already-connected probe

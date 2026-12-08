@@ -6122,7 +6122,7 @@ impl Node {
 
     /// Publish an encoded H.264 Annex-B access unit into `screen_last_h264`
     /// with a strictly monotonic generation id for WebCodecs pass-through.
-    pub(super) fn publish_screen_h264_unit(&self, unit: crate::runtime::H264AccessUnit) {
+    pub(crate) fn publish_screen_h264_unit(&self, unit: crate::runtime::H264AccessUnit) {
         let mut request_idr = false;
         {
             let mut guard = self.shared.screen_last_h264.lock().expect("last_h264");
@@ -6153,6 +6153,35 @@ impl Node {
             }
         }
         self.shared.screen_h264_notify.notify_waiters();
+    }
+
+    /// Push an externally sourced H.264 Annex-B access unit (such as from an
+    /// AirPlay 2 sidecar RTP stream) into the WebCodecs pass-through ring.
+    pub(crate) fn push_external_h264_frame(
+        &self,
+        seq: u64,
+        width: u16,
+        height: u16,
+        is_idr: bool,
+        ts_us: u64,
+        data: Vec<u8>,
+    ) {
+        self.shared.screen_last_rx_codec_tag.store(
+            tetherly_core::SCREEN_COMPRESS_H264,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if let Ok(mut stats) = self.shared.screen_rx_stats.lock() {
+            stats.received = stats.received.saturating_add(1);
+            stats.bytes = stats.bytes.saturating_add(data.len() as u64);
+        }
+        self.publish_screen_h264_unit(crate::runtime::H264AccessUnit {
+            seq,
+            width: width.max(1),
+            height: height.max(1),
+            is_idr,
+            ts_us,
+            data,
+        });
     }
 
     fn overlays_suppress_h264(&self) -> bool {
