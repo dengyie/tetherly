@@ -36,8 +36,8 @@ fn install_ctrl_c_handler() {
             SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
         }
         unsafe {
-            libc::signal(libc::SIGINT, handler as usize);
-            libc::signal(libc::SIGTERM, handler as usize);
+            libc::signal(libc::SIGINT, handler as *const () as usize);
+            libc::signal(libc::SIGTERM, handler as *const () as usize);
         }
     }
 }
