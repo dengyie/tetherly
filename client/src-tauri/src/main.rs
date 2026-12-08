@@ -1489,17 +1489,16 @@ mod tests {
 
     #[test]
     fn daemon_candidate_paths_exclude_current_exe() {
-        let win_exe = std::path::Path::new(r"C:\Program Files\Tetherly\tetherly-shell.exe");
-        let win_pf = std::path::Path::new(r"C:\Program Files");
-        let win_cands = windows_daemon_candidates(Some(win_exe), Some(win_pf));
-        assert_eq!(
-            win_cands,
-            vec![std::path::PathBuf::from(
-                r"C:\Program Files\Tetherly\tetherly.exe"
-            )]
-        );
-        let self_win = std::path::Path::new(r"C:\Program Files\Tetherly\tetherly.exe");
-        assert!(windows_daemon_candidates(Some(self_win), Some(win_pf)).is_empty());
+        #[cfg(windows)]
+        let win_pf = std::path::PathBuf::from(r"C:\Program Files");
+        #[cfg(not(windows))]
+        let win_pf = std::path::PathBuf::from("/Program Files");
+        let win_dir = win_pf.join("Tetherly");
+        let win_exe = win_dir.join("tetherly-shell.exe");
+        let self_win = win_dir.join("tetherly.exe");
+        let win_cands = windows_daemon_candidates(Some(&win_exe), Some(&win_pf));
+        assert_eq!(win_cands, vec![self_win.clone()]);
+        assert!(windows_daemon_candidates(Some(&self_win), Some(&win_pf)).is_empty());
 
         let mac_exe =
             std::path::Path::new("/Applications/Tetherly.app/Contents/MacOS/tetherly-shell");

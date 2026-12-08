@@ -861,6 +861,20 @@ async fn wait_session_gone(node: &Node, timeout: Duration) {
     }
 }
 
+async fn wait_screen_state(node: &Node, expected: ScreenState, timeout: Duration, context: &str) {
+    let start = std::time::Instant::now();
+    loop {
+        let state = node.screen_state();
+        if state == expected {
+            return;
+        }
+        if start.elapsed() > timeout {
+            panic!("{context}, got {state:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// m6_1 — request → accept → host MemorySink receives the Session Enter+Move
 /// sequence. The host auto-allows screen consent (ADR-138 §2.4), registers as
 /// SessionTarget, and the viewer's resp-driven Enter parks the host sink
@@ -1226,16 +1240,18 @@ async fn m6_7_remote_session_teardown_revokes_auto_allowed_screen() {
         .await
         .expect("session stop must succeed");
     wait_session_gone(&host, Duration::from_secs(3)).await;
-    assert_eq!(
-        host.screen_state(),
+    wait_screen_state(
+        &host,
         ScreenState::Requested,
+        Duration::from_secs(3),
         "session-scoped screen consent must be revoked after the session — \
          the peer must not stream again without a fresh operator grant. \
          Revocation lands in `Requested` (not the channel-death `Idle`): the \
          45720 channel survives the session and is reused by the next one, \
          and an Idle engine would refuse every later Start while the \
-         still-attached receiver would black-screen on a reset next_seq"
-    );
+         still-attached receiver would black-screen on a reset next_seq",
+    )
+    .await;
 
     // Operator-granted consent survives a session teardown. The operator
     // grants for a *connected* peer: a real 45720 dial moves the engine to
@@ -1277,11 +1293,16 @@ async fn m6_7_remote_session_teardown_revokes_auto_allowed_screen() {
         .await
         .expect("second session stop must succeed");
     wait_session_gone(&host, Duration::from_secs(3)).await;
-    assert!(
-        matches!(host.screen_state(), ScreenState::Allowed),
-        "operator consent must survive session teardown, got {:?}",
-        host.screen_state()
-    );
+    // ControlMsg::Stop travels over the 45720 screen channel asynchronously
+    // after RemoteSessionClose clears 45717, so Streaming -> Allowed can lag
+    // briefly behind wait_session_gone on loaded runners.
+    wait_screen_state(
+        &host,
+        ScreenState::Allowed,
+        Duration::from_secs(3),
+        "operator consent must survive session teardown",
+    )
+    .await;
 
     host.shutdown();
     viewer.shutdown();
