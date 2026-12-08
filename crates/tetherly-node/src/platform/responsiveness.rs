@@ -433,7 +433,7 @@ pub(super) fn is_current_thread_realtime_macos() -> bool {
         preemptible: 0,
     };
     let mut count = 4u32;
-    let mut get_default = 1i32;
+    let mut get_default = 0i32;
     unsafe {
         let thread = mach_thread_self();
         let rc = thread_policy_get(
