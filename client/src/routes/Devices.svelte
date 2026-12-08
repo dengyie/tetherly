@@ -3,6 +3,8 @@
   import type { Device, PeerProfilePatch } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { deviceDisplayName, effectiveAlias, validateDisplayName } from "../lib/stores/devices";
+  import { supportsPhoneMirror } from "../lib/remote/phoneMirror";
+  import { openPhoneMirrorWindow } from "../lib/shell/bridge";
   import { pushToast, withToast } from "../lib/ui/toast";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import EditableHeading from "../lib/ui/EditableHeading.svelte";
@@ -247,7 +249,7 @@
   };
   const capLabel = (c: string) => CAP_LABEL[c.toLowerCase()] ?? c;
   const platformIcon = (p: string | null) =>
-    p === "macos" ? "apple" : p === "windows" ? "windows" : p === "android" || p === "ios" ? "mouse" : "desktop";
+    p === "macos" ? "apple" : p === "windows" ? "windows" : p === "android" || p === "ios" ? "smartphone" : "desktop";
 </script>
 
 <PageHeader subtitle="配对新设备，或管理已配对设备的连接、能力探测、屏蔽与移除" />
@@ -355,6 +357,16 @@
           {:else}
             <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => ping(d)}>Ping</button>
             <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => attach(d)}>切入键鼠</button>
+            {#if supportsPhoneMirror(d)}
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={busyIds.has(d.id)}
+                onclick={() => void openPhoneMirrorWindow({ peerId: d.id, peerName: deviceDisplayName(d), autoAttach: false })}
+              >
+                <Icon name="smartphone" size={14} />手机小窗
+              </button>
+            {/if}
             {#if onRemote}
               <button type="button" class="btn btn-sm btn-primary" disabled={busyIds.has(d.id)} onclick={() => onRemote(d.id)}>远程桌面</button>
             {/if}

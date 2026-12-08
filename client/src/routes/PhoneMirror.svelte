@@ -1,0 +1,1091 @@
+<!-- 已查 awesome-ui v3.19.0 registry 无对应领域专属实时视频投屏小窗组件，周边控件全部复用 client/src/lib/ui 对应组件 -->
+<script lang="ts">
+  import { onMount, untrack } from "svelte";
+  import type { Device, RemoteInputItem, RemoteSessionStatus } from "../lib/api/gen/api";
+  import type { Api } from "../lib/api/client";
+  import { deviceDisplayName } from "../lib/stores/devices";
+  import { RemoteInputQueue } from "../lib/remote/inputQueue";
+  import {
+    computeContainRect,
+    domCodeToWinVk,
+    domEventMods,
+    isModifierDomCode,
+    mapClientPointToRemote,
+    parseBinaryFrame,
+    WheelAccumulator,
+  } from "../lib/remote/keymap";
+  import {
+    buildPinchTouchEvents,
+    computeAspectLockedWindowSize,
+    DEVICE_ACTION,
+    parsePhoneMirrorHash,
+    TOUCH_ACTION,
+  } from "../lib/remote/phoneMirror";
+  import { runH264FramePump, runScreenFramePump } from "../lib/remote/pump";
+  import { WebCodecsH264Player } from "../lib/remote/webcodecs";
+  import { listenFileDrops } from "../lib/shelf";
+  import {
+    closePhoneMirrorWindow,
+    listenMirrorPeer,
+    resizePhoneMirrorWindow,
+    setPhoneMirrorAlwaysOnTop,
+  } from "../lib/shell/bridge";
+  import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
+  import { isTauri, type TauriBridge } from "../lib/transport/tauri";
+  import type { LinkState, Transport } from "../lib/transport/transport";
+  import Icon from "../lib/ui/Icon.svelte";
+  import { pushToast } from "../lib/ui/toast";
+
+  let { api, transport }: { api: Api; transport: Transport } = $props();
+
+  const initialHash = parsePhoneMirrorHash(typeof location !== "undefined" ? location.hash : "");
+
+  let targetPeerId = $state(initialHash.peerId);
+  let targetPeerName = $state(initialHash.peerName);
+  let targetAutoAttach = $state(initialHash.autoAttach);
+  let peerSwitchSeq = $state(0);
+
+  let devicesById = $state.raw<Map<string, Device>>(new Map());
+  let linkState = $state<LinkState>("live");
+  let status = $state<RemoteSessionStatus | null>(null);
+  let busy = $state(false);
+  let sessionGen = $state(0);
+  let streamError = $state<string | null>(null);
+  let pageHidden = $state(typeof document !== "undefined" ? document.hidden : false);
+
+  let frameSeq = $state(0);
+  let frameWidth = $state(0);
+  let frameHeight = $state(0);
+  let measuredFps = $state(0);
+  let decoderMode = $state<"HW/WebCodecs" | "RGBA">("RGBA");
+  let webcodecsFallback = $state(false);
+
+  let alwaysOnTop = $state(true);
+  let scrcpyShortcuts = $state(true);
+  let touchMode = $state(false);
+  let canvasFocused = $state(false);
+  let dragOver = $state(false);
+  let sendingDropFiles = $state(false);
+  let htmlDragDepth = 0;
+
+  let topBarEl = $state<HTMLElement | null>(null);
+  let bottomBarEl = $state<HTMLElement | null>(null);
+  let canvasEl = $state<HTMLCanvasElement | null>(null);
+  let imeInputEl = $state<HTMLTextAreaElement | null>(null);
+
+  let sessionEpoch = 0;
+  let activeWcPlayer: WebCodecsH264Player | null = null;
+  let imageDataCache: { w: number; h: number; img: ImageData } | null = null;
+  let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
+  let activeTouchPointerId: number | null = null;
+  let isImeComposing = false;
+  let imeCommitSuppressUntil = 0;
+  const IME_COMMIT_SUPPRESS_CODES = new Set<string>(["Space", "Enter", "NumpadEnter"]);
+  const wheelAcc = new WheelAccumulator(40, 10);
+
+  let lastVideoW = 0;
+  let lastVideoH = 0;
+  let selfResizeUntilMs = 0;
+  let lastKnownWinW = typeof window !== "undefined" ? window.innerWidth : 360;
+  let lastKnownWinH = typeof window !== "undefined" ? window.innerHeight : 824;
+
+  const active = $derived(Boolean(status?.active));
+  const activePeerId = $derived((status?.active && status.peer_id) || targetPeerId);
+  const displayPeerName = $derived.by(() => {
+    const dev = activePeerId ? devicesById.get(activePeerId) : undefined;
+    if (dev) return deviceDisplayName(dev);
+    return targetPeerName || activePeerId || "手机投屏";
+  });
+  const preferH264 = $derived(
+    WebCodecsH264Player.isSupported() && !webcodecsFallback && status?.codec !== "zstd",
+  );
+  const statusDotState = $derived.by(() => {
+    if (linkState === "offline" || streamError) return "error";
+    if (active && frameSeq > 0) return "online";
+    return "connecting";
+  });
+
+  const inputQueue = new RemoteInputQueue({
+    send: (events) => api.sendRemoteInput({ events }),
+    isActive: () => active,
+    canSendMove: () => !touchMode,
+  });
+
+  function currentChromeHeight(): number {
+    const topH = topBarEl?.offsetHeight ?? 36;
+    const botH = bottomBarEl?.offsetHeight ?? 44;
+    const sum = topH + botH;
+    return sum > 0 ? sum : 80;
+  }
+
+  function clearInputQueueState() {
+    inputQueue.clear();
+    wheelAcc.reset();
+    activeTouchPointerId = null;
+  }
+
+  function sendImmediate(events: RemoteInputItem[]) {
+    inputQueue.enqueue(events);
+  }
+
+  function focusStageInput() {
+    if (!active) return;
+    const target = imeInputEl ?? canvasEl;
+    if (!target) return;
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+  }
+
+  function sendDeviceAction(action: number) {
+    if (!active) return;
+    sendImmediate([{ kind: "device_action", action }]);
+    focusStageInput();
+  }
+
+  function buttonMaskOf(btn: number): number | null {
+    if (btn === 0) return 1;
+    if (btn === 2) return 2;
+    if (btn === 1) return 4;
+    if (btn === 3) return 8;
+    if (btn === 4) return 16;
+    return null;
+  }
+
+  function canvasContentRect(forceRefresh = false) {
+    if (!canvasEl) return null;
+    if (forceRefresh || !cachedCanvasBox || cachedCanvasBox.width <= 0 || cachedCanvasBox.height <= 0) {
+      const r = canvasEl.getBoundingClientRect();
+      cachedCanvasBox = r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : r;
+    }
+    if (frameWidth > 0 && frameHeight > 0) {
+      return computeContainRect(cachedCanvasBox, frameWidth, frameHeight);
+    }
+    return cachedCanvasBox;
+  }
+
+  function paintFrame(width: number, height: number, rgba: Uint8ClampedArray<ArrayBuffer>): boolean {
+    const el = canvasEl;
+    if (!el) return false;
+    if (el.width !== width || el.height !== height) {
+      el.width = width;
+      el.height = height;
+      imageDataCache = null;
+    }
+    const ctx = el.getContext("2d", { alpha: false });
+    if (!ctx) return false;
+    if (!imageDataCache || imageDataCache.w !== width || imageDataCache.h !== height) {
+      imageDataCache = { w: width, h: height, img: ctx.createImageData(width, height) };
+    }
+    imageDataCache.img.data.set(rgba);
+    ctx.putImageData(imageDataCache.img, 0, 0);
+    return true;
+  }
+
+  function applyVideoAspectResize(videoW: number, videoH: number) {
+    if (typeof window === "undefined" || videoW <= 0 || videoH <= 0) return;
+    if (videoW === lastVideoW && videoH === lastVideoH) return;
+    const prevW = lastVideoW;
+    const prevH = lastVideoH;
+    lastVideoW = videoW;
+    lastVideoH = videoH;
+
+    const chromeH = currentChromeHeight();
+    const curW = window.innerWidth || 360;
+    const curH = window.innerHeight || 824;
+    let next: { width: number; height: number };
+
+    if (prevW === 0 || prevH === 0) {
+      const defaultW = videoH >= videoW ? Math.max(curW, 380) : Math.max(curW, 760);
+      const defaultH = videoH >= videoW ? Math.max(curH, 760) : Math.max(curH, 460);
+      next = computeAspectLockedWindowSize(videoW, videoH, defaultW, defaultH, chromeH, "auto");
+    } else if ((prevW > prevH) !== (videoW > videoH)) {
+      const swappedW = Math.max(240, curH - chromeH);
+      const swappedH = Math.max(240, curW) + chromeH;
+      next = computeAspectLockedWindowSize(videoW, videoH, swappedW, swappedH, chromeH, "auto");
+    } else {
+      next = computeAspectLockedWindowSize(videoW, videoH, curW, curH, chromeH, "width");
+    }
+
+    if (Math.abs(next.width - curW) > 4 || Math.abs(next.height - curH) > 4) {
+      selfResizeUntilMs = Date.now() + 400;
+      lastKnownWinW = next.width;
+      lastKnownWinH = next.height;
+      void resizePhoneMirrorWindow(next.width, next.height);
+    }
+  }
+
+  function attachSession(nextStatus: RemoteSessionStatus) {
+    status = nextStatus;
+    if (nextStatus.active) {
+      streamError = nextStatus.stream_error?.trim() || null;
+      sessionGen += 1;
+      void api.screenKeyframe().catch(() => {});
+      queueMicrotask(() => focusStageInput());
+    } else if (nextStatus.stream_error?.trim()) {
+      streamError = nextStatus.stream_error.trim();
+    }
+  }
+
+  async function connectToTarget(peerId: string, autoAttach: boolean) {
+    if (!peerId) {
+      streamError = "未指定投屏设备";
+      return;
+    }
+    const epoch = ++sessionEpoch;
+    busy = true;
+    clearInputQueueState();
+    frameSeq = 0;
+    frameWidth = 0;
+    frameHeight = 0;
+    lastVideoW = 0;
+    lastVideoH = 0;
+    webcodecsFallback = false;
+    streamError = null;
+
+    try {
+      if (autoAttach) {
+        const existing = await api.remoteSession().catch(() => null);
+        if (epoch !== sessionEpoch) return;
+        if (existing?.active && existing.peer_id === peerId) {
+          attachSession(existing);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+        if (epoch !== sessionEpoch) return;
+        const retried = await api.remoteSession().catch(() => null);
+        if (epoch !== sessionEpoch) return;
+        if (retried?.active && retried.peer_id === peerId) {
+          attachSession(retried);
+          return;
+        }
+      }
+
+      const started = await api.startRemoteSession({
+        peer: peerId,
+        preset: "smooth",
+        embedded_viewer: true,
+      });
+      if (epoch !== sessionEpoch) return;
+      attachSession(started);
+    } catch (err) {
+      if (epoch !== sessionEpoch) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/already active/i.test(msg)) {
+        const existing = await api.remoteSession().catch(() => null);
+        if (epoch !== sessionEpoch) return;
+        if (existing?.active && existing.peer_id === peerId) {
+          attachSession(existing);
+          return;
+        }
+      }
+      status = null;
+      streamError = msg;
+    } finally {
+      if (epoch === sessionEpoch) {
+        busy = false;
+      }
+    }
+  }
+
+  function onPointerMove(e: PointerEvent) {
+    if (!active || !canvasEl) return;
+    const rect = canvasContentRect();
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    if (!pt) return;
+    if (touchMode) {
+      if (activeTouchPointerId === e.pointerId) {
+        sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.MOVE, x: pt.x, y: pt.y, pressure: 1 }]);
+      }
+      return;
+    }
+    inputQueue.scheduleMove(pt.x, pt.y);
+  }
+
+  function onPointerDown(e: PointerEvent) {
+    if (!active || !canvasEl) return;
+    focusStageInput();
+    if (scrcpyShortcuts && e.button === 2) {
+      e.preventDefault();
+      sendDeviceAction(DEVICE_ACTION.BACK);
+      return;
+    }
+    if (scrcpyShortcuts && e.button === 1) {
+      e.preventDefault();
+      sendDeviceAction(DEVICE_ACTION.HOME);
+      return;
+    }
+
+    inputQueue.cancelPendingMove();
+    try {
+      canvasEl.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events
+    }
+
+    const rect = canvasContentRect(true);
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    if (!pt) return;
+
+    if (touchMode) {
+      e.preventDefault();
+      activeTouchPointerId = e.pointerId;
+      sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.DOWN, x: pt.x, y: pt.y, pressure: 1 }]);
+      return;
+    }
+
+    const mask = buttonMaskOf(e.button);
+    const batch: RemoteInputItem[] = [{ kind: "move", x: pt.x, y: pt.y }];
+    if (mask !== null) {
+      e.preventDefault();
+      batch.push({ kind: "button", mask, down: true });
+    }
+    sendImmediate(batch);
+  }
+
+  function onPointerUp(e: PointerEvent) {
+    if (!active || !canvasEl) return;
+    if (scrcpyShortcuts && (e.button === 2 || e.button === 1)) {
+      e.preventDefault();
+      return;
+    }
+    inputQueue.cancelPendingMove();
+    try {
+      if (canvasEl.hasPointerCapture(e.pointerId)) {
+        canvasEl.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+
+    const rect = canvasContentRect();
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+
+    if (touchMode) {
+      if (activeTouchPointerId === e.pointerId) {
+        activeTouchPointerId = null;
+        e.preventDefault();
+        const tx = pt?.x ?? 5000;
+        const ty = pt?.y ?? 5000;
+        sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.UP, x: tx, y: ty, pressure: 0 }]);
+      }
+      return;
+    }
+
+    const mask = buttonMaskOf(e.button);
+    const batch: RemoteInputItem[] = [];
+    if (pt) batch.push({ kind: "move", x: pt.x, y: pt.y });
+    if (mask !== null) {
+      e.preventDefault();
+      batch.push({ kind: "button", mask, down: false });
+    }
+    if (batch.length > 0) sendImmediate(batch);
+  }
+
+  function onPointerCancel(e: PointerEvent) {
+    if (!canvasEl) return;
+    inputQueue.cancelPendingMove();
+    try {
+      if (canvasEl.hasPointerCapture(e.pointerId)) {
+        canvasEl.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    if (!active) return;
+    if (touchMode && activeTouchPointerId === e.pointerId) {
+      activeTouchPointerId = null;
+      sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.CANCEL, x: 5000, y: 5000, pressure: 0 }]);
+      return;
+    }
+    sendImmediate([{ kind: "release_all" }]);
+  }
+
+  function onWheel(e: WheelEvent) {
+    if (!active) return;
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) {
+      const rect = canvasContentRect();
+      const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+      const cx = pt?.x ?? 5000;
+      const cy = pt?.y ?? 5000;
+      sendImmediate(buildPinchTouchEvents(cx, cy, e.deltaY < 0));
+      return;
+    }
+    const delta = wheelAcc.push(e.deltaX, e.deltaY, e.deltaMode);
+    if (delta) {
+      sendImmediate([{ kind: "wheel", dx: delta.dx, dy: delta.dy }]);
+    }
+  }
+
+  function onKeyEvent(e: KeyboardEvent, down: boolean) {
+    if (!active) return;
+    if (imeCommitSuppressUntil > 0) {
+      if (performance.now() <= imeCommitSuppressUntil && IME_COMMIT_SUPPRESS_CODES.has(e.code)) {
+        if (!down) imeCommitSuppressUntil = 0;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      imeCommitSuppressUntil = 0;
+    }
+
+    if (e.isComposing || e.keyCode === 229 || e.key === "Process") {
+      if (down && imeInputEl && document.activeElement !== imeInputEl) {
+        imeInputEl.focus();
+      }
+      return;
+    }
+
+    if (down && e.repeat && isModifierDomCode(e.code)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+
+    const vk = domCodeToWinVk(e.code);
+    if (vk === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    sendImmediate([{ kind: "key", code: vk, down, mods: domEventMods(e) }]);
+  }
+
+  function onImeCompositionEnd(e: CompositionEvent) {
+    isImeComposing = false;
+    imeCommitSuppressUntil = performance.now() + 80;
+    const text = e.data || imeInputEl?.value || "";
+    if (imeInputEl) imeInputEl.value = "";
+    if (text && active) {
+      sendImmediate([{ kind: "text", text }]);
+    }
+    focusStageInput();
+  }
+
+  function onCanvasFocusOut(e: FocusEvent) {
+    const next = e.relatedTarget as Node | null;
+    if (next && (next === canvasEl || next === imeInputEl)) return;
+    isImeComposing = false;
+    canvasFocused = false;
+    wheelAcc.reset();
+    if (active) {
+      sendImmediate([{ kind: "release_all" }]);
+    }
+  }
+
+  async function toggleAlwaysOnTop() {
+    const next = !alwaysOnTop;
+    alwaysOnTop = next;
+    await setPhoneMirrorAlwaysOnTop(next);
+  }
+
+  async function captureSnapshot() {
+    if (!active) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    if (canvasEl && frameWidth > 0) {
+      try {
+        const dataUrl = canvasEl.toDataURL("image/png");
+        const a = document.createElement("a");
+        a.href = dataUrl;
+        a.download = `tetherly-phone-${activePeerId || "mirror"}-${stamp}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        pushToast("已保存手机截屏 (PNG)", "success");
+        return;
+      } catch {
+        // fallback to server snapshot below
+      }
+    }
+    try {
+      const snap = await api.screenSnapshot("png");
+      if (snap?.data_base64) {
+        const bin = atob(snap.data_base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: "image/png" });
+        const url = URL.createObjectURL(blob);
+        try {
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `tetherly-phone-${activePeerId || "mirror"}-${stamp}.png`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+        pushToast("已保存手机截屏 (PNG)", "success");
+        return;
+      }
+    } catch {
+      // ignore
+    }
+    pushToast("当前暂无可保存的画面帧", "warning");
+  }
+
+  function notifySentToPhone(names: string[]) {
+    if (names.length === 0) return;
+    const hasApk = names.some((n) => n.toLowerCase().endsWith(".apk"));
+    if (hasApk) {
+      pushToast(`已发送到手机（${names.length} 个文件，含 APK 安装包，可在手机端点击安装）`, "success", 5000);
+    } else {
+      pushToast(`已发送到手机：${names.length === 1 ? names[0] : `${names.length} 个文件`}`, "success");
+    }
+  }
+
+  async function sendDroppedPaths(paths: string[], peerId: string) {
+    if (paths.length === 0 || !peerId || sendingDropFiles) return;
+    sendingDropFiles = true;
+    try {
+      const tauriBridge = isTauri() ? (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ : undefined;
+      if (tauriBridge?.core?.invoke) {
+        const staged = await tauriBridge.core.invoke<Array<{ name: string; staged_rel: string; size: number }>>(
+          "stage_send_files",
+          { paths },
+        );
+        for (const item of staged) {
+          await api.sendClientFile({
+            peer: peerId,
+            name: item.name,
+            staged_rel: item.staged_rel,
+          });
+        }
+        notifySentToPhone(staged.map((s) => s.name));
+        return;
+      }
+      for (const p of paths) {
+        await api.sendFile({ peer: peerId, path: p });
+      }
+      notifySentToPhone(paths);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error", 5000);
+    } finally {
+      sendingDropFiles = false;
+    }
+  }
+
+  async function onShellDrop(e: DragEvent) {
+    e.preventDefault();
+    htmlDragDepth = 0;
+    dragOver = false;
+    const peerId = activePeerId;
+    if (!peerId || sendingDropFiles) return;
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    sendingDropFiles = true;
+    try {
+      const res = await uploadInlineClientFiles(api, files, peerId);
+      for (const file of res.oversized) {
+        pushToast(`${file.name} 超过 ${MAX_INLINE_TRANSFER_MB} MiB 浏览器直传限制`, "warning", 5000);
+      }
+      if (res.sent.length > 0) {
+        notifySentToPhone(res.sent);
+      }
+      for (const item of res.failed.slice(0, 3)) {
+        pushToast(`${item.file.name} 发送失败：${item.error}`, "error", 6000);
+      }
+    } finally {
+      sendingDropFiles = false;
+    }
+  }
+
+  async function closeMirror() {
+    sessionEpoch += 1;
+    clearInputQueueState();
+    try {
+      await api.stopRemoteSession({ reason: "user closed mirror" });
+    } catch {
+      // ignore if session already closed
+    }
+    await closePhoneMirrorWindow();
+  }
+
+  // Trigger session connect/attach whenever target peer switches.
+  $effect(() => {
+    const peerId = targetPeerId;
+    const autoAttach = targetAutoAttach;
+    void peerSwitchSeq;
+    untrack(() => {
+      void connectToTarget(peerId, autoAttach);
+    });
+  });
+
+  // Dual-path frame pump: WebCodecs H.264 with automatic RGBA fallback.
+  $effect(() => {
+    const isActive = active;
+    const peerId = activePeerId;
+    const sid = status?.session_id ?? "";
+    const gen = sessionGen;
+    const hidden = pageHidden;
+    const useH264 = preferH264;
+    if (!isActive || !peerId || hidden) return;
+    void sid;
+    void gen;
+
+    const ctrl = new AbortController();
+    let cancelled = false;
+
+    if (useH264 && canvasEl) {
+      decoderMode = "HW/WebCodecs";
+      let latestSeq = 0;
+      let wcCount = 0;
+      let wcWindowStart = performance.now();
+      let lastKeyframeReqAt = -Infinity;
+
+      const triggerDebouncedKeyframe = () => {
+        if (cancelled || !active) return;
+        const t = performance.now();
+        if (t - lastKeyframeReqAt < 500) return;
+        lastKeyframeReqAt = t;
+        void api.screenKeyframe().catch(() => {});
+      };
+
+      const player = new WebCodecsH264Player({
+        canvas: canvasEl,
+        onFrame: (info) => {
+          if (cancelled) return;
+          frameSeq = Math.max(frameSeq, latestSeq || 1);
+          frameWidth = info.width;
+          frameHeight = info.height;
+          streamError = null;
+          decoderMode = "HW/WebCodecs";
+          applyVideoAspectResize(info.width, info.height);
+          wcCount += 1;
+          const t = performance.now();
+          if (t - wcWindowStart >= 1000) {
+            measuredFps = Math.round((wcCount * 1000) / (t - wcWindowStart));
+            wcCount = 0;
+            wcWindowStart = t;
+          }
+        },
+        onError: () => {
+          if (cancelled) return;
+          webcodecsFallback = true;
+          decoderMode = "RGBA";
+        },
+        onNeedKeyframe: triggerDebouncedKeyframe,
+      });
+      activeWcPlayer = player;
+
+      void runH264FramePump({
+        initialGen: 0,
+        fetchH264Frame: (afterSeq, timeoutMs, signal) => api.fetchScreenH264Frame(afterSeq, timeoutMs, signal),
+        player,
+        onPacketSubmitted: (pkt) => {
+          latestSeq = pkt.seq || pkt.gen;
+        },
+        onNeedKeyframe: triggerDebouncedKeyframe,
+        onFallback: () => {
+          if (cancelled) return;
+          webcodecsFallback = true;
+          decoderMode = "RGBA";
+        },
+        onError: (err) => {
+          if (cancelled) return;
+          streamError = err instanceof Error ? err.message : String(err);
+        },
+        isCancelled: () => cancelled,
+        signal: ctrl.signal,
+      });
+
+      return () => {
+        cancelled = true;
+        ctrl.abort();
+        if (activeWcPlayer === player) activeWcPlayer = null;
+        player.dispose();
+        clearInputQueueState();
+        imageDataCache = null;
+        void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+      };
+    }
+
+    decoderMode = "RGBA";
+    void runScreenFramePump({
+      initialSeq: 0,
+      fetchFrame: (afterSeq, timeoutMs, signal) => api.fetchScreenFrame(afterSeq, timeoutMs, signal),
+      parseFrame: parseBinaryFrame,
+      paintFrame: (decoded) => paintFrame(decoded.width, decoded.height, decoded.rgba),
+      onPainted: (decoded, fps) => {
+        frameSeq = decoded.seq;
+        frameWidth = decoded.width;
+        frameHeight = decoded.height;
+        streamError = null;
+        applyVideoAspectResize(decoded.width, decoded.height);
+        if (fps !== null) measuredFps = fps;
+      },
+      onError: (err) => {
+        if (cancelled) return;
+        streamError = err instanceof Error ? err.message : String(err);
+      },
+      isCancelled: () => cancelled,
+      signal: ctrl.signal,
+    });
+
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      clearInputQueueState();
+      imageDataCache = null;
+      void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+    };
+  });
+
+  // Track canvas bounding box for crisp pointer coordinate projection.
+  $effect(() => {
+    const el = canvasEl;
+    void frameWidth;
+    void frameHeight;
+    cachedCanvasBox = null;
+    if (!el) return;
+    const refreshBox = () => {
+      const r = el.getBoundingClientRect();
+      cachedCanvasBox = r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : null;
+    };
+    refreshBox();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(refreshBox) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", refreshBox);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", refreshBox);
+      cachedCanvasBox = null;
+    };
+  });
+
+  // Tauri native drag-and-drop directly onto the mirrored phone.
+  $effect(() => {
+    const peerId = activePeerId;
+    if (!peerId) {
+      dragOver = false;
+      return;
+    }
+    return listenFileDrops(
+      (paths) => void sendDroppedPaths(paths, peerId),
+      (over) => (dragOver = over),
+    );
+  });
+
+  onMount(() => {
+    let unlistenMirrorPeer: (() => void) | null = null;
+    let disposed = false;
+
+    void listenMirrorPeer((payload) => {
+      if (disposed) return;
+      targetPeerId = payload.peer_id;
+      if (payload.peer_name) targetPeerName = payload.peer_name;
+      targetAutoAttach = payload.auto_attach;
+      peerSwitchSeq += 1;
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenMirrorPeer = fn;
+    });
+
+    const unsubTransport = transport.subscribe(
+      null,
+      (ev) => {
+        if (ev.type === "snapshot" && ev.data && typeof ev.data === "object") {
+          const snap = ev.data as { devices?: Device[] };
+          if (Array.isArray(snap.devices)) {
+            const next = new Map<string, Device>();
+            for (const d of snap.devices) next.set(d.id, d);
+            devicesById = next;
+          }
+        } else if (ev.type === "device.updated" && ev.data && typeof ev.data === "object") {
+          const raw = ev.data as Record<string, unknown>;
+          const dev = ((raw.device as Device | undefined) ?? raw) as Device;
+          if (dev?.id) {
+            const next = new Map(devicesById);
+            next.set(dev.id, dev);
+            devicesById = next;
+          }
+        }
+      },
+      (st) => {
+        linkState = st;
+      },
+    );
+
+    const onHashChange = () => {
+      const parsed = parsePhoneMirrorHash(location.hash);
+      if (parsed.isMirror && parsed.peerId) {
+        targetPeerId = parsed.peerId;
+        if (parsed.peerName) targetPeerName = parsed.peerName;
+        targetAutoAttach = parsed.autoAttach;
+        peerSwitchSeq += 1;
+      }
+    };
+
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+    const onWinResize = () => {
+      if (Date.now() < selfResizeUntilMs || frameWidth <= 0 || frameHeight <= 0) return;
+      if (resizeTimer !== null) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        if (Date.now() < selfResizeUntilMs || frameWidth <= 0 || frameHeight <= 0) return;
+        const curW = window.innerWidth;
+        const curH = window.innerHeight;
+        const dw = Math.abs(curW - lastKnownWinW);
+        const dh = Math.abs(curH - lastKnownWinH);
+        const basis: "width" | "height" = dw >= dh ? "width" : "height";
+        const next = computeAspectLockedWindowSize(
+          frameWidth,
+          frameHeight,
+          curW,
+          curH,
+          currentChromeHeight(),
+          basis,
+        );
+        if (Math.abs(next.width - curW) > 4 || Math.abs(next.height - curH) > 4) {
+          selfResizeUntilMs = Date.now() + 400;
+          lastKnownWinW = next.width;
+          lastKnownWinH = next.height;
+          void resizePhoneMirrorWindow(next.width, next.height);
+        } else {
+          lastKnownWinW = curW;
+          lastKnownWinH = curH;
+        }
+      }, 140);
+    };
+
+    const onVis = () => {
+      pageHidden = document.hidden;
+      if (document.hidden && active) {
+        sendImmediate([{ kind: "release_all" }]);
+      }
+    };
+
+    const onBlur = () => {
+      canvasFocused = false;
+      if (active) sendImmediate([{ kind: "release_all" }]);
+    };
+
+    window.addEventListener("hashchange", onHashChange);
+    window.addEventListener("resize", onWinResize);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVis);
+
+    return () => {
+      disposed = true;
+      if (resizeTimer !== null) clearTimeout(resizeTimer);
+      unlistenMirrorPeer?.();
+      unsubTransport();
+      window.removeEventListener("hashchange", onHashChange);
+      window.removeEventListener("resize", onWinResize);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  });
+</script>
+
+<div
+  class="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)] select-none"
+  role="region"
+  aria-label="手机投屏小窗"
+  ondragenter={(e) => {
+    if (!activePeerId) return;
+    e.preventDefault();
+    htmlDragDepth += 1;
+    dragOver = true;
+  }}
+  ondragover={(e) => {
+    if (!activePeerId) return;
+    e.preventDefault();
+    dragOver = true;
+  }}
+  ondragleave={() => {
+    if (!activePeerId) return;
+    htmlDragDepth = Math.max(0, htmlDragDepth - 1);
+    if (htmlDragDepth === 0) dragOver = false;
+  }}
+  ondrop={(e) => void onShellDrop(e)}
+>
+  <header
+    bind:this={topBarEl}
+    data-tauri-drag-region
+    class="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--line)] bg-[var(--card-2)] px-2.5"
+  >
+    <div class="flex min-w-0 flex-1 items-center gap-1.5" data-tauri-drag-region>
+      <span class="dot" data-state={statusDotState}></span>
+      <span class="truncate text-[12px] font-semibold" data-tauri-drag-region>{displayPeerName}</span>
+      {#if frameWidth > 0 && frameHeight > 0}
+        <span class="mono rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] border border-[var(--line-2)]">
+          {frameWidth}×{frameHeight}
+        </span>
+      {/if}
+      {#if active}
+        <span class="mono rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--fg-2)] border border-[var(--line-2)]">
+          {measuredFps} FPS · {decoderMode === "HW/WebCodecs" ? "H264" : "RGBA"}
+        </span>
+      {/if}
+    </div>
+
+    <div class="flex shrink-0 items-center gap-1">
+      <button
+        type="button"
+        class="icon {alwaysOnTop ? 'text-[var(--accent)]' : ''}"
+        title={alwaysOnTop ? "取消窗口置顶" : "窗口置顶"}
+        aria-label={alwaysOnTop ? "取消窗口置顶" : "窗口置顶"}
+        aria-pressed={alwaysOnTop}
+        onclick={() => void toggleAlwaysOnTop()}
+      >
+        <Icon name={alwaysOnTop ? "pin" : "pin-off"} size={14} />
+      </button>
+
+      <button
+        type="button"
+        class="icon {scrcpyShortcuts ? 'text-[var(--accent)]' : ''}"
+        title={scrcpyShortcuts ? "scrcpy 快捷键开启（右键返回 / 中键主页）" : "scrcpy 快捷键关闭"}
+        aria-label="切换 scrcpy 快捷键模式"
+        aria-pressed={scrcpyShortcuts}
+        onclick={() => (scrcpyShortcuts = !scrcpyShortcuts)}
+      >
+        <Icon name="zap" size={14} />
+      </button>
+
+      <button
+        type="button"
+        class="icon {touchMode ? 'text-[var(--accent)]' : ''}"
+        title={touchMode ? "当前：直触模式（点击切换为鼠标模式）" : "当前：鼠标模式（点击切换为直触模式）"}
+        aria-label="切换触控/鼠标模式"
+        aria-pressed={touchMode}
+        onclick={() => (touchMode = !touchMode)}
+      >
+        <Icon name={touchMode ? "smartphone" : "mouse"} size={14} />
+      </button>
+
+      <button
+        type="button"
+        class="icon"
+        title="手机截屏 (PNG)"
+        aria-label="手机截屏"
+        disabled={!active}
+        onclick={() => void captureSnapshot()}
+      >
+        <Icon name="camera" size={14} />
+      </button>
+
+      <button
+        type="button"
+        class="icon hover:text-[var(--err)]"
+        title="停止投屏并关闭小窗"
+        aria-label="停止投屏并关闭小窗"
+        onclick={() => void closeMirror()}
+      >
+        <Icon name="x" size={14} />
+      </button>
+    </div>
+  </header>
+
+  <div class="relative flex flex-1 min-h-0 items-center justify-center bg-black touch-none">
+    <canvas
+      bind:this={canvasEl}
+      tabindex="0"
+      data-remote-canvas="1"
+      aria-label="{displayPeerName} 手机投屏画面"
+      class="block max-h-full max-w-full object-contain outline-none {canvasFocused ? 'ring-1 ring-[var(--accent)]' : ''}"
+      style="width: 100%; height: 100%; object-fit: contain;"
+      onpointermove={onPointerMove}
+      onpointerdown={onPointerDown}
+      onpointerup={onPointerUp}
+      onpointercancel={onPointerCancel}
+      onwheel={onWheel}
+      oncontextmenu={(e) => e.preventDefault()}
+      onkeydown={(e) => onKeyEvent(e, true)}
+      onkeyup={(e) => onKeyEvent(e, false)}
+      onfocus={() => (canvasFocused = true)}
+      onblur={onCanvasFocusOut}
+    ></canvas>
+
+    <!-- Hidden IME bridge textarea for WebView CJK/Unicode text input -->
+    <textarea
+      bind:this={imeInputEl}
+      data-ime-bridge="1"
+      aria-hidden="true"
+      tabindex="-1"
+      autocapitalize="off"
+      autocomplete="off"
+      spellcheck="false"
+      class="pointer-events-none fixed left-0 top-0 h-px w-px opacity-0"
+      onkeydown={(e) => onKeyEvent(e, true)}
+      onkeyup={(e) => onKeyEvent(e, false)}
+      oninput={(e) => {
+        const inputEv = e as unknown as InputEvent;
+        if (!inputEv.isComposing && !isImeComposing && imeInputEl) {
+          imeInputEl.value = "";
+        }
+      }}
+      oncompositionstart={() => (isImeComposing = true)}
+      oncompositionend={onImeCompositionEnd}
+      onfocus={() => (canvasFocused = true)}
+      onblur={onCanvasFocusOut}
+    ></textarea>
+
+    {#if dragOver}
+      <div
+        data-testid="mirror-drop-overlay"
+        class="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[var(--accent)] bg-black/75 px-4 text-center text-xs font-medium text-white backdrop-blur-xs"
+      >
+        <Icon name="upload" size={22} />
+        <span>松开以发送到手机（支持文件与 APK）</span>
+      </div>
+    {/if}
+
+    {#if streamError}
+      <div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 bg-black/80 px-5 text-center text-white">
+        <Icon name="alert-triangle" size={22} class="text-[var(--warn)]" />
+        <div class="text-xs font-medium">手机投屏连接中断</div>
+        <div class="max-w-[280px] text-[11px] text-white/75">{streamError}</div>
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={busy}
+          onclick={() => void connectToTarget(targetPeerId, false)}
+        >
+          <Icon name="refresh" size={12} />重新连接
+        </button>
+      </div>
+    {:else if frameSeq === 0}
+      <div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/60 text-xs text-white/80">
+        <Icon name="smartphone" size={20} />
+        <span>正在连接 {displayPeerName} 画面…</span>
+      </div>
+    {/if}
+  </div>
+
+  <div
+    bind:this={bottomBarEl}
+    class="flex h-10 shrink-0 items-center justify-around gap-0.5 border-t border-[var(--line)] bg-[var(--card-2)] px-1.5"
+    role="toolbar"
+    aria-label="手机硬件与导航按键"
+  >
+    <button type="button" class="icon" title="返回" aria-label="返回" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.BACK)}>
+      <Icon name="chevron-left" size={15} />
+    </button>
+    <button type="button" class="icon" title="主页" aria-label="主页" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.HOME)}>
+      <Icon name="home" size={14} />
+    </button>
+    <button type="button" class="icon" title="多任务 / 最近应用" aria-label="最近应用" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.RECENTS)}>
+      <Icon name="layers" size={14} />
+    </button>
+    <button type="button" class="icon" title="旋转屏幕" aria-label="旋转屏幕" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.ROTATE)}>
+      <Icon name="rotate-cw" size={14} />
+    </button>
+    <button type="button" class="icon" title="音量减" aria-label="音量减" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.VOLUME_DOWN)}>
+      <Icon name="volume-down" size={14} />
+    </button>
+    <button type="button" class="icon" title="音量加" aria-label="音量加" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.VOLUME_UP)}>
+      <Icon name="volume-up" size={14} />
+    </button>
+    <button type="button" class="icon" title="展开通知栏" aria-label="展开通知栏" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.NOTIFICATIONS)}>
+      <Icon name="bell" size={14} />
+    </button>
+    <button type="button" class="icon" title="电源 / 息屏" aria-label="电源 / 息屏" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.POWER)}>
+      <Icon name="power" size={14} />
+    </button>
+    <button type="button" class="icon" title="锁屏" aria-label="锁屏" disabled={!active} onclick={() => sendDeviceAction(DEVICE_ACTION.LOCK_SCREEN)}>
+      <Icon name="lock" size={14} />
+    </button>
+  </div>
+</div>

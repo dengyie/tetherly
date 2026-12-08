@@ -42,9 +42,10 @@
     listenTrayShown,
     listenWindowVisibility,
   } from "./lib/transport/tauri";
-  import { reconnectDaemon, restartDaemonService } from "./lib/shell/bridge";
+  import { openPhoneMirrorWindow, reconnectDaemon, restartDaemonService } from "./lib/shell/bridge";
+  import { parsePhoneMirrorHash } from "./lib/remote/phoneMirror";
   import { formatOfflineReason, lastSeq, linkDetail, linkState, subscribeLinkDetail } from "./lib/stores/link";
-  import { applyEvent, applySnapshot, initialDevices, type DevicesState } from "./lib/stores/devices";
+  import { applyEvent, applySnapshot, deviceDisplayName, initialDevices, type DevicesState } from "./lib/stores/devices";
   import { applyEvent as sysEvent, applySnapshot as sysSnapshot, initialSystem, type SystemState } from "./lib/stores/system";
   import { applyEvent as pairEvent, applySnapshot as pairSnapshot, initialPairing, type PairingState } from "./lib/stores/pairing";
   import { applyEvent as inputEvent, applySnapshot as inputSnapshot, initialInput, type InputState } from "./lib/stores/input";
@@ -75,6 +76,7 @@
   import Settings from "./routes/Settings.svelte";
   import Activity from "./routes/Activity.svelte";
   import Tray from "./routes/Tray.svelte";
+  import PhoneMirror from "./routes/PhoneMirror.svelte";
 
   export type SseEventRecord = {
     uid: number;
@@ -88,13 +90,21 @@
   // opens the frameless 380-wide window at index with the #tray fragment
   // (§6.3) — the compact single-screen view replaces sidebar + header.
   const isTrayPanel = $state(/^#tray(?:&|$)/.test(location.hash));
+  const isPhoneMirror = $state(parsePhoneMirrorHash(location.hash).isMirror);
   document.documentElement.dataset.tray = isTrayPanel ? "panel" : "main";
+  document.documentElement.dataset.mirror = isPhoneMirror ? "1" : "";
 
   function readFragmentToken(): string | null {
     const m = /(?:^#|&)token=([^&]*)/.exec(location.hash);
     if (!m) return null;
     const t = decodeURIComponent(m[1]);
-    const keep = isTrayPanel ? "#tray" : "";
+    let keep = "";
+    if (isTrayPanel) {
+      keep = "#tray";
+    } else if (isPhoneMirror) {
+      const stripped = location.hash.replace(/&token=[^&]*/g, "").replace(/^#token=[^&]*&?/, "#");
+      keep = stripped === "#" || stripped === "" ? "#phone-mirror" : stripped;
+    }
     history.replaceState(null, "", location.pathname + location.search + keep);
     sessionStorage.setItem("tetherly_token", t);
     return t;
@@ -305,6 +315,9 @@
     const client = new Api(t);
     activeTransport = t;
     api = client;
+    if (isPhoneMirror) {
+      return;
+    }
 
     let d = initialDevices();
     let s = initialSystem();
@@ -432,6 +445,7 @@
         });
     };
     refreshImpl = () => triggerHydration(0, true, true);
+    const handledMirrorSessionIds = new Set<string>();
 
     const unsubscribe = t.subscribe(
       null,
@@ -455,6 +469,32 @@
         }
 
         apply(ev);
+        if (!isTrayPanel && ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
+          const diag = ev.data as { kind?: unknown; payload?: unknown };
+          if (diag.kind === "remote_mirror_requested" && diag.payload && typeof diag.payload === "object") {
+            const payload = diag.payload as Record<string, unknown>;
+            const sessionId = typeof payload.session_id === "string" ? payload.session_id : "";
+            const peerId = typeof payload.peer_id === "string" ? payload.peer_id : "";
+            const rawName = typeof payload.peer_name === "string" ? payload.peer_name.trim() : "";
+            const screenW =
+              typeof payload.screen_width === "number" && payload.screen_width > 0 ? payload.screen_width : undefined;
+            const screenH =
+              typeof payload.screen_height === "number" && payload.screen_height > 0 ? payload.screen_height : undefined;
+            if (peerId && (!sessionId || !handledMirrorSessionIds.has(sessionId))) {
+              if (sessionId) handledMirrorSessionIds.add(sessionId);
+              const matched = d.byId.get(peerId);
+              const peerName = rawName || (matched ? deviceDisplayName(matched) : peerId);
+              pushToast(`收到手机投屏：${peerName}`, "info");
+              void openPhoneMirrorWindow({
+                peerId,
+                peerName,
+                width: screenW,
+                height: screenH,
+                autoAttach: true,
+              });
+            }
+          }
+        }
         if (isShelfInvalidation(ev)) shelfTick += 1;
         if (ev.type === "snapshot" || sec === "transfers" || ev.type === "transfers.changed") {
           if (ev.type === "transfers.changed") {
@@ -666,9 +706,13 @@
   );
 </script>
 
-<svelte:window onkeydown={isTrayPanel ? undefined : onShellKey} />
+<svelte:window onkeydown={isTrayPanel || isPhoneMirror ? undefined : onShellKey} />
 
-{#if isTrayPanel}
+{#if isPhoneMirror}
+  {#if api && activeTransport}
+    <PhoneMirror {api} transport={activeTransport} />
+  {/if}
+{:else if isTrayPanel}
   <div class="shell h-screen" data-tray="panel">
     <Tray
       {devices}

@@ -38,12 +38,18 @@
     runScreenFramePump,
     STREAM_STALL_MS,
   } from "../lib/remote/pump";
+  import { DEVICE_ACTION } from "../lib/remote/phoneMirror";
   import { WebCodecsH264Player } from "../lib/remote/webcodecs";
   import { listenFileDrops } from "../lib/shelf";
   import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
   import { isTauri, type TauriBridge } from "../lib/transport/tauri";
   import type { LinkState, Transport } from "../lib/transport/transport";
-  import { reconnectDaemon, restartDaemonService, type LinkDetail } from "../lib/shell/bridge";
+  import {
+    openPhoneMirrorWindow,
+    reconnectDaemon,
+    restartDaemonService,
+    type LinkDetail,
+  } from "../lib/shell/bridge";
   import { formatOfflineReason } from "../lib/stores/link";
   import AgentErrorRecovery from "../lib/ui/AgentErrorRecovery.svelte";
   import AlertBanner from "../lib/ui/AlertBanner.svelte";
@@ -247,11 +253,22 @@
   const activePeerId = $derived(status?.active ? status.peer_id || selectedPeer : "");
   const activeSessionId = $derived(status?.active ? status.session_id ?? "" : "");
   const hasFirstFrame = $derived(frameSeq > 0);
+  const isMobileMirrorSession = $derived(
+    active &&
+      (status?.peer_platform === "android" ||
+        status?.peer_platform === "ios" ||
+        status?.direction === "push_mirror" ||
+        status?.direction === "pull_mirror"),
+  );
   const zoomBaseWidth = $derived(
-    status?.screen_width && status.screen_width > 0 ? status.screen_width : frameWidth,
+    isMobileMirrorSession
+      ? (frameWidth > 0 ? frameWidth : (status?.screen_width ?? 0))
+      : (status?.screen_width && status.screen_width > 0 ? status.screen_width : frameWidth),
   );
   const zoomBaseHeight = $derived(
-    status?.screen_height && status.screen_height > 0 ? status.screen_height : frameHeight,
+    isMobileMirrorSession
+      ? (frameHeight > 0 ? frameHeight : (status?.screen_height ?? 0))
+      : (status?.screen_height && status.screen_height > 0 ? status.screen_height : frameHeight),
   );
   const canPanZoomed = $derived(!fitToContainer && zoomPct > 100);
   const preferH264 = $derived(
@@ -2065,6 +2082,81 @@
         </div>
       </div>
 
+      {#if isMobileMirrorSession}
+        <div
+          class="flex flex-wrap items-center gap-1.5 border-t border-[var(--line-2)] pt-2"
+          role="toolbar"
+          aria-label="移动端快捷操作栏"
+          data-testid="mobile-quick-actions"
+        >
+          <span class="mr-1 inline-flex items-center gap-1 text-[11.5px] text-[var(--muted)]">
+            <Icon name="smartphone" size={13} />手机控制
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={viewOnly}
+            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.BACK }])}
+          >
+            <Icon name="chevron-left" size={12} />返回
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={viewOnly}
+            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.HOME }])}
+          >
+            <Icon name="home" size={12} />主页
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={viewOnly}
+            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.RECENTS }])}
+          >
+            <Icon name="layers" size={12} />最近应用
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={viewOnly}
+            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.ROTATE }])}
+          >
+            <Icon name="rotate-cw" size={12} />旋转
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={viewOnly}
+            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.VOLUME_DOWN }])}
+          >
+            <Icon name="volume-down" size={12} />音量-
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={viewOnly}
+            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.VOLUME_UP }])}
+          >
+            <Icon name="volume-up" size={12} />音量+
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary ml-auto"
+            onclick={() =>
+              void openPhoneMirrorWindow({
+                peerId: activePeerId,
+                peerName: activeDeviceName,
+                width: frameWidth || undefined,
+                height: frameHeight || undefined,
+                autoAttach: true,
+              })}
+          >
+            <Icon name="external-link" size={12} />弹出独立小窗
+          </button>
+        </div>
+      {/if}
+
       <div class="flex flex-wrap items-center gap-3 border-t border-[var(--line-2)] pt-2 text-[11.5px] text-[var(--muted)]">
         <StatusIndicator status={sessionIndicator.tone} label={sessionIndicator.label} pingMs={status?.rtt_ms ?? null} />
         {#if active}
@@ -2327,7 +2419,7 @@
     data-remote-stage="1"
     role="region"
     aria-label="远程桌面画面区域"
-    class="panel relative flex w-full flex-1 flex-col overflow-auto bg-[#0b0e14] p-2 {isFullscreen
+    class="panel relative flex w-full flex-1 flex-col overflow-auto touch-none bg-[#0b0e14] p-2 {isFullscreen
       ? 'h-full min-h-full rounded-none border-0'
       : 'min-h-[440px] h-[clamp(440px,calc(100vh-220px),100vh)]'} {canvasFocused
       ? 'ring-2 ring-[var(--accent)]'
@@ -2427,7 +2519,7 @@
         tabindex="0"
         data-remote-canvas="1"
         aria-label="{activeDeviceName} 远程桌面画布"
-        class="m-auto block rounded border border-white/10 outline-none focus:ring-2 focus:ring-[var(--accent)] {panState
+        class="m-auto block touch-none rounded border border-white/10 outline-none focus:ring-2 focus:ring-[var(--accent)] {panState
           ? 'cursor-grabbing'
           : spaceHeld
             ? 'cursor-grab'

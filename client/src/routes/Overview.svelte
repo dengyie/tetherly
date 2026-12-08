@@ -4,8 +4,9 @@
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
   import type { PairingState } from "../lib/stores/pairing";
-  import type { Inbox, Transfers } from "../lib/api/gen/api";
+  import type { Inbox, PinGrant, Transfers } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qr";
   import type { LinkState } from "../lib/transport/transport";
   import { isTauri, reconnectDaemon, restartDaemonService, type LinkDetail } from "../lib/shell/bridge";
   import { formatOfflineReason } from "../lib/stores/link";
@@ -77,6 +78,7 @@
   const canRelease = $derived(away && driving);
 
   let pin = $state("");
+  let pinGrantMeta = $state<PinGrant | null>(null);
   let pinBusy = $state(false);
   let clipBusy = $state(false);
   let renamingLocal = $state(false);
@@ -105,18 +107,26 @@
     return () => clearInterval(id);
   });
 
-  async function runPin(op: () => Promise<{ pin: string; expires_in_secs?: number } | null>) {
+  const qrSvg = $derived.by(() => {
+    if (!pin || !pinGrantMeta?.pair_uri) return null;
+    const matrix = encodeQrMatrix(pinGrantMeta.pair_uri);
+    return matrix ? qrMatrixToSvgPath(matrix) : null;
+  });
+
+  async function runPin(op: () => Promise<PinGrant | null>) {
     pinBusy = true;
     await withToast(async () => {
       const rep = await op();
       if (rep) {
         pin = rep.pin;
+        pinGrantMeta = rep;
         if (typeof rep.expires_in_secs === "number" && rep.expires_in_secs > 0) {
           remainingSecs = rep.expires_in_secs;
           totalWindowSecs = Math.max(rep.expires_in_secs, 60);
         }
       } else {
         pin = "";
+        pinGrantMeta = null;
       }
     });
     pinBusy = false;
@@ -168,6 +178,43 @@
     pushToast("自动复制失败，已选中 PIN 请按 Ctrl/Cmd+C 手动复制", "warning", 5000);
   }
 
+  async function copyPairUri() {
+    const uri = pinGrantMeta?.pair_uri;
+    if (!uri) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(uri);
+        pushToast("配对链接已复制到剪贴板", "success");
+        return;
+      } catch {
+        // Fall through to execCommand fallback.
+      }
+    }
+    if (typeof document !== "undefined") {
+      let ok = false;
+      const ta = document.createElement("textarea");
+      ta.value = uri;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      try {
+        ta.select();
+        ta.setSelectionRange(0, uri.length);
+        ok = typeof document.execCommand === "function" && document.execCommand("copy");
+      } catch {
+        ok = false;
+      } finally {
+        ta.remove();
+      }
+      if (ok) {
+        pushToast("配对链接已复制到剪贴板", "success");
+        return;
+      }
+    }
+    pushToast("复制配对链接失败，请手动复制", "warning", 5000);
+  }
+
   async function syncClipboard() {
     if (clipBusy) return;
     clipBusy = true;
@@ -180,7 +227,10 @@
 
   let wasActive = false;
   $effect(() => {
-    if (wasActive && !pinActive) pin = "";
+    if (wasActive && !pinActive) {
+      pin = "";
+      pinGrantMeta = null;
+    }
     wasActive = pinActive;
   });
 
@@ -381,6 +431,34 @@
               </button>
             </div>
             <div class="sub mt-1">在另一台设备上输入此 PIN 完成配对</div>
+            {#if qrSvg && pinGrantMeta?.pair_uri}
+              <div class="mt-3 flex flex-col items-center gap-2" data-testid="pair-qr-panel">
+                <div class="bg-white p-2.5 rounded-lg inline-flex shadow-xs">
+                  <svg
+                    width="148"
+                    height="148"
+                    viewBox="0 0 {qrSvg.viewBoxSize} {qrSvg.viewBoxSize}"
+                    shape-rendering="crispEdges"
+                    role="img"
+                    aria-label="手机扫码配对二维码"
+                    class="text-black"
+                  >
+                    <path d={qrSvg.path} fill="currentColor" />
+                  </svg>
+                </div>
+                {#if pinGrantMeta.addrs && pinGrantMeta.addrs.length > 0}
+                  <div class="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[var(--muted)]">
+                    <span>候选地址：</span>
+                    {#each pinGrantMeta.addrs as addr (addr)}
+                      <span class="badge mono">{addr}{pinGrantMeta.port ? `:${pinGrantMeta.port}` : ""}</span>
+                    {/each}
+                  </div>
+                {/if}
+                <button type="button" class="btn btn-sm" onclick={() => void copyPairUri()}>
+                  <Icon name="qr-code" size={13} />复制配对链接
+                </button>
+              </div>
+            {/if}
           </div>
         </div>
       {/if}
