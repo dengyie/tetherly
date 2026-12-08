@@ -1,49 +1,86 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! The Android client: dial the desktop's 45717 control port, pair with the
 //! 8-digit PIN (first run) or resume the Noise IK session (afterwards), then
-//! forward notifications as `notify.push`. No OS calls live here — only TCP
-//! plus the shared crate stack — so the whole path is testable on the host.
+//! multiplex notifications, clipboard, capability updates, and remote session
+//! signaling over an event-driven `tokio::select!` loop.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tetherly_core::frame::{
-    decode_unix_ms, ping, pong, NotifyReply, TYPE_NOTIFY_REPLY, TYPE_PING, TYPE_PONG,
+    decode_unix_ms, ping, pong, CapsUpdate, ClipSet, InnerFrame, NotifyReply, TYPE_CAPS_UPDATE,
+    TYPE_CLIP_SET, TYPE_NOTIFY_REPLY, TYPE_PING, TYPE_PONG, TYPE_REMOTE_SESSION_CLOSE,
+    TYPE_REMOTE_SESSION_REQUEST, TYPE_REMOTE_SESSION_RESP,
 };
 use tetherly_core::liveness::Liveness;
 use tetherly_core::ports::{Clock, MemoryTrustStore, SystemClock};
 use tetherly_core::session::LockoutTable;
-use tetherly_core::{DeviceId, NotifyPush, TcpLimiter};
+use tetherly_core::{
+    DeviceId, NotifyPush, RemoteSessionCloseFrame, RemoteSessionDirection,
+    RemoteSessionRequestFrame, RemoteSessionRespFrame, TcpLimiter,
+};
 use tetherly_crypto::identity::Identity;
-use tetherly_net::session::{dial_session, ActiveSession, SessionConfig, HANDSHAKE_TIMEOUT};
+use tetherly_net::session::{
+    dial_session, ActiveSession, SessionConfig, FILE_PORT, HANDSHAKE_TIMEOUT, INPUT_PORT,
+    SCREEN_PORT,
+};
 use tetherly_net::NetError;
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::store::{load_or_create_identity, load_trust, save_trust, StoreError};
 
-/// Phone capability advertisement: it produces notifications and clipboard and
-/// can send files, but it is not a desktop — never `input` or `screen`.
-const PHONE_CAPS: &[&str] = &["notify", "clip", "file"];
+/// Bidirectional phone capabilities advertised in `Hello`.
+const PHONE_CAPS: &[&str] = &[
+    "notify",
+    "clip",
+    "file",
+    "screen",
+    "screencodecs=h264",
+    "screendisplays=1",
+    "input",
+    "inputunits=10000",
+    "inputunicode=1",
+    "inputtouch=1",
+    "mobileactions=1",
+    "reverse_mirror=1",
+];
 
-/// How long a blocking read waits before the loop re-drains the outbox. Keeps
-/// notification egress latency well inside the M1.1 budget without a second
-/// task fighting the session's single `&mut`.
-const RECV_TICK: Duration = Duration::from_millis(150);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MULTI_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
 const INBOX_MAX_LEN: usize = 256;
+const OUTBOUND_QUEUE_CAP: usize = 256;
+const REMOTE_SIGNAL_CAP: usize = 32;
 
 /// Connection state, mirrored to the UI. Codes are stable across the JNI edge.
 pub const STATE_IDLE: i32 = 0;
 pub const STATE_CONNECTING: i32 = 1;
 pub const STATE_CONNECTED: i32 = 2;
 pub const STATE_ERROR: i32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerPorts {
+    pub screen_port: u16,
+    pub input_port: u16,
+    pub file_port: u16,
+}
+
+impl Default for PeerPorts {
+    fn default() -> Self {
+        Self {
+            screen_port: SCREEN_PORT,
+            input_port: INPUT_PORT,
+            file_port: FILE_PORT,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum Inner {
@@ -76,11 +113,29 @@ pub enum ClientError {
 /// call from any thread: the JNI layer keeps one and the listener enqueues.
 #[derive(Clone)]
 pub struct SessionHandle {
-    outbox: SyncSender<NotifyPush>,
+    outbound_tx: mpsc::Sender<InnerFrame>,
     /// Inbound quick replies from the desktop, drained by the JNI layer so the
     /// Kotlin service can fire the notification's reply action.
     inbox: Arc<Mutex<Vec<NotifyReply>>>,
+    /// Inbound clipboard text from the desktop (never logged).
+    clips: Arc<Mutex<Vec<String>>>,
+    clip_seq: Arc<AtomicU64>,
+    /// Inbound desktop-initiated `PullMirror` requests.
+    pull_mirror_requests: Arc<Mutex<Vec<RemoteSessionRequestFrame>>>,
+    /// Pending `RemoteSessionRespFrame`s indexed by `session_id`.
+    remote_resps: Arc<Mutex<VecDeque<RemoteSessionRespFrame>>>,
+    remote_resp_notify: Arc<tokio::sync::Notify>,
+    /// Session IDs closed by peer via `RemoteSessionCloseFrame`.
+    remote_closes: Arc<Mutex<VecDeque<String>>>,
+    remote_close_notify: Arc<tokio::sync::Notify>,
     state: Arc<Mutex<Inner>>,
+    active_addr: Arc<Mutex<Option<SocketAddr>>>,
+    peer_ports: Arc<Mutex<PeerPorts>>,
+    peer_platform: Arc<Mutex<Option<String>>>,
+    identity: Arc<Identity>,
+    trust: Arc<Mutex<MemoryTrustStore>>,
+    device_name: Arc<String>,
+    runtime: tokio::runtime::Handle,
     stop: Arc<AtomicBool>,
     stop_notify: Arc<tokio::sync::Notify>,
 }
@@ -89,19 +144,102 @@ impl SessionHandle {
     /// Queue a notification. Returns false when no session is connected so the
     /// caller can log honestly instead of pretending it was delivered.
     pub fn notify(&self, push: NotifyPush) -> bool {
+        let Ok(frame) = push.to_frame() else {
+            return false;
+        };
+        self.send_control_frame(frame)
+    }
+
+    /// Queue a clipboard text update to the connected peer. Never logs `text`.
+    pub fn send_clip(&self, text: String) -> bool {
+        let seq = self.clip_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let Ok(clip) = ClipSet::text(seq, text) else {
+            return false;
+        };
+        let Ok(frame) = clip.to_frame() else {
+            return false;
+        };
+        self.send_control_frame(frame)
+    }
+
+    /// Queue any control-plane frame onto the active 45717 session.
+    pub fn send_control_frame(&self, frame: InnerFrame) -> bool {
         if !matches!(
             *self.state.lock().unwrap_or_else(|e| e.into_inner()),
             Inner::Connected(_)
         ) {
             return false;
         }
-        self.outbox.try_send(push).is_ok()
+        self.outbound_tx.try_send(frame).is_ok()
     }
 
     /// Take every reply received since the last call. Single-use: a reply is
     /// handed out once so the phone never fires the same quick-reply twice.
     pub fn take_replies(&self) -> Vec<NotifyReply> {
         std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Drain inbound clipboard text items received since the last call.
+    pub fn take_clips(&self) -> Vec<String> {
+        std::mem::take(&mut *self.clips.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Drain desktop-initiated `PullMirror` requests received since the last call.
+    pub fn take_pull_mirror_requests(&self) -> Vec<RemoteSessionRequestFrame> {
+        std::mem::take(
+            &mut *self
+                .pull_mirror_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Wait up to `timeout` for a `RemoteSessionRespFrame` matching `session_id`.
+    pub async fn wait_remote_resp(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Option<RemoteSessionRespFrame> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.remote_resp_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut resps = self.remote_resps.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = resps.iter().position(|r| r.session_id == session_id) {
+                    return resps.remove(pos);
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            if tokio::time::timeout(deadline - now, notified)
+                .await
+                .is_err()
+            {
+                let mut resps = self.remote_resps.lock().unwrap_or_else(|e| e.into_inner());
+                return resps
+                    .iter()
+                    .position(|r| r.session_id == session_id)
+                    .and_then(|pos| resps.remove(pos));
+            }
+        }
+    }
+
+    pub(crate) fn take_remote_close(&self, session_id: &str) -> bool {
+        let mut closes = self.remote_closes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = closes.iter().position(|id| id == session_id) {
+            closes.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn remote_close_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.remote_close_notify.clone()
     }
 
     pub fn state_code(&self) -> i32 {
@@ -122,6 +260,37 @@ impl SessionHandle {
         }
     }
 
+    pub fn active_addr(&self) -> Option<SocketAddr> {
+        *self.active_addr.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn peer_ports(&self) -> PeerPorts {
+        *self.peer_ports.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn peer_platform(&self) -> Option<String> {
+        self.peer_platform
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    pub fn trust(&self) -> Arc<Mutex<MemoryTrustStore>> {
+        self.trust.clone()
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
+    }
+
     /// Ask the loop to stop. Idempotent; wakes any blocked dial/backoff wait immediately.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -129,7 +298,7 @@ impl SessionHandle {
     }
 }
 
-/// One Android client. `start` consumes it and spawns the worker thread.
+/// One Android client. `start` / `start_multi` consumes it and spawns the worker thread.
 pub struct AndroidClient {
     identity: Identity,
     data_dir: PathBuf,
@@ -162,49 +331,91 @@ impl AndroidClient {
         *self.identity.id_pk()
     }
 
-    /// Spawn the connect/reconnect loop on a dedicated thread. Returns a handle
-    /// immediately; the thread lives until `handle.stop()` or process exit.
-    /// `once` makes the loop return after the first successful dial (tests).
+    /// Spawn the connect/reconnect loop on a dedicated thread for a single endpoint.
     pub fn start(self, addr: SocketAddr, pin: Option<[u8; 8]>, once: bool) -> SessionHandle {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<NotifyPush>(256);
+        self.start_multi(vec![addr], pin, once)
+    }
+
+    /// Spawn the connect/reconnect loop on a dedicated thread, trying `addrs` in
+    /// priority order on each connect/reconnect attempt.
+    pub fn start_multi(
+        self,
+        addrs: Vec<SocketAddr>,
+        pin: Option<[u8; 8]>,
+        once: bool,
+    ) -> SessionHandle {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build android tokio runtime");
+        let rt_handle = rt.handle().clone();
+
+        let (outbound_tx, outbound_rx) = mpsc::channel::<InnerFrame>(OUTBOUND_QUEUE_CAP);
         let state = Arc::new(Mutex::new(Inner::Idle));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(tokio::sync::Notify::new());
         let inbox = Arc::new(Mutex::new(Vec::new()));
+        let clips = Arc::new(Mutex::new(Vec::new()));
+        let pull_mirror_requests = Arc::new(Mutex::new(Vec::new()));
+        let remote_resps = Arc::new(Mutex::new(VecDeque::new()));
+        let remote_resp_notify = Arc::new(tokio::sync::Notify::new());
+        let remote_closes = Arc::new(Mutex::new(VecDeque::new()));
+        let remote_close_notify = Arc::new(tokio::sync::Notify::new());
+        let active_addr = Arc::new(Mutex::new(None));
+        let peer_ports = Arc::new(Mutex::new(PeerPorts::default()));
+        let peer_platform = Arc::new(Mutex::new(None));
+        let identity = Arc::new(self.identity);
+        let device_name = Arc::new(self.name);
+
         let handle = SessionHandle {
-            outbox: tx,
+            outbound_tx,
             inbox: inbox.clone(),
+            clips: clips.clone(),
+            clip_seq: Arc::new(AtomicU64::new(0)),
+            pull_mirror_requests: pull_mirror_requests.clone(),
+            remote_resps: remote_resps.clone(),
+            remote_resp_notify: remote_resp_notify.clone(),
+            remote_closes: remote_closes.clone(),
+            remote_close_notify: remote_close_notify.clone(),
             state: state.clone(),
+            active_addr: active_addr.clone(),
+            peer_ports: peer_ports.clone(),
+            peer_platform: peer_platform.clone(),
+            identity: identity.clone(),
+            trust: self.trust.clone(),
+            device_name: device_name.clone(),
+            runtime: rt_handle,
             stop: stop.clone(),
             stop_notify: stop_notify.clone(),
         };
+
         let worker = Worker {
-            identity: self.identity,
+            identity,
             data_dir: self.data_dir,
-            name: self.name,
+            name: device_name,
             trust: self.trust,
-            addr,
+            addrs,
             pin,
             once,
             state,
+            active_addr,
+            peer_ports,
+            peer_platform,
             stop,
             stop_notify,
             inbox,
+            clips,
+            pull_mirror_requests,
+            remote_resps,
+            remote_resp_notify,
+            remote_closes,
+            remote_close_notify,
         };
+
         std::thread::Builder::new()
             .name("tetherly-android".into())
             .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        warn!(%e, "android runtime build failed");
-                        return;
-                    }
-                };
-                rt.block_on(worker.run_loop(rx));
+                rt.block_on(worker.run_loop(outbound_rx));
             })
             .expect("spawn android session thread");
         handle
@@ -238,11 +449,7 @@ fn session_config(
 }
 
 /// Measure the phone→desktop→phone round-trip over the real session, one sample
-/// per ping the desktop answers with its pong. This is the transport-latency
-/// half of the M1.1 budget: on the phone the listener callback→enqueue and
-/// enqueue→socket are microseconds, and the desktop's ingest→candidate is
-/// microseconds too, so RTT (and RTT/2) is the honest end-to-end proxy. Runs
-/// on host or device; returns per-sample microseconds in send order.
+/// per ping the desktop answers with its pong.
 pub async fn rtt_bench(
     addr: SocketAddr,
     data_dir: PathBuf,
@@ -295,18 +502,47 @@ pub async fn rtt_bench(
     Ok(samples)
 }
 
+fn parse_port_cap(caps: &[String], prefix: &str) -> Option<u16> {
+    caps.iter().find_map(|c| {
+        c.strip_prefix(prefix)
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&p| p != 0)
+    })
+}
+
+fn apply_caps_ports(ports: &mut PeerPorts, caps: &[String]) {
+    if let Some(p) = parse_port_cap(caps, "screenport=") {
+        ports.screen_port = p;
+    }
+    if let Some(p) = parse_port_cap(caps, "inputport=") {
+        ports.input_port = p;
+    }
+    if let Some(p) = parse_port_cap(caps, "fileport=") {
+        ports.file_port = p;
+    }
+}
+
 struct Worker {
-    identity: Identity,
+    identity: Arc<Identity>,
     data_dir: PathBuf,
-    name: String,
+    name: Arc<String>,
     trust: Arc<Mutex<MemoryTrustStore>>,
-    addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     pin: Option<[u8; 8]>,
     once: bool,
     state: Arc<Mutex<Inner>>,
+    active_addr: Arc<Mutex<Option<SocketAddr>>>,
+    peer_ports: Arc<Mutex<PeerPorts>>,
+    peer_platform: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     stop_notify: Arc<tokio::sync::Notify>,
     inbox: Arc<Mutex<Vec<NotifyReply>>>,
+    clips: Arc<Mutex<Vec<String>>>,
+    pull_mirror_requests: Arc<Mutex<Vec<RemoteSessionRequestFrame>>>,
+    remote_resps: Arc<Mutex<VecDeque<RemoteSessionRespFrame>>>,
+    remote_resp_notify: Arc<tokio::sync::Notify>,
+    remote_closes: Arc<Mutex<VecDeque<String>>>,
+    remote_close_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Worker {
@@ -316,7 +552,7 @@ impl Worker {
 
     fn session_config(&self) -> SessionConfig {
         session_config(
-            self.identity.clone(),
+            (*self.identity).clone(),
             &self.name,
             self.pin,
             self.trust.clone(),
@@ -330,7 +566,11 @@ impl Worker {
         }
     }
 
-    async fn run_loop(&self, rx: Receiver<NotifyPush>) {
+    async fn run_loop(&self, mut outbound_rx: mpsc::Receiver<InnerFrame>) {
+        if self.addrs.is_empty() {
+            self.set(Inner::Error("no target addresses".to_string()));
+            return;
+        }
         let mut backoff = RECONNECT_MIN;
         loop {
             let stop_dial = self.stop_notify.notified();
@@ -342,29 +582,43 @@ impl Worker {
             self.set(Inner::Connecting);
             let dial_res = tokio::select! {
                 _ = &mut stop_dial => return,
-                res = self.dial() => res,
+                res = self.dial_any() => res,
             };
             match dial_res {
                 Ok(mut sess) => {
                     let peer = sess.peer_id.clone();
                     info!(peer = %peer, "android session up");
                     self.persist_trust();
+                    *self.active_addr.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(sess.peer_addr);
+                    *self.peer_platform.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(sess.peer_hello.platform.clone());
+                    {
+                        let mut ports = self.peer_ports.lock().unwrap_or_else(|e| e.into_inner());
+                        *ports = PeerPorts::default();
+                        apply_caps_ports(&mut ports, &sess.peer_hello.caps);
+                    }
                     self.set(Inner::Connected(peer));
                     backoff = RECONNECT_MIN;
-                    let outcome = self.serve(&mut sess, &rx).await;
-                    self.set(Inner::Idle);
+                    let outcome = self.serve(&mut sess, &mut outbound_rx).await;
+                    *self.active_addr.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     match outcome {
-                        Ok(()) => {}
-                        Err(e) => warn!(%e, "android session ended"),
+                        Ok(()) => {
+                            self.set(Inner::Idle);
+                        }
+                        Err(e) => {
+                            warn!(%e, "android session ended");
+                            self.set(Inner::Error(e.to_string()));
+                        }
                     }
-                    if self.once {
+                    if self.once || self.stop.load(Ordering::SeqCst) {
                         return;
                     }
                 }
                 Err(e) => {
                     warn!(%e, "android dial failed");
                     self.set(Inner::Error(e.to_string()));
-                    if self.once {
+                    if self.once || self.stop.load(Ordering::SeqCst) {
                         return;
                     }
                 }
@@ -383,8 +637,12 @@ impl Worker {
         }
     }
 
-    async fn dial(&self) -> Result<ActiveSession, NetError> {
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
+    async fn dial_one(
+        &self,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<ActiveSession, NetError> {
+        let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
             .await
             .map_err(|_| {
                 NetError::Io(std::io::Error::new(
@@ -393,8 +651,32 @@ impl Worker {
                 ))
             })??;
         let _ = stream.set_nodelay(true);
-        let peer_addr = stream.peer_addr().unwrap_or(self.addr);
+        let peer_addr = stream.peer_addr().unwrap_or(addr);
         dial_session(stream, peer_addr, &self.session_config()).await
+    }
+
+    async fn dial_any(&self) -> Result<ActiveSession, NetError> {
+        let per_addr_timeout = if self.addrs.len() > 1 {
+            MULTI_CONNECT_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        let mut last_err: Option<NetError> = None;
+        for &addr in &self.addrs {
+            if self.stop.load(Ordering::SeqCst) {
+                return Err(NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stopped",
+                )));
+            }
+            match self.dial_one(addr, per_addr_timeout).await {
+                Ok(sess) => return Ok(sess),
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or(NetError::Timeout))
     }
 
     fn push_inbox_reply(inbox: &Mutex<Vec<NotifyReply>>, reply: NotifyReply) {
@@ -408,65 +690,174 @@ impl Worker {
         guard.push(reply);
     }
 
+    fn push_clip(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let mut guard = self.clips.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= INBOX_MAX_LEN {
+            let overflow = guard.len() + 1 - INBOX_MAX_LEN;
+            guard.drain(0..overflow);
+        }
+        guard.push(text);
+    }
+
+    fn push_pull_mirror(&self, req: RemoteSessionRequestFrame) {
+        let mut guard = self
+            .pull_mirror_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|r| r.session_id != req.session_id);
+        if guard.len() >= REMOTE_SIGNAL_CAP {
+            let overflow = guard.len() + 1 - REMOTE_SIGNAL_CAP;
+            guard.drain(0..overflow);
+        }
+        guard.push(req);
+    }
+
+    fn push_remote_resp(&self, resp: RemoteSessionRespFrame) {
+        {
+            let mut guard = self.remote_resps.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|r| r.session_id != resp.session_id);
+            if guard.len() >= REMOTE_SIGNAL_CAP {
+                guard.pop_front();
+            }
+            guard.push_back(resp);
+        }
+        self.remote_resp_notify.notify_waiters();
+    }
+
+    fn push_remote_close(&self, session_id: String) {
+        {
+            let mut guard = self.remote_closes.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|s| s == &session_id) {
+                if guard.len() >= REMOTE_SIGNAL_CAP {
+                    guard.pop_front();
+                }
+                guard.push_back(session_id);
+            }
+        }
+        self.remote_close_notify.notify_waiters();
+    }
+
+    async fn handle_inbound(
+        &self,
+        sess: &mut ActiveSession,
+        frame: InnerFrame,
+    ) -> Result<(), NetError> {
+        match frame.ty {
+            TYPE_PING => {
+                let ts = decode_unix_ms(&frame.payload).unwrap_or(0);
+                sess.send_bounded(pong(ts)).await?;
+            }
+            TYPE_PONG => {}
+            TYPE_NOTIFY_REPLY => match NotifyReply::from_payload(&frame.payload) {
+                Ok(reply) => Self::push_inbox_reply(&self.inbox, reply),
+                Err(e) => warn!(%e, "malformed notify.reply dropped"),
+            },
+            TYPE_CLIP_SET => match ClipSet::from_payload(&frame.payload) {
+                Ok(clip) => {
+                    if let Some(text) = clip.text {
+                        self.push_clip(text);
+                    }
+                }
+                Err(e) => warn!(%e, "malformed clip.set dropped"),
+            },
+            TYPE_CAPS_UPDATE => match CapsUpdate::from_payload(&frame.payload) {
+                Ok(update) => {
+                    let mut ports = self.peer_ports.lock().unwrap_or_else(|e| e.into_inner());
+                    apply_caps_ports(&mut ports, &update.caps);
+                }
+                Err(e) => warn!(%e, "malformed caps.update dropped"),
+            },
+            TYPE_REMOTE_SESSION_REQUEST => {
+                match RemoteSessionRequestFrame::from_payload(&frame.payload) {
+                    Ok(mut req) => {
+                        req.sanitize();
+                        if !req.session_id.is_empty()
+                            && req.effective_direction() == RemoteSessionDirection::PullMirror
+                        {
+                            self.push_pull_mirror(req);
+                        }
+                    }
+                    Err(e) => warn!(%e, "malformed remote_session.request dropped"),
+                }
+            }
+            TYPE_REMOTE_SESSION_RESP => {
+                match RemoteSessionRespFrame::from_payload(&frame.payload) {
+                    Ok(mut resp) => {
+                        resp.sanitize();
+                        if !resp.session_id.is_empty() {
+                            self.push_remote_resp(resp);
+                        }
+                    }
+                    Err(e) => warn!(%e, "malformed remote_session.resp dropped"),
+                }
+            }
+            TYPE_REMOTE_SESSION_CLOSE => {
+                match RemoteSessionCloseFrame::from_payload(&frame.payload) {
+                    Ok(mut close) => {
+                        close.sanitize();
+                        if !close.session_id.is_empty() {
+                            self.push_remote_close(close.session_id);
+                        }
+                    }
+                    Err(e) => warn!(%e, "malformed remote_session.close dropped"),
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     async fn serve(
         &self,
         sess: &mut ActiveSession,
-        rx: &Receiver<NotifyPush>,
+        outbound_rx: &mut mpsc::Receiver<InnerFrame>,
     ) -> Result<(), NetError> {
         let clock = SystemClock;
         let mut liveness = Liveness::new(clock.monotonic_ms());
-        let mut last_ping_ms = clock.monotonic_ms();
+        let mut heartbeat = tokio::time::interval(liveness.heartbeat());
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
         let mut sent = 0u64;
+
         loop {
+            let stop_notified = self.stop_notify.notified();
+            tokio::pin!(stop_notified);
+            stop_notified.as_mut().enable();
             if self.stop.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            // Drain queued notifications first (non-blocking), then wait a
-            // short tick for anything inbound. The desktop sends pings; we
-            // answer them so the session stays healthy.
-            loop {
-                match rx.try_recv() {
-                    Ok(push) => {
-                        sess.send_bounded(push.to_frame()?).await?;
-                        sent += 1;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return Ok(()),
+
+            tokio::select! {
+                biased;
+                _ = &mut stop_notified => {
+                    return Ok(());
                 }
-            }
-            // Single-shot harness: one delivered notification is the proof.
-            if self.once && sent > 0 {
-                return Ok(());
-            }
-            match tokio::time::timeout(RECV_TICK, sess.recv_inner()).await {
-                Ok(Ok(frame)) => {
-                    liveness.on_inbound(clock.monotonic_ms());
-                    if frame.ty == TYPE_PING {
-                        let ts = decode_unix_ms(&frame.payload).unwrap_or(0);
-                        sess.send_bounded(pong(ts)).await?;
-                    } else if frame.ty == TYPE_NOTIFY_REPLY {
-                        // A quick reply typed on the desktop. Queue it for the
-                        // JNI layer to fire the notification's reply action.
-                        // The text is user content and is never logged.
-                        match NotifyReply::from_payload(&frame.payload) {
-                            Ok(reply) => Self::push_inbox_reply(&self.inbox, reply),
-                            Err(e) => warn!(%e, "malformed notify.reply dropped"),
+                outbound = outbound_rx.recv() => {
+                    match outbound {
+                        Some(frame) => {
+                            sess.send_bounded(frame).await?;
+                            sent += 1;
+                            if self.once && sent > 0 {
+                                return Ok(());
+                            }
                         }
+                        None => return Ok(()),
                     }
-                    // NotifyDismiss / Caps / Unknown: nothing for a phone to do.
                 }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
+                inbound = sess.recv_inner() => {
+                    let frame = inbound?;
+                    liveness.on_inbound(clock.monotonic_ms());
+                    self.handle_inbound(sess, frame).await?;
+                }
+                _ = heartbeat.tick() => {
                     let now_mono = clock.monotonic_ms();
                     if liveness.is_expired(now_mono) {
                         return Err(NetError::Timeout);
                     }
-                    if now_mono.saturating_sub(last_ping_ms)
-                        >= liveness.heartbeat().as_millis() as u64
-                    {
-                        last_ping_ms = now_mono;
-                        sess.send_bounded(ping(clock.unix_ms())).await?;
-                    }
+                    sess.send_bounded(ping(clock.unix_ms())).await?;
                 }
             }
         }
@@ -478,10 +869,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phone_caps_exclude_desktop_roles() {
-        assert!(PHONE_CAPS.contains(&"notify"));
-        assert!(!PHONE_CAPS.contains(&"input"));
-        assert!(!PHONE_CAPS.contains(&"screen"));
+    fn phone_caps_advertise_bidirectional_mobile_capabilities() {
+        for expected in [
+            "notify",
+            "clip",
+            "file",
+            "screen",
+            "screencodecs=h264",
+            "screendisplays=1",
+            "input",
+            "inputunits=10000",
+            "inputunicode=1",
+            "inputtouch=1",
+            "mobileactions=1",
+            "reverse_mirror=1",
+        ] {
+            assert!(PHONE_CAPS.contains(&expected), "missing cap {expected}");
+        }
     }
 
     #[test]

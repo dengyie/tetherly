@@ -206,3 +206,518 @@ async fn android_client_receives_a_quick_reply_once() {
     let _ = server.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn android_remote_viewer_receives_h264_and_sends_input() {
+    use tetherly_android::{RemoteViewerHandle, RD_CONTROLLING, RD_IDLE};
+    use tetherly_core::frame::{
+        CapsUpdate, TYPE_REMOTE_SESSION_CLOSE, TYPE_REMOTE_SESSION_REQUEST,
+    };
+    use tetherly_core::{
+        ControlMsg, InputEvent, InputKind, PixelFormat, RemoteSessionCloseFrame,
+        RemoteSessionDirection, RemoteSessionRequestFrame, RemoteSessionRespFrame,
+        ScreenDisplayInfo, ScreenDisplaysFrame, ScreenFrame, ScreenRect, BTN_LEFT,
+        SCREEN_COMPRESS_H264, TYPE_SCREEN_CONTROL,
+    };
+
+    let shared_cfg = server_cfg();
+
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_port = ctl_listener.local_addr().unwrap().port();
+    let scr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scr_port = scr_listener.local_addr().unwrap().port();
+    let inp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inp_port = inp_listener.local_addr().unwrap().port();
+
+    let mut scr_cfg = shared_cfg.clone();
+    scr_cfg.pin = None;
+    scr_cfg.resume_only = true;
+    scr_cfg.screen_only = true;
+
+    let mut inp_cfg = shared_cfg.clone();
+    inp_cfg.pin = None;
+    inp_cfg.resume_only = true;
+    inp_cfg.screen_only = false;
+
+    let ctl_task = tokio::spawn(async move {
+        let (stream, addr) = ctl_listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
+        let caps_frame = CapsUpdate {
+            caps: vec![
+                format!("screenport={scr_port}"),
+                format!("inputport={inp_port}"),
+                "screencodecs=h264".into(),
+            ],
+            node_name: Some("desktop".into()),
+        }
+        .to_frame()
+        .unwrap();
+        sess.send_inner(caps_frame).await.unwrap();
+
+        let req = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_REMOTE_SESSION_REQUEST {
+                break RemoteSessionRequestFrame::from_frame(&f).unwrap();
+            }
+        };
+        assert_eq!(req.effective_direction(), RemoteSessionDirection::Standard);
+
+        let resp = RemoteSessionRespFrame {
+            session_id: req.session_id.clone(),
+            accepted: true,
+            reject_reason: None,
+            screen_width: 1280,
+            screen_height: 720,
+            keymap_profile: Some("identity".into()),
+            timestamp_ms: 100,
+        };
+        sess.send_inner(resp.to_frame().unwrap()).await.unwrap();
+
+        let close = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_REMOTE_SESSION_CLOSE {
+                break RemoteSessionCloseFrame::from_frame(&f).unwrap();
+            }
+        };
+        assert_eq!(close.session_id, req.session_id);
+    });
+
+    let sample_idr = vec![
+        0u8, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+    ];
+    let sample_idr_clone = sample_idr.clone();
+    let scr_task = tokio::spawn(async move {
+        let (stream, addr) = scr_listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &scr_cfg).await.unwrap();
+
+        let mut saw_preset = false;
+        loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_SCREEN_CONTROL {
+                match ControlMsg::from_frame(&f).unwrap() {
+                    ControlMsg::SetStreamEncoder { codec: 2, .. } => saw_preset = true,
+                    ControlMsg::Start => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_preset, "viewer must send SetStreamEncoder before Start");
+
+        let displays = ScreenDisplaysFrame {
+            active_display_id: 0,
+            displays: vec![ScreenDisplayInfo::new(
+                0,
+                "Primary 1",
+                1280,
+                720,
+                100,
+                true,
+                false,
+            )],
+        };
+        sess.send_inner(displays.to_frame().unwrap()).await.unwrap();
+
+        let sf = ScreenFrame {
+            seq: 1,
+            rect: ScreenRect::new(0, 0, 1280, 720).unwrap(),
+            format: PixelFormat::Rgba8,
+            codec_tag: SCREEN_COMPRESS_H264,
+            stride: 0,
+            bytes: sample_idr_clone,
+        };
+        for frame in sf.to_frames().unwrap() {
+            sess.send_inner(frame).await.unwrap();
+        }
+
+        loop {
+            match sess.recv_inner().await {
+                Ok(f) if f.ty == TYPE_SCREEN_CONTROL => {
+                    if matches!(ControlMsg::from_frame(&f), Ok(ControlMsg::Stop)) {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let inp_task = tokio::spawn(async move {
+        let (stream, addr) = inp_listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &inp_cfg).await.unwrap();
+        let mut kinds = Vec::new();
+        while let Ok(f) = sess.recv_inner().await {
+            if let Ok(ev) = InputEvent::from_frame(&f) {
+                let is_leave = matches!(ev.kind, InputKind::Leave);
+                kinds.push(ev.kind);
+                if is_leave {
+                    break;
+                }
+            }
+        }
+        kinds
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "tetherly-android-rd-{}-{ctl_port}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let client = AndroidClient::load_or_create(dir.clone(), "android-rd-test").unwrap();
+    let handle = client.start(
+        format!("127.0.0.1:{ctl_port}").parse().unwrap(),
+        Some(pin()),
+        false,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while (handle.connected_peer().is_none()
+        || handle.peer_ports().screen_port != scr_port
+        || handle.peer_ports().input_port != inp_port)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(handle.peer_ports().screen_port, scr_port);
+    assert_eq!(handle.peer_ports().input_port, inp_port);
+
+    let viewer = RemoteViewerHandle::start(&handle, "smooth".into()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while viewer.state_code() != RD_CONTROLLING && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        viewer.state_code(),
+        RD_CONTROLLING,
+        "viewer err: {:?}",
+        viewer.last_error()
+    );
+    assert_eq!(viewer.screen_size(), (1280, 720));
+
+    let pkt = tokio::task::spawn_blocking({
+        let v = viewer.clone();
+        move || v.poll_h264_packed(0, Duration::from_secs(5))
+    })
+    .await
+    .unwrap();
+    assert!(pkt.len() > 28);
+    let gen = u64::from_le_bytes(pkt[0..8].try_into().unwrap());
+    let seq = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
+    let w = u32::from_le_bytes(pkt[16..20].try_into().unwrap());
+    let h = u32::from_le_bytes(pkt[20..24].try_into().unwrap());
+    let flags = u32::from_le_bytes(pkt[24..28].try_into().unwrap());
+    assert_eq!(gen, 1);
+    assert_eq!(seq, 1);
+    assert_eq!((w, h), (1280, 720));
+    assert_eq!(flags, 0b11, "expected is_idr + is_h264");
+    assert_eq!(&pkt[28..], sample_idr.as_slice());
+
+    let displays_json = viewer.displays_json();
+    assert!(displays_json.contains("Primary 1"), "{displays_json}");
+
+    viewer.send_move(2500, 3500);
+    viewer.send_button(BTN_LEFT, true);
+    viewer.send_key(0x41, true, 0);
+    viewer.send_text("中");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    viewer.stop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while viewer.state_code() != RD_IDLE && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(viewer.state_code(), RD_IDLE);
+
+    ctl_task.await.unwrap();
+    scr_task.await.unwrap();
+    let rx_kinds = inp_task.await.unwrap();
+    assert!(rx_kinds.iter().any(|k| matches!(k, InputKind::Enter)));
+    assert!(rx_kinds
+        .iter()
+        .any(|k| matches!(k, InputKind::Move { x: 2500, y: 3500 })));
+    assert!(rx_kinds.iter().any(|k| matches!(
+        k,
+        InputKind::Button {
+            mask: BTN_LEFT,
+            down: true
+        }
+    )));
+    assert!(rx_kinds.iter().any(|k| matches!(
+        k,
+        InputKind::Key {
+            code: 0x41,
+            down: true,
+            mods: 0
+        }
+    )));
+    assert!(rx_kinds
+        .iter()
+        .any(|k| matches!(k, InputKind::Unicode { codepoint } if *codepoint == '中' as u32)));
+    assert!(rx_kinds.iter().any(|k| matches!(k, InputKind::Leave)));
+
+    handle.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn android_mirror_host_pushes_h264_and_receives_reverse_control() {
+    use tetherly_android::{MirrorHostConfig, MirrorHostHandle, MIRROR_IDLE, MIRROR_STREAMING};
+    use tetherly_core::frame::{
+        CapsUpdate, TYPE_REMOTE_SESSION_CLOSE, TYPE_REMOTE_SESSION_REQUEST,
+    };
+    use tetherly_core::{
+        parse_session_cap, ControlMsg, InputEvent, RemoteSessionCloseFrame, RemoteSessionDirection,
+        RemoteSessionRequestFrame, RemoteSessionRespFrame, ScreenAssembler, DEVICE_ACTION_BACK,
+        INPUT_ROLE_TARGET_CAP, INPUT_TOUCH_CAP, MOBILE_ACTIONS_CAP, SCREEN_COMPRESS_H264,
+        SCREEN_ROLE_SOURCE_CAP, TOUCH_ACTION_DOWN, TYPE_SCREEN_FRAME,
+    };
+
+    let shared_cfg = server_cfg();
+
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_port = ctl_listener.local_addr().unwrap().port();
+    let scr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scr_port = scr_listener.local_addr().unwrap().port();
+    let inp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inp_port = inp_listener.local_addr().unwrap().port();
+
+    let mut scr_cfg = shared_cfg.clone();
+    scr_cfg.pin = None;
+    scr_cfg.resume_only = true;
+    scr_cfg.screen_only = true;
+
+    let mut inp_cfg = shared_cfg.clone();
+    inp_cfg.pin = None;
+    inp_cfg.resume_only = true;
+    inp_cfg.screen_only = false;
+
+    let ctl_task = tokio::spawn(async move {
+        let (stream, addr) = ctl_listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
+        let caps_frame = CapsUpdate {
+            caps: vec![
+                format!("screenport={scr_port}"),
+                format!("inputport={inp_port}"),
+            ],
+            node_name: Some("desktop".into()),
+        }
+        .to_frame()
+        .unwrap();
+        sess.send_inner(caps_frame).await.unwrap();
+
+        let req = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_REMOTE_SESSION_REQUEST {
+                break RemoteSessionRequestFrame::from_frame(&f).unwrap();
+            }
+        };
+        assert_eq!(
+            req.effective_direction(),
+            RemoteSessionDirection::PushMirror
+        );
+        assert_eq!(req.allow_control, Some(true));
+
+        let resp = RemoteSessionRespFrame {
+            session_id: req.session_id.clone(),
+            accepted: true,
+            reject_reason: None,
+            screen_width: 1080,
+            screen_height: 2400,
+            keymap_profile: Some("identity".into()),
+            timestamp_ms: 200,
+        };
+        sess.send_inner(resp.to_frame().unwrap()).await.unwrap();
+
+        let close = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_REMOTE_SESSION_CLOSE {
+                break RemoteSessionCloseFrame::from_frame(&f).unwrap();
+            }
+        };
+        assert_eq!(close.session_id, req.session_id);
+        req.session_id
+    });
+
+    let push_au = vec![0u8, 0, 0, 1, 0x65, 0x11, 0x22, 0x33, 0x44];
+    let push_au_clone = push_au.clone();
+    let scr_task = tokio::spawn(async move {
+        let (stream, addr) = scr_listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &scr_cfg).await.unwrap();
+        assert!(sess
+            .peer_hello
+            .caps
+            .iter()
+            .any(|c| c == SCREEN_ROLE_SOURCE_CAP));
+        let sid = parse_session_cap(&sess.peer_hello.caps).expect("session cap on screen");
+
+        sess.send_inner(ControlMsg::KeyframeRequest.to_frame().unwrap())
+            .await
+            .unwrap();
+        sess.send_inner(
+            ControlMsg::SetStreamEncoder {
+                codec: 2,
+                scale_pct: 75,
+                fps: 30,
+                profile: 2,
+                bitrate_kbps: 2000,
+                qp_max: 38,
+            }
+            .to_frame()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let mut asm = ScreenAssembler::new();
+        let assembled = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_SCREEN_FRAME {
+                if let Some(sf) = asm.push(&f).unwrap() {
+                    break sf;
+                }
+            }
+        };
+        assert_eq!(assembled.codec_tag, SCREEN_COMPRESS_H264);
+        assert_eq!(assembled.rect.w, 1080);
+        assert_eq!(assembled.rect.h, 2400);
+        assert_eq!(assembled.bytes, push_au_clone);
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while sess.recv_inner().await.is_ok() {}
+        })
+        .await;
+        sid
+    });
+
+    let (inp_done_tx, inp_done_rx) = tokio::sync::oneshot::channel();
+    let inp_task = tokio::spawn(async move {
+        let (stream, addr) = inp_listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &inp_cfg).await.unwrap();
+        assert!(sess
+            .peer_hello
+            .caps
+            .iter()
+            .any(|c| c == INPUT_ROLE_TARGET_CAP));
+        assert!(sess.peer_hello.caps.iter().any(|c| c == INPUT_TOUCH_CAP));
+        assert!(sess.peer_hello.caps.iter().any(|c| c == MOBILE_ACTIONS_CAP));
+        let sid = parse_session_cap(&sess.peer_hello.caps).expect("session cap on input");
+
+        sess.send_inner(
+            InputEvent::touch(1, 0, TOUCH_ACTION_DOWN, 5000, 6000, 1000)
+                .to_frame()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        sess.send_inner(
+            InputEvent::device_action(2, DEVICE_ACTION_BACK)
+                .to_frame()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        sess.send_inner(InputEvent::unicode(3, 'A' as u32).to_frame().unwrap())
+            .await
+            .unwrap();
+
+        let _ = tokio::time::timeout(Duration::from_secs(10), inp_done_rx).await;
+        sid
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "tetherly-android-mirror-{}-{ctl_port}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let client = AndroidClient::load_or_create(dir.clone(), "android-mirror-test").unwrap();
+    let handle = client.start(
+        format!("127.0.0.1:{ctl_port}").parse().unwrap(),
+        Some(pin()),
+        false,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while (handle.connected_peer().is_none()
+        || handle.peer_ports().screen_port != scr_port
+        || handle.peer_ports().input_port != inp_port)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mirror = MirrorHostHandle::start(
+        &handle,
+        MirrorHostConfig {
+            width: 1080,
+            height: 2400,
+            allow_control: true,
+            pull_session_id: None,
+        },
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mirror.state_code() != MIRROR_STREAMING && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        mirror.state_code(),
+        MIRROR_STREAMING,
+        "mirror err: {:?}",
+        mirror.last_error()
+    );
+
+    assert!(mirror.push_h264_frame(1080, 2400, true, push_au));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let dir_json = loop {
+        let s = mirror.take_directive_json();
+        if !s.is_empty() && s.contains("2000") {
+            break s;
+        }
+        if Instant::now() > deadline {
+            panic!("timed out waiting for encoder directive; last={s}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(dir_json.contains("\"request_idr\":true"), "{dir_json}");
+    assert!(dir_json.contains("\"bitrate_kbps\":2000"), "{dir_json}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut all_inputs = Vec::new();
+    while all_inputs.len() < 3 && Instant::now() < deadline {
+        let s = mirror.take_inputs_json();
+        if !s.is_empty() {
+            let arr: Vec<serde_json::Value> = serde_json::from_str(&s).unwrap();
+            all_inputs.extend(arr);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(all_inputs.len(), 3, "{all_inputs:?}");
+    assert_eq!(all_inputs[0]["kind"], "touch");
+    assert_eq!(all_inputs[1]["kind"], "device_action");
+    assert_eq!(all_inputs[1]["action"], DEVICE_ACTION_BACK);
+    assert_eq!(all_inputs[2]["kind"], "unicode");
+
+    mirror.stop();
+    let _ = inp_done_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror.state_code() != MIRROR_IDLE && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        mirror.state_code(),
+        MIRROR_IDLE,
+        "mirror err: {:?}",
+        mirror.last_error()
+    );
+
+    let ctl_sid = ctl_task.await.unwrap();
+    let scr_sid = scr_task.await.unwrap();
+    let inp_sid = inp_task.await.unwrap();
+    assert_eq!(ctl_sid, scr_sid);
+    assert_eq!(ctl_sid, inp_sid);
+
+    handle.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

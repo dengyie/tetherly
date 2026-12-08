@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 
 use tetherly_core::{MemoryTrustStore, TrustFile};
@@ -12,6 +13,184 @@ use tetherly_crypto::Identity;
 
 pub const IDENTITY_FILE: &str = "identity.bin";
 pub const TRUST_FILE: &str = "trusted.json";
+pub const HOSTS_FILE: &str = "hosts.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedHost {
+    pub id: String,
+    pub name: String,
+    pub addrs: Vec<String>,
+    pub port: u16,
+    pub last_addr: Option<String>,
+    pub device_id: Option<String>,
+    pub auto_connect: bool,
+}
+
+impl SavedHost {
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "addrs": self.addrs,
+            "port": self.port,
+            "last_addr": self.last_addr,
+            "device_id": self.device_id,
+            "auto_connect": self.auto_connect,
+        })
+    }
+
+    pub fn from_json_value(v: &serde_json::Value) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "host JSON must be an object".to_string())?;
+        let id = obj
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "host 'id' must be a non-empty string".to_string())?
+            .to_string();
+        let name = obj
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let addrs_val = obj
+            .get("addrs")
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| "host 'addrs' must be an array".to_string())?;
+        let mut addrs = Vec::with_capacity(addrs_val.len());
+        for item in addrs_val {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                addrs.push(s.to_string());
+            }
+        }
+        let port = match obj.get("port").and_then(|x| x.as_u64()) {
+            Some(p) => {
+                let p = u16::try_from(p).map_err(|_| "invalid port".to_string())?;
+                if p == 0 {
+                    return Err("port must be in 1..=65535".to_string());
+                }
+                p
+            }
+            None => 45717,
+        };
+        let last_addr = obj
+            .get("last_addr")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let device_id = obj
+            .get("device_id")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let auto_connect = obj
+            .get("auto_connect")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+
+        Ok(Self {
+            id,
+            name,
+            addrs,
+            port,
+            last_addr,
+            device_id,
+            auto_connect,
+        })
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let v: serde_json::Value =
+            serde_json::from_str(raw).map_err(|e| format!("invalid host JSON: {e}"))?;
+        Self::from_json_value(&v)
+    }
+
+    pub fn hosts_to_json_string(hosts: &[SavedHost]) -> String {
+        let arr: Vec<serde_json::Value> = hosts.iter().map(SavedHost::to_json_value).collect();
+        serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Order addresses by link preference:
+    /// 0. RFC1918 LAN private IPs excluding `10.144.144.*`
+    /// 1. `10.144.144.*` EasyTier Mesh overlay
+    /// 2. Public / relay / other addresses
+    ///
+    /// If `last_addr` matches a candidate, it is boosted to the front of its tier.
+    pub fn ordered_addrs(&self) -> Vec<SocketAddr> {
+        let parse_entry = |raw: &str| -> Option<SocketAddr> {
+            let s = raw.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(sa) = s.parse::<SocketAddr>() {
+                return Some(sa);
+            }
+            if let Ok(ip) = s.parse::<IpAddr>() {
+                return Some(SocketAddr::new(ip, self.port));
+            }
+            None
+        };
+
+        let last_sa = self.last_addr.as_deref().and_then(parse_entry);
+
+        let mut deduped: Vec<SocketAddr> = Vec::new();
+        for raw in &self.addrs {
+            if let Some(sa) = parse_entry(raw) {
+                if !deduped.contains(&sa) {
+                    deduped.push(sa);
+                }
+            }
+        }
+
+        let mut keyed: Vec<(u8, bool, usize, SocketAddr)> = deduped
+            .into_iter()
+            .enumerate()
+            .map(|(idx, sa)| {
+                let tier = addr_tier(sa.ip());
+                let is_last = last_sa == Some(sa);
+                (tier, !is_last, idx, sa)
+            })
+            .collect();
+
+        keyed.sort_by_key(|&(tier, not_last, idx, _)| (tier, not_last, idx));
+        keyed.into_iter().map(|(_, _, _, sa)| sa).collect()
+    }
+}
+
+fn is_easytier_mesh_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 && o[1] == 144 && o[2] == 144
+}
+
+fn addr_tier(ip: IpAddr) -> u8 {
+    match ip {
+        IpAddr::V4(v4) => {
+            if is_easytier_mesh_v4(v4) {
+                1
+            } else if v4.is_private() {
+                0
+            } else {
+                2
+            }
+        }
+        IpAddr::V6(v6) => {
+            // Avoid Rust 1.84+ `is_unique_local` / `is_unicast_link_local` for MSRV 1.82 compatibility.
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            if is_ula || is_link_local {
+                0
+            } else {
+                2
+            }
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -111,6 +290,46 @@ pub fn save_trust(dir: &Path, store: &MemoryTrustStore) -> Result<(), StoreError
     Ok(())
 }
 
+pub fn load_hosts(dir: &Path) -> Vec<SavedHost> {
+    let Ok(bytes) = fs::read(dir.join(HOSTS_FILE)) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| SavedHost::from_json_value(v).ok())
+        .collect()
+}
+
+pub fn save_hosts(dir: &Path, hosts: &[SavedHost]) -> Result<(), StoreError> {
+    ensure_dir(dir)?;
+    let arr: Vec<serde_json::Value> = hosts.iter().map(SavedHost::to_json_value).collect();
+    let bytes = serde_json::to_vec_pretty(&arr)?;
+    atomic_write(&dir.join(HOSTS_FILE), &bytes)?;
+    Ok(())
+}
+
+pub fn upsert_host(dir: &Path, host: SavedHost) -> Result<Vec<SavedHost>, StoreError> {
+    let mut hosts = load_hosts(dir);
+    if let Some(pos) = hosts.iter().position(|h| h.id == host.id) {
+        hosts[pos] = host;
+    } else {
+        hosts.push(host);
+    }
+    save_hosts(dir, &hosts)?;
+    Ok(hosts)
+}
+
+pub fn delete_host(dir: &Path, id: &str) -> Result<Vec<SavedHost>, StoreError> {
+    let mut hosts = load_hosts(dir);
+    hosts.retain(|h| h.id != id);
+    save_hosts(dir, &hosts)?;
+    Ok(hosts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +377,58 @@ mod tests {
         }
         let final_bytes = fs::read(&target).unwrap();
         let _: serde_json::Value = serde_json::from_slice(&final_bytes).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hosts_crud_and_ordered_addrs_priority() {
+        let dir =
+            std::env::temp_dir().join(format!("tetherly-android-hosts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(load_hosts(&dir).is_empty());
+
+        let host = SavedHost {
+            id: "home-win".into(),
+            name: "Home Windows".into(),
+            addrs: vec![
+                "203.0.113.10".into(),
+                "10.144.144.22".into(),
+                "192.168.1.50".into(),
+                "192.168.1.51".into(),
+                "10.144.144.23".into(),
+            ],
+            port: 45717,
+            last_addr: Some("192.168.1.51".into()),
+            device_id: Some("dev-win".into()),
+            auto_connect: true,
+        };
+        let ordered = host.ordered_addrs();
+        assert_eq!(
+            ordered,
+            vec![
+                "192.168.1.51:45717".parse::<SocketAddr>().unwrap(),
+                "192.168.1.50:45717".parse::<SocketAddr>().unwrap(),
+                "10.144.144.22:45717".parse::<SocketAddr>().unwrap(),
+                "10.144.144.23:45717".parse::<SocketAddr>().unwrap(),
+                "203.0.113.10:45717".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        let list = upsert_host(&dir, host.clone()).unwrap();
+        assert_eq!(list.len(), 1);
+        let reloaded = load_hosts(&dir);
+        assert_eq!(reloaded, vec![host.clone()]);
+
+        let mut updated = host;
+        updated.name = "Renamed".into();
+        let list = upsert_host(&dir, updated.clone()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Renamed");
+
+        let list = delete_host(&dir, "home-win").unwrap();
+        assert!(list.is_empty());
+        assert!(load_hosts(&dir).is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Phone -> Desktop Remote Control Viewer (`45717` signaling + `45720` H.264 screen + `45719` input).
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use tetherly_core::frame::{decode_unix_ms, pong, InnerFrame, TYPE_PING};
+use tetherly_core::ports::{Clock, SystemClock};
+use tetherly_core::session::LockoutTable;
+use tetherly_core::{
+    input_units_cap, ControlMsg, InputEvent, InputKind, RemoteSessionCloseFrame,
+    RemoteSessionDirection, RemoteSessionReason, RemoteSessionRequestFrame, ScreenAssembler,
+    ScreenDisplaysFrame, TcpLimiter, INPUT_UNICODE_CAP, SCREEN_COMPRESS_H264, SCREEN_UNITS,
+    TYPE_SCREEN_DISPLAYS, TYPE_SCREEN_FRAME,
+};
+use tetherly_net::session::{dial_session, ActiveSession, SessionConfig, HANDSHAKE_TIMEOUT};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tracing::warn;
+
+use crate::client::SessionHandle;
+
+pub const RD_IDLE: i32 = 0;
+pub const RD_CONNECTING: i32 = 1;
+pub const RD_STREAMING: i32 = 2;
+pub const RD_CONTROLLING: i32 = 3;
+pub const RD_ERROR: i32 = 4;
+
+const H264_FIFO_CAP: usize = 30;
+const SIGNAL_TIMEOUT: Duration = Duration::from_secs(6);
+const CHANNEL_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
+const TEARDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
+const CTL_QUEUE_CAP: usize = 64;
+const INPUT_QUEUE_SOFT_CAP: usize = 512;
+const TEXT_SEND_MAX_CHARS: usize = 1024;
+
+static NEXT_RD_SID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct H264Unit {
+    gen: u64,
+    seq: u64,
+    width: u32,
+    height: u32,
+    is_idr: bool,
+    discontinuity: bool,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+struct H264Queue {
+    frames: VecDeque<H264Unit>,
+    next_gen: u64,
+    discontinuity: bool,
+}
+
+struct ViewerShared {
+    state: AtomicI32,
+    last_error: Mutex<Option<String>>,
+    screen_size: Mutex<(u32, u32)>,
+    displays: Mutex<Option<ScreenDisplaysFrame>>,
+    h264: Mutex<H264Queue>,
+    h264_cv: Condvar,
+    ctl_tx: mpsc::Sender<ControlMsg>,
+    input_queue: Mutex<VecDeque<InputKind>>,
+    input_notify: tokio::sync::Notify,
+    stop: AtomicBool,
+    stop_notify: tokio::sync::Notify,
+}
+
+#[derive(Clone)]
+pub struct RemoteViewerHandle {
+    shared: Arc<ViewerShared>,
+}
+
+impl RemoteViewerHandle {
+    pub fn start(session: &SessionHandle, preset: String) -> Result<RemoteViewerHandle, String> {
+        let active_addr = session
+            .active_addr()
+            .ok_or_else(|| "no active control session".to_string())?;
+        let peer_id = session
+            .connected_peer()
+            .ok_or_else(|| "peer not connected".to_string())?;
+        let preset_name = if preset.trim().is_empty() {
+            "auto".to_string()
+        } else {
+            preset.trim().to_ascii_lowercase()
+        };
+        let initial_encoder = preset_to_control_msg(&preset_name)?;
+
+        let seq_n = NEXT_RD_SID.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("rd-{}-{seq_n}", SystemClock.unix_ms());
+        let (ctl_tx, ctl_rx) = mpsc::channel::<ControlMsg>(CTL_QUEUE_CAP);
+
+        let shared = Arc::new(ViewerShared {
+            state: AtomicI32::new(RD_CONNECTING),
+            last_error: Mutex::new(None),
+            screen_size: Mutex::new((0, 0)),
+            displays: Mutex::new(None),
+            h264: Mutex::new(H264Queue::default()),
+            h264_cv: Condvar::new(),
+            ctl_tx,
+            input_queue: Mutex::new(VecDeque::new()),
+            input_notify: tokio::sync::Notify::new(),
+            stop: AtomicBool::new(false),
+            stop_notify: tokio::sync::Notify::new(),
+        });
+
+        let handle = RemoteViewerHandle {
+            shared: shared.clone(),
+        };
+        let sess_handle = session.clone();
+        session.runtime().spawn(async move {
+            run_viewer(
+                sess_handle,
+                shared,
+                active_addr,
+                peer_id,
+                session_id,
+                initial_encoder,
+                ctl_rx,
+            )
+            .await;
+        });
+        Ok(handle)
+    }
+
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.stop_notify.notify_waiters();
+        self.shared.input_notify.notify_waiters();
+        self.shared.h264_cv.notify_all();
+    }
+
+    pub fn state_code(&self) -> i32 {
+        self.shared.state.load(Ordering::Acquire)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.shared
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn screen_size(&self) -> (u32, u32) {
+        *self
+            .shared
+            .screen_size
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Return JSON matching Frozen Contract #1:
+    /// `{"active_display_id":u8,"displays":[{"id":u8,"name":String,"width":u32,"height":u32,"scale_pct":u32,"is_primary":bool,"is_virtual":bool}]}`
+    /// or `""` before any display list has been received.
+    pub fn displays_json(&self) -> String {
+        let guard = self
+            .shared
+            .displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(ref frame) = *guard else {
+            return String::new();
+        };
+        let displays: Vec<serde_json::Value> = frame
+            .displays
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.display_id,
+                    "name": d.title,
+                    "width": d.width,
+                    "height": d.height,
+                    "scale_pct": d.scale_factor_pct,
+                    "is_primary": d.is_primary,
+                    "is_virtual": d.is_virtual,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "active_display_id": frame.active_display_id,
+            "displays": displays,
+        })
+        .to_string()
+    }
+
+    /// Block up to `timeout` for the next H.264 Annex-B access unit with `gen > after_gen`.
+    /// Returns empty `Vec` on timeout/stop, or 28-byte LE header
+    /// `[gen:u64][seq:u64][w:u32][h:u32][flags:u32]` + Annex-B payload.
+    /// `flags`: bit0 = is_idr (1), bit1 = is_h264 (2), bit2 = discontinuity (4).
+    pub fn poll_h264_packed(&self, after_gen: u64, timeout: Duration) -> Vec<u8> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.shared.h264.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            while let Some(front) = guard.frames.front() {
+                if front.gen <= after_gen {
+                    guard.frames.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some(unit) = guard.frames.pop_front() {
+                return pack_h264_unit(&unit);
+            }
+            if self.shared.stop.load(Ordering::Acquire) {
+                return Vec::new();
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Vec::new();
+            }
+            let (next_guard, wait_res) = self
+                .shared
+                .h264_cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() && guard.frames.is_empty() {
+                return Vec::new();
+            }
+        }
+    }
+
+    pub fn switch_display(&self, id: u8) {
+        let _ = self
+            .shared
+            .ctl_tx
+            .try_send(ControlMsg::SwitchDisplay { display_id: id });
+    }
+
+    pub fn set_preset(&self, preset: &str) {
+        if let Ok(msg) = preset_to_control_msg(preset) {
+            let _ = self.shared.ctl_tx.try_send(msg);
+        }
+    }
+
+    pub fn request_keyframe(&self) {
+        let _ = self.shared.ctl_tx.try_send(ControlMsg::KeyframeRequest);
+    }
+
+    pub fn send_move(&self, x: i32, y: i32) {
+        let kind = InputKind::Move {
+            x: x.clamp(0, SCREEN_UNITS),
+            y: y.clamp(0, SCREEN_UNITS),
+        };
+        {
+            let mut q = self
+                .shared
+                .input_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(InputKind::Move { .. }) = q.back() {
+                *q.back_mut().expect("non-empty") = kind;
+            } else {
+                if q.len() >= INPUT_QUEUE_SOFT_CAP {
+                    if let Some(pos) = q.iter().position(|k| matches!(k, InputKind::Move { .. })) {
+                        q.remove(pos);
+                    }
+                }
+                q.push_back(kind);
+            }
+        }
+        self.shared.input_notify.notify_one();
+    }
+
+    pub fn send_button(&self, mask: u8, down: bool) {
+        self.push_non_coalesced_input(InputKind::Button { mask, down });
+    }
+
+    pub fn send_wheel(&self, dx: i16, dy: i16) {
+        self.push_non_coalesced_input(InputKind::Wheel { dx, dy });
+    }
+
+    pub fn send_key(&self, code: u16, down: bool, mods: u8) {
+        self.push_non_coalesced_input(InputKind::Key { code, down, mods });
+    }
+
+    /// Queue Unicode codepoints for text input. Never logs `text`.
+    pub fn send_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n");
+        let mut pushed = false;
+        {
+            let mut q = self
+                .shared
+                .input_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for ch in normalized
+                .chars()
+                .filter(|&c| c != '\0')
+                .take(TEXT_SEND_MAX_CHARS)
+            {
+                q.push_back(InputKind::Unicode {
+                    codepoint: ch as u32,
+                });
+                pushed = true;
+            }
+        }
+        if pushed {
+            self.shared.input_notify.notify_one();
+        }
+    }
+
+    fn push_non_coalesced_input(&self, kind: InputKind) {
+        {
+            let mut q = self
+                .shared
+                .input_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.push_back(kind);
+        }
+        self.shared.input_notify.notify_one();
+    }
+}
+
+fn pack_h264_unit(unit: &H264Unit) -> Vec<u8> {
+    let mut flags: u32 = 2; // bit1 = is_h264
+    if unit.is_idr {
+        flags |= 1; // bit0 = is_idr
+    } else if unit.discontinuity {
+        flags |= 4; // bit2 = discontinuity
+    }
+    let mut out = Vec::with_capacity(28 + unit.data.len());
+    out.extend_from_slice(&unit.gen.to_le_bytes());
+    out.extend_from_slice(&unit.seq.to_le_bytes());
+    out.extend_from_slice(&unit.width.to_le_bytes());
+    out.extend_from_slice(&unit.height.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&unit.data);
+    out
+}
+
+fn preset_to_control_msg(preset: &str) -> Result<ControlMsg, String> {
+    let normalized = preset.trim().to_ascii_lowercase();
+    let (codec, scale_pct, fps, profile, bitrate_kbps, qp_max) = match normalized.as_str() {
+        "" | "auto" => (2u8, 100u8, 60u8, 2u8, 6000u16, 30u8),
+        "ultra_smooth" => (2u8, 50u8, 20u8, 2u8, 600u16, 44u8),
+        "smooth" => (2, 75, 30, 2, 1500, 40),
+        "balanced" => (2, 100, 30, 1, 2500, 34),
+        "sharp" => (2, 100, 30, 1, 4500, 26),
+        "lossless" => (1, 100, 24, 1, 0, 0),
+        other => {
+            return Err(format!(
+                "unknown remote preset '{other}' (expected auto|ultra_smooth|smooth|balanced|sharp|lossless)"
+            ));
+        }
+    };
+    Ok(ControlMsg::SetStreamEncoder {
+        codec,
+        scale_pct,
+        fps,
+        profile,
+        bitrate_kbps,
+        qp_max,
+    })
+}
+
+fn h264_annex_b_is_idr(data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 3 < data.len() {
+        let start = if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
+            i + 4
+        } else if data[i..i + 3] == [0, 0, 1] {
+            i + 3
+        } else {
+            i += 1;
+            continue;
+        };
+        if start < data.len() {
+            let nal_type = data[start] & 0x1F;
+            if nal_type == 5 || nal_type == 7 {
+                return true;
+            }
+        }
+        i = start + 1;
+    }
+    false
+}
+
+fn set_viewer_error(shared: &ViewerShared, msg: impl Into<String>) {
+    *shared.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.into());
+    shared.state.store(RD_ERROR, Ordering::Release);
+    shared.h264_cv.notify_all();
+}
+
+async fn dial_subchannel(
+    addr: SocketAddr,
+    cfg: &SessionConfig,
+    expected_peer: &tetherly_core::DeviceId,
+) -> Result<ActiveSession, String> {
+    let stream = tokio::time::timeout(CHANNEL_DIAL_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("connect timeout to {addr}"))?
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let peer_addr = stream.peer_addr().unwrap_or(addr);
+    let sess = dial_session(stream, peer_addr, cfg)
+        .await
+        .map_err(|e| format!("handshake {addr}: {e}"))?;
+    if &sess.peer_id != expected_peer {
+        return Err("peer identity mismatch on subchannel".to_string());
+    }
+    Ok(sess)
+}
+
+async fn run_viewer(
+    session: SessionHandle,
+    shared: Arc<ViewerShared>,
+    active_addr: SocketAddr,
+    peer_id: tetherly_core::DeviceId,
+    session_id: String,
+    initial_encoder: ControlMsg,
+    mut ctl_rx: mpsc::Receiver<ControlMsg>,
+) {
+    let req = RemoteSessionRequestFrame {
+        session_id: session_id.clone(),
+        client_device_id: session.identity().device_id().as_str().to_string(),
+        reason: RemoteSessionReason::UserInitiated,
+        timestamp_ms: SystemClock.unix_ms(),
+        direction: Some(RemoteSessionDirection::Standard),
+        allow_control: None,
+        screen_width: None,
+        screen_height: None,
+        keymap_profile: None,
+    };
+    let req_frame = match req.to_frame() {
+        Ok(f) => f,
+        Err(e) => {
+            set_viewer_error(&shared, format!("encode request: {e}"));
+            return;
+        }
+    };
+    if !session.send_control_frame(req_frame) {
+        set_viewer_error(&shared, "control session not connected");
+        return;
+    }
+
+    let resp = tokio::select! {
+        _ = shared.stop_notify.notified() => {
+            send_close(&session, &session_id, "viewer stopped");
+            shared.state.store(RD_IDLE, Ordering::Release);
+            return;
+        }
+        res = session.wait_remote_resp(&session_id, SIGNAL_TIMEOUT) => res,
+    };
+    let Some(resp) = resp else {
+        set_viewer_error(&shared, "remote session request timed out");
+        send_close(&session, &session_id, "request timeout");
+        return;
+    };
+    if !resp.accepted {
+        let reason = resp.reject_reason.unwrap_or_else(|| "rejected".to_string());
+        set_viewer_error(&shared, format!("remote session rejected: {reason}"));
+        return;
+    }
+    *shared.screen_size.lock().unwrap_or_else(|e| e.into_inner()) =
+        (resp.screen_width, resp.screen_height);
+
+    let ports = session.peer_ports();
+    let screen_addr = SocketAddr::new(active_addr.ip(), ports.screen_port);
+    let screen_cfg = SessionConfig {
+        identity: session.identity().clone(),
+        name: session.device_name().to_string(),
+        platform: "android".into(),
+        trust: session.trust(),
+        lockout: Arc::new(Mutex::new(LockoutTable::default())),
+        tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: true,
+        caps: Some(vec![
+            "screen".into(),
+            "screencodecs=h264".into(),
+            "screendisplays=1".into(),
+        ]),
+    };
+
+    let mut screen_sess = tokio::select! {
+        _ = shared.stop_notify.notified() => {
+            send_close(&session, &session_id, "viewer stopped");
+            shared.state.store(RD_IDLE, Ordering::Release);
+            return;
+        }
+        res = dial_subchannel(screen_addr, &screen_cfg, &peer_id) => match res {
+            Ok(s) => s,
+            Err(e) => {
+                set_viewer_error(&shared, e);
+                send_close(&session, &session_id, "screen dial failed");
+                return;
+            }
+        }
+    };
+
+    if let Ok(f) = initial_encoder.to_frame() {
+        let _ = screen_sess.send_bounded(f).await;
+    }
+    if let Ok(f) = ControlMsg::Start.to_frame() {
+        if let Err(e) = screen_sess.send_bounded(f).await {
+            set_viewer_error(&shared, format!("screen start failed: {e}"));
+            send_close(&session, &session_id, "screen start failed");
+            return;
+        }
+    }
+    shared.state.store(RD_STREAMING, Ordering::Release);
+
+    let input_addr = SocketAddr::new(active_addr.ip(), ports.input_port);
+    let input_cfg = SessionConfig {
+        identity: session.identity().clone(),
+        name: session.device_name().to_string(),
+        platform: "android".into(),
+        trust: session.trust(),
+        lockout: Arc::new(Mutex::new(LockoutTable::default())),
+        tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: false,
+        caps: Some(vec![
+            "input".into(),
+            input_units_cap(),
+            INPUT_UNICODE_CAP.into(),
+        ]),
+    };
+
+    let mut input_sess = tokio::select! {
+        _ = shared.stop_notify.notified() => {
+            teardown(&session, &session_id, Some(&mut screen_sess), None, 1).await;
+            shared.state.store(RD_IDLE, Ordering::Release);
+            return;
+        }
+        res = dial_subchannel(input_addr, &input_cfg, &peer_id) => match res {
+            Ok(s) => s,
+            Err(e) => {
+                set_viewer_error(&shared, e);
+                teardown(&session, &session_id, Some(&mut screen_sess), None, 1).await;
+                return;
+            }
+        }
+    };
+
+    if let Ok(f) = InputEvent::enter(1).to_frame() {
+        let _ = input_sess.send_bounded(f).await;
+    }
+    if let Ok(f) = InputEvent::move_to(2, 5000, 5000).to_frame() {
+        let _ = input_sess.send_bounded(f).await;
+    }
+    let mut next_input_seq: u64 = 3;
+    shared.state.store(RD_CONTROLLING, Ordering::Release);
+
+    let mut assembler = ScreenAssembler::new();
+    let close_notify = session.remote_close_notify();
+    let mut fatal_err: Option<String> = None;
+
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Flush pending input events before waiting in select!.
+        loop {
+            let kind_opt = {
+                let mut q = shared.input_queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.pop_front()
+            };
+            let Some(kind) = kind_opt else {
+                break;
+            };
+            let ev = InputEvent {
+                seq: next_input_seq,
+                kind,
+            };
+            next_input_seq = next_input_seq.saturating_add(1);
+            if let Ok(frame) = ev.to_frame() {
+                if let Err(e) = input_sess.send_bounded(frame).await {
+                    fatal_err = Some(format!("input send failed: {e}"));
+                    break;
+                }
+            }
+        }
+        if fatal_err.is_some() {
+            break;
+        }
+
+        let stop_fut = shared.stop_notify.notified();
+        tokio::pin!(stop_fut);
+        stop_fut.as_mut().enable();
+
+        let close_fut = close_notify.notified();
+        tokio::pin!(close_fut);
+        close_fut.as_mut().enable();
+        if session.take_remote_close(&session_id) {
+            break;
+        }
+
+        let inp_fut = shared.input_notify.notified();
+        tokio::pin!(inp_fut);
+        inp_fut.as_mut().enable();
+        if !shared
+            .input_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            _ = &mut stop_fut => {
+                break;
+            }
+            _ = &mut close_fut => {
+                if session.take_remote_close(&session_id) {
+                    break;
+                }
+            }
+            _ = &mut inp_fut => {
+                // Loop back to drain input_queue.
+            }
+            ctl = ctl_rx.recv() => {
+                if let Some(msg) = ctl {
+                    if let Ok(frame) = msg.to_frame() {
+                        if let Err(e) = screen_sess.send_bounded(frame).await {
+                            fatal_err = Some(format!("screen control send failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            scr = screen_sess.recv_inner() => {
+                match scr {
+                    Ok(frame) => {
+                        if let Err(e) = handle_screen_frame(&shared, &mut screen_sess, &mut assembler, frame).await {
+                            fatal_err = Some(e);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        fatal_err = Some(format!("screen channel closed: {e}"));
+                        break;
+                    }
+                }
+            }
+            inp_rx = input_sess.recv_inner() => {
+                match inp_rx {
+                    Ok(frame) => {
+                        if frame.ty == TYPE_PING {
+                            let ts = decode_unix_ms(&frame.payload).unwrap_or(0);
+                            if let Err(e) = input_sess.send_bounded(pong(ts)).await {
+                                fatal_err = Some(format!("input pong failed: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        fatal_err = Some(format!("input channel closed: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    teardown(
+        &session,
+        &session_id,
+        Some(&mut screen_sess),
+        Some(&mut input_sess),
+        next_input_seq,
+    )
+    .await;
+
+    if let Some(err) = fatal_err {
+        if !shared.stop.load(Ordering::Acquire) {
+            set_viewer_error(&shared, err);
+            return;
+        }
+    }
+    shared.state.store(RD_IDLE, Ordering::Release);
+    shared.h264_cv.notify_all();
+}
+
+async fn handle_screen_frame(
+    shared: &ViewerShared,
+    screen_sess: &mut ActiveSession,
+    assembler: &mut ScreenAssembler,
+    frame: InnerFrame,
+) -> Result<(), String> {
+    match frame.ty {
+        TYPE_PING => {
+            let ts = decode_unix_ms(&frame.payload).unwrap_or(0);
+            screen_sess
+                .send_bounded(pong(ts))
+                .await
+                .map_err(|e| format!("screen pong failed: {e}"))?;
+        }
+        TYPE_SCREEN_DISPLAYS => match ScreenDisplaysFrame::from_frame(&frame) {
+            Ok(displays) => {
+                *shared.displays.lock().unwrap_or_else(|e| e.into_inner()) = Some(displays);
+            }
+            Err(e) => warn!(%e, "malformed screen displays frame dropped"),
+        },
+        TYPE_SCREEN_FRAME => match assembler.push(&frame) {
+            Ok(Some(sf)) => {
+                if sf.codec_tag == SCREEN_COMPRESS_H264 {
+                    let w = sf.rect.w as u32;
+                    let h = sf.rect.h as u32;
+                    {
+                        let mut sz = shared.screen_size.lock().unwrap_or_else(|e| e.into_inner());
+                        if sz.0 == 0 || sz.1 == 0 {
+                            *sz = (w, h);
+                        }
+                    }
+                    let is_idr = h264_annex_b_is_idr(&sf.bytes);
+                    let mut request_keyframe = false;
+                    {
+                        let mut q = shared.h264.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.frames.len() >= H264_FIFO_CAP {
+                            q.frames.retain(|f| f.is_idr);
+                            if q.frames.len() >= H264_FIFO_CAP {
+                                q.frames.pop_front();
+                            }
+                            q.discontinuity = true;
+                            request_keyframe = true;
+                        }
+                        if is_idr {
+                            q.discontinuity = false;
+                        }
+                        q.next_gen = q.next_gen.saturating_add(1);
+                        let gen = q.next_gen;
+                        let discont = q.discontinuity;
+                        q.frames.push_back(H264Unit {
+                            gen,
+                            seq: sf.seq,
+                            width: w,
+                            height: h,
+                            is_idr,
+                            discontinuity: discont,
+                            data: sf.bytes,
+                        });
+                    }
+                    shared.h264_cv.notify_all();
+                    if request_keyframe {
+                        let _ = shared.ctl_tx.try_send(ControlMsg::KeyframeRequest);
+                    }
+                }
+                if let Ok(ack) = (ControlMsg::Ack { seq: sf.seq }).to_frame() {
+                    let _ = screen_sess.send_bounded(ack).await;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => warn!(%e, "screen frame assembly error"),
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
+fn send_close(session: &SessionHandle, session_id: &str, reason: &str) {
+    let close = RemoteSessionCloseFrame {
+        session_id: session_id.to_string(),
+        reason: reason.to_string(),
+        timestamp_ms: SystemClock.unix_ms(),
+    };
+    if let Ok(f) = close.to_frame() {
+        let _ = session.send_control_frame(f);
+    }
+}
+
+async fn teardown(
+    session: &SessionHandle,
+    session_id: &str,
+    screen_sess: Option<&mut ActiveSession>,
+    input_sess: Option<&mut ActiveSession>,
+    leave_seq: u64,
+) {
+    if let Some(scr) = screen_sess {
+        if let Ok(f) = ControlMsg::Stop.to_frame() {
+            let _ = tokio::time::timeout(TEARDOWN_SEND_TIMEOUT, scr.send_bounded(f)).await;
+        }
+    }
+    if let Some(inp) = input_sess {
+        if let Ok(f) = InputEvent::leave(leave_seq).to_frame() {
+            let _ = tokio::time::timeout(TEARDOWN_SEND_TIMEOUT, inp.send_bounded(f)).await;
+        }
+    }
+    send_close(session, session_id, "viewer stopped");
+}

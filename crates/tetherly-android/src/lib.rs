@@ -8,16 +8,29 @@
 #![deny(unsafe_code)]
 
 pub mod client;
+pub mod mirror_host;
+pub mod qr;
+pub mod rd_viewer;
 pub mod store;
 
 #[cfg(target_os = "android")]
 mod jni;
 
 pub use client::{
-    rtt_bench, AndroidClient, ClientError, SessionHandle, STATE_CONNECTED, STATE_CONNECTING,
-    STATE_ERROR, STATE_IDLE,
+    rtt_bench, AndroidClient, ClientError, PeerPorts, SessionHandle, STATE_CONNECTED,
+    STATE_CONNECTING, STATE_ERROR, STATE_IDLE,
 };
-pub use store::StoreError;
+pub use mirror_host::{
+    EncoderDirective, InboundControlEvent, MirrorHostConfig, MirrorHostHandle, MIRROR_CONNECTING,
+    MIRROR_ERROR, MIRROR_IDLE, MIRROR_STREAMING,
+};
+pub use qr::{parse_pair_uri, PairUri};
+pub use rd_viewer::{
+    RemoteViewerHandle, RD_CONNECTING, RD_CONTROLLING, RD_ERROR, RD_IDLE, RD_STREAMING,
+};
+pub use store::{
+    delete_host, load_hosts, save_hosts, upsert_host, SavedHost, StoreError, HOSTS_FILE,
+};
 
 /// Percentile (nearest-rank, `p` in 0.0..=1.0) of a sample set, in the sample
 /// unit. Returns `None` for an empty slice. Used by the M1.1 latency harness.
