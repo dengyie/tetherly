@@ -107,7 +107,7 @@ class LanDiscovery(ctx: Context) {
             pendingResolve.addLast(serviceInfo)
             if (resolving) return
             resolving = true
-            next = pendingResolve.removeFirstOrNull()
+            next = pendingResolve.pollFirst()
         }
         if (next != null) {
             resolveNext(next)
@@ -157,7 +157,7 @@ class LanDiscovery(ctx: Context) {
                 resolving = false
                 return
             }
-            next = pendingResolve.removeFirstOrNull()
+            next = pendingResolve.pollFirst()
             if (next == null) {
                 resolving = false
             }

@@ -358,7 +358,7 @@ class TetherlyInputService : AccessibilityService() {
                 return
             }
         }
-        val queued = gestureQueue.removeFirstOrNull()
+        val queued = gestureQueue.pollFirst()
         if (queued != null) {
             dispatchNextGesture(queued)
         }

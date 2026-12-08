@@ -357,14 +357,16 @@ private fun RemoteDesktopScreen(
         if (sz.first > 0 && sz.second > 0) {
             remoteSize = sz
         }
-        displaysSnapshot = NativeBridge.rdDisplays()
+        NativeBridge.rdDisplays()?.let { displaysSnapshot = it }
 
         while (isActive) {
             rdState = NativeBridge.rdState()
             rdError = NativeBridge.rdLastError()
             if (displaysSnapshot.displays.isEmpty()) {
                 val snap = NativeBridge.rdDisplays()
-                if (snap.displays.isNotEmpty()) displaysSnapshot = snap
+                if (snap != null && snap.displays.isNotEmpty()) {
+                    displaysSnapshot = snap
+                }
             }
             delay(500)
         }
@@ -401,7 +403,7 @@ private fun RemoteDesktopScreen(
                             if (pkt.discontinuity) {
                                 dec.reset()
                             }
-                            dec.submit(pkt)
+                            dec.feed(pkt)
                         }
                     }
                 }
@@ -578,14 +580,14 @@ private fun RemoteDesktopScreen(
                             var dragStarted = false
 
                             val isDoubleTapCandidate =
-                                controlMode == TouchTrackpadController.ControlMode.TRACKPAD &&
+                                controlMode == ControlMode.TRACKPAD &&
                                     (downTimeMs - lastTapUpTimeMs) <= doubleTapTimeoutMs
 
                             var lastSinglePos = firstDown.position
                             var prevCentroid = firstDown.position
                             var prevSpan = 0f
 
-                            if (controlMode == TouchTrackpadController.ControlMode.DIRECT_TOUCH) {
+                            if (controlMode == ControlMode.DIRECT_TOUCH) {
                                 val (nx, ny) = toNormalizedVideoCoords(
                                     firstDown.position,
                                     containerW,
@@ -610,7 +612,7 @@ private fun RemoteDesktopScreen(
                                     val upTimeMs = SystemClock.uptimeMillis()
                                     val elapsed = upTimeMs - downTimeMs
 
-                                    if (controlMode == TouchTrackpadController.ControlMode.DIRECT_TOUCH &&
+                                    if (controlMode == ControlMode.DIRECT_TOUCH &&
                                         maxPointers == 1
                                     ) {
                                         val (nx, ny) = toNormalizedVideoCoords(
@@ -673,7 +675,7 @@ private fun RemoteDesktopScreen(
                                     totalTravelPx += stepDist
                                     lastSinglePos = p
 
-                                    if (controlMode == TouchTrackpadController.ControlMode.DIRECT_TOUCH) {
+                                    if (controlMode == ControlMode.DIRECT_TOUCH) {
                                         if (stepDist > 0.25f) {
                                             val (nx, ny) = toNormalizedVideoCoords(
                                                 p,
@@ -687,7 +689,7 @@ private fun RemoteDesktopScreen(
                                                 rectW,
                                                 rectH,
                                             )
-                                            controller.onDirectTouch(nx, ny, down = true, move = true)
+                                            controller.onDirectTouch(nx, ny, down = false, move = true)
                                             renderTick++
                                         }
                                     } else {
@@ -741,12 +743,12 @@ private fun RemoteDesktopScreen(
             )
 
             // Crisp local cursor indicator drawn in TRACKPAD mode.
-            if (controlMode == TouchTrackpadController.ControlMode.TRACKPAD) {
+            if (controlMode == ControlMode.TRACKPAD) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     @Suppress("UNUSED_EXPRESSION")
                     renderTick
-                    val normX = controller.cursorX.coerceIn(0f, 1f)
-                    val normY = controller.cursorY.coerceIn(0f, 1f)
+                    val normX = (controller.cursorX / TouchTrackpadController.COORD_MAX.toFloat()).coerceIn(0f, 1f)
+                    val normY = (controller.cursorY / TouchTrackpadController.COORD_MAX.toFloat()).coerceIn(0f, 1f)
                     val unscaledX = rectLeft + normX * rectW
                     val unscaledY = rectTop + normY * rectH
                     val cx = (unscaledX - containerW / 2f) * zoom + containerW / 2f + panX
@@ -860,7 +862,7 @@ private fun RemoteDesktopScreen(
                                     ),
                             )
                             Text(
-                                text = if (controlMode == TouchTrackpadController.ControlMode.TRACKPAD) {
+                                text = if (controlMode == ControlMode.TRACKPAD) {
                                     "触控板 · 控制"
                                 } else {
                                     "直触 · 控制"
@@ -917,10 +919,10 @@ private fun RemoteDesktopScreen(
                                 FilledTonalButton(
                                     onClick = {
                                         val next =
-                                            if (controlMode == TouchTrackpadController.ControlMode.TRACKPAD) {
-                                                TouchTrackpadController.ControlMode.DIRECT_TOUCH
+                                            if (controlMode == ControlMode.TRACKPAD) {
+                                                ControlMode.DIRECT_TOUCH
                                             } else {
-                                                TouchTrackpadController.ControlMode.TRACKPAD
+                                                ControlMode.TRACKPAD
                                             }
                                         controller.mode = next
                                         controlMode = next
@@ -929,7 +931,7 @@ private fun RemoteDesktopScreen(
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Text(
-                                        if (controlMode == TouchTrackpadController.ControlMode.TRACKPAD) {
+                                        if (controlMode == ControlMode.TRACKPAD) {
                                             "切到直触"
                                         } else {
                                             "切到触控板"
@@ -952,7 +954,7 @@ private fun RemoteDesktopScreen(
                             val currentDisplays = displaysSnapshot.displays
                             LaunchedEffect(showPanel) {
                                 if (showPanel) {
-                                    displaysSnapshot = NativeBridge.rdDisplays()
+                                    NativeBridge.rdDisplays()?.let { displaysSnapshot = it }
                                 }
                             }
                             if (currentDisplays.isNotEmpty()) {
@@ -971,7 +973,7 @@ private fun RemoteDesktopScreen(
                                             selected = selected,
                                             onClick = {
                                                 NativeBridge.rdSwitchDisplay(d.id)
-                                                displaysSnapshot = NativeBridge.rdDisplays()
+                                                NativeBridge.rdDisplays()?.let { displaysSnapshot = it }
                                                 val sz = NativeBridge.rdScreenSize()
                                                 if (sz.first > 0 && sz.second > 0) {
                                                     remoteSize = sz
@@ -1282,13 +1284,15 @@ private fun toNormalizedVideoCoords(
     rectTop: Float,
     rectW: Float,
     rectH: Float,
-): Pair<Float, Float> {
+): Pair<Int, Int> {
     val zoom = zoomScale.coerceAtLeast(1f)
     val unscaledX = (pos.x - containerW / 2f - panX) / zoom + containerW / 2f
     val unscaledY = (pos.y - containerH / 2f - panY) / zoom + containerH / 2f
     val nx = ((unscaledX - rectLeft) / rectW).coerceIn(0f, 1f)
     val ny = ((unscaledY - rectTop) / rectH).coerceIn(0f, 1f)
-    return nx to ny
+    val ux = (nx * TouchTrackpadController.COORD_MAX).roundToInt().coerceIn(0, TouchTrackpadController.COORD_MAX)
+    val uy = (ny * TouchTrackpadController.COORD_MAX).roundToInt().coerceIn(0, TouchTrackpadController.COORD_MAX)
+    return ux to uy
 }
 
 private fun centroidOf(points: List<Offset>): Offset {
