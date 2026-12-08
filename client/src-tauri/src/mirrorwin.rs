@@ -99,7 +99,7 @@ fn build_mirror_window(
     win_w: f64,
     win_h: f64,
 ) -> Result<(), String> {
-    let mut builder = WebviewWindowBuilder::new(app, MIRROR_LABEL, WebviewUrl::App(hash.into()))
+    let builder = WebviewWindowBuilder::new(app, MIRROR_LABEL, WebviewUrl::App(hash.into()))
         .title(title)
         .inner_size(win_w, win_h)
         .min_inner_size(240.0, 320.0)
@@ -110,11 +110,9 @@ fn build_mirror_window(
         .visible(true);
 
     #[cfg(windows)]
-    {
-        builder = builder
-            .additional_browser_args(crate::traywin::WINDOWS_WEBVIEW_ARGS)
-            .background_color(crate::traywin::initial_window_bg());
-    }
+    let builder = builder
+        .additional_browser_args(crate::traywin::WINDOWS_WEBVIEW_ARGS)
+        .background_color(crate::traywin::initial_window_bg());
 
     let w = builder.build().map_err(|e| e.to_string())?;
     #[cfg(windows)]
