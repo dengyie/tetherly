@@ -294,9 +294,12 @@ describe("app flows over MockTransport", () => {
     resolvePing();
     await waitFor(() => expect(pingBtns[0].disabled).toBe(false));
 
-    // Open d1 detail drawer and start typing alias.
+    // Open d1 detail drawer and click EditableHeading to edit alias.
     const detailBtns = screen.getAllByRole("button", { name: "详情" });
     await fireEvent.click(detailBtns[0]);
+    const aliasBtn = await screen.findByRole("button", { name: /设备备注名/ });
+    expect(aliasBtn.textContent).toContain("工作站");
+    await fireEvent.click(aliasBtn);
     const aliasInput = (await screen.findByLabelText("设备备注名")) as HTMLInputElement;
     expect(aliasInput.value).toBe("工作站");
     await fireEvent.input(aliasInput, { target: { value: "新名字草稿" } });
@@ -308,9 +311,9 @@ describe("app flows over MockTransport", () => {
     });
     expect((screen.getByLabelText("设备备注名") as HTMLInputElement).value).toBe("新名字草稿");
 
-    // Clear alias back to "" and submit.
+    // Clear alias back to "" and commit with Enter.
     await fireEvent.input(aliasInput, { target: { value: "" } });
-    await fireEvent.submit(aliasInput.closest("form")!);
+    await fireEvent.keyDown(aliasInput, { key: "Enter" });
     await waitFor(() =>
       expect(t.calls).toContainEqual({ method: "PATCH", path: "/api/v1/devices/d1", body: { alias: "" } }),
     );

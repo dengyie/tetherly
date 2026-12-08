@@ -18,7 +18,8 @@
     type ShellPrefs,
     type TrayClickAction,
   } from "../lib/transport/tauri";
-  import { withToast } from "../lib/ui/toast";
+  import { validateDisplayName } from "../lib/stores/devices";
+  import { pushToast, withToast } from "../lib/ui/toast";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import Switch from "../lib/ui/Switch.svelte";
@@ -164,6 +165,11 @@
   let nameDraft = $state("");
   let lastName = $state("");
   let saving = $state(false);
+  const nameValidationError = $derived(
+    nameDraft.trim() && nameDraft.trim() !== (data?.general.name ?? "")
+      ? validateDisplayName(nameDraft)
+      : null,
+  );
   $effect(() => {
     const n = data?.general.name ?? "";
     if (n !== lastName) {
@@ -180,6 +186,11 @@
   function saveName() {
     const name = nameDraft.trim();
     if (!name || name === data?.general.name) return;
+    const err = validateDisplayName(name);
+    if (err) {
+      pushToast(err, "error");
+      return;
+    }
     void patch({ name }, "名称已更新");
   }
 
@@ -243,10 +254,16 @@
     {#if !data}
       <div class="empty">等待设置数据…</div>
     {:else}
-      <form class="row" onsubmit={(e) => { e.preventDefault(); saveName(); }}>
-        <div class="main"><label class="name" for="node-name">节点名称</label><div class="sub">其他设备在配对与布局中看到的名字。</div></div>
-        <input id="node-name" class="input w-44" bind:value={nameDraft} maxlength={64} disabled={saving} placeholder={data.general.name} />
-        <button type="submit" class="btn btn-sm btn-primary" disabled={saving || !nameDraft.trim() || nameDraft.trim() === data.general.name}>保存</button>
+      <form class="row flex-wrap" onsubmit={(e) => { e.preventDefault(); saveName(); }}>
+        <div class="main">
+          <label class="name" for="node-name">节点名称</label>
+          <div class="sub">其他设备在配对与布局中看到的名字。</div>
+          {#if nameValidationError}
+            <div class="mt-0.5 text-[11px] text-[var(--err)]" role="alert">{nameValidationError}</div>
+          {/if}
+        </div>
+        <input id="node-name" class="input w-44" bind:value={nameDraft} disabled={saving} placeholder={data.general.name} />
+        <button type="submit" class="btn btn-sm btn-primary" disabled={saving || !nameDraft.trim() || nameDraft.trim() === data.general.name || !!nameValidationError}>保存</button>
       </form>
       <div class="row">
         <div class="main"><div class="name">mDNS 广播</div><div class="sub">在局域网内公布本机，供其他设备发现与配对。</div></div>

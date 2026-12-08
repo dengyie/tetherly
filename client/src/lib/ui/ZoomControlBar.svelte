@@ -28,6 +28,34 @@
   } = $props();
 
   let menuOpen = $state(false);
+  let rootEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    if (!menuOpen || typeof window === "undefined") return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (rootEl && target && rootEl.contains(target)) return;
+      menuOpen = false;
+    };
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (rootEl && target && rootEl.contains(target)) return;
+      menuOpen = false;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        menuOpen = false;
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("click", onClick, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("click", onClick, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  });
 
   function setZoom(next: number) {
     const clamped = Math.min(max, Math.max(min, Math.round(next)));
@@ -38,6 +66,7 @@
 </script>
 
 <div
+  bind:this={rootEl}
   class="relative inline-flex items-center gap-0.5 rounded-lg border border-[var(--line)] bg-[var(--card)] px-1 py-0.5 shadow-xs"
   data-testid="zoom-control-bar"
 >

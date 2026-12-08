@@ -10,16 +10,20 @@
     title = "",
     description = "",
     actionText = "",
+    secondaryActionText = "",
     dismissible = false,
     onaction,
+    onsecondary,
     ondismiss,
   }: {
     tone?: AlertTone;
     title?: string;
     description?: string;
     actionText?: string;
+    secondaryActionText?: string;
     dismissible?: boolean;
     onaction?: () => void;
+    onsecondary?: () => void;
     ondismiss?: () => void;
   } = $props();
 
@@ -74,8 +78,17 @@
       <p class="mt-0.5 text-[11.5px] leading-relaxed m-0 {style.bodyCls}">{description}</p>
     {/if}
   </div>
-  {#if actionText || dismissible}
+  {#if actionText || secondaryActionText || dismissible}
     <div class="flex shrink-0 items-center gap-1.5">
+      {#if secondaryActionText}
+        <button
+          type="button"
+          class="rounded-md bg-[var(--pill)] px-2 py-1 text-[11px] font-medium text-[var(--fg)] transition-colors hover:bg-[var(--pill-hover)] cursor-pointer"
+          onclick={() => onsecondary?.()}
+        >
+          {secondaryActionText}
+        </button>
+      {/if}
       {#if actionText}
         <button
           type="button"

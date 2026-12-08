@@ -1791,6 +1791,17 @@ impl<S: InputSink> InputClient<S> {
         &mut self.sink
     }
 
+    /// Advance monotonic sequence tracking without applying the event to the sink
+    /// or changing focus (used when ignoring background frames while another peer
+    /// or local controller session holds the seat).
+    pub fn advance_seq_only(&mut self, seq: u64) {
+        if seq > self.last_seq
+            && (self.last_seq == 0 || seq <= self.last_seq.saturating_add(INPUT_SEQ_WINDOW))
+        {
+            self.last_seq = seq;
+        }
+    }
+
     /// Release all currently held mouse buttons and keys.
     /// This prevents stuck keys and stuck mouse buttons on seat transitions,
     /// boundary crossings, and unexpected disconnections.
@@ -2095,6 +2106,23 @@ mod tests {
         assert_eq!(cli.applied(), before);
         assert_eq!(cli.sink().cursor, (10, 10));
         assert!(cli.dropped() > 0);
+    }
+
+    #[test]
+    fn advance_seq_only_tracks_seq_without_focus_or_sink_side_effects() {
+        let mut cli = InputClient::new(MemorySink::default());
+        cli.advance_seq_only(10);
+        assert!(!cli.focused());
+        assert_eq!(cli.applied(), 0);
+        assert_eq!(cli.sink().cursor, (0, 0));
+
+        // Subsequent Enter at seq 11 is accepted cleanly, while seq 10 is stale.
+        let _ = cli.apply(InputEvent::move_to(10, 500, 500)).unwrap();
+        assert!(!cli.focused());
+        assert_eq!(cli.dropped(), 1);
+        let _ = cli.apply(InputEvent::enter(11)).unwrap();
+        assert!(cli.focused());
+        assert_eq!(cli.applied(), 1);
     }
 
     #[test]

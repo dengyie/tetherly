@@ -143,6 +143,8 @@ pub struct TopologyLinkRequest {
     pub peer_edge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<i32>,
+    #[serde(default)]
+    pub replace_other_edges: bool,
 }
 
 /// Report returned when a link or unlink lands (§4.2 style).
@@ -155,6 +157,44 @@ pub struct TopologyLinkReport {
     pub peer_edge: String,
     #[cfg_attr(test, ts(type = "number"))]
     pub offset: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub conflict: Option<String>,
+}
+
+/// One neighbor edge entry inside `PUT /topology/layout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TopologyLayoutEdgeInput {
+    /// Local edge: `left | right | top | bottom`.
+    pub edge: String,
+    /// Peer target (id, name, or alias).
+    pub peer: String,
+    /// Peer's edge that faces us; defaults to the geometric opposite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_edge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i32>,
+}
+
+/// `PUT /topology/layout` request: atomically replace all local display edges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TopologyLayoutPutRequest {
+    pub edges: Vec<TopologyLayoutEdgeInput>,
+}
+
+/// `PUT /topology/layout` report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct TopologyLayoutPutReport {
+    pub ok: bool,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub neighbors_count: usize,
+    pub conflicts: Vec<String>,
+    pub message: String,
 }
 
 /// `POST /topology/unlinks` request: detach a local display edge.

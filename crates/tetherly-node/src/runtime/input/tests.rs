@@ -2327,6 +2327,9 @@ mod tests {
                 neighbors: HashMap::new(),
                 config: tetherly_core::EdgeCrossingConfig::default(),
                 timestamp_ms: 0,
+                revision: 0,
+                is_reply: false,
+                edge_versions: HashMap::new(),
             },
         );
 

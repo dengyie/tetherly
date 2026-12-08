@@ -1223,21 +1223,6 @@ impl Node {
             None
         };
         let raw_offers = self.offered_files();
-        let trusted_map: HashMap<DeviceId, Option<String>> = {
-            let trust = self.shared.trust.lock().expect("trust");
-            trust
-                .all()
-                .into_iter()
-                .map(|p| {
-                    let alias = if p.alias.is_empty() {
-                        None
-                    } else {
-                        Some(p.alias)
-                    };
-                    (p.device_id, alias)
-                })
-                .collect()
-        };
         let mut filtered = Vec::new();
         for t in raw_offers {
             if let Some(expected_id) = id_filter {
@@ -1250,7 +1235,13 @@ impl Node {
                     continue;
                 }
             }
-            let peer_alias = trusted_map.get(&t.source).cloned().flatten();
+            let peer_alias = self.peer_alias(&t.source);
+            let disp = self.peer_display_name(&t.source);
+            let peer_name = if disp == t.source.as_str() {
+                None
+            } else {
+                Some(disp)
+            };
             let total_bytes: u64 = t.files.iter().map(|f| f.size).sum();
             let (name, sha256) = t
                 .files
@@ -1265,7 +1256,7 @@ impl Node {
                 source: t.source.to_string(),
                 peer: t.source.to_string(),
                 peer_alias,
-                peer_name: None,
+                peer_name,
                 size: total_bytes,
                 sha256,
                 timestamp_ms: t.offered_ms,

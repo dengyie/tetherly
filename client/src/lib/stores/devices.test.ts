@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Device, Snapshot } from "../api/gen/api";
-import { applyEvent, applySnapshot, initialDevices } from "./devices";
+import { applyEvent, applySnapshot, initialDevices, validateDisplayName } from "./devices";
 
 const dev = (id: string, online = true): Device => ({
   id,
@@ -70,5 +70,16 @@ describe("devices reducer", () => {
   it("unknown events are ignored (forward compatibility)", () => {
     const s = applySnapshot(initialDevices(), snap([dev("a")]));
     expect(applyEvent(s, { id: 9, type: "op.progress", data: {} })).toBe(s);
+  });
+
+  it("validateDisplayName enforces non-empty, no control chars, and UTF-8 <= 64 bytes", () => {
+    expect(validateDisplayName("   ")).not.toBeNull();
+    expect(validateDisplayName("bad\u0007name")).not.toBeNull();
+    expect(validateDisplayName("bad\u007fname")).not.toBeNull();
+    expect(validateDisplayName("a".repeat(64))).toBeNull();
+    expect(validateDisplayName("a".repeat(65))).not.toBeNull();
+    // 21 * 3 = 63 UTF-8 bytes -> valid; 22 * 3 = 66 UTF-8 bytes -> rejected
+    expect(validateDisplayName("汉".repeat(21))).toBeNull();
+    expect(validateDisplayName("汉".repeat(22))).not.toBeNull();
   });
 });

@@ -95,6 +95,9 @@ fn main() -> Result<()> {
     // One tracing pipeline: rotating tetherly.log, live-reloadable filter
     // (`POST /api/log/level`), panic hook. See `tetherly_node::logging`.
     tetherly_node::logging::init(&data_dir, stdout_tty);
+    if matches!(&cli.cmd, Cmd::Run { .. }) {
+        tetherly_node::logging::install_crash_dump_handler(&data_dir);
+    }
     // P0-1: client commands authenticate privileged loopback routes with the
     // running daemon's per-start token. `run` mints its own in spawn_ui.
     if !matches!(&cli.cmd, Cmd::Run { .. }) {
@@ -151,7 +154,11 @@ fn main() -> Result<()> {
             Cmd::Run { ui_port, .. } => ui_port.unwrap_or(45716),
             _ => 45716,
         };
-        let device_name = cli.name.clone().unwrap_or_else(|| "Tetherly".into());
+        let device_name = cli
+            .name
+            .clone()
+            .or_else(|| tetherly_node::store::load_node_name(&data_dir))
+            .unwrap_or_else(|| "Tetherly".into());
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<i32>();
 
         let workers = std::thread::available_parallelism()

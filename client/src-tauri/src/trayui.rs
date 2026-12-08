@@ -18,7 +18,9 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt as _;
 
-use crate::tray::{TrayFold, TrayState};
+use crate::tray::{
+    offline_reason_status_line, offline_reason_tooltip, TrayFold, TrayMenuState, TrayState,
+};
 use crate::traystate::{
     decide_panel_click, monotonic_now_ms, settle_grace_recheck_delay_ms, should_hide_on_blur,
     MonitorCache, PanelClickDecision, ShellPrefsStore, TrayClickAction, TrayDoubleGuard,
@@ -36,6 +38,8 @@ pub const MENU_SYNC_CLIP: &str = "sync-clip";
 pub const MENU_TOGGLE: &str = "toggle-share";
 pub const MENU_OPEN: &str = "open-main";
 pub const MENU_AUTOSTART: &str = "toggle-autostart";
+pub const MENU_RECONNECT: &str = "reconnect-daemon";
+pub const MENU_RESTART_DAEMON: &str = "restart-daemon";
 pub const MENU_QUIT: &str = "quit";
 
 /// Payload channel the tray uses to tell the app "user clicked pause/resume".
@@ -44,6 +48,12 @@ pub const TOGGLE_REQUEST: &str = "tetherly://toggle-share";
 pub const RECLAIM_REQUEST: &str = "tetherly://reclaim-input";
 /// Payload channel the tray uses to tell the app "user clicked sync clipboard".
 pub const SYNC_CLIP_REQUEST: &str = "tetherly://sync-clip";
+/// Payload channel the tray uses to tell the app "user clicked reconnect daemon".
+pub const RECONNECT_REQUEST: &str = "tetherly://reconnect-daemon";
+/// Payload channel the tray uses to tell the app "user clicked restart daemon service".
+pub const RESTART_DAEMON_REQUEST: &str = "tetherly://restart-daemon";
+/// Event emitted when a native tray action fails.
+pub const TRAY_ERROR_CHANNEL: &str = "tetherly://tray-error";
 /// Synthetic visibility signal pushed to a window on show/hide so WebView2 &
 /// WKWebView hydrate reliably even when native `document.hidden` lags.
 pub const WINDOW_VISIBILITY_CHANNEL: &str = "tetherly://window-visibility";
@@ -173,6 +183,7 @@ pub fn tray_render_diff(prev: Option<&RenderedTray>, next: &RenderedTray) -> Tra
 
 struct TrayInner {
     fold: TrayFold,
+    offline_reason: Option<crate::events::OfflineReason>,
     last_rendered: Option<RenderedTray>,
 }
 
@@ -190,6 +201,10 @@ pub struct TrayUi<R: Runtime> {
     sync_clip_item: MenuItem<R>,
     toggle_item: MenuItem<R>,
     autostart_item: MenuItem<R>,
+    #[allow(dead_code)]
+    reconnect_item: MenuItem<R>,
+    #[allow(dead_code)]
+    restart_daemon_item: MenuItem<R>,
     inner: Mutex<TrayInner>,
 }
 
@@ -197,18 +212,51 @@ impl<R: Runtime> TrayUi<R> {
     /// Build the tray with the menu and icon set; initial state is offline
     /// until the first snapshot lands.
     pub fn build(app: &AppHandle<R>) -> tauri::Result<Self> {
+        let init_menu = TrayMenuState::for_state(TrayState::Offline, false);
         let status = MenuItem::with_id(app, "status", "daemon 未连接", false, None::<&str>)?;
         let panel = MenuItem::with_id(app, MENU_PANEL, "打开快捷面板", true, None::<&str>)?;
         let open = MenuItem::with_id(app, MENU_OPEN, "打开主窗口", true, None::<&str>)?;
-        let reclaim = MenuItem::with_id(app, MENU_RECLAIM, "收回键鼠", false, None::<&str>)?;
-        let sync_clip = MenuItem::with_id(app, MENU_SYNC_CLIP, "同步剪贴板", false, None::<&str>)?;
-        let toggle = MenuItem::with_id(app, MENU_TOGGLE, "暂停共享", true, None::<&str>)?;
+        let reclaim = MenuItem::with_id(
+            app,
+            MENU_RECLAIM,
+            "收回键鼠",
+            init_menu.reclaim_enabled,
+            None::<&str>,
+        )?;
+        let sync_clip = MenuItem::with_id(
+            app,
+            MENU_SYNC_CLIP,
+            "同步剪贴板",
+            init_menu.sync_clip_enabled,
+            None::<&str>,
+        )?;
+        let toggle = MenuItem::with_id(
+            app,
+            MENU_TOGGLE,
+            init_menu.toggle_label,
+            init_menu.toggle_enabled,
+            None::<&str>,
+        )?;
         let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
         let autostart = MenuItem::with_id(
             app,
             MENU_AUTOSTART,
             autostart_label(autostart_on),
             true,
+            None::<&str>,
+        )?;
+        let reconnect = MenuItem::with_id(
+            app,
+            MENU_RECONNECT,
+            "立即重连",
+            init_menu.reconnect_enabled,
+            None::<&str>,
+        )?;
+        let restart_daemon = MenuItem::with_id(
+            app,
+            MENU_RESTART_DAEMON,
+            "重启后台服务",
+            init_menu.restart_daemon_enabled,
             None::<&str>,
         )?;
         let quit = MenuItem::with_id(app, MENU_QUIT, "退出 Tetherly", true, None::<&str>)?;
@@ -223,6 +271,9 @@ impl<R: Runtime> TrayUi<R> {
                 &sync_clip,
                 &toggle,
                 &autostart,
+                &PredefinedMenuItem::separator(app)?,
+                &reconnect,
+                &restart_daemon,
                 &PredefinedMenuItem::separator(app)?,
                 &quit,
             ],
@@ -243,6 +294,10 @@ impl<R: Runtime> TrayUi<R> {
                     let _ = app.emit(SYNC_CLIP_REQUEST, ());
                 } else if id == MENU_TOGGLE {
                     let _ = app.emit(TOGGLE_REQUEST, ());
+                } else if id == MENU_RECONNECT {
+                    let _ = app.emit(RECONNECT_REQUEST, ());
+                } else if id == MENU_RESTART_DAEMON {
+                    let _ = app.emit(RESTART_DAEMON_REQUEST, ());
                 } else if id == MENU_OPEN {
                     hide_tray_panel(app);
                     show_main_window(app, None);
@@ -353,8 +408,11 @@ impl<R: Runtime> TrayUi<R> {
             sync_clip_item: sync_clip,
             toggle_item: toggle,
             autostart_item: autostart,
+            reconnect_item: reconnect,
+            restart_daemon_item: restart_daemon,
             inner: Mutex::new(TrayInner {
                 fold: TrayFold::default(),
+                offline_reason: None,
                 last_rendered: Some(RenderedTray {
                     state: TrayState::Offline,
                     tooltip: TrayState::Offline.tooltip(None),
@@ -367,6 +425,17 @@ impl<R: Runtime> TrayUi<R> {
 
     pub fn set_autostart_label(&self, enabled: bool) {
         let _ = self.autostart_item.set_text(autostart_label(enabled));
+    }
+
+    /// Surface a native tray action failure on the disabled status line until
+    /// the next state render overwrites it.
+    pub fn show_action_error(&self, summary: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(prev) = inner.last_rendered.as_mut() {
+                prev.status_text = summary.to_string();
+            }
+        }
+        let _ = self.status_item.set_text(summary);
     }
 
     /// Hydrate initial settings from `GET /api/v1/settings` so `Paused` state
@@ -383,13 +452,10 @@ impl<R: Runtime> TrayUi<R> {
         if !inner.fold.apply(ty, data) {
             return was_remote;
         }
-        let state = inner.fold.state(link_up);
-        let next = RenderedTray {
-            state,
-            tooltip: inner.fold.tooltip_line(link_up),
-            status_text: inner.fold.status_line(link_up),
-            reclaim_enabled: state == TrayState::Remote && !inner.fold.is_target_driven(),
-        };
+        if link_up {
+            inner.offline_reason = None;
+        }
+        let next = next_rendered_tray(&inner.fold, link_up, inner.offline_reason);
         let diff = tray_render_diff(inner.last_rendered.as_ref(), &next);
         if !diff.any() {
             return was_remote;
@@ -402,18 +468,18 @@ impl<R: Runtime> TrayUi<R> {
 
     /// The SSE link changed state; offline masks a stale fold.
     pub fn on_link(&self, up: bool) {
-        self.render(up);
+        self.on_link_detail(up, None);
     }
 
-    fn render(&self, link_up: bool) {
+    /// The SSE link changed state with an optional structured offline reason.
+    pub fn on_link_detail(&self, up: bool, reason: Option<crate::events::OfflineReason>) {
+        self.render(up, reason);
+    }
+
+    fn render(&self, link_up: bool, reason: Option<crate::events::OfflineReason>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let state = inner.fold.state(link_up);
-        let next = RenderedTray {
-            state,
-            tooltip: inner.fold.tooltip_line(link_up),
-            status_text: inner.fold.status_line(link_up),
-            reclaim_enabled: state == TrayState::Remote && !inner.fold.is_target_driven(),
-        };
+        inner.offline_reason = if link_up { None } else { reason };
+        let next = next_rendered_tray(&inner.fold, link_up, inner.offline_reason);
         let diff = tray_render_diff(inner.last_rendered.as_ref(), &next);
         if !diff.any() {
             return;
@@ -441,19 +507,62 @@ impl<R: Runtime> TrayUi<R> {
             let _ = self.status_item.set_text(next.status_text.as_str());
         }
         if diff.toggle_state {
-            let toggle_text = match next.state {
-                TrayState::Paused => "恢复共享",
-                _ => "暂停共享",
-            };
-            let online = next.state != TrayState::Offline;
-            let _ = self.toggle_item.set_text(toggle_text);
-            let _ = self.toggle_item.set_enabled(online);
-            let _ = self.sync_clip_item.set_enabled(online);
+            let menu_state = TrayMenuState::for_state(next.state, next.reclaim_enabled);
+            let _ = self.toggle_item.set_text(menu_state.toggle_label);
+            let _ = self.toggle_item.set_enabled(menu_state.toggle_enabled);
+            let _ = self
+                .sync_clip_item
+                .set_enabled(menu_state.sync_clip_enabled);
         }
         if diff.reclaim_enabled {
-            let _ = self.reclaim_item.set_enabled(next.reclaim_enabled);
+            let menu_state = TrayMenuState::for_state(next.state, next.reclaim_enabled);
+            let _ = self.reclaim_item.set_enabled(menu_state.reclaim_enabled);
         }
     }
+}
+
+fn next_rendered_tray(
+    fold: &TrayFold,
+    link_up: bool,
+    offline_reason: Option<crate::events::OfflineReason>,
+) -> RenderedTray {
+    let state = fold.state(link_up);
+    let (tooltip, status_text) = match (state, offline_reason) {
+        (TrayState::Offline, Some(r)) => (
+            offline_reason_tooltip(r).to_string(),
+            offline_reason_status_line(r).to_string(),
+        ),
+        _ => (fold.tooltip_line(link_up), fold.status_line(link_up)),
+    };
+    RenderedTray {
+        state,
+        tooltip,
+        status_text,
+        reclaim_enabled: state == TrayState::Remote && !fold.is_target_driven(),
+    }
+}
+
+/// Surface a native tray action failure via structured error log, tray status,
+/// `tetherly://tray-error` event, and best-effort OS notification.
+pub fn report_tray_action_failure<R: Runtime>(app: &AppHandle<R>, action: &str, detail: &str) {
+    tracing::error!(action, detail, "native tray action failed");
+    if let Some(ui) = app.try_state::<TrayUi<R>>() {
+        ui.show_action_error(&format!("{action}失败"));
+    }
+    let _ = app.emit(
+        TRAY_ERROR_CHANNEL,
+        serde_json::json!({
+            "action": action,
+            "message": detail,
+        }),
+    );
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app
+        .notification()
+        .builder()
+        .title("Tetherly")
+        .body(format!("{action}失败：{detail}"))
+        .show();
 }
 
 fn autostart_label(enabled: bool) -> &'static str {
@@ -604,7 +713,7 @@ pub fn toggle_autostart<R: Runtime>(app: &AppHandle<R>) {
             }
             tracing::info!("autostart -> {turn_on}");
         }
-        Err(e) => tracing::warn!("autostart toggle failed: {e}"),
+        Err(e) => report_tray_action_failure(app, "开机自启", &e.to_string()),
     }
 }
 
@@ -1301,5 +1410,21 @@ mod tests {
         };
         assert!(tray_render_diff(Some(&offline), &local).toggle_state);
         assert!(tray_render_diff(Some(&local), &offline).toggle_state);
+    }
+
+    #[test]
+    fn cold_start_offline_renders_reason_and_keeps_toggle_disabled() {
+        let fold = crate::tray::TrayFold::default();
+        let rendered =
+            super::next_rendered_tray(&fold, false, Some(crate::events::OfflineReason::AuthFailed));
+        assert_eq!(rendered.state, TrayState::Offline);
+        assert_eq!(rendered.status_text, "daemon 鉴权失败");
+        assert_eq!(rendered.tooltip, "Tetherly · daemon 鉴权失败");
+        assert!(!rendered.reclaim_enabled);
+        let menu = crate::tray::TrayMenuState::for_state(rendered.state, rendered.reclaim_enabled);
+        assert!(!menu.toggle_enabled);
+        assert!(!menu.sync_clip_enabled);
+        assert!(menu.reconnect_enabled);
+        assert!(menu.restart_daemon_enabled);
     }
 }

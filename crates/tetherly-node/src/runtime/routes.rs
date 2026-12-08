@@ -75,14 +75,98 @@ pub struct RouteMutateReport {
 }
 
 impl Node {
-    /// Retrieve the local friendly alias for a trusted peer device, if set and not revoked.
+    /// Retrieve the local friendly alias for a trusted peer device, if set, non-empty,
+    /// not equal to its raw `device_id`, and not revoked.
     pub fn peer_alias(&self, device_id: &DeviceId) -> Option<String> {
         let store = self.shared.trust.lock().expect("trust");
         store
             .peers
             .get(device_id)
-            .filter(|p| !p.revoked && !p.alias.is_empty())
-            .map(|p| p.alias.clone())
+            .filter(|p| !p.revoked)
+            .map(|p| p.alias.trim().to_string())
+            .filter(|a| !a.is_empty() && a != device_id.as_str())
+    }
+
+    /// Retrieve the persisted last-known hostname for a peer, if any.
+    pub(crate) fn peer_last_name(&self, device_id: &DeviceId) -> Option<String> {
+        self.shared
+            .peer_names
+            .lock()
+            .expect("peer_names")
+            .get(device_id.as_str())
+            .cloned()
+    }
+
+    /// Validate and remember a peer's advertised display name in memory + `peer_names.json`,
+    /// also refreshing `live.name` if currently online. Returns `true` if `last_name` changed.
+    pub(crate) fn remember_peer_name(&self, device_id: &DeviceId, raw_name: &str) -> bool {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || trimmed.chars().any(|c| c.is_control())
+            || trimmed == device_id.as_str()
+        {
+            return false;
+        }
+        let name = trimmed.to_string();
+        {
+            let mut live = self.shared.live.lock().expect("live");
+            if let Some(lp) = live.get_mut(device_id) {
+                lp.name = name.clone();
+            }
+        }
+        let changed = {
+            let mut names = self.shared.peer_names.lock().expect("peer_names");
+            let prev = names.get(device_id.as_str());
+            if prev.is_some_and(|p| p == &name) {
+                false
+            } else {
+                names.insert(device_id.to_string(), name);
+                if let Err(e) = crate::store::save_peer_names(&self.shared.cfg.data_dir, &names) {
+                    tracing::warn!(%e, "peer_names persist failed");
+                }
+                true
+            }
+        };
+        changed
+    }
+
+    /// Resolve the best human-readable display name for a peer:
+    /// `peer_alias -> live.name -> discovered.name -> last_name -> device_id`.
+    pub(crate) fn peer_display_name(&self, peer: &DeviceId) -> String {
+        if let Some(alias) = self.peer_alias(peer) {
+            return alias;
+        }
+        let id_str = peer.as_str();
+        if let Some(live_name) = self
+            .shared
+            .live
+            .lock()
+            .expect("live")
+            .get(peer)
+            .map(|p| p.name.trim().to_string())
+            .filter(|n| !n.is_empty() && n != id_str)
+        {
+            return live_name;
+        }
+        if let Some(disc_name) = self
+            .shared
+            .discovered
+            .lock()
+            .expect("discovered")
+            .get(id_str)
+            .map(|d| d.name.trim().to_string())
+            .filter(|n| !n.is_empty() && n != id_str)
+        {
+            return disc_name;
+        }
+        if let Some(last) = self
+            .peer_last_name(peer)
+            .filter(|n| !n.trim().is_empty() && n != id_str)
+        {
+            return last;
+        }
+        peer.to_string()
     }
 
     /// Update the local friendly alias for a trusted peer device.
@@ -600,6 +684,8 @@ impl Node {
         let routes = crate::store::load_routes(&self.shared.cfg.data_dir).routes;
         let live = self.live_peers();
         let trusted = self.trusted();
+        let disc = self.shared.discovered.lock().expect("discovered").clone();
+        let names = self.shared.peer_names.lock().expect("peer_names").clone();
 
         let entries = routes
             .into_iter()
@@ -610,13 +696,19 @@ impl Node {
                 let online = matched_live.is_some();
                 let is_trusted = matched_trusted.map(|t| !t.revoked).unwrap_or(false);
                 let alias = matched_trusted.and_then(|t| {
-                    if t.alias.is_empty() {
+                    let trimmed = t.alias.trim();
+                    if t.revoked || trimmed.is_empty() || trimmed == r.device_id {
                         None
                     } else {
-                        Some(t.alias.clone())
+                        Some(trimmed.to_string())
                     }
                 });
-                let name = matched_live.map(|l| l.name.clone());
+                let name = matched_live
+                    .map(|l| l.name.clone())
+                    .or_else(|| disc.get(&r.device_id).map(|d| d.name.clone()))
+                    .or_else(|| names.get(&r.device_id).cloned())
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty() && n != &r.device_id);
 
                 RouteEntryDto {
                     device_id: r.device_id,

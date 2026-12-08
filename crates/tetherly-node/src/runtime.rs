@@ -297,10 +297,54 @@ impl Default for NodeConfig {
     }
 }
 
+#[cfg(unix)]
+fn os_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn os_hostname() -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetComputerNameW(lp_buffer: *mut u16, n_size: *mut u32) -> i32;
+    }
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { GetComputerNameW(buf.as_mut_ptr(), &mut len) };
+    if ok != 0 && len > 0 && (len as usize) <= buf.len() {
+        let s = String::from_utf16_lossy(&buf[..len as usize]);
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_hostname() -> Option<String> {
+    None
+}
+
 fn hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "tetherly".into())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(os_hostname)
+        .unwrap_or_else(|| "tetherly".into())
 }
 
 /// Scan `inbox/` at startup: drop crashed bundle unpack dirs, and read
@@ -495,6 +539,9 @@ struct Shared {
     /// stale task exiting late (e.g. after a takeover rebuilt the channel)
     /// must not kill the new channel.
     input_out: Mutex<Option<(u64, mpsc::Sender<InnerFrame>)>>,
+    /// Peer IP address owning the live `input_out` socket, so `open_input`
+    /// detects overlay->LAN IP promotions and migrates the 45719 channel.
+    input_out_ip: Mutex<Option<std::net::IpAddr>>,
     /// Peer device owning the live `input_out` socket (`None` in synthetic
     /// queue-only unit tests), so multi-neighbor switching knows when
     /// `open_input` must replace an existing channel to a different peer.
@@ -1039,6 +1086,15 @@ struct Shared {
     topology_layout: Mutex<TopologyLayout>,
     topology_policy: Mutex<TopologyPolicy>,
     peer_topologies: Mutex<HashMap<String, TopologyStateFrame>>,
+    /// Per-peer monotonic `TopologyStateFrame::revision` high-water mark.
+    topology_last_seen_rev: Mutex<HashMap<String, u64>>,
+    /// 5s anti-resurrection suppression for legacy v0.6.1 peers without CRDT.
+    topology_unlink_suppress: Mutex<HashMap<String, std::time::Instant>>,
+    /// Serializes `topology_broadcast_state` so outbound `TopologyStateFrame`s
+    /// always snapshot and enqueue in monotonic `revision` order.
+    topology_broadcast_lock: Arc<AsyncMutex<()>>,
+    /// Persisted last-known hostname per peer `DeviceId` string.
+    peer_names: Mutex<HashMap<String, String>>,
     cursor_last_pos: Mutex<(i32, i32)>,
     input_policy: Mutex<InputTunnelPolicy>,
     active_input_tunnel: Mutex<Option<ActiveInputTunnelSession>>,
@@ -2088,6 +2144,79 @@ fn validate_notes(notes: &str) -> Result<Option<String>, CoreError> {
         ));
     }
     Ok(Some(trimmed.to_string()))
+}
+
+impl Node {
+    /// Snapshot of all `(ip, port)` listener sockets currently recorded as bound.
+    pub(crate) fn bound_listen_addrs(&self) -> Vec<SocketAddr> {
+        self.shared
+            .bound_listen_addrs
+            .lock()
+            .expect("bound_listen_addrs")
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Whether the node was started in loopback-only test mode.
+    pub(crate) fn is_loopback_only(&self) -> bool {
+        self.shared.cfg.loopback_only
+    }
+
+    /// Lifetime count of inbound input frames dropped by target monotonic seq check.
+    pub(crate) fn input_rx_dropped_count(&self) -> u64 {
+        self.shared
+            .input_rx_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Snapshot of the currently tracked input tunnel session, if any.
+    pub(crate) fn active_input_tunnel_session(&self) -> Option<ActiveInputTunnelSession> {
+        self.shared
+            .active_input_tunnel
+            .lock()
+            .expect("active_input_tunnel")
+            .clone()
+    }
+
+    /// Count of known peers or peer IPs currently held in PIN/handshake lockout.
+    pub(crate) fn active_lockouts_count(&self) -> usize {
+        let mut peer_ids = std::collections::HashSet::new();
+        let mut ips = std::collections::HashSet::new();
+        for t in self.trusted() {
+            peer_ids.insert(t.device_id);
+        }
+        for l in self.live_peers() {
+            peer_ids.insert(l.device_id);
+            ips.insert(l.addr.ip());
+        }
+        for d in self.discovered_peers().peers {
+            if let Ok(did) = DeviceId::parse(&d.device_id) {
+                peer_ids.insert(did);
+            }
+            for a in d.addrs {
+                if let Ok(ip) = a.parse::<std::net::IpAddr>() {
+                    ips.insert(ip);
+                }
+            }
+        }
+        for b in self.blocked_peers_report().peers {
+            if let Ok(did) = DeviceId::parse(&b.device_id) {
+                peer_ids.insert(did);
+            }
+        }
+        let now_ms = self.shared.clock.unix_ms();
+        let lockout = self.shared.lockout.lock().expect("lockout");
+        let locked_peers = peer_ids
+            .iter()
+            .filter(|id| lockout.check(Some(id), None, now_ms))
+            .count();
+        let locked_ips = ips
+            .iter()
+            .filter(|ip| lockout.check(None, Some(**ip), now_ms))
+            .count();
+        locked_peers + locked_ips
+    }
 }
 
 #[cfg(test)]

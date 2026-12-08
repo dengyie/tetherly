@@ -262,251 +262,257 @@ pub fn start_input_hooks(tx: std::sync::mpsc::Sender<RawInput>) -> Result<HookCo
     }
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 {
-            let mi = &*(lparam as *const MSLLHOOKSTRUCT);
-            // Never re-capture this node's own injected input.
-            if mi.flags & LLMHF_INJECTED == 0 {
-                let ev = wparam as u32;
-                if MOUSE_RELAY.load(Ordering::SeqCst) && is_mouse_motion_event(ev) {
-                    if ev == WM_MOUSEMOVE {
-                        let mut cur = POINT { x: 0, y: 0 };
-                        GetCursorPos(&mut cur);
-                        let dx = mi.pt.x - cur.x;
-                        let dy = mi.pt.y - cur.y;
-                        let bogus = hook_delta_is_bogus(
-                            dx,
-                            dy,
-                            SCREEN_W.load(Ordering::Relaxed),
-                            SCREEN_H.load(Ordering::Relaxed),
-                        );
-                        if (dx != 0 || dy != 0) && !bogus {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            if code >= 0 && lparam != 0 {
+                let mi = &*(lparam as *const MSLLHOOKSTRUCT);
+                // Never re-capture this node's own injected input.
+                if mi.flags & LLMHF_INJECTED == 0 {
+                    let ev = wparam as u32;
+                    if MOUSE_RELAY.load(Ordering::SeqCst) && is_mouse_motion_event(ev) {
+                        if ev == WM_MOUSEMOVE {
+                            let mut cur = POINT { x: 0, y: 0 };
+                            GetCursorPos(&mut cur);
+                            let dx = mi.pt.x - cur.x;
+                            let dy = mi.pt.y - cur.y;
+                            let bogus = hook_delta_is_bogus(
+                                dx,
+                                dy,
+                                SCREEN_W.load(Ordering::Relaxed),
+                                SCREEN_H.load(Ordering::Relaxed),
+                            );
+                            if (dx != 0 || dy != 0) && !bogus {
+                                push(RawInput::Move {
+                                    x: mi.pt.x,
+                                    y: mi.pt.y,
+                                    dx,
+                                    dy,
+                                });
+                            }
+                        } else {
+                            match ev {
+                                WM_LBUTTONDOWN => push(RawInput::Button {
+                                    mask: tetherly_core::BTN_LEFT,
+                                    down: true,
+                                }),
+                                WM_LBUTTONUP => push(RawInput::Button {
+                                    mask: tetherly_core::BTN_LEFT,
+                                    down: false,
+                                }),
+                                WM_RBUTTONDOWN => push(RawInput::Button {
+                                    mask: tetherly_core::BTN_RIGHT,
+                                    down: true,
+                                }),
+                                WM_RBUTTONUP => push(RawInput::Button {
+                                    mask: tetherly_core::BTN_RIGHT,
+                                    down: false,
+                                }),
+                                WM_MBUTTONDOWN => push(RawInput::Button {
+                                    mask: tetherly_core::BTN_MIDDLE,
+                                    down: true,
+                                }),
+                                WM_MBUTTONUP => push(RawInput::Button {
+                                    mask: tetherly_core::BTN_MIDDLE,
+                                    down: false,
+                                }),
+                                WM_XBUTTONDOWN => {
+                                    if let Some(mask) = xbutton_mask(mi.mouseData) {
+                                        push(RawInput::Button { mask, down: true });
+                                    }
+                                }
+                                WM_XBUTTONUP => {
+                                    if let Some(mask) = xbutton_mask(mi.mouseData) {
+                                        push(RawInput::Button { mask, down: false });
+                                    }
+                                }
+                                WM_MOUSEWHEEL => {
+                                    let raw = mouse_data_high_word_signed(mi.mouseData);
+                                    let (dx_lines, dy_lines) = hook_wheel_state::accumulate(0, raw);
+                                    if dx_lines != 0 || dy_lines != 0 {
+                                        push(RawInput::Wheel {
+                                            dx: dx_lines,
+                                            dy: dy_lines,
+                                        });
+                                    }
+                                }
+                                WM_MOUSEHWHEEL => {
+                                    let raw = mouse_data_high_word_signed(mi.mouseData);
+                                    let (dx_lines, dy_lines) = hook_wheel_state::accumulate(raw, 0);
+                                    if dx_lines != 0 || dy_lines != 0 {
+                                        push(RawInput::Wheel {
+                                            dx: dx_lines,
+                                            dy: dy_lines,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        return 1;
+                    }
+                    match ev {
+                        WM_MOUSEMOVE => {
+                            if hook_move_state::take_warp_echo_reset_baseline(mi.pt.x, mi.pt.y) {
+                                return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+                            }
+                            let mut cur = POINT { x: 0, y: 0 };
+                            let cur = (GetCursorPos(&mut cur) != 0).then_some((cur.x, cur.y));
+                            let (mut dx, mut dy) = hook_move_state::advance(mi.pt.x, mi.pt.y, cur);
+                            if hook_delta_is_bogus(
+                                dx,
+                                dy,
+                                SCREEN_W.load(Ordering::Relaxed),
+                                SCREEN_H.load(Ordering::Relaxed),
+                            ) {
+                                dx = 0;
+                                dy = 0;
+                            }
                             push(RawInput::Move {
                                 x: mi.pt.x,
                                 y: mi.pt.y,
                                 dx,
                                 dy,
-                            });
+                            })
                         }
-                    } else {
-                        match ev {
-                            WM_LBUTTONDOWN => push(RawInput::Button {
-                                mask: tetherly_core::BTN_LEFT,
-                                down: true,
-                            }),
-                            WM_LBUTTONUP => push(RawInput::Button {
-                                mask: tetherly_core::BTN_LEFT,
-                                down: false,
-                            }),
-                            WM_RBUTTONDOWN => push(RawInput::Button {
-                                mask: tetherly_core::BTN_RIGHT,
-                                down: true,
-                            }),
-                            WM_RBUTTONUP => push(RawInput::Button {
-                                mask: tetherly_core::BTN_RIGHT,
-                                down: false,
-                            }),
-                            WM_MBUTTONDOWN => push(RawInput::Button {
-                                mask: tetherly_core::BTN_MIDDLE,
-                                down: true,
-                            }),
-                            WM_MBUTTONUP => push(RawInput::Button {
-                                mask: tetherly_core::BTN_MIDDLE,
-                                down: false,
-                            }),
-                            WM_XBUTTONDOWN => {
-                                if let Some(mask) = xbutton_mask(mi.mouseData) {
-                                    push(RawInput::Button { mask, down: true });
-                                }
+                        WM_LBUTTONDOWN => push(RawInput::Button {
+                            mask: tetherly_core::BTN_LEFT,
+                            down: true,
+                        }),
+                        WM_LBUTTONUP => push(RawInput::Button {
+                            mask: tetherly_core::BTN_LEFT,
+                            down: false,
+                        }),
+                        WM_RBUTTONDOWN => push(RawInput::Button {
+                            mask: tetherly_core::BTN_RIGHT,
+                            down: true,
+                        }),
+                        WM_RBUTTONUP => push(RawInput::Button {
+                            mask: tetherly_core::BTN_RIGHT,
+                            down: false,
+                        }),
+                        WM_MBUTTONDOWN => push(RawInput::Button {
+                            mask: tetherly_core::BTN_MIDDLE,
+                            down: true,
+                        }),
+                        WM_MBUTTONUP => push(RawInput::Button {
+                            mask: tetherly_core::BTN_MIDDLE,
+                            down: false,
+                        }),
+                        WM_XBUTTONDOWN => {
+                            if let Some(mask) = xbutton_mask(mi.mouseData) {
+                                push(RawInput::Button { mask, down: true });
                             }
-                            WM_XBUTTONUP => {
-                                if let Some(mask) = xbutton_mask(mi.mouseData) {
-                                    push(RawInput::Button { mask, down: false });
-                                }
+                        }
+                        WM_XBUTTONUP => {
+                            if let Some(mask) = xbutton_mask(mi.mouseData) {
+                                push(RawInput::Button { mask, down: false });
                             }
-                            WM_MOUSEWHEEL => {
-                                let raw = mouse_data_high_word_signed(mi.mouseData);
-                                let (dx_lines, dy_lines) = hook_wheel_state::accumulate(0, raw);
-                                if dx_lines != 0 || dy_lines != 0 {
-                                    push(RawInput::Wheel {
-                                        dx: dx_lines,
-                                        dy: dy_lines,
-                                    });
-                                }
+                        }
+                        WM_MOUSEWHEEL => {
+                            let raw = mouse_data_high_word_signed(mi.mouseData);
+                            let (dx_lines, dy_lines) = hook_wheel_state::accumulate(0, raw);
+                            if dx_lines != 0 || dy_lines != 0 {
+                                push(RawInput::Wheel {
+                                    dx: dx_lines,
+                                    dy: dy_lines,
+                                });
                             }
-                            WM_MOUSEHWHEEL => {
-                                let raw = mouse_data_high_word_signed(mi.mouseData);
-                                let (dx_lines, dy_lines) = hook_wheel_state::accumulate(raw, 0);
-                                if dx_lines != 0 || dy_lines != 0 {
-                                    push(RawInput::Wheel {
-                                        dx: dx_lines,
-                                        dy: dy_lines,
-                                    });
-                                }
+                        }
+                        WM_MOUSEHWHEEL => {
+                            let raw = mouse_data_high_word_signed(mi.mouseData);
+                            let (dx_lines, dy_lines) = hook_wheel_state::accumulate(raw, 0);
+                            if dx_lines != 0 || dy_lines != 0 {
+                                push(RawInput::Wheel {
+                                    dx: dx_lines,
+                                    dy: dy_lines,
+                                });
                             }
-                            _ => {}
                         }
+                        _ => {}
                     }
-                    return 1;
-                }
-                match ev {
-                    WM_MOUSEMOVE => {
-                        if hook_move_state::take_warp_echo_reset_baseline(mi.pt.x, mi.pt.y) {
-                            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
-                        }
-                        let mut cur = POINT { x: 0, y: 0 };
-                        let cur = (GetCursorPos(&mut cur) != 0).then_some((cur.x, cur.y));
-                        let (mut dx, mut dy) = hook_move_state::advance(mi.pt.x, mi.pt.y, cur);
-                        if hook_delta_is_bogus(
-                            dx,
-                            dy,
-                            SCREEN_W.load(Ordering::Relaxed),
-                            SCREEN_H.load(Ordering::Relaxed),
-                        ) {
-                            dx = 0;
-                            dy = 0;
-                        }
-                        push(RawInput::Move {
-                            x: mi.pt.x,
-                            y: mi.pt.y,
-                            dx,
-                            dy,
-                        })
-                    }
-                    WM_LBUTTONDOWN => push(RawInput::Button {
-                        mask: tetherly_core::BTN_LEFT,
-                        down: true,
-                    }),
-                    WM_LBUTTONUP => push(RawInput::Button {
-                        mask: tetherly_core::BTN_LEFT,
-                        down: false,
-                    }),
-                    WM_RBUTTONDOWN => push(RawInput::Button {
-                        mask: tetherly_core::BTN_RIGHT,
-                        down: true,
-                    }),
-                    WM_RBUTTONUP => push(RawInput::Button {
-                        mask: tetherly_core::BTN_RIGHT,
-                        down: false,
-                    }),
-                    WM_MBUTTONDOWN => push(RawInput::Button {
-                        mask: tetherly_core::BTN_MIDDLE,
-                        down: true,
-                    }),
-                    WM_MBUTTONUP => push(RawInput::Button {
-                        mask: tetherly_core::BTN_MIDDLE,
-                        down: false,
-                    }),
-                    WM_XBUTTONDOWN => {
-                        if let Some(mask) = xbutton_mask(mi.mouseData) {
-                            push(RawInput::Button { mask, down: true });
-                        }
-                    }
-                    WM_XBUTTONUP => {
-                        if let Some(mask) = xbutton_mask(mi.mouseData) {
-                            push(RawInput::Button { mask, down: false });
-                        }
-                    }
-                    WM_MOUSEWHEEL => {
-                        let raw = mouse_data_high_word_signed(mi.mouseData);
-                        let (dx_lines, dy_lines) = hook_wheel_state::accumulate(0, raw);
-                        if dx_lines != 0 || dy_lines != 0 {
-                            push(RawInput::Wheel {
-                                dx: dx_lines,
-                                dy: dy_lines,
-                            });
-                        }
-                    }
-                    WM_MOUSEHWHEEL => {
-                        let raw = mouse_data_high_word_signed(mi.mouseData);
-                        let (dx_lines, dy_lines) = hook_wheel_state::accumulate(raw, 0);
-                        if dx_lines != 0 || dy_lines != 0 {
-                            push(RawInput::Wheel {
-                                dx: dx_lines,
-                                dy: dy_lines,
-                            });
-                        }
-                    }
-                    _ => {}
                 }
             }
-        }
-        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+            CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+        }))
+        .unwrap_or_else(|_| unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) })
     }
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 {
-            let ki = &*(lparam as *const KBDLLHOOKSTRUCT);
-            if ki.flags & LLKHF_INJECTED == 0 {
-                let ev = wparam as u32;
-                let vk = ki.vkCode as u16;
-                let armed = MOUSE_RELAY.load(Ordering::SeqCst);
-                if matches!(ev, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                    let already_down =
-                        (vk as usize) < 256 && SWALLOWED_KEYS[vk as usize].load(Ordering::SeqCst);
-                    // Emergency disarm valve (parity with macOS tap_callback):
-                    // 1) Triple-tap Esc (<400ms interval, non-autorepeat)
-                    // 2) Ctrl+Alt+Esc or Ctrl+Win+Esc immediate disarm
-                    if armed && vk == 0x1B && !already_down {
-                        static LAST_ESC_MS: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(0);
-                        static ESC_TAP_COUNT: std::sync::atomic::AtomicU32 =
-                            std::sync::atomic::AtomicU32::new(0);
-                        let now = now_mono_ms();
-                        let prev = LAST_ESC_MS.swap(now, Ordering::SeqCst);
-                        let has_ctrl = SWALLOWED_KEYS[0x11].load(Ordering::SeqCst)
-                            || SWALLOWED_KEYS[0xA2].load(Ordering::SeqCst)
-                            || SWALLOWED_KEYS[0xA3].load(Ordering::SeqCst)
-                            || GetAsyncKeyState(0x11) < 0;
-                        let has_alt = SWALLOWED_KEYS[0x12].load(Ordering::SeqCst)
-                            || SWALLOWED_KEYS[0xA4].load(Ordering::SeqCst)
-                            || SWALLOWED_KEYS[0xA5].load(Ordering::SeqCst)
-                            || (ki.flags & LLKHF_ALTDOWN != 0);
-                        let has_win = SWALLOWED_KEYS[0x5B].load(Ordering::SeqCst)
-                            || SWALLOWED_KEYS[0x5C].load(Ordering::SeqCst)
-                            || GetAsyncKeyState(0x5B) < 0
-                            || GetAsyncKeyState(0x5C) < 0;
-                        let is_combo = (has_ctrl && has_alt) || (has_ctrl && has_win);
-                        let is_triple_tap = if now.saturating_sub(prev) < 400 {
-                            ESC_TAP_COUNT.fetch_add(1, Ordering::SeqCst) + 1 >= 3
-                        } else {
-                            ESC_TAP_COUNT.store(1, Ordering::SeqCst);
-                            false
-                        };
-                        if is_combo || is_triple_tap {
-                            ESC_TAP_COUNT.store(0, Ordering::SeqCst);
-                            MOUSE_RELAY.store(false, Ordering::SeqCst);
-                            system_cursor::restore_async();
-                            flush_swallowed_keys();
-                            push(RawInput::EmergencyEscape);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            if code >= 0 && lparam != 0 {
+                let ki = &*(lparam as *const KBDLLHOOKSTRUCT);
+                if ki.flags & LLKHF_INJECTED == 0 {
+                    let ev = wparam as u32;
+                    let vk = ki.vkCode as u16;
+                    let armed = MOUSE_RELAY.load(Ordering::SeqCst);
+                    if matches!(ev, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                        let already_down = (vk as usize) < 256
+                            && SWALLOWED_KEYS[vk as usize].load(Ordering::SeqCst);
+                        // Emergency disarm valve (parity with macOS tap_callback):
+                        // 1) Triple-tap Esc (<400ms interval, non-autorepeat)
+                        // 2) Ctrl+Alt+Esc or Ctrl+Win+Esc immediate disarm
+                        if armed && vk == 0x1B && !already_down {
+                            static LAST_ESC_MS: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            static ESC_TAP_COUNT: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            let now = now_mono_ms();
+                            let prev = LAST_ESC_MS.swap(now, Ordering::SeqCst);
+                            let has_ctrl = SWALLOWED_KEYS[0x11].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA2].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA3].load(Ordering::SeqCst)
+                                || GetAsyncKeyState(0x11) < 0;
+                            let has_alt = SWALLOWED_KEYS[0x12].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA4].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA5].load(Ordering::SeqCst)
+                                || (ki.flags & LLKHF_ALTDOWN != 0);
+                            let has_win = SWALLOWED_KEYS[0x5B].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0x5C].load(Ordering::SeqCst)
+                                || GetAsyncKeyState(0x5B) < 0
+                                || GetAsyncKeyState(0x5C) < 0;
+                            let is_combo = (has_ctrl && has_alt) || (has_ctrl && has_win);
+                            let is_triple_tap = if now.saturating_sub(prev) < 400 {
+                                ESC_TAP_COUNT.fetch_add(1, Ordering::SeqCst) + 1 >= 3
+                            } else {
+                                ESC_TAP_COUNT.store(1, Ordering::SeqCst);
+                                false
+                            };
+                            if is_combo || is_triple_tap {
+                                ESC_TAP_COUNT.store(0, Ordering::SeqCst);
+                                MOUSE_RELAY.store(false, Ordering::SeqCst);
+                                system_cursor::restore_async();
+                                flush_swallowed_keys();
+                                push(RawInput::EmergencyEscape);
+                                return 1;
+                            }
+                        }
+                        if armed {
+                            if (vk as usize) < 256 {
+                                SWALLOWED_KEYS[vk as usize].store(true, Ordering::SeqCst);
+                            }
+                            push(RawInput::Key {
+                                code: vk,
+                                down: true,
+                            });
                             return 1;
                         }
-                    }
-                    if armed {
-                        if (vk as usize) < 256 {
-                            SWALLOWED_KEYS[vk as usize].store(true, Ordering::SeqCst);
-                        }
-                        push(RawInput::Key {
-                            code: vk,
-                            down: true,
-                        });
-                        return 1;
-                    }
-                } else if matches!(ev, WM_KEYUP | WM_SYSKEYUP) {
-                    let was_swallowed = (vk as usize) < 256
-                        && SWALLOWED_KEYS[vk as usize].swap(false, Ordering::SeqCst);
-                    if armed {
-                        push(RawInput::Key {
-                            code: vk,
-                            down: false,
-                        });
-                        if was_swallowed {
-                            return 1;
+                    } else if matches!(ev, WM_KEYUP | WM_SYSKEYUP) {
+                        let was_swallowed = (vk as usize) < 256
+                            && SWALLOWED_KEYS[vk as usize].swap(false, Ordering::SeqCst);
+                        if armed {
+                            push(RawInput::Key {
+                                code: vk,
+                                down: false,
+                            });
+                            if was_swallowed {
+                                return 1;
+                            }
                         }
                     }
                 }
             }
-        }
-        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+            CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+        }))
+        .unwrap_or_else(|_| unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) })
     }
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();

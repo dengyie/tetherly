@@ -1,13 +1,18 @@
 <script lang="ts">
-  import { deviceDisplayName, effectiveAlias, type DevicesState } from "../lib/stores/devices";
+  import { deviceDisplayName, effectiveAlias, validateDisplayName, type DevicesState } from "../lib/stores/devices";
   import type { SystemState } from "../lib/stores/system";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
   import type { PairingState } from "../lib/stores/pairing";
   import type { Inbox, Transfers } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import type { LinkState } from "../lib/transport/transport";
+  import { isTauri, reconnectDaemon, restartDaemonService, type LinkDetail } from "../lib/shell/bridge";
+  import { formatOfflineReason } from "../lib/stores/link";
   import { bytes, uptime } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
+  import AgentErrorRecovery from "../lib/ui/AgentErrorRecovery.svelte";
+  import EditableHeading from "../lib/ui/EditableHeading.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
@@ -22,10 +27,16 @@
     pairing,
     transfers = null,
     inbox = null,
+    link = "live" as LinkState,
+    linkDetail = null as LinkDetail | null,
     api,
     onRemote,
     onDevices,
     onLayout,
+    onOpenDiagnostics,
+    onReconnect,
+    onRestartDaemon,
+    onSystemRenamed,
   }: {
     devices: DevicesState;
     system: SystemState;
@@ -33,10 +44,16 @@
     pairing: PairingState;
     transfers?: Transfers | null;
     inbox?: Inbox | null;
+    link?: LinkState;
+    linkDetail?: LinkDetail | null;
     api: Api;
     onRemote?: (peerId?: string) => void;
     onDevices?: (peerId: string) => void;
     onLayout?: () => void;
+    onOpenDiagnostics?: () => void;
+    onReconnect?: () => void | Promise<void>;
+    onRestartDaemon?: () => void | Promise<void>;
+    onSystemRenamed?: (name: string) => void;
   } = $props();
 
   const all = $derived([...devices.byId.values()]);
@@ -62,6 +79,8 @@
   let pin = $state("");
   let pinBusy = $state(false);
   let clipBusy = $state(false);
+  let renamingLocal = $state(false);
+  let recoveryBusy = $state(false);
   let pinInputEl: HTMLInputElement | undefined = $state();
   let totalWindowSecs = $state(180);
   let remainingSecs = $state(0);
@@ -167,9 +186,84 @@
 
   const pinPct = $derived(pinActive && totalWindowSecs > 0 ? Math.min(100, Math.round((remainingSecs / totalWindowSecs) * 100)) : 0);
   const releaseInput = () => withToast(() => api.releaseInput(), "已收回键鼠");
+
+  async function renameLocal(rawNext: string) {
+    const err = validateDisplayName(rawNext);
+    if (err) {
+      pushToast(err, "error");
+      throw new Error(err);
+    }
+    const trimmed = rawNext.trim();
+    if (trimmed === system.system?.name) return;
+    renamingLocal = true;
+    try {
+      await api.patchSettings({ name: trimmed });
+      onSystemRenamed?.(trimmed);
+      pushToast("本机名称已更新", "success");
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : String(e), "error");
+      throw e;
+    } finally {
+      renamingLocal = false;
+    }
+  }
+
+  async function handleRestartDaemon() {
+    if (recoveryBusy) return;
+    recoveryBusy = true;
+    try {
+      if (onRestartDaemon) {
+        await onRestartDaemon();
+      } else if (isTauri()) {
+        const res = await restartDaemonService();
+        pushToast(res.message || (res.ok ? "已重启后台服务" : "重启失败"), res.ok ? "success" : "error");
+      } else {
+        pushToast("浏览器模式下请手动重启 Daemon 服务", "info");
+      }
+    } finally {
+      recoveryBusy = false;
+    }
+  }
+
+  async function handleReconnect() {
+    if (recoveryBusy) return;
+    recoveryBusy = true;
+    try {
+      if (onReconnect) {
+        await onReconnect();
+      } else if (isTauri()) {
+        await reconnectDaemon();
+      }
+    } finally {
+      recoveryBusy = false;
+    }
+  }
 </script>
 
 <PageHeader subtitle="本机状态、输入归属与配对入口" />
+
+{#if link !== "live"}
+  <div data-testid="overview-offline-recovery" class="flex flex-col gap-2">
+    <AgentErrorRecovery
+      title={link === "offline" ? "本机后台服务未连接" : "正在连接本机后台服务…"}
+      badge={linkDetail?.reason ?? link}
+      description={formatOfflineReason(linkDetail, link)}
+      retryLabel="重启后台服务"
+      resetLabel="立即重连"
+      loading={recoveryBusy}
+      supportText={onOpenDiagnostics ? "可前往「诊断」页查看本地日志与崩溃记录" : ""}
+      onretry={() => void handleRestartDaemon()}
+      onreset={() => void handleReconnect()}
+    />
+    {#if onOpenDiagnostics}
+      <div class="flex justify-end">
+        <button type="button" class="btn btn-sm" onclick={() => onOpenDiagnostics?.()}>
+          <Icon name="terminal" size={12} />前往诊断页查看本地日志
+        </button>
+      </div>
+    {/if}
+  </div>
+{/if}
 
 <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
   <div class="list row stat"><span class="k">在线设备</span><AnimatedCounter target={online.length} class="v" /></div>
@@ -206,7 +300,22 @@
     <div class="list-title">本机</div>
     <div class="list">
       {#if system.system}
-        <div class="row compact"><div class="main name">名称</div><span class="val">{system.system.name}</span></div>
+        <div class="row compact">
+          <div class="main name shrink-0">名称</div>
+          <div class="min-w-0 max-w-[65%]">
+            <EditableHeading
+              size="sm"
+              value={system.system.name}
+              placeholder="输入本机名称"
+              title="点击重命名本机"
+              ariaLabel="重命名本机名称"
+              disabled={link !== "live" || renamingLocal}
+              busy={renamingLocal}
+              showControls={true}
+              onCommit={renameLocal}
+            />
+          </div>
+        </div>
         <div class="row compact"><div class="main name">版本</div><span class="val">{system.system.version} <span class="dim">· api {system.system.api}</span></span></div>
         <div class="row compact"><div class="main name">平台</div><span class="val">{system.system.platform}</span></div>
         <div class="row compact"><div class="main name">对端</div><span class="val">{system.system.peers.live} 在线 · {system.system.peers.trusted} 已信任</span></div>

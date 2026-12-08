@@ -755,4 +755,67 @@ describe("tray panel compact route", () => {
     await fireEvent.keyDown(window, { key: "Escape" });
     expect(posted.map((m) => JSON.parse(m))).toContainEqual({ action: "close" });
   });
+
+  it("shows offline recovery banner, disables stale actions when offline, and supports local machine rename", async () => {
+    const posted: string[] = [];
+    (globalThis as { tetherlyTray?: unknown }).tetherlyTray = {
+      postMessage: (m: string) => posted.push(m),
+    };
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/remote/session") {
+        return {
+          ok: true,
+          active: true,
+          phase: "streaming",
+          peer_id: "d1",
+          preset: "smooth",
+          rtt_ms: 4,
+          rx_frames: 12,
+          rx_bytes: 4096,
+          message: "ok",
+          timestamp_ms: 1,
+        };
+      }
+      return undefined;
+    });
+    location.hash = "#tray";
+    render(App, { transport: t });
+
+    t.setLinkState("live");
+    t.emit({
+      id: 1,
+      type: "snapshot",
+      data: snapshot([device("d1", "WIN-PEER", { caps: ["screen"] })]),
+    });
+
+    // Local machine inline rename PATCHes /api/v1/settings
+    const localBtn = await screen.findByRole("button", { name: "重命名本机 mac" });
+    await fireEvent.click(localBtn);
+    const localInput = (await screen.findByDisplayValue("mac")) as HTMLInputElement;
+    await fireEvent.keyDown(localInput, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+    expect(posted.filter((m) => JSON.parse(m).action === "close")).toHaveLength(0);
+
+    await fireEvent.click(screen.getByRole("button", { name: "重命名本机 mac" }));
+    const localInput2 = (await screen.findByDisplayValue("mac")) as HTMLInputElement;
+    await fireEvent.input(localInput2, { target: { value: "主力Mac" } });
+    await fireEvent.keyDown(localInput2, { key: "Enter" });
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({
+        method: "PATCH",
+        path: "/api/v1/settings",
+        body: { name: "主力Mac" },
+      }),
+    );
+
+    // Drop link offline -> recovery banner appears, remote session bar hidden, device action buttons disabled
+    t.setLinkState("offline");
+    const offlineBanner = await screen.findByTestId("tray-offline-banner");
+    expect(offlineBanner.textContent).toContain("后台服务未连接");
+    expect(screen.getByTestId("tray-restart-daemon")).toBeTruthy();
+    expect(screen.getByTestId("tray-reconnect")).toBeTruthy();
+    expect(screen.queryByTestId("tray-remote-bar")).toBeNull();
+    expect((screen.getByTestId("tray-remote") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "切入" }) as HTMLButtonElement).disabled).toBe(true);
+  });
 });

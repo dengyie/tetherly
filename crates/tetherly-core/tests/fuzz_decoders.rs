@@ -154,6 +154,7 @@ fn corpus() -> Vec<Vec<u8>> {
     c.push(
         CapsUpdate {
             caps: vec!["notify".into(), "screen".into(), "screenport=45720".into()],
+            node_name: None,
         }
         .to_frame()
         .unwrap()

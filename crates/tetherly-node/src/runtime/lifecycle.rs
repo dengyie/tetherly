@@ -267,6 +267,7 @@ impl Node {
         let initial_bench_policy = load_bench_policy(&cfg.data_dir);
         let initial_bandwidth_profiles = load_bandwidth_profiles(&cfg.data_dir);
         let initial_gesture_map = load_gesture_map(&cfg.data_dir);
+        let initial_peer_names = crate::store::load_peer_names(&cfg.data_dir);
         let shared = Arc::new(Shared {
             identity,
             cfg,
@@ -285,6 +286,7 @@ impl Node {
             events,
             sessions: AsyncMutex::new(HashMap::new()),
             input_out: Mutex::new(None),
+            input_out_ip: Mutex::new(None),
             input_out_peer: Mutex::new(None),
             preferred_roam_target: Mutex::new(None),
             input_reconnect_deadline: Mutex::new(None),
@@ -728,6 +730,10 @@ impl Node {
             topology_layout: Mutex::new(initial_topology_layout),
             topology_policy: Mutex::new(initial_topology_policy),
             peer_topologies: Mutex::new(HashMap::new()),
+            topology_last_seen_rev: Mutex::new(HashMap::new()),
+            topology_unlink_suppress: Mutex::new(HashMap::new()),
+            topology_broadcast_lock: Arc::new(AsyncMutex::new(())),
+            peer_names: Mutex::new(initial_peer_names),
             cursor_last_pos: Mutex::new((0, 0)),
             input_policy: Mutex::new(initial_input_policy),
             active_input_tunnel: Mutex::new(None),
@@ -1005,6 +1011,7 @@ impl Node {
             list.sort();
             list
         };
+        initial_caps.push(format!("controlport={}", self.control_port()));
         initial_caps.push(format!("fileport={file_port}"));
         initial_caps.push(format!("inputport={input_port}"));
         initial_caps.push(tetherly_core::input_units_cap());
@@ -1021,7 +1028,12 @@ impl Node {
         if !my_lan_ips.is_empty() {
             initial_caps.push(format!("lanips={my_lan_ips}"));
         }
-        CapsUpdate { caps: initial_caps }.to_frame().ok()
+        CapsUpdate {
+            caps: initial_caps,
+            node_name: Some(self.name()),
+        }
+        .to_frame()
+        .ok()
     }
 
     /// Reconcile concrete TCP listeners when DHCP renews a LAN IP (e.g.
@@ -1286,7 +1298,7 @@ impl Node {
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("cannot determine current executable path: {e}"))?;
 
-        let action = if let Some(rep) = replacement_path {
+        let replacement_canon = if let Some(rep) = replacement_path {
             let rep_path = std::path::PathBuf::from(rep);
             if !rep_path.is_file() {
                 return Err(format!("replacement binary not found at {:?}", rep_path));
@@ -1356,40 +1368,67 @@ impl Node {
                 return Err(format!("replacement binary failed preflight: {e}"));
             }
 
-            format!("replaced_and_restarted (from {})", canonical.display())
+            Some(canonical.display().to_string())
         } else {
-            "restarted".to_string()
+            None
         };
 
-        let mut cmd = std::process::Command::new(&current_exe);
-        cmd.args(std::env::args_os().skip(1));
-        cmd.stdin(std::process::Stdio::null());
-        // Detach the new daemon from this process's console/job so a parent
-        // console close or job teardown cannot take the replacement with it.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                cmd.pre_exec(|| {
-                    // New session: immune to terminal SIGHUP propagation.
-                    let _ = libc::setsid();
-                    Ok(())
-                });
+        let supervised = crate::platform::is_supervised_windows();
+        let (action, new_pid, message, exit_code) = if supervised {
+            let act = match replacement_canon {
+                Some(src) => format!("replaced_and_restarting_supervised (from {src})"),
+                None => "restarting_supervised".to_string(),
+            };
+            let code = crate::platform::EXIT_HOT_RESTART;
+            (
+                act,
+                0,
+                format!("supervised daemon PID {old_pid} exiting with code {code} for relaunch"),
+                code,
+            )
+        } else {
+            let act = match replacement_canon {
+                Some(src) => format!("replaced_and_restarted (from {src})"),
+                None => "restarted".to_string(),
+            };
+            let mut cmd = std::process::Command::new(&current_exe);
+            cmd.args(std::env::args_os().skip(1));
+            cmd.stdin(std::process::Stdio::null());
+            // Detach the new daemon from this process's console/job so a parent
+            // console close or job teardown cannot take the replacement with it.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
             }
-        }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                unsafe {
+                    cmd.pre_exec(|| {
+                        // New session: immune to terminal SIGHUP propagation.
+                        let _ = libc::setsid();
+                        Ok(())
+                    });
+                }
+            }
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn new daemon process {:?}: {e}", current_exe))?;
-        let new_pid = child.id();
+            let child = cmd.spawn().map_err(|e| {
+                format!("failed to spawn new daemon process {:?}: {e}", current_exe)
+            })?;
+            let pid = child.id();
+            (
+                act,
+                pid,
+                format!(
+                    "daemon spawned successfully with PID {pid}; terminating parent PID {old_pid}"
+                ),
+                0,
+            )
+        };
 
         let node = self.clone_handle();
         // Clamp the hand-off window: the port bind retry budget on the new
@@ -1401,7 +1440,7 @@ impl Node {
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
             node.shutdown();
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            std::process::exit(0);
+            std::process::exit(exit_code);
         });
 
         let now_ms = std::time::SystemTime::now()
@@ -1414,9 +1453,7 @@ impl Node {
             action,
             old_pid,
             new_pid,
-            message: format!(
-                "daemon spawned successfully with PID {new_pid}; terminating parent PID {old_pid}"
-            ),
+            message,
             timestamp_ms: now_ms,
         })
     }
@@ -1554,6 +1591,7 @@ impl Node {
                     drop(old);
                 });
             }
+            self.remember_peer_name(&peer_id, &name);
             self.emit(peer_up(&peer_id, &name, &platform));
             match incoming {
                 PathKind::Lan => info!(peer = %peer_id, %addr, "path lan"),
@@ -1671,6 +1709,39 @@ impl Node {
                         .lock()
                         .expect("ping_waiters")
                         .remove(&peer_id);
+                    node.abort_input_client_for_peer(&peer_id);
+                    let target_held_tunnel = node
+                        .shared
+                        .active_input_tunnel
+                        .lock()
+                        .expect("active_input_tunnel")
+                        .as_ref()
+                        .is_some_and(|s| {
+                            s.role == tetherly_core::InputTunnelRole::Target
+                                && s.peer_id == peer_id.as_str()
+                        });
+                    if target_held_tunnel {
+                        node.release_input_tunnel_local("peer disconnected");
+                        {
+                            let mut ip = node.shared.input_peer.lock().expect("input_peer");
+                            if ip.as_ref() == Some(&peer_id) {
+                                *ip = None;
+                            }
+                        }
+                        *node.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Local);
+                        node.reset_reverse_arming_state();
+                        node.emit(UiEvent::input_seat_changed("local", false, None));
+                    }
+                    node.shared
+                        .peer_topologies
+                        .lock()
+                        .expect("peer_topologies")
+                        .remove(peer_id.as_str());
+                    node.shared
+                        .topology_last_seen_rev
+                        .lock()
+                        .expect("topology_last_seen_rev")
+                        .remove(peer_id.as_str());
                     node.clear_input_seat_if_owned_by(&peer_id);
                     node.teardown_remote_session_for_peer(&peer_id, "peer down")
                         .await;
@@ -2339,7 +2410,11 @@ impl Node {
                 let file_port = parse_file_port(&update.caps);
                 let input_port = parse_input_port(&update.caps);
                 let screen_port = parse_screen_port(&update.caps);
+                let adv_ctrl_port = parse_port_cap(&update.caps, "controlport=");
                 let features = extract_features(&update.caps);
+                if let Some(ref new_name) = update.node_name {
+                    self.remember_peer_name(peer, new_name);
+                }
                 {
                     if let Some(live) = self.shared.live.lock().expect("live").get_mut(peer) {
                         if let Some(port) = file_port {
@@ -2397,7 +2472,27 @@ impl Node {
                                     debug!(peer = %peer_cloned, "peer already promoted; skip lan probe");
                                     break;
                                 }
-                                let target_addr = SocketAddr::new(ip, tetherly_net::CONTROL_PORT);
+                                let disc_port = node
+                                    .shared
+                                    .discovered
+                                    .lock()
+                                    .expect("discovered")
+                                    .get(peer_cloned.as_str())
+                                    .filter(|d| {
+                                        d.port != 0 && d.addrs.iter().any(|a| a == &ip.to_string())
+                                    })
+                                    .map(|d| d.port);
+                                let route_port = route_addr(
+                                    &crate::store::load_routes(&node.shared.cfg.data_dir),
+                                    peer_cloned.as_str(),
+                                )
+                                .filter(|sa| sa.ip() == ip)
+                                .map(|sa| sa.port());
+                                let target_port = adv_ctrl_port
+                                    .or(disc_port)
+                                    .or(route_port)
+                                    .unwrap_or(tetherly_net::CONTROL_PORT);
+                                let target_addr = SocketAddr::new(ip, target_port);
                                 if let Ok(Ok(stream)) = tokio::time::timeout(
                                     std::time::Duration::from_millis(200),
                                     tokio::net::TcpStream::connect(target_addr),

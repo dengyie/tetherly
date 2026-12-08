@@ -305,9 +305,14 @@ impl Node {
         let q_lower = q.to_lowercase();
         let mut matches = Vec::new();
 
-        // 2. Exact match on alias or name (case-insensitive)
+        let peer_names = self.shared.peer_names.lock().expect("peer_names").clone();
+        // 2. Exact match on alias, live name, or last known name (case-insensitive)
         for t in &trusted {
-            if t.alias.to_lowercase() == q_lower && !matches.contains(&t.device_id) {
+            if !t.alias.is_empty()
+                && t.alias != t.device_id.as_str()
+                && t.alias.to_lowercase() == q_lower
+                && !matches.contains(&t.device_id)
+            {
                 matches.push(t.device_id.clone());
             }
         }
@@ -316,11 +321,21 @@ impl Node {
                 matches.push(l.device_id.clone());
             }
         }
+        for (id_str, name) in &peer_names {
+            if name.to_lowercase() == q_lower {
+                if let Ok(did) = DeviceId::parse(id_str) {
+                    if !matches.contains(&did) {
+                        matches.push(did);
+                    }
+                }
+            }
+        }
 
         // 3. Substring / prefix match if no exact match
         if matches.is_empty() {
             for t in &trusted {
-                if (t.alias.to_lowercase().contains(&q_lower)
+                let has_real_alias = !t.alias.is_empty() && t.alias != t.device_id.as_str();
+                if ((has_real_alias && t.alias.to_lowercase().contains(&q_lower))
                     || t.device_id.as_str().to_lowercase().contains(&q_lower))
                     && !matches.contains(&t.device_id)
                 {
@@ -333,6 +348,15 @@ impl Node {
                     && !matches.contains(&l.device_id)
                 {
                     matches.push(l.device_id.clone());
+                }
+            }
+            for (id_str, name) in &peer_names {
+                if name.to_lowercase().contains(&q_lower) {
+                    if let Ok(did) = DeviceId::parse(id_str) {
+                        if !matches.contains(&did) {
+                            matches.push(did);
+                        }
+                    }
                 }
             }
         }
@@ -355,7 +379,7 @@ impl Node {
         }
     }
 
-    fn abort_input_client_for_peer(&self, device_id: &DeviceId) {
+    pub(super) fn abort_input_client_for_peer(&self, device_id: &DeviceId) {
         let task = self
             .shared
             .input_client_task
@@ -409,6 +433,11 @@ impl Node {
             .peer_topologies
             .lock()
             .expect("peer_topologies")
+            .remove(id_str);
+        self.shared
+            .topology_last_seen_rev
+            .lock()
+            .expect("topology_last_seen_rev")
             .remove(id_str);
         {
             let mut sp = self.shared.screen_peer.lock().expect("screen_peer");
@@ -568,6 +597,12 @@ impl Node {
             store.peers.remove(device_id).is_some()
         };
         self.persist_trust();
+        {
+            let mut names = self.shared.peer_names.lock().expect("peer_names");
+            if names.remove(device_id.as_str()).is_some() {
+                let _ = crate::store::save_peer_names(&self.shared.cfg.data_dir, &names);
+            }
+        }
         let _ = crate::store::forget_route(&self.shared.cfg.data_dir, device_id.as_str());
 
         self.teardown_remote_session_for_peer(device_id, "peer untrusted or disconnected")
@@ -635,15 +670,7 @@ impl Node {
             return Err(CoreError::PeerBlocked(target_id.to_string()));
         }
 
-        let trusted = self.trusted();
-        let matched = trusted.iter().find(|t| t.device_id == target_id);
-        let alias = matched.and_then(|t| {
-            if t.alias.is_empty() {
-                None
-            } else {
-                Some(t.alias.clone())
-            }
-        });
+        let alias = self.peer_alias(&target_id);
 
         // Check if already live
         {
@@ -681,7 +708,9 @@ impl Node {
                     let live = self.shared.live.lock().expect("live");
                     live.get(&target_id).map(|lp| lp.name.clone())
                 };
-                let name = live_name.or_else(|| alias.clone());
+                let name = live_name
+                    .or_else(|| alias.clone())
+                    .or_else(|| self.peer_last_name(&target_id));
                 Ok(PeerConnectReport {
                     ok: true,
                     device_id: target_id.to_string(),
@@ -706,20 +735,14 @@ impl Node {
     /// emits `UiEvent::PeerDown`, and returns a `PeerDisconnectReport`.
     pub async fn disconnect_peer(&self, query: &str) -> Result<PeerDisconnectReport, CoreError> {
         let target_id = self.resolve_peer(query)?;
-        let trusted = self.trusted();
-        let matched = trusted.iter().find(|t| t.device_id == target_id);
-        let alias = matched.and_then(|t| {
-            if t.alias.is_empty() {
-                None
-            } else {
-                Some(t.alias.clone())
-            }
-        });
+        let alias = self.peer_alias(&target_id);
         let live_name = {
             let live = self.shared.live.lock().expect("live");
             live.get(&target_id).map(|lp| lp.name.clone())
         };
-        let name = live_name.or_else(|| alias.clone());
+        let name = live_name
+            .or_else(|| alias.clone())
+            .or_else(|| self.peer_last_name(&target_id));
 
         self.teardown_remote_session_for_peer(&target_id, "peer untrusted or disconnected")
             .await;
@@ -993,16 +1016,8 @@ impl Node {
             *self.shared.screen_out.lock().await = None;
         }
 
-        let trusted = self.trusted();
-        let matched = trusted.iter().find(|t| t.device_id == target_id);
-        let alias = matched.and_then(|t| {
-            if t.alias.is_empty() {
-                None
-            } else {
-                Some(t.alias.clone())
-            }
-        });
-        let name = alias.clone();
+        let alias = self.peer_alias(&target_id);
+        let name = alias.clone().or_else(|| self.peer_last_name(&target_id));
 
         self.emit(UiEvent::PeerBlocked {
             device_id: target_id.to_string(),

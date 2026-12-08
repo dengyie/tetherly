@@ -255,11 +255,12 @@ pub(crate) fn console_user_sid() -> Option<String> {
         }
         let mut needed: u32 = 0;
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
             CloseHandle(token);
             return None;
         }
-        let mut buf = vec![0u8; needed as usize];
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
         let ok = GetTokenInformation(
             token,
             TokenUser,
@@ -268,7 +269,7 @@ pub(crate) fn console_user_sid() -> Option<String> {
             &mut needed,
         );
         CloseHandle(token);
-        if ok == 0 {
+        if ok == 0 || (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
             return None;
         }
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
@@ -294,7 +295,9 @@ pub(crate) fn console_user_sid() -> Option<String> {
 #[cfg(windows)]
 pub fn process_runs_as_local_system() -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, TokenUser};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, IsValidSid, TokenUser, TOKEN_USER,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     const LOCAL_SYSTEM_RID: u32 = 18;
@@ -321,11 +324,12 @@ pub fn process_runs_as_local_system() -> bool {
                 &mut len,
             );
         }
-        if len == 0 {
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
             break 'ok false;
         }
-        let mut buf = vec![0u8; len as usize];
-        // SAFETY: buf is allocated to the size the previous call reported.
+        let words = (len as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        // SAFETY: buf is 8-byte aligned and allocated to the size the previous call reported.
         let ok = unsafe {
             windows_sys::Win32::Security::GetTokenInformation(
                 token,
@@ -335,15 +339,15 @@ pub fn process_runs_as_local_system() -> bool {
                 &mut len,
             )
         };
-        if ok == 0 {
+        if ok == 0 || (len as usize) < std::mem::size_of::<TOKEN_USER>() {
             break 'ok false;
         }
         // SAFETY: the SID pointer is inside the freshly filled buffer; PSID
         // is an opaque void pointer that points at a `SID` record.
         unsafe {
-            let user = &*(buf.as_ptr() as *const windows_sys::Win32::Security::TOKEN_USER);
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
             let sid = user.User.Sid as *const windows_sys::Win32::Security::SID;
-            if sid.is_null() {
+            if sid.is_null() || IsValidSid(sid as *mut _) == 0 {
                 break 'ok false;
             }
             if (*sid).Revision != 1 {
@@ -352,11 +356,15 @@ pub fn process_runs_as_local_system() -> bool {
             if (*sid).IdentifierAuthority.Value != SID_AUTHORITY_NT {
                 break 'ok false;
             }
-            let count = *GetSidSubAuthorityCount(sid as *mut _) as usize;
-            if count != 1 {
+            let count_ptr = GetSidSubAuthorityCount(sid as *mut _);
+            if count_ptr.is_null() || *count_ptr != 1 {
                 break 'ok false;
             }
-            *GetSidSubAuthority(sid as *mut _, 0) == LOCAL_SYSTEM_RID
+            let sub_ptr = GetSidSubAuthority(sid as *mut _, 0);
+            if sub_ptr.is_null() {
+                break 'ok false;
+            }
+            *sub_ptr == LOCAL_SYSTEM_RID
         }
     };
     // SAFETY: token is a valid handle from OpenProcessToken above.

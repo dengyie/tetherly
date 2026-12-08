@@ -200,7 +200,10 @@ impl SysProbe for PlatformSysProbe {
             // the matching Win32 type; handles are the current-process pseudo
             // handle (never closed) or a snapshot handle we close ourselves.
             unsafe {
-                let mut counters = std::mem::zeroed::<PROCESS_MEMORY_COUNTERS>();
+                let mut counters = PROCESS_MEMORY_COUNTERS {
+                    cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                    ..std::mem::zeroed()
+                };
                 if GetProcessMemoryInfo(
                     GetCurrentProcess(),
                     &mut counters,

@@ -303,6 +303,423 @@ fn link_state(
     })
 }
 
+fn trigger_reconnect(
+    daemon: &Daemon,
+    events: &events::LinkStateCell,
+    notify: &tokio::sync::Notify,
+) -> events::LinkDetail {
+    let _ = daemon.refresh_token();
+    notify.notify_one();
+    events.detail()
+}
+
+#[tauri::command]
+fn daemon_link_detail(
+    events: State<'_, std::sync::Arc<events::LinkStateCell>>,
+) -> events::LinkDetail {
+    events.detail()
+}
+
+#[tauri::command]
+fn reconnect_daemon(
+    daemon: State<'_, Daemon>,
+    events: State<'_, std::sync::Arc<events::LinkStateCell>>,
+    notify: State<'_, std::sync::Arc<tokio::sync::Notify>>,
+) -> events::LinkDetail {
+    trigger_reconnect(&daemon, &events, &notify)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RestartOutcome {
+    ok: bool,
+    method: String,
+    message: String,
+}
+
+#[cfg(any(windows, test))]
+fn windows_daemon_candidates(
+    current_exe: Option<&std::path::Path>,
+    program_files: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("tetherly.exe");
+            if sibling != exe {
+                out.push(sibling);
+            }
+        }
+    }
+    if let Some(pf) = program_files {
+        let installed = pf.join("Tetherly").join("tetherly.exe");
+        if !out.contains(&installed) && current_exe != Some(installed.as_path()) {
+            out.push(installed);
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_daemon_candidates(current_exe: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            for name in ["Tetherly", "tetherly"] {
+                let sibling = dir.join(name);
+                if sibling != exe && !out.contains(&sibling) {
+                    out.push(sibling);
+                }
+            }
+        }
+    }
+    let app_bin = std::path::PathBuf::from("/Applications/Tetherly.app/Contents/MacOS/Tetherly");
+    if current_exe != Some(app_bin.as_path()) && !out.contains(&app_bin) {
+        out.push(app_bin);
+    }
+    out
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn linux_daemon_candidates(current_exe: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("tetherly");
+            if sibling != exe {
+                out.push(sibling);
+            }
+        }
+    }
+    out
+}
+
+fn spawn_detached_daemon(candidate: &std::path::Path, method: &str) -> RestartOutcome {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(candidate);
+    cmd.arg("run")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    match cmd.spawn() {
+        Ok(child) => RestartOutcome {
+            ok: true,
+            method: method.to_string(),
+            message: format!("spawned {} run (pid {})", candidate.display(), child.id()),
+        },
+        Err(e) => RestartOutcome {
+            ok: false,
+            method: method.to_string(),
+            message: format!("failed to spawn {}: {e}", candidate.display()),
+        },
+    }
+}
+
+fn restart_daemon_os_blocking() -> RestartOutcome {
+    use std::process::Command;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        for task_name in ["TetherlySystemLauncher", "TetherlyDaemon"] {
+            match Command::new("schtasks")
+                .args(["/Run", "/TN", task_name])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    return RestartOutcome {
+                        ok: true,
+                        method: format!("schtasks:{task_name}"),
+                        message: format!("started scheduled task {task_name}"),
+                    };
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    tracing::debug!(
+                        task_name,
+                        code = ?out.status.code(),
+                        stderr,
+                        "schtasks /Run did not succeed"
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(task_name, error = %e, "schtasks spawn failed");
+                }
+            }
+        }
+
+        let current_exe = std::env::current_exe().ok();
+        let program_files = std::env::var_os("ProgramFiles").map(std::path::PathBuf::from);
+        for candidate in windows_daemon_candidates(current_exe.as_deref(), program_files.as_deref())
+        {
+            if candidate.is_file() {
+                return spawn_detached_daemon(&candidate, "spawn:tetherly.exe");
+            }
+        }
+
+        RestartOutcome {
+            ok: false,
+            method: "none".to_string(),
+            message: "scheduled tasks failed and no tetherly.exe binary was found".to_string(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let uid = match Command::new("id").arg("-u").output() {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+            Ok(out) => {
+                return RestartOutcome {
+                    ok: false,
+                    method: "launchctl".to_string(),
+                    message: format!("id -u exited with {:?}", out.status.code()),
+                };
+            }
+            Err(e) => {
+                return RestartOutcome {
+                    ok: false,
+                    method: "launchctl".to_string(),
+                    message: format!("id -u failed: {e}"),
+                };
+            }
+        };
+        let domain = format!("gui/{uid}");
+        let target = format!("{domain}/dev.tetherly.tetherly");
+        if let Ok(out) = Command::new("launchctl")
+            .args(["kickstart", "-k", &target])
+            .output()
+        {
+            if out.status.success() {
+                return RestartOutcome {
+                    ok: true,
+                    method: "launchctl:kickstart".to_string(),
+                    message: format!("kickstarted {target}"),
+                };
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            let plist = home.join("Library/LaunchAgents/dev.tetherly.tetherly.plist");
+            if plist.is_file() {
+                let _ = Command::new("launchctl")
+                    .args(["bootstrap", &domain, &plist.to_string_lossy()])
+                    .output();
+                if let Ok(out) = Command::new("launchctl")
+                    .args(["kickstart", "-k", &target])
+                    .output()
+                {
+                    if out.status.success() {
+                        return RestartOutcome {
+                            ok: true,
+                            method: "launchctl:bootstrap+kickstart".to_string(),
+                            message: format!("bootstrapped and kickstarted {target}"),
+                        };
+                    }
+                }
+            }
+        }
+        let current_exe = std::env::current_exe().ok();
+        for candidate in macos_daemon_candidates(current_exe.as_deref()) {
+            if candidate.is_file() {
+                return spawn_detached_daemon(&candidate, "spawn:Tetherly");
+            }
+        }
+        RestartOutcome {
+            ok: false,
+            method: "none".to_string(),
+            message: "launchctl kickstart/bootstrap failed and no daemon binary was found"
+                .to_string(),
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(out) = Command::new("systemctl")
+            .args(["--user", "restart", "tetherly"])
+            .output()
+        {
+            if out.status.success() {
+                return RestartOutcome {
+                    ok: true,
+                    method: "systemctl:user".to_string(),
+                    message: "restarted systemd user service tetherly".to_string(),
+                };
+            }
+        }
+        let current_exe = std::env::current_exe().ok();
+        for candidate in linux_daemon_candidates(current_exe.as_deref()) {
+            if candidate.is_file() {
+                return spawn_detached_daemon(&candidate, "spawn:tetherly");
+            }
+        }
+        RestartOutcome {
+            ok: false,
+            method: "none".to_string(),
+            message:
+                "systemctl --user restart tetherly failed and no sibling tetherly binary was found"
+                    .to_string(),
+        }
+    }
+}
+
+async fn restart_daemon_service_inner(
+    daemon: &Daemon,
+    events: &events::LinkStateCell,
+    notify: &tokio::sync::Notify,
+) -> serde_json::Value {
+    let outcome = tokio::task::spawn_blocking(restart_daemon_os_blocking)
+        .await
+        .unwrap_or_else(|e| RestartOutcome {
+            ok: false,
+            method: "panic".to_string(),
+            message: format!("restart task failed: {e}"),
+        });
+    if outcome.ok {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let _ = trigger_reconnect(daemon, events, notify);
+    serde_json::json!({
+        "ok": outcome.ok,
+        "method": outcome.method,
+        "message": outcome.message,
+    })
+}
+
+#[tauri::command]
+async fn restart_daemon_service(
+    daemon: State<'_, Daemon>,
+    events: State<'_, std::sync::Arc<events::LinkStateCell>>,
+    notify: State<'_, std::sync::Arc<tokio::sync::Notify>>,
+) -> Result<serde_json::Value, String> {
+    Ok(restart_daemon_service_inner(&daemon, &events, &notify).await)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct LocalLogsPayload {
+    pub shell_log: Vec<String>,
+    pub daemon_log: Vec<String>,
+    pub last_crash: Option<serde_json::Value>,
+}
+
+const DEFAULT_LOCAL_LOG_LINES: usize = 120;
+const MAX_LOCAL_LOG_LINES: usize = 500;
+const TAIL_READ_CAP_BYTES: u64 = 512 * 1024;
+const CRASH_READ_CAP_BYTES: u64 = 256 * 1024;
+const WHITELISTED_SHELL_LOG: &str = "shell.log";
+const WHITELISTED_DAEMON_LOG: &str = "tetherly.log";
+const WHITELISTED_CRASH_JSON: &str = "last_crash.json";
+
+fn read_whitelisted_tail_lines(
+    path: &std::path::Path,
+    expected_name: &str,
+    max_lines: usize,
+) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if max_lines == 0
+        || !matches!(
+            expected_name,
+            WHITELISTED_SHELL_LOG | WHITELISTED_DAEMON_LOG
+        )
+        || path.file_name().and_then(|n| n.to_str()) != Some(expected_name)
+    {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let truncated_head = len > TAIL_READ_CAP_BYTES;
+    if truncated_head
+        && file
+            .seek(SeekFrom::End(-(TAIL_READ_CAP_BYTES as i64)))
+            .is_err()
+    {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if truncated_head {
+        match text.find('\n') {
+            Some(idx) => &text[idx + 1..],
+            None => "",
+        }
+    } else {
+        text.as_ref()
+    };
+    let mut lines: Vec<String> = slice.lines().map(ToString::to_string).collect();
+    if lines.len() > max_lines {
+        let drop_n = lines.len() - max_lines;
+        lines.drain(0..drop_n);
+    }
+    lines
+}
+
+fn read_whitelisted_crash_json(data_dir: &std::path::Path) -> Option<serde_json::Value> {
+    let path = data_dir.join(WHITELISTED_CRASH_JSON);
+    if path.file_name().and_then(|n| n.to_str()) != Some(WHITELISTED_CRASH_JSON) {
+        return None;
+    }
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > CRASH_READ_CAP_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn read_local_logs_from(
+    shell_log_path: Option<&std::path::Path>,
+    data_dir: &std::path::Path,
+    max_lines: Option<usize>,
+) -> LocalLogsPayload {
+    let limit = max_lines
+        .unwrap_or(DEFAULT_LOCAL_LOG_LINES)
+        .min(MAX_LOCAL_LOG_LINES);
+    let shell_log = shell_log_path
+        .map(|p| read_whitelisted_tail_lines(p, WHITELISTED_SHELL_LOG, limit))
+        .unwrap_or_default();
+    let daemon_log = read_whitelisted_tail_lines(
+        &data_dir.join(WHITELISTED_DAEMON_LOG),
+        WHITELISTED_DAEMON_LOG,
+        limit,
+    );
+    let last_crash = read_whitelisted_crash_json(data_dir);
+    LocalLogsPayload {
+        shell_log,
+        daemon_log,
+        last_crash,
+    }
+}
+
+#[tauri::command]
+async fn read_local_logs(max_lines: Option<usize>) -> Result<LocalLogsPayload, String> {
+    tokio::task::spawn_blocking(move || {
+        let shell_path = shelllog::default_log_path();
+        let data_dir = token::daemon_data_dir();
+        Ok(read_local_logs_from(
+            shell_path.as_deref(),
+            &data_dir,
+            max_lines,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn get_shell_prefs(prefs: State<'_, traystate::ShellPrefsStore>) -> traystate::ShellPrefs {
     prefs.get()
@@ -477,6 +894,7 @@ fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .manage(daemon)
         .manage(std::sync::Arc::new(events::LinkStateCell::default()))
+        .manage(std::sync::Arc::new(tokio::sync::Notify::new()))
         .manage(trayowner::Claimed(std::sync::atomic::AtomicBool::new(
             false,
         )))
@@ -484,6 +902,10 @@ fn run() {
         .invoke_handler(tauri::generate_handler![
             api,
             link_state,
+            daemon_link_detail,
+            reconnect_daemon,
+            restart_daemon_service,
+            read_local_logs,
             screen_frame,
             screen_h264,
             daemon_info,
@@ -545,6 +967,10 @@ fn run() {
                 .state::<std::sync::Arc<events::LinkStateCell>>()
                 .inner()
                 .clone();
+            let reconnect_notify = handle
+                .state::<std::sync::Arc<tokio::sync::Notify>>()
+                .inner()
+                .clone();
             let sse_app = handle.clone();
             tauri::async_runtime::spawn(events::run(
                 sse_app.clone(),
@@ -554,10 +980,18 @@ fn run() {
                     move || tok_app.state::<Daemon>().refresh_token()
                 },
                 cell,
+                reconnect_notify,
                 move |app, link| {
                     let up = matches!(link, events::LinkState::Live | events::LinkState::Resyncing);
+                    if matches!(link, events::LinkState::Offline) {
+                        dragbadge::apply(app, dragbadge::Carry::Inactive);
+                    }
+                    let reason = app
+                        .state::<std::sync::Arc<events::LinkStateCell>>()
+                        .detail()
+                        .reason;
                     if let Some(ui) = app.try_state::<TrayUi<tauri::Wry>>() {
-                        ui.on_link(up);
+                        ui.on_link_detail(up, reason);
                     }
                     // §6.3 tray takeover: only claim once SSE handshake is Live
                     // so we never send a stale token during Resyncing.
@@ -674,19 +1108,42 @@ fn run() {
                     let current = match d.request("GET", "/api/v1/settings", None).await {
                         Ok(r) if r.status == 200 => r.body,
                         Ok(r) => {
-                            tracing::warn!("tray toggle: settings read {} ", r.status);
+                            trayui::report_tray_action_failure(
+                                &app,
+                                "切换共享状态",
+                                &format!("读取设置返回 HTTP {}", r.status),
+                            );
                             return;
                         }
                         Err(e) => {
-                            tracing::warn!("tray toggle failed: {e}");
+                            trayui::report_tray_action_failure(
+                                &app,
+                                "切换共享状态",
+                                &e.to_string(),
+                            );
                             return;
                         }
                     };
                     let on = current["general"]["advertise"].as_bool().unwrap_or(true);
                     let patch = serde_json::json!({"advertise": !on});
                     match d.request("PATCH", "/api/v1/settings", Some(&patch)).await {
-                        Ok(_) => tracing::info!("tray toggle: advertise -> {}", !on),
-                        Err(e) => tracing::warn!("tray toggle failed: {e}"),
+                        Ok(r) if r.status < 300 => {
+                            tracing::info!("tray toggle: advertise -> {}", !on);
+                        }
+                        Ok(r) => {
+                            trayui::report_tray_action_failure(
+                                &app,
+                                "切换共享状态",
+                                &format!("更新设置返回 HTTP {}", r.status),
+                            );
+                        }
+                        Err(e) => {
+                            trayui::report_tray_action_failure(
+                                &app,
+                                "切换共享状态",
+                                &e.to_string(),
+                            );
+                        }
                     }
                 });
             });
@@ -704,8 +1161,14 @@ fn run() {
                         .await
                     {
                         Ok(r) if r.status < 300 => tracing::info!("tray reclaim: released input"),
-                        Ok(r) => tracing::warn!("tray reclaim: HTTP {}", r.status),
-                        Err(e) => tracing::warn!("tray reclaim failed: {e}"),
+                        Ok(r) => trayui::report_tray_action_failure(
+                            &app,
+                            "收回键鼠",
+                            &format!("HTTP {}", r.status),
+                        ),
+                        Err(e) => {
+                            trayui::report_tray_action_failure(&app, "收回键鼠", &e.to_string());
+                        }
                     }
                 });
             });
@@ -721,8 +1184,41 @@ fn run() {
                         Ok(r) if r.status < 300 => {
                             tracing::info!("tray sync clip: synced clipboard");
                         }
-                        Ok(r) => tracing::warn!("tray sync clip: HTTP {}", r.status),
-                        Err(e) => tracing::warn!("tray sync clip failed: {e}"),
+                        Ok(r) => trayui::report_tray_action_failure(
+                            &app,
+                            "同步剪贴板",
+                            &format!("HTTP {}", r.status),
+                        ),
+                        Err(e) => {
+                            trayui::report_tray_action_failure(&app, "同步剪贴板", &e.to_string());
+                        }
+                    }
+                });
+            });
+            let reconnect_act = handle.clone();
+            handle.listen(trayui::RECONNECT_REQUEST, move |_| {
+                let d = reconnect_act.state::<Daemon>();
+                let ev = reconnect_act.state::<std::sync::Arc<events::LinkStateCell>>();
+                let n = reconnect_act.state::<std::sync::Arc<tokio::sync::Notify>>();
+                let detail = trigger_reconnect(&d, &ev, &n);
+                tracing::info!(state = %detail.state, "tray menu: reconnect daemon triggered");
+            });
+            let restart_act = handle.clone();
+            handle.listen(trayui::RESTART_DAEMON_REQUEST, move |_| {
+                let app = restart_act.clone();
+                tauri::async_runtime::spawn(async move {
+                    let d = app.state::<Daemon>();
+                    let ev = app.state::<std::sync::Arc<events::LinkStateCell>>();
+                    let n = app.state::<std::sync::Arc<tokio::sync::Notify>>();
+                    let res = restart_daemon_service_inner(&d, &ev, &n).await;
+                    if res["ok"].as_bool() == Some(true) {
+                        tracing::info!(
+                            method = res["method"].as_str().unwrap_or_default(),
+                            "tray menu: daemon service restarted"
+                        );
+                    } else {
+                        let detail = res["message"].as_str().unwrap_or("重启失败");
+                        trayui::report_tray_action_failure(&app, "重启后台服务", detail);
                     }
                 });
             });
@@ -938,5 +1434,85 @@ mod tests {
         assert_eq!(v2["status"], 502);
         assert_eq!(v2["code"], "http_error");
         assert_eq!(v2["message"], "HTTP 502");
+    }
+
+    #[test]
+    fn read_local_logs_from_reads_tail_and_enforces_whitelist() {
+        let root = std::env::temp_dir().join(format!(
+            "tetherly-local-logs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let logs_dir = root.join("logs");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let shell_log = logs_dir.join("shell.log");
+        let shell_lines: String = (1..=10).map(|i| format!("shell line {i}\r\n")).collect();
+        std::fs::write(&shell_log, shell_lines).unwrap();
+
+        let daemon_log = data_dir.join("tetherly.log");
+        let daemon_lines: String = (1..=8).map(|i| format!("daemon line {i}\n")).collect();
+        std::fs::write(&daemon_log, daemon_lines).unwrap();
+
+        std::fs::write(data_dir.join("api.token"), "super-secret-token\n").unwrap();
+        std::fs::write(
+            data_dir.join("last_crash.json"),
+            r#"{"panic":"boom","ts":12345}"#,
+        )
+        .unwrap();
+
+        let payload = read_local_logs_from(Some(&shell_log), &data_dir, Some(3));
+        assert_eq!(
+            payload.shell_log,
+            vec!["shell line 8", "shell line 9", "shell line 10"]
+        );
+        assert_eq!(
+            payload.daemon_log,
+            vec!["daemon line 6", "daemon line 7", "daemon line 8"]
+        );
+        assert_eq!(
+            payload.last_crash,
+            Some(serde_json::json!({"panic": "boom", "ts": 12345}))
+        );
+
+        // Non-whitelisted shell log path (e.g. api.token) is strictly rejected.
+        let blocked = read_local_logs_from(Some(&data_dir.join("api.token")), &data_dir, Some(10));
+        assert!(blocked.shell_log.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_candidate_paths_exclude_current_exe() {
+        let win_exe = std::path::Path::new(r"C:\Program Files\Tetherly\tetherly-shell.exe");
+        let win_pf = std::path::Path::new(r"C:\Program Files");
+        let win_cands = windows_daemon_candidates(Some(win_exe), Some(win_pf));
+        assert_eq!(
+            win_cands,
+            vec![std::path::PathBuf::from(
+                r"C:\Program Files\Tetherly\tetherly.exe"
+            )]
+        );
+        let self_win = std::path::Path::new(r"C:\Program Files\Tetherly\tetherly.exe");
+        assert!(windows_daemon_candidates(Some(self_win), Some(win_pf)).is_empty());
+
+        let mac_exe =
+            std::path::Path::new("/Applications/Tetherly.app/Contents/MacOS/tetherly-shell");
+        let mac_cands = macos_daemon_candidates(Some(mac_exe));
+        assert_eq!(
+            mac_cands[0],
+            std::path::PathBuf::from("/Applications/Tetherly.app/Contents/MacOS/Tetherly")
+        );
+
+        let lin_exe = std::path::Path::new("/usr/bin/tetherly-shell");
+        assert_eq!(
+            linux_daemon_candidates(Some(lin_exe)),
+            vec![std::path::PathBuf::from("/usr/bin/tetherly")]
+        );
     }
 }

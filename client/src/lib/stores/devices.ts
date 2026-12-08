@@ -9,6 +9,26 @@ export type DevicesState = {
   loaded: boolean;
 };
 
+const utf8Encoder = new TextEncoder();
+
+/**
+ * Validate a local node name or peer alias against the daemon's UTF-8 64-byte limit
+ * and control-character rules. Returns an error message string, or `null` if valid.
+ */
+export function validateDisplayName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "名称不能为空";
+  }
+  if (utf8Encoder.encode(trimmed).length > 64) {
+    return "名称过长（最多 64 字节）";
+  }
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+    return "名称不能包含控制字符";
+  }
+  return null;
+}
+
 /** Effective user-set alias, ignoring empty strings and raw `tdev_...` ID placeholders. */
 export function effectiveAlias(d: { id: string; alias?: string | null }): string | null {
   const a = d.alias?.trim();

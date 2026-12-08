@@ -32,7 +32,7 @@ AUTH_HEADER="X-Tetherly-Token: ${API_TOKEN}"
 
 WIN_DATA_DIR="${WIN_DATA_DIR:-${TETHERLY_WIN_DATA_DIR:-}}"
 if [ -z "$WIN_DATA_DIR" ]; then
-    WIN_DATA_DIR=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\\s)run(\\s|\$)' } | Select-Object -First 1; \$dir=\$null; if (\$d -and \$d.CommandLine -match '--data-dir\\s+(?:\"([^\"]+)\"|(\\S+))') { \$dir=if (\$Matches[1]) { \$Matches[1] } else { \$Matches[2] } }; if (-not \$dir) { \$dir=Join-Path \$env:LOCALAPPDATA 'tetherly' }; Write-Output \$dir\"" 2>/dev/null | tr -d '\r\n' || true)
+    WIN_DATA_DIR=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.SessionId -ne 0 -and \$_.CommandLine -match '(^|\\s)run(\\s|\$)' } | Select-Object -First 1; if (-not \$d) { \$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\\s)run(\\s|\$)' } | Select-Object -First 1 }; \$dir=\$null; if (\$d -and \$d.CommandLine -match '--data-dir\\s+(?:\"([^\"]+)\"|(\\S+))') { \$dir=if (\$Matches[1]) { \$Matches[1] } else { \$Matches[2] } }; if (-not \$dir) { \$dir=Join-Path \$env:LOCALAPPDATA 'tetherly' }; Write-Output \$dir\"" 2>/dev/null | tr -d '\r\n' || true)
 fi
 if [ -z "$WIN_DATA_DIR" ]; then
     echo "[FAIL] Could not resolve remote Windows data dir on ${REMOTE_HOST} (set WIN_DATA_DIR)" >&2
@@ -145,7 +145,7 @@ fi
 # 1.4 Remote Windows daemon integrity: alive and owned by SYSTEM. The console
 # session id is not a stable contract (a hot restart may land in any session),
 # so the invariant we pin is the SYSTEM ownership that carries UIPI injection.
-REMOTE_PROC=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$p=Get-Process tetherly -ErrorAction Stop | Select-Object -First 1; \$o=Get-CimInstance Win32_Process -Filter \\\"Name='tetherly.exe'\\\" | Select-Object -First 1; \$owner=if (\$o) { (Invoke-CimMethod -InputObject \$o -MethodName GetOwner).User } else { '' }; [pscustomobject]@{Id=\$p.Id; SessionId=\$p.SessionId; Owner=\$owner} | ConvertTo-Json -Compress\"")
+REMOTE_PROC=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$p=Get-Process tetherly -ErrorAction Stop | Where-Object { \$_.SessionId -ne 0 } | Select-Object -First 1; if (-not \$p) { \$p=Get-Process tetherly -ErrorAction Stop | Select-Object -First 1 }; \$o=Get-CimInstance Win32_Process -Filter \\\"ProcessId=\$(\$p.Id)\\\" | Select-Object -First 1; \$owner=if (\$o) { (Invoke-CimMethod -InputObject \$o -MethodName GetOwner).User } else { '' }; [pscustomobject]@{Id=\$p.Id; SessionId=\$p.SessionId; Owner=\$owner} | ConvertTo-Json -Compress\"")
 SESSION_OK=0
 WIN_PID="unknown"
 WIN_SESSION="unknown"
@@ -406,7 +406,7 @@ if [ -n "${SMOKE_PROTECT_PROCS:-}" ]; then
         PROCS_JS+="\$ok${IDX} = if (Get-Process -Name '${pn}' -ErrorAction SilentlyContinue) { 'true' } else { 'false' }; "
         IDX=$((IDX + 1))
     done
-    WIN_AUDIT=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$t = Get-Process tetherly -ErrorAction SilentlyContinue | Select-Object -First 1 Id, WorkingSet64; \$ws = if (\$t) { [math]::Round(\$t.WorkingSet64 / 1MB, 1) } else { 0 }; ${PROCS_JS}Write-Output ('ws:' + \$ws + '|' + (${KEYS_JS}))\"")
+    WIN_AUDIT=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$t = Get-Process tetherly -ErrorAction SilentlyContinue | Where-Object { \$_.SessionId -ne 0 } | Select-Object -First 1 Id, WorkingSet64; if (-not \$t) { \$t = Get-Process tetherly -ErrorAction SilentlyContinue | Select-Object -First 1 Id, WorkingSet64 }; \$ws = if (\$t) { [math]::Round(\$t.WorkingSet64 / 1MB, 1) } else { 0 }; ${PROCS_JS}Write-Output ('ws:' + \$ws + '|' + (${KEYS_JS}))\"")
 
     WIN_WS=$(echo "$WIN_AUDIT" | sed -n 's/.*ws:\([^|]*\).*/\1/p')
     ALL_OK=1

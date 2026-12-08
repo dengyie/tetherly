@@ -285,7 +285,7 @@ proptest! {
 
     #[test]
     fn caps_update_roundtrips(caps in prop::collection::vec(text(16), 0..6)) {
-        let a = CapsUpdate { caps };
+        let a = CapsUpdate { caps, node_name: None };
         let payload = a.to_frame().unwrap().payload;
         prop_assert_eq!(CapsUpdate::from_payload(&payload).unwrap(), a);
     }

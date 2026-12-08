@@ -46,7 +46,7 @@ use webview2_com::{
     WebMessageReceivedEventHandler,
 };
 use windows062::core::{Interface, PCWSTR, PWSTR};
-use windows062::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows062::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
     RECT, S_OK, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
@@ -90,23 +90,27 @@ fn is_panel_window_match(class_name: &str) -> bool {
 }
 
 unsafe extern "system" fn enum_panel_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let mut class_buf = [0u16; 128];
-    let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
-    if class_len <= 0 {
-        return 1;
-    }
-    let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-    if is_panel_window_match(&class_name) {
-        unsafe {
-            ShowWindow(hwnd, SW_HIDE);
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut class_buf = [0u16; 128];
+        let class_len =
+            unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+        if class_len <= 0 {
+            return 1;
         }
-        if lparam != 0 {
-            let count = unsafe { &mut *(lparam as *mut usize) };
-            *count += 1;
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if is_panel_window_match(&class_name) {
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            if lparam != 0 {
+                let count = unsafe { &mut *(lparam as *mut usize) };
+                *count += 1;
+            }
         }
-    }
-    1
+        1
+    }))
+    .unwrap_or(1)
 }
 
 /// Enumerate and hide/close ALL `TetherlyTrayPanel` / `TetherlyDaemonTrayPanel`
@@ -550,6 +554,14 @@ impl Drop for SingleInstanceMutex {
     }
 }
 
+struct ComApartmentGuard;
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
 /// Child entry (`tetherly tray-panel`): show the panel anchored at the
 /// daemon's tray icon and pump messages until it hides. Returns the process
 /// exit code. Runs on the calling thread, which becomes the STA.
@@ -579,12 +591,14 @@ pub fn run_tray_panel_process(
         fail(ui_port, "CoInitializeEx refused");
         return EXIT_WEBVIEW_UNAVAILABLE;
     }
+    let _com_guard = ComApartmentGuard;
     let tray_hwnd = anchor_hwnd as HWND;
     let anchor_hint = POINT {
         x: anchor_x,
         y: anchor_y,
     };
     let Some(hwnd) = create_window(tray_hwnd, anchor_hint, ui_port) else {
+        PANEL.with(|slot| slot.borrow_mut().take());
         return EXIT_WEBVIEW_UNAVAILABLE;
     };
     if let Err(e) = create_webview(hwnd, ui_port) {
@@ -592,6 +606,7 @@ pub fn run_tray_panel_process(
             ui_port,
             &format!("CreateCoreWebView2EnvironmentWithOptions: {e}"),
         );
+        PANEL.with(|slot| slot.borrow_mut().take());
         return EXIT_WEBVIEW_UNAVAILABLE;
     }
     place(hwnd, PANEL_H);
@@ -609,6 +624,8 @@ pub fn run_tray_panel_process(
             DispatchMessageW(&msg);
         }
     }
+    // Release any remaining COM interfaces before ComApartmentGuard calls CoUninitialize.
+    PANEL.with(|slot| slot.borrow_mut().take());
     EXIT_CODE.with(|c| c.get())
 }
 
@@ -1121,55 +1138,58 @@ unsafe extern "system" fn panel_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
-        // Click-away: the panel loses activation to whatever was clicked.
-        WM_ACTIVATE => {
-            if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
-                hide();
-            }
-            0
-        }
-        WM_SIZE => {
-            fit_webview(hwnd);
-            0
-        }
-        WM_DPICHANGED => {
-            let height = PANEL.with(|slot| slot.borrow().as_ref().map(|p| p.height));
-            if let Some(height) = height {
-                if IsWindowVisible(hwnd) != 0 {
-                    place(hwnd, height);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        match msg {
+            // Click-away: the panel loses activation to whatever was clicked.
+            WM_ACTIVATE => {
+                if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                    hide();
                 }
+                0
             }
-            0
-        }
-        WM_TIMER if wparam == WATCHDOG_TIMER_ID => {
-            KillTimer(hwnd, WATCHDOG_TIMER_ID);
-            let pending = PANEL.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .is_some_and(|p| p.controller.is_none())
-            });
-            if pending {
-                let port =
-                    PANEL.with(|slot| slot.borrow().as_ref().map(|p| p.ui_port).unwrap_or(0));
-                fail(port, "WebView2 controller did not arrive in time");
+            WM_SIZE => {
+                fit_webview(hwnd);
+                0
             }
-            0
+            WM_DPICHANGED => {
+                let height = PANEL.with(|slot| slot.borrow().as_ref().map(|p| p.height));
+                if let Some(height) = height {
+                    if IsWindowVisible(hwnd) != 0 {
+                        place(hwnd, height);
+                    }
+                }
+                0
+            }
+            WM_TIMER if wparam == WATCHDOG_TIMER_ID => {
+                KillTimer(hwnd, WATCHDOG_TIMER_ID);
+                let pending = PANEL.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|p| p.controller.is_none())
+                });
+                if pending {
+                    let port =
+                        PANEL.with(|slot| slot.borrow().as_ref().map(|p| p.ui_port).unwrap_or(0));
+                    fail(port, "WebView2 controller did not arrive in time");
+                }
+                0
+            }
+            WM_TIMER if wparam == CLICKAWAY_TIMER_ID => {
+                poll_click_away(hwnd);
+                0
+            }
+            WM_CLOSE => {
+                hide();
+                0
+            }
+            WM_DESTROY => {
+                KillTimer(hwnd, WATCHDOG_TIMER_ID);
+                KillTimer(hwnd, CLICKAWAY_TIMER_ID);
+                PostQuitMessage(EXIT_CODE.with(|c| c.get()));
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        WM_TIMER if wparam == CLICKAWAY_TIMER_ID => {
-            poll_click_away(hwnd);
-            0
-        }
-        WM_CLOSE => {
-            hide();
-            0
-        }
-        WM_DESTROY => {
-            KillTimer(hwnd, WATCHDOG_TIMER_ID);
-            KillTimer(hwnd, CLICKAWAY_TIMER_ID);
-            PostQuitMessage(EXIT_CODE.with(|c| c.get()));
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    }))
+    .unwrap_or(0)
 }

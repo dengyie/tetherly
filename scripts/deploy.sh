@@ -171,7 +171,7 @@ install_client_mac() {
 win_ps() {
     local ps="$1" b64
     b64=$(printf '%s' "$ps" | LC_ALL=C iconv -f UTF-8 -t UTF-16LE | base64 | LC_ALL=C tr -d '\r\n')
-    ssh "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" 2>/dev/null | LC_ALL=C tr -d '\r'
+    ssh -n "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" 2>/dev/null | LC_ALL=C tr -d '\r'
 }
 
 resolve_windows_paths() {
@@ -179,7 +179,7 @@ resolve_windows_paths() {
     ps=$(cat <<'PS1'
 $ErrorActionPreference='Stop'
 $dataDir = $null
-$d = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'tetherly.exe' -and $_.CommandLine -match '(^|\s)run(\s|$)' } | Select-Object -First 1
+$d = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'tetherly.exe' -and $_.SessionId -ne 0 -and $_.CommandLine -match '(^|\s)run(\s|$)' } | Select-Object -First 1
 if ($d -and $d.CommandLine -match '--data-dir\s+(?:"([^"]+)"|(\S+))') {
     $dataDir = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
 }
@@ -197,6 +197,10 @@ if (-not $dataDir) { $dataDir = Join-Path $env:LOCALAPPDATA 'tetherly' }
 $updatesDir = Join-Path $dataDir 'updates'
 New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
 $exePath = if ($d) { (Get-Process -Id $d.ProcessId -ErrorAction SilentlyContinue).Path } else { $null }
+if (-not $exePath) {
+    $taskExe = (Get-ScheduledTask -TaskName TetherlySystemLauncher -ErrorAction SilentlyContinue).Actions | Select-Object -First 1 -ExpandProperty Execute
+    if ($taskExe) { $exePath = $taskExe.Trim('"') }
+}
 if (-not $exePath) { $exePath = Join-Path $env:ProgramFiles 'Tetherly\tetherly.exe' }
 [pscustomobject]@{
     data_dir = $dataDir
@@ -375,6 +379,7 @@ deploy_windows() {
     WIN_DATA_DIR=$(printf '%s' "$PATHS_JSON" | jq -r '.data_dir')
     WIN_UPDATES_DIR=$(printf '%s' "$PATHS_JSON" | jq -r '.updates_dir')
     SCP_UPDATES_DIR=$(printf '%s' "$PATHS_JSON" | jq -r '.scp_updates_dir')
+    WIN_DAEMON_EXE=$(printf '%s' "$PATHS_JSON" | jq -r '.daemon_exe')
     echo "==> Resolved remote Windows data_dir: ${WIN_DATA_DIR}"
 
     # Pre-deploy memory cleanup (v0.2.42): kills only hung sshd command sessions
@@ -441,7 +446,7 @@ deploy_windows() {
     fi
 
     echo "==> Checking existing running daemon on ${REMOTE_HOST}..."
-    OLD_PROCESS=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; if (\$d) { \$p=Get-Process -Id \$d.ProcessId -ErrorAction Stop; [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; path=\$p.Path} | ConvertTo-Json -Compress }" || true)
+    OLD_PROCESS=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.SessionId -ne 0 -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; if (\$d) { \$p=Get-Process -Id \$d.ProcessId -ErrorAction Stop; [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; path=\$p.Path} | ConvertTo-Json -Compress }" || true)
     OLD_PID=$(printf '%s' "$OLD_PROCESS" | jq -r '.pid // empty' 2>/dev/null || true)
     EXPECTED_VERSION="${TAG#v}"
 
@@ -469,7 +474,7 @@ deploy_windows() {
         echo "==> Waiting for replacement readiness (new PID/version/start time)..."
         READY=false
         for _ in $(seq 1 30); do
-            PROBE=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; \$p=if (\$d) { Get-Process -Id \$d.ProcessId -ErrorAction SilentlyContinue }; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; \$s=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/system -Headers @{'X-Tetherly-Token'=(Get-Content -Raw -LiteralPath '${WIN_DATA_DIR}\\api.token').Trim()} -ErrorAction Stop } catch { \$null }; if (\$p -and \$h -and \$s) { [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; health_pid=\$s.pid; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }" || true)
+            PROBE=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.SessionId -ne 0 -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; \$p=if (\$d) { Get-Process -Id \$d.ProcessId -ErrorAction SilentlyContinue }; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; \$s=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/system -Headers @{'X-Tetherly-Token'=(Get-Content -Raw -LiteralPath '${WIN_DATA_DIR}\\api.token').Trim()} -ErrorAction Stop } catch { \$null }; if (\$p -and \$h -and \$s) { [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; health_pid=\$s.pid; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }" || true)
             NEW_PID=$(printf '%s' "$PROBE" | jq -r '.pid // empty' 2>/dev/null || true)
             NEW_START_TICKS=$(printf '%s' "$PROBE" | jq -r '.start_ticks // empty' 2>/dev/null || true)
             HEALTH_PID=$(printf '%s' "$PROBE" | jq -r '.health_pid // empty' 2>/dev/null || true)
@@ -503,11 +508,11 @@ deploy_windows() {
             exit 3
         fi
     else
-        echo "==> No running daemon on ${REMOTE_HOST}; performing fresh host bootstrap into %ProgramFiles%\\Tetherly..."
-        win_ps "\$ErrorActionPreference='Stop'; \$dir=Join-Path \$env:ProgramFiles 'Tetherly'; New-Item -ItemType Directory -Force -Path \$dir | Out-Null; Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\${REMOTE_STAGING_NAME}' -Destination (Join-Path \$dir 'tetherly.exe') -Force; if (Test-Path -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe') { Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe' -Destination (Join-Path \$dir 'tetherly-cli.exe') -Force }; \$o=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.out'; \$e=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.err'; \$p=Start-Process -FilePath (Join-Path \$dir 'tetherly.exe') -ArgumentList 'service','install','--json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput \$o -RedirectStandardError \$e; \$r=((Get-Content \$o,\$e -ErrorAction SilentlyContinue) -join ' ').Trim(); Remove-Item -LiteralPath \$o,\$e -Force -ErrorAction SilentlyContinue; if (\$p.ExitCode -ne 0) { throw ('service install failed: ' + \$r) }; Start-ScheduledTask -TaskName TetherlySystemLauncher; Write-Output ('bootstrap_svc=' + \$r)"
+        echo "==> No running daemon on ${REMOTE_HOST}; deploying into ${WIN_DAEMON_EXE}..."
+        win_ps "\$ErrorActionPreference='Stop'; \$targetExe='${WIN_DAEMON_EXE}'; if (-not \$targetExe) { \$taskExe=(Get-ScheduledTask -TaskName TetherlySystemLauncher -ErrorAction SilentlyContinue).Actions | Select-Object -First 1 -ExpandProperty Execute; if (\$taskExe) { \$targetExe=\$taskExe.Trim('\"') } else { \$targetExe=Join-Path \$env:ProgramFiles 'Tetherly\\tetherly.exe' } }; \$dir=Split-Path -Parent \$targetExe; New-Item -ItemType Directory -Force -Path \$dir | Out-Null; Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\${REMOTE_STAGING_NAME}' -Destination \$targetExe -Force; if (Test-Path -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe') { Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe' -Destination (Join-Path \$dir 'tetherly-cli.exe') -Force }; \$o=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.out'; \$e=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.err'; \$p=Start-Process -FilePath \$targetExe -ArgumentList 'service','install','--json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput \$o -RedirectStandardError \$e; \$r=((Get-Content \$o,\$e -ErrorAction SilentlyContinue) -join ' ').Trim(); Remove-Item -LiteralPath \$o,\$e -Force -ErrorAction SilentlyContinue; if (\$p.ExitCode -ne 0) { throw ('service install failed: ' + \$r) }; \$actualExe=((Get-ScheduledTask -TaskName TetherlySystemLauncher -ErrorAction Stop).Actions | Select-Object -First 1 -ExpandProperty Execute).Trim('\"'); if (\$actualExe.ToLowerInvariant() -ne \$targetExe.ToLowerInvariant()) { throw (\"TetherlySystemLauncher Execute mismatch: expected \$targetExe, got \$actualExe\") }; Start-ScheduledTask -TaskName TetherlySystemLauncher; Write-Output ('bootstrap_svc=' + \$r)"
         READY=false
         for _ in $(seq 1 30); do
-            PROBE=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; if (\$d -and \$h) { [pscustomobject]@{pid=\$d.ProcessId; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }" || true)
+            PROBE=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.SessionId -ne 0 -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; if (\$d -and \$h) { [pscustomobject]@{pid=\$d.ProcessId; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }" || true)
             HEALTH_VERSION=$(printf '%s' "$PROBE" | jq -r '.version // empty' 2>/dev/null || true)
             HEALTH_OK=$(printf '%s' "$PROBE" | jq -r '.ok // false' 2>/dev/null || true)
             if [ "$HEALTH_OK" = "true" ] && { [ -z "$TAG" ] || [ "$HEALTH_VERSION" = "$EXPECTED_VERSION" ]; }; then
@@ -533,7 +538,7 @@ deploy_windows() {
         fi
     done
     echo "Protected processes 100% intact: $WIN_POST_AUDIT"
-    WIN_OWNER=$(win_ps "\$p = Get-CimInstance Win32_Process -Filter \"Name='tetherly.exe'\" | Select-Object -First 1; if (\$p) { (Invoke-CimMethod -InputObject \$p -MethodName GetOwner).User }" || true)
+    WIN_OWNER=$(win_ps "\$p = Get-CimInstance Win32_Process -Filter \"Name='tetherly.exe'\" | Where-Object { \$_.SessionId -ne 0 } | Select-Object -First 1; if (\$p) { (Invoke-CimMethod -InputObject \$p -MethodName GetOwner).User }" || true)
     WIN_OWNER=$(printf '%s' "${WIN_OWNER}" | tr -d '\r\n')
     if [ "${WIN_OWNER}" = "SYSTEM" ]; then
         echo "Daemon privilege: SYSTEM (UAC/elevated-window injection OK)"

@@ -42,7 +42,10 @@
   import { listenFileDrops } from "../lib/shelf";
   import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
   import { isTauri, type TauriBridge } from "../lib/transport/tauri";
-  import type { Transport } from "../lib/transport/transport";
+  import type { LinkState, Transport } from "../lib/transport/transport";
+  import { reconnectDaemon, restartDaemonService, type LinkDetail } from "../lib/shell/bridge";
+  import { formatOfflineReason } from "../lib/stores/link";
+  import AgentErrorRecovery from "../lib/ui/AgentErrorRecovery.svelte";
   import AlertBanner from "../lib/ui/AlertBanner.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
   import Icon from "../lib/ui/Icon.svelte";
@@ -57,6 +60,8 @@
     devices,
     api,
     transport = undefined,
+    linkState = "live" as LinkState,
+    linkDetail = null as LinkDetail | null,
     initialPeer = null,
     onPeerConsumed,
     onActiveChange,
@@ -64,6 +69,8 @@
     devices: Device[];
     api: Api;
     transport?: Transport;
+    linkState?: LinkState;
+    linkDetail?: LinkDetail | null;
     initialPeer?: string | null;
     onPeerConsumed?: () => void;
     onActiveChange?: (active: boolean) => void;
@@ -92,20 +99,72 @@
 
   const onlineTrusted = $derived(devices.filter((d) => d.trusted && !d.blocked && d.online));
 
+  const RD_PREFS_KEY = "tetherly-rd-prefs";
+  const AUTO_RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 12000];
+
+  type RdPrefs = {
+    autoReconnect?: boolean;
+    hideLocalCursor?: boolean;
+    fitToContainer?: boolean;
+    zoomPct?: number;
+    keymap?: string;
+  };
+
+  function loadRdPrefs(): RdPrefs {
+    if (typeof localStorage === "undefined") return {};
+    try {
+      const raw = localStorage.getItem(RD_PREFS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as RdPrefs;
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveRdPrefs(prefs: RdPrefs) {
+    if (typeof localStorage === "undefined") return;
+    try {
+      localStorage.setItem(RD_PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore quota / restricted storage
+    }
+  }
+
+  const initialPrefs = loadRdPrefs();
+
   let selectedPeer = $state("");
   let preset = $state("smooth");
-  let keymap = $state("auto");
+  let keymap = $state(typeof initialPrefs.keymap === "string" ? initialPrefs.keymap : "auto");
   let keyboardEnabled = $state(true);
   let viewOnly = $state(false);
-  let hideLocalCursor = $state(false);
-  let autoReconnect = $state(false);
-  let zoomPct = $state(100);
-  let fitToContainer = $state(true);
+  let hideLocalCursor = $state(Boolean(initialPrefs.hideLocalCursor));
+  let autoReconnect = $state(Boolean(initialPrefs.autoReconnect));
+  let zoomPct = $state(
+    typeof initialPrefs.zoomPct === "number" && initialPrefs.zoomPct >= 50 && initialPrefs.zoomPct <= 200
+      ? initialPrefs.zoomPct
+      : 100,
+  );
+  let fitToContainer = $state(initialPrefs.fitToContainer !== undefined ? Boolean(initialPrefs.fitToContainer) : true);
+
+  $effect(() => {
+    saveRdPrefs({
+      autoReconnect,
+      hideLocalCursor,
+      fitToContainer,
+      zoomPct,
+      keymap,
+    });
+  });
 
   let status = $state<RemoteSessionStatus | null>(null);
   let screenStats = $state<ScreenStatus | null>(null);
   let displays = $state<ScreenDisplayInfoDto[]>([]);
   let activeDisplayId = $state(0);
+  let clipSyncMode = $state<string | null>(null);
+  let audioActive = $state(false);
+  let audioBusy = $state(false);
+  let restartingDaemon = $state(false);
 
   let busy = $state(false);
   let canvasFocused = $state(false);
@@ -116,8 +175,14 @@
   let sessionEpoch = 0;
   let sessionGen = $state(0);
   let userStopped = false;
-  let autoReconnectAttempts = 0;
+  let autoReconnectAttempts = $state(0);
+  let autoReconnectWaiting = $state(false);
   let autoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let consecutiveTransportErrors = $state(0);
+  let lastFrameAtMs = 0;
+  let frameFreezeRecovering = $state(false);
+  let freezeKeyframeRequested = false;
+  let prevTargetPeerOnline: boolean | null = null;
 
   let frameSeq = $state(0);
   let frameWidth = $state(0);
@@ -292,7 +357,33 @@
       .remoteSession()
       .then((s) => {
         if (!alive || epoch !== sessionEpoch) return;
-        attachToSession(s, false);
+        attachToSession(s, false, true);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  });
+
+  // Load clipboard sync mode & remote audio state whenever session activates.
+  $effect(() => {
+    const isActive = active;
+    const peerId = activePeerId;
+    if (!isActive || !peerId) {
+      audioActive = false;
+      return;
+    }
+    let alive = true;
+    void api
+      .clipPolicy()
+      .then((cp) => {
+        if (alive && cp?.mode) clipSyncMode = cp.mode;
+      })
+      .catch(() => {});
+    void api
+      .audioStatus()
+      .then((au) => {
+        if (alive && typeof au?.active === "boolean") audioActive = au.active;
       })
       .catch(() => {});
     return () => {
@@ -365,6 +456,7 @@
         .remoteSession()
         .then((next) => {
           if (stopped || epoch !== sessionEpoch) return;
+          consecutiveTransportErrors = 0;
           const now = performance.now();
           const dt = (now - prevTime) / 1000;
           if (dt > 0.2 && next.rx_bytes >= prevBytes) {
@@ -379,6 +471,9 @@
             frameSeq = 0;
             frameWidth = 0;
             frameHeight = 0;
+            lastFrameAtMs = 0;
+            frameFreezeRecovering = false;
+            freezeKeyframeRequested = false;
             streamStalled = false;
             unexpectedDisconnect = true;
             lastErrorPeer = peerId;
@@ -386,13 +481,38 @@
             pushToast("远端桌面会话已断开", "warning");
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (stopped || epoch !== sessionEpoch) return;
+          consecutiveTransportErrors += 1;
+        });
     }, 1500);
 
     return () => {
       stopped = true;
       clearInterval(id);
     };
+  });
+
+  // 1s frame watchdog: detect frozen frame delivery > 4000ms, decay FPS to 0, and request 1 keyframe.
+  $effect(() => {
+    const isActive = active;
+    const hidden = pageHidden;
+    if (!isActive || hidden) {
+      frameFreezeRecovering = false;
+      freezeKeyframeRequested = false;
+      return;
+    }
+    const id = setInterval(() => {
+      if (lastFrameAtMs > 0 && Date.now() - lastFrameAtMs > 4000) {
+        measuredFps = 0;
+        frameFreezeRecovering = true;
+        if (!freezeKeyframeRequested) {
+          freezeKeyframeRequested = true;
+          void api.screenKeyframe().catch(() => {});
+        }
+      }
+    }, 1000);
+    return () => clearInterval(id);
   });
 
   // Poll detailed telemetry while telemetry HUD popover is open.
@@ -415,23 +535,59 @@
     };
   });
 
-  // Optional Auto-Reconnect on unexpected disconnect.
+  // Optional Auto-Reconnect on unexpected disconnect with exponential backoff.
   $effect(() => {
-    if (!autoReconnect || active || busy || userStopped || !unexpectedDisconnect) return;
-    if (autoReconnectAttempts >= 3) return;
+    if (!autoReconnect || active || busy || userStopped || !unexpectedDisconnect || linkState !== "live") {
+      autoReconnectWaiting = false;
+      return;
+    }
+    if (autoReconnectAttempts >= AUTO_RECONNECT_BACKOFF_MS.length) {
+      autoReconnectWaiting = false;
+      return;
+    }
     const peer = errorBanner?.peerId || lastErrorPeer || selectedPeer;
     if (!peer) return;
+    const delay = AUTO_RECONNECT_BACKOFF_MS[autoReconnectAttempts];
+    autoReconnectWaiting = true;
     autoReconnectTimer = setTimeout(() => {
       autoReconnectTimer = null;
+      autoReconnectWaiting = false;
       autoReconnectAttempts += 1;
       void reconnectSession();
-    }, 1500);
+    }, delay);
     return () => {
+      autoReconnectWaiting = false;
       if (autoReconnectTimer !== null) {
         clearTimeout(autoReconnectTimer);
         autoReconnectTimer = null;
       }
     };
+  });
+
+  // Auto-reconnect immediately when target peer transitions from offline back to online.
+  $effect(() => {
+    const targetId = errorBanner?.peerId || lastErrorPeer || selectedPeer;
+    const dev = targetId ? devices.find((d) => d.id === targetId) : undefined;
+    const isOnline = Boolean(dev?.online);
+    const transitionedOnline = prevTargetPeerOnline === false && isOnline;
+    prevTargetPeerOnline = dev ? isOnline : null;
+    if (
+      transitionedOnline &&
+      autoReconnect &&
+      !active &&
+      !busy &&
+      !userStopped &&
+      unexpectedDisconnect &&
+      linkState === "live" &&
+      targetId
+    ) {
+      if (autoReconnectTimer !== null) {
+        clearTimeout(autoReconnectTimer);
+        autoReconnectTimer = null;
+      }
+      autoReconnectWaiting = false;
+      void reconnectSession();
+    }
   });
 
   // Detect stalled startup (active session with zero frames for > STREAM_STALL_MS).
@@ -484,6 +640,10 @@
           frameSeq = Math.max(frameSeq, latestSeq || 1);
           frameWidth = info.width;
           frameHeight = info.height;
+          lastFrameAtMs = Date.now();
+          frameFreezeRecovering = false;
+          freezeKeyframeRequested = false;
+          consecutiveTransportErrors = 0;
           streamStalled = false;
           decoderMode = "HW/WebCodecs";
           handleFirstFrameArrival();
@@ -522,6 +682,14 @@
           lastErrorPeer = peerId;
           lastStreamError = err instanceof Error ? err.message : String(err);
         },
+        onTransportError: (err) => {
+          if (cancelled) return;
+          consecutiveTransportErrors += 1;
+          if (consecutiveTransportErrors >= 3) {
+            lastErrorPeer = peerId;
+            lastStreamError = err instanceof Error ? err.message : String(err);
+          }
+        },
         isCancelled: () => cancelled,
         signal: ctrl.signal,
       });
@@ -547,6 +715,10 @@
         frameSeq = decoded.seq;
         frameWidth = decoded.width;
         frameHeight = decoded.height;
+        lastFrameAtMs = Date.now();
+        frameFreezeRecovering = false;
+        freezeKeyframeRequested = false;
+        consecutiveTransportErrors = 0;
         streamStalled = false;
         handleFirstFrameArrival();
         if (fps !== null) {
@@ -557,6 +729,14 @@
         if (cancelled) return;
         lastErrorPeer = peerId;
         lastStreamError = err instanceof Error ? err.message : String(err);
+      },
+      onTransportError: (err) => {
+        if (cancelled) return;
+        consecutiveTransportErrors += 1;
+        if (consecutiveTransportErrors >= 3) {
+          lastErrorPeer = peerId;
+          lastStreamError = err instanceof Error ? err.message : String(err);
+        }
       },
       isCancelled: () => cancelled,
       signal: ctrl.signal,
@@ -1341,18 +1521,23 @@
     }
   }
 
-  function attachToSession(s: RemoteSessionStatus, showToast = false) {
+  function attachToSession(s: RemoteSessionStatus, showToast = false, requestKeyframeOnAttach = false) {
     status = s;
     if (s.peer_id) selectedPeer = s.peer_id;
     if (s.preset) preset = s.preset;
     if (s.keymap) keymap = s.keymap;
     if (s.active) {
       autoReconnectAttempts = 0;
+      autoReconnectWaiting = false;
+      consecutiveTransportErrors = 0;
       sessionGen += 1;
       unexpectedDisconnect = false;
       lastStreamError = s.stream_error?.trim() || null;
       if (s.stream_error?.trim() && s.peer_id) {
         lastErrorPeer = s.peer_id;
+      }
+      if (requestKeyframeOnAttach) {
+        void api.screenKeyframe().catch(() => {});
       }
       if (showToast) {
         pushToast(`已连接到 ${activeDeviceName}`, "success");
@@ -1371,7 +1556,7 @@
       const existing = await api.remoteSession();
       if (epoch !== sessionEpoch) return;
       if (existing.active && existing.peer_id === peer) {
-        attachToSession(existing, false);
+        attachToSession(existing, false, true);
         return;
       }
     } catch {
@@ -1391,6 +1576,10 @@
     frameSeq = 0;
     frameWidth = 0;
     frameHeight = 0;
+    lastFrameAtMs = 0;
+    frameFreezeRecovering = false;
+    freezeKeyframeRequested = false;
+    consecutiveTransportErrors = 0;
     firstFrameDisplaysChecked = false;
     streamStalled = false;
     unexpectedDisconnect = false;
@@ -1432,6 +1621,9 @@
   }
 
   async function reconnectSession() {
+    if (linkState !== "live" && isTauri()) {
+      await reconnectDaemon();
+    }
     const peer = errorBanner?.peerId || status?.peer_id || lastErrorPeer || selectedPeer;
     if (!peer || busy) return;
     busy = true;
@@ -1447,11 +1639,39 @@
     await doStartSession(peer);
   }
 
+  async function handleRestartDaemon() {
+    if (restartingDaemon) return;
+    restartingDaemon = true;
+    try {
+      const res = await restartDaemonService();
+      pushToast(res.message || (res.ok ? "已重启后台服务" : "重启后台服务失败"), res.ok ? "success" : "error", 5000);
+    } finally {
+      restartingDaemon = false;
+    }
+  }
+
+  async function toggleRemoteAudio() {
+    if (!active || !activePeerId || audioBusy) return;
+    audioBusy = true;
+    try {
+      if (audioActive) {
+        await withToast(() => api.audioDetach({ reason: "remote desktop toggle" }), "已关闭远端音频");
+        audioActive = false;
+      } else {
+        await withToast(() => api.audioAttach({ peer: activePeerId }), "已开启远端音频");
+        audioActive = true;
+      }
+    } finally {
+      audioBusy = false;
+    }
+  }
+
   async function stopSession() {
     if (busy) return;
     busy = true;
     userStopped = true;
     autoReconnectAttempts = 0;
+    autoReconnectWaiting = false;
     if (autoReconnectTimer !== null) {
       clearTimeout(autoReconnectTimer);
       autoReconnectTimer = null;
@@ -1459,6 +1679,10 @@
     sessionEpoch += 1;
     sessionGen += 1;
     clearInputQueueState();
+    lastFrameAtMs = 0;
+    frameFreezeRecovering = false;
+    freezeKeyframeRequested = false;
+    consecutiveTransportErrors = 0;
     unexpectedDisconnect = false;
     streamStalled = false;
     lastStreamError = null;
@@ -1481,13 +1705,17 @@
 
   async function onPresetChange(nextPreset: string) {
     preset = nextPreset;
-    if (nextPreset !== "lossless") {
-      webcodecsFallback = false;
+    if (!active) {
+      if (nextPreset !== "lossless") webcodecsFallback = false;
+      return;
     }
-    if (!active) return;
-    await withToast(async () => {
+    const ok = await withToast(async () => {
       status = await api.patchRemotePreset({ preset: nextPreset });
     }, "画质预设已切换");
+    if (ok && nextPreset !== "lossless") {
+      webcodecsFallback = false;
+      sessionGen += 1;
+    }
   }
 
   function formatMs(us?: number | null): string {
@@ -1514,8 +1742,26 @@
         >
           <Icon name="monitor" size={11} />
           <span>显示器 {idx + 1} · {d.width}×{d.height}</span>
+          {#if d.is_primary}
+            <span class="rounded bg-black/15 px-1 text-[9.5px]">主屏</span>
+          {/if}
+          {#if d.is_virtual}
+            <span class="rounded bg-black/15 px-1 text-[9.5px]">虚拟屏</span>
+          {/if}
+          {#if d.scale_factor_pct && d.scale_factor_pct !== 100}
+            <span class="rounded bg-black/15 px-1 font-mono text-[9.5px]">{d.scale_factor_pct}%</span>
+          {/if}
         </button>
       {/each}
+      <button
+        type="button"
+        class="btn btn-sm {compact ? 'bg-white/10 text-white hover:bg-white/20' : ''}"
+        aria-label="刷新显示器列表"
+        title="刷新显示器列表"
+        onclick={() => void refreshDisplays()}
+      >
+        <Icon name="refresh" size={11} />
+      </button>
     </div>
   {/if}
 {/snippet}
@@ -1784,6 +2030,17 @@
               <Icon name="clipboard" size={12} />同步剪贴板
             </button>
 
+            <button
+              type="button"
+              class="btn btn-sm {audioActive ? 'btn-primary' : ''}"
+              aria-pressed={audioActive}
+              disabled={audioBusy}
+              data-testid="remote-audio-toggle"
+              onclick={() => void toggleRemoteAudio()}
+            >
+              <Icon name="activity" size={12} />{audioActive ? "音频已开启" : "远端音频"}
+            </button>
+
             <button type="button" class="btn btn-sm" onclick={() => void captureSnapshot()}>
               <Icon name="image" size={12} />截图 (PNG)
             </button>
@@ -1815,6 +2072,14 @@
         {/if}
         {#if status?.codec}
           <span class="badge uppercase">{status.codec}</span>
+        {/if}
+        {#if clipSyncMode}
+          <span class="badge" data-testid="clip-sync-mode-badge">
+            剪贴板：{clipSyncMode === "auto" ? "双向自动" : clipSyncMode === "manual" ? "仅手动" : "关闭"}
+          </span>
+        {/if}
+        {#if frameFreezeRecovering}
+          <span class="badge badge-warn" data-testid="frame-freeze-indicator">画面流暂停 — 正在尝试恢复关键帧</span>
         {/if}
         {#if frameWidth > 0 && frameHeight > 0}
           <span class="mono">传输 {frameWidth}×{frameHeight}</span>
@@ -1929,12 +2194,89 @@
           <span class="rounded-full bg-white/10 px-2 py-0.5 text-[10.5px] font-medium">{decoderMode}</span>
 
           {@render displaySwitcher(true)}
+          <select
+            class="rounded-md border border-white/15 bg-white/10 px-2 py-1 text-[11px] text-white outline-none"
+            aria-label="全屏画质预设"
+            value={preset}
+            disabled={busy}
+            onchange={(e) => void onPresetChange((e.currentTarget as HTMLSelectElement).value)}
+          >
+            {#each PRESETS as p (p.value)}
+              <option value={p.value} class="bg-[#151821] text-white">{p.label}</option>
+            {/each}
+          </select>
           {@render shortcutsDropdown("down", true)}
+
+          <div class="relative" data-popover-root="1">
+            <button
+              type="button"
+              class="btn btn-sm bg-white/10 text-white hover:bg-white/20"
+              aria-expanded={activePopover === "text"}
+              onclick={() => {
+                activePopover = activePopover === "text" ? null : "text";
+              }}
+            >
+              <Icon name="edit" size={11} />键入文本
+            </button>
+            {#if activePopover === "text"}
+              <div
+                class="menu absolute right-0 top-full z-50 mt-1 w-72 p-2.5 text-[var(--fg)]"
+                role="dialog"
+                aria-label="发送文本到远端"
+                data-testid="remote-text-popover"
+              >
+                <div class="flex flex-col gap-2">
+                  <textarea
+                    rows="2"
+                    class="input h-auto w-full resize-none py-1.5"
+                    placeholder="输入中文、Emoji 或任意 Unicode 文本…"
+                    bind:value={textDraft}
+                    onkeydown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                        e.preventDefault();
+                        void submitTextDraft();
+                      }
+                    }}
+                  ></textarea>
+                  <div class="flex justify-end gap-1.5">
+                    <button type="button" class="btn btn-sm btn-ghost" onclick={() => (activePopover = null)}>关闭</button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      disabled={!textDraft || viewOnly || sendingTextDraft}
+                      onclick={() => void submitTextDraft()}
+                    >发送文本</button>
+                  </div>
+                </div>
+              </div>
+            {/if}
+          </div>
 
           <label class="inline-flex items-center gap-1 text-[11px] text-white/85">
             <Switch checked={viewOnly} label="仅观看" onchange={toggleViewOnly} />
             <span>仅观看</span>
           </label>
+
+          <label class="inline-flex items-center gap-1 text-[11px] text-white/85">
+            <Switch checked={hideLocalCursor} label="隐藏光标" onchange={(v) => (hideLocalCursor = v)} />
+            <span>隐藏光标</span>
+          </label>
+
+          <button
+            type="button"
+            class="btn btn-sm bg-white/10 text-white hover:bg-white/20"
+            onclick={() => void requestKeyframe()}
+          >
+            <Icon name="refresh" size={11} />刷新画面
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-sm bg-white/10 text-white hover:bg-white/20"
+            onclick={() => void captureSnapshot()}
+          >
+            <Icon name="image" size={11} />截图
+          </button>
 
           <button
             type="button"
@@ -1954,7 +2296,15 @@
 
           <button
             type="button"
-            class="btn btn-sm bg-rose-500/85 text-white hover:bg-rose-500"
+            class="btn btn-sm bg-rose-600/85 text-white hover:bg-rose-600"
+            onclick={() => void stopSession()}
+          >
+            <Icon name="square" size={11} />断开控制
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-sm bg-white/15 text-white hover:bg-white/25"
             onclick={() => void exitFullscreen()}
           >
             <Icon name="x" size={11} />退出全屏 (Shift+Esc)
@@ -2000,50 +2350,78 @@
     }}
     ondrop={(e) => void onStageDrop(e)}
   >
-    {#if errorBanner}
-      <div
-        data-testid="remote-error-banner"
-        class="{active ? 'absolute inset-x-3 top-3 z-20' : 'mx-auto mb-3 w-full max-w-[680px] z-20'} shadow-lg"
-      >
-        <AlertBanner
-          tone="danger"
-          title={errorBanner.title}
-          description={errorBanner.detail}
-          actionText={errorBanner.peerId ? "重新连接" : ""}
-          onaction={() => void reconnectSession()}
+    {#if linkState !== "live" || consecutiveTransportErrors >= 3}
+      <div data-testid="remote-fatal-recovery" class="mx-auto my-auto w-full max-w-[540px] z-30">
+        <AgentErrorRecovery
+          title={linkState !== "live" ? "后台 Daemon 连接已断开" : "远程桌面传输连续异常"}
+          badge={linkDetail?.reason ?? (consecutiveTransportErrors >= 3 ? `errors:${consecutiveTransportErrors}` : linkState)}
+          description={linkState !== "live"
+            ? formatOfflineReason(linkDetail, linkState)
+            : (lastStreamError || "连续多次状态或画面请求失败，请重新连接或重启后台服务。")}
+          retryLabel="重新连接"
+          resetLabel="重启后台服务"
+          loading={busy || restartingDaemon}
+          onretry={() => void reconnectSession()}
+          onreset={() => void handleRestartDaemon()}
         />
       </div>
-    {/if}
-
-    {#if !active}
-      <div class="m-auto flex w-full flex-col items-center">
-        <EmptyState
-          icon="desktop"
-          title={onlineTrusted.length > 0 ? "准备就绪，选择设备即可开启远程桌面" : "暂无在线的可信设备"}
-          description={onlineTrusted.length > 0
-            ? "支持 WebCodecs H.264 硬件直通与无损模式，可随时无感切换清晰度或缩放比例。"
-            : "请先在「设备」页面连接一台已配对的 Windows 或 macOS 主机。"}
-        >
-        </EmptyState>
-        {#if onlineTrusted.length > 0}
-          <div class="mt-3 flex flex-wrap justify-center gap-2">
-            {#each onlineTrusted as d (d.id)}
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                disabled={busy}
-                onclick={() => {
-                  selectedPeer = d.id;
-                  void startSession(d.id);
-                }}
-              >
-                <Icon name="desktop" size={12} />连接 {d.alias || d.name}
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </div>
     {:else}
+      {#if autoReconnectWaiting}
+        <div
+          data-testid="auto-reconnect-banner"
+          class="mx-auto mb-3 w-full max-w-[680px] z-20"
+        >
+          <AlertBanner
+            tone="warning"
+            title="正在自动重连 (第 {autoReconnectAttempts + 1} 次)..."
+            description="将按退避策略尝试恢复与 {activeDeviceName} 的远程桌面会话。"
+          />
+        </div>
+      {/if}
+      {#if errorBanner}
+        <div
+          data-testid="remote-error-banner"
+          class="{active ? 'absolute inset-x-3 top-3 z-20' : 'mx-auto mb-3 w-full max-w-[680px] z-20'} shadow-lg"
+        >
+          <AlertBanner
+            tone="danger"
+            title={errorBanner.title}
+            description={errorBanner.detail}
+            actionText={errorBanner.peerId ? "重新连接" : ""}
+            onaction={() => void reconnectSession()}
+          />
+        </div>
+      {/if}
+
+      {#if !active}
+        <div class="m-auto flex w-full flex-col items-center">
+          <EmptyState
+            icon="desktop"
+            title={onlineTrusted.length > 0 ? "准备就绪，选择设备即可开启远程桌面" : "暂无在线的可信设备"}
+            description={onlineTrusted.length > 0
+              ? "支持 WebCodecs H.264 硬件直通与无损模式，可随时无感切换清晰度或缩放比例。"
+              : "请先在「设备」页面连接一台已配对的 Windows 或 macOS 主机。"}
+          >
+          </EmptyState>
+          {#if onlineTrusted.length > 0}
+            <div class="mt-3 flex flex-wrap justify-center gap-2">
+              {#each onlineTrusted as d (d.id)}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onclick={() => {
+                    selectedPeer = d.id;
+                    void startSession(d.id);
+                  }}
+                >
+                  <Icon name="desktop" size={12} />连接 {deviceDisplayName(d)}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else}
       <canvas
         bind:this={canvasEl}
         tabindex="0"
@@ -2112,6 +2490,7 @@
           正在请求 {activeDeviceName} 的画面流…
         </div>
       {/if}
+    {/if}
     {/if}
   </div>
 </div>

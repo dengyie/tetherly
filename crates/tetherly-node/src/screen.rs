@@ -3028,6 +3028,7 @@ mod dxgi {
         // memory [bits] points into; read on reinit to destroy the old DIB.
         dib: HBITMAP,
         dc: HDC,
+        prev_obj: HGDIOBJ,
         w: u16,
         h: u16,
         /// DIB pixel memory from `CreateDIBSection` — written directly, so a
@@ -3079,7 +3080,19 @@ mod dxgi {
             });
     }
 
+    unsafe fn release_present_data(old: PresentData) {
+        if !old.prev_obj.is_invalid() {
+            let _ = SelectObject(old.dc, old.prev_obj);
+        }
+        let _ = DeleteDC(old.dc);
+        let _ = DeleteObject(old.dib.into());
+    }
+
     unsafe fn window_init() -> Result<(), CoreError> {
+        // Initialize PRESENT_DATA before CreateWindowExW / ShowWindow so any
+        // synchronous WM_PAINT sent during creation or show observes it.
+        PRESENT_DATA.get_or_init(|| Mutex::new(None));
+
         let wc = WNDCLASSW {
             style: WNDCLASS_STYLES(CS_HREDRAW.0 | CS_VREDRAW.0),
             lpfnWndProc: Some(wndproc),
@@ -3115,13 +3128,10 @@ mod dxgi {
             ));
         }
 
+        PRESENT_HWND.set(hwnd.0 as isize).ok();
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
         };
-        // Data first, then the hwnd handle: a caller that sees the hwnd can
-        // rely on PRESENT_DATA being initialized.
-        PRESENT_DATA.get_or_init(|| Mutex::new(None));
-        PRESENT_HWND.set(hwnd.0 as isize).ok();
         Ok(())
     }
 
@@ -3131,73 +3141,75 @@ mod dxgi {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match msg {
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = unsafe { BeginPaint(hwnd, &mut ps) };
-                if !dc.is_invalid() {
-                    let guard = PRESENT_DATA.get().unwrap().lock().unwrap();
-                    if let Some(ref pd) = *guard {
-                        let _ = unsafe {
-                            BitBlt(
-                                dc,
-                                0,
-                                0,
-                                pd.w as i32,
-                                pd.h as i32,
-                                Some(pd.dc),
-                                0,
-                                0,
-                                SRCCOPY,
-                            )
-                        };
-                    }
-                    unsafe {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = BeginPaint(hwnd, &mut ps);
+                    if !dc.is_invalid() {
+                        if let Some(cell) = PRESENT_DATA.get() {
+                            if let Ok(guard) = cell.lock() {
+                                if let Some(ref pd) = *guard {
+                                    let _ = BitBlt(
+                                        dc,
+                                        0,
+                                        0,
+                                        pd.w as i32,
+                                        pd.h as i32,
+                                        Some(pd.dc),
+                                        0,
+                                        0,
+                                        SRCCOPY,
+                                    );
+                                }
+                            }
+                        }
                         let _ = EndPaint(hwnd, &ps);
                     }
+                    LRESULT(0)
                 }
-                LRESULT(0)
+                WM_ERASEBKGND => LRESULT(1),
+                WM_APP_RESIZE => {
+                    let w = wparam.0 as u16;
+                    let h = lparam.0 as u16;
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: w as i32,
+                        bottom: h as i32,
+                    };
+                    let _ = AdjustWindowRect(&mut rc, WS_OVERLAPPEDWINDOW, false);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        SWP_NOZORDER,
+                    );
+                    LRESULT(0)
+                }
+                WM_APP_HIDE => {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    LRESULT(0)
+                }
+                WM_APP_SHOW => {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    LRESULT(0)
+                }
+                WM_CLOSE => {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    LRESULT(0)
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            WM_ERASEBKGND => LRESULT(1),
-            WM_APP_RESIZE => {
-                let w = wparam.0 as u16;
-                let h = lparam.0 as u16;
-                let mut rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: w as i32,
-                    bottom: h as i32,
-                };
-                let _ = AdjustWindowRect(&mut rc, WS_OVERLAPPEDWINDOW, false);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    rc.right - rc.left,
-                    rc.bottom - rc.top,
-                    SWP_NOZORDER,
-                );
-                LRESULT(0)
-            }
-            WM_APP_HIDE => {
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                LRESULT(0)
-            }
-            WM_APP_SHOW => {
-                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-                LRESULT(0)
-            }
-            WM_CLOSE => {
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        }))
+        .unwrap_or(LRESULT(0))
     }
 
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -3217,9 +3229,23 @@ mod dxgi {
 
         let w = frame.rect.w as u32;
         let h = frame.rect.h as u32;
-        let row_bytes = (w * 4) as usize;
+        if w == 0 || h == 0 {
+            return Err(CoreError::ScreenRefused("empty present frame".into()));
+        }
+        let expected_input_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| CoreError::ScreenRefused("present frame size overflow".into()))?;
+        if frame.bytes.len() != expected_input_len {
+            return Err(CoreError::ScreenRefused(
+                "present: frame bytes do not match rect".into(),
+            ));
+        }
 
-        let needs_reinit = match PRESENT_DATA.get().unwrap().lock().unwrap().as_ref() {
+        let cell = PRESENT_DATA.get_or_init(|| Mutex::new(None));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+
+        let needs_reinit = match guard.as_ref() {
             None => true,
             Some(pd) => pd.w != frame.rect.w || pd.h != frame.rect.h,
         };
@@ -3228,12 +3254,8 @@ mod dxgi {
             // Destroy the previous frame's DIB and DC first: windows-rs
             // handle types have no Drop, so skipping this leaks an ~8 MB DIB
             // plus a DC on every resolution change.
-            let old = PRESENT_DATA.get().unwrap().lock().unwrap().take();
-            if let Some(old) = old {
-                unsafe {
-                    let _ = DeleteDC(old.dc);
-                    let _ = DeleteObject(old.dib.into());
-                }
+            if let Some(old) = guard.take() {
+                unsafe { release_present_data(old) };
             }
             let hwnd_raw = *PRESENT_HWND
                 .get()
@@ -3256,9 +3278,6 @@ mod dxgi {
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
-                // Saturating: w*h*4 overflows u32 for a hostile 65535x65535
-                // rect; the frame is already length-checked, so this is only
-                // to keep the header field well-defined.
                 biSizeImage: w.saturating_mul(h).saturating_mul(4),
                 ..Default::default()
             };
@@ -3283,7 +3302,7 @@ mod dxgi {
                 }
             };
 
-            let _old = unsafe { SelectObject(mem_dc, HGDIOBJ(dib.0)) };
+            let prev_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(dib.0)) };
 
             // Size the present window to the frame (plus chrome) so tall
             // sources like a 720x1280 phone are fully visible. The resize is
@@ -3301,9 +3320,10 @@ mod dxgi {
                 }
             }
 
-            *PRESENT_DATA.get().unwrap().lock().unwrap() = Some(PresentData {
+            *guard = Some(PresentData {
                 dib,
                 dc: mem_dc,
+                prev_obj,
                 w: frame.rect.w,
                 h: frame.rect.h,
                 bits: bits as *mut u8,
@@ -3312,12 +3332,15 @@ mod dxgi {
             unsafe { ReleaseDC(Some(hwnd), dc) };
         }
 
-        let mut guard = PRESENT_DATA.get().unwrap().lock().unwrap();
         let pd = guard
             .as_mut()
             .ok_or_else(|| CoreError::ScreenRefused("no present data".into()))?;
 
-        if pd.bits.is_null() || frame.bytes.len() != row_bytes * h as usize {
+        let dib_bytes = (pd.w as usize)
+            .checked_mul(pd.h as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| CoreError::ScreenRefused("present DIB size overflow".into()))?;
+        if pd.bits.is_null() || frame.bytes.len() != dib_bytes {
             return Err(CoreError::ScreenRefused(
                 "present: frame does not match DIB".into(),
             ));
@@ -3325,12 +3348,11 @@ mod dxgi {
         // One memcpy into the DIB GDI owns; no staging buffer, no per-frame
         // GetObjectW. Top-down rows line up with the packed frame body.
         unsafe {
-            std::ptr::copy_nonoverlapping(frame.bytes.as_ptr(), pd.bits, frame.bytes.len());
+            std::ptr::copy_nonoverlapping(frame.bytes.as_ptr(), pd.bits, dib_bytes);
         }
 
-        // Blit synchronously. There is no message pump on this thread, so we
-        // cannot rely on WM_PAINT to copy the frame; drawing to the window DC
-        // directly is self-contained and displays immediately.
+        // Blit synchronously while still holding PRESENT_DATA lock so pd.dc/pd.dib
+        // cannot be torn down concurrently.
         if let Some(&hwnd_raw) = PRESENT_HWND.get() {
             let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
             let wdc = unsafe { GetDC(Some(hwnd)) };
@@ -3359,10 +3381,7 @@ mod dxgi {
         if let Some(cell) = PRESENT_DATA.get() {
             if let Ok(mut guard) = cell.lock() {
                 if let Some(old) = guard.take() {
-                    unsafe {
-                        let _ = DeleteDC(old.dc);
-                        let _ = DeleteObject(old.dib.into());
-                    }
+                    unsafe { release_present_data(old) };
                 }
             }
         }

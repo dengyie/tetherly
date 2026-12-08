@@ -63,9 +63,11 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
         | E::PeerDown { device_id }
         | E::PeerBlocked { device_id, .. }
         | E::PeerUnblocked { device_id } => device_and_counts(device_id),
-        E::PeerAliasChanged { device_id, .. }
-        | E::PeerCapsChanged { device_id, .. }
-        | E::PeerDiscovered { device_id, .. }
+        E::PeerAliasChanged { device_id, .. } | E::PeerCapsChanged { device_id, .. } => vec![
+            Mark::new(Key::Device(device_id.clone()), false),
+            Mark::new(Key::Invalidate(Topic::Layout), false),
+        ],
+        E::PeerDiscovered { device_id, .. }
         | E::PeerExpired { device_id }
         | E::PeerProfileUpdated { device_id, .. }
         | E::RouteChanged { device_id, .. } => device(device_id),
@@ -267,6 +269,17 @@ mod tests {
                 "{ev:?}"
             );
         }
+        assert!(project(&UiEvent::PeerAliasChanged {
+            device_id: "d".into(),
+            alias: "x".into(),
+        })
+        .contains(&Mark::new(Key::Invalidate(Topic::Layout), false)));
+        assert!(project(&UiEvent::PeerCapsChanged {
+            device_id: "d".into(),
+            caps: vec![],
+            features: vec![],
+        })
+        .contains(&Mark::new(Key::Invalidate(Topic::Layout), false)));
     }
 
     #[test]

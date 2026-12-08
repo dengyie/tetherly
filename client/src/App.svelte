@@ -42,7 +42,8 @@
     listenTrayShown,
     listenWindowVisibility,
   } from "./lib/transport/tauri";
-  import { linkState, lastSeq } from "./lib/stores/connection";
+  import { reconnectDaemon, restartDaemonService } from "./lib/shell/bridge";
+  import { formatOfflineReason, lastSeq, linkDetail, linkState, subscribeLinkDetail } from "./lib/stores/link";
   import { applyEvent, applySnapshot, initialDevices, type DevicesState } from "./lib/stores/devices";
   import { applyEvent as sysEvent, applySnapshot as sysSnapshot, initialSystem, type SystemState } from "./lib/stores/system";
   import { applyEvent as pairEvent, applySnapshot as pairSnapshot, initialPairing, type PairingState } from "./lib/stores/pairing";
@@ -121,6 +122,7 @@
   let remoteSessionActive = $state(false);
   let mobileNavOpen = $state(false);
   let bannerDismissed = $state(false);
+  let restartingDaemon = $state(false);
 
   type Page = "overview" | "devices" | "remote" | "transfers" | "inbox" | "activity" | "settings" | "layout" | "diagnostics";
   let page: Page = $state("overview");
@@ -230,6 +232,34 @@
   }
   let refreshImpl: (() => void) | null = null;
   const refreshTray = () => refreshImpl?.();
+
+  async function handleReconnect() {
+    if (isTauri()) {
+      await reconnectDaemon();
+    }
+    refreshImpl?.();
+  }
+
+  async function handleRestartDaemon() {
+    if (restartingDaemon) return;
+    if (!isTauri()) {
+      pushToast("浏览器模式下无法直接重启本机 Daemon，请通过托盘或终端重启后重试", "info");
+      refreshImpl?.();
+      return;
+    }
+    restartingDaemon = true;
+    try {
+      const res = await restartDaemonService();
+      if (res.ok) {
+        pushToast("已发起重启后台服务，正在重连…", "success");
+        refreshImpl?.();
+      } else {
+        pushToast(res.message || "重启后台服务失败", "error", 5000);
+      }
+    } finally {
+      restartingDaemon = false;
+    }
+  }
 
   function onShellKey(e: KeyboardEvent) {
     if (page === "remote") return;
@@ -550,6 +580,7 @@
             }
           })
         : null;
+    const unsubLinkDetail = isTauri() ? subscribeLinkDetail() : null;
     const unsubNav = isTauri()
       ? listenNavigate((navPayload) => {
           if (navPayload.route === "remote" && navPayload.peer) {
@@ -571,6 +602,7 @@
       unsubVis?.();
       unsubTrayShown?.();
       unsubSyncClip?.();
+      unsubLinkDetail?.();
       unsubNav?.();
       unsubscribe();
     };
@@ -643,9 +675,16 @@
       {input}
       {transfers}
       {settings}
+      system={system.system}
       link={$linkState}
+      linkDetail={$linkDetail}
       {api}
       onRefresh={refreshTray}
+      onReconnect={handleReconnect}
+      onRestartDaemon={handleRestartDaemon}
+      onSystemRenamed={(name) => {
+        if (system.system) system = { ...system, system: { ...system.system, name } };
+      }}
       onDeviceUpdated={(dev) => {
         devices = applyEvent(devices, { id: 0, type: "device.updated", data: dev });
       }}
@@ -738,10 +777,12 @@
             <AlertBanner
               tone={$linkState === "offline" ? "danger" : "warning"}
               title={$linkState === "offline" ? "与本机 Daemon 的连接已断开" : "正在重新同步状态…"}
-              description={$linkState === "offline" ? "控制面暂不可用，重连后将自动恢复实时数据流。" : "SSE 连接正在补全断线期间的增量事件。"}
-              actionText="刷新"
+              description={formatOfflineReason($linkDetail, $linkState)}
+              actionText={$linkState === "offline" ? "立即重连" : "刷新"}
+              secondaryActionText={$linkState === "offline" ? (restartingDaemon ? "重启中…" : "重启后台服务") : ""}
               dismissible
-              onaction={() => refreshImpl?.()}
+              onaction={() => void handleReconnect()}
+              onsecondary={() => void handleRestartDaemon()}
               ondismiss={() => (bannerDismissed = true)}
             />
           {/if}
@@ -754,12 +795,23 @@
               {pairing}
               transfers={transfers.transfers}
               inbox={inbox.inbox}
+              link={$linkState}
+              linkDetail={$linkDetail}
               {api}
               onRemote={openRemote}
               onDevices={openDeviceDetail}
               onLayout={() => {
                 page = "layout";
                 mobileNavOpen = false;
+              }}
+              onOpenDiagnostics={() => {
+                page = "diagnostics";
+                mobileNavOpen = false;
+              }}
+              onReconnect={() => void handleReconnect()}
+              onRestartDaemon={() => void handleRestartDaemon()}
+              onSystemRenamed={(name) => {
+                if (system.system) system = { ...system, system: { ...system.system, name } };
               }}
             />
           {:else if page === "devices" && api}
@@ -775,6 +827,8 @@
               devices={[...devices.byId.values()]}
               {api}
               transport={activeTransport ?? undefined}
+              linkState={$linkState}
+              linkDetail={$linkDetail}
               initialPeer={pendingRemotePeer}
               onPeerConsumed={() => (pendingRemotePeer = null)}
               onActiveChange={(active: boolean) => {
@@ -792,7 +846,7 @@
           {:else if page === "layout" && api}
             <Layout data={layout.layout} {devices} {input} {system} {api} domainTick={layoutTick} />
           {:else if page === "diagnostics" && api}
-            <Diagnostics {api} {sseEvents} {devices} {input} />
+            <Diagnostics {api} {sseEvents} {devices} {input} linkState={$linkState} linkDetail={$linkDetail} />
           {/if}
         </div>
       </div>

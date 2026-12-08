@@ -249,6 +249,23 @@ impl ClipboardDeliveryState {
     }
 }
 
+fn clip_blocking<T, F>(f: F) -> Result<T, CoreError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| {
+                handle
+                    .block_on(tokio::task::spawn_blocking(f))
+                    .map_err(|_| CoreError::Clipboard("clipboard task panicked".into()))?
+            });
+        }
+    }
+    f()
+}
+
 impl Node {
     pub async fn copy_candidate(&self, id: &str) -> Result<(), CoreError> {
         let code = {
@@ -352,7 +369,9 @@ impl Node {
         };
         match apply {
             ClipApply::Apply(text) => {
-                if let Err(e) = self.shared.clip.set_text(&text) {
+                let clip = self.shared.clip.clone();
+                let text_set = text.clone();
+                if let Err(e) = clip_blocking(move || clip.set_text(&text_set)) {
                     self.shared
                         .hubs
                         .lock()
@@ -953,7 +972,8 @@ impl Node {
 
     /// Reads the current text from the local clipboard.
     pub fn get_clipboard_text(&self) -> Result<Option<String>, CoreError> {
-        self.shared.clip.get_text()
+        let clip = self.shared.clip.clone();
+        clip_blocking(move || clip.get_text())
     }
 
     /// Inspect clipboard status, size, and synchronization statistics without leaking plaintext.
@@ -962,11 +982,13 @@ impl Node {
     /// not a failure: the report degrades with `clipboard_available: false`
     /// while sync statistics stay observable, instead of answering 500.
     pub fn clipboard_status(&self) -> Result<ClipStatusReport, CoreError> {
-        let (has_text, bytes, clipboard_available, reason) = match self.shared.clip.get_text() {
-            Ok(Some(ref t)) if !t.is_empty() => (true, t.len(), true, None),
-            Ok(_) => (false, 0, true, None),
-            Err(e) => (false, 0, false, Some(e.to_string())),
-        };
+        let clip = self.shared.clip.clone();
+        let (has_text, bytes, clipboard_available, reason) =
+            match clip_blocking(move || clip.get_text()) {
+                Ok(Some(ref t)) if !t.is_empty() => (true, t.len(), true, None),
+                Ok(_) => (false, 0, true, None),
+                Err(e) => (false, 0, false, Some(e.to_string())),
+            };
         let hubs = self.shared.hubs.lock().expect("hubs");
         let (inbound_count, outbound_count) = hubs.clip.stats();
         let last_seq = hubs.clip.last_seq();
@@ -1018,7 +1040,8 @@ impl Node {
     pub fn clear_clipboard(&self) -> Result<ClipClearReport, CoreError> {
         // A host with no OS clipboard has nothing to clear: reset the sync
         // state anyway and report the absence instead of failing.
-        let clip_err = self.shared.clip.set_text("").err();
+        let clip = self.shared.clip.clone();
+        let clip_err = clip_blocking(move || clip.set_text("")).err();
         let cleared_history_count = {
             let mut hubs = self.shared.hubs.lock().expect("hubs");
             hubs.clip.reset_state()

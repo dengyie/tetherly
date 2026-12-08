@@ -3,6 +3,13 @@
 
 use super::*;
 
+static INPUT_TUNNEL_SID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn next_tunnel_session_id(now_ms: u64) -> String {
+    let seq = INPUT_TUNNEL_SID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("tun_{now_ms}_{seq}")
+}
+
 impl Node {
     /// Ingest and process an inbound InputTunnelRequestFrame from a controller peer.
     pub async fn receive_input_tunnel_request(
@@ -12,7 +19,7 @@ impl Node {
     ) {
         let now_ms = self.shared.clock.unix_ms();
         let peer_str = peer.to_string();
-        let alias = self.peer_alias(peer).unwrap_or_else(|| peer_str.clone());
+        let alias = self.peer_display_name(peer);
 
         frame.sanitize();
         if InputTunnelValidator::validate_session_id(&frame.session_id).is_err() {
@@ -348,7 +355,7 @@ impl Node {
     ) {
         let now_ms = self.shared.clock.unix_ms();
         let peer_str = peer.to_string();
-        let alias = self.peer_alias(peer).unwrap_or_else(|| peer_str.clone());
+        let alias = self.peer_display_name(peer);
 
         frame.sanitize();
         if InputTunnelValidator::validate_session_id(&frame.session_id).is_err() {
@@ -824,7 +831,7 @@ impl Node {
             ));
         }
 
-        let session_id = format!("tun_{}", now_ms);
+        let session_id = next_tunnel_session_id(now_ms);
         let my_id = self.shared.identity.device_id().to_string();
         let configured_edge: Option<DisplayEdge> = edge
             .or_else(|| {
@@ -893,6 +900,7 @@ impl Node {
         // second dial (gen N+1) on the first drive — production trace
         // showed two `channel_open` per takeover and a stalled first entry.
         *self.shared.input_out.lock().expect("input_out") = None;
+        *self.shared.input_out_ip.lock().expect("input_out_ip") = None;
         *self.shared.input_out_peer.lock().expect("input_out_peer") = None;
         let inner = req_frame.to_frame()?;
         tracing::info!(session_id = %session_id, peer = %peer_str, "input tunnel attach: controller session pre-armed");
@@ -1381,7 +1389,7 @@ impl Node {
         if needs_sync {
             let req_edge: DisplayEdge = target_edge.opposite().into();
             *guard = Some(ActiveInputTunnelSession {
-                session_id: format!("tun_{now_ms}"),
+                session_id: next_tunnel_session_id(now_ms),
                 peer_id: peer_str,
                 role: InputTunnelRole::Target,
                 requested_edge: Some(req_edge),

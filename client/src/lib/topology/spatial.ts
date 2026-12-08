@@ -13,6 +13,7 @@ export type SpatialNode = {
   platform: string;
   isLocal: boolean;
   online: boolean;
+  trusted?: boolean;
   hasDraghop: boolean;
   width: number;
   height: number;
@@ -151,6 +152,7 @@ export function computeSpatialLayout(params: {
     platform: params.localPlatform || "unknown",
     isLocal: true,
     online: true,
+    trusted: true,
     hasDraghop: (params.localCaps ?? []).includes("draghop"),
     width: localDisplay.width,
     height: localDisplay.height,
@@ -187,7 +189,8 @@ export function computeSpatialLayout(params: {
       const pt = peerTopById.get(targetId);
       const dev = devById.get(targetId);
       const disp = rectDims(pt?.display ?? { width: 1920, height: 1080, scale_factor: 1 }, scaleMode);
-      const pos = neighborOffsetPos(cur, edge, disp, neighbor.offset ?? 0, gapPx);
+      const scaledOffset = Math.round((neighbor.offset ?? 0) * (scaleMode === "physical" ? cur.scaleFactor : 1));
+      const pos = neighborOffsetPos(cur, edge, disp, scaledOffset, gapPx);
       const fallbackAlias = pt?.peer_alias?.trim();
       const label = dev
         ? deviceDisplayName(dev)
@@ -200,6 +203,7 @@ export function computeSpatialLayout(params: {
         platform: dev?.platform ?? "unknown",
         isLocal: false,
         online: dev?.online ?? Boolean(pt),
+        trusted: Boolean(dev && dev.trusted && !dev.blocked),
         hasDraghop: (dev?.caps ?? []).includes("draghop"),
         width: disp.width,
         height: disp.height,
@@ -214,18 +218,23 @@ export function computeSpatialLayout(params: {
     }
   }
 
-  // Compute current bounding box of placed nodes, then park any remaining known peers neatly below.
+  // Compute bounding box strictly over placed nodes so unplaced dock items never compress canvas scale.
   const placedList = Array.from(placed.values());
-  let minX = Math.min(...placedList.map((n) => n.x));
-  let minY = Math.min(...placedList.map((n) => n.y));
-  let maxX = Math.max(...placedList.map((n) => n.x + n.width));
-  let maxY = Math.max(...placedList.map((n) => n.y + n.height));
+  const minX = Math.min(...placedList.map((n) => n.x));
+  const minY = Math.min(...placedList.map((n) => n.y));
+  const maxX = Math.max(...placedList.map((n) => n.x + n.width));
+  const maxY = Math.max(...placedList.map((n) => n.y + n.height));
 
   let cursorX = minX;
   const dockY = maxY + Math.max(180, Math.round((maxY - minY) * 0.16));
   const extraIds = new Set<string>([
-    ...params.devices.filter((d) => !d.blocked).map((d) => d.id),
-    ...params.peerTopologies.map((p) => p.peer_id),
+    ...params.devices.filter((d) => d.trusted && !d.blocked).map((d) => d.id),
+    ...params.peerTopologies
+      .filter((p) => {
+        const d = devById.get(p.peer_id);
+        return d ? d.trusted && !d.blocked : false;
+      })
+      .map((p) => p.peer_id),
   ]);
   for (const id of extraIds) {
     if (placed.has(id)) continue;
@@ -244,6 +253,7 @@ export function computeSpatialLayout(params: {
       platform: dev?.platform ?? "unknown",
       isLocal: false,
       online: dev?.online ?? false,
+      trusted: Boolean(dev && dev.trusted && !dev.blocked),
       hasDraghop: (dev?.caps ?? []).includes("draghop"),
       width: Math.max(1, disp.width),
       height: Math.max(1, disp.height),
@@ -258,10 +268,6 @@ export function computeSpatialLayout(params: {
   }
 
   const allNodes = Array.from(placed.values());
-  minX = Math.min(...allNodes.map((n) => n.x));
-  minY = Math.min(...allNodes.map((n) => n.y));
-  maxX = Math.max(...allNodes.map((n) => n.x + n.width));
-  maxY = Math.max(...allNodes.map((n) => n.y + n.height));
 
   return {
     nodes: allNodes,
@@ -409,8 +415,7 @@ export function computeCanvasSnap(params: {
     };
   }
 
-  const placedPeers = nodes.filter((x) => !x.isLocal && !x.unplaced);
-  const candidates = placedPeers.length > 0 ? placedPeers : nodes.filter((x) => !x.isLocal);
+  const candidates = nodes.filter((x) => !x.isLocal && x.trusted !== false);
   if (candidates.length === 0) return null;
 
   const lcx = rDragged.left + rDragged.width / 2 + dx;

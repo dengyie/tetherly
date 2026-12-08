@@ -290,6 +290,7 @@ pub(super) fn allowed(path: &str) -> Option<&'static [&'static str]> {
         "/api/v1/caps" => Some(&["GET", "PATCH"]),
         "/api/v1/caps/peers" => Some(&["GET"]),
         "/api/v1/topology" => Some(&["GET"]),
+        "/api/v1/topology/layout" => Some(&["PUT"]),
         "/api/v1/topology/peers" => Some(&["GET"]),
         "/api/v1/topology/policy" => Some(&["GET", "PATCH"]),
         "/api/v1/topology/links" => Some(&["POST"]),
@@ -1403,6 +1404,7 @@ pub(super) async fn route(
         },
         // §156b: topology domain.
         ("GET", "/api/v1/topology") => Ok(json(200, &crate::apiv1::model::topology(node))),
+        ("PUT", "/api/v1/topology/layout") => put_topology_layout(node, body).await,
         ("GET", "/api/v1/topology/peers") => {
             Ok(json(200, &crate::apiv1::model::peer_topologies(node)))
         }

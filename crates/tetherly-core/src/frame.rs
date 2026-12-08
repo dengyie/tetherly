@@ -556,6 +556,8 @@ impl FileDone {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CapsUpdate {
     pub caps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
 }
 
 impl CapsUpdate {

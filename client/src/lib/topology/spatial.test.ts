@@ -337,5 +337,80 @@ describe("computeSpatialLayout", () => {
     expect(snapLocalRightOfLap.visualSideOnAnchor).toBe("right");
     expect(snapLocalRightOfLap.localEdge).toBe("left");
     expect(snapLocalRightOfLap.peerEdge).toBe("right");
+
+    // Case D: Dragging local (`mac`) onto an unplaced trusted peer (`cucloud-win`) snaps cleanly!
+    const cucloud = {
+      id: "cucloud-win",
+      label: "联通云Win",
+      platform: "windows",
+      isLocal: false,
+      trusted: true,
+      online: true,
+      hasDraghop: false,
+      width: 1920,
+      height: 1080,
+      scaleFactor: 1,
+      x: 5000,
+      y: 0,
+      hop: 0,
+      unplaced: true,
+    };
+    const rectMapWithUnplaced = new Map<string, StageRect>(rectMap);
+    rectMapWithUnplaced.set("cucloud-win", { left: 500, top: 200, width: 192, height: 108 });
+    const snapUnplaced = computeCanvasSnap({
+      dragged: mac,
+      dx: 130,
+      dy: 6,
+      nodes: [mac, cucloud],
+      rectMap: rectMapWithUnplaced,
+      stageScale: 0.1,
+      scaleMode: "logical",
+    });
+    expect(snapUnplaced).not.toBeNull();
+    expect(snapUnplaced!.anchorId).toBe("cucloud-win");
+    expect(snapUnplaced!.visualSideOnAnchor).toBe("left");
+    expect(snapUnplaced!.localEdge).toBe("right");
+  });
+
+  it("filters untrusted/blocked peers and scales neighbor offsets in physical mode", () => {
+    const res = computeSpatialLayout({
+      localId: "mac",
+      localName: "mac-local",
+      localPlatform: "macos",
+      scaleMode: "physical",
+      topology: {
+        display: { width: 1470, height: 956, scale_factor: 2 },
+        neighbor_edges: ["right"],
+        neighbors: [{ peer_id: "win", peer_edge: "left", offset: 100 }],
+        config: cfg,
+        peer_count: 1,
+      },
+      peerTopologies: [
+        {
+          peer_id: "win",
+          peer_alias: "WIN",
+          display: { width: 1920, height: 1080, scale_factor: 1 },
+          config: cfg,
+          timestamp_ms: 1,
+          neighbors_count: 0,
+          neighbor_edges: [],
+          neighbors: [],
+        },
+      ],
+      devices: [
+        dev("win", "WIN"),
+        { ...dev("untrusted", "UNTRUSTED"), trusted: false },
+        { ...dev("blocked", "BLOCKED"), blocked: true },
+      ],
+    });
+    expect(res.nodes.some((n) => n.id === "untrusted")).toBe(false);
+    expect(res.nodes.some((n) => n.id === "blocked")).toBe(false);
+    const localNode = res.nodes.find((n) => n.isLocal);
+    const winNode = res.nodes.find((n) => n.id === "win");
+    expect(localNode).toBeTruthy();
+    expect(winNode).toBeTruthy();
+    // Centered Y offset between 956*2 (1912) local and 1080*1 peer is (1912-1080)/2 = 416,
+    // plus neighbor.offset (100) * local scaleFactor (2) = 200 => 616.
+    expect(winNode!.y).toBe(616);
   });
 });

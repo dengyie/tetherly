@@ -375,7 +375,7 @@ mod win {
     };
     use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
     use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
     };
@@ -441,6 +441,7 @@ mod win {
             unsafe {
                 let p = GlobalLock(h) as *mut u8;
                 if p.is_null() {
+                    let _ = GlobalFree(h);
                     return Err(E_NOTIMPL.into());
                 }
                 std::ptr::copy_nonoverlapping(self.hdrop.as_ptr(), p, self.hdrop.len());
@@ -578,14 +579,17 @@ mod win {
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        match msg {
-            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-            WM_LBUTTONDOWN => {
-                PRESSED.with(|p| p.set(true));
-                0
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            match msg {
+                WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+                WM_LBUTTONDOWN => {
+                    PRESSED.with(|p| p.set(true));
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, w, l),
             }
-            _ => DefWindowProcW(hwnd, msg, w, l),
-        }
+        }))
+        .unwrap_or(0)
     }
 
     fn mouse(flags: u32) {

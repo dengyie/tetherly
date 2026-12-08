@@ -5,7 +5,7 @@ use super::*;
 
 impl Node {
     /// Clear all distance arming, dwell, and movement tracking state for auto-reverse.
-    pub(super) fn reset_reverse_arming_state(&self) {
+    pub(crate) fn reset_reverse_arming_state(&self) {
         self.shared.reverse_move_accum_px.store(0, Ordering::SeqCst);
         // v0.2.27 zone gate: a fresh Target session starts with the cursor
         // parked at the entry edge (inside the reverse-trigger zone), so the
@@ -724,13 +724,13 @@ impl Node {
         let now = std::time::Instant::now();
         *self.shared.last_auto_reverse.lock().expect("last_flip") = Some(now);
 
-        let Some(session_peer) = self
+        let Some((session_peer, orig_session_id)) = self
             .shared
             .active_input_tunnel
             .lock()
             .expect("active_input_tunnel")
             .as_ref()
-            .map(|s| s.peer_id.clone())
+            .map(|s| (s.peer_id.clone(), s.session_id.clone()))
         else {
             return;
         };
@@ -809,7 +809,7 @@ impl Node {
             handle.spawn(async move {
                 if let Some(orig) = release_orig_controller {
                     let rel = InputTunnelReleaseFrame {
-                        session_id: format!("tun_{now_ms}"),
+                        session_id: orig_session_id,
                         exit_edge: Some(display_edge),
                         return_x: None,
                         return_y: None,

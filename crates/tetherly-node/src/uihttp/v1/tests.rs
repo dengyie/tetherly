@@ -156,3 +156,98 @@ fn patch_device_sets_and_clears_alias() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn put_topology_layout_and_replace_other_edges_work() {
+    use crate::runtime::clipboard_policy_tests::temp_test_node_manual_clock;
+    use tetherly_core::{DeviceId, DisplayEdge, TrustedPeer};
+
+    assert_eq!(allowed("/api/v1/topology/layout"), Some(&["PUT"][..]));
+
+    let (node, dir, _) = temp_test_node_manual_clock("v1-put-layout", 2_000);
+    let peer_a = DeviceId::from_id_pk(&[11u8; 32]);
+    let peer_b = DeviceId::from_id_pk(&[22u8; 32]);
+    for (pk, did) in [([11u8; 32], &peer_a), ([22u8; 32], &peer_b)] {
+        node.put_trusted_peer_for_test(TrustedPeer {
+            device_id: did.clone(),
+            id_pk: pk,
+            n_pk: [pk[0] + 1; 32],
+            alias: String::new(),
+            paired_at: 1,
+            revoked: false,
+        });
+    }
+
+    // Put atomic 2-edge layout.
+    let body = serde_json::json!({
+        "edges": [
+            { "edge": "right", "peer": peer_a.as_str(), "peer_edge": "left", "offset": 12 },
+            { "edge": "left", "peer": peer_b.as_str(), "peer_edge": "right", "offset": -8 }
+        ]
+    });
+    let res = devices_mesh::put_topology_layout(&node, body.to_string().as_bytes())
+        .await
+        .expect("put layout ok");
+    assert_eq!(res.code, 200);
+    let rep: tetherly_api::TopologyLayoutPutReport = serde_json::from_slice(&res.body).unwrap();
+    assert!(rep.ok);
+    assert_eq!(rep.neighbors_count, 2);
+    assert!(rep.conflicts.is_empty());
+
+    let layout = node.topology_layout();
+    assert_eq!(
+        layout
+            .neighbors
+            .get(&DisplayEdge::Right)
+            .map(|n| n.peer_id.as_str()),
+        Some(peer_a.as_str())
+    );
+    assert_eq!(
+        layout
+            .neighbors
+            .get(&DisplayEdge::Left)
+            .map(|n| n.peer_id.as_str()),
+        Some(peer_b.as_str())
+    );
+
+    // Self-link inside PUT /api/v1/topology/layout is rejected cleanly with 400.
+    let self_id = node.health_report().device_id;
+    let bad_body = serde_json::json!({
+        "edges": [
+            { "edge": "top", "peer": self_id }
+        ]
+    });
+    let err_res = devices_mesh::put_topology_layout(&node, bad_body.to_string().as_bytes())
+        .await
+        .unwrap_err();
+    assert_eq!(err_res.code, 400);
+
+    // POST /api/v1/topology/links with replace_other_edges: true replaces both previous edges.
+    let link_body = serde_json::json!({
+        "edge": "bottom",
+        "peer": peer_a.as_str(),
+        "peer_edge": "top",
+        "replace_other_edges": true
+    });
+    let link_res = devices_mesh::post_topology_link(&node, link_body.to_string().as_bytes())
+        .await
+        .expect("post link with replace_other_edges ok");
+    assert_eq!(link_res.code, 200);
+    let link_rep: tetherly_api::TopologyLinkReport =
+        serde_json::from_slice(&link_res.body).unwrap();
+    assert_eq!(link_rep.edge, "bottom");
+    assert_eq!(link_rep.peer_id, peer_a.as_str());
+    assert_eq!(link_rep.peer_edge, "top");
+
+    let after = node.topology_layout();
+    assert_eq!(after.neighbors.len(), 1);
+    assert_eq!(
+        after
+            .neighbors
+            .get(&DisplayEdge::Bottom)
+            .map(|n| n.peer_id.as_str()),
+        Some(peer_a.as_str())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

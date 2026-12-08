@@ -469,9 +469,11 @@ impl Node {
         }
         const MAX_DISCOVERED_PEERS: usize = 256;
         let now = self.shared.clock.unix_ms();
-        let is_new = {
+        let (is_new, name_changed) = {
             let mut disc = self.shared.discovered.lock().expect("discovered");
-            let is_new = !disc.contains_key(device_id);
+            let prev_name = disc.get(device_id).map(|v| v.name.clone());
+            let is_new = prev_name.is_none();
+            let name_changed = prev_name.is_some_and(|old| old != name);
             if is_new && disc.len() >= MAX_DISCOVERED_PEERS {
                 if let Some(oldest_id) = disc
                     .iter()
@@ -491,7 +493,7 @@ impl Node {
                 last_seen_ms: now,
             };
             disc.insert(device_id.to_string(), info);
-            is_new
+            (is_new, name_changed)
         };
 
         if self
@@ -502,7 +504,7 @@ impl Node {
             self.shared.reconnect_wake.notify_one();
         }
 
-        if is_new {
+        if is_new || name_changed {
             let primary_addr = addrs
                 .first()
                 .map(|ip| format!("{}:{}", ip, port))
@@ -726,6 +728,7 @@ impl Node {
             let mut feats: Vec<String> = local.iter().cloned().collect();
             feats.sort();
             let mut all_caps = feats.clone();
+            all_caps.push(format!("controlport={}", self.control_port()));
             all_caps.push(format!("fileport={}", self.file_port()));
             all_caps.push(format!("inputport={}", self.input_port()));
             all_caps.push(tetherly_core::input_units_cap());
@@ -761,6 +764,7 @@ impl Node {
         let rep = self.local_caps_report();
         let frame = match (CapsUpdate {
             caps: rep.caps.clone(),
+            node_name: Some(self.name()),
         })
         .to_frame()
         {
@@ -811,23 +815,13 @@ impl Node {
         &self,
         target_peer: Option<&str>,
     ) -> Result<PeersCapsReport, CoreError> {
-        let trusted = self.trusted();
         let mut reports = Vec::new();
 
         if let Some(query) = target_peer {
             let target_id = self.resolve_peer(query)?;
+            let alias = self.peer_alias(&target_id);
             let live_map = self.shared.live.lock().expect("live");
             if let Some(lp) = live_map.get(&target_id) {
-                let alias = trusted
-                    .iter()
-                    .find(|t| t.device_id == target_id)
-                    .and_then(|t| {
-                        if t.alias.is_empty() {
-                            None
-                        } else {
-                            Some(t.alias.clone())
-                        }
-                    });
                 reports.push(PeerCapsDto {
                     device_id: target_id.to_string(),
                     name: lp.name.clone(),
@@ -840,15 +834,10 @@ impl Node {
                     online: true,
                 });
             } else {
-                let matched_trusted = trusted.iter().find(|t| t.device_id == target_id);
-                let alias = matched_trusted.and_then(|t| {
-                    if t.alias.is_empty() {
-                        None
-                    } else {
-                        Some(t.alias.clone())
-                    }
-                });
-                let name = alias.clone().unwrap_or_else(|| "offline".to_string());
+                let name = alias
+                    .clone()
+                    .or_else(|| self.peer_last_name(&target_id))
+                    .unwrap_or_else(|| "offline".to_string());
                 reports.push(PeerCapsDto {
                     device_id: target_id.to_string(),
                     name,
@@ -864,13 +853,7 @@ impl Node {
         } else {
             let live_map = self.shared.live.lock().expect("live");
             for (id, lp) in live_map.iter() {
-                let alias = trusted.iter().find(|t| t.device_id == *id).and_then(|t| {
-                    if t.alias.is_empty() {
-                        None
-                    } else {
-                        Some(t.alias.clone())
-                    }
-                });
+                let alias = self.peer_alias(id);
                 reports.push(PeerCapsDto {
                     device_id: id.to_string(),
                     name: lp.name.clone(),

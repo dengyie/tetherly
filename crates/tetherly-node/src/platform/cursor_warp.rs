@@ -713,37 +713,40 @@ pub(crate) mod system_cursor {
         wparam: windows_sys::Win32::Foundation::WPARAM,
         lparam: windows_sys::Win32::Foundation::LPARAM,
     ) -> windows_sys::Win32::Foundation::LRESULT {
-        const WM_DISPLAYCHANGE: u32 = 0x007E;
-        const WM_DPICHANGED: u32 = 0x02E0;
-        use std::sync::atomic::Ordering;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            DefWindowProcW, SetCursor, HTCLIENT, MA_NOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-            WM_NCHITTEST, WM_SETCURSOR,
-        };
-        match msg {
-            WM_NCHITTEST => HTCLIENT as isize,
-            WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
-            WM_ERASEBKGND => 1,
-            WM_SETCURSOR => {
-                let h = BLANK_HCURSOR.load(Ordering::SeqCst);
-                if h != 0 {
-                    SetCursor(h as *mut _);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            const WM_DISPLAYCHANGE: u32 = 0x007E;
+            const WM_DPICHANGED: u32 = 0x02E0;
+            use std::sync::atomic::Ordering;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                DefWindowProcW, SetCursor, HTCLIENT, MA_NOACTIVATE, WM_ERASEBKGND,
+                WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETCURSOR,
+            };
+            match msg {
+                WM_NCHITTEST => HTCLIENT as isize,
+                WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+                WM_ERASEBKGND => 1,
+                WM_SETCURSOR => {
+                    let h = BLANK_HCURSOR.load(Ordering::SeqCst);
+                    if h != 0 {
+                        SetCursor(h as *mut _);
+                    }
+                    1
                 }
-                1
-            }
-            WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                super::refresh_win_hook_screen_size();
-                if WANT_HIDDEN.load(Ordering::SeqCst) {
+                WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                    super::refresh_win_hook_screen_size();
+                    if WANT_HIDDEN.load(Ordering::SeqCst) {
+                        sync_shield_window_on_hook_thread(hwnd);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_SHIELD_SYNC => {
                     sync_shield_window_on_hook_thread(hwnd);
+                    0
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            WM_SHIELD_SYNC => {
-                sync_shield_window_on_hook_thread(hwnd);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        }))
+        .unwrap_or(0)
     }
 
     #[cfg(windows)]
@@ -813,9 +816,14 @@ pub(crate) mod system_cursor {
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateCursor, CreateWindowExW, DestroyCursor, RegisterClassW,
-            SetLayeredWindowAttributes, LWA_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            SetLayeredWindowAttributes, UnregisterClassW, LWA_ALPHA, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         };
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
+        }
 
         let (and_plane, xor_plane) = blank_cursor_planes();
         let blank = CreateCursor(
@@ -831,6 +839,7 @@ pub(crate) mod system_cursor {
             tracing::warn!("system_cursor: CreateCursor failed; shield disabled");
             return 0;
         }
+        let h_inst = GetModuleHandleW(std::ptr::null());
         let class_name: Vec<u16> = "TetherlyCursorShield\0".encode_utf16().collect();
         let title: [u16; 1] = [0];
         let wc = WNDCLASSW {
@@ -838,9 +847,9 @@ pub(crate) mod system_cursor {
             lpfnWndProc: Some(shield_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
-            hInstance: std::ptr::null_mut(),
+            hInstance: h_inst,
             hIcon: std::ptr::null_mut(),
-            hCursor: blank,
+            hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
@@ -857,11 +866,12 @@ pub(crate) mod system_cursor {
             1,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            h_inst,
             std::ptr::null(),
         );
         if hwnd.is_null() {
             tracing::warn!("system_cursor: CreateWindowExW shield failed");
+            let _ = UnregisterClassW(class_name.as_ptr(), h_inst);
             let _ = DestroyCursor(blank);
             return 0;
         }
@@ -877,13 +887,22 @@ pub(crate) mod system_cursor {
     #[cfg(windows)]
     pub(in crate::platform) unsafe fn destroy_shield_window() {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyCursor, DestroyWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DestroyCursor, DestroyWindow, UnregisterClassW,
+        };
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
+        }
 
         SHIELD_THREAD_ID.store(0, Ordering::SeqCst);
         let hwnd = SHIELD_HWND.swap(0, Ordering::SeqCst);
         if hwnd != 0 {
             let _ = DestroyWindow(hwnd as *mut _);
         }
+        let class_name: Vec<u16> = "TetherlyCursorShield\0".encode_utf16().collect();
+        let _ = UnregisterClassW(class_name.as_ptr(), GetModuleHandleW(std::ptr::null()));
         let blank = BLANK_HCURSOR.swap(0, Ordering::SeqCst);
         if blank != 0 {
             let _ = DestroyCursor(blank as *mut _);
@@ -1038,7 +1057,9 @@ pub fn init_process_dpi_awareness() {
             ) -> i32;
         }
         unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
-            system_cursor::restore_async();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                system_cursor::restore_async();
+            }));
             0
         }
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);

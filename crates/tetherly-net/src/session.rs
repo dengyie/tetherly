@@ -643,9 +643,10 @@ async fn pair_then_noise(
         return Err(NetError::PairingFailed);
     }
 
-    // Noise must succeed before trust is durable. Alias comes from PairBind
-    // (signed identity) rather than the unauthenticated Hello name.
-    let alias = peer_bind.device_id.as_str().to_string();
+    // Noise must succeed before trust is durable. Leave alias empty on new pairing
+    // so UI surfaces fall back to the peer's live/discovered hostname rather than
+    // storing the raw device_id as a fake alias.
+    let alias = String::new();
     let session = finish_noise(
         reader,
         writer,

@@ -32,48 +32,56 @@ impl Node {
             let node = self.clone_handle();
             tokio::spawn(async move {
                 for l in bind_overlay(&overlay_addrs).await {
-                    if let Ok(a) = l.local_addr() {
+                    let addr = l.local_addr().ok();
+                    if let Some(a) = addr {
                         node.record_bound_listener(a);
                     }
-                    node_accept_loop(
+                    let handle = node_accept_loop(
                         node.clone_handle(),
                         l,
                         "overlay control",
                         |n, s, a| async move { n.accept_one(s, a).await },
                     );
+                    node.record_listener_handle(addr, handle);
                 }
                 for l in bind_overlay(&overlay_file).await {
-                    if let Ok(a) = l.local_addr() {
+                    let addr = l.local_addr().ok();
+                    if let Some(a) = addr {
                         node.record_bound_listener(a);
                     }
-                    node_file_accept_loop(
+                    let handle = node_file_accept_loop(
                         node.clone_handle(),
                         l,
                         "overlay file",
                         |n, s, a| async move { n.accept_file(s, a).await },
                     );
+                    node.record_listener_handle(addr, handle);
                 }
                 for l in bind_overlay(&overlay_input).await {
-                    if let Ok(a) = l.local_addr() {
+                    let addr = l.local_addr().ok();
+                    if let Some(a) = addr {
                         node.record_bound_listener(a);
                     }
-                    node_accept_loop(
+                    let handle = node_accept_loop(
                         node.clone_handle(),
                         l,
                         "overlay input",
                         |n, s, a| async move { n.accept_input(s, a).await },
                     );
+                    node.record_listener_handle(addr, handle);
                 }
                 for l in bind_overlay(&overlay_screen).await {
-                    if let Ok(a) = l.local_addr() {
+                    let addr = l.local_addr().ok();
+                    if let Some(a) = addr {
                         node.record_bound_listener(a);
                     }
-                    node_accept_loop(
+                    let handle = node_accept_loop(
                         node.clone_handle(),
                         l,
                         "overlay screen",
                         |n, s, a| async move { n.accept_screen(s, a).await },
                     );
+                    node.record_listener_handle(addr, handle);
                 }
             });
         }

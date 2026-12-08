@@ -380,13 +380,31 @@ peer: string,
 /**
  * Peer's edge that faces us; defaults to the geometric opposite.
  */
-peer_edge?: string | null, offset?: number | null, };
+peer_edge?: string | null, offset?: number | null, replace_other_edges: boolean, };
 
 export type TopologyLinkReport = {
 /**
  * Local edge affected.
  */
-edge: string, peer_id: string, peer_edge: string, offset: number, };
+edge: string, peer_id: string, peer_edge: string, offset: number, conflict?: string, };
+
+export type TopologyLayoutEdgeInput = {
+/**
+ * Local edge: `left | right | top | bottom`.
+ */
+edge: string,
+/**
+ * Peer target (id, name, or alias).
+ */
+peer: string,
+/**
+ * Peer's edge that faces us; defaults to the geometric opposite.
+ */
+peer_edge?: string | null, offset?: number | null, };
+
+export type TopologyLayoutPutRequest = { edges: Array<TopologyLayoutEdgeInput>, };
+
+export type TopologyLayoutPutReport = { ok: boolean, neighbors_count: number, conflicts: Array<string>, message: string, };
 
 export type TopologyUnlinkRequest = { edge: string, };
 

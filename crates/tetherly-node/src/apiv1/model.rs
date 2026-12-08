@@ -310,13 +310,23 @@ fn build(
 }
 
 pub fn devices(node: &Node) -> Vec<Device> {
-    merge(
+    let mut out = merge(
         node.live_peers(),
         node.trusted(),
         node.discovered_peers().peers,
         node.blocked_peers_report().peers,
         |id| profile_of(node, id),
-    )
+    );
+    for d in &mut out {
+        if d.name == d.id {
+            if let Ok(did) = tetherly_core::DeviceId::parse(&d.id) {
+                if let Some(last_name) = node.peer_last_name(&did) {
+                    d.name = last_name;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn device(node: &Node, id: &str) -> Option<Device> {
@@ -502,20 +512,78 @@ pub fn doctor(node: &Node) -> DoctorReport {
     // 2. Network & Listeners
     let net = node.network_report_dto();
     let listen_ifaces = net.interfaces.iter().filter(|i| i.listen).count();
+    let bound_addrs = node.bound_listen_addrs();
+    let listen_ports = [
+        node.control_port(),
+        node.file_port(),
+        node.input_port(),
+        node.screen_port(),
+    ];
+    let mut expected_ips: Vec<std::net::IpAddr> = Vec::new();
+    if node.is_loopback_only() {
+        expected_ips.push(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    } else {
+        for iface in &net.interfaces {
+            if iface.listen {
+                if let Ok(ip) = iface.ip.parse::<std::net::IpAddr>() {
+                    if !ip.is_loopback() && !expected_ips.contains(&ip) {
+                        expected_ips.push(ip);
+                    }
+                }
+            }
+        }
+        for raw in &net.overlay.local_ips {
+            if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+                if !expected_ips.contains(&ip) {
+                    expected_ips.push(ip);
+                }
+            }
+        }
+    }
+    let mut missing_binds: Vec<String> = Vec::new();
+    if !bound_addrs.is_empty() {
+        for ip in &expected_ips {
+            for port in listen_ports {
+                if port == 0 {
+                    continue;
+                }
+                let exact = std::net::SocketAddr::new(*ip, port);
+                let bound = bound_addrs.contains(&exact)
+                    || bound_addrs
+                        .iter()
+                        .any(|b| b.port() == port && b.ip().is_unspecified());
+                if !bound {
+                    missing_binds.push(exact.to_string());
+                }
+            }
+        }
+    }
+    let listeners_ok = (node.is_loopback_only() || listen_ifaces > 0) && missing_binds.is_empty();
     push(
         "listeners",
         "network",
-        if listen_ifaces > 0 { "pass" } else { "warn" },
+        if listeners_ok { "pass" } else { "warn" },
         "局域网 / 组网监听端口",
-        format!(
-            "已扫描 {} 个网卡，其中 {} 个活跃监听（控制/文件/输入/屏幕/UI）",
-            net.interfaces.len(),
-            listen_ifaces
-        ),
-        if listen_ifaces > 0 {
+        if missing_binds.is_empty() {
+            format!(
+                "已扫描 {} 个网卡（{} 个活跃），已绑定 {} 个监听端点（控制/文件/输入/屏幕）",
+                net.interfaces.len(),
+                listen_ifaces,
+                bound_addrs.len(),
+            )
+        } else {
+            let preview: Vec<&str> = missing_binds.iter().take(4).map(String::as_str).collect();
+            format!(
+                "已绑定 {} 个端点，缺失 {} 个预期监听端口: {}",
+                bound_addrs.len(),
+                missing_binds.len(),
+                preview.join(", "),
+            )
+        },
+        if listeners_ok {
             None
         } else {
-            Some("点击“刷新网络”检查网卡、防火墙放行 45717–45720 及 UDP 5353".into())
+            Some("点击“刷新网络”检查网卡、端口占用，并放行 45717–45720 及 UDP 5353".into())
         },
     );
 
@@ -611,6 +679,213 @@ pub fn doctor(node: &Node) -> DoctorReport {
             Some("可在“传输”页或运行 `tetherly storage clean` 清理断点残片".into())
         } else {
             None
+        },
+    );
+
+    // 5. Topology Integrity
+    let my_id = node.health_report().device_id;
+    let top_layout = node.topology_layout();
+    let peer_tops = node.topology_peers();
+    let input_pol = node.input_policy();
+    let mut top_issues: Vec<String> = Vec::new();
+    for (edge, neigh) in &top_layout.neighbors {
+        if let Some(dev) = devs.iter().find(|d| d.id == neigh.peer_id) {
+            if dev.blocked {
+                top_issues.push(format!("{edge} 指向已屏蔽设备 {}", dev.name));
+            } else if !dev.online {
+                top_issues.push(format!("{edge} 指向离线设备 {}", dev.name));
+            }
+        }
+        if let Some(pt) = peer_tops.peers.iter().find(|p| p.peer_id == neigh.peer_id) {
+            match pt.neighbors.get(&neigh.peer_edge) {
+                Some(back) if back.peer_id == my_id && back.peer_edge == *edge => {}
+                Some(other) => {
+                    top_issues.push(format!(
+                        "{edge} 与对端 {}({}) 不对称（对方指向 {}）",
+                        neigh.peer_id, neigh.peer_edge, other.peer_id
+                    ));
+                }
+                None => {
+                    top_issues.push(format!(
+                        "{edge} 在对端 {} 拓扑缓存中缺少反向边 {}",
+                        neigh.peer_id, neigh.peer_edge
+                    ));
+                }
+            }
+        }
+    }
+    for pt in &peer_tops.peers {
+        for (p_edge, back) in &pt.neighbors {
+            if back.peer_id == my_id {
+                let symmetric = top_layout
+                    .neighbors
+                    .get(&back.peer_edge)
+                    .is_some_and(|n| n.peer_id == pt.peer_id && n.peer_edge == *p_edge);
+                if !symmetric {
+                    top_issues.push(format!(
+                        "对端 {}({}) 仍指向本机 {}，本机未建立对称邻接",
+                        pt.peer_id, p_edge, back.peer_edge
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(legacy_edge) = input_pol.edge.as_deref() {
+        if !top_layout.neighbors.is_empty() {
+            top_issues.push(format!(
+                "传统固定边 input_policy.edge='{legacy_edge}' 正与多邻接拓扑并存"
+            ));
+        }
+    }
+    push(
+        "topology_integrity",
+        "topology",
+        if top_issues.is_empty() {
+            "pass"
+        } else {
+            "warn"
+        },
+        "空间拓扑对称性与邻接健康",
+        if top_issues.is_empty() {
+            format!(
+                "邻接边 {} 条与 {} 份对端拓扑状态一致",
+                top_layout.neighbors.len(),
+                peer_tops.peers.len()
+            )
+        } else {
+            top_issues.join("；")
+        },
+        if top_issues.is_empty() {
+            None
+        } else {
+            Some("使用拓扑同步/覆盖保存修复不对称边，或清除过时的 input_policy.edge".into())
+        },
+    );
+
+    // 6. Roaming Readiness
+    let mut roam_issues: Vec<String> = Vec::new();
+    #[cfg(any(windows, target_os = "macos"))]
+    if !top_layout.neighbors.is_empty() && input_pol.enabled && !node.is_input_capture_active() {
+        roam_issues.push("已配置邻接拓扑但本地键鼠捕获钩子未激活".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(holder) = crate::platform::secure_input_holder() {
+        roam_issues.push(format!(
+            "macOS 安全输入当前被 {} (pid={}) 占用",
+            holder.name, holder.pid
+        ));
+    }
+    let rx_dropped = node.input_rx_dropped_count();
+    if rx_dropped > 0 {
+        roam_issues.push(format!("输入序列号乱序/重放丢弃累计 {rx_dropped} 帧"));
+    }
+    if let Some(tun) = node.active_input_tunnel_session() {
+        let peer_online = devs.iter().any(|d| d.id == tun.peer_id && d.online);
+        if !peer_online {
+            roam_issues.push(format!(
+                "存在残留输入隧道 {} 指向已离线设备 {}",
+                tun.session_id, tun.peer_id
+            ));
+        }
+    }
+    push(
+        "roaming_readiness",
+        "input",
+        if roam_issues.is_empty() {
+            "pass"
+        } else {
+            "warn"
+        },
+        "跨屏键鼠漫游就绪度",
+        if roam_issues.is_empty() {
+            format!(
+                "输入钩子与隧道状态正常（累计丢帧 {rx_dropped}，捕获={}）",
+                node.is_input_capture_active()
+            )
+        } else {
+            roam_issues.join("；")
+        },
+        if roam_issues.is_empty() {
+            None
+        } else {
+            Some("若长期残留隧道或钩子未激活，请释放输入会话、检查权限或重启 daemon".into())
+        },
+    );
+
+    // 7. Security & Auth
+    let traffic = node.traffic_report();
+    let active_lockouts = node.active_lockouts_count();
+    let sec_warn = active_lockouts > 0 || traffic.handshakes_failed > 0;
+    push(
+        "security_auth",
+        "security",
+        if sec_warn { "warn" } else { "pass" },
+        "认证握手与 PIN 锁定状态",
+        format!(
+            "当前 PIN/握手锁定={} · 累计失败握手={}",
+            active_lockouts, traffic.handshakes_failed
+        ),
+        if sec_warn {
+            Some("排查失败握手来源 IP/设备指纹；确认无异常后可等待锁定过期或重启".into())
+        } else {
+            None
+        },
+    );
+
+    // 8. Crash & Supervision
+    let last_crash = crate::platform::read_last_crash(data_dir);
+    let dump_count = crate::platform::count_recent_crash_dumps(data_dir);
+    let supervised_win = crate::platform::is_supervised_windows();
+    let wer_dumps_ok = crate::platform::is_wer_local_dumps_configured();
+    let log_file = crate::logging::log_path()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| data_dir.join("tetherly.log"));
+    let panic_lines = crate::logging::tail(
+        &log_file,
+        &crate::logging::TailQuery {
+            lines: 50,
+            grep: Some("tetherly::panic".to_string()),
+            min_level: None,
+        },
+    )
+    .unwrap_or_default();
+    let has_crash_signals = last_crash.is_some() || dump_count > 0 || !panic_lines.is_empty();
+    let win_wer_warn = cfg!(windows) && !wer_dumps_ok;
+    let crash_status = if has_crash_signals || win_wer_warn {
+        "warn"
+    } else {
+        "pass"
+    };
+    let crash_summary = {
+        let mut parts = vec![
+            format!("panic 日志记录={} 条", panic_lines.len()),
+            format!("近期崩溃转储={} 个", dump_count),
+        ];
+        if let Some(rec) = &last_crash {
+            parts.push(format!("上次崩溃记录={rec:?}"));
+        } else {
+            parts.push("上次崩溃记录=无".to_string());
+        }
+        if cfg!(windows) {
+            parts.push(format!(
+                "Windows 监督托管={}, WER LocalDumps={}",
+                supervised_win, wer_dumps_ok
+            ));
+        }
+        parts.join(" · ")
+    };
+    push(
+        "crash_and_supervision",
+        "runtime",
+        crash_status,
+        "崩溃记录与守护监管状态",
+        crash_summary,
+        if crash_status == "pass" {
+            None
+        } else if win_wer_warn && !has_crash_signals {
+            Some("运行服务安装/修复配置 Windows WER LocalDumps 以保留崩溃现场".into())
+        } else {
+            Some("查看 tetherly.log 中的 tetherly::panic 记录与数据目录 crash dump".into())
         },
     );
 

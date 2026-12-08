@@ -5,7 +5,16 @@
   // 1-hop, and multi-hop screens in proportional 2D coordinates, while preserving exact
   // edge-group semantics (`role="group" aria-label="{左|右|上|下}侧"`).
   import { untrack } from "svelte";
-  import type { CrossingConfig, InputPolicyDto, Layout, PeerTopologyDto, System, Topology, TopologyPolicy } from "../lib/api/gen/api";
+  import type {
+    CrossingConfig,
+    InputPolicyDto,
+    Layout,
+    PeerTopologyDto,
+    System,
+    Topology,
+    TopologyLayoutEdgeInput,
+    TopologyPolicy,
+  } from "../lib/api/gen/api";
   import { deviceDisplayName, type DevicesState } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, peerName as activePeerName } from "../lib/stores/input";
@@ -18,8 +27,9 @@
     type ScaleMode,
     type SnapCandidate,
     type SpatialNode,
+    type StageRect,
   } from "../lib/topology/spatial";
-  import { withToast } from "../lib/ui/toast";
+  import { pushToast, withToast } from "../lib/ui/toast";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import EmptyState from "../lib/ui/EmptyState.svelte";
@@ -216,8 +226,25 @@
   // Fit 2D spatial stage cleanly inside a responsive full-width canvas.
   const STAGE_H = 300;
   let stageEl = $state<HTMLDivElement | null>(null);
+  let dockChipEls = new Map<string, HTMLElement>();
   let stageWidth = $state(0);
   const stageW = $derived(Math.max(560, stageWidth || 760));
+
+  function registerDockChip(node: HTMLElement, id: string) {
+    dockChipEls.set(id, node);
+    return {
+      update(nextId: string) {
+        if (nextId !== id) {
+          dockChipEls.delete(id);
+          id = nextId;
+          dockChipEls.set(id, node);
+        }
+      },
+      destroy() {
+        dockChipEls.delete(id);
+      },
+    };
+  }
 
   $effect(() => {
     const el = stageEl;
@@ -239,18 +266,45 @@
     const bh = Math.max(1, spatial.bounds.height);
     return Math.min((stageW - 28) / bw, (STAGE_H - 28) / bh) * (zoomPct / 100);
   });
+  const stageSurfaceW = $derived(Math.max(stageW, Math.round(spatial.bounds.width * stageScale + 48)));
+  const stageSurfaceH = $derived(Math.max(STAGE_H, Math.round(spatial.bounds.height * stageScale + 48)));
 
-  function stageRect(n: SpatialNode) {
+  const placedNodes = $derived(spatial.nodes.filter((n) => !n.unplaced));
+  const unplacedNodes = $derived(spatial.nodes.filter((n) => n.unplaced));
+
+  function stageRect(n: SpatialNode): StageRect {
     const s = stageScale;
     const contentW = spatial.bounds.width * s;
     const contentH = spatial.bounds.height * s;
-    const ox = Math.round((stageW - contentW) / 2);
-    const oy = Math.round((STAGE_H - contentH) / 2);
+    const ox = Math.round((stageSurfaceW - contentW) / 2);
+    const oy = Math.round((stageSurfaceH - contentH) / 2);
     return {
       left: Math.round(ox + (n.x - spatial.bounds.minX) * s),
       top: Math.round(oy + (n.y - spatial.bounds.minY) * s),
       width: Math.max(54, Math.round(n.width * s)),
       height: Math.max(36, Math.round(n.height * s)),
+    };
+  }
+
+  function dockRectForNode(n: SpatialNode, idx: number): StageRect {
+    const stageBounds = stageEl?.getBoundingClientRect();
+    const chipEl = dockChipEls.get(n.id);
+    if (stageEl && stageBounds && stageBounds.width > 0 && chipEl) {
+      const cr = chipEl.getBoundingClientRect();
+      if (cr.width > 0 && cr.height > 0) {
+        return {
+          left: Math.round(cr.left - stageBounds.left + stageEl.scrollLeft),
+          top: Math.round(cr.top - stageBounds.top + stageEl.scrollTop),
+          width: Math.round(cr.width),
+          height: Math.round(cr.height),
+        };
+      }
+    }
+    return {
+      left: 16 + idx * 156,
+      top: stageSurfaceH + 24,
+      width: 144,
+      height: 44,
     };
   }
 
@@ -265,8 +319,9 @@
   } | null>(null);
 
   const stageRectMap = $derived.by(() => {
-    const m = new Map<string, ReturnType<typeof stageRect>>();
-    for (const n of spatial.nodes) m.set(n.id, stageRect(n));
+    const m = new Map<string, StageRect>();
+    for (const n of placedNodes) m.set(n.id, stageRect(n));
+    unplacedNodes.forEach((n, idx) => m.set(n.id, dockRectForNode(n, idx)));
     return m;
   });
 
@@ -294,8 +349,8 @@
   }
 
   function startCanvasDrag(e: PointerEvent, n: SpatialNode) {
-    if (busy) return;
-    if (n.isLocal && !spatial.nodes.some((x) => !x.isLocal)) return;
+    if (e.button !== 0 || busy) return;
+    if (n.isLocal && !spatial.nodes.some((x) => !x.isLocal && x.trusted !== false)) return;
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
     pendingClientPt = { x: e.clientX, y: e.clientY };
     hasPendingPt = false;
@@ -364,7 +419,7 @@
     draggingNode = null;
   }
 
-  function edgeAnchor(r: ReturnType<typeof stageRect>, edge: EdgeName) {
+  function edgeAnchor(r: StageRect, edge: EdgeName) {
     if (edge === "left") return { x: r.left, y: r.top + r.height / 2 };
     if (edge === "right") return { x: r.left + r.width, y: r.top + r.height / 2 };
     if (edge === "top") return { x: r.left + r.width / 2, y: r.top };
@@ -374,7 +429,10 @@
   function peerName(id: string | null): string {
     if (!id) return "";
     const dev = devices.byId.get(id);
-    return dev ? deviceDisplayName(dev) : id;
+    if (dev) return deviceDisplayName(dev);
+    const pt = peerTopos.find((p) => p.peer_id === id);
+    const alias = pt?.peer_alias?.trim();
+    return alias && alias !== id ? alias : id;
   }
   const linkedEdges = $derived(EDGES.filter((e) => peerOf.get(e)));
   const box = $derived.by(() => {
@@ -394,6 +452,23 @@
   let dragOver: EdgeName | null = $state(null);
   let offsetDraft = $state(0);
   let peerEdgeDraft = $state<EdgeName>("left");
+  let undoSnapshot = $state<TopologyLayoutEdgeInput[] | null>(null);
+
+  function captureEdgeSnapshot(): TopologyLayoutEdgeInput[] {
+    const edges: TopologyLayoutEdgeInput[] = [];
+    for (const e of EDGES) {
+      const meta = neighborMeta.get(e);
+      const p = meta?.peer_id ?? peerOf.get(e);
+      if (!p) continue;
+      edges.push({
+        edge: e,
+        peer: p,
+        peer_edge: meta?.peer_edge ?? oppositeEdge(e),
+        offset: meta?.offset ?? 0,
+      });
+    }
+    return edges;
+  }
 
   $effect(() => {
     if (!picking || typeof document === "undefined") return;
@@ -442,37 +517,85 @@
     if (system !== undefined) await refreshSpatial();
     return r;
   }
-  function link(edge: EdgeName, peer: string, peer_edge?: EdgeName, offset?: number) {
+  async function link(edge: EdgeName, peer: string, peer_edge?: EdgeName, offset?: number) {
     picking = null;
     selectedEdge = edge;
+    const prev = captureEdgeSnapshot();
     const req: { edge: EdgeName; peer: string; peer_edge?: EdgeName; offset?: number } = { edge, peer };
     if (peer_edge !== undefined) req.peer_edge = peer_edge;
     if (offset !== undefined) req.offset = offset;
-    void run(() => api.linkEdge(req), `已将 ${edgeLabel[edge]}侧连接到 ${peerName(peer)}`);
+    const ok = await run(async () => {
+      const rep = await api.linkEdge(req);
+      if (rep?.conflict) {
+        pushToast(`拓扑冲突提示：${rep.conflict}`, "warning", 6000);
+      }
+      return rep;
+    }, `已将 ${edgeLabel[edge]}侧连接到 ${peerName(peer)}`);
+    if (ok) undoSnapshot = prev;
   }
-  function unlink(edge: EdgeName) {
-    void run(() => api.unlinkEdge({ edge }), `已断开 ${edgeLabel[edge]}侧`);
+  async function unlink(edge: EdgeName) {
+    const prev = captureEdgeSnapshot();
+    const ok = await run(() => api.unlinkEdge({ edge }), `已断开 ${edgeLabel[edge]}侧`);
+    if (ok) undoSnapshot = prev;
   }
-  async function moveLocal(snap: SnapCandidate, unlinkOtherEdges: boolean) {
+  async function moveLocal(snap: SnapCandidate, replaceOtherEdges: boolean) {
     picking = null;
     selectedEdge = snap.localEdge;
-    await run(async () => {
-      if (unlinkOtherEdges) {
-        const toUnlink = EDGES.filter((e) => {
-          const p = peerOf.get(e);
-          return p !== null && p !== snap.targetPeerId;
-        });
-        for (const e of toUnlink) {
-          await api.unlinkEdge({ edge: e });
-        }
-      }
-      return api.linkEdge({
+    const prev = captureEdgeSnapshot();
+    const ok = await run(async () => {
+      const rep = await api.linkEdge({
         edge: snap.localEdge,
         peer: snap.targetPeerId,
         peer_edge: snap.peerEdge,
         offset: snap.offset,
+        replace_other_edges: replaceOtherEdges,
       });
+      if (rep?.conflict) {
+        pushToast(`拓扑冲突提示：${rep.conflict}`, "warning", 6000);
+      }
+      return rep;
     }, `已将本机置于 ${peerName(snap.targetPeerId)} ${edgeLabel[snap.visualSideOnAnchor]}侧`);
+    if (ok) undoSnapshot = prev;
+  }
+  async function undoLastLayout() {
+    if (!undoSnapshot || busy) return;
+    const targetSnap = undoSnapshot;
+    const ok = await run(async () => {
+      const rep = await api.putTopologyLayout({ edges: targetSnap });
+      if (rep?.conflicts?.length) {
+        pushToast(`拓扑冲突提示：${rep.conflicts.join("；")}`, "warning", 6000);
+      }
+      return rep;
+    }, "已撤销上次拓扑调整");
+    if (ok) undoSnapshot = null;
+  }
+  function linkedEdgeOfNode(n: SpatialNode): EdgeName | null {
+    if (n.isLocal || n.hop !== 1) return null;
+    return EDGES.find((e) => peerOf.get(e) === n.id) ?? null;
+  }
+  function onNodeKeyDown(e: KeyboardEvent, n: SpatialNode) {
+    if (busy) return;
+    const edge = linkedEdgeOfNode(n);
+    if (!edge) return;
+    const meta = neighborMeta.get(edge);
+    if (!meta) return;
+    if (e.key === "Delete" || e.key === "Backspace") {
+      e.preventDefault();
+      void unlink(edge);
+      return;
+    }
+    let delta = 0;
+    if ((edge === "left" || edge === "right") && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      delta = e.key === "ArrowUp" ? -10 : 10;
+    } else if ((edge === "top" || edge === "bottom") && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      delta = e.key === "ArrowLeft" ? -10 : 10;
+    }
+    if (delta !== 0) {
+      e.preventDefault();
+      const nextOffset = meta.offset + delta;
+      offsetDraft = nextOffset;
+      void link(edge, meta.peer_id, meta.peer_edge, nextOffset);
+    }
   }
   const sync = () => run(() => api.syncTopology(), "已向对端同步布局");
   const release = () => run(() => api.releaseInput(), "已收回键鼠");
@@ -509,7 +632,18 @@
   const cfgTyped = $derived(data?.config as CrossingConfig | undefined);
 </script>
 
+<svelte:window
+  onpointermove={moveCanvasDrag}
+  onpointerup={endCanvasDrag}
+  onpointercancel={cancelCanvasDrag}
+/>
+
 <PageHeader subtitle="可视化 2D 跨屏拓扑（支持拖拽磁吸对齐、多跳链路与像素调优）">
+  {#if undoSnapshot}
+    <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void undoLastLayout()} data-testid="undo-layout-btn">
+      <Icon name="rotate" size={12} />撤销上次调整
+    </button>
+  {/if}
   {#if away}
     <button type="button" class="btn btn-sm" disabled={busy} onclick={release}><Icon name="arrow-left" size={12} />收回键鼠</button>
   {/if}
@@ -545,98 +679,189 @@
   <div class="list pad">
     <div
       bind:this={stageEl}
-      class="relative w-full max-w-full min-h-[300px] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--card-2)] select-none touch-none"
+      class="relative w-full max-w-full min-h-[300px] overflow-auto rounded-xl border border-[var(--line)] bg-[var(--card-2)] select-none touch-none"
       style="height: {STAGE_H}px"
       role="region"
       aria-label="2D 空间拓扑画布"
       data-testid="spatial-canvas"
-      onpointermove={moveCanvasDrag}
-      onpointerup={endCanvasDrag}
-      onpointercancel={cancelCanvasDrag}
     >
-      <svg class="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
-        {#each spatial.links as lnk (`${lnk.fromId}:${lnk.fromEdge}->${lnk.toId}:${lnk.toEdge}`)}
-          {@const rf = stageRectMap.get(lnk.fromId)}
-          {@const rt = stageRectMap.get(lnk.toId)}
-          {#if rf && rt}
-            {@const p1 = edgeAnchor(rf, lnk.fromEdge)}
-            {@const p2 = edgeAnchor(rt, lnk.toEdge)}
-            <line
-              x1={p1.x}
-              y1={p1.y}
-              x2={p2.x}
-              y2={p2.y}
-              stroke="var(--accent)"
-              stroke-width="1.5"
-              stroke-dasharray="4 3"
-              stroke-opacity="0.7"
-            />
-          {/if}
-        {/each}
-      </svg>
+      <div
+        class="relative"
+        style="width: {stageSurfaceW}px; height: {stageSurfaceH}px; min-width: 100%; min-height: 100%"
+      >
+        <svg class="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
+          {#each spatial.links as lnk (`${lnk.fromId}:${lnk.fromEdge}->${lnk.toId}:${lnk.toEdge}`)}
+            {@const rf = stageRectMap.get(lnk.fromId)}
+            {@const rt = stageRectMap.get(lnk.toId)}
+            {#if rf && rt}
+              {@const p1 = edgeAnchor(rf, lnk.fromEdge)}
+              {@const p2 = edgeAnchor(rt, lnk.toEdge)}
+              <line
+                x1={p1.x}
+                y1={p1.y}
+                x2={p2.x}
+                y2={p2.y}
+                stroke="var(--accent)"
+                stroke-width="1.5"
+                stroke-dasharray="4 3"
+                stroke-opacity="0.7"
+              />
+            {/if}
+          {/each}
 
-      {#if draggingNode?.snap && Math.hypot(draggingNode.dx, draggingNode.dy) >= 12}
-        {@const pr = draggingNode.snap.previewRect}
-        <div
-          data-testid="snap-preview"
-          class="pointer-events-none absolute z-10 rounded-lg border-2 border-dashed border-[var(--accent)] bg-[var(--accent-soft)]/45 transition-all duration-75"
-          style="left: {pr.left}px; top: {pr.top}px; width: {pr.width}px; height: {pr.height}px"
-          aria-hidden="true"
-        ></div>
-      {/if}
-
-      {#each spatial.nodes as n (n.id)}
-        {@const r = stageRect(n)}
-        {@const isDragging = draggingNode?.id === n.id}
-        {@const dx = isDragging ? draggingNode!.dx : 0}
-        {@const dy = isDragging ? draggingNode!.dy : 0}
-        {@const cursorActive = (n.isLocal && !away) || (!n.isLocal && away && seatPeerId === n.id)}
-        {@const draggable = !n.isLocal || spatial.nodes.some((x) => !x.isLocal)}
-        <div
-          class="absolute flex flex-col justify-between rounded-lg border px-2 py-1.5 shadow-xs transition-colors {draggable ? 'cursor-grab active:cursor-grabbing' : ''} {isDragging
-            ? 'z-20 border-[var(--accent)] bg-[var(--accent-soft)] shadow-md'
-            : cursorActive
-              ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
-              : n.unplaced
-                ? 'border-dashed border-[var(--line)] bg-[var(--card)] opacity-75'
-                : 'border-[var(--line)] bg-[var(--card)]'}"
-          role="region"
-          aria-label="{n.label} 屏幕节点"
-          style="left: {r.left + dx}px; top: {r.top + dy}px; width: {r.width}px; height: {r.height}px"
-          title="{n.label} ({n.width}×{n.height} · {Math.round(n.scaleFactor * 100)}%)"
-          onpointerdown={(e) => startCanvasDrag(e, n)}
-        >
-          <div class="flex items-center justify-between gap-1 text-[10.5px] leading-tight">
-            <span class="inline-flex items-center gap-1 min-w-0 font-semibold truncate">
-              <span class="dot shrink-0" data-state={n.online ? "online" : "offline"}></span>
-              <span class="truncate">{n.label}</span>
-            </span>
-            {#if isDragging && draggingNode?.snap}
-              {#if n.isLocal}
-                <span class="badge badge-accent shrink-0 text-[9px]">置于{peerName(draggingNode.snap.anchorId)}{edgeLabel[draggingNode.snap.visualSideOnAnchor]}侧 ({draggingNode.snap.offset}px)</span>
-              {:else}
-                <span class="badge badge-accent shrink-0 text-[9px]">吸至{edgeLabel[draggingNode.snap.localEdge]}侧 ({draggingNode.snap.offset}px)</span>
+          {#if draggingNode && Math.hypot(draggingNode.dx, draggingNode.dy) >= 12}
+            {@const draggedRect = stageRectMap.get(draggingNode.id)}
+            {@const anchorRect = draggingNode.snap ? stageRectMap.get(draggingNode.snap.anchorId) : undefined}
+            {#if draggedRect && anchorRect}
+              {@const dcx = draggedRect.left + draggedRect.width / 2 + draggingNode.dx}
+              {@const dcy = draggedRect.top + draggedRect.height / 2 + draggingNode.dy}
+              {@const acx = anchorRect.left + anchorRect.width / 2}
+              {@const acy = anchorRect.top + anchorRect.height / 2}
+              <line
+                data-testid="drag-connector"
+                x1={acx}
+                y1={acy}
+                x2={dcx}
+                y2={dcy}
+                stroke="var(--accent)"
+                stroke-width="1.5"
+                stroke-dasharray="5 4"
+                stroke-opacity="0.85"
+              />
+              {#if draggingNode.snap && draggingNode.snap.offset === 0}
+                {@const pr = draggingNode.snap.previewRect}
+                {@const horiz = draggingNode.snap.localEdge === "left" || draggingNode.snap.localEdge === "right"}
+                <line
+                  data-testid="snap-align-guide"
+                  x1={horiz ? Math.min(anchorRect.left, pr.left) - 16 : pr.left + pr.width / 2}
+                  y1={horiz ? pr.top + pr.height / 2 : Math.min(anchorRect.top, pr.top) - 16}
+                  x2={horiz ? Math.max(anchorRect.left + anchorRect.width, pr.left + pr.width) + 16 : pr.left + pr.width / 2}
+                  y2={horiz ? pr.top + pr.height / 2 : Math.max(anchorRect.top + anchorRect.height, pr.top + pr.height) + 16}
+                  stroke="var(--accent)"
+                  stroke-width="1.5"
+                  stroke-dasharray="3 3"
+                />
               {/if}
-            {:else if n.isLocal}
-              <span class="badge shrink-0 text-[9px]">本机</span>
-            {:else if n.hop > 1}
-              <span class="badge badge-accent shrink-0 text-[9px]">{n.hop}跳</span>
             {/if}
-          </div>
-          <div class="flex items-center justify-between gap-1 text-[9.5px] text-[var(--muted)] mono">
-            <span class="truncate">{n.width}×{n.height} · {Math.round(n.scaleFactor * 100)}%</span>
-            {#if cursorActive}
-              <span class="inline-flex items-center gap-0.5 text-[var(--accent)] font-sans font-medium shrink-0">
-                <Icon name="cursor" size={10} />焦点
-              </span>
-            {:else if n.hasDraghop}
-              <span class="badge shrink-0 text-[8.5px]" title="支持跨三端文件拖拽中继">draghop</span>
+          {/if}
+        </svg>
+
+        {#if draggingNode?.snap && Math.hypot(draggingNode.dx, draggingNode.dy) >= 12}
+          {@const pr = draggingNode.snap.previewRect}
+          <div
+            data-testid="snap-preview"
+            class="pointer-events-none absolute z-10 rounded-lg border-2 border-dashed border-[var(--accent)] bg-[var(--accent-soft)]/45 transition-all duration-75"
+            style="left: {pr.left}px; top: {pr.top}px; width: {pr.width}px; height: {pr.height}px"
+            aria-hidden="true"
+          ></div>
+        {/if}
+
+        {#each placedNodes as n (n.id)}
+          {@const r = stageRect(n)}
+          {@const isDragging = draggingNode?.id === n.id}
+          {@const dx = isDragging ? draggingNode!.dx : 0}
+          {@const dy = isDragging ? draggingNode!.dy : 0}
+          {@const cursorActive = (n.isLocal && !away) || (!n.isLocal && away && seatPeerId === n.id)}
+          {@const draggable = !n.isLocal || spatial.nodes.some((x) => !x.isLocal && x.trusted !== false)}
+          {@const nodeEdge = linkedEdgeOfNode(n)}
+          <div
+            class="group absolute rounded-lg border shadow-xs transition-colors {draggable ? 'cursor-grab active:cursor-grabbing' : ''} {isDragging
+              ? 'z-20 border-[var(--accent)] bg-[var(--accent-soft)] shadow-md'
+              : cursorActive || (nodeEdge && selectedEdge === nodeEdge)
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
+                : 'border-[var(--line)] bg-[var(--card)]'}"
+            role="region"
+            aria-label="{n.label} 屏幕节点"
+            style="left: {r.left + dx}px; top: {r.top + dy}px; width: {r.width}px; height: {r.height}px"
+            title="{n.label} ({n.width}×{n.height} · {Math.round(n.scaleFactor * 100)}%)"
+            onpointerdown={(e) => startCanvasDrag(e, n)}
+          >
+            {#if nodeEdge}
+              <button
+                type="button"
+                class="icon absolute -right-2 -top-2 z-10 !h-5 !w-5 bg-[var(--card)] shadow-[var(--seg-edge)] opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
+                aria-label="断开画布节点 {n.label}"
+                disabled={busy}
+                onpointerdown={(e) => e.stopPropagation()}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  void unlink(nodeEdge);
+                }}
+              >
+                <Icon name="x" size={11} />
+              </button>
             {/if}
+            <div
+              role="button"
+              tabindex="0"
+              aria-label="选择或微调 {n.label}"
+              class="flex h-full w-full flex-col justify-between rounded-lg px-2 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              onclick={() => {
+                if (nodeEdge) selectedEdge = nodeEdge;
+              }}
+              onkeydown={(e) => onNodeKeyDown(e, n)}
+            >
+              <div class="flex items-center justify-between gap-1 text-[10.5px] leading-tight">
+                <span class="inline-flex items-center gap-1 min-w-0 font-semibold truncate">
+                  <span class="dot shrink-0" data-state={n.online ? "online" : "offline"}></span>
+                  <span class="truncate">{n.label}</span>
+                </span>
+                {#if isDragging && draggingNode?.snap}
+                  {#if n.isLocal}
+                    <span class="badge badge-accent shrink-0 text-[9px]">置于{peerName(draggingNode.snap.anchorId)}{edgeLabel[draggingNode.snap.visualSideOnAnchor]}侧 ({draggingNode.snap.offset}px)</span>
+                  {:else}
+                    <span class="badge badge-accent shrink-0 text-[9px]">吸至{edgeLabel[draggingNode.snap.localEdge]}侧 ({draggingNode.snap.offset}px)</span>
+                  {/if}
+                {:else if n.isLocal}
+                  <span class="badge shrink-0 text-[9px]">本机</span>
+                {:else if n.hop > 1}
+                  <span class="badge badge-accent shrink-0 text-[9px]">{n.hop}跳</span>
+                {/if}
+              </div>
+              <div class="flex items-center justify-between gap-1 text-[9.5px] text-[var(--muted)] mono">
+                <span class="truncate">{n.width}×{n.height} · {Math.round(n.scaleFactor * 100)}%</span>
+                {#if cursorActive}
+                  <span class="inline-flex items-center gap-0.5 text-[var(--accent)] font-sans font-medium shrink-0">
+                    <Icon name="cursor" size={10} />焦点
+                  </span>
+                {:else if n.hasDraghop}
+                  <span class="badge shrink-0 text-[8.5px]" title="支持跨三端文件拖拽中继">draghop</span>
+                {/if}
+              </div>
+            </div>
           </div>
-        </div>
-      {/each}
+        {/each}
+      </div>
     </div>
-    <p class="dim m-0 mt-2 text-[11px]">支持直接在画布上拖动本机或任意对端屏幕进行边缘磁吸连接与偏移对齐；切换「逻辑尺寸 / 物理像素」可核对高分屏映射比例。</p>
+
+    {#if unplacedNodes.length > 0}
+      <div class="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-dashed border-[var(--line)] bg-[var(--card-2)] px-2.5 py-2" data-testid="unplaced-dock">
+        <span class="text-[11px] font-medium text-[var(--muted)] shrink-0">未接入设备</span>
+        {#each unplacedNodes as n (n.id)}
+          {@const isDragging = draggingNode?.id === n.id}
+          {@const dx = isDragging ? draggingNode!.dx : 0}
+          {@const dy = isDragging ? draggingNode!.dy : 0}
+          <div
+            use:registerDockChip={n.id}
+            role="region"
+            aria-label="{n.label} 屏幕节点"
+            data-unplaced-node={n.id}
+            class="relative inline-flex items-center gap-2 rounded-lg border border-dashed border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-[11px] cursor-grab active:cursor-grabbing select-none touch-none {isDragging ? 'z-30 border-[var(--accent)] bg-[var(--accent-soft)] shadow-md' : 'hover:border-[var(--accent)]/60'}"
+            style={isDragging ? `transform: translate(${dx}px, ${dy}px);` : undefined}
+            onpointerdown={(e) => startCanvasDrag(e, n)}
+          >
+            <span class="dot shrink-0" data-state={n.online ? "online" : "offline"}></span>
+            <span class="font-semibold">{n.label}</span>
+            <span class="dim mono text-[10px]">{n.width}×{n.height}</span>
+            {#if isDragging && draggingNode?.snap}
+              <span class="badge badge-accent text-[9px]">吸至{edgeLabel[draggingNode.snap.localEdge]}侧</span>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    <p class="dim m-0 mt-2 text-[11px]">支持直接在画布上拖动本机或任意对端屏幕进行边缘磁吸连接与偏移对齐（方向键微调 10px，Delete 断开）；切换「逻辑尺寸 / 物理像素」可核对高分屏映射比例。</p>
   </div>
 
   <div class="grid gap-x-4 lg:grid-cols-[1fr_280px]">
@@ -692,7 +917,7 @@
           {@render slot("left")}
           <div class="relative flex items-center justify-center rounded-[10px] border border-[var(--line)] bg-[var(--pill)]" style="width: {box.w}px; height: {box.h}px" data-testid="layout-display">
             <div class="text-center">
-              <div class="text-[12px] font-semibold">本机</div>
+              <div class="text-[12px] font-semibold truncate max-w-[140px]">{system?.system?.name || "本机"}</div>
               <div class="dim mono text-[11px]">{data.display.width} × {data.display.height}</div>
               <div class="dim text-[10.5px]">缩放 {Math.round(data.display.scale_factor * 100)}%</div>
               {#if data.display_auto === true}

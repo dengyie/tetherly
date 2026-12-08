@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount, untrack } from "svelte";
   import type { SseEventRecord } from "../App.svelte";
   import type { Api, SysTelemetry } from "../lib/api/client";
   import type {
@@ -6,14 +7,27 @@
     Diagnostics,
     DoctorReport,
     InputTrace,
+    LogLevel,
     LogTail,
     ScreenStatus,
     TrafficTelemetry,
   } from "../lib/api/gen/api";
   import type { DevicesState } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
+  import type { LinkState } from "../lib/transport/transport";
+  import {
+    isTauri,
+    readLocalLogs,
+    reconnectDaemon,
+    restartDaemonService,
+    type LinkDetail,
+    type LocalLogsPayload,
+  } from "../lib/shell/bridge";
+  import { formatOfflineReason } from "../lib/stores/link";
   import { bytes, uptime, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
+  import AgentErrorRecovery from "../lib/ui/AgentErrorRecovery.svelte";
+  import AlertBanner from "../lib/ui/AlertBanner.svelte";
   import CodeBlock from "../lib/ui/CodeBlock.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import LiveTailLogConsole, { type LogEntry } from "../lib/ui/LiveTailLogConsole.svelte";
@@ -26,27 +40,38 @@
     sseEvents = [],
     devices,
     input,
+    linkState = "live" as LinkState,
+    linkDetail = null as LinkDetail | null,
   }: {
     api: Api;
     sseEvents?: SseEventRecord[];
     devices?: DevicesState;
     input?: InputState;
+    linkState?: LinkState;
+    linkDetail?: LinkDetail | null;
   } = $props();
 
   let tab = $state("logs");
   let diag = $state<Diagnostics | null>(null);
   let logs = $state<LogTail | null>(null);
   let doctor = $state<DoctorReport | null>(null);
+  let doctorError = $state<string | null>(null);
+  let activeLogLevel = $state<LogLevel | null>(null);
   let inputTrace = $state<InputTrace | null>(null);
   let sysTel = $state<SysTelemetry | null>(null);
   let traffic = $state<TrafficTelemetry | null>(null);
   let screenStat = $state<ScreenStatus | null>(null);
   let audit = $state<AuditTrail | null>(null);
+  let auditSeverity = $state("all");
+  let localLogs = $state<LocalLogsPayload | null>(null);
+  let localLogsLoading = $state(false);
+  let restartingDaemon = $state(false);
   let filterInput = $state("");
   let sseTopicFilter = $state("");
   let liveTail = $state(true);
   let busy = $state(false);
   let refreshGen = 0;
+  let logsPollInFlight = false;
 
   function parseTracingLine(raw: string): LogEntry {
     const upper = raw.toUpperCase();
@@ -63,11 +88,46 @@
   }
 
   const parsedLogLines = $derived((logs?.lines ?? []).map(parseTracingLine));
+  const logSources = $derived(
+    Array.from(new Set(parsedLogLines.map((l) => l.source).filter((s): s is string => Boolean(s)))).sort(),
+  );
+  const filteredAuditEntries = $derived.by(() => {
+    const list = audit?.entries ?? [];
+    if (auditSeverity === "all") return list;
+    return list.filter((e) => e.severity.toLowerCase() === auditSeverity);
+  });
   const reversedInputTrace = $derived(inputTrace ? inputTrace.entries.slice().reverse() : []);
   const filteredSse = $derived.by(() => {
     const q = sseTopicFilter.trim().toLowerCase();
     return q ? sseEvents.filter((e) => e.type.toLowerCase().includes(q) || e.summary.toLowerCase().includes(q)) : sseEvents;
   });
+
+  async function loadLocalLogs() {
+    if (localLogsLoading) return;
+    localLogsLoading = true;
+    try {
+      localLogs = await readLocalLogs(120);
+    } finally {
+      localLogsLoading = false;
+    }
+  }
+
+  async function handleRestartDaemon() {
+    if (restartingDaemon) return;
+    restartingDaemon = true;
+    try {
+      const res = await restartDaemonService();
+      pushToast(res.message || (res.ok ? "已重启后台服务" : "重启失败"), res.ok ? "success" : "error", 5000);
+      await loadLocalLogs();
+    } finally {
+      restartingDaemon = false;
+    }
+  }
+
+  async function handleReconnect() {
+    if (isTauri()) await reconnectDaemon();
+    await refresh();
+  }
 
   async function refresh() {
     const gen = ++refreshGen;
@@ -83,9 +143,20 @@
           logs = l;
           if (sc) screenStat = sc;
         } else if (activeTab === "doctor") {
-          const [doc, sc] = await Promise.all([api.doctor().catch(() => null), screenPromise]);
+          doctorError = null;
+          const [docRes, sc] = await Promise.all([
+            api.doctor().then(
+              (rep) => ({ ok: true as const, rep }),
+              (err) => ({ ok: false as const, msg: err instanceof Error ? err.message : String(err) }),
+            ),
+            screenPromise,
+          ]);
           if (gen !== refreshGen) return;
-          doctor = doc;
+          if (docRes.ok) {
+            doctor = docRes.rep;
+          } else {
+            doctorError = docRes.msg;
+          }
           if (sc) screenStat = sc;
         } else if (activeTab === "input") {
           const [it, sc] = await Promise.all([api.inputTrace().catch(() => null), screenPromise]);
@@ -106,6 +177,8 @@
           if (tr?.control) traffic = tr;
           if (au) audit = au;
           if (sc) screenStat = sc;
+        } else if (activeTab === "local") {
+          await loadLocalLogs();
         } else {
           const sc = await screenPromise;
           if (gen !== refreshGen) return;
@@ -119,6 +192,44 @@
     }
   }
 
+  onMount(() => {
+    void api
+      .doctor()
+      .then((doc) => {
+        if (!doctor) doctor = doc;
+      })
+      .catch(() => {});
+    if (isTauri() || linkState !== "live") {
+      void loadLocalLogs();
+    }
+  });
+
+  $effect(() => {
+    if (linkState !== "live") {
+      untrack(() => {
+        void loadLocalLogs();
+      });
+    }
+  });
+
+  $effect(() => {
+    if (tab !== "logs" || !liveTail || linkState !== "live") return;
+    const id = setInterval(() => {
+      if (logsPollInFlight || (typeof document !== "undefined" && document.hidden)) return;
+      logsPollInFlight = true;
+      void api
+        .logs(300)
+        .then((l) => {
+          if (tab === "logs" && l) logs = l;
+        })
+        .catch(() => {})
+        .finally(() => {
+          logsPollInFlight = false;
+        });
+    }, 2000);
+    return () => clearInterval(id);
+  });
+
   $effect(() => {
     void tab;
     void refresh();
@@ -130,25 +241,54 @@
 
   async function applyFilter() {
     busy = true;
-    const ok = await withToast(() => api.setLogLevel({ filter: filterInput }), "日志级别已应用");
+    const ok = await withToast(
+      () =>
+        api.setLogLevel({ filter: filterInput }).then((res) => {
+          activeLogLevel = res;
+          return res;
+        }),
+      "日志级别已应用",
+    );
     busy = false;
     if (ok) await refresh();
   }
   async function resetFilter() {
     busy = true;
-    const ok = await withToast(() => api.setLogLevel({ reset: true }), "已恢复默认日志级别");
+    const ok = await withToast(
+      () =>
+        api.setLogLevel({ reset: true }).then((res) => {
+          activeLogLevel = res;
+          return res;
+        }),
+      "已恢复默认日志级别",
+    );
     busy = false;
     if (ok) {
       filterInput = "";
       await refresh();
     }
   }
+  async function clearAuditTrail() {
+    await withToast(async () => {
+      await api.clearAudit();
+      audit = { total: 0, returned: 0, capacity: audit?.capacity ?? 100, entries: [] };
+    }, "审计日志已清空");
+  }
   async function copyBundle() {
+    let localSnap = localLogs;
+    if (!localSnap && isTauri()) {
+      localSnap = await readLocalLogs(120).catch(() => null);
+    }
     const payload = JSON.stringify({
       diagnostics: diag,
+      doctor,
+      warn_error_logs: parsedLogLines.filter((l) => l.level === "warn" || l.level === "error").slice(-100),
       system: sysTel,
       traffic,
       screen: screenStat,
+      audit,
+      link_detail: linkDetail,
+      local_logs: localSnap,
       input: input?.input ?? null,
       peers: devices ? [...devices.byId.values()].map((d) => ({ id: d.id, name: d.name, online: d.online, rtt_ms: d.rtt_ms, caps: d.caps })) : [],
       recent_sse: sseEvents.slice(0, 40),
@@ -194,6 +334,21 @@
   <button type="button" class="icon" aria-label="刷新" title="刷新" disabled={busy} onclick={refresh}><Icon name="refresh" size={14} class={busy ? "animate-spin" : ""} /></button>
 </PageHeader>
 
+{#if linkState !== "live"}
+  <div data-testid="diagnostics-offline-recovery" class="flex flex-col gap-2">
+    <AgentErrorRecovery
+      title={linkState === "offline" ? "后台 Daemon 当前离线" : "正在连接后台 Daemon…"}
+      badge={linkDetail?.reason ?? linkState}
+      description={formatOfflineReason(linkDetail, linkState)}
+      retryLabel="重启后台服务"
+      resetLabel="立即重连"
+      loading={restartingDaemon || busy}
+      onretry={() => void handleRestartDaemon()}
+      onreset={() => void handleReconnect()}
+    />
+  </div>
+{/if}
+
 <Tabs
   bind:activeId={tab}
   tabs={[
@@ -202,6 +357,7 @@
     { id: "input", label: "键鼠追踪", icon: "cursor" },
     { id: "sse", label: "实时事件流", icon: "bolt", badge: sseEvents.length || undefined },
     { id: "telemetry", label: "审计与系统遥测", icon: "chart-bar" },
+    { id: "local", label: "本地日志 / 崩溃记录", icon: "file", badge: localLogs?.last_crash ? "!" : undefined },
   ]}
   ariaLabel="诊断视图"
 />
@@ -220,7 +376,14 @@
       </div>
     </div>
     <div>
-      <div class="list-title">日志级别</div>
+      <div class="list-title">
+        日志级别
+        {#if activeLogLevel}
+          <span class="acts mono text-[11px] text-[var(--fg-2)]" data-testid="active-log-level">
+            当前：{activeLogLevel.filter} (默认：{activeLogLevel.baseline})
+          </span>
+        {/if}
+      </div>
       <div class="list">
         <form class="row flex-wrap" onsubmit={(e) => { e.preventDefault(); void applyFilter(); }}>
           <input class="input mono min-w-0 flex-1" placeholder="例如 info,tetherly_node=debug" bind:value={filterInput} aria-label="日志过滤器" />
@@ -232,7 +395,7 @@
   </div>
 
   <div class="list-title">日志尾部 <span class="acts dim">{logs?.lines.length ?? 0} 行</span></div>
-  <LiveTailLogConsole lines={parsedLogLines} bind:liveTail onrefresh={() => void refresh()} />
+  <LiveTailLogConsole lines={parsedLogLines} sources={logSources} bind:liveTail onrefresh={() => void refresh()} />
 {:else if tab === "doctor"}
   <div class="list-title">
     本机健康体检 (tetherly doctor)
@@ -240,7 +403,15 @@
       <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void refresh()}><Icon name="refresh" size={12} />重新检查</button>
     </span>
   </div>
-  {#if !doctor}
+  {#if doctorError}
+    <AlertBanner
+      tone="danger"
+      title="系统自检请求失败"
+      description={doctorError}
+      actionText="重试"
+      onaction={() => void refresh()}
+    />
+  {:else if !doctor}
     <div class="list"><EmptyState compact icon="activity" title="正在运行诊断检查…" /></div>
   {:else}
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -366,11 +537,25 @@
       </div>
     </div>
   {/if}
-  <div class="list-title">安全审计日志 <span class="acts dim">{audit?.returned ?? 0} 条</span></div>
+  <div class="list-title">
+    安全审计日志
+    <span class="acts flex items-center gap-2">
+      <select class="field" aria-label="审计严重级别过滤" bind:value={auditSeverity}>
+        <option value="all">全部级别</option>
+        <option value="info">info</option>
+        <option value="warn">warn</option>
+        <option value="error">error</option>
+        <option value="critical">critical</option>
+      </select>
+      <span class="dim">{filteredAuditEntries.length} / {audit?.returned ?? 0} 条</span>
+      <button type="button" class="btn btn-sm btn-text btn-danger" onclick={() => void clearAuditTrail()}>清空审计</button>
+    </span>
+  </div>
   <div class="list">
-    {#each audit?.entries ?? [] as a (a.id)}
+    {#each filteredAuditEntries as a (a.id)}
       <div class="row compact hov">
         <span class="badge shrink-0">{a.category}</span>
+        <span class="badge shrink-0 {a.severity === 'error' || a.severity === 'critical' ? 'badge-err' : a.severity === 'warn' ? 'badge-warn' : ''}">{a.severity}</span>
         <div class="main"><div class="name text-[12px]">{a.action}{a.target ? ` · ${a.target}` : ""}</div><div class="sub">{a.summary}</div></div>
         <span class="val mono text-[11px]">{whenMs(a.timestamp_ms)}</span>
       </div>
@@ -378,4 +563,59 @@
       <EmptyState compact icon="shield" title="暂无审计条目" />
     {/each}
   </div>
+{:else if tab === "local"}
+  <div class="list-title">
+    本地日志与崩溃记录
+    <span class="acts flex items-center gap-2">
+      <button type="button" class="btn btn-sm" disabled={localLogsLoading} onclick={() => void loadLocalLogs()}>
+        <Icon name="refresh" size={12} />刷新本地日志
+      </button>
+      <button type="button" class="btn btn-sm btn-primary" disabled={restartingDaemon} onclick={() => void handleRestartDaemon()}>
+        <Icon name="power" size={12} />{restartingDaemon ? "重启中…" : "重启后台服务"}
+      </button>
+    </span>
+  </div>
+
+  {#if localLogs?.last_crash}
+    <div data-testid="local-crash-card" class="flex flex-col gap-2">
+      <AgentErrorRecovery
+        title="检测到最近一次后台崩溃记录"
+        badge="last_crash.json"
+        description={typeof localLogs.last_crash.panic === "string"
+          ? localLogs.last_crash.panic
+          : JSON.stringify(localLogs.last_crash)}
+        retryLabel="重启后台服务"
+        resetLabel="刷新记录"
+        loading={restartingDaemon}
+        onretry={() => void handleRestartDaemon()}
+        onreset={() => void loadLocalLogs()}
+      />
+      <CodeBlock
+        filename="last_crash.json"
+        language="json"
+        code={JSON.stringify(localLogs.last_crash, null, 2)}
+        maxHeight="180px"
+      />
+    </div>
+  {:else}
+    <div class="list"><EmptyState compact icon="check-circle" title="未检测到崩溃记录 (last_crash.json)" /></div>
+  {/if}
+
+  <div class="list-title">Daemon 本地日志 (tetherly.log) <span class="acts dim">{localLogs?.daemon_log.length ?? 0} 行</span></div>
+  <CodeBlock
+    filename="tetherly.log"
+    language="log"
+    code={localLogs?.daemon_log.length ? localLogs.daemon_log.join("\n") : "（暂无本地 tetherly.log 记录，仅在桌面壳环境读取本地日志目录）"}
+    showLineNumbers={true}
+    maxHeight="220px"
+  />
+
+  <div class="list-title">桌面壳日志 (shell.log) <span class="acts dim">{localLogs?.shell_log.length ?? 0} 行</span></div>
+  <CodeBlock
+    filename="shell.log"
+    language="log"
+    code={localLogs?.shell_log.length ? localLogs.shell_log.join("\n") : "（暂无本地 shell.log 记录）"}
+    showLineNumbers={true}
+    maxHeight="200px"
+  />
 {/if}

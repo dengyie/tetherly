@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 
 pub const EVENT_CHANNEL: &str = "tetherly://event";
 pub const LINK_CHANNEL: &str = "tetherly://link";
+pub const LINK_DETAIL_CHANNEL: &str = "tetherly://link-detail";
 
 /// What a window sees on `tetherly://link`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -28,25 +29,112 @@ pub enum LinkState {
     Offline,
 }
 
+impl LinkState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LinkState::Connecting => "connecting",
+            LinkState::Live => "live",
+            LinkState::Resyncing => "resyncing",
+            LinkState::Offline => "offline",
+        }
+    }
+}
+
+/// Structured cause of an offline SSE link state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfflineReason {
+    Refused,
+    AuthFailed,
+    TimedOut,
+    Disconnected,
+}
+
+/// Rich link state emitted on `tetherly://link-detail` and returned by
+/// `daemon_link_detail` / `reconnect_daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkDetail {
+    pub state: String,
+    pub reason: Option<OfflineReason>,
+    pub last_error: Option<String>,
+    pub since_ms: u64,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Debug)]
+struct LinkStateInner {
+    state: Option<LinkState>,
+    detail: LinkDetail,
+}
+
+impl Default for LinkStateInner {
+    fn default() -> Self {
+        Self {
+            state: None,
+            detail: LinkDetail {
+                state: LinkState::Connecting.as_str().to_string(),
+                reason: None,
+                last_error: None,
+                since_ms: now_epoch_ms(),
+            },
+        }
+    }
+}
+
 /// The connection state as seen by the EMITTER, shared with the `link_state`
-/// command. Tauri emits are broadcast-and-forget: the WebView registers its
-/// JS listeners hundreds of ms after `setup` spawns the SSE task, so the
-/// opening Connecting→Live transition lands before any listener exists and
-/// the SPA would sit on its "connecting" default forever (production
-/// 2026-11-23). The command lets the SPA PULL the current state right after
-/// subscribing — the PUSH stays for later transitions.
+/// and `daemon_link_detail` commands. Tauri emits are broadcast-and-forget:
+/// the WebView registers its JS listeners hundreds of ms after `setup` spawns
+/// the SSE task, so the opening Connecting→Live transition lands before any
+/// listener exists and the SPA would sit on its "connecting" default forever
+/// (production 2026-11-23). The commands let the SPA PULL the current state
+/// right after subscribing — the PUSH stays for later transitions.
 #[derive(Debug, Default)]
-pub struct LinkStateCell(std::sync::Mutex<Option<LinkState>>);
+pub struct LinkStateCell(std::sync::Mutex<LinkStateInner>);
 
 impl LinkStateCell {
     pub fn set(&self, s: LinkState) {
-        if let Ok(mut c) = self.0.lock() {
-            *c = Some(s);
+        self.set_detail(s, None, None);
+    }
+
+    pub fn set_detail(
+        &self,
+        s: LinkState,
+        reason: Option<OfflineReason>,
+        last_error: Option<String>,
+    ) {
+        if let Ok(mut inner) = self.0.lock() {
+            let keep_since = inner.state == Some(s)
+                && (s != LinkState::Offline || inner.detail.reason == reason);
+            let since_ms = if keep_since {
+                inner.detail.since_ms
+            } else {
+                now_epoch_ms()
+            };
+            inner.state = Some(s);
+            inner.detail = LinkDetail {
+                state: s.as_str().to_string(),
+                reason,
+                last_error,
+                since_ms,
+            };
         }
     }
 
     pub fn get(&self) -> Option<LinkState> {
-        self.0.lock().ok().and_then(|c| *c)
+        self.0.lock().ok().and_then(|c| c.state)
+    }
+
+    pub fn detail(&self) -> LinkDetail {
+        self.0
+            .lock()
+            .map(|c| c.detail.clone())
+            .unwrap_or_else(|_| LinkStateInner::default().detail)
     }
 }
 
@@ -191,6 +279,7 @@ pub async fn run<T, L, F>(
     port: u16,
     mut get_token: T,
     cell: std::sync::Arc<LinkStateCell>,
+    reconnect_notify: std::sync::Arc<tokio::sync::Notify>,
     mut on_link: L,
     mut on_frame: F,
 ) where
@@ -213,6 +302,7 @@ pub async fn run<T, L, F>(
         cell.set(state);
         on_link(&app, state);
         emit_to_all_windows(&app, LINK_CHANNEL, &state);
+        emit_to_all_windows(&app, LINK_DETAIL_CHANNEL, &cell.detail());
         match connect(
             &app,
             port,
@@ -225,22 +315,85 @@ pub async fn run<T, L, F>(
         )
         .await
         {
-            // Ok is Infallible: connect only returns via StreamEnd::Refused.
-            Err(StreamEnd::Refused) => {
-                cell.set(LinkState::Offline);
+            // Ok is Infallible: connect only returns via Err(StreamEnd).
+            Err(end) => {
+                if matches!(end, StreamEnd::AuthFailed(_)) {
+                    // Daemon may have rotated its token on restart; refresh immediately.
+                    let _ = get_token();
+                }
+                let reason = end.reason();
+                let err_msg = end.message().to_string();
+                tracing::warn!(?reason, error = %err_msg, "SSE link offline");
+                cell.set_detail(LinkState::Offline, Some(reason), Some(err_msg));
                 on_link(&app, LinkState::Offline);
                 emit_to_all_windows(&app, LINK_CHANNEL, &LinkState::Offline);
+                emit_to_all_windows(&app, LINK_DETAIL_CHANNEL, &cell.detail());
                 let delay = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
                 attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                if wait_backoff_or_notify(delay, &reconnect_notify).await {
+                    attempt = 0;
+                    tracing::info!("SSE reconnect woken immediately by notify");
+                }
             }
         }
     }
 }
 
-enum StreamEnd {
-    /// Connection could not be established (or the app is exiting).
-    Refused,
+async fn wait_backoff_or_notify(delay_ms: u64, reconnect_notify: &tokio::sync::Notify) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
+        _ = reconnect_notify.notified() => true,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StreamEnd {
+    /// TCP connection refused or daemon returned non-SSE / 5xx status.
+    Refused(String),
+    /// Daemon rejected token with HTTP 401 or 403.
+    AuthFailed(String),
+    /// Handshake or idle read deadline elapsed.
+    TimedOut(String),
+    /// Stream closed or reset mid-flight after connecting.
+    Disconnected(String),
+}
+
+impl StreamEnd {
+    pub(crate) fn reason(&self) -> OfflineReason {
+        match self {
+            StreamEnd::Refused(_) => OfflineReason::Refused,
+            StreamEnd::AuthFailed(_) => OfflineReason::AuthFailed,
+            StreamEnd::TimedOut(_) => OfflineReason::TimedOut,
+            StreamEnd::Disconnected(_) => OfflineReason::Disconnected,
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            StreamEnd::Refused(m)
+            | StreamEnd::AuthFailed(m)
+            | StreamEnd::TimedOut(m)
+            | StreamEnd::Disconnected(m) => m,
+        }
+    }
+}
+
+fn classify_connect_error(err: &std::io::Error) -> StreamEnd {
+    match err.kind() {
+        std::io::ErrorKind::ConnectionRefused => {
+            StreamEnd::Refused(format!("connection refused: {err}"))
+        }
+        std::io::ErrorKind::TimedOut => StreamEnd::TimedOut(format!("connect timed out: {err}")),
+        _ => StreamEnd::Refused(format!("connect failed: {err}")),
+    }
+}
+
+fn classify_io_error(context: &str, err: &std::io::Error) -> StreamEnd {
+    if err.kind() == std::io::ErrorKind::TimedOut {
+        StreamEnd::TimedOut(format!("{context}: {err}"))
+    } else {
+        StreamEnd::Disconnected(format!("{context}: {err}"))
+    }
 }
 
 /// One connection attempt: stream frames until EOF. Returns Ok only when the
@@ -260,17 +413,27 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut status_line = String::new();
-    reader
+    let n = reader
         .read_line(&mut status_line)
         .await
-        .map_err(|_| StreamEnd::Refused)?;
+        .map_err(|e| classify_io_error("SSE status read failed", &e))?;
+    if n == 0 {
+        return Err(StreamEnd::Disconnected(
+            "daemon closed connection before HTTP status".into(),
+        ));
+    }
     let status = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or(StreamEnd::Refused)?;
+        .ok_or_else(|| {
+            StreamEnd::Disconnected(format!("invalid HTTP status line: {}", status_line.trim()))
+        })?;
+    if status == 401 || status == 403 {
+        return Err(StreamEnd::AuthFailed(format!("HTTP {status}")));
+    }
     if status != 200 {
-        return Err(StreamEnd::Refused);
+        return Err(StreamEnd::Refused(format!("unexpected HTTP {status}")));
     }
 
     let mut content_type_ok = false;
@@ -280,9 +443,11 @@ where
         reader
             .read_line(&mut line)
             .await
-            .map_err(|_| StreamEnd::Refused)?;
+            .map_err(|e| classify_io_error("SSE header read failed", &e))?;
         if line.is_empty() {
-            return Err(StreamEnd::Refused);
+            return Err(StreamEnd::Disconnected(
+                "daemon closed connection while sending headers".into(),
+            ));
         }
         let trimmed = line.trim_end_matches(['\n', '\r']);
         if trimmed.is_empty() {
@@ -301,7 +466,9 @@ where
     if content_type_ok {
         Ok(())
     } else {
-        Err(StreamEnd::Refused)
+        Err(StreamEnd::Refused(
+            "missing or invalid text/event-stream Content-Type".into(),
+        ))
     }
 }
 
@@ -313,16 +480,22 @@ async fn read_sse_line_into<R>(
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    tokio::time::timeout(idle, async {
+    match tokio::time::timeout(idle, async {
         line.clear();
         match reader.read_line(line).await {
-            Ok(0) => Err(StreamEnd::Refused),
+            Ok(0) => Err(StreamEnd::Disconnected("daemon closed SSE stream".into())),
             Ok(_) => Ok(()),
-            Err(_) => Err(StreamEnd::Refused),
+            Err(e) => Err(classify_io_error("SSE stream read failed", &e)),
         }
     })
     .await
-    .unwrap_or(Err(StreamEnd::Refused))
+    {
+        Ok(res) => res,
+        Err(_) => Err(StreamEnd::TimedOut(format!(
+            "SSE stream idle timeout after {}ms",
+            idle.as_millis()
+        ))),
+    }
 }
 
 async fn connect_with<S>(
@@ -372,18 +545,24 @@ where
     let handshake = async {
         let mut stream = TcpStream::connect(("127.0.0.1", port))
             .await
-            .map_err(|_| StreamEnd::Refused)?;
+            .map_err(|e| classify_connect_error(&e))?;
         stream
             .write_all(req.as_bytes())
             .await
-            .map_err(|_| StreamEnd::Refused)?;
+            .map_err(|e| classify_io_error("SSE request write failed", &e))?;
         let mut reader = BufReader::new(stream);
         read_sse_headers(&mut reader).await?;
         Ok::<_, StreamEnd>(reader)
     };
     let mut reader = match tokio::time::timeout(handshake_timeout, handshake).await {
         Ok(Ok(reader)) => reader,
-        Ok(Err(_)) | Err(_) => return Err(StreamEnd::Refused),
+        Ok(Err(end)) => return Err(end),
+        Err(_) => {
+            return Err(StreamEnd::TimedOut(format!(
+                "SSE handshake timed out after {}ms",
+                handshake_timeout.as_millis()
+            )));
+        }
     };
     // The handshake is complete only after status and Content-Type have been
     // validated. A legal stream may be idle before its first application frame.
@@ -448,6 +627,7 @@ where
             cell.set(LinkState::Live);
             on_link(app, LinkState::Live);
             emit_to_all_windows(app, LINK_CHANNEL, &LinkState::Live);
+            emit_to_all_windows(app, LINK_DETAIL_CHANNEL, &cell.detail());
         }
         SinkEvent::Frame(ev) => {
             if on_frame(app, &ev) {
@@ -671,9 +851,12 @@ mod tests {
             })
             .await
             {
-                Err(StreamEnd::Refused) => {
+                Err(StreamEnd::Disconnected(_))
+                | Err(StreamEnd::Refused(_))
+                | Err(StreamEnd::TimedOut(_)) => {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
+                Err(StreamEnd::AuthFailed(_)) => panic!("unexpected auth failure in restart test"),
                 Ok(inf) => match inf {},
             }
             if frames.len() >= 2 {
@@ -745,33 +928,109 @@ mod established_tests {
     #[tokio::test]
     async fn rejects_non_success_or_non_sse_handshakes() {
         let cases = [
-            ("401 Unauthorized", "text/event-stream"),
-            ("500 Internal Server Error", "text/event-stream"),
-            ("200 OK", "application/json"),
+            (
+                "401 Unauthorized",
+                "text/event-stream",
+                OfflineReason::AuthFailed,
+            ),
+            (
+                "403 Forbidden",
+                "text/event-stream",
+                OfflineReason::AuthFailed,
+            ),
+            (
+                "500 Internal Server Error",
+                "text/event-stream",
+                OfflineReason::Refused,
+            ),
+            ("200 OK", "application/json", OfflineReason::Refused),
         ];
-        for (status, content_type) in cases {
+        for (status, content_type, expected_reason) in cases {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .unwrap();
             let port = listener.local_addr().unwrap().port();
-            let status = status.to_string();
-            let content_type = content_type.to_string();
+            let status_owned = status.to_string();
+            let ct_owned = content_type.to_string();
             let server = tokio::spawn(async move {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 2048];
                 let _ = s.read(&mut buf).await.unwrap();
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 {status_owned}\r\nContent-Type: {ct_owned}\r\nContent-Length: 0\r\n\r\n"
                 );
                 s.write_all(response.as_bytes()).await.unwrap();
             });
             let mut last_seq = None;
             let mut events = Vec::new();
             let result = connect_with(port, "tok", &mut last_seq, |ev| events.push(ev)).await;
-            assert!(matches!(result, Err(StreamEnd::Refused)));
+            let end = result.expect_err("invalid handshake must fail");
+            assert_eq!(
+                end.reason(),
+                expected_reason,
+                "status={status} ct={content_type}"
+            );
             assert!(events.is_empty(), "invalid handshake emitted: {events:?}");
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn offline_reason_classifies_refused_timeout_and_clean_disconnect() {
+        // 1. Refused: unbound local port (immediate ECONNREFUSED on loopback).
+        let refused_port = {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut last_seq = None;
+        let refused = connect_with(refused_port, "tok", &mut last_seq, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(refused.reason(), OfflineReason::Refused);
+
+        // 2. Connect/handshake timeout: accepted socket that never writes HTTP headers.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let timeout_port = listener.local_addr().unwrap().port();
+        let timeout_srv = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let timed_out = connect_with_deadlines(
+            timeout_port,
+            "tok",
+            &mut last_seq,
+            Duration::from_millis(25),
+            Duration::from_secs(1),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timed_out.reason(), OfflineReason::TimedOut);
+        timeout_srv.abort();
+
+        // 3. Clean stream drop after established handshake -> Disconnected.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let drop_port = listener.local_addr().unwrap().port();
+        let drop_srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            // Drop socket cleanly without more bytes.
+        });
+        let disconnected = connect_with(drop_port, "tok", &mut last_seq, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(disconnected.reason(), OfflineReason::Disconnected);
+        drop_srv.await.unwrap();
     }
 
     #[tokio::test]
@@ -801,7 +1060,7 @@ mod established_tests {
             |ev| events.push(ev),
         )
         .await;
-        assert!(matches!(result, Err(StreamEnd::Refused)));
+        assert_eq!(result.unwrap_err().reason(), OfflineReason::TimedOut);
         assert_eq!(events, vec![SinkEvent::Established]);
         assert_eq!(last_seq, None);
         server.abort();
@@ -873,5 +1132,60 @@ mod established_tests {
         assert_eq!(frames[0].seq, 3);
         assert_eq!(last_seq, Some(3));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn offline_reason_serializes_snake_case_and_cell_tracks_detail() {
+        assert_eq!(
+            serde_json::to_value(OfflineReason::Refused).unwrap(),
+            serde_json::json!("refused")
+        );
+        assert_eq!(
+            serde_json::to_value(OfflineReason::AuthFailed).unwrap(),
+            serde_json::json!("auth_failed")
+        );
+        assert_eq!(
+            serde_json::to_value(OfflineReason::TimedOut).unwrap(),
+            serde_json::json!("timed_out")
+        );
+        assert_eq!(
+            serde_json::to_value(OfflineReason::Disconnected).unwrap(),
+            serde_json::json!("disconnected")
+        );
+
+        let cell = LinkStateCell::default();
+        assert_eq!(cell.get(), None);
+        assert_eq!(cell.detail().state, "connecting");
+        assert_eq!(cell.detail().reason, None);
+
+        cell.set_detail(
+            LinkState::Offline,
+            Some(OfflineReason::AuthFailed),
+            Some("HTTP 401".into()),
+        );
+        let d = cell.detail();
+        assert_eq!(d.state, "offline");
+        assert_eq!(d.reason, Some(OfflineReason::AuthFailed));
+        assert_eq!(d.last_error.as_deref(), Some("HTTP 401"));
+        assert!(d.since_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn reconnect_notify_wakes_backoff_immediately() {
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let trigger = notify.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            trigger.notify_one();
+        });
+        let started = std::time::Instant::now();
+        let woken = wait_backoff_or_notify(10_000, &notify).await;
+        assert!(woken, "notify must wake backoff sleep before 10s elapses");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "backoff wakeup took {:?}",
+            started.elapsed()
+        );
+        handle.await.unwrap();
     }
 }

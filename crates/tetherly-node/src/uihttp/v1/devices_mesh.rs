@@ -330,21 +330,23 @@ pub(super) fn peer_caps_json(node: &Node, target: &str) -> Handled {
 
 // ---- §156b: topology handlers ----
 
-/// `POST /topology/links` — attach a peer to a local display edge. Edge names
-/// parse case-insensitively (same FromStr as the legacy body path).
-pub(super) async fn post_topology_link(node: &Node, body: &[u8]) -> Handled {
-    let req: tetherly_api::TopologyLinkRequest = parse_body(body)?;
-    let edge = req
-        .edge
-        .trim()
+fn parse_display_edge(field: &str, raw: &str) -> Result<tetherly_core::DisplayEdge, UiResponse> {
+    raw.trim()
         .to_ascii_lowercase()
         .parse::<tetherly_core::DisplayEdge>()
         .map_err(|e| {
             error(
                 ErrorCode::BadRequest,
-                format!("invalid edge '{}': {e}", req.edge),
+                format!("invalid {field} '{raw}': {e}"),
             )
-        })?;
+        })
+}
+
+/// `POST /topology/links` — attach a peer to a local display edge. Edge names
+/// parse case-insensitively (same FromStr as the legacy body path).
+pub(super) async fn post_topology_link(node: &Node, body: &[u8]) -> Handled {
+    let req: tetherly_api::TopologyLinkRequest = parse_body(body)?;
+    let edge = parse_display_edge("edge", &req.edge)?;
     let peer = req.peer.trim().to_string();
     if peer.is_empty() {
         return Err(error(ErrorCode::BadRequest, "missing 'peer' parameter"));
@@ -352,20 +354,16 @@ pub(super) async fn post_topology_link(node: &Node, body: &[u8]) -> Handled {
     let peer_edge = req
         .peer_edge
         .as_deref()
-        .map(|s| {
-            s.trim()
-                .to_ascii_lowercase()
-                .parse::<tetherly_core::DisplayEdge>()
-                .map_err(|e| {
-                    error(
-                        ErrorCode::BadRequest,
-                        format!("invalid peer_edge '{s}': {e}"),
-                    )
-                })
-        })
+        .map(|s| parse_display_edge("peer_edge", s))
         .transpose()?;
     let rep = node
-        .topology_link_neighbor(edge, &peer, peer_edge, req.offset)
+        .topology_link_neighbor_with_options(
+            edge,
+            &peer,
+            peer_edge,
+            req.offset,
+            req.replace_other_edges,
+        )
         .await
         .map_err(core_error)?;
     Ok(json(
@@ -375,6 +373,39 @@ pub(super) async fn post_topology_link(node: &Node, body: &[u8]) -> Handled {
             peer_id: rep.peer_id,
             peer_edge: rep.peer_edge.as_str().to_string(),
             offset: rep.offset,
+            conflict: rep.conflict,
+        },
+    ))
+}
+
+/// `PUT /topology/layout` — atomically replace all local display edges.
+pub(super) async fn put_topology_layout(node: &Node, body: &[u8]) -> Handled {
+    let req: tetherly_api::TopologyLayoutPutRequest = parse_body(body)?;
+    let mut specs = Vec::with_capacity(req.edges.len());
+    for entry in req.edges {
+        let edge = parse_display_edge("edge", &entry.edge)?;
+        let peer = entry.peer.trim().to_string();
+        if peer.is_empty() {
+            return Err(error(ErrorCode::BadRequest, "missing 'peer' parameter"));
+        }
+        let peer_edge = entry
+            .peer_edge
+            .as_deref()
+            .map(|s| parse_display_edge("peer_edge", s))
+            .transpose()?;
+        specs.push((edge, peer, peer_edge, entry.offset));
+    }
+    let rep = node
+        .topology_replace_neighbors(specs)
+        .await
+        .map_err(core_error)?;
+    Ok(json(
+        200,
+        &tetherly_api::TopologyLayoutPutReport {
+            ok: rep.ok,
+            neighbors_count: rep.neighbors_count,
+            conflicts: rep.conflicts,
+            message: rep.message,
         },
     ))
 }
@@ -382,17 +413,7 @@ pub(super) async fn post_topology_link(node: &Node, body: &[u8]) -> Handled {
 /// `POST /topology/unlinks` — detach a local display edge.
 pub(super) async fn post_topology_unlink(node: &Node, body: &[u8]) -> Handled {
     let req: tetherly_api::TopologyUnlinkRequest = parse_body(body)?;
-    let edge = req
-        .edge
-        .trim()
-        .to_ascii_lowercase()
-        .parse::<tetherly_core::DisplayEdge>()
-        .map_err(|e| {
-            error(
-                ErrorCode::BadRequest,
-                format!("invalid edge '{}': {e}", req.edge),
-            )
-        })?;
+    let edge = parse_display_edge("edge", &req.edge)?;
     let rep = node
         .topology_unlink_neighbor(edge)
         .await

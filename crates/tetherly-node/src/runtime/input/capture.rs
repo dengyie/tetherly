@@ -48,13 +48,26 @@ impl Node {
         // ClipHint (the client counts it without touching the cursor) and
         // rebuild on a dead queue instead of trusting the slot.
         if self.input_channel_open_sync() {
-            let same_peer = self
+            let live_ip = self
                 .shared
-                .input_out_peer
+                .live
                 .lock()
-                .expect("input_out_peer")
-                .as_ref()
-                .is_none_or(|p| p == peer);
+                .expect("live")
+                .get(peer)
+                .map(|p| p.addr.ip());
+            let connected_ip = *self.shared.input_out_ip.lock().expect("input_out_ip");
+            let ip_matches = match (connected_ip, live_ip) {
+                (Some(c), Some(l)) => c == l,
+                _ => true,
+            };
+            let same_peer = ip_matches
+                && self
+                    .shared
+                    .input_out_peer
+                    .lock()
+                    .expect("input_out_peer")
+                    .as_ref()
+                    .is_none_or(|p| p == peer);
             let probe_alive = if same_peer {
                 let probe = {
                     let mut engine = self.shared.input_engine.lock().expect("engine");
@@ -90,9 +103,10 @@ impl Node {
             if same_peer {
                 warn!("input channel probe found a dead queue; rebuilding");
             } else {
-                info!(%peer, "switching outbound input channel to target peer");
+                info!(%peer, ?connected_ip, ?live_ip, "switching or migrating outbound input channel to target peer");
             }
             *self.shared.input_out.lock().expect("input_out") = None;
+            *self.shared.input_out_ip.lock().expect("input_out_ip") = None;
             *self.shared.input_out_peer.lock().expect("input_out_peer") = None;
         }
         if self
@@ -223,6 +237,7 @@ impl Node {
             .expect("buffered")
             .clear();
         *self.shared.input_out.lock().expect("input_out") = None;
+        *self.shared.input_out_ip.lock().expect("input_out_ip") = None;
         *self.shared.input_out_peer.lock().expect("input_out_peer") = None;
         let peer = self.shared.input_peer.lock().expect("input_peer").take();
         self.shared

@@ -52,7 +52,20 @@ impl Node {
             self.advertise_mdns();
         }
         self.emit_config_changed();
+        self.spawn_broadcast_caps();
         Ok(trimmed.to_string())
+    }
+
+    pub(super) fn spawn_broadcast_caps(&self) {
+        let rt = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
+        if let Some(handle) = rt {
+            let node = self.clone_handle();
+            handle.spawn(async move {
+                node.broadcast_caps().await;
+            });
+        }
     }
 
     pub fn update_config(
@@ -125,6 +138,9 @@ impl Node {
             self.shared.reconnect.store(rec, Ordering::SeqCst);
         }
         self.emit_config_changed();
+        if name.is_some() {
+            self.spawn_broadcast_caps();
+        }
         Ok(self.config_report())
     }
 

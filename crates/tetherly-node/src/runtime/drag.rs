@@ -37,15 +37,7 @@ impl Node {
     /// Resolve the human-facing name/alias of a peer for MOTW attribution.
     /// Falls back to the raw device id string when no friendly name is known.
     fn drag_peer_label(&self, peer: &DeviceId) -> String {
-        self.peer_alias(peer)
-            .or_else(|| {
-                self.live_peers()
-                    .into_iter()
-                    .find(|p| &p.device_id == peer)
-                    .map(|p| p.name)
-            })
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| peer.to_string())
+        self.peer_display_name(peer)
     }
 
     /// Route an inbound drag control signal from a peer to the receiver-side

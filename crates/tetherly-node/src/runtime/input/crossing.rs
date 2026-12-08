@@ -349,6 +349,7 @@ impl Node {
             old_sid
         };
         *self.shared.input_out.lock().expect("input_out") = None;
+        *self.shared.input_out_ip.lock().expect("input_out_ip") = None;
         *self.shared.input_out_peer.lock().expect("input_out_peer") = None;
         *self.shared.input_peer.lock().expect("input_peer") = Some(next_peer.clone());
         *self.shared.input_seat.lock().expect("seat") = Some(CursorSeat::Remote);
@@ -390,7 +391,8 @@ impl Node {
             let exit_display_edge: DisplayEdge = exit_edge.into();
             handle.spawn(async move {
                 let rel_frame = InputTunnelReleaseFrame {
-                    session_id: old_session_id.unwrap_or_else(|| format!("tun_{now_ms}")),
+                    session_id: old_session_id
+                        .unwrap_or_else(|| super::tunnel::next_tunnel_session_id(now_ms)),
                     exit_edge: Some(exit_display_edge),
                     return_x: None,
                     return_y: None,
@@ -716,6 +718,10 @@ impl Node {
                                     .input_attaching
                                     .store(false, std::sync::atomic::Ordering::SeqCst);
                             });
+                        } else {
+                            self.shared
+                                .input_attaching
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
                 }

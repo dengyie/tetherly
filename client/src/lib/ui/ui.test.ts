@@ -19,6 +19,7 @@ import SegmentedControl from "./SegmentedControl.svelte";
 import ShortcutsOverlay from "./ShortcutsOverlay.svelte";
 import CodeBlock from "./CodeBlock.svelte";
 import EditableHeading from "./EditableHeading.svelte";
+import AgentErrorRecovery from "./AgentErrorRecovery.svelte";
 import { clearToasts, pushToast, toasts, withToast } from "./toast";
 import { applyTheme, resolveTheme } from "./theme";
 import { get } from "svelte/store";
@@ -275,5 +276,72 @@ describe("ConfirmDialog, SideDrawer, Tabs, AlertBanner & LiveTailLogConsole", ()
     await fireEvent.keyDown(input2, { key: "Escape" });
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("AgentErrorRecovery: renders metadata, invokes retry/reset, and honors loading state", async () => {
+    const onretry = vi.fn();
+    const onreset = vi.fn();
+    const view = render(AgentErrorRecovery, {
+      title: "后台服务异常",
+      description: "连接已中断",
+      runId: "refused",
+      retryLabel: "立即重连",
+      resetLabel: "重启后台服务",
+      supportText: "请查看诊断日志",
+      onretry,
+      onreset,
+    });
+
+    const box = screen.getByRole("alert");
+    expect(box.textContent).toContain("后台服务异常");
+    expect(box.textContent).toContain("连接已中断");
+    expect(box.textContent).toContain("refused");
+    expect(box.textContent).toContain("请查看诊断日志");
+
+    await fireEvent.click(screen.getByRole("button", { name: "立即重连" }));
+    await fireEvent.click(screen.getByRole("button", { name: "重启后台服务" }));
+    expect(onretry).toHaveBeenCalledTimes(1);
+    expect(onreset).toHaveBeenCalledTimes(1);
+
+    await view.rerender({
+      title: "后台服务异常",
+      retryLabel: "立即重连",
+      resetLabel: "重启后台服务",
+      loading: true,
+      onretry,
+      onreset,
+    });
+    expect((screen.getByRole("button", { name: "立即重连" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "重启后台服务" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("AlertBanner supports secondary action and ZoomControlBar dismisses presets on Escape & outside click", async () => {
+    const onaction = vi.fn();
+    const onsecondary = vi.fn();
+    render(AlertBanner, {
+      tone: "danger",
+      title: "后台服务未连接",
+      actionText: "重启后台服务",
+      onaction,
+      secondaryActionText: "立即重连",
+      onsecondary,
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "重启后台服务" }));
+    await fireEvent.click(screen.getByRole("button", { name: "立即重连" }));
+    expect(onaction).toHaveBeenCalledTimes(1);
+    expect(onsecondary).toHaveBeenCalledTimes(1);
+
+    render(ZoomControlBar, { value: 100, presets: [50, 100, 150] });
+    const trigger = screen.getByRole("button", { name: /100%/ });
+    await fireEvent.click(trigger);
+    expect(screen.getByRole("menuitem", { name: "150%" })).toBeTruthy();
+
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menuitem", { name: "150%" })).toBeNull());
+
+    await fireEvent.click(trigger);
+    expect(screen.getByRole("menuitem", { name: "150%" })).toBeTruthy();
+    await fireEvent.pointerDown(document.body);
+    await waitFor(() => expect(screen.queryByRole("menuitem", { name: "150%" })).toBeNull());
   });
 });

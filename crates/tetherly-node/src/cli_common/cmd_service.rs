@@ -86,22 +86,26 @@ fn daemon_exe() -> Result<PathBuf> {
 #[cfg(any(windows, test))]
 pub const SYSTEM_LAUNCHER_TASK: &str = "TetherlySystemLauncher";
 
-/// PowerShell for non-elevated `install`; prints `system-launcher` or `installed`.
+/// PowerShell for non-elevated `install`; prints `system-launcher` or `installed`
+/// along with `execute=<path>` showing the task's actual Execute target.
 #[cfg(any(windows, test))]
 pub fn install_script(exe: &str) -> String {
     format!(
         r#"$sys = Get-ScheduledTask -TaskName '{sys}' -ErrorAction SilentlyContinue
 if ($sys) {{
   if (Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue) {{
-Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false
+    Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false
   }}
+  $sysExe = ($sys.Actions | Select-Object -First 1 -ExpandProperty Execute)
   'system-launcher'
+  if ($sysExe) {{ 'execute=' + $sysExe }}
 }} else {{
   $a = New-ScheduledTaskAction -Execute '{exe}' -Argument 'run'
   $t = New-ScheduledTaskTrigger -AtLogOn
   $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 5) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
   Register-ScheduledTask -TaskName '{name}' -Action $a -Trigger $t -Settings $s -RunLevel Highest -Force | Out-Null
   'installed'
+  'execute={exe}'
 }}"#,
         exe = exe.replace('\'', "''"),
         name = WINDOWS_TASK_NAME,
@@ -111,8 +115,9 @@ Unregister-ScheduledTask -TaskName '{name}' -Confirm:$false
 
 /// PowerShell for elevated `install`: registers/updates the self-contained
 /// `TetherlySystemLauncher` (`NT AUTHORITY\SYSTEM`, `AtStartup` + `AtLogOn`,
-/// battery-safe for laptops) and idempotently opens scoped Windows Defender
-/// Firewall rules for LAN + EasyTier/CGNAT subnets.
+/// battery-safe for laptops), configures WER LocalDumps for `tetherly.exe`,
+/// and idempotently opens scoped Windows Defender Firewall rules for LAN +
+/// EasyTier/CGNAT subnets.
 #[cfg(any(windows, test))]
 pub fn install_elevated_script(exe: &str) -> String {
     format!(
@@ -129,7 +134,15 @@ Remove-NetFirewallRule -DisplayName 'Tetherly P2P TCP' -ErrorAction SilentlyCont
 New-NetFirewallRule -DisplayName 'Tetherly P2P TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort '45717-45720' -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16','100.64.0.0/10') -Profile Any | Out-Null
 Remove-NetFirewallRule -DisplayName 'Tetherly mDNS UDP' -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName 'Tetherly mDNS UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -RemoteAddress @('LocalSubnet','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16') -Profile Any | Out-Null
-'system-launcher'"#,
+$dumpDir = Join-Path $env:ProgramData 'Tetherly\crashes'
+New-Item -ItemType Directory -Force -Path $dumpDir | Out-Null
+$werKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\tetherly.exe'
+New-Item -Path $werKey -Force | Out-Null
+New-ItemProperty -Path $werKey -Name 'DumpFolder' -Value $dumpDir -PropertyType ExpandString -Force | Out-Null
+New-ItemProperty -Path $werKey -Name 'DumpType' -Value 1 -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path $werKey -Name 'DumpCount' -Value 5 -PropertyType DWord -Force | Out-Null
+'system-launcher'
+'execute={exe}'"#,
         exe = exe.replace('\'', "''"),
         name = WINDOWS_TASK_NAME,
         sys = SYSTEM_LAUNCHER_TASK,
@@ -166,6 +179,17 @@ mod windows_script_tests {
         assert!(ps.contains("Tetherly P2P TCP"));
         assert!(ps.contains("45717-45720"));
         assert!(ps.contains("Tetherly mDNS UDP"));
+        assert!(ps.contains(r"LocalDumps\tetherly.exe"));
+        assert!(ps.contains("DumpType"));
+        assert!(ps.contains("DumpCount"));
+    }
+
+    #[test]
+    fn non_elevated_install_script_queries_system_launcher_execute_path() {
+        let ps = install_script(r"C:\Program Files\Tetherly\tetherly.exe");
+        let sys_branch = ps.split("} else {").next().unwrap();
+        assert!(sys_branch.contains("Select-Object -First 1 -ExpandProperty Execute"));
+        assert!(sys_branch.contains("execute="));
     }
 }
 
@@ -489,6 +513,17 @@ mod windows_impl {
         } else {
             SERVICE_TASK_NAME
         };
+        let registered_exe = out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("execute="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let reported_exe = registered_exe.clone().unwrap_or_else(|| exe_str.clone());
+        let exe_mismatch = registered_exe.as_ref().is_some_and(|reg| {
+            !reg.trim_matches('"')
+                .eq_ignore_ascii_case(exe_str.trim_matches('"'))
+        });
         if json {
             println!(
                 "{}",
@@ -496,15 +531,20 @@ mod windows_impl {
                     "platform": "windows",
                     "result": result,
                     "task": task_name,
-                    "exe": exe_str,
+                    "exe": reported_exe,
+                    "daemon_exe": exe_str,
+                    "exe_mismatch": exe_mismatch,
                 })
             );
         } else if result == "system-launcher" {
             println!("autostart provided by scheduled task '{SYSTEM_LAUNCHER_TASK}' (SYSTEM); '{SERVICE_TASK_NAME}' not registered");
-            println!("runs: {} run", exe.display());
+            println!("runs: {reported_exe} run");
+            if exe_mismatch {
+                println!("WARNING: '{SYSTEM_LAUNCHER_TASK}' Execute ({reported_exe}) differs from current daemon_exe ({exe_str}); re-run elevated `tetherly service install` to update it");
+            }
         } else {
             println!("installed: scheduled task '{SERVICE_TASK_NAME}' (logon trigger, restart on failure)");
-            println!("runs: {} run", exe.display());
+            println!("runs: {reported_exe} run");
         }
         Ok(())
     }

@@ -279,7 +279,6 @@ pub(crate) async fn run(
         None => (None, None),
     };
     let ui_port = cfg.ui_port;
-    let device_name = cfg.name.clone();
     let tray_data_dir = cfg.data_dir.clone();
     tetherly_node::platform::heal_user_cursor_scheme_once(&tray_data_dir);
     // Input sharing is latency-critical: lift the daemon out of the
@@ -295,6 +294,7 @@ pub(crate) async fn run(
         "daemon responsiveness"
     );
     let node = Node::start(cfg)?;
+    let device_name = node.name();
     info!(device_id = %node.identity().device_id(), "run");
     // The REAL bound port (the old hardcode lied whenever --ui-port moved
     // the listener; spawn_ui binds after `Node::start` resolves cfg).
@@ -391,22 +391,14 @@ pub(crate) async fn run(
 
             // Pending-session debounce (production 2026-11-12): a live
             // Controller session with no channel yet is an attach whose
-            // request/resp is still in flight — the peer accepts it on its
-            // own clock (or has already REJECTED our pre-arm and the resp is
-            // undelivered). Re-attaching every tick from the edge policy
-            // re-armed a fresh session each second; on the peer each re-arm
-            // arrived as a same-peer takeover request that (before the
-            // receive-side guard) killed the roaming we were trying to
-            // resume, and after the guard it is pure request spam. A session
-            // younger than 10s is in flight: leave it alone. The stale
-            // recycle above (5s + peer-gone) covers the dead-peer case.
-            if let Some(s) = status.session.as_ref() {
-                if s.role == tetherly_core::InputTunnelRole::Controller
+            // request/resp is still in flight — do not re-arm a fresh attach
+            // every second while younger than 10s, while still allowing
+            // `open_input` to dial the 45719 data channel immediately without a
+            // 10s blind spot or double-dialing before `input_tunnel_attach`.
+            let pending_controller_recent = status.session.as_ref().is_some_and(|s| {
+                s.role == tetherly_core::InputTunnelRole::Controller
                     && status.timestamp_ms.saturating_sub(s.started_at_ms) < 10_000
-                {
-                    continue;
-                }
-            }
+            });
 
             if policy.enabled
                 && (status.active || policy.edge.is_some() || has_topology_neighbors)
@@ -416,11 +408,8 @@ pub(crate) async fn run(
                 if let Some((peer_id, resolved_edge)) = link_watcher.configured_roaming_target() {
                     let peers = link_watcher.live_peers();
                     if peers.iter().any(|p| p.device_id == peer_id) {
-                        if let Err(e) = link_watcher.open_input(&peer_id).await {
-                            tracing::debug!(%peer_id, %e, "input channel auto-reconnect retry");
-                        } else {
-                            tracing::info!(%peer_id, "input channel auto-reconnected successfully");
-                            if !status.active && link_watcher.watcher_attach_claim(&peer_id) {
+                        if !status.active && !pending_controller_recent {
+                            if link_watcher.watcher_attach_claim(&peer_id) {
                                 let result = link_watcher
                                     .input_tunnel_attach(
                                         &peer_id.to_string(),
@@ -434,6 +423,10 @@ pub(crate) async fn run(
                                     tracing::warn!(%peer_id, %e, "input tunnel auto-attach failed; will retry next tick");
                                 }
                             }
+                        } else if let Err(e) = link_watcher.open_input(&peer_id).await {
+                            tracing::debug!(%peer_id, %e, "input channel auto-reconnect retry");
+                        } else {
+                            tracing::info!(%peer_id, "input channel auto-reconnected successfully");
                         }
                     }
                 }

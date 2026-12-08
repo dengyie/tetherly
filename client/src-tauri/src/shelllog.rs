@@ -111,11 +111,16 @@ impl Write for RotatingLogFile {
     }
 }
 
-/// Open the shell log for append (creating parents, rotating when large).
-pub fn open() -> Option<(PathBuf, RotatingLogFile)> {
+/// Resolve the default platform `shell.log` path from environment variables.
+pub fn default_log_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let lad = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let path = log_path(std::env::consts::OS, home.as_deref(), lad.as_deref())?;
+    log_path(std::env::consts::OS, home.as_deref(), lad.as_deref())
+}
+
+/// Open the shell log for append (creating parents, rotating when large).
+pub fn open() -> Option<(PathBuf, RotatingLogFile)> {
+    let path = default_log_path()?;
     let writer = RotatingLogFile::open_at_with_limit(path.clone(), MAX_BYTES)?;
     Some((path, writer))
 }

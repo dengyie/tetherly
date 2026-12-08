@@ -49,6 +49,7 @@ pub const MICROPHONE_POLICY_FILE: &str = "microphone_policy.json";
 pub const BENCH_POLICY_FILE: &str = "bench_policy.json";
 pub const BANDWIDTH_PROFILES_FILE: &str = "bandwidth_profiles.json";
 pub const GESTURE_MAP_FILE: &str = "gesture_map.json";
+pub const PEER_NAMES_FILE: &str = "peer_names.json";
 pub const SEND_STAGING_DIR: &str = "send";
 pub const DEFAULT_MAX_HANDOFF_INBOX_ENTRIES: usize = 100;
 
@@ -112,17 +113,25 @@ fn set_private_directory_acl(path: &Path) -> std::io::Result<()> {
 
     const DACL_SECURITY_INFORMATION: u32 = 4;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
-    let path_w: Vec<u16> = path
+    let mut path_w: Vec<u16> = path
         .to_str()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF8 path"))?
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let current_sid = current_user_sid()?;
-    let system_sid = sid_from_string("S-1-5-18");
-    let admins_sid = sid_from_string("S-1-5-32-544");
+    let mut current_sid = current_user_sid()?;
+    let mut system_sid = sid_from_string("S-1-5-18");
+    let mut admins_sid = sid_from_string("S-1-5-32-544");
+    if std::mem::size_of_val(system_sid.as_slice()) < 8
+        || std::mem::size_of_val(admins_sid.as_slice()) < 8
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid builtin SID",
+        ));
+    }
     let mut entries = Vec::new();
-    for sid in [&current_sid, &system_sid, &admins_sid] {
+    for sid in [&mut current_sid, &mut system_sid, &mut admins_sid] {
         entries.push(EXPLICIT_ACCESS_W {
             grfAccessPermissions: FILE_ALL_ACCESS,
             grfAccessMode: SET_ACCESS,
@@ -132,7 +141,7 @@ fn set_private_directory_acl(path: &Path) -> std::io::Result<()> {
                 MultipleTrusteeOperation: 0,
                 TrusteeForm: TRUSTEE_IS_SID,
                 TrusteeType: 0,
-                ptstrName: sid.as_ptr() as *mut u16,
+                ptstrName: sid.as_mut_ptr() as *mut u16,
             },
         });
     }
@@ -152,7 +161,7 @@ fn set_private_directory_acl(path: &Path) -> std::io::Result<()> {
     }
     let rc = unsafe {
         SetNamedSecurityInfoW(
-            path_w.as_ptr() as *mut u16,
+            path_w.as_mut_ptr(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -171,9 +180,11 @@ fn set_private_directory_acl(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn current_user_sid() -> std::io::Result<Vec<u8>> {
+fn current_user_sid() -> std::io::Result<Vec<u64>> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, IsValidSid, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     let mut token = std::ptr::null_mut();
@@ -182,45 +193,70 @@ fn current_user_sid() -> std::io::Result<Vec<u8>> {
     }
     let mut needed = 0u32;
     unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
-    if needed == 0 {
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        let err = std::io::Error::last_os_error();
         unsafe {
             let _ = CloseHandle(token);
         }
-        return Err(std::io::Error::last_os_error());
+        return Err(if err.raw_os_error().unwrap_or(0) != 0 {
+            err
+        } else {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "TokenUser buffer size invalid",
+            )
+        });
     }
-    let mut buffer = vec![0u8; needed as usize];
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buffer = vec![0u64; words];
+    let buf_bytes = (words * std::mem::size_of::<u64>()) as u32;
     let ok = unsafe {
         GetTokenInformation(
             token,
             TokenUser,
             buffer.as_mut_ptr() as *mut _,
-            needed,
+            buf_bytes,
             &mut needed,
         )
+    };
+    let get_err = if ok == 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
     };
     unsafe {
         let _ = CloseHandle(token);
     }
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
+    if let Some(e) = get_err {
+        return Err(e);
+    }
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "TokenUser size underflow",
+        ));
     }
     let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
     let sid = user.User.Sid;
-    use windows_sys::Win32::Security::{GetLengthSid, IsValidSid};
-    if unsafe { IsValidSid(sid) } == 0 {
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid current SID",
         ));
     }
     let len = unsafe { GetLengthSid(sid) } as usize;
-    if len == 0 {
+    if len < 8 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid current SID length",
         ));
     }
-    Ok(unsafe { std::slice::from_raw_parts(sid as *const u8, len).to_vec() })
+    let sid_words = len.div_ceil(std::mem::size_of::<u64>());
+    let mut out = vec![0u64; sid_words];
+    unsafe {
+        std::ptr::copy_nonoverlapping(sid as *const u8, out.as_mut_ptr() as *mut u8, len);
+    }
+    Ok(out)
 }
 
 fn restrict_user_only(path: &Path) {
@@ -285,12 +321,14 @@ fn grant_identity_file_system_read(path: &Path) {
     let Some(path_str) = path.to_str() else {
         return;
     };
-    let path_w: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut path_w: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
 
     // SID strings avoid name-lookup flakiness on non-English Windows.
-    let system_sid = sid_from_string("S-1-5-18");
-    let admins_sid = sid_from_string("S-1-5-32-544");
-    if system_sid.len() < 8 || admins_sid.len() < 8 {
+    let mut system_sid = sid_from_string("S-1-5-18");
+    let mut admins_sid = sid_from_string("S-1-5-32-544");
+    if std::mem::size_of_val(system_sid.as_slice()) < 8
+        || std::mem::size_of_val(admins_sid.as_slice()) < 8
+    {
         return;
     }
 
@@ -310,7 +348,7 @@ fn grant_identity_file_system_read(path: &Path) {
     // LocalFree on every exit path below, never the interior DACL pointer.
     let rc = unsafe {
         GetNamedSecurityInfoW(
-            path_w.as_ptr() as *mut u16,
+            path_w.as_mut_ptr(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -330,14 +368,14 @@ fn grant_identity_file_system_read(path: &Path) {
         MultipleTrusteeOperation: 0,
         TrusteeForm: TRUSTEE_IS_SID,
         TrusteeType: 0,
-        ptstrName: system_sid.as_ptr() as *mut u16,
+        ptstrName: system_sid.as_mut_ptr() as *mut u16,
     };
     let admins_trustee = TRUSTEE_W {
         pMultipleTrustee: std::ptr::null_mut(),
         MultipleTrusteeOperation: 0,
         TrusteeForm: TRUSTEE_IS_SID,
         TrusteeType: 0,
-        ptstrName: admins_sid.as_ptr() as *mut u16,
+        ptstrName: admins_sid.as_mut_ptr() as *mut u16,
     };
     let entries = [
         EXPLICIT_ACCESS_W {
@@ -371,7 +409,7 @@ fn grant_identity_file_system_read(path: &Path) {
     // SetEntriesInAclW; owner/group/SACL params are unused (null).
     let rc2 = unsafe {
         SetNamedSecurityInfoW(
-            path_w.as_ptr() as *mut u16,
+            path_w.as_mut_ptr(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -392,11 +430,11 @@ fn grant_identity_file_system_read(path: &Path) {
     }
 }
 
-/// Parse a minimal `S-1-5-<a>` style SID string into its binary form.
-/// Returns an empty vec on malformed input. Only authority value 5 (NT) is
-/// supported — that covers LocalSystem (S-1-5-18) and builtin groups.
+/// Parse a minimal `S-1-5-<a>` style SID string into an 8-byte aligned binary
+/// buffer. Returns an empty vec on malformed input. Only authority value 5 (NT)
+/// is supported — that covers LocalSystem (S-1-5-18) and builtin groups.
 #[cfg(windows)]
-fn sid_from_string(s: &str) -> Vec<u8> {
+fn sid_from_string(s: &str) -> Vec<u64> {
     let parts: Vec<&str> = s.split('-').collect();
     // S-1-<authority>-<sub>...
     if parts.len() < 4 || parts[0] != "S" || parts[1] != "1" {
@@ -419,18 +457,27 @@ fn sid_from_string(s: &str) -> Vec<u8> {
     if subs.is_empty() || subs.len() > 15 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(8 + 4 * subs.len());
-    out.push(1); // revision
-    out.push(subs.len() as u8);
+    let byte_len = 8 + 4 * subs.len();
+    let mut raw = [0u8; 68];
+    raw[0] = 1; // revision
+    raw[1] = subs.len() as u8;
     // IdentifierAuthority is a 48-bit (6-byte) big-endian field; u64::to_be_bytes
     // yields 8, so drop the two leading zero bytes. Writing all 8 shifts every
     // following byte and produces an invalid SID (production 2026-11-12: the
     // granted ACEs showed up as unresolvable S-1-0-* trustees).
-    out.extend_from_slice(&authority.to_be_bytes()[2..]);
-    for sub in subs {
-        out.extend_from_slice(&sub.to_le_bytes());
+    raw[2..8].copy_from_slice(&authority.to_be_bytes()[2..]);
+    for (idx, sub) in subs.into_iter().enumerate() {
+        let start = 8 + idx * 4;
+        raw[start..start + 4].copy_from_slice(&sub.to_le_bytes());
     }
-    out
+    raw[..byte_len]
+        .chunks(8)
+        .map(|chunk| {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            u64::from_ne_bytes(buf)
+        })
+        .collect()
 }
 
 static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -529,6 +576,35 @@ pub fn save_node_name(dir: &Path, name: &str) -> Result<(), NodeStoreError> {
         name: name.trim().to_string(),
     })?;
     atomic_write(&dir.join(NODE_NAME_FILE), &bytes)?;
+    Ok(())
+}
+
+/// Load persisted last-known peer display names (`device_id -> hostname`).
+pub fn load_peer_names(dir: &Path) -> HashMap<String, String> {
+    let path = dir.join(PEER_NAMES_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<HashMap<String, String>>(&bytes) else {
+        return HashMap::new();
+    };
+    raw.into_iter()
+        .filter_map(|(k, v)| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(|c| c.is_control()) {
+                None
+            } else {
+                Some((k, trimmed.to_string()))
+            }
+        })
+        .collect()
+}
+
+/// Persist last-known peer display names atomically under `<data_dir>/peer_names.json`.
+pub fn save_peer_names(dir: &Path, names: &HashMap<String, String>) -> Result<(), NodeStoreError> {
+    ensure_dir(dir)?;
+    let bytes = serde_json::to_vec_pretty(names)?;
+    atomic_write(&dir.join(PEER_NAMES_FILE), &bytes)?;
     Ok(())
 }
 
@@ -1881,6 +1957,10 @@ pub struct TopologyLayout {
     pub neighbors: HashMap<DisplayEdge, EdgeNeighbor>,
     #[serde(default)]
     pub config: EdgeCrossingConfig,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub edge_versions: HashMap<String, tetherly_core::topology::PeerEdgeVersion>,
 }
 
 pub fn load_topology_layout(dir: &Path) -> TopologyLayout {
@@ -3942,6 +4022,8 @@ mod tests {
                 entry_return_grace_ms: 1000,
                 remote_speed_percent: 100,
             },
+            revision: 0,
+            edge_versions: HashMap::new(),
         };
         save_topology_layout(&dir, &custom_layout).unwrap();
         let loaded_layout = load_topology_layout(&dir);

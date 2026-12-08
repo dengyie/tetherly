@@ -153,6 +153,10 @@ export class WebCodecsH264Player {
 
   private decoder: VideoDecoder | null = null;
   private configuredCodec: string | null = null;
+  private hardwareAcceleration: HardwareAcceleration = "prefer-hardware";
+  private swFallbackAttempted = false;
+  private swProbeInFlight = false;
+  private ctx2d: CanvasRenderingContext2D | null = null;
   private waitingForKeyframe = true;
   private disposed = false;
   private failed = false;
@@ -197,7 +201,7 @@ export class WebCodecsH264Player {
   }
 
   submitPacket(pkt: ParsedH264Packet): boolean {
-    if (this.disposed || this.failed || !pkt.isH264 || pkt.data.byteLength === 0) {
+    if (this.disposed || this.failed || this.swProbeInFlight || !pkt.isH264 || pkt.data.byteLength === 0) {
       return false;
     }
 
@@ -251,6 +255,7 @@ export class WebCodecsH264Player {
       }
     }
     this.activeFrames.clear();
+    this.ctx2d = null;
     this.closeDecoder();
   }
 
@@ -266,7 +271,7 @@ export class WebCodecsH264Player {
     if (this.configuredCodec !== codec || this.decoder.state !== "configured") {
       this.decoder.configure({
         codec,
-        hardwareAcceleration: "prefer-hardware",
+        hardwareAcceleration: this.hardwareAcceleration,
         optimizeForLatency: true,
       });
       this.configuredCodec = codec;
@@ -300,7 +305,10 @@ export class WebCodecsH264Player {
         }
       }
 
-      const ctx = this.canvas.getContext("2d", { alpha: false });
+      if (!this.ctx2d) {
+        this.ctx2d = this.canvas.getContext("2d", { alpha: false });
+      }
+      const ctx = this.ctx2d;
       if (ctx && this.canvas.width > 0 && this.canvas.height > 0) {
         ctx.drawImage(frame, 0, 0, this.canvas.width, this.canvas.height);
       }
@@ -318,9 +326,48 @@ export class WebCodecsH264Player {
 
   private handleFailure(err: unknown): void {
     if (this.disposed || this.failed) return;
+    const error = err instanceof Error ? err : new Error(String(err));
+
+    if (
+      !this.swFallbackAttempted &&
+      this.hardwareAcceleration === "prefer-hardware" &&
+      typeof VideoDecoder !== "undefined" &&
+      typeof VideoDecoder.isConfigSupported === "function"
+    ) {
+      this.swFallbackAttempted = true;
+      this.swProbeInFlight = true;
+      const codec = this.configuredCodec ?? this.defaultCodec;
+      this.closeDecoder();
+      void VideoDecoder.isConfigSupported({
+        codec,
+        hardwareAcceleration: "prefer-software",
+        optimizeForLatency: true,
+      })
+        .then((res) => {
+          this.swProbeInFlight = false;
+          if (this.disposed || this.failed) return;
+          if (res?.supported) {
+            this.hardwareAcceleration = "prefer-software";
+            this.waitingForKeyframe = true;
+            this.onNeedKeyframe?.();
+          } else {
+            this.failed = true;
+            this.closeDecoder();
+            this.onError?.(error);
+          }
+        })
+        .catch(() => {
+          this.swProbeInFlight = false;
+          if (this.disposed || this.failed) return;
+          this.failed = true;
+          this.closeDecoder();
+          this.onError?.(error);
+        });
+      return;
+    }
+
     this.failed = true;
     this.closeDecoder();
-    const error = err instanceof Error ? err : new Error(String(err));
     this.onError?.(error);
   }
 

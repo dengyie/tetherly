@@ -4,6 +4,12 @@
 // the Tauri loopback proxy.
 import type {
   Activity,
+  AudioAttachRequest,
+  AudioDecision,
+  AudioDetachRequest,
+  AudioPolicyDto,
+  AudioPolicyPatch,
+  AudioStatus,
   AuditClearReport,
   AuditTrail,
   AutoAcceptPolicyDto,
@@ -96,6 +102,8 @@ import type {
   Topology,
   TopologyConfigPatch,
   TopologyConfigReport,
+  TopologyLayoutPutReport,
+  TopologyLayoutPutRequest,
   TopologyLinkReport,
   TopologyLinkRequest,
   TopologyPolicy,
@@ -131,6 +139,10 @@ export type SysTelemetry = {
     total_memory_formatted: string | null;
   };
   timestamp_ms: number;
+};
+
+export type TopologyLinkInput = Omit<TopologyLinkRequest, "replace_other_edges"> & {
+  replace_other_edges?: boolean;
 };
 
 export class Api {
@@ -196,8 +208,11 @@ export class Api {
   topologyPolicy(): Promise<TopologyPolicy> {
     return this.t.request("GET", "/api/v1/topology/policy");
   }
-  linkEdge(req: TopologyLinkRequest): Promise<TopologyLinkReport> {
+  linkEdge(req: TopologyLinkInput): Promise<TopologyLinkReport> {
     return this.t.request("POST", "/api/v1/topology/links", req);
+  }
+  putTopologyLayout(body: TopologyLayoutPutRequest): Promise<TopologyLayoutPutReport> {
+    return this.t.request("PUT", "/api/v1/topology/layout", body);
   }
   unlinkEdge(req: TopologyUnlinkRequest): Promise<TopologyUnlinkReport> {
     return this.t.request("POST", "/api/v1/topology/unlinks", req);
@@ -303,6 +318,21 @@ export class Api {
   screenSnapshot(format: "png" | "bmp_base64" = "png"): Promise<ScreenSnapshot> {
     const q = format === "png" ? "?format=png" : "";
     return this.t.request("GET", `/api/v1/screen/snapshot${q}`);
+  }
+  audioStatus(): Promise<AudioStatus> {
+    return this.t.request("GET", "/api/v1/audio");
+  }
+  audioAttach(req: AudioAttachRequest = {}): Promise<AudioDecision> {
+    return this.t.request("POST", "/api/v1/audio/attach", req);
+  }
+  audioDetach(req: AudioDetachRequest = {}): Promise<AudioDecision> {
+    return this.t.request("POST", "/api/v1/audio/detach", req);
+  }
+  audioPolicy(): Promise<AudioPolicyDto> {
+    return this.t.request("GET", "/api/v1/audio/policy");
+  }
+  patchAudioPolicy(patch: AudioPolicyPatch): Promise<AudioPolicyDto> {
+    return this.t.request("PATCH", "/api/v1/audio/policy", patch);
   }
   patchProfile(id: string, patch: Partial<PeerProfilePatch>): Promise<PeerProfileUpdated> {
     return this.t.request("PATCH", `/api/v1/profiles/${encodeURIComponent(id)}`, patch);

@@ -198,42 +198,62 @@ pub fn insert_foreground(code: &str) -> Result<InsertionPlan, CoreError> {
 #[cfg(windows)]
 pub(super) fn windows_insert(code: &str) -> Result<InsertionPlan, CoreError> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowExA, GetForegroundWindow, GetWindowLongA, IsWindow, SendMessageA, GWL_STYLE,
-        WM_SETTEXT,
+        FindWindowExW, GetForegroundWindow, GetWindowLongW, IsWindow, SendMessageTimeoutW,
+        GWL_STYLE, SMTO_ABORTIFHUNG, WM_SETTEXT,
     };
 
     const ES_READONLY: i32 = 0x0800;
     const WM_GETTEXTLENGTH: u32 = 0x000E;
     const WM_GETTEXT: u32 = 0x000D;
-    const EDIT_CLASS: [u8; 5] = *b"Edit\0";
+    const MSG_TIMEOUT_MS: u32 = 200;
+    let edit_class: [u16; 5] = [b'E' as u16, b'd' as u16, b'i' as u16, b't' as u16, 0];
 
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_null() || IsWindow(fg) == 0 {
             return Err(CoreError::InsertRefused("no foreground window".into()));
         }
-        let mut hwnd = FindWindowExA(
+        let mut hwnd = FindWindowExW(
             fg,
             std::ptr::null_mut(),
-            EDIT_CLASS.as_ptr(),
+            edit_class.as_ptr(),
             std::ptr::null(),
         );
         if hwnd.is_null() {
             hwnd = fg;
         }
-        let style = GetWindowLongA(hwnd, GWL_STYLE);
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
         let read_only = (style & ES_READONLY) != 0;
-        let len = SendMessageA(hwnd, WM_GETTEXTLENGTH, 0, 0);
-        let current = if len > 0 {
-            let mut buf = vec![0u8; len as usize + 2];
-            let n = SendMessageA(
+        let mut len_res: usize = 0;
+        let len_ok = SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXTLENGTH,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            MSG_TIMEOUT_MS,
+            &mut len_res,
+        );
+        let current = if len_ok != 0 && len_res > 0 {
+            let cap = len_res.min(1024 * 1024) + 2;
+            let mut buf = vec![0u16; cap];
+            let mut n: usize = 0;
+            let got = SendMessageTimeoutW(
                 hwnd,
                 WM_GETTEXT,
-                buf.len() as usize,
+                buf.len(),
                 buf.as_mut_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                MSG_TIMEOUT_MS,
+                &mut n,
             );
-            if n > 0 {
-                String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+            if got != 0 && n > 0 {
+                let bounded = n.min(buf.len());
+                let end = buf[..bounded]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(bounded);
+                String::from_utf16_lossy(&buf[..end])
             } else {
                 String::new()
             }
@@ -244,9 +264,22 @@ pub(super) fn windows_insert(code: &str) -> Result<InsertionPlan, CoreError> {
             let full = insertion_plan(Some(current.as_str()), Some(code), false)
                 .value
                 .unwrap_or_else(|| typed.to_string());
-            let mut cstr = full.into_bytes();
-            cstr.push(0);
-            SendMessageA(hwnd, WM_SETTEXT, 0, cstr.as_ptr() as isize);
+            let mut wide: Vec<u16> = full.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut set_res: usize = 0;
+            if SendMessageTimeoutW(
+                hwnd,
+                WM_SETTEXT,
+                0,
+                wide.as_mut_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                MSG_TIMEOUT_MS,
+                &mut set_res,
+            ) == 0
+            {
+                return Err(CoreError::InsertRefused(
+                    "foreground window did not respond to WM_SETTEXT".into(),
+                ));
+            }
             Ok(())
         })
     }

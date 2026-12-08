@@ -50,6 +50,54 @@ impl TrayState {
     }
 }
 
+/// Human-readable tray status text for a structured [`crate::events::OfflineReason`].
+pub fn offline_reason_status_line(reason: crate::events::OfflineReason) -> &'static str {
+    match reason {
+        crate::events::OfflineReason::Refused => "daemon 未运行",
+        crate::events::OfflineReason::AuthFailed => "daemon 鉴权失败",
+        crate::events::OfflineReason::TimedOut => "daemon 响应超时",
+        crate::events::OfflineReason::Disconnected => "daemon 连接已断开",
+    }
+}
+
+/// Human-readable tray tooltip for a structured [`crate::events::OfflineReason`].
+pub fn offline_reason_tooltip(reason: crate::events::OfflineReason) -> &'static str {
+    match reason {
+        crate::events::OfflineReason::Refused => "Tetherly · daemon 未运行",
+        crate::events::OfflineReason::AuthFailed => "Tetherly · daemon 鉴权失败",
+        crate::events::OfflineReason::TimedOut => "Tetherly · daemon 响应超时",
+        crate::events::OfflineReason::Disconnected => "Tetherly · daemon 连接已断开",
+    }
+}
+
+/// Pure enablement and label state for native tray menu items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayMenuState {
+    pub toggle_enabled: bool,
+    pub toggle_label: &'static str,
+    pub sync_clip_enabled: bool,
+    pub reclaim_enabled: bool,
+    pub reconnect_enabled: bool,
+    pub restart_daemon_enabled: bool,
+}
+
+impl TrayMenuState {
+    pub fn for_state(state: TrayState, reclaim_allowed: bool) -> Self {
+        let online = state != TrayState::Offline;
+        Self {
+            toggle_enabled: online,
+            toggle_label: match state {
+                TrayState::Paused => "恢复共享",
+                _ => "暂停共享",
+            },
+            sync_clip_enabled: online,
+            reclaim_enabled: online && reclaim_allowed,
+            reconnect_enabled: true,
+            restart_daemon_enabled: true,
+        }
+    }
+}
+
 /// The slices of the snapshot/events this module folds.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TrayFold {
@@ -940,5 +988,27 @@ mod tests {
             preferred_device_name("tdev_abc", "DESKTOP-QAU15K5", Some("联通云Win")),
             "联通云Win"
         );
+    }
+
+    #[test]
+    fn cold_start_offline_disables_toggle_and_enables_recovery() {
+        let offline = TrayMenuState::for_state(TrayState::Offline, true);
+        assert!(
+            !offline.toggle_enabled,
+            "toggle must stay disabled while offline"
+        );
+        assert!(!offline.sync_clip_enabled);
+        assert!(!offline.reclaim_enabled);
+        assert!(offline.reconnect_enabled);
+        assert!(offline.restart_daemon_enabled);
+
+        let paused = TrayMenuState::for_state(TrayState::Paused, false);
+        assert!(paused.toggle_enabled);
+        assert_eq!(paused.toggle_label, "恢复共享");
+        assert!(paused.sync_clip_enabled);
+
+        let local = TrayMenuState::for_state(TrayState::Local, false);
+        assert!(local.toggle_enabled);
+        assert_eq!(local.toggle_label, "暂停共享");
     }
 }

@@ -231,7 +231,7 @@ describe("layout editor", () => {
         device_id: "self",
         name: "mac",
         platform: "macos",
-        version: "0.6.1",
+        version: "0.6.2",
         api: 1,
         pid: 1,
         uptime_secs: 10,
@@ -313,7 +313,7 @@ describe("layout editor", () => {
         device_id: "self",
         name: "mac",
         platform: "macos",
-        version: "0.6.1",
+        version: "0.6.2",
         api: 1,
         pid: 1,
         uptime_secs: 10,
@@ -399,7 +399,7 @@ describe("layout editor", () => {
         device_id: "self",
         name: "mac-local",
         platform: "macos",
-        version: "0.6.1",
+        version: "0.6.2",
         api: 1,
         pid: 1,
         uptime_secs: 10,
@@ -445,11 +445,16 @@ describe("layout editor", () => {
     await fireEvent.pointerUp(canvas);
 
     await waitFor(() =>
-      expect(t.calls.some((c) => c.path === "/api/v1/topology/unlinks" && (c.body as { edge?: string }).edge === "top")).toBe(true),
+      expect(
+        t.calls.some(
+          (c) =>
+            c.path === "/api/v1/topology/links" &&
+            (c.body as { peer?: string; replace_other_edges?: boolean }).peer === "d2" &&
+            (c.body as { replace_other_edges?: boolean }).replace_other_edges === true,
+        ),
+      ).toBe(true),
     );
-    await waitFor(() =>
-      expect(t.calls.some((c) => c.path === "/api/v1/topology/links" && (c.body as { peer?: string }).peer === "d2")).toBe(true),
-    );
+    expect(t.calls.some((c) => c.path === "/api/v1/topology/unlinks")).toBe(false);
   });
 
   it("snaps a wide Windows desktop dragged above Mac with small horizontal shift to top instead of right", async () => {
@@ -463,7 +468,7 @@ describe("layout editor", () => {
         device_id: "self",
         name: "mac-local",
         platform: "macos",
-        version: "0.6.1",
+        version: "0.6.2",
         api: 1,
         pid: 1,
         uptime_secs: 10,
@@ -504,5 +509,40 @@ describe("layout editor", () => {
       peer: "d1",
       peer_edge: "bottom",
     });
+
+    // Clicking "撤销上次调整" restores the pre-move layout via PUT /api/v1/topology/layout.
+    const undoBtn = await screen.findByTestId("undo-layout-btn");
+    await fireEvent.click(undoBtn);
+    await waitFor(() => expect(t.calls.some((c) => c.method === "PUT" && c.path === "/api/v1/topology/layout")).toBe(true));
+  });
+
+  it("shows a warning toast when topology link returns a conflict", async () => {
+    const t = new MockTransport((method, path) => {
+      if (method === "POST" && path === "/api/v1/topology/links") {
+        return { ok: true, applied: true, conflict: "右侧邻接与多跳链路冲突" };
+      }
+      return undefined;
+    });
+    render(Layout, {
+      data: layout(),
+      devices: {
+        byId: new Map([
+          ["d1", device("d1", "WIN")],
+          ["d2", device("d2", "PAD", { online: false })],
+        ]),
+        loaded: true,
+      },
+      api: new Api(t),
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: /左侧 · 未配置/ }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: /PAD/ }));
+
+    await waitFor(() =>
+      expect(t.calls.some((c) => c.method === "POST" && c.path === "/api/v1/topology/links")).toBe(true),
+    );
+    const { toasts } = await import("./ui/toast");
+    const { get } = await import("svelte/store");
+    expect(get(toasts).some((item) => item.message.includes("右侧邻接与多跳链路冲突"))).toBe(true);
   });
 });

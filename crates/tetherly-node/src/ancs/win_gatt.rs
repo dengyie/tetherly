@@ -40,7 +40,7 @@ use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothLEDevice};
 use windows::Foundation::Collections::IVectorView;
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use crate::ancs::AncsInbound;
 
@@ -165,6 +165,14 @@ fn guid(canonical: &str) -> Result<GUID, String> {
 
 // --------------------------------------------------------------- driver
 
+struct ComApartmentGuard;
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
 /// Owns the WinRT objects for the life of one process: establish a session,
 /// serve commands until the phone goes away, then back off and try again.
 fn driver(address: u64, out: UnboundedSender<AncsInbound>, cmd: Receiver<Cmd>) {
@@ -176,6 +184,7 @@ fn driver(address: u64, out: UnboundedSender<AncsInbound>, cmd: Receiver<Cmd>) {
         tracing::error!(error = %WinError::from(hr), "ancs: COM apartment unavailable; BLE stays off");
         return;
     }
+    let _com_guard = ComApartmentGuard;
 
     let mut attempt = 0u32;
     loop {

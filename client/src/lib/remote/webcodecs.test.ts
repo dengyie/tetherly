@@ -388,4 +388,80 @@ describe("WebCodecs H.264 parser and player", () => {
     expect(player.isWaitingForKeyframe).toBe(false);
     expect(decoded).toEqual(["key", "key"]);
   });
+
+  it("falls back to prefer-software via isConfigSupported before failing and caches getContext(2d)", async () => {
+    const configs: Array<{ hardwareAcceleration?: string }> = [];
+    const outputCallbacks: Array<(f: VideoFrame) => void> = [];
+    let errorCallback: ((err: Error) => void) | null = null;
+    const isConfigSupported = vi.fn(async () => ({ supported: true }));
+
+    class FallbackDecoder {
+      state: CodecState = "unconfigured";
+      decodeQueueSize = 0;
+      static isConfigSupported = isConfigSupported;
+      constructor(init: { output: (f: VideoFrame) => void; error: (err: Error) => void }) {
+        outputCallbacks.push(init.output);
+        errorCallback = init.error;
+      }
+      configure(cfg: { hardwareAcceleration?: string }) {
+        configs.push(cfg);
+        this.state = "configured";
+      }
+      decode() {}
+      reset() {
+        this.state = "unconfigured";
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+    class FakeChunk {
+      constructor(_init: unknown) {}
+    }
+
+    globalThis.VideoDecoder = FallbackDecoder as unknown as typeof VideoDecoder;
+    globalThis.EncodedVideoChunk = FakeChunk as unknown as typeof EncodedVideoChunk;
+
+    const canvas = document.createElement("canvas");
+    const drawImage = vi.fn();
+    const getContextSpy = vi.fn(() => ({ drawImage } as unknown as CanvasRenderingContext2D));
+    canvas.getContext = getContextSpy as unknown as typeof canvas.getContext;
+
+    const onNeedKeyframe = vi.fn();
+    const onError = vi.fn();
+    const player = new WebCodecsH264Player({ canvas, onNeedKeyframe, onError });
+
+    const idr = parseH264Packet(
+      buildH264Packet({
+        gen: 1,
+        seq: 1,
+        width: 640,
+        height: 360,
+        flags: H264_FLAG_IDR | H264_FLAG_H264,
+        tsUs: 1000,
+        payload: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1e, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88]),
+      }),
+    )!;
+
+    expect(player.submitPacket(idr)).toBe(true);
+    expect(configs[0]?.hardwareAcceleration).toBe("prefer-hardware");
+
+    // Simulate hardware decoder error -> probes prefer-software, requests keyframe, does NOT emit fatal onError
+    errorCallback!(new Error("hw unsupported"));
+    await vi.waitFor(() => expect(isConfigSupported).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(onNeedKeyframe).toHaveBeenCalledTimes(1));
+    expect(onError).not.toHaveBeenCalled();
+
+    // Next IDR reconfigures with prefer-software
+    expect(player.submitPacket(idr)).toBe(true);
+    expect(configs[1]?.hardwareAcceleration).toBe("prefer-software");
+
+    // Outputting multiple frames calls getContext("2d", { alpha: false }) only once (cached)
+    const emit = outputCallbacks[outputCallbacks.length - 1]!;
+    emit({ codedWidth: 640, codedHeight: 360, displayWidth: 640, displayHeight: 360, timestamp: 1, close: vi.fn() } as unknown as VideoFrame);
+    emit({ codedWidth: 640, codedHeight: 360, displayWidth: 640, displayHeight: 360, timestamp: 2, close: vi.fn() } as unknown as VideoFrame);
+    expect(getContextSpy).toHaveBeenCalledTimes(1);
+    expect(getContextSpy).toHaveBeenCalledWith("2d", { alpha: false });
+    expect(drawImage).toHaveBeenCalledTimes(2);
+  });
 });

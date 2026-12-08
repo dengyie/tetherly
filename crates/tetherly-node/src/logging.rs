@@ -213,6 +213,144 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// Remove older `*.dmp` files in `dir`, retaining at most `keep_newest`.
+pub fn prune_old_crash_dumps(dir: &Path, keep_newest: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dumps: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            let is_dmp = p
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dmp"));
+            if !is_dmp {
+                return None;
+            }
+            let modified = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().or_else(|_| m.created()).ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, p))
+        })
+        .collect();
+    if dumps.len() <= keep_newest {
+        return;
+    }
+    dumps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in dumps.into_iter().skip(keep_newest) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Install an unhandled-exception minidump handler on Windows (writes up to 5
+/// newest `*.dmp` files into `crash_dump_dir(data_dir)` via dynamically loaded
+/// `dbghelp.dll!MiniDumpWriteDump`). No-op on non-Windows targets.
+pub fn install_crash_dump_handler(data_dir: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        static CRASH_DUMP_DIR: OnceLock<PathBuf> = OnceLock::new();
+        let dir = crate::platform::crash_dump_dir(data_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = CRASH_DUMP_DIR.set(dir);
+
+        #[repr(C)]
+        struct MinidumpExceptionInformation {
+            thread_id: u32,
+            exception_pointers: *const core::ffi::c_void,
+            client_pointers: i32,
+        }
+
+        type MiniDumpWriteDumpFn = unsafe extern "system" fn(
+            h_process: *mut core::ffi::c_void,
+            process_id: u32,
+            h_file: *mut core::ffi::c_void,
+            dump_type: u32,
+            exception_param: *const MinidumpExceptionInformation,
+            user_stream_param: *const core::ffi::c_void,
+            callback_param: *const core::ffi::c_void,
+        ) -> i32;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetUnhandledExceptionFilter(
+                lpTopLevelExceptionFilter: Option<
+                    unsafe extern "system" fn(*const core::ffi::c_void) -> i32,
+                >,
+            ) -> *mut core::ffi::c_void;
+            fn LoadLibraryW(lpLibFileName: *const u16) -> *mut core::ffi::c_void;
+            fn GetProcAddress(
+                hModule: *mut core::ffi::c_void,
+                lpProcName: *const u8,
+            ) -> *mut core::ffi::c_void;
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn GetCurrentProcessId() -> u32;
+            fn GetCurrentThreadId() -> u32;
+        }
+
+        unsafe extern "system" fn exception_filter(
+            exception_pointers: *const core::ffi::c_void,
+        ) -> i32 {
+            const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+            const MINI_DUMP_NORMAL: u32 = 0x0000_0000;
+            static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+            if IN_HANDLER.swap(true, AtomicOrdering::SeqCst) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            if let Some(dir) = CRASH_DUMP_DIR.get() {
+                let _ = std::fs::create_dir_all(dir);
+                prune_old_crash_dumps(dir, 4);
+                let ts_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let pid = GetCurrentProcessId();
+                let dump_path = dir.join(format!("crash-{ts_ms}-pid{pid}.dmp"));
+                if let Ok(file) = std::fs::File::create(&dump_path) {
+                    let dbghelp_w: Vec<u16> = "dbghelp.dll\0".encode_utf16().collect();
+                    let hmod = LoadLibraryW(dbghelp_w.as_ptr());
+                    if !hmod.is_null() {
+                        let proc = GetProcAddress(hmod, c"MiniDumpWriteDump".as_ptr().cast());
+                        if !proc.is_null() {
+                            let mini_dump_write_dump: MiniDumpWriteDumpFn =
+                                std::mem::transmute(proc);
+                            let mei = MinidumpExceptionInformation {
+                                thread_id: GetCurrentThreadId(),
+                                exception_pointers,
+                                client_pointers: 0,
+                            };
+                            let _ = mini_dump_write_dump(
+                                GetCurrentProcess(),
+                                pid,
+                                file.as_raw_handle(),
+                                MINI_DUMP_NORMAL,
+                                &mei,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                            );
+                        }
+                    }
+                }
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+
+        unsafe {
+            SetUnhandledExceptionFilter(Some(exception_filter));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+    }
+}
+
 /// Human text of a panic payload (`&str` / `String`, else a placeholder).
 pub fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -653,5 +791,25 @@ mod tests {
             assert!(ctl.set("tetherly=loud").is_err());
             assert_eq!(ctl.current(), "info", "a rejected spec changes nothing");
         });
+    }
+
+    #[test]
+    fn prune_old_crash_dumps_retains_newest_entries() {
+        let d = tmpdir("prune-dumps");
+        for i in 0..7 {
+            let p = d.join(format!("crash-{i}.dmp"));
+            std::fs::write(&p, b"dmp").unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::fs::write(d.join("keep.txt"), b"not a dump").unwrap();
+        prune_old_crash_dumps(&d, 5);
+        let remaining_dmps: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("dmp"))
+            .collect();
+        assert_eq!(remaining_dmps.len(), 5);
+        assert!(d.join("keep.txt").is_file());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

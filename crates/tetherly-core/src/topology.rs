@@ -213,6 +213,15 @@ impl EdgeCrossingConfig {
     }
 }
 
+/// Per-peer CRDT edge version tracked across nodes so concurrent link/unlink
+/// and offline restarts converge deterministically without resurrecting stale edges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEdgeVersion {
+    pub lamport: u64,
+    pub writer_id: String,
+    pub linked: bool,
+}
+
 /// Wire frame broadcasting or reporting spatial display topology and neighbors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TopologyStateFrame {
@@ -224,6 +233,12 @@ pub struct TopologyStateFrame {
     pub config: EdgeCrossingConfig,
     #[serde(default)]
     pub timestamp_ms: u64,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub is_reply: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub edge_versions: HashMap<String, PeerEdgeVersion>,
 }
 
 impl TopologyStateFrame {
@@ -237,7 +252,15 @@ impl TopologyStateFrame {
         crate::frame::truncate_utf8(&mut self.device_id, 64);
         for neighbor in self.neighbors.values_mut() {
             crate::frame::truncate_utf8(&mut neighbor.peer_id, 64);
-            neighbor.offset = neighbor.offset.clamp(-8192, 8192);
+            neighbor.offset = neighbor
+                .offset
+                .clamp(TopologyValidator::MIN_OFFSET, TopologyValidator::MAX_OFFSET);
+        }
+        let raw_versions = std::mem::take(&mut self.edge_versions);
+        for (mut k, mut v) in raw_versions.into_iter().take(128) {
+            crate::frame::truncate_utf8(&mut k, 64);
+            crate::frame::truncate_utf8(&mut v.writer_id, 64);
+            self.edge_versions.insert(k, v);
         }
     }
 
@@ -278,6 +301,9 @@ impl TopologyValidator {
     pub const MAX_WIDTH: u32 = 15360; // 16K
     pub const MIN_HEIGHT: u32 = 240;
     pub const MAX_HEIGHT: u32 = 8640;
+
+    pub const MIN_OFFSET: i32 = -4096;
+    pub const MAX_OFFSET: i32 = 4096;
 
     pub const MIN_SCALE: f32 = 0.5;
     pub const MAX_SCALE: f32 = 4.0;
@@ -686,6 +712,16 @@ mod tests {
             neighbors,
             config: EdgeCrossingConfig::default(),
             timestamp_ms: 123456789,
+            revision: 3,
+            is_reply: false,
+            edge_versions: HashMap::from([(
+                "peer_b".to_string(),
+                PeerEdgeVersion {
+                    lamport: 4,
+                    writer_id: "peer_a".to_string(),
+                    linked: true,
+                },
+            )]),
         };
 
         let inner = frame.to_frame().unwrap();
@@ -764,6 +800,9 @@ mod tests {
             neighbors: HashMap::new(),
             config: EdgeCrossingConfig::default(),
             timestamp_ms: 0,
+            revision: 0,
+            is_reply: false,
+            edge_versions: HashMap::new(),
         };
         frame.neighbors.insert(
             DisplayEdge::Right,
@@ -831,5 +870,21 @@ mod tests {
         );
         assert_eq!(rx, 3839);
         assert_eq!(ry, 1081, "same-edge fallback must round to nearest");
+    }
+
+    #[test]
+    fn legacy_topology_frame_without_crdt_fields_decodes_with_defaults() {
+        let legacy_json = br#"{
+            "device_id": "tdev_old",
+            "display": {"width": 1920, "height": 1080, "scale_factor": 1.0},
+            "neighbors": {},
+            "config": {"resistance_px": 15},
+            "timestamp_ms": 42
+        }"#;
+        let mut frame = TopologyStateFrame::from_payload(legacy_json).unwrap();
+        assert_eq!(frame.revision, 0);
+        assert!(!frame.is_reply);
+        assert!(frame.edge_versions.is_empty());
+        frame.sanitize();
     }
 }

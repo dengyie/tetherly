@@ -70,6 +70,7 @@ export async function runScreenFramePump(opts: {
   paintFrame: (decoded: DecodedBinaryFrame) => boolean;
   onPainted: (decoded: DecodedBinaryFrame, fps: number | null) => void;
   onError?: (err: unknown) => void;
+  onTransportError?: (err: unknown, errStreak: number) => void;
   isCancelled: () => boolean;
   signal: AbortSignal;
   now?: () => number;
@@ -131,6 +132,7 @@ export async function runScreenFramePump(opts: {
       }
       const delay = ERROR_BACKOFF_MS[Math.min(errStreak, ERROR_BACKOFF_MS.length - 1)];
       errStreak += 1;
+      opts.onTransportError?.(err, errStreak);
       await sleep(delay);
     }
   }
@@ -151,6 +153,7 @@ export async function runH264FramePump(opts: {
   onNeedKeyframe?: () => void;
   onFallback?: (reason: string) => void;
   onError?: (err: unknown) => void;
+  onTransportError?: (err: unknown, errStreak: number) => void;
   isCancelled: () => boolean;
   signal: AbortSignal;
   now?: () => number;
@@ -255,6 +258,7 @@ export async function runH264FramePump(opts: {
       }
       const delay = ERROR_BACKOFF_MS[Math.min(errStreak, ERROR_BACKOFF_MS.length - 1)];
       errStreak += 1;
+      opts.onTransportError?.(err, errStreak);
       await sleep(delay);
     }
   }

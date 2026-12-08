@@ -2,9 +2,10 @@
   import { untrack } from "svelte";
   import type { Device, PeerProfilePatch } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
-  import { deviceDisplayName, effectiveAlias } from "../lib/stores/devices";
-  import { withToast } from "../lib/ui/toast";
+  import { deviceDisplayName, effectiveAlias, validateDisplayName } from "../lib/stores/devices";
+  import { pushToast, withToast } from "../lib/ui/toast";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
+  import EditableHeading from "../lib/ui/EditableHeading.svelte";
   import SideDrawer from "../lib/ui/SideDrawer.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
@@ -56,7 +57,7 @@
   let detailId: string | null = $state(null);
   const selectedDevice = $derived(detailId ? (list.find((d) => d.id === detailId) ?? null) : null);
   let aliasDraftId: string | null = null;
-  let aliasDraft = $state("");
+  let aliasEditing = $state(false);
   let groupDraft = $state("");
   let deviceTypeDraft = $state("other");
   let confirmForget: Device | null = $state(null);
@@ -73,9 +74,9 @@
     const id = detailId;
     if (id !== aliasDraftId) {
       aliasDraftId = id;
+      aliasEditing = false;
       lastProbe = null;
       const dev = id ? untrack(() => list.find((d) => d.id === id) ?? null) : null;
-      aliasDraft = dev ? (effectiveAlias(dev) ?? "") : "";
       groupDraft = dev?.group ?? "";
       deviceTypeDraft = dev?.device_type ?? "other";
     }
@@ -125,33 +126,49 @@
       setBusy(id, false);
     }
   }
-  const connect = (d: Device) => run(d.id, () => api.connectDevice(d.id), `正在连接 ${d.name}…`);
-  const disconnect = (d: Device) => run(d.id, () => api.disconnectDevice(d.id), `已断开 ${d.name}`);
-  const ping = (d: Device) => run(d.id, () => api.pingDevice(d.id), `已发送 Ping 至 ${d.name}`);
+  const connect = (d: Device) => run(d.id, () => api.connectDevice(d.id), `正在连接 ${deviceDisplayName(d)}…`);
+  const disconnect = (d: Device) => run(d.id, () => api.disconnectDevice(d.id), `已断开 ${deviceDisplayName(d)}`);
+  const ping = (d: Device) => run(d.id, () => api.pingDevice(d.id), `已发送 Ping 至 ${deviceDisplayName(d)}`);
   const probe = (d: Device) =>
     run(d.id, async () => {
       const rep = await api.probeDevice(d.id);
       lastProbe = rep;
       return rep;
-    }, `已完成链路探测：${d.name}`);
-  const attach = (d: Device) => run(d.id, () => api.attachInput({ peer: d.id }), `正在将键鼠切入 ${d.name}`);
-  const block = (d: Device) => run(d.id, () => api.blockDevice(d.id), `已屏蔽 ${d.name}`);
-  const unblock = (d: Device) => run(d.id, () => api.unblockDevice(d.id), `已解除屏蔽 ${d.name}`);
+    }, `已完成链路探测：${deviceDisplayName(d)}`);
+  const attach = (d: Device) => run(d.id, () => api.attachInput({ peer: d.id }), `正在将键鼠切入 ${deviceDisplayName(d)}`);
+  const block = (d: Device) => run(d.id, () => api.blockDevice(d.id), `已屏蔽 ${deviceDisplayName(d)}`);
+  const unblock = (d: Device) => run(d.id, () => api.unblockDevice(d.id), `已解除屏蔽 ${deviceDisplayName(d)}`);
   const forgetConfirmed = async () => {
     if (!confirmForget) return;
     const target = confirmForget;
     confirmForget = null;
     if (detailId === target.id) detailId = null;
-    await run(target.id, () => api.forgetDevice(target.id), `已忘记 ${target.name}`);
+    await run(target.id, () => api.forgetDevice(target.id), `已忘记 ${deviceDisplayName(target)}`);
   };
-  const saveAlias = (d: Device) => {
-    const next = aliasDraft.trim();
-    void run(
-      d.id,
-      () => api.patchDevice(d.id, { alias: next }),
-      next ? `已更新备注为 ${next}` : "已清除设备备注",
-    );
-  };
+  async function commitAlias(d: Device, rawNext: string) {
+    const trimmed = rawNext.trim();
+    if (trimmed.length > 0) {
+      const err = validateDisplayName(trimmed);
+      if (err) {
+        pushToast(err, "error");
+        throw new Error(err);
+      }
+    }
+    const currentAlias = effectiveAlias(d);
+    const clearToDefault = trimmed.length === 0 || trimmed === d.name;
+    if (clearToDefault && !currentAlias) return;
+    if (!clearToDefault && trimmed === currentAlias) return;
+    setBusy(d.id, true);
+    try {
+      await api.patchDevice(d.id, { alias: clearToDefault ? "" : trimmed });
+      pushToast(clearToDefault ? "已清除设备备注" : `已更新备注为 ${trimmed}`, "success");
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : String(e), "error");
+      throw e;
+    } finally {
+      setBusy(d.id, false);
+    }
+  }
   const DEVICE_TYPES: ReadonlyArray<{ value: string; label: string }> = [
     { value: "desktop", label: "桌面主机" },
     { value: "laptop", label: "笔记本" },
@@ -359,7 +376,7 @@
       <div class="row hov">
         <span class="ic lg"><Icon name="shield-off" size={15} /></span>
         <div class="main">
-          <div class="name">{d.name}</div>
+          <div class="name">{deviceDisplayName(d)}</div>
           {#if d.block_reason}<div class="sub">{d.block_reason}</div>{/if}
         </div>
         <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => unblock(d)}>解除屏蔽</button>
@@ -378,12 +395,27 @@
         <div class="row compact"><div class="main name">往返延迟</div><span class="val mono">{selectedDevice.rtt_ms != null ? `${selectedDevice.rtt_ms} ms` : "—"}</span></div>
       </div>
 
-      <form class="flex items-center gap-2" onsubmit={(e) => { e.preventDefault(); saveAlias(selectedDevice); }}>
-        <input class="input flex-1" bind:value={aliasDraft} placeholder="设备备注名（留空可清除）" aria-label="设备备注名" />
-        <button type="submit" class="btn btn-sm btn-primary" disabled={busyIds.has(selectedDevice.id)}>
-          {aliasDraft.trim() ? "保存备注" : "清除备注"}
-        </button>
-      </form>
+      <div class="list">
+        <div class="row compact gap-3">
+          <span class="text-[12px] text-[var(--muted)] shrink-0">备注名</span>
+          <div class="min-w-0 flex-1">
+            <EditableHeading
+              size="sm"
+              value={effectiveAlias(selectedDevice) ?? selectedDevice.name}
+              displayValue={deviceDisplayName(selectedDevice)}
+              placeholder="设备备注名（留空可清除）"
+              title="点击修改设备备注名"
+              ariaLabel="设备备注名"
+              disabled={busyIds.has(selectedDevice.id)}
+              busy={busyIds.has(selectedDevice.id)}
+              allowEmpty={true}
+              showControls={true}
+              bind:editing={aliasEditing}
+              onCommit={(next) => commitAlias(selectedDevice, next)}
+            />
+          </div>
+        </div>
+      </div>
 
       <form class="list" onsubmit={(e) => { e.preventDefault(); saveProfile(selectedDevice); }}>
         <div class="row compact gap-2">
@@ -466,7 +498,7 @@
 <ConfirmDialog
   open={!!confirmForget}
   title="确认忘记设备？"
-  description={confirmForget ? `将移除对 ${confirmForget.name} 的信任与拓扑邻接记录，后续需重新配对。` : ""}
+  description={confirmForget ? `将移除对 ${deviceDisplayName(confirmForget)} 的信任与拓扑邻接记录，后续需重新配对。` : ""}
   confirmText="移除设备"
   tone="danger"
   onconfirm={() => void forgetConfirmed()}

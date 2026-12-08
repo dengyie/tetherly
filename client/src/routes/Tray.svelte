@@ -68,8 +68,13 @@
 
 <script lang="ts">
   // Menubar panel (§6.3 / §225): frameless 380-wide popover in Tauri / daemon NSPanel.
-  import type { Device, RemoteSessionStatus } from "../lib/api/gen/api";
-  import { deviceDisplayName, effectiveAlias, type DevicesState } from "../lib/stores/devices";
+  import type { Device, RemoteSessionStatus, System } from "../lib/api/gen/api";
+  import {
+    deviceDisplayName,
+    effectiveAlias,
+    validateDisplayName,
+    type DevicesState,
+  } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
   import type { TransfersState } from "../lib/stores/transfers";
@@ -79,6 +84,8 @@
   import { onMount } from "svelte";
   import { emitter } from "../lib/transport/traybridge";
   import { isTauri, listenTrayShown } from "../lib/transport/tauri";
+  import { reconnectDaemon, restartDaemonService, type LinkDetail } from "../lib/shell/bridge";
+  import { formatOfflineReason } from "../lib/stores/link";
   import { brandLogo, brandName } from "../lib/brand";
   import EditableHeading from "../lib/ui/EditableHeading.svelte";
   import Icon from "../lib/ui/Icon.svelte";
@@ -88,18 +95,28 @@
     input,
     transfers,
     settings,
+    system = null,
     link,
+    linkDetail = null,
     api,
     onRefresh,
+    onReconnect,
+    onRestartDaemon,
+    onSystemRenamed,
     onDeviceUpdated,
   }: {
     devices: DevicesState;
     input: InputState;
     transfers: TransfersState;
     settings: SettingsState;
+    system?: System | null;
     link: LinkState;
+    linkDetail?: LinkDetail | null;
     api: Api | null;
     onRefresh?: () => void;
+    onReconnect?: () => void | Promise<void>;
+    onRestartDaemon?: () => void | Promise<void>;
+    onSystemRenamed?: (name: string) => void;
     onDeviceUpdated?: (d: Device) => void;
   } = $props();
 
@@ -135,6 +152,10 @@
   let stoppingRemote = $state(false);
   let attachingPeer = $state<string | null>(null);
   let editingDeviceId = $state<string | null>(null);
+  let editingLocalName = $state(false);
+  let renamingLocal = $state(false);
+  let restartingDaemon = $state(false);
+  let reconnectingDaemon = $state(false);
   let renamingId = $state<string | null>(null);
   let actionError = $state<string | null>(null);
   let actionStatus = $state<string | null>(null);
@@ -144,7 +165,7 @@
   let remoteFetchInFlight = false;
   let lastInputRole: string | null | undefined = undefined;
   const REMOTE_SESSION_STALE_MS = 15_000;
-  const utf8Encoder = new TextEncoder();
+  const localMachineName = $derived(system?.name || settings.settings?.general.name || "");
 
   function showStatus(msg: string) {
     actionStatus = msg;
@@ -259,13 +280,12 @@
   async function renameDevice(d: Device, rawNext: string) {
     if (!api || link !== "live" || renamingId !== null) return;
     const trimmed = rawNext.trim();
-    if (utf8Encoder.encode(trimmed).length > 64) {
-      actionError = "设备名称过长（最多 64 字节）";
-      throw new Error(actionError);
-    }
-    if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
-      actionError = "设备名称不能包含控制字符";
-      throw new Error(actionError);
+    if (trimmed.length > 0) {
+      const err = validateDisplayName(trimmed);
+      if (err) {
+        actionError = err;
+        throw new Error(err);
+      }
     }
     const currentAlias = effectiveAlias(d);
     const clearToDefault = trimmed.length === 0 || trimmed === d.name;
@@ -289,6 +309,72 @@
       throw e;
     } finally {
       renamingId = null;
+    }
+  }
+
+  async function renameLocalMachine(rawNext: string) {
+    if (!api || link !== "live" || renamingLocal) return;
+    const err = validateDisplayName(rawNext);
+    if (err) {
+      actionError = err;
+      throw new Error(err);
+    }
+    const trimmed = rawNext.trim();
+    if (trimmed === localMachineName) return;
+    renamingLocal = true;
+    actionError = null;
+    try {
+      await api.patchSettings({ name: trimmed });
+      onSystemRenamed?.(trimmed);
+      showStatus(`本机名称已改为 ${trimmed}`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      actionError = msg;
+      throw e;
+    } finally {
+      renamingLocal = false;
+    }
+  }
+
+  async function handleTrayReconnect() {
+    if (reconnectingDaemon) return;
+    reconnectingDaemon = true;
+    actionError = null;
+    try {
+      if (onReconnect) {
+        await onReconnect();
+      } else {
+        if (isTauri()) await reconnectDaemon();
+        onRefresh?.();
+      }
+      showStatus("已发起重连…");
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
+    } finally {
+      reconnectingDaemon = false;
+    }
+  }
+
+  async function handleTrayRestartDaemon() {
+    if (restartingDaemon) return;
+    restartingDaemon = true;
+    actionError = null;
+    try {
+      if (onRestartDaemon) {
+        await onRestartDaemon();
+      } else {
+        const res = await restartDaemonService();
+        if (res.ok) {
+          onRefresh?.();
+          showStatus("已拉起后台服务，正在重连…");
+        } else {
+          actionError = res.message || "重启后台服务失败";
+        }
+      }
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
+    } finally {
+      restartingDaemon = false;
     }
   }
 
@@ -343,8 +429,9 @@
     scheduleResize = coalescer.schedule;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (editingDeviceId !== null) {
+        if (editingDeviceId !== null || editingLocalName) {
           editingDeviceId = null;
+          editingLocalName = false;
           return;
         }
         const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
@@ -355,6 +442,7 @@
     const onWake = () => {
       if (typeof document !== "undefined" && document.hidden) {
         editingDeviceId = null;
+        editingLocalName = false;
         return;
       }
       reportHeight();
@@ -414,7 +502,37 @@
           {actionStatus}
         </div>
       {/if}
-      {#if remoteSession?.active}
+      {#if link !== "live"}
+        <section
+          class="rounded-xl border border-[var(--err)]/35 bg-[var(--err)]/8 px-2.5 py-2"
+          role="alert"
+          data-testid="tray-offline-banner"
+        >
+          <div class="text-[11.5px] font-semibold text-[var(--fg)]">
+            {link === "offline" ? "后台服务未连接" : "正在连接后台服务…"}
+          </div>
+          <div class="mt-0.5 text-[11px] leading-snug text-[var(--fg-2)]">
+            {formatOfflineReason(linkDetail, link)}
+          </div>
+          <div class="mt-2 flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              disabled={restartingDaemon}
+              data-testid="tray-restart-daemon"
+              onclick={() => void handleTrayRestartDaemon()}
+            >{restartingDaemon ? "重启中…" : "重启后台服务"}</button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={reconnectingDaemon}
+              data-testid="tray-reconnect"
+              onclick={() => void handleTrayReconnect()}
+            >{reconnectingDaemon ? "重连中…" : "立即重连"}</button>
+          </div>
+        </section>
+      {/if}
+      {#if link === "live" && remoteSession?.active}
         <section class="list" data-testid="tray-remote-bar">
           <div class="row compact">
             <span class="tp-dot info"></span>
@@ -443,6 +561,29 @@
         </section>
       {/if}
       <section class="list">
+        {#if localMachineName}
+          <div class="row compact" data-testid="tray-local-name">
+            <span class="ic"><Icon name="home" size={14} /></span>
+            <span class="text-[11px] text-[var(--muted)] shrink-0">本机</span>
+            <div class="main min-w-0">
+              <EditableHeading
+                size="sm"
+                value={localMachineName}
+                placeholder="输入本机名称"
+                title="点击重命名本机"
+                ariaLabel={`重命名本机 ${localMachineName}`}
+                disabled={!api || link !== "live" || renamingLocal}
+                busy={renamingLocal}
+                showControls={true}
+                editing={editingLocalName}
+                onEditChange={(open) => {
+                  editingLocalName = open;
+                }}
+                onCommit={(next) => renameLocalMachine(next)}
+              />
+            </div>
+          </div>
+        {/if}
         <div class="row">
           <span class="tp-dot {tone}"></span>
           <div class="main">
@@ -451,7 +592,7 @@
           </div>
           <div class="acts">
             {#if away && driving}
-              <button type="button" class="btn btn-primary" disabled={!api || reclaiming} onclick={reclaimInput} data-testid="tray-reclaim">收回键鼠</button>
+              <button type="button" class="btn btn-primary" disabled={!api || reclaiming || link !== "live"} onclick={reclaimInput} data-testid="tray-reclaim">收回键鼠</button>
             {/if}
             <button
               type="button"
@@ -472,7 +613,7 @@
           <div class="empty">没有在线设备</div>
         {:else}
           {#each online as d (d.id)}
-            <div class="row compact hov" data-testid="tray-device">
+            <div class="row compact hov {link !== 'live' ? 'opacity-50' : ''}" data-testid="tray-device">
               <span class="ic"><Icon name="monitor" size={14} /></span>
               <div class="main min-w-0">
                 <EditableHeading
@@ -500,6 +641,7 @@
                     type="button"
                     class="btn btn-sm"
                     title="打开远程桌面"
+                    disabled={link !== "live"}
                     data-testid="tray-remote"
                     onclick={() => emitter.send("tray-action", { action: "open-main", route: "remote", peer: d.id })}
                   >远程</button>

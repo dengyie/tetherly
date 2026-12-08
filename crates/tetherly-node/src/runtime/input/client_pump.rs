@@ -139,7 +139,7 @@ impl Node {
                                     } else if !client.focused()
                                         && (controlling_someone || another_peer_focused)
                                     {
-                                        let _ = client.apply(ev);
+                                        client.advance_seq_only(ev.seq);
                                         continue;
                                     }
                                     // Diagnostic (v0.1.81): log the entry placement
@@ -478,7 +478,7 @@ impl Node {
             }
             // Remove our own handle from the per-peer task table if no newer
             // connection from the same peer has superseded it.
-            {
+            let was_latest_gen = {
                 let mut tasks = node
                     .shared
                     .input_client_task
@@ -489,7 +489,13 @@ impl Node {
                     .is_some_and(|(gen, _)| *gen == client_gen)
                 {
                     tasks.remove(&peer_id);
+                    true
+                } else {
+                    false
                 }
+            };
+            if !was_latest_gen {
+                return;
             }
             // Supersession guard (mirror of the server-side one): after a
             // takeover this node may already be the Controller with a live

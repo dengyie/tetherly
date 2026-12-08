@@ -1,7 +1,7 @@
 <script lang="ts">
   // Ported from awesome-ui #131 EditableHeading (`react/EditableHeading.tsx`),
   // adapted to Svelte 5 runes, Tetherly theme tokens, IME guards, and async error recovery.
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import Icon from "./Icon.svelte";
 
   let {
@@ -46,6 +46,8 @@
   let committing = false;
   let ignoreNextBlur = false;
 
+  let wasEditing = false;
+
   $effect(() => {
     if (!editing) {
       draft = value;
@@ -53,8 +55,10 @@
   });
 
   $effect(() => {
-    if (editing) {
-      draft = value;
+    const entering = editing && !wasEditing;
+    wasEditing = editing;
+    if (entering) {
+      draft = untrack(() => value);
       void tick().then(() => {
         if (!editing || !inputEl) return;
         inputEl.focus();

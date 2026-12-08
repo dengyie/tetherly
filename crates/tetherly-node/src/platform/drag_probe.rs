@@ -209,32 +209,24 @@ fn try_spawn_via_shell_user_token(
             ));
         }
         let mut raw_env: *mut core::ffi::c_void = std::ptr::null_mut();
-        let have_env = CreateEnvironmentBlock(&mut raw_env, primary_tok, 0) != 0;
-        let env_block: Option<Vec<u16>> = have_env.then(|| {
-            let mut out = Vec::new();
-            let mut p = raw_env as *const u16;
-            loop {
-                let mut len = 0usize;
-                while *p.add(len) != 0 {
-                    len += 1;
-                }
-                if len == 0 {
-                    break;
-                }
-                out.extend_from_slice(std::slice::from_raw_parts(p, len));
-                out.push(0);
-                p = p.add(len + 1);
-            }
-            if let Some(t) = token_env {
-                out.extend(format!("TETHERLY_API_TOKEN={t}").encode_utf16());
-                out.push(0);
-            }
-            out.push(0);
-            out
-        });
-        if have_env {
+        let have_env =
+            CreateEnvironmentBlock(&mut raw_env, primary_tok, 0) != 0 && !raw_env.is_null();
+        let extra: Vec<(&str, &str)> = token_env
+            .iter()
+            .map(|&t| ("TETHERLY_API_TOKEN", t))
+            .collect();
+        let env_block: Option<Vec<u16>> = if have_env {
+            let base = super::opener_session::read_raw_env_utf16(raw_env);
             DestroyEnvironmentBlock(raw_env);
-        }
+            Some(super::opener_session::build_unicode_env_block(
+                Some(&base),
+                &extra,
+            ))
+        } else if !extra.is_empty() {
+            Some(super::opener_session::build_unicode_env_block(None, &extra))
+        } else {
+            None
+        };
         let app_w = wide(app);
         let mut cmd_w = wide(line);
         let mut si: STARTUPINFOW = std::mem::zeroed();
@@ -432,20 +424,20 @@ mod win {
             lindex: -1,
             tymed: 1,
         };
-        let medium = match unsafe { data.GetData(&fmt) } {
+        let mut medium = match unsafe { data.GetData(&fmt) } {
             Ok(m) => m,
             Err(_) => return Vec::new(),
         };
         if medium.tymed != 1 {
             unsafe {
-                ReleaseStgMedium(&medium as *const _ as *mut _);
+                ReleaseStgMedium(&mut medium);
             }
             return Vec::new();
         }
         let hglobal = unsafe { medium.u.hGlobal };
         if hglobal.0.is_null() {
             unsafe {
-                ReleaseStgMedium(&medium as *const _ as *mut _);
+                ReleaseStgMedium(&mut medium);
             }
             return Vec::new();
         }
@@ -463,7 +455,7 @@ mod win {
             paths.push(String::from_utf16_lossy(&buf));
         }
         unsafe {
-            ReleaseStgMedium(&medium as *const _ as *mut _);
+            ReleaseStgMedium(&mut medium);
         }
         paths
     }
@@ -522,7 +514,10 @@ mod win {
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        DefWindowProcW(hwnd, msg, w, l)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            DefWindowProcW(hwnd, msg, w, l)
+        }))
+        .unwrap_or(0)
     }
 
     fn nudge_to_pixel(px: i32, py: i32, vx: i32, vy: i32, vw: i32, vh: i32) {

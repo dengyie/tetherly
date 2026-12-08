@@ -909,12 +909,18 @@ mod windows_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-        GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenuEx, TranslateMessage,
-        HICON, HMENU, ICONINFO, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-        MSGFLT_ALLOW, SM_CXSMICON, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, IsWindow, LoadIconW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+        TrackPopupMenuEx, TranslateMessage, UnregisterClassW, HICON, HMENU, ICONINFO,
+        IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXSMICON,
+        TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
     };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
+    }
 
     const WM_TRAYICON: u32 = WM_APP + 42;
     const IDM_STATUS: usize = 1001;
@@ -961,7 +967,7 @@ mod windows_tray {
     /// honours the alpha channel) plus an all-zero 1bpp mask. Falls back to
     /// the stock application icon if GDI refuses, so the tray never vanishes
     /// over a cosmetic failure.
-    pub(super) fn brand_icon(light_taskbar: bool) -> HICON {
+    pub(super) fn brand_icon(light_taskbar: bool) -> (HICON, bool) {
         const ASSETS: [(usize, &[u8]); 5] = [
             (
                 16,
@@ -984,7 +990,12 @@ mod windows_tray {
                 include_bytes!("../../../../assets/brand/tray-mono-48.a8"),
             ),
         ];
-        let fallback = || unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+        let fallback = || {
+            (
+                unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) },
+                false,
+            )
+        };
 
         let want = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as usize;
         let (side, alpha) = ASSETS
@@ -1056,7 +1067,7 @@ mod windows_tray {
         if icon.is_null() {
             fallback()
         } else {
-            icon
+            (icon, true)
         }
     }
 
@@ -1105,7 +1116,16 @@ mod windows_tray {
     /// it was drawn for, so `WM_SETTINGCHANGE` can swap ink without a redraw
     /// storm (only when the taskbar theme actually flipped).
     static CURRENT_ICON: AtomicUsize = AtomicUsize::new(0);
+    static CURRENT_ICON_OWNED: AtomicBool = AtomicBool::new(false);
     static CURRENT_LIGHT: AtomicBool = AtomicBool::new(false);
+    static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+    static DROP_TARGET_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn destroy_owned_icon(icon: HICON, owned: bool) {
+        if owned && !icon.is_null() {
+            DestroyIcon(icon);
+        }
+    }
 
     /// Re-read the taskbar theme and, if it flipped, rebuild the glyph and
     /// hand it to the shell (`NIM_MODIFY`, icon only — the tip and callback
@@ -1115,7 +1135,7 @@ mod windows_tray {
         if CURRENT_LIGHT.swap(light, Ordering::SeqCst) == light {
             return;
         }
-        let icon = brand_icon(light);
+        let (icon, icon_owned) = brand_icon(light);
         let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -1123,13 +1143,12 @@ mod windows_tray {
         nid.uFlags = NIF_ICON;
         nid.hIcon = icon;
         Shell_NotifyIconW(NIM_MODIFY, &nid);
+        let old_owned = CURRENT_ICON_OWNED.swap(icon_owned, Ordering::SeqCst);
         let old = CURRENT_ICON.swap(icon as usize, Ordering::SeqCst) as HICON;
         // The shell copies the icon on NIM_ADD/NIM_MODIFY, and the hidden
-        // tray window never paints its class icon, so the old handle is
-        // free to go.
-        if !old.is_null() {
-            DestroyIcon(old);
-        }
+        // tray window never paints its class icon, so the old owned handle
+        // is free to go (never destroy shared IDI_APPLICATION).
+        destroy_owned_icon(old, old_owned);
         tracing::info!(light, "tray icon re-inked for the taskbar theme");
     }
 
@@ -1165,110 +1184,110 @@ mod windows_tray {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match msg {
-            WM_TRAYICON => {
-                let event = lparam as u32;
-                let port = GLOBAL_UI_PORT.load(Ordering::Relaxed);
-                if event == WM_LBUTTONUP {
-                    let double_until = DOUBLE_UNTIL_MS.swap(0, Ordering::Relaxed);
-                    if double_until != 0 && super::now_ms() < double_until {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            match msg {
+                WM_TRAYICON => {
+                    let event = lparam as u32;
+                    let port = GLOBAL_UI_PORT.load(Ordering::Relaxed);
+                    if event == WM_LBUTTONUP {
+                        let double_until = DOUBLE_UNTIL_MS.swap(0, Ordering::Relaxed);
+                        if double_until != 0 && super::now_ms() < double_until {
+                            return 0;
+                        }
+                        if !panel::toggle(hwnd, port) {
+                            open_main(port);
+                        }
+                    } else if event == WM_LBUTTONDBLCLK {
+                        DOUBLE_UNTIL_MS
+                            .store(super::now_ms().saturating_add(2_000), Ordering::Relaxed);
+                        panel::hide();
+                        open_main(port);
+                    } else if event == WM_RBUTTONUP {
+                        panel::hide();
+                        let mut pt = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut pt);
+                        SetForegroundWindow(hwnd);
+
+                        let menu: HMENU = CreatePopupMenu();
+                        let status_str = to_wide("Tetherly · 运行中");
+                        let panel_str = to_wide("打开面板");
+                        let dash_str = to_wide(&format!("打开控制台 (127.0.0.1:{port})"));
+                        let roam_str = to_wide("键鼠漫游：活跃");
+                        let exit_str = to_wide("退出 Tetherly");
+
+                        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, status_str.as_ptr());
+                        AppendMenuW(menu, MF_STRING, IDM_PANEL, panel_str.as_ptr());
+                        AppendMenuW(menu, MF_STRING, IDM_DASHBOARD, dash_str.as_ptr());
+                        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                        AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_ROAMING, roam_str.as_ptr());
+                        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                        AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_str.as_ptr());
+
+                        TrackPopupMenuEx(menu, TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, std::ptr::null());
+                        DestroyMenu(menu);
+                    }
+                    0
+                }
+                WM_COMMAND => {
+                    let id = wparam & 0xFFFF;
+                    let port = GLOBAL_UI_PORT.load(Ordering::Relaxed);
+                    if id == IDM_DASHBOARD {
+                        open_main(port);
+                    } else if id == IDM_PANEL {
+                        if !panel::toggle(hwnd, port) {
+                            open_main(port);
+                        }
+                    } else if id == IDM_EXIT {
+                        crate::platform::restore_system_cursor_if_hidden();
+                        std::process::exit(0);
+                    }
+                    0
+                }
+                WM_CLOSE => {
+                    panel::hide();
+                    delete_tray_icon(hwnd);
+                    DestroyWindow(hwnd);
+                    0
+                }
+                WM_SETTINGCHANGE => {
+                    refresh_icon_for_theme(hwnd);
+                    0
+                }
+                WM_TIMER if wparam as u32 as usize == VIS_TIMER_ID => {
+                    let want = super::tray_visible();
+                    static SHOWN: AtomicBool = AtomicBool::new(true);
+                    if SHOWN.swap(want, Ordering::SeqCst) != want {
+                        if want {
+                            add_tray_icon(hwnd);
+                        } else {
+                            panel::hide();
+                            delete_tray_icon(hwnd);
+                        }
+                    }
+                    0
+                }
+                WM_DESTROY => {
+                    TRAY_HWND.store(0, Ordering::SeqCst);
+                    delete_tray_icon(hwnd);
+                    if DROP_TARGET_REGISTERED.swap(false, Ordering::SeqCst) {
+                        drop_target::revoke_tray_drop_target(hwnd);
+                    }
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => {
+                    let taskbar_created_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+                    if taskbar_created_msg != 0 && msg == taskbar_created_msg {
+                        if super::tray_visible() {
+                            add_tray_icon(hwnd);
+                        }
                         return 0;
                     }
-                    // §226/§227: left click toggles the WebView2 panel (the
-                    // SPA `#tray` route, like the macOS NSPanel), hosted by a
-                    // user-context child process. If no child can be spawned
-                    // it degrades to the ADR-139 M4 path: Tauri client deep
-                    // link, else the browser console.
-                    if !panel::toggle(hwnd, port) {
-                        open_main(port);
-                    }
-                } else if event == WM_LBUTTONDBLCLK {
-                    DOUBLE_UNTIL_MS.store(super::now_ms().saturating_add(2_000), Ordering::Relaxed);
-                    panel::hide();
-                    open_main(port);
-                } else if event == WM_RBUTTONUP {
-                    panel::hide();
-                    let mut pt = POINT { x: 0, y: 0 };
-                    GetCursorPos(&mut pt);
-                    SetForegroundWindow(hwnd);
-
-                    let menu: HMENU = CreatePopupMenu();
-                    let status_str = to_wide("Tetherly · 运行中");
-                    let panel_str = to_wide("打开面板");
-                    let dash_str = to_wide(&format!("打开控制台 (127.0.0.1:{port})"));
-                    let roam_str = to_wide("键鼠漫游：活跃");
-                    let exit_str = to_wide("退出 Tetherly");
-
-                    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, status_str.as_ptr());
-                    AppendMenuW(menu, MF_STRING, IDM_PANEL, panel_str.as_ptr());
-                    AppendMenuW(menu, MF_STRING, IDM_DASHBOARD, dash_str.as_ptr());
-                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_ROAMING, roam_str.as_ptr());
-                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                    AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_str.as_ptr());
-
-                    TrackPopupMenuEx(menu, TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, std::ptr::null());
-                    DestroyMenu(menu);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                0
             }
-            WM_COMMAND => {
-                let id = wparam & 0xFFFF;
-                let port = GLOBAL_UI_PORT.load(Ordering::Relaxed);
-                if id == IDM_DASHBOARD {
-                    open_main(port);
-                } else if id == IDM_PANEL {
-                    if !panel::toggle(hwnd, port) {
-                        open_main(port);
-                    }
-                } else if id == IDM_EXIT {
-                    crate::platform::restore_system_cursor_if_hidden();
-                    std::process::exit(0);
-                }
-                0
-            }
-            WM_CLOSE => {
-                panel::hide();
-                delete_tray_icon(hwnd);
-                DestroyWindow(hwnd);
-                0
-            }
-            // §227: the taskbar theme flipped (Settings → Colours); re-ink
-            // the monochrome glyph. Any WM_SETTINGCHANGE is cheap to check.
-            WM_SETTINGCHANGE => {
-                refresh_icon_for_theme(hwnd);
-                0
-            }
-            // §6.3 tray takeover: poll the shared visibility flag and add /
-            // delete the notification-area icon accordingly.
-            WM_TIMER if wparam as u32 as usize == VIS_TIMER_ID => {
-                let want = super::tray_visible();
-                static SHOWN: AtomicBool = AtomicBool::new(true);
-                if SHOWN.swap(want, Ordering::SeqCst) != want {
-                    if want {
-                        add_tray_icon(hwnd);
-                    } else {
-                        panel::hide();
-                        delete_tray_icon(hwnd);
-                    }
-                }
-                0
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                0
-            }
-            _ => {
-                let taskbar_created_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
-                if taskbar_created_msg != 0 && msg == taskbar_created_msg {
-                    if super::tray_visible() {
-                        add_tray_icon(hwnd);
-                    }
-                    return 0;
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-        }
+        }))
+        .unwrap_or(0)
     }
 
     pub fn run_windows_tray(ui_port: u16, rx: std::sync::mpsc::Receiver<()>) {
@@ -1280,25 +1299,29 @@ mod windows_tray {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
             let class_name = to_wide("TetherlyTrayClass");
+            let h_inst = GetModuleHandleW(std::ptr::null());
             let light = taskbar_is_light();
-            let icon: HICON = brand_icon(light);
+            let (icon, icon_owned) = brand_icon(light);
             CURRENT_LIGHT.store(light, Ordering::SeqCst);
+            CURRENT_ICON_OWNED.store(icon_owned, Ordering::SeqCst);
             CURRENT_ICON.store(icon as usize, Ordering::SeqCst);
             tracing::info!(light, "tray icon inked for the taskbar theme");
 
+            // Never assign a destroyable icon to WNDCLASSEXW: refresh_icon_for_theme
+            // destroys previous owned HICONs while the class remains registered.
             let wndclass = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
                 lpfnWndProc: Some(tray_wnd_proc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
-                hInstance: std::ptr::null_mut(),
-                hIcon: icon,
+                hInstance: h_inst,
+                hIcon: std::ptr::null_mut(),
                 hCursor: std::ptr::null_mut(),
                 hbrBackground: std::ptr::null_mut(),
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class_name.as_ptr(),
-                hIconSm: icon,
+                hIconSm: std::ptr::null_mut(),
             };
 
             RegisterClassExW(&wndclass);
@@ -1314,23 +1337,26 @@ mod windows_tray {
                 0,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                h_inst,
                 std::ptr::null(),
             );
 
             if hwnd.is_null() {
+                UnregisterClassW(class_name.as_ptr(), h_inst);
+                let old_owned = CURRENT_ICON_OWNED.swap(false, Ordering::SeqCst);
                 let prev = CURRENT_ICON.swap(0, Ordering::SeqCst) as HICON;
-                if !prev.is_null() {
-                    DestroyIcon(prev);
-                }
+                destroy_owned_icon(prev, old_owned);
                 return;
             }
+
+            TRAY_HWND.store(hwnd as usize, Ordering::SeqCst);
 
             // ADR-137 Engine I: the tray window is a live dropzone — dropped
             // files stream to the connected peer through the loopback drag
             // REST chain. Best-effort: a failed registration leaves a working
             // (non-droppable) tray.
-            let drop_cleanup = drop_target::register_tray_drop_target(hwnd, ui_port);
+            let ole_guard = drop_target::register_tray_drop_target(hwnd, ui_port);
+            DROP_TARGET_REGISTERED.store(ole_guard.is_some(), Ordering::SeqCst);
 
             let tb_name = to_wide("TaskbarCreated");
             let tb_msg = RegisterWindowMessageW(tb_name.as_ptr());
@@ -1345,11 +1371,15 @@ mod windows_tray {
             // client claim / watchdog reclaim swaps the icon within ~0.5s.
             SetTimer(hwnd, VIS_TIMER_ID, VIS_POLL_MS, None);
 
-            let hwnd_send = hwnd as usize;
             std::thread::spawn(move || {
                 let _ = rx.recv();
-                let hwnd = hwnd_send as HWND;
-                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                let raw = TRAY_HWND.load(Ordering::SeqCst);
+                if raw != 0 {
+                    let hwnd = raw as HWND;
+                    if IsWindow(hwnd) != 0 {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                }
             });
 
             let mut msg = std::mem::zeroed::<MSG>();
@@ -1358,14 +1388,16 @@ mod windows_tray {
                 DispatchMessageW(&msg);
             }
 
+            TRAY_HWND.store(0, Ordering::SeqCst);
             delete_tray_icon(hwnd);
-            if let Some(cleanup) = drop_cleanup {
-                cleanup();
+            if DROP_TARGET_REGISTERED.swap(false, Ordering::SeqCst) {
+                drop_target::revoke_tray_drop_target(hwnd);
             }
+            drop(ole_guard);
+            UnregisterClassW(class_name.as_ptr(), h_inst);
+            let old_owned = CURRENT_ICON_OWNED.swap(false, Ordering::SeqCst);
             let prev = CURRENT_ICON.swap(0, Ordering::SeqCst) as HICON;
-            if !prev.is_null() {
-                DestroyIcon(prev);
-            }
+            destroy_owned_icon(prev, old_owned);
         }
     }
 
@@ -1402,20 +1434,20 @@ mod windows_tray {
                 lindex: -1,
                 tymed: 1,
             };
-            let medium = match unsafe { data.GetData(&fmt) } {
+            let mut medium = match unsafe { data.GetData(&fmt) } {
                 Ok(m) => m,
                 Err(_) => return Vec::new(),
             };
             if medium.tymed != 1 {
                 unsafe {
-                    ReleaseStgMedium(&medium as *const _ as *mut _);
+                    ReleaseStgMedium(&mut medium);
                 }
                 return Vec::new();
             }
             let hglobal = unsafe { medium.u.hGlobal };
             if hglobal.0.is_null() {
                 unsafe {
-                    ReleaseStgMedium(&medium as *const _ as *mut _);
+                    ReleaseStgMedium(&mut medium);
                 }
                 return Vec::new();
             }
@@ -1434,7 +1466,7 @@ mod windows_tray {
                 paths.push(String::from_utf16_lossy(&buf));
             }
             unsafe {
-                ReleaseStgMedium(&medium as *const _ as *mut _);
+                ReleaseStgMedium(&mut medium);
             }
             paths
         }
@@ -1546,13 +1578,22 @@ mod windows_tray {
             }
         }
 
+        pub(super) struct OleGuard;
+
+        impl Drop for OleGuard {
+            fn drop(&mut self) {
+                unsafe { OleUninitialize() };
+            }
+        }
+
         /// Make the tray window a live dropzone: init COM as STA (the tray
-        /// thread owns the message pump), register the drop target, and hand
-        /// back a revoker for teardown.
+        /// thread owns the message pump) and register the drop target. Returns
+        /// an RAII `OleGuard` that calls `OleUninitialize` after the pump exits;
+        /// `RevokeDragDrop` is invoked inside `WM_DESTROY`.
         pub(super) fn register_tray_drop_target(
             hwnd: windows_sys::Win32::Foundation::HWND,
             ui_port: u16,
-        ) -> Option<impl FnOnce()> {
+        ) -> Option<OleGuard> {
             // STA is mandatory for OLE drag-and-drop; the tray thread runs a
             // message pump for its whole lifetime, satisfying the STA
             // requirements.
@@ -1566,10 +1607,11 @@ mod windows_tray {
                 unsafe { OleUninitialize() };
                 return None;
             }
-            Some(move || unsafe {
-                let _ = RevokeDragDrop(hwnd_win);
-                OleUninitialize();
-            })
+            Some(OleGuard)
+        }
+
+        pub(super) unsafe fn revoke_tray_drop_target(hwnd: windows_sys::Win32::Foundation::HWND) {
+            let _ = RevokeDragDrop(windows::Win32::Foundation::HWND(hwnd));
         }
     }
 }

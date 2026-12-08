@@ -138,10 +138,30 @@ impl Node {
             if in_grace {
                 let mut buf = self.shared.input_buffered_frames.lock().expect("buffered");
                 for ev in events {
-                    if buf.len() >= 64 {
-                        buf.pop_front();
+                    let frame = ev.to_frame()?;
+                    let ev_is_move = frame.ty == tetherly_core::TYPE_INPUT_MOVE_FINE
+                        || frame.ty == tetherly_core::TYPE_INPUT_MOVE;
+                    if ev_is_move {
+                        if let Some(last) = buf.back_mut() {
+                            if last.ty == tetherly_core::TYPE_INPUT_MOVE_FINE
+                                || last.ty == tetherly_core::TYPE_INPUT_MOVE
+                            {
+                                *last = frame;
+                                continue;
+                            }
+                        }
                     }
-                    buf.push_back(ev.to_frame()?);
+                    if buf.len() >= 64 {
+                        if let Some(pos) = buf.iter().position(|f| {
+                            f.ty == tetherly_core::TYPE_INPUT_MOVE_FINE
+                                || f.ty == tetherly_core::TYPE_INPUT_MOVE
+                        }) {
+                            buf.remove(pos);
+                        } else if ev_is_move {
+                            continue;
+                        }
+                    }
+                    buf.push_back(frame);
                 }
                 return Ok(());
             }
@@ -234,7 +254,9 @@ impl Node {
         }
 
         let channel_gen = INPUT_CHANNEL_SEQ.fetch_add(1, Ordering::SeqCst);
+        let peer_ip = sess.peer_addr.ip();
         *self.shared.input_out.lock().expect("input_out") = Some((channel_gen, tx));
+        *self.shared.input_out_ip.lock().expect("input_out_ip") = Some(peer_ip);
         *self.shared.input_out_peer.lock().expect("input_out_peer") = Some(peer_id.clone());
         *self.shared.input_peer.lock().expect("input_peer") = Some(peer_id.clone());
         self.trace_input(
@@ -355,6 +377,7 @@ impl Node {
                 if let Some((gen, _)) = out.as_ref() {
                     if *gen == channel_gen {
                         *out = None;
+                        *node.shared.input_out_ip.lock().expect("input_out_ip") = None;
                         *node.shared.input_out_peer.lock().expect("input_out_peer") = None;
                     }
                 }

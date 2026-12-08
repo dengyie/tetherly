@@ -607,4 +607,33 @@ describe("remote desktop frame pump & error UX", () => {
     // Initial try + 2 retries = 3 failed key attempts, then clean release_all
     expect(retrySends.filter((b) => b.some((e) => e.kind === "key"))).toHaveLength(3);
   });
+
+  it("runScreenFramePump notifies onTransportError with incrementing streak on non-auth failures", async () => {
+    const ac = new AbortController();
+    const streaks: number[] = [];
+    let attempts = 0;
+
+    await runScreenFramePump({
+      initialSeq: 0,
+      fetchFrame: async () => {
+        attempts += 1;
+        if (attempts <= 3) {
+          throw new ApiError(502, "bad_gateway", "daemon down");
+        }
+        ac.abort();
+        return null;
+      },
+      parseFrame: () => null,
+      paintFrame: () => false,
+      onPainted: () => {},
+      onTransportError: (_err, errStreak) => {
+        streaks.push(errStreak);
+      },
+      isCancelled: () => ac.signal.aborted,
+      signal: ac.signal,
+      sleep: async () => {},
+    });
+
+    expect(streaks).toEqual([1, 2, 3]);
+  });
 });
