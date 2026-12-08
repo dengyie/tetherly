@@ -2,7 +2,6 @@
 //! Phone -> Desktop Remote Control Viewer (`45717` signaling + `45720` H.264 screen + `45719` input).
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -16,8 +15,8 @@ use tetherly_core::{
     ScreenDisplaysFrame, TcpLimiter, INPUT_UNICODE_CAP, SCREEN_COMPRESS_H264, SCREEN_UNITS,
     TYPE_SCREEN_DISPLAYS, TYPE_SCREEN_FRAME,
 };
+use tetherly_net::relay::RelayChannel;
 use tetherly_net::session::{dial_session, ActiveSession, SessionConfig, HANDSHAKE_TIMEOUT};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -78,9 +77,9 @@ pub struct RemoteViewerHandle {
 
 impl RemoteViewerHandle {
     pub fn start(session: &SessionHandle, preset: String) -> Result<RemoteViewerHandle, String> {
-        let active_addr = session
-            .active_addr()
-            .ok_or_else(|| "no active control session".to_string())?;
+        if session.active_route().is_none() {
+            return Err("no active control session".to_string());
+        }
         let peer_id = session
             .connected_peer()
             .ok_or_else(|| "peer not connected".to_string())?;
@@ -117,7 +116,6 @@ impl RemoteViewerHandle {
             run_viewer(
                 sess_handle,
                 shared,
-                active_addr,
                 peer_id,
                 session_id,
                 initial_encoder,
@@ -393,19 +391,18 @@ fn set_viewer_error(shared: &ViewerShared, msg: impl Into<String>) {
 }
 
 async fn dial_subchannel(
-    addr: SocketAddr,
+    session: &SessionHandle,
+    channel: RelayChannel,
+    port: u16,
     cfg: &SessionConfig,
     expected_peer: &tetherly_core::DeviceId,
 ) -> Result<ActiveSession, String> {
-    let stream = tokio::time::timeout(CHANNEL_DIAL_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("connect timeout to {addr}"))?
-        .map_err(|e| format!("connect {addr}: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let peer_addr = stream.peer_addr().unwrap_or(addr);
+    let (stream, peer_addr) = session
+        .open_subchannel_stream(channel, port, CHANNEL_DIAL_TIMEOUT)
+        .await?;
     let sess = dial_session(stream, peer_addr, cfg)
         .await
-        .map_err(|e| format!("handshake {addr}: {e}"))?;
+        .map_err(|e| format!("handshake {peer_addr}: {e}"))?;
     if &sess.peer_id != expected_peer {
         return Err("peer identity mismatch on subchannel".to_string());
     }
@@ -415,7 +412,6 @@ async fn dial_subchannel(
 async fn run_viewer(
     session: SessionHandle,
     shared: Arc<ViewerShared>,
-    active_addr: SocketAddr,
     peer_id: tetherly_core::DeviceId,
     session_id: String,
     initial_encoder: ControlMsg,
@@ -466,11 +462,10 @@ async fn run_viewer(
         (resp.screen_width, resp.screen_height);
 
     let ports = session.peer_ports();
-    let screen_addr = SocketAddr::new(active_addr.ip(), ports.screen_port);
     let screen_cfg = SessionConfig {
         identity: session.identity().clone(),
         name: session.device_name().to_string(),
-        platform: "android".into(),
+        platform: session.platform().to_string(),
         trust: session.trust(),
         lockout: Arc::new(Mutex::new(LockoutTable::default())),
         tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
@@ -494,7 +489,7 @@ async fn run_viewer(
             shared.state.store(RD_IDLE, Ordering::Release);
             return;
         }
-        res = dial_subchannel(screen_addr, &screen_cfg, &peer_id) => match res {
+        res = dial_subchannel(&session, RelayChannel::Screen, ports.screen_port, &screen_cfg, &peer_id) => match res {
             Ok(s) => s,
             Err(e) => {
                 set_viewer_error(&shared, e);
@@ -516,11 +511,10 @@ async fn run_viewer(
     }
     shared.state.store(RD_STREAMING, Ordering::Release);
 
-    let input_addr = SocketAddr::new(active_addr.ip(), ports.input_port);
     let input_cfg = SessionConfig {
         identity: session.identity().clone(),
         name: session.device_name().to_string(),
-        platform: "android".into(),
+        platform: session.platform().to_string(),
         trust: session.trust(),
         lockout: Arc::new(Mutex::new(LockoutTable::default())),
         tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
@@ -544,7 +538,7 @@ async fn run_viewer(
             shared.state.store(RD_IDLE, Ordering::Release);
             return;
         }
-        res = dial_subchannel(input_addr, &input_cfg, &peer_id) => match res {
+        res = dial_subchannel(&session, RelayChannel::Input, ports.input_port, &input_cfg, &peer_id) => match res {
             Ok(s) => s,
             Err(e) => {
                 set_viewer_error(&shared, e);

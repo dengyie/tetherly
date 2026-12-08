@@ -122,11 +122,18 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun stateBadge(session: NodeSession): Pair<String, Color> {
+private fun stateBadge(session: NodeSession, routeKind: String): Pair<String, Color> {
     return when (session.state()) {
         0 -> "未连接" to Color(0xFF78909C)
         1 -> "连接中" to Color(0xFFFB8C00)
-        2 -> "已连接" to Color(0xFF2E7D32)
+        2 -> when {
+            routeKind.equals("Relay", ignoreCase = true) ->
+                "中继 Relay" to Color(0xFFEF6C00)
+            routeKind.equals("EasyTier", ignoreCase = true) ->
+                "直连 · EasyTier" to Color(0xFF1565C0)
+            else ->
+                "直连" to Color(0xFF2E7D32)
+        }
         3 -> {
             val err = session.lastError()
             (if (err.isNotEmpty()) "错误: $err" else "错误") to Color(0xFFC62828)
@@ -135,7 +142,10 @@ private fun stateBadge(session: NodeSession): Pair<String, Color> {
     }
 }
 
-private fun classifyAddrTag(addr: String): String {
+private fun classifyAddrTag(addr: String, routeKind: String): String {
+    if (routeKind.equals("Relay", ignoreCase = true)) return "中继 Relay"
+    if (routeKind.equals("EasyTier", ignoreCase = true)) return "EasyTier"
+    if (routeKind.equals("LAN", ignoreCase = true)) return "LAN"
     val host = addr.substringBefore(':').trim().lowercase()
     if (host.isEmpty()) return ""
     return when {
@@ -193,10 +203,12 @@ private fun TetherlyMainScreen(prefs: Prefs, appLifecycle: Lifecycle) {
 
     var connState by remember { mutableIntStateOf(session.state()) }
     var activeAddr by remember { mutableStateOf(session.activeAddr()) }
+    var routeKind by remember { mutableStateOf(session.routeKind()) }
     var deviceId by remember { mutableStateOf(session.identity) }
     var notifEnabled by remember {
         mutableStateOf(isNotificationListenerEnabled(context) && hasPostNotificationsPermission(context))
     }
+    var proStatus by remember { mutableStateOf(AndroidProHelper.inspect(context)) }
     var savedHosts by remember { mutableStateOf(session.listHosts()) }
 
     var allowControl by remember { mutableStateOf(true) }
@@ -248,8 +260,10 @@ private fun TetherlyMainScreen(prefs: Prefs, appLifecycle: Lifecycle) {
         while (isActive) {
             connState = session.state()
             activeAddr = session.activeAddr()
+            routeKind = session.routeKind()
             deviceId = session.identity
             notifEnabled = isNotificationListenerEnabled(context) && hasPostNotificationsPermission(context)
+            proStatus = AndroidProHelper.inspect(context)
             savedHosts = session.listHosts()
 
             if (isForeground && pendingPullRequest == null) {
@@ -312,8 +326,12 @@ private fun TetherlyMainScreen(prefs: Prefs, appLifecycle: Lifecycle) {
             }
 
             // 1. Top Status Card
-            val (badgeText, badgeColor) = remember(connState, activeAddr) { stateBadge(session) }
-            val addrTag = remember(activeAddr) { classifyAddrTag(activeAddr) }
+            val (badgeText, badgeColor) = remember(connState, activeAddr, routeKind) {
+                stateBadge(session, routeKind)
+            }
+            val addrTag = remember(activeAddr, routeKind) {
+                classifyAddrTag(activeAddr, routeKind)
+            }
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
@@ -400,6 +418,7 @@ private fun TetherlyMainScreen(prefs: Prefs, appLifecycle: Lifecycle) {
                         PermissionPill("通知", notifEnabled)
                         PermissionPill("无障碍", accessibilityRunning)
                         PermissionPill("投屏", projectionRunning)
+                        PermissionPill("PRO 免弹窗", proStatus.projectMediaAllowed)
                     }
                 }
             }
@@ -458,14 +477,17 @@ private fun TetherlyMainScreen(prefs: Prefs, appLifecycle: Lifecycle) {
                 }
             } else {
                 savedHosts.forEach { host ->
+                    val hostMatchesActive = activeAddr.isNotBlank() && (
+                        host.addrs.any { activeAddr.startsWith(it) } ||
+                            (!host.relayServer.isNullOrBlank() && activeAddr == host.relayServer)
+                        )
                     SavedHostCard(
                         host = host,
-                        isCurrentActive = activeAddr.isNotBlank() &&
-                            host.addrs.any { activeAddr.startsWith(it) },
+                        isCurrentActive = hostMatchesActive,
                         isConnected = connState == 2,
                         projectionRunning = projectionRunning,
                         onConnect = {
-                            val err = session.startMulti(host.addrs, host.port, "")
+                            val err = session.attachHost(host, "")
                             refreshHosts()
                             scope.launch {
                                 snackbarHostState.showSnackbar(
@@ -474,8 +496,8 @@ private fun TetherlyMainScreen(prefs: Prefs, appLifecycle: Lifecycle) {
                             }
                         },
                         onRemoteControl = {
-                            if (connState != 2 && host.addrs.isNotEmpty()) {
-                                session.startMulti(host.addrs, host.port, "")
+                            if (connState != 2 && (host.addrs.isNotEmpty() || !host.relayServer.isNullOrBlank())) {
+                                session.attachHost(host, "")
                             }
                             context.startActivity(
                                 Intent(context, RemoteDesktopActivity::class.java).apply {
@@ -490,8 +512,8 @@ private fun TetherlyMainScreen(prefs: Prefs, appLifecycle: Lifecycle) {
                                     snackbarHostState.showSnackbar("投屏已在运行中")
                                 }
                             } else {
-                                if (connState != 2 && host.addrs.isNotEmpty()) {
-                                    session.startMulti(host.addrs, host.port, "")
+                                if (connState != 2 && (host.addrs.isNotEmpty() || !host.relayServer.isNullOrBlank())) {
+                                    session.attachHost(host, "")
                                 }
                                 requestMediaProjection(
                                     pullSessionId = "",
@@ -663,6 +685,22 @@ private fun TetherlyMainScreen(prefs: Prefs, appLifecycle: Lifecycle) {
                 }
             }
 
+            // 4. Android Pro Mode Card (PROJECT_MEDIA / Shizuku / ADB)
+            ProModeCard(
+                status = proStatus,
+                onRefresh = { proStatus = AndroidProHelper.inspect(context) },
+                onCopyAdb = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Tetherly ADB", proStatus.adbCommand))
+                    scope.launch { snackbarHostState.showSnackbar("已复制 ADB 命令") }
+                },
+                onOpenShizuku = {
+                    if (!AndroidProHelper.openShizukuApp(context)) {
+                        scope.launch { snackbarHostState.showSnackbar("未找到 Shizuku 应用") }
+                    }
+                },
+            )
+
             Spacer(Modifier.height(16.dp))
         }
     }
@@ -771,17 +809,49 @@ private fun SavedHostCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = host.name.ifBlank { host.addrs.firstOrNull() ?: "未命名主机" },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = host.addrs.joinToString(", ") + ":${host.port}",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = host.name.ifBlank {
+                                host.addrs.firstOrNull() ?: host.relayServer ?: "未命名主机"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (!host.relayServer.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color(0xFFEF6C00).copy(alpha = 0.14f),
+                            ) {
+                                Text(
+                                    text = "Relay",
+                                    color = Color(0xFFEF6C00),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (host.addrs.isNotEmpty()) {
+                        Text(
+                            text = host.addrs.joinToString(", ") + ":${host.port}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    val relay = host.relayServer
+                    if (!relay.isNullOrBlank()) {
+                        Text(
+                            text = "中继 Relay: $relay",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     val dev = host.deviceId
                     if (!dev.isNullOrBlank()) {
                         Text(
@@ -857,6 +927,9 @@ private fun AddPairHostDialog(
     var addrsText by remember { mutableStateOf(initialHost) }
     var portText by remember { mutableStateOf(initialPort) }
     var pin by remember { mutableStateOf("") }
+    var relayServer by remember { mutableStateOf("") }
+    var relayToken by remember { mutableStateOf("") }
+    var deviceId by remember { mutableStateOf("") }
     var dialogError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -889,6 +962,9 @@ private fun AddPairHostDialog(
                                 addrsText = parsed.addrs.joinToString(", ")
                                 if (parsed.port in 1..65535) portText = parsed.port.toString()
                                 if (parsed.pin.isNotBlank()) pin = parsed.pin
+                                if (!parsed.relayServer.isNullOrBlank()) relayServer = parsed.relayServer
+                                if (!parsed.relayToken.isNullOrBlank()) relayToken = parsed.relayToken
+                                if (!parsed.deviceId.isNullOrBlank()) deviceId = parsed.deviceId
                                 dialogError = null
                             } else {
                                 dialogError = parsed.error.ifBlank { "无法解析配对 URI" }
@@ -973,6 +1049,39 @@ private fun AddPairHostDialog(
                     )
                 }
 
+                HorizontalDivider()
+
+                Text(
+                    text = "公网中继 Relay（可选，直连不可达时自动切换）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                OutlinedTextField(
+                    value = relayServer,
+                    onValueChange = { relayServer = it.trim() },
+                    label = { Text("Relay 服务器地址") },
+                    placeholder = { Text("relay.example.com:45721") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = relayToken,
+                    onValueChange = { relayToken = it.trim() },
+                    label = { Text("Relay Token（可选）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = deviceId,
+                    onValueChange = { deviceId = it.trim() },
+                    label = { Text("电脑设备 ID（Relay 必填，粘贴链接自动填入）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
                 if (dialogError != null) {
                     Text(
                         text = dialogError!!,
@@ -988,32 +1097,45 @@ private fun AddPairHostDialog(
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
                     .distinct()
+                val cleanRelay = relayServer.trim()
+                val cleanToken = relayToken.trim()
+                val cleanDeviceId = deviceId.trim()
                 val port = portText.toIntOrNull()
-                if (addrs.isEmpty()) {
-                    dialogError = "请输入至少一个有效的 IP 地址"
+                if (addrs.isEmpty() && cleanRelay.isEmpty()) {
+                    dialogError = "请输入至少一个直连 IP 或 Relay 服务器地址"
+                    return@Button
+                }
+                if (cleanRelay.isNotEmpty() && addrs.isEmpty() && cleanDeviceId.isEmpty()) {
+                    dialogError = "仅使用 Relay 连接时必须填写电脑设备 ID（可通过粘贴配对链接自动填入）"
                     return@Button
                 }
                 if (port == null || port !in 1..65535) {
                     dialogError = "端口必须在 1 到 65535 之间"
                     return@Button
                 }
-                val hostName = name.trim().ifEmpty { addrs.first() }
+                val hostName = name.trim().ifEmpty { addrs.firstOrNull() ?: cleanRelay }
                 val host = SavedHost(
                     id = UUID.randomUUID().toString(),
                     name = hostName,
                     addrs = addrs,
                     port = port,
+                    deviceId = cleanDeviceId.ifEmpty { null },
+                    autoConnect = true,
+                    relayServer = cleanRelay.ifEmpty { null },
+                    relayToken = cleanToken.ifEmpty { null },
                 )
                 val saveErr = session.saveHost(host)
                 if (saveErr.isNotEmpty()) {
                     dialogError = saveErr
                     return@Button
                 }
-                prefs.desktopAddr = "${addrs.first()}:$port"
+                if (addrs.isNotEmpty()) {
+                    prefs.desktopAddr = "${addrs.first()}:$port"
+                }
                 if (pin.isNotEmpty()) {
                     prefs.pin = pin
                 }
-                val connErr = session.startMulti(addrs, port, pin)
+                val connErr = session.attachHost(host, pin)
                 if (connErr.isNotEmpty()) {
                     dialogError = connErr
                     return@Button
@@ -1029,6 +1151,76 @@ private fun AddPairHostDialog(
             }
         },
     )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProModeCard(
+    status: AndroidProHelper.ProStatus,
+    onRefresh: () -> Unit,
+    onCopyAdb: () -> Unit,
+    onOpenShizuku: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "Android PRO 模式（免每次投屏弹窗）",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "通过 Shizuku 或一次性 ADB 命令授予 PROJECT_MEDIA 后，可直接授权系统录屏，减少每次弹出确认框。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PermissionPill("PROJECT_MEDIA", status.projectMediaAllowed)
+                PermissionPill(
+                    label = if (status.shizukuRunning) "Shizuku 运行中" else "Shizuku",
+                    granted = status.shizukuInstalled,
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = status.adbCommand,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(onClick = onCopyAdb) {
+                    Text("复制 ADB 命令")
+                }
+                OutlinedButton(onClick = onRefresh) {
+                    Text("刷新检测")
+                }
+                if (status.shizukuInstalled) {
+                    OutlinedButton(onClick = onOpenShizuku) {
+                        Text("打开 Shizuku")
+                    }
+                }
+            }
+        }
+    }
 }
 
 private fun openBatteryOptimizationSettings(ctx: Context) {

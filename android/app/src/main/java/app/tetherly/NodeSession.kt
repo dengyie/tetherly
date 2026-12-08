@@ -46,6 +46,11 @@ class NodeSession(ctx: Context) {
 
     fun start() {
         if (!NativeBridge.ensureLoaded()) return
+        val autoHost = listHosts().firstOrNull { it.autoConnect }
+        if (autoHost != null) {
+            attachHost(autoHost, prefs.pin)
+            return
+        }
         val addr = NativeBridge.splitAddr(prefs.desktopAddr) ?: return
         // attach() replaces any previous session internally (the old handle is
         // stopped). device_id is stable across restarts.
@@ -54,6 +59,16 @@ class NodeSession(ctx: Context) {
             deviceId = NativeBridge.deviceId()
             started = true
         }
+    }
+
+    fun attachHost(host: SavedHost, pin: String = ""): String {
+        if (!NativeBridge.ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
+        val err = NativeBridge.attachHost(dataDir.absolutePath, host, pin)
+        if (err.isEmpty()) {
+            deviceId = NativeBridge.deviceId()
+            started = true
+        }
+        return err
     }
 
     fun startMulti(addrs: List<String>, port: Int, pin: String): String {
@@ -84,6 +99,8 @@ class NodeSession(ctx: Context) {
 
     fun activeAddr(): String = NativeBridge.activeAddr()
 
+    fun routeKind(): String = NativeBridge.routeKind()
+
     fun stop() {
         started = false
         NativeBridge.stop()
@@ -91,7 +108,8 @@ class NodeSession(ctx: Context) {
 
     /** Cold-start gate: reconnect automatically only after a prior pairing. */
     fun shouldAutoStart(): Boolean =
-        AutoConnectPolicy.shouldAutoStart(prefs.desktopAddr, pairedBefore())
+        AutoConnectPolicy.shouldAutoStart(prefs.desktopAddr, pairedBefore()) ||
+            (pairedBefore() && listHosts().any { it.autoConnect })
 
     fun state(): Int = NativeBridge.state()
 

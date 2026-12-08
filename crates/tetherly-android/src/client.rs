@@ -5,7 +5,7 @@
 //! signaling over an event-driven `tokio::select!` loop.
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,7 @@ use tetherly_core::{
     RemoteSessionRequestFrame, RemoteSessionRespFrame, TcpLimiter,
 };
 use tetherly_crypto::identity::Identity;
+use tetherly_net::relay::{relay_dial, RelayChannel};
 use tetherly_net::session::{
     dial_session, ActiveSession, SessionConfig, FILE_PORT, HANDSHAKE_TIMEOUT, INPUT_PORT,
     SCREEN_PORT,
@@ -58,6 +59,46 @@ const RECONNECT_MAX: Duration = Duration::from_secs(5);
 const INBOX_MAX_LEN: usize = 256;
 const OUTBOUND_QUEUE_CAP: usize = 256;
 const REMOTE_SIGNAL_CAP: usize = 32;
+
+/// Optional blind-relay failover target (`TRLY1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayTarget {
+    pub relay_addr: String,
+    pub target_device_id: Option<String>,
+    pub relay_token: Option<String>,
+}
+
+/// Active transport route for the current control session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveRoute {
+    Direct(SocketAddr),
+    Relayed {
+        relay_addr: String,
+        target_device_id: String,
+        relay_token: Option<String>,
+    },
+}
+
+fn classify_route_kind(route: Option<&ActiveRoute>) -> String {
+    match route {
+        None => String::new(),
+        Some(ActiveRoute::Relayed { .. }) => "Relay".to_string(),
+        Some(ActiveRoute::Direct(sa)) => match sa.ip() {
+            IpAddr::V4(v4) => {
+                let [a, b, c, _] = v4.octets();
+                if (a == 10 && b == 144 && c == 144)
+                    || (a == 10 && b == 126)
+                    || (a == 100 && (64..=127).contains(&b))
+                {
+                    "EasyTier".to_string()
+                } else {
+                    "LAN".to_string()
+                }
+            }
+            IpAddr::V6(_) => "LAN".to_string(),
+        },
+    }
+}
 
 /// Connection state, mirrored to the UI. Codes are stable across the JNI edge.
 pub const STATE_IDLE: i32 = 0;
@@ -130,11 +171,13 @@ pub struct SessionHandle {
     remote_close_notify: Arc<tokio::sync::Notify>,
     state: Arc<Mutex<Inner>>,
     active_addr: Arc<Mutex<Option<SocketAddr>>>,
+    active_route: Arc<Mutex<Option<ActiveRoute>>>,
     peer_ports: Arc<Mutex<PeerPorts>>,
     peer_platform: Arc<Mutex<Option<String>>>,
     identity: Arc<Identity>,
     trust: Arc<Mutex<MemoryTrustStore>>,
     device_name: Arc<String>,
+    platform: Arc<String>,
     runtime: tokio::runtime::Handle,
     stop: Arc<AtomicBool>,
     stop_notify: Arc<tokio::sync::Notify>,
@@ -264,6 +307,70 @@ impl SessionHandle {
         *self.active_addr.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn active_route(&self) -> Option<ActiveRoute> {
+        self.active_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Route kind for UI display: `"LAN"`, `"EasyTier"`, `"Relay"`, or `""`.
+    pub fn route_kind(&self) -> String {
+        let guard = self.active_route.lock().unwrap_or_else(|e| e.into_inner());
+        classify_route_kind(guard.as_ref())
+    }
+
+    /// Active socket/relay endpoint string for UI display, or `""` when disconnected.
+    pub fn active_endpoint(&self) -> String {
+        match &*self.active_route.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(ActiveRoute::Direct(sa)) => sa.to_string(),
+            Some(ActiveRoute::Relayed { relay_addr, .. }) => relay_addr.clone(),
+            None => String::new(),
+        }
+    }
+
+    /// Open a subchannel TCP stream (`Screen` / `Input` / `File`) over the active route
+    /// (direct TCP to `ip:port`, or `TRLY1` relay dial when relayed).
+    pub async fn open_subchannel_stream(
+        &self,
+        channel: RelayChannel,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<(TcpStream, SocketAddr), String> {
+        let route = self
+            .active_route()
+            .ok_or_else(|| "no active control session".to_string())?;
+        match route {
+            ActiveRoute::Direct(control_addr) => {
+                let target = SocketAddr::new(control_addr.ip(), port);
+                let stream = tokio::time::timeout(timeout, TcpStream::connect(target))
+                    .await
+                    .map_err(|_| format!("connect timeout to {target}"))?
+                    .map_err(|e| format!("connect {target}: {e}"))?;
+                let _ = stream.set_nodelay(true);
+                let peer_addr = stream.peer_addr().unwrap_or(target);
+                Ok((stream, peer_addr))
+            }
+            ActiveRoute::Relayed {
+                relay_addr,
+                target_device_id,
+                relay_token,
+            } => {
+                let (stream, peer_addr) = relay_dial(
+                    &relay_addr,
+                    &target_device_id,
+                    channel,
+                    relay_token.as_deref(),
+                    timeout,
+                )
+                .await
+                .map_err(|e| format!("relay dial {} ({}): {e}", relay_addr, channel.as_str()))?;
+                let _ = stream.set_nodelay(true);
+                Ok((stream, peer_addr))
+            }
+        }
+    }
+
     pub fn peer_ports(&self) -> PeerPorts {
         *self.peer_ports.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -287,6 +394,10 @@ impl SessionHandle {
         &self.device_name
     }
 
+    pub fn platform(&self) -> &str {
+        &self.platform
+    }
+
     pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
         &self.runtime
     }
@@ -298,11 +409,13 @@ impl SessionHandle {
     }
 }
 
-/// One Android client. `start` / `start_multi` consumes it and spawns the worker thread.
+/// One mobile client. `start` / `start_multi` / `start_multi_with_relay` consumes it
+/// and spawns the worker thread.
 pub struct AndroidClient {
     identity: Identity,
     data_dir: PathBuf,
     name: String,
+    platform: String,
     trust: Arc<Mutex<MemoryTrustStore>>,
 }
 
@@ -312,13 +425,29 @@ impl AndroidClient {
         data_dir: impl Into<PathBuf>,
         name: impl Into<String>,
     ) -> Result<Self, ClientError> {
+        Self::load_or_create_with_platform(data_dir, name, "android")
+    }
+
+    /// Load the persisted identity and trust with an explicit platform tag (`"android"` | `"ios"`).
+    pub fn load_or_create_with_platform(
+        data_dir: impl Into<PathBuf>,
+        name: impl Into<String>,
+        platform: impl Into<String>,
+    ) -> Result<Self, ClientError> {
         let data_dir = data_dir.into();
         let identity = load_or_create_identity(&data_dir)?;
         let trust = load_trust(&data_dir);
+        let plat = platform.into();
+        let platform = if plat.trim().is_empty() {
+            "android".to_string()
+        } else {
+            plat.trim().to_string()
+        };
         Ok(Self {
             identity,
             data_dir,
             name: name.into(),
+            platform,
             trust: Arc::new(Mutex::new(trust)),
         })
     }
@@ -344,6 +473,18 @@ impl AndroidClient {
         pin: Option<[u8; 8]>,
         once: bool,
     ) -> SessionHandle {
+        self.start_multi_with_relay(addrs, None, pin, once)
+    }
+
+    /// Spawn the connect/reconnect loop, trying direct `addrs` first and failing over
+    /// to `relay` (`TRLY1`) if direct endpoints fail or are empty.
+    pub fn start_multi_with_relay(
+        self,
+        addrs: Vec<SocketAddr>,
+        relay: Option<RelayTarget>,
+        pin: Option<[u8; 8]>,
+        once: bool,
+    ) -> SessionHandle {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -362,10 +503,12 @@ impl AndroidClient {
         let remote_closes = Arc::new(Mutex::new(VecDeque::new()));
         let remote_close_notify = Arc::new(tokio::sync::Notify::new());
         let active_addr = Arc::new(Mutex::new(None));
+        let active_route = Arc::new(Mutex::new(None));
         let peer_ports = Arc::new(Mutex::new(PeerPorts::default()));
         let peer_platform = Arc::new(Mutex::new(None));
         let identity = Arc::new(self.identity);
         let device_name = Arc::new(self.name);
+        let platform = Arc::new(self.platform);
 
         let handle = SessionHandle {
             outbound_tx,
@@ -379,11 +522,13 @@ impl AndroidClient {
             remote_close_notify: remote_close_notify.clone(),
             state: state.clone(),
             active_addr: active_addr.clone(),
+            active_route: active_route.clone(),
             peer_ports: peer_ports.clone(),
             peer_platform: peer_platform.clone(),
             identity: identity.clone(),
             trust: self.trust.clone(),
             device_name: device_name.clone(),
+            platform: platform.clone(),
             runtime: rt_handle,
             stop: stop.clone(),
             stop_notify: stop_notify.clone(),
@@ -393,12 +538,15 @@ impl AndroidClient {
             identity,
             data_dir: self.data_dir,
             name: device_name,
+            platform,
             trust: self.trust,
             addrs,
+            relay,
             pin,
             once,
             state,
             active_addr,
+            active_route,
             peer_ports,
             peer_platform,
             stop,
@@ -427,13 +575,14 @@ impl AndroidClient {
 fn session_config(
     identity: Identity,
     name: &str,
+    platform: &str,
     pin: Option<[u8; 8]>,
     trust: Arc<Mutex<MemoryTrustStore>>,
 ) -> SessionConfig {
     SessionConfig {
         identity,
         name: name.to_string(),
-        platform: "android".into(),
+        platform: platform.to_string(),
         trust,
         lockout: Arc::new(Mutex::new(LockoutTable::default())),
         tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
@@ -460,7 +609,7 @@ pub async fn rtt_bench(
 ) -> Result<Vec<u64>, String> {
     let identity = load_or_create_identity(&data_dir).map_err(|e| e.to_string())?;
     let trust = Arc::new(Mutex::new(load_trust(&data_dir)));
-    let cfg = session_config(identity, name, pin, trust.clone());
+    let cfg = session_config(identity, name, "android", pin, trust.clone());
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| "tcp connect timed out".to_string())?
@@ -526,12 +675,15 @@ struct Worker {
     identity: Arc<Identity>,
     data_dir: PathBuf,
     name: Arc<String>,
+    platform: Arc<String>,
     trust: Arc<Mutex<MemoryTrustStore>>,
     addrs: Vec<SocketAddr>,
+    relay: Option<RelayTarget>,
     pin: Option<[u8; 8]>,
     once: bool,
     state: Arc<Mutex<Inner>>,
     active_addr: Arc<Mutex<Option<SocketAddr>>>,
+    active_route: Arc<Mutex<Option<ActiveRoute>>>,
     peer_ports: Arc<Mutex<PeerPorts>>,
     peer_platform: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
@@ -554,6 +706,7 @@ impl Worker {
         session_config(
             (*self.identity).clone(),
             &self.name,
+            &self.platform,
             self.pin,
             self.trust.clone(),
         )
@@ -567,7 +720,7 @@ impl Worker {
     }
 
     async fn run_loop(&self, mut outbound_rx: mpsc::Receiver<InnerFrame>) {
-        if self.addrs.is_empty() {
+        if self.addrs.is_empty() && self.relay.is_none() {
             self.set(Inner::Error("no target addresses".to_string()));
             return;
         }
@@ -585,12 +738,15 @@ impl Worker {
                 res = self.dial_any() => res,
             };
             match dial_res {
-                Ok(mut sess) => {
+                Ok((mut sess, route)) => {
                     let peer = sess.peer_id.clone();
-                    info!(peer = %peer, "android session up");
+                    info!(peer = %peer, route = %classify_route_kind(Some(&route)), "android session up");
                     self.persist_trust();
-                    *self.active_addr.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(sess.peer_addr);
+                    *self.active_addr.lock().unwrap_or_else(|e| e.into_inner()) = match &route {
+                        ActiveRoute::Direct(sa) => Some(*sa),
+                        ActiveRoute::Relayed { .. } => None,
+                    };
+                    *self.active_route.lock().unwrap_or_else(|e| e.into_inner()) = Some(route);
                     *self.peer_platform.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(sess.peer_hello.platform.clone());
                     {
@@ -602,6 +758,7 @@ impl Worker {
                     backoff = RECONNECT_MIN;
                     let outcome = self.serve(&mut sess, &mut outbound_rx).await;
                     *self.active_addr.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *self.active_route.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     match outcome {
                         Ok(()) => {
                             self.set(Inner::Idle);
@@ -655,8 +812,8 @@ impl Worker {
         dial_session(stream, peer_addr, &self.session_config()).await
     }
 
-    async fn dial_any(&self) -> Result<ActiveSession, NetError> {
-        let per_addr_timeout = if self.addrs.len() > 1 {
+    async fn dial_any(&self) -> Result<(ActiveSession, ActiveRoute), NetError> {
+        let per_addr_timeout = if self.addrs.len() > 1 || self.relay.is_some() {
             MULTI_CONNECT_TIMEOUT
         } else {
             CONNECT_TIMEOUT
@@ -670,9 +827,57 @@ impl Worker {
                 )));
             }
             match self.dial_one(addr, per_addr_timeout).await {
-                Ok(sess) => return Ok(sess),
+                Ok(sess) => return Ok((sess, ActiveRoute::Direct(addr))),
                 Err(e) => {
                     last_err = Some(e);
+                }
+            }
+        }
+        if let Some(ref relay) = self.relay {
+            if self.stop.load(Ordering::SeqCst) {
+                return Err(NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stopped",
+                )));
+            }
+            let target_dev = relay
+                .target_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match target_dev {
+                Some(dev_id) => {
+                    match relay_dial(
+                        &relay.relay_addr,
+                        dev_id,
+                        RelayChannel::Control,
+                        relay.relay_token.as_deref(),
+                        CONNECT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Ok((stream, peer_addr)) => {
+                            let _ = stream.set_nodelay(true);
+                            match dial_session(stream, peer_addr, &self.session_config()).await {
+                                Ok(sess) => {
+                                    let route = ActiveRoute::Relayed {
+                                        relay_addr: relay.relay_addr.clone(),
+                                        target_device_id: sess.peer_id.as_str().to_string(),
+                                        relay_token: relay.relay_token.clone(),
+                                    };
+                                    return Ok((sess, route));
+                                }
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                None => {
+                    last_err = Some(NetError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "relay requires host device_id",
+                    )));
                 }
             }
         }

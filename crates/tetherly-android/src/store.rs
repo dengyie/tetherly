@@ -24,6 +24,8 @@ pub struct SavedHost {
     pub last_addr: Option<String>,
     pub device_id: Option<String>,
     pub auto_connect: bool,
+    pub relay_addr: Option<String>,
+    pub relay_token: Option<String>,
 }
 
 impl SavedHost {
@@ -36,6 +38,8 @@ impl SavedHost {
             "last_addr": self.last_addr,
             "device_id": self.device_id,
             "auto_connect": self.auto_connect,
+            "relay_server": self.relay_addr,
+            "relay_token": self.relay_token,
         })
     }
 
@@ -92,6 +96,19 @@ impl SavedHost {
             .get("auto_connect")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let relay_addr = obj
+            .get("relay_server")
+            .or_else(|| obj.get("relay_addr"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let relay_token = obj
+            .get("relay_token")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         Ok(Self {
             id,
@@ -101,6 +118,8 @@ impl SavedHost {
             last_addr,
             device_id,
             auto_connect,
+            relay_addr,
+            relay_token,
         })
     }
 
@@ -401,6 +420,8 @@ mod tests {
             last_addr: Some("192.168.1.51".into()),
             device_id: Some("dev-win".into()),
             auto_connect: true,
+            relay_addr: Some("relay.example.com:45721".into()),
+            relay_token: Some("tok-123".into()),
         };
         let ordered = host.ordered_addrs();
         assert_eq!(
@@ -430,5 +451,34 @@ mod tests {
         assert!(load_hosts(&dir).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_host_parses_legacy_json_without_relay_fields() {
+        let legacy = r#"{
+            "id": "legacy-1",
+            "name": "Legacy PC",
+            "addrs": ["192.168.1.10"],
+            "port": 45717,
+            "auto_connect": true
+        }"#;
+        let host = SavedHost::from_json_str(legacy).unwrap();
+        assert_eq!(host.id, "legacy-1");
+        assert_eq!(host.relay_addr, None);
+        assert_eq!(host.relay_token, None);
+
+        let with_relay = r#"{
+            "id": "relay-1",
+            "name": "Relay PC",
+            "addrs": [],
+            "port": 45717,
+            "device_id": "tdev_1",
+            "relay_server": "relay.example.com:45721",
+            "relay_token": "sec"
+        }"#;
+        let host2 = SavedHost::from_json_str(with_relay).unwrap();
+        assert_eq!(host2.relay_addr.as_deref(), Some("relay.example.com:45721"));
+        assert_eq!(host2.relay_token.as_deref(), Some("sec"));
+        assert_eq!(host2.device_id.as_deref(), Some("tdev_1"));
     }
 }

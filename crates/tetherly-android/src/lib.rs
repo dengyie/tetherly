@@ -7,6 +7,8 @@
 
 #![deny(unsafe_code)]
 
+#[allow(unsafe_code)]
+pub mod c_ffi;
 pub mod client;
 pub mod mirror_host;
 pub mod qr;
@@ -16,9 +18,10 @@ pub mod store;
 #[cfg(target_os = "android")]
 mod jni;
 
+pub use c_ffi::TetherlyBytes;
 pub use client::{
-    rtt_bench, AndroidClient, ClientError, PeerPorts, SessionHandle, STATE_CONNECTED,
-    STATE_CONNECTING, STATE_ERROR, STATE_IDLE,
+    rtt_bench, ActiveRoute, AndroidClient, ClientError, PeerPorts, RelayTarget, SessionHandle,
+    STATE_CONNECTED, STATE_CONNECTING, STATE_ERROR, STATE_IDLE,
 };
 pub use mirror_host::{
     EncoderDirective, InboundControlEvent, MirrorHostConfig, MirrorHostHandle, MIRROR_CONNECTING,

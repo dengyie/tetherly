@@ -18,7 +18,7 @@ use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use tetherly_core::NotifyPush;
 
-use crate::client::{AndroidClient, SessionHandle};
+use crate::client::{AndroidClient, RelayTarget, SessionHandle};
 use crate::mirror_host::{MirrorHostConfig, MirrorHostHandle, MIRROR_IDLE};
 use crate::qr::{parse_pair_uri, PairUri};
 use crate::rd_viewer::{RemoteViewerHandle, RD_IDLE};
@@ -144,6 +144,44 @@ fn attach_multi_inner(
     Ok((device_id, id_pk))
 }
 
+fn attach_host_inner(
+    data_dir: &str,
+    host: SavedHost,
+    pin: &str,
+) -> Result<(String, [u8; 32]), String> {
+    let addrs = host.ordered_addrs();
+    let relay = host.relay_addr.as_ref().map(|relay_addr| RelayTarget {
+        relay_addr: relay_addr.clone(),
+        target_device_id: host.device_id.clone(),
+        relay_token: host.relay_token.clone(),
+    });
+    if addrs.is_empty() && relay.is_none() {
+        return Err("host has neither direct addresses nor relay_server".to_string());
+    }
+    let pin_digits = if pin.trim().is_empty() {
+        None
+    } else {
+        Some(tetherly_core::pin::parse_pin(pin).map_err(|e| format!("bad PIN: {e}"))?)
+    };
+    let client = AndroidClient::load_or_create(data_dir, "Android").map_err(|e| e.to_string())?;
+    let device_id = client.device_id().as_str().to_string();
+    let id_pk = client.id_pk();
+    stop_all_subchannels();
+    if let Some(old) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        old.stop();
+    }
+    let handle = client.start_multi_with_relay(addrs, relay, pin_digits, false);
+    {
+        let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(handle);
+    }
+    {
+        let mut id = LOCAL_ID.lock().unwrap_or_else(|e| e.into_inner());
+        *id = Some((device_id.clone(), id_pk));
+    }
+    Ok((device_id, id_pk))
+}
+
 fn parse_addrs_csv(csv: &str, default_port: u16) -> Result<Vec<SocketAddr>, String> {
     let mut out = Vec::new();
     for raw in csv.split(',') {
@@ -239,6 +277,29 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeAttachMulti<'local>(
             .unwrap_or(45717);
         let msg = match parse_addrs_csv(&addrs_csv, default_port)
             .and_then(|addrs| attach_multi_inner(&data_dir, addrs, &pin))
+        {
+            Ok(_) => String::new(),
+            Err(e) => e,
+        };
+        new_jstring(&mut env, &msg)
+    })
+}
+
+/// Start (or restart) a session from a serialized `SavedHost` JSON (supports relay failover).
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeAttachHost<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    data_dir: JString<'local>,
+    host_json: JString<'local>,
+    pin: JString<'local>,
+) -> JString<'local> {
+    jni_guard(JString::default(), || {
+        let data_dir = read(&mut env, &data_dir);
+        let host_json = read(&mut env, &host_json);
+        let pin = read(&mut env, &pin);
+        let msg = match SavedHost::from_json_str(&host_json)
+            .and_then(|host| attach_host_inner(&data_dir, host, &pin))
         {
             Ok(_) => String::new(),
             Err(e) => e,
@@ -494,7 +555,7 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativePeerPlatform<'local>
     })
 }
 
-/// Active connected socket address (`"ip:port"`), or empty.
+/// Active connected socket or relay address, or empty.
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeActiveAddr<'local>(
     mut env: JNIEnv<'local>,
@@ -502,10 +563,21 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeActiveAddr<'local>(
 ) -> JString<'local> {
     jni_guard(JString::default(), || {
         let addr = clone_session()
-            .and_then(|h| h.active_addr())
-            .map(|a| a.to_string())
+            .map(|h| h.active_endpoint())
             .unwrap_or_default();
         new_jstring(&mut env, &addr)
+    })
+}
+
+/// Active route kind (`"LAN"`, `"EasyTier"`, `"Relay"`, or `""`).
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRouteKind<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    jni_guard(JString::default(), || {
+        let kind = clone_session().map(|h| h.route_kind()).unwrap_or_default();
+        new_jstring(&mut env, &kind)
     })
 }
 

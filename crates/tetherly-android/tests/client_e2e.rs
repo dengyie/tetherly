@@ -721,3 +721,435 @@ async fn android_mirror_host_pushes_h264_and_receives_reverse_control() {
     handle.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn android_client_and_mirror_work_over_blind_relay() {
+    use tetherly_android::{
+        MirrorHostConfig, MirrorHostHandle, RelayTarget, RemoteViewerHandle, MIRROR_IDLE,
+        MIRROR_STREAMING, RD_CONTROLLING, RD_IDLE,
+    };
+    use tetherly_core::frame::{
+        CapsUpdate, TYPE_REMOTE_SESSION_CLOSE, TYPE_REMOTE_SESSION_REQUEST,
+    };
+    use tetherly_core::{
+        ControlMsg, InputEvent, InputKind, PixelFormat, RemoteSessionCloseFrame,
+        RemoteSessionDirection, RemoteSessionRequestFrame, RemoteSessionRespFrame, ScreenAssembler,
+        ScreenDisplayInfo, ScreenDisplaysFrame, ScreenFrame, ScreenRect, BTN_LEFT,
+        DEVICE_ACTION_BACK, INPUT_ROLE_TARGET_CAP, SCREEN_COMPRESS_H264, SCREEN_ROLE_SOURCE_CAP,
+        TOUCH_ACTION_DOWN, TYPE_SCREEN_CONTROL, TYPE_SCREEN_FRAME,
+    };
+    use tetherly_net::relay::{
+        relay_accept, relay_register, run_relay_server, RelayChannel, RelayServerConfig,
+    };
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap().to_string();
+    let relay_tok = "relay-tok-e2e".to_string();
+    let (relay_stop_tx, relay_stop_rx) = tokio::sync::watch::channel(false);
+    let relay_task = tokio::spawn(run_relay_server(
+        relay_listener,
+        RelayServerConfig {
+            token: Some(relay_tok.clone()),
+            ..Default::default()
+        },
+        relay_stop_rx,
+    ));
+
+    // Unreachable direct port to force direct -> relay failover.
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unreachable_direct = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let shared_cfg = server_cfg();
+    let desktop_id = shared_cfg.identity.device_id().as_str().to_string();
+    let shared_trust = shared_cfg.trust.clone();
+
+    let mut host_ctrl = relay_register(
+        &relay_addr,
+        &desktop_id,
+        Some(&relay_tok),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let sample_rd_idr = vec![
+        0u8, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+    ];
+    let sample_mirror_idr = vec![0u8, 0, 0, 1, 0x65, 0x11, 0x22, 0x33, 0x44];
+
+    let (rd_inp_tx, rd_inp_rx) = tokio::sync::oneshot::channel::<Vec<InputKind>>();
+    let (mirror_scr_tx, mirror_scr_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let (mirror_inp_done_tx, mirror_inp_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ctl_done_tx, ctl_done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let rd_inp_tx = Arc::new(Mutex::new(Some(rd_inp_tx)));
+    let mirror_scr_tx = Arc::new(Mutex::new(Some(mirror_scr_tx)));
+    let mirror_inp_done_rx = Arc::new(tokio::sync::Mutex::new(Some(mirror_inp_done_rx)));
+    let ctl_done_tx = Arc::new(Mutex::new(Some(ctl_done_tx)));
+
+    let host_task = tokio::spawn({
+        let relay_addr = relay_addr.clone();
+        let relay_tok = relay_tok.clone();
+        let sample_rd_idr = sample_rd_idr.clone();
+        let rd_inp_tx = rd_inp_tx.clone();
+        let mirror_scr_tx = mirror_scr_tx.clone();
+        let mirror_inp_done_rx = mirror_inp_done_rx.clone();
+        let ctl_done_tx = ctl_done_tx.clone();
+        async move {
+            let mut synth_seq = 1000u16;
+            while let Ok((rdv_id, channel)) = host_ctrl.next_incoming().await {
+                synth_seq = synth_seq.saturating_add(1);
+                let synth_addr: std::net::SocketAddr =
+                    format!("127.0.0.1:{synth_seq}").parse().unwrap();
+                let relay_addr = relay_addr.clone();
+                let relay_tok = relay_tok.clone();
+                let shared_cfg = shared_cfg.clone();
+                let shared_trust = shared_trust.clone();
+                let sample_rd_idr = sample_rd_idr.clone();
+                let rd_inp_tx = rd_inp_tx.clone();
+                let mirror_scr_tx = mirror_scr_tx.clone();
+                let mirror_inp_done_rx = mirror_inp_done_rx.clone();
+                let ctl_done_tx = ctl_done_tx.clone();
+
+                tokio::spawn(async move {
+                    let stream = relay_accept(
+                        &relay_addr,
+                        &rdv_id,
+                        Some(&relay_tok),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+
+                    match channel {
+                        RelayChannel::Control => {
+                            let mut sess = accept_session(stream, synth_addr, &shared_cfg)
+                                .await
+                                .unwrap();
+                            let caps_frame = CapsUpdate {
+                                caps: vec!["screencodecs=h264".into()],
+                                node_name: Some("desktop".into()),
+                            }
+                            .to_frame()
+                            .unwrap();
+                            sess.send_inner(caps_frame).await.unwrap();
+
+                            let mut closed_count = 0usize;
+                            while let Ok(f) = sess.recv_inner().await {
+                                if f.ty == TYPE_REMOTE_SESSION_REQUEST {
+                                    let req = RemoteSessionRequestFrame::from_frame(&f).unwrap();
+                                    let (w, h) = match req.effective_direction() {
+                                        RemoteSessionDirection::Standard => (1280, 720),
+                                        RemoteSessionDirection::PushMirror => (1080, 2400),
+                                        _ => (1280, 720),
+                                    };
+                                    let resp = RemoteSessionRespFrame {
+                                        session_id: req.session_id,
+                                        accepted: true,
+                                        reject_reason: None,
+                                        screen_width: w,
+                                        screen_height: h,
+                                        keymap_profile: Some("identity".into()),
+                                        timestamp_ms: 100,
+                                    };
+                                    sess.send_inner(resp.to_frame().unwrap()).await.unwrap();
+                                } else if f.ty == TYPE_REMOTE_SESSION_CLOSE {
+                                    let _ = RemoteSessionCloseFrame::from_frame(&f).unwrap();
+                                    closed_count += 1;
+                                    if closed_count >= 2 {
+                                        if let Some(tx) = ctl_done_tx.lock().unwrap().take() {
+                                            let _ = tx.send(());
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        RelayChannel::Screen => {
+                            let mut scr_cfg = shared_cfg.clone();
+                            scr_cfg.trust = shared_trust;
+                            scr_cfg.pin = None;
+                            scr_cfg.resume_only = true;
+                            scr_cfg.screen_only = true;
+                            let mut sess =
+                                accept_session(stream, synth_addr, &scr_cfg).await.unwrap();
+
+                            if sess
+                                .peer_hello
+                                .caps
+                                .iter()
+                                .any(|c| c == SCREEN_ROLE_SOURCE_CAP)
+                            {
+                                let mut asm = ScreenAssembler::new();
+                                let assembled = loop {
+                                    let f = sess.recv_inner().await.unwrap();
+                                    if f.ty == TYPE_SCREEN_FRAME {
+                                        if let Some(sf) = asm.push(&f).unwrap() {
+                                            break sf;
+                                        }
+                                    }
+                                };
+                                if let Some(tx) = mirror_scr_tx.lock().unwrap().take() {
+                                    let _ = tx.send(assembled.bytes);
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                                    while sess.recv_inner().await.is_ok() {}
+                                })
+                                .await;
+                            } else {
+                                loop {
+                                    let f = sess.recv_inner().await.unwrap();
+                                    if f.ty == TYPE_SCREEN_CONTROL
+                                        && matches!(
+                                            ControlMsg::from_frame(&f),
+                                            Ok(ControlMsg::Start)
+                                        )
+                                    {
+                                        break;
+                                    }
+                                }
+                                let displays = ScreenDisplaysFrame {
+                                    active_display_id: 0,
+                                    displays: vec![ScreenDisplayInfo::new(
+                                        0,
+                                        "Relay Primary",
+                                        1280,
+                                        720,
+                                        100,
+                                        true,
+                                        false,
+                                    )],
+                                };
+                                sess.send_inner(displays.to_frame().unwrap()).await.unwrap();
+                                let sf = ScreenFrame {
+                                    seq: 1,
+                                    rect: ScreenRect::new(0, 0, 1280, 720).unwrap(),
+                                    format: PixelFormat::Rgba8,
+                                    codec_tag: SCREEN_COMPRESS_H264,
+                                    stride: 0,
+                                    bytes: sample_rd_idr,
+                                };
+                                for frame in sf.to_frames().unwrap() {
+                                    sess.send_inner(frame).await.unwrap();
+                                }
+                                loop {
+                                    match sess.recv_inner().await {
+                                        Ok(f) if f.ty == TYPE_SCREEN_CONTROL => {
+                                            if matches!(
+                                                ControlMsg::from_frame(&f),
+                                                Ok(ControlMsg::Stop)
+                                            ) {
+                                                break;
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                        RelayChannel::Input => {
+                            let mut inp_cfg = shared_cfg.clone();
+                            inp_cfg.trust = shared_trust;
+                            inp_cfg.pin = None;
+                            inp_cfg.resume_only = true;
+                            inp_cfg.screen_only = false;
+                            let mut sess =
+                                accept_session(stream, synth_addr, &inp_cfg).await.unwrap();
+
+                            if sess
+                                .peer_hello
+                                .caps
+                                .iter()
+                                .any(|c| c == INPUT_ROLE_TARGET_CAP)
+                            {
+                                sess.send_inner(
+                                    InputEvent::touch(1, 0, TOUCH_ACTION_DOWN, 4200, 7800, 900)
+                                        .to_frame()
+                                        .unwrap(),
+                                )
+                                .await
+                                .unwrap();
+                                sess.send_inner(
+                                    InputEvent::device_action(2, DEVICE_ACTION_BACK)
+                                        .to_frame()
+                                        .unwrap(),
+                                )
+                                .await
+                                .unwrap();
+                                let rx = mirror_inp_done_rx.lock().await.take();
+                                if let Some(rx) = rx {
+                                    let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+                                }
+                            } else {
+                                let mut kinds = Vec::new();
+                                while let Ok(f) = sess.recv_inner().await {
+                                    if let Ok(ev) = InputEvent::from_frame(&f) {
+                                        let is_leave = matches!(ev.kind, InputKind::Leave);
+                                        kinds.push(ev.kind);
+                                        if is_leave {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(tx) = rd_inp_tx.lock().unwrap().take() {
+                                    let _ = tx.send(kinds);
+                                }
+                            }
+                        }
+                        RelayChannel::File => {}
+                    }
+                });
+            }
+        }
+    });
+
+    let dir =
+        std::env::temp_dir().join(format!("tetherly-android-relay-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let client =
+        AndroidClient::load_or_create_with_platform(dir.clone(), "android-relay-e2e", "android")
+            .unwrap();
+    let handle = client.start_multi_with_relay(
+        vec![unreachable_direct],
+        Some(RelayTarget {
+            relay_addr: relay_addr.clone(),
+            target_device_id: Some(desktop_id.clone()),
+            relay_token: Some(relay_tok.clone()),
+        }),
+        Some(pin()),
+        false,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while handle.connected_peer().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        handle.connected_peer().is_some(),
+        "relay failover should connect: {:?}",
+        handle.last_error()
+    );
+    assert_eq!(handle.route_kind(), "Relay");
+    assert_eq!(
+        handle.active_addr(),
+        None,
+        "relay IP must never be exposed as direct addr"
+    );
+    assert_eq!(handle.active_endpoint(), relay_addr);
+
+    // 1) Remote Desktop viewer over blind relay.
+    let viewer = RemoteViewerHandle::start(&handle, "smooth".into()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while viewer.state_code() != RD_CONTROLLING && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        viewer.state_code(),
+        RD_CONTROLLING,
+        "rd viewer err: {:?}",
+        viewer.last_error()
+    );
+    let pkt = tokio::task::spawn_blocking({
+        let v = viewer.clone();
+        move || v.poll_h264_packed(0, Duration::from_secs(5))
+    })
+    .await
+    .unwrap();
+    assert_eq!(&pkt[28..], sample_rd_idr.as_slice());
+
+    viewer.send_move(1234, 5678);
+    viewer.send_button(BTN_LEFT, true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    viewer.stop();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while viewer.state_code() != RD_IDLE && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(viewer.state_code(), RD_IDLE);
+
+    let rd_kinds = tokio::time::timeout(Duration::from_secs(5), rd_inp_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rd_kinds
+        .iter()
+        .any(|k| matches!(k, InputKind::Move { x: 1234, y: 5678 })));
+    assert!(rd_kinds.iter().any(|k| matches!(
+        k,
+        InputKind::Button {
+            mask: BTN_LEFT,
+            down: true
+        }
+    )));
+
+    // 2) Reverse mirror H.264 + touch control over blind relay.
+    let mirror = MirrorHostHandle::start(
+        &handle,
+        MirrorHostConfig {
+            width: 1080,
+            height: 2400,
+            allow_control: true,
+            pull_session_id: None,
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mirror.state_code() != MIRROR_STREAMING && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        mirror.state_code(),
+        MIRROR_STREAMING,
+        "mirror err: {:?}",
+        mirror.last_error()
+    );
+    assert!(mirror.push_h264_frame(1080, 2400, true, sample_mirror_idr.clone()));
+
+    let received_mirror_au = tokio::time::timeout(Duration::from_secs(5), mirror_scr_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received_mirror_au, sample_mirror_idr);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut all_inputs = Vec::new();
+    while all_inputs.len() < 2 && Instant::now() < deadline {
+        let s = mirror.take_inputs_json();
+        if !s.is_empty() {
+            let arr: Vec<serde_json::Value> = serde_json::from_str(&s).unwrap();
+            all_inputs.extend(arr);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(all_inputs.len(), 2, "{all_inputs:?}");
+    assert_eq!(all_inputs[0]["kind"], "touch");
+    assert_eq!(all_inputs[0]["x"], 4200);
+    assert_eq!(all_inputs[1]["kind"], "device_action");
+    assert_eq!(all_inputs[1]["action"], DEVICE_ACTION_BACK);
+
+    mirror.stop();
+    let _ = mirror_inp_done_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mirror.state_code() != MIRROR_IDLE && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        mirror.state_code(),
+        MIRROR_IDLE,
+        "mirror err: {:?}",
+        mirror.last_error()
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), ctl_done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    handle.stop();
+    let _ = relay_stop_tx.send(true);
+    host_task.abort();
+    let _ = relay_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

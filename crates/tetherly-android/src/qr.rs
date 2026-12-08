@@ -11,6 +11,9 @@ pub struct PairUri {
     pub port: u16,
     pub pin: Option<String>,
     pub name: Option<String>,
+    pub relay_addr: Option<String>,
+    pub device_id: Option<String>,
+    pub relay_token: Option<String>,
 }
 
 impl PairUri {
@@ -22,6 +25,9 @@ impl PairUri {
             "port": self.port,
             "pin": self.pin.as_deref().unwrap_or(""),
             "name": self.name.as_deref().unwrap_or(""),
+            "relay_server": self.relay_addr.as_deref().unwrap_or(""),
+            "relay_token": self.relay_token.as_deref().unwrap_or(""),
+            "device_id": self.device_id.as_deref().unwrap_or(""),
             "error": ""
         })
     }
@@ -34,6 +40,9 @@ impl PairUri {
             "port": DEFAULT_CONTROL_PORT,
             "pin": "",
             "name": "",
+            "relay_server": "",
+            "relay_token": "",
+            "device_id": "",
             "error": err
         })
     }
@@ -107,6 +116,9 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
     let mut port: u16 = DEFAULT_CONTROL_PORT;
     let mut pin: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut relay_addr: Option<String> = None;
+    let mut device_id: Option<String> = None;
+    let mut relay_token: Option<String> = None;
 
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -162,12 +174,38 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
                     name = Some(n.to_string());
                 }
             }
+            "relay" | "relay_server" | "relay_addr" => {
+                let r = val.trim();
+                if !r.is_empty() {
+                    if r.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                        return Err(
+                            "relay address contains invalid whitespace or control characters"
+                                .to_string(),
+                        );
+                    }
+                    relay_addr = Some(r.to_string());
+                }
+            }
+            "device_id" => {
+                let d = val.trim();
+                if !d.is_empty() {
+                    device_id = Some(d.to_string());
+                }
+            }
+            "relay_token" => {
+                let t = val.trim();
+                if !t.is_empty() {
+                    relay_token = Some(t.to_string());
+                }
+            }
             _ => {}
         }
     }
 
-    if addrs.is_empty() {
-        return Err("pairing URI must include at least one address in 'addrs'".to_string());
+    if addrs.is_empty() && relay_addr.is_none() {
+        return Err(
+            "pairing URI must include at least one address in 'addrs' or 'relay'".to_string(),
+        );
     }
 
     Ok(PairUri {
@@ -175,6 +213,9 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
         port,
         pin,
         name,
+        relay_addr,
+        device_id,
+        relay_token,
     })
 }
 
@@ -195,8 +236,34 @@ mod tests {
                 port: 45717,
                 pin: Some("84920193".into()),
                 name: Some("home-win".into()),
+                relay_addr: None,
+                device_id: None,
+                relay_token: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_relay_pair_uri_with_and_without_addrs() {
+        let parsed = parse_pair_uri(
+            "tetherly://pair?addrs=&port=45717&pin=12345678&name=Desk&relay=relay.example.com%3A45721&device_id=tdev_abc&relay_token=tok%2B1%2F2",
+        )
+        .unwrap();
+        assert!(parsed.addrs.is_empty());
+        assert_eq!(parsed.port, 45717);
+        assert_eq!(parsed.pin.as_deref(), Some("12345678"));
+        assert_eq!(parsed.name.as_deref(), Some("Desk"));
+        assert_eq!(
+            parsed.relay_addr.as_deref(),
+            Some("relay.example.com:45721")
+        );
+        assert_eq!(parsed.device_id.as_deref(), Some("tdev_abc"));
+        assert_eq!(parsed.relay_token.as_deref(), Some("tok+1/2"));
+
+        let json = parsed.to_json_value();
+        assert_eq!(json["relay_server"], "relay.example.com:45721");
+        assert_eq!(json["relay_token"], "tok+1/2");
+        assert_eq!(json["device_id"], "tdev_abc");
     }
 
     #[test]

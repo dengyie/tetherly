@@ -36,6 +36,16 @@ object NativeBridge {
         }
     }
 
+    /** Start/replace session using a SavedHost (direct failover to blind relay). */
+    fun attachHost(dataDir: String, host: SavedHost, pin: String = ""): String {
+        if (!ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
+        return try {
+            nativeAttachHost(dataDir, savedHostToJson(host), pin)
+        } catch (t: Throwable) {
+            "native attachHost 失败:${t.message}"
+        }
+    }
+
     /** Start/replace session trying multiple candidate addresses in priority order. */
     fun attachMulti(dataDir: String, addrs: List<String>, port: Int, pin: String): String {
         if (!ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
@@ -124,6 +134,9 @@ object NativeBridge {
                 port = o.optInt("port", 45717),
                 pin = o.optString("pin", ""),
                 name = o.optString("name", ""),
+                relayServer = optNullableString(o, "relay_server"),
+                relayToken = optNullableString(o, "relay_token"),
+                deviceId = optNullableString(o, "device_id"),
                 error = o.optString("error", ""),
             )
         } catch (e: JSONException) {
@@ -154,6 +167,8 @@ object NativeBridge {
                     lastAddr = optNullableString(o, "last_addr"),
                     deviceId = optNullableString(o, "device_id"),
                     autoConnect = o.optBoolean("auto_connect", true),
+                    relayServer = optNullableString(o, "relay_server"),
+                    relayToken = optNullableString(o, "relay_token"),
                 )
             }
         } catch (_: JSONException) {
@@ -163,7 +178,15 @@ object NativeBridge {
 
     fun saveHost(dataDir: String, host: SavedHost): String {
         if (!ensureLoaded()) return "libtetherly_android.so 未加载"
-        val json = JSONObject().apply {
+        return try {
+            nativeSaveHost(dataDir, savedHostToJson(host))
+        } catch (t: Throwable) {
+            t.message ?: "saveHost 失败"
+        }
+    }
+
+    private fun savedHostToJson(host: SavedHost): String =
+        JSONObject().apply {
             put("id", host.id)
             put("name", host.name)
             put("addrs", JSONArray(host.addrs))
@@ -171,13 +194,9 @@ object NativeBridge {
             put("last_addr", host.lastAddr ?: JSONObject.NULL)
             put("device_id", host.deviceId ?: JSONObject.NULL)
             put("auto_connect", host.autoConnect)
-        }
-        return try {
-            nativeSaveHost(dataDir, json.toString())
-        } catch (t: Throwable) {
-            t.message ?: "saveHost 失败"
-        }
-    }
+            put("relay_server", host.relayServer ?: JSONObject.NULL)
+            put("relay_token", host.relayToken ?: JSONObject.NULL)
+        }.toString()
 
     fun deleteHost(dataDir: String, hostId: String): String {
         if (!ensureLoaded()) return "libtetherly_android.so 未加载"
@@ -231,6 +250,7 @@ object NativeBridge {
 
     fun peerPlatform(): String = if (isLoaded) safeString { nativePeerPlatform() } else ""
     fun activeAddr(): String = if (isLoaded) safeString { nativeActiveAddr() } else ""
+    fun routeKind(): String = if (isLoaded) safeString { nativeRouteKind() } else ""
 
     fun rdStart(preset: String = "smooth"): String {
         if (!ensureLoaded()) return "libtetherly_android.so 未加载"
@@ -530,6 +550,12 @@ object NativeBridge {
         pin: String,
     ): String
 
+    private external fun nativeAttachHost(
+        dataDir: String,
+        hostJson: String,
+        pin: String,
+    ): String
+
     private external fun nativeSendNotify(
         uid: String,
         appId: String,
@@ -555,6 +581,7 @@ object NativeBridge {
     private external fun nativeTakePullMirrorRequests(): String
     private external fun nativePeerPlatform(): String
     private external fun nativeActiveAddr(): String
+    private external fun nativeRouteKind(): String
 
     private external fun nativeRdStart(preset: String): String
     private external fun nativeRdStop()
@@ -620,6 +647,8 @@ data class SavedHost(
     val lastAddr: String? = null,
     val deviceId: String? = null,
     val autoConnect: Boolean = true,
+    val relayServer: String? = null,
+    val relayToken: String? = null,
 )
 
 data class PairUriResult(
@@ -628,6 +657,9 @@ data class PairUriResult(
     val port: Int,
     val pin: String,
     val name: String,
+    val relayServer: String? = null,
+    val relayToken: String? = null,
+    val deviceId: String? = null,
     val error: String,
 )
 

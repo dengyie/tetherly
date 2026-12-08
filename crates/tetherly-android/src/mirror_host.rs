@@ -2,7 +2,6 @@
 //! Phone -> Desktop Reverse-Mirror + Reverse Control (`45717` signaling + `45720` H.264 push + `45719` reverse input).
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,8 +17,8 @@ use tetherly_core::{
     INPUT_ROLE_TARGET_CAP, INPUT_TOUCH_CAP, INPUT_UNICODE_CAP, MOBILE_ACTIONS_CAP,
     SCREEN_COMPRESS_H264, SCREEN_ROLE_SOURCE_CAP, TYPE_SCREEN_CONTROL,
 };
+use tetherly_net::relay::RelayChannel;
 use tetherly_net::session::{dial_session, ActiveSession, SessionConfig, HANDSHAKE_TIMEOUT};
-use tokio::net::TcpStream;
 use tracing::warn;
 
 use crate::client::SessionHandle;
@@ -221,9 +220,9 @@ impl MirrorHostHandle {
         session: &SessionHandle,
         cfg: MirrorHostConfig,
     ) -> Result<MirrorHostHandle, String> {
-        let active_addr = session
-            .active_addr()
-            .ok_or_else(|| "no active control session".to_string())?;
+        if session.active_route().is_none() {
+            return Err("no active control session".to_string());
+        }
         let peer_id = session
             .connected_peer()
             .ok_or_else(|| "peer not connected".to_string())?;
@@ -257,16 +256,7 @@ impl MirrorHostHandle {
         };
         let sess_handle = session.clone();
         session.runtime().spawn(async move {
-            run_mirror_host(
-                sess_handle,
-                shared,
-                active_addr,
-                peer_id,
-                session_id,
-                cfg,
-                is_pull,
-            )
-            .await;
+            run_mirror_host(sess_handle, shared, peer_id, session_id, cfg, is_pull).await;
         });
         Ok(handle)
     }
@@ -396,19 +386,18 @@ fn push_inbound_event(shared: &MirrorShared, ev: InboundControlEvent) {
 }
 
 async fn dial_subchannel(
-    addr: SocketAddr,
+    session: &SessionHandle,
+    channel: RelayChannel,
+    port: u16,
     cfg: &SessionConfig,
     expected_peer: &tetherly_core::DeviceId,
 ) -> Result<ActiveSession, String> {
-    let stream = tokio::time::timeout(CHANNEL_DIAL_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("connect timeout to {addr}"))?
-        .map_err(|e| format!("connect {addr}: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let peer_addr = stream.peer_addr().unwrap_or(addr);
+    let (stream, peer_addr) = session
+        .open_subchannel_stream(channel, port, CHANNEL_DIAL_TIMEOUT)
+        .await?;
     let sess = dial_session(stream, peer_addr, cfg)
         .await
-        .map_err(|e| format!("handshake {addr}: {e}"))?;
+        .map_err(|e| format!("handshake {peer_addr}: {e}"))?;
     if &sess.peer_id != expected_peer {
         return Err("peer identity mismatch on mirror subchannel".to_string());
     }
@@ -418,7 +407,6 @@ async fn dial_subchannel(
 async fn run_mirror_host(
     session: SessionHandle,
     shared: Arc<MirrorShared>,
-    active_addr: SocketAddr,
     peer_id: tetherly_core::DeviceId,
     session_id: String,
     cfg: MirrorHostConfig,
@@ -485,11 +473,10 @@ async fn run_mirror_host(
     let ports = session.peer_ports();
     let sid_cap = session_cap(&session_id);
 
-    let screen_addr = SocketAddr::new(active_addr.ip(), ports.screen_port);
     let screen_cfg = SessionConfig {
         identity: session.identity().clone(),
         name: session.device_name().to_string(),
-        platform: "android".into(),
+        platform: session.platform().to_string(),
         trust: session.trust(),
         lockout: Arc::new(Mutex::new(LockoutTable::default())),
         tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
@@ -514,7 +501,7 @@ async fn run_mirror_host(
             shared.state.store(MIRROR_IDLE, Ordering::Release);
             return;
         }
-        res = dial_subchannel(screen_addr, &screen_cfg, &peer_id) => match res {
+        res = dial_subchannel(&session, RelayChannel::Screen, ports.screen_port, &screen_cfg, &peer_id) => match res {
             Ok(s) => s,
             Err(e) => {
                 set_mirror_error(&shared, e);
@@ -525,11 +512,10 @@ async fn run_mirror_host(
     };
 
     let mut input_sess: Option<ActiveSession> = if cfg.allow_control {
-        let input_addr = SocketAddr::new(active_addr.ip(), ports.input_port);
         let input_cfg = SessionConfig {
             identity: session.identity().clone(),
             name: session.device_name().to_string(),
-            platform: "android".into(),
+            platform: session.platform().to_string(),
             trust: session.trust(),
             lockout: Arc::new(Mutex::new(LockoutTable::default())),
             tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
@@ -556,7 +542,7 @@ async fn run_mirror_host(
                 shared.state.store(MIRROR_IDLE, Ordering::Release);
                 return;
             }
-            res = dial_subchannel(input_addr, &input_cfg, &peer_id) => match res {
+            res = dial_subchannel(&session, RelayChannel::Input, ports.input_port, &input_cfg, &peer_id) => match res {
                 Ok(s) => Some(s),
                 Err(e) => {
                     set_mirror_error(&shared, e);

@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+import AVFoundation
+import CoreMedia
+import CoreVideo
+import Foundation
+import SwiftUI
+import UIKit
+
+/// UIView backed directly by `AVSampleBufferDisplayLayer` for hardware-accelerated H.264 playback.
+public final class SampleBufferDisplayUIView: UIView {
+    public override class var layerClass: AnyClass {
+        AVSampleBufferDisplayLayer.self
+    }
+
+    public var displayLayer: AVSampleBufferDisplayLayer {
+        // Safe because `layerClass` returns `AVSampleBufferDisplayLayer.self`.
+        layer as! AVSampleBufferDisplayLayer
+    }
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureLayer()
+    }
+
+    public required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureLayer()
+    }
+
+    private func configureLayer() {
+        backgroundColor = .black
+        isOpaque = true
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.black.cgColor
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        displayLayer.frame = bounds
+    }
+}
+
+/// SwiftUI wrapper hosting `AVSampleBufferDisplayLayer` and running a dedicated background H.264 decode loop.
+public struct VideoDisplayView: UIViewRepresentable {
+    public let isActive: Bool
+    public let onVideoSizeChanged: ((UInt32, UInt32) -> Void)?
+
+    public init(
+        isActive: Bool,
+        onVideoSizeChanged: ((UInt32, UInt32) -> Void)? = nil
+    ) {
+        self.isActive = isActive
+        self.onVideoSizeChanged = onVideoSizeChanged
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(onVideoSizeChanged: onVideoSizeChanged)
+    }
+
+    public func makeUIView(context: Context) -> SampleBufferDisplayUIView {
+        let view = SampleBufferDisplayUIView()
+        context.coordinator.attach(displayView: view)
+        if isActive {
+            context.coordinator.start()
+        }
+        return view
+    }
+
+    public func updateUIView(_ uiView: SampleBufferDisplayUIView, context: Context) {
+        context.coordinator.onVideoSizeChanged = onVideoSizeChanged
+        context.coordinator.attach(displayView: uiView)
+        if isActive {
+            context.coordinator.start()
+        } else {
+            context.coordinator.stop()
+        }
+    }
+
+    public static func dismantleUIView(_ uiView: SampleBufferDisplayUIView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    public final class Coordinator {
+        var onVideoSizeChanged: ((UInt32, UInt32) -> Void)?
+
+        private weak var displayView: SampleBufferDisplayUIView?
+        private let decodeQueue = DispatchQueue(
+            label: "app.tetherly.ios.h264-decode",
+            qos: .userInteractive
+        )
+        private let stateLock = NSLock()
+        private var running = false
+
+        private var lastGeneration: UInt64 = 0
+        private var lastWidth: UInt32 = 0
+        private var lastHeight: UInt32 = 0
+        private var cachedSPS: Data?
+        private var cachedPPS: Data?
+        private var formatDescription: CMVideoFormatDescription?
+        private var awaitingIDR = true
+
+        init(onVideoSizeChanged: ((UInt32, UInt32) -> Void)?) {
+            self.onVideoSizeChanged = onVideoSizeChanged
+        }
+
+        func attach(displayView: SampleBufferDisplayUIView) {
+            self.displayView = displayView
+        }
+
+        func start() {
+            stateLock.lock()
+            if running {
+                stateLock.unlock()
+                return
+            }
+            running = true
+            stateLock.unlock()
+
+            decodeQueue.async { [weak self] in
+                self?.decodeLoop()
+            }
+        }
+
+        func stop() {
+            stateLock.lock()
+            let wasRunning = running
+            running = false
+            stateLock.unlock()
+
+            if wasRunning {
+                resetDecoderState(flushLayer: true)
+            }
+        }
+
+        private var isRunning: Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return running
+        }
+
+        private func decodeLoop() {
+            while isRunning {
+                guard let frame = TetherlyBridge.pollH264Frame(
+                    afterGen: lastGeneration,
+                    timeoutMs: 33
+                ) else {
+                    continue
+                }
+
+                lastGeneration = frame.generation
+                guard frame.isH264, !frame.annexB.isEmpty else {
+                    continue
+                }
+
+                if frame.width != lastWidth || frame.height != lastHeight {
+                    lastWidth = frame.width
+                    lastHeight = frame.height
+                    let w = frame.width
+                    let h = frame.height
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onVideoSizeChanged?(w, h)
+                    }
+                }
+
+                if frame.discontinuity {
+                    resetDecoderState(flushLayer: true)
+                    TetherlyBridge.requestKeyframe()
+                }
+
+                processAnnexBFrame(frame)
+            }
+        }
+
+        private func processAnnexBFrame(_ frame: H264PackedFrame) {
+            let nalUnits = Self.splitAnnexBNALUnits(frame.annexB)
+            guard !nalUnits.isEmpty else { return }
+
+            var vclUnits: [Data] = []
+            var sawIDR = frame.isIDR
+            var paramsUpdated = false
+
+            for nal in nalUnits {
+                guard let firstByte = nal.first else { continue }
+                let nalType = firstByte & 0x1F
+                switch nalType {
+                case 7: // SPS
+                    if cachedSPS != nal {
+                        cachedSPS = nal
+                        paramsUpdated = true
+                    }
+                case 8: // PPS
+                    if cachedPPS != nal {
+                        cachedPPS = nal
+                        paramsUpdated = true
+                    }
+                case 5: // IDR slice
+                    sawIDR = true
+                    vclUnits.append(nal)
+                case 1: // Non-IDR slice
+                    vclUnits.append(nal)
+                case 6: // SEI
+                    vclUnits.append(nal)
+                default:
+                    // Skip AUD (9) / filler (12) or non-essential units
+                    break
+                }
+            }
+
+            if paramsUpdated || formatDescription == nil {
+                rebuildFormatDescription()
+            }
+
+            guard let formatDesc = formatDescription, !vclUnits.isEmpty else {
+                if !sawIDR {
+                    TetherlyBridge.requestKeyframe()
+                }
+                return
+            }
+
+            if awaitingIDR {
+                guard sawIDR else { return }
+                awaitingIDR = false
+            }
+
+            enqueueAVCCSampleBuffer(vclUnits: vclUnits, formatDesc: formatDesc)
+        }
+
+        private func rebuildFormatDescription() {
+            guard let sps = cachedSPS, let pps = cachedPPS else {
+                return
+            }
+
+            var newDesc: CMVideoFormatDescription?
+            let status: OSStatus = sps.withUnsafeBytes { spsRaw in
+                pps.withUnsafeBytes { ppsRaw in
+                    guard let spsPtr = spsRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let ppsPtr = ppsRaw.bindMemory(to: UInt8.self).baseAddress else {
+                        return kCMFormatDescriptionError_InvalidParameter
+                    }
+                    let pointers: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
+                    let sizes: [Int] = [sps.count, pps.count]
+                    return pointers.withUnsafeBufferPointer { ptrBuf in
+                        sizes.withUnsafeBufferPointer { sizeBuf in
+                            CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                                allocator: kCFAllocatorDefault,
+                                parameterSetCount: 2,
+                                parameterSetPointers: ptrBuf.baseAddress!,
+                                parameterSetSizes: sizeBuf.baseAddress!,
+                                nalUnitHeaderLength: 4,
+                                formatDescriptionOut: &newDesc
+                            )
+                        }
+                    }
+                }
+            }
+
+            if status == noErr, let newDesc {
+                formatDescription = newDesc
+            }
+        }
+
+        private func enqueueAVCCSampleBuffer(
+            vclUnits: [Data],
+            formatDesc: CMVideoFormatDescription
+        ) {
+            let totalLength = vclUnits.reduce(0) { $0 + 4 + $1.count }
+            guard totalLength > 0 else { return }
+
+            var avccData = Data(capacity: totalLength)
+            for nal in vclUnits {
+                var bigLen = UInt32(nal.count).bigEndian
+                withUnsafeBytes(of: &bigLen) { avccData.append(contentsOf: $0) }
+                avccData.append(nal)
+            }
+
+            var blockBuffer: CMBlockBuffer?
+            let createStatus = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: totalLength,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: totalLength,
+                flags: kCMBlockBufferAssureMemoryNowFlag,
+                blockBufferOut: &blockBuffer
+            )
+            guard createStatus == kCMBlockBufferNoErr, let blockBuffer else {
+                return
+            }
+
+            let replaceStatus = avccData.withUnsafeBytes { rawBuf -> OSStatus in
+                guard let base = rawBuf.baseAddress else {
+                    return kCMBlockBufferBadLengthParameterErr
+                }
+                return CMBlockBufferReplaceDataBytes(
+                    with: base,
+                    blockBuffer: blockBuffer,
+                    offsetIntoDestination: 0,
+                    dataLength: totalLength
+                )
+            }
+            guard replaceStatus == kCMBlockBufferNoErr else {
+                return
+            }
+
+            let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
+            var timingInfo = CMSampleTimingInfo(
+                duration: .invalid,
+                presentationTimeStamp: hostTime,
+                decodeTimeStamp: .invalid
+            )
+            var sampleSize = totalLength
+            var sampleBuffer: CMSampleBuffer?
+
+            let sampleStatus = CMSampleBufferCreateReady(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: blockBuffer,
+                formatDescription: formatDesc,
+                sampleCount: 1,
+                sampleTimingEntryCount: 1,
+                sampleTimingArray: &timingInfo,
+                sampleSizeEntryCount: 1,
+                sampleSizeArray: &sampleSize,
+                sampleBufferOut: &sampleBuffer
+            )
+            guard sampleStatus == noErr, let sampleBuffer else {
+                return
+            }
+
+            if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+                sampleBuffer,
+                createIfNecessary: true
+            ) as? [NSMutableDictionary], let first = attachments.first {
+                first[kCMSampleAttachmentKey_DisplayImmediately] = kCFBooleanTrue
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let layer = self?.displayView?.displayLayer else { return }
+                if #available(iOS 17.0, *) {
+                    let renderer = layer.sampleBufferRenderer
+                    if renderer.status == .failed {
+                        renderer.flush()
+                        TetherlyBridge.requestKeyframe()
+                        return
+                    }
+                    renderer.enqueue(sampleBuffer)
+                } else {
+                    if layer.status == .failed {
+                        layer.flush()
+                        TetherlyBridge.requestKeyframe()
+                        return
+                    }
+                    layer.enqueue(sampleBuffer)
+                }
+            }
+        }
+
+        private func resetDecoderState(flushLayer: Bool) {
+            awaitingIDR = true
+            formatDescription = nil
+            cachedSPS = nil
+            cachedPPS = nil
+
+            guard flushLayer else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let layer = self?.displayView?.displayLayer else { return }
+                if #available(iOS 17.0, *) {
+                    layer.sampleBufferRenderer.flush()
+                } else {
+                    layer.flush()
+                }
+            }
+        }
+
+        /// Split an H.264 Annex-B byte stream into individual NAL units (3-byte & 4-byte start codes).
+        private static func splitAnnexBNALUnits(_ data: Data) -> [Data] {
+            var units: [Data] = []
+            data.withUnsafeBytes { rawBuf in
+                let bytes = rawBuf.bindMemory(to: UInt8.self)
+                let count = bytes.count
+                guard count >= 4 else { return }
+
+                var i = 0
+                var currentStart: Int?
+
+                while i < count {
+                    let startCodeLen: Int
+                    if i + 3 < count,
+                       bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 0, bytes[i + 3] == 1 {
+                        startCodeLen = 4
+                    } else if i + 2 < count,
+                              bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
+                        startCodeLen = 3
+                    } else {
+                        i += 1
+                        continue
+                    }
+
+                    if let start = currentStart, start < i {
+                        units.append(data.subdata(in: start..<i))
+                    }
+                    i += startCodeLen
+                    currentStart = i
+                }
+
+                if let start = currentStart, start < count {
+                    units.append(data.subdata(in: start..<count))
+                }
+            }
+            return units
+        }
+    }
+}
