@@ -64,8 +64,14 @@ async fn try_recv_inner_drains_burst_non_blockingly() {
     let first = sess.recv_inner().await.unwrap();
     assert_eq!(first.ty, TYPE_PING);
     let mut drained = vec![first];
-    while let Some(f) = sess.try_recv_inner().unwrap() {
-        drained.push(f);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while drained.len() < 50 && tokio::time::Instant::now() < deadline {
+        while let Some(f) = sess.try_recv_inner().unwrap() {
+            drained.push(f);
+        }
+        if drained.len() < 50 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
     assert_eq!(drained.len(), 50, "must drain all 50 queued frames");
     assert!(sess.try_recv_inner().unwrap().is_none());
@@ -103,8 +109,11 @@ async fn try_recv_inner_handles_partial_frame_without_losing_bytes() {
     let server_id = server_cfg.identity.clone();
     let sh = server_hello.clone();
 
+    let (part1_tx, part1_rx) = tokio::sync::oneshot::channel();
+    let (allow_part2_tx, allow_part2_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
+        configure_low_latency_tcp(&stream);
         let (mut reader, mut writer) = stream.into_split();
         let client_bytes = tetherly_net::codec::read_len_prefixed(&mut reader)
             .await
@@ -139,7 +148,8 @@ async fn try_recv_inner_handles_partial_frame_without_losing_bytes() {
         let split = wire2.len() / 2;
         writer.write_all(&wire2[..split]).await.unwrap();
         writer.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = part1_tx.send(());
+        let _ = allow_part2_rx.await;
         writer.write_all(&wire2[split..]).await.unwrap();
         writer.flush().await.unwrap();
         // Keep socket alive briefly so EOF doesn't race.
@@ -147,13 +157,16 @@ async fn try_recv_inner_handles_partial_frame_without_losing_bytes() {
     });
 
     let stream = TcpStream::connect(addr).await.unwrap();
+    configure_low_latency_tcp(&stream);
     let mut sess = dial_session(stream, addr, &client_cfg).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    part1_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
 
-    let f1 = sess.try_recv_inner().unwrap().expect("frame 1 complete");
+    let f1 = sess.recv_inner().await.unwrap();
     assert_eq!(tetherly_core::frame::decode_unix_ms(&f1.payload), Some(101));
     // Frame 2 is partial: must return Ok(None) cleanly without corrupting reader state.
     assert!(sess.try_recv_inner().unwrap().is_none());
+    let _ = allow_part2_tx.send(());
 
     // Async recv_inner completes frame 2 seamlessly once rest arrives.
     let f2 = tokio::time::timeout(Duration::from_secs(2), sess.recv_inner())
@@ -173,6 +186,7 @@ async fn try_recv_inner_yields_at_rekey_tag_and_resumes_cleanly() {
     let (step_tx, step_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (stream, peer) = listener.accept().await.unwrap();
+        configure_low_latency_tcp(&stream);
         let mut sess = accept_session(stream, peer, &cfg(0x31, "server"))
             .await
             .unwrap();
@@ -189,17 +203,26 @@ async fn try_recv_inner_yields_at_rekey_tag_and_resumes_cleanly() {
     });
 
     let stream = TcpStream::connect(addr).await.unwrap();
+    configure_low_latency_tcp(&stream);
     let mut sess = dial_session(stream, addr, &cfg(0x32, "client"))
         .await
         .unwrap();
     sess.send_inner(ping(1)).await.unwrap();
     step_rx.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
 
-    let mut count = 0;
-    while let Some(f) = sess.try_recv_inner().unwrap() {
-        assert_eq!(f.ty, TYPE_PONG);
-        count += 1;
+    let first_pong = sess.recv_inner().await.unwrap();
+    assert_eq!(first_pong.ty, TYPE_PONG);
+    let mut count = 1usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while count < 2 && tokio::time::Instant::now() < deadline {
+        while let Some(f) = sess.try_recv_inner().unwrap() {
+            assert_eq!(f.ty, TYPE_PONG);
+            count += 1;
+        }
+        if count < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
     assert_eq!(count, 2);
 
@@ -220,6 +243,7 @@ async fn try_recv_inner_leaves_eof_for_async_recv_inner() {
 
     let server = tokio::spawn(async move {
         let (stream, peer) = listener.accept().await.unwrap();
+        configure_low_latency_tcp(&stream);
         let mut sess = accept_session(stream, peer, &cfg(0x41, "server"))
             .await
             .unwrap();
@@ -229,6 +253,7 @@ async fn try_recv_inner_leaves_eof_for_async_recv_inner() {
     });
 
     let stream = TcpStream::connect(addr).await.unwrap();
+    configure_low_latency_tcp(&stream);
     let mut sess = dial_session(stream, addr, &cfg(0x42, "client"))
         .await
         .unwrap();

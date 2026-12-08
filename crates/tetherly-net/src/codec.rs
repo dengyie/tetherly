@@ -53,9 +53,18 @@ pub async fn write_tagged<W: AsyncWrite + Unpin>(
     if body.len() > MAX_OUTER {
         return Err(NetError::TooLarge);
     }
-    w.write_all(&[tag]).await?;
-    w.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    w.write_all(body).await?;
+    let len_bytes = (body.len() as u32).to_be_bytes();
+    if body.len() <= 1024 {
+        let mut buf = [0u8; 5 + 1024];
+        buf[0] = tag;
+        buf[1..5].copy_from_slice(&len_bytes);
+        buf[5..5 + body.len()].copy_from_slice(body);
+        w.write_all(&buf[..5 + body.len()]).await?;
+    } else {
+        let hdr = [tag, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
+        w.write_all(&hdr).await?;
+        w.write_all(body).await?;
+    }
     w.flush().await?;
     Ok(())
 }
