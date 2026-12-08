@@ -127,7 +127,7 @@ fn count_dmp_in_dir(dir: &std::path::Path) -> usize {
 /// `%ProgramData%\Tetherly\crashes`.
 pub fn count_recent_crash_dumps(data_dir: &std::path::Path) -> usize {
     let local_dir = crash_dump_dir(data_dir);
-    let mut total = count_dmp_in_dir(&local_dir);
+    let local_count = count_dmp_in_dir(&local_dir);
     #[cfg(windows)]
     {
         let prog_data = std::env::var_os("ProgramData")
@@ -142,10 +142,10 @@ pub fn count_recent_crash_dumps(data_dir: &std::path::Path) -> usize {
             _ => local_dir == wer_dir,
         };
         if !same_dir {
-            total = total.saturating_add(count_dmp_in_dir(&wer_dir));
+            return local_count.saturating_add(count_dmp_in_dir(&wer_dir));
         }
     }
-    total
+    local_count
 }
 
 /// True on Windows when WER `LocalDumps\tetherly.exe` is configured in HKLM.
