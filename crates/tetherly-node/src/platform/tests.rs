@@ -1011,4 +1011,84 @@ mod secure_input_tests {
         assert_eq!(flags, MASK_SHIFT);
         assert_eq!(held, 0);
     }
+
+    #[test]
+    fn mach_ms_to_abs_handles_standard_and_edge_timebases() {
+        // Intel x86_64: 1:1 (numer=1, denom=1) -> 1ms = 1_000_000 abs
+        assert_eq!(super::mach_ms_to_abs(1, 1, 1), Some(1_000_000));
+        assert_eq!(super::mach_ms_to_abs(4, 1, 1), Some(4_000_000));
+        // Apple Silicon: 125/3 -> 24 MHz (1ms = 24_000 ticks)
+        assert_eq!(super::mach_ms_to_abs(1, 125, 3), Some(24_000));
+        assert_eq!(super::mach_ms_to_abs(4, 125, 3), Some(96_000));
+        // Edge / invalid inputs never divide by zero or panic.
+        assert_eq!(super::mach_ms_to_abs(0, 125, 3), None);
+        assert_eq!(super::mach_ms_to_abs(1, 0, 3), None);
+        assert_eq!(super::mach_ms_to_abs(1, 125, 0), None);
+        assert_eq!(super::mach_ms_to_abs(u64::MAX, 1, 1), None);
+    }
+
+    #[test]
+    fn win_local_move_needs_cursor_pos_skips_interior_and_checks_edges() {
+        // Cold baseline always consults GetCursorPos.
+        assert!(super::hooks_win::win_local_move_needs_cursor_pos(
+            960, 540, 1920, 1080, false
+        ));
+        // Interior with warm baseline skips GetCursorPos syscall.
+        assert!(!super::hooks_win::win_local_move_needs_cursor_pos(
+            960, 540, 1920, 1080, true
+        ));
+        assert!(!super::hooks_win::win_local_move_needs_cursor_pos(
+            5, 5, 1920, 1080, true
+        ));
+        assert!(!super::hooks_win::win_local_move_needs_cursor_pos(
+            1914, 1074, 1920, 1080, true
+        ));
+        // 4px border and negative secondary-monitor coords still check GetCursorPos.
+        assert!(super::hooks_win::win_local_move_needs_cursor_pos(
+            4, 540, 1920, 1080, true
+        ));
+        assert!(super::hooks_win::win_local_move_needs_cursor_pos(
+            1915, 540, 1920, 1080, true
+        ));
+        assert!(super::hooks_win::win_local_move_needs_cursor_pos(
+            960, 4, 1920, 1080, true
+        ));
+        assert!(super::hooks_win::win_local_move_needs_cursor_pos(
+            960, 1075, 1920, 1080, true
+        ));
+        assert!(super::hooks_win::win_local_move_needs_cursor_pos(
+            -100, 540, 1920, 1080, true
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn promote_current_thread_realtime_input_sets_time_critical() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        let ok = std::thread::spawn(|| {
+            let promoted = super::promote_current_thread_realtime_input();
+            let prio = unsafe { GetThreadPriority(GetCurrentThread()) };
+            (promoted, prio)
+        })
+        .join()
+        .expect("worker thread joined");
+        assert!(ok.0, "realtime promotion should succeed on Windows");
+        assert_eq!(ok.1, THREAD_PRIORITY_TIME_CRITICAL);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn promote_current_thread_realtime_input_succeeds_on_fresh_thread() {
+        let (promoted, qos) = std::thread::spawn(|| {
+            let promoted = super::promote_current_thread_realtime_input();
+            let qos = unsafe { super::qos_sys::qos_class_self() };
+            (promoted, qos)
+        })
+        .join()
+        .expect("worker thread joined");
+        assert!(promoted, "realtime promotion should succeed on macOS");
+        assert!(qos >= super::qos_sys::QOS_CLASS_USER_INTERACTIVE);
+    }
 }

@@ -97,7 +97,7 @@ impl tetherly_core::InputSink for SystemInputSink {
                 0,
             );
         } else {
-            let (w, h) = screen_size();
+            let (w, h) = cached_screen_size();
             // Round to nearest: must mirror the controller engine's rounded
             // norm/denorm, else each round trip truncates in one direction and
             // repeated crossings walk the cursor (production bug).
@@ -292,7 +292,7 @@ impl tetherly_core::InputSink for SystemInputSink {
             let (ix, iy) = monitor_norm_to_pixel(x, y, mon);
             (ix as f64, iy as f64)
         } else {
-            let (w, h) = screen_size();
+            let (w, h) = cached_screen_size();
             // Round to nearest: must mirror the controller engine's rounded
             // norm/denorm, else each round trip truncates in one direction and
             // repeated crossings walk the cursor (production bug).

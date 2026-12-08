@@ -285,12 +285,14 @@ pub(crate) async fn run(
     // launcher-inherited BelowNormal class and pin a resident floor before
     // any hook starts (see platform::raise_daemon_responsiveness).
     let responsiveness = tetherly_node::platform::raise_daemon_responsiveness();
+    let app_nap_disabled = tetherly_node::platform::disable_process_app_nap();
     info!(
         priority_was_low = responsiveness.priority_was_low,
         priority_ok = responsiveness.priority_ok,
         throttling_disabled = responsiveness.throttling_disabled,
         working_set_pinned = responsiveness.working_set_pinned,
         image_locked_bytes = responsiveness.image_locked_bytes,
+        app_nap_disabled,
         "daemon responsiveness"
     );
     let node = Node::start(cfg)?;
@@ -319,6 +321,8 @@ pub(crate) async fn run(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            // Keep cached_screen_size() warm off-hook so real-time hooks never query OS display metrics.
+            let _ = tetherly_node::platform::screen_size();
             // 1. Ensure input capture hooks are armed if accessibility permission is granted
             let has_topology_neighbors = !link_watcher.topology_layout().neighbors.is_empty();
             if !link_watcher.is_input_capture_active()

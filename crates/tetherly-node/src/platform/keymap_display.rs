@@ -366,6 +366,16 @@ pub fn cached_screen_size() -> (i32, i32) {
 /// capture/inject loops do not execute `GetSystemMetrics` / `CGDisplayBounds`
 /// thousands of times per second.
 pub fn screen_size() -> (i32, i32) {
+    screen_size_inner(false)
+}
+
+/// Immediately refresh the cached primary-monitor size (used on `WM_DISPLAYCHANGE` / `WM_DPICHANGED`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn refresh_screen_size() -> (i32, i32) {
+    screen_size_inner(true)
+}
+
+fn screen_size_inner(force: bool) -> (i32, i32) {
     use std::sync::atomic::Ordering;
     const TTL: std::time::Duration = std::time::Duration::from_secs(2);
     static CACHE: std::sync::OnceLock<std::sync::Mutex<((i32, i32), std::time::Instant)>> =
@@ -378,7 +388,7 @@ pub fn screen_size() -> (i32, i32) {
     });
     if let Ok(mut guard) = cell.lock() {
         let now = std::time::Instant::now();
-        if now.duration_since(guard.1) >= TTL || guard.0 .0 <= 0 || guard.0 .1 <= 0 {
+        if force || now.duration_since(guard.1) >= TTL || guard.0 .0 <= 0 || guard.0 .1 <= 0 {
             let fresh = screen_size_uncached();
             CACHED_SCREEN_W.store(fresh.0, Ordering::Relaxed);
             CACHED_SCREEN_H.store(fresh.1, Ordering::Relaxed);

@@ -46,6 +46,8 @@ impl Node {
         let node = self.clone_handle();
         let task = tokio::spawn(async move {
             let entry_moves_logged = std::sync::atomic::AtomicU32::new(0);
+            let mut last_target_rect: Option<(i32, i32, u32, u32)> = None;
+            let mut last_activity_note: Option<std::time::Instant> = None;
             loop {
                 tokio::select! {
                     _ = stop.changed() => {
@@ -62,8 +64,18 @@ impl Node {
                             Ok(frame) => {
                                 let f_len = (frame.payload.len() + 12) as u64;
                                 node.shared.telemetry.record_input_rx(f_len);
-                                node.note_inbound_tunnel_activity(peer_id.as_str());
                                 if let Ok(ev) = InputEvent::from_frame(&frame) {
+                                    let is_move = matches!(ev.kind, InputKind::Move { .. });
+                                    let now = std::time::Instant::now();
+                                    let should_note_activity = !is_move
+                                        || last_activity_note.is_none_or(|prev| {
+                                            now.duration_since(prev)
+                                                >= std::time::Duration::from_millis(250)
+                                        });
+                                    if should_note_activity {
+                                        node.note_inbound_tunnel_activity(peer_id.as_str());
+                                        last_activity_note = Some(now);
+                                    }
                                     // Unfocused ClipHint probes (`open_input` liveness
                                     // checks from idle peers) must never overwrite
                                     // `input_sink` or `input_seat`.
@@ -74,28 +86,23 @@ impl Node {
                                             .store(client.applied(), Ordering::SeqCst);
                                         continue;
                                     }
-                                    let foreign_remote_session = node
-                                        .shared
-                                        .remote_session
-                                        .lock()
-                                        .expect("remote_session")
-                                        .as_ref()
-                                        .is_some_and(|s| {
+                                    let (foreign_remote_session, is_session_target) = {
+                                        let rs = node
+                                            .shared
+                                            .remote_session
+                                            .lock()
+                                            .expect("remote_session");
+                                        let foreign = rs.as_ref().is_some_and(|s| {
                                             !s.embedded
                                                 && (!s.role.is_receiving()
                                                     || s.peer_id != peer_id.as_str())
                                         });
-                                    let controlling_someone =
-                                        node.active_tunnel_role() == Some(InputTunnelRole::Controller);
-                                    let another_peer_focused =
-                                        node.input_seat() == Some(CursorSeat::Remote)
-                                            && node
-                                                .shared
-                                                .input_peer
-                                                .lock()
-                                                .expect("input_peer")
-                                                .as_ref()
-                                                .is_some_and(|p| p != &peer_id);
+                                        let session_target = rs.as_ref().is_some_and(|s| {
+                                            s.state.peer_id == peer_id.as_str()
+                                                && s.state.role == InputTunnelRole::SessionTarget
+                                        });
+                                        (foreign, session_target)
+                                    };
                                     if foreign_remote_session {
                                         tracing::debug!(
                                             peer = %peer_id,
@@ -104,11 +111,21 @@ impl Node {
                                         );
                                         continue;
                                     }
+                                    let check_another_peer_focused = || {
+                                        node.input_seat() == Some(CursorSeat::Remote)
+                                            && node
+                                                .shared
+                                                .input_peer
+                                                .lock()
+                                                .expect("input_peer")
+                                                .as_ref()
+                                                .is_some_and(|p| p != &peer_id)
+                                    };
                                     if matches!(ev.kind, InputKind::Enter) {
                                         // Guard against two physical mice fighting
                                         // simultaneously: ignore a competing Enter if
                                         // another peer actively moved within 1.5s.
-                                        if another_peer_focused {
+                                        if check_another_peer_focused() {
                                             let now_ms = node.shared.clock.unix_ms();
                                             let other_active = node
                                                 .shared
@@ -130,14 +147,18 @@ impl Node {
                                                 continue;
                                             }
                                         }
-                                        if controlling_someone {
+                                        if node.active_tunnel_role()
+                                            == Some(InputTunnelRole::Controller)
+                                        {
                                             let _ = node.input_stop().await;
                                         }
                                         *node.shared.input_peer.lock().expect("input_peer") =
                                             Some(peer_id.clone());
                                         node.sync_target_tunnel_on_enter(&peer_id);
                                     } else if !client.focused()
-                                        && (controlling_someone || another_peer_focused)
+                                        && (node.active_tunnel_role()
+                                            == Some(InputTunnelRole::Controller)
+                                            || check_another_peer_focused())
                                     {
                                         client.advance_seq_only(ev.seq);
                                         continue;
@@ -221,18 +242,7 @@ impl Node {
                                     let (_, allow_keyboard, allow_mouse) = node.input_policy_flags();
                                     client.set_allow_keyboard(allow_keyboard);
                                     client.set_allow_mouse(allow_mouse);
-                                    let is_move = matches!(ev.kind, InputKind::Move { .. });
                                     let is_leave = matches!(ev.kind, InputKind::Leave);
-                                    let session_role = node
-                                        .shared
-                                        .remote_session
-                                        .lock()
-                                        .expect("remote_session")
-                                        .as_ref()
-                                        .filter(|s| s.state.peer_id == peer_id.as_str())
-                                        .map(|s| s.state.role);
-                                    let is_session_target =
-                                        session_role == Some(InputTunnelRole::SessionTarget);
                                     if is_move {
                                         let target_rect = if is_session_target {
                                             *node
@@ -243,7 +253,10 @@ impl Node {
                                         } else {
                                             None
                                         };
-                                        client.sink_mut().set_target_monitor_rect(target_rect);
+                                        if target_rect != last_target_rect {
+                                            client.sink_mut().set_target_monitor_rect(target_rect);
+                                            last_target_rect = target_rect;
+                                        }
                                     }
                                     let ev_kind_clone = if !is_move && !is_leave {
                                         Some(ev.kind)
@@ -431,8 +444,15 @@ impl Node {
                                         } else {
                                             CursorSeat::Local
                                         };
-                                        let old_seat = *node.shared.input_seat.lock().expect("seat");
-                                        *node.shared.input_seat.lock().expect("seat") = Some(new_seat);
+                                        let old_seat = {
+                                            let mut seat_guard =
+                                                node.shared.input_seat.lock().expect("seat");
+                                            let old = *seat_guard;
+                                            if old != Some(new_seat) {
+                                                *seat_guard = Some(new_seat);
+                                            }
+                                            old
+                                        };
                                         if Some(new_seat) != old_seat {
                                             let seat_str = if client.focused() { "remote" } else { "local" };
                                             node.emit(UiEvent::input_seat_changed(

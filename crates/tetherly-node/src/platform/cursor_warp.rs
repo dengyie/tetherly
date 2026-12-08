@@ -233,6 +233,15 @@ pub(super) mod hook_move_state {
         }
     }
 
+    pub(in crate::platform) fn has_baseline() -> bool {
+        LAST_MOVE_POS.with(|p| p.borrow().is_some())
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(in crate::platform) fn clear_baseline() {
+        LAST_MOVE_POS.with(|p| *p.borrow_mut() = None);
+    }
+
     /// Derive the (dx, dy) of a move to (x, y) and advance the baseline to
     /// it. `cur` is the ACTUAL cursor position at hook time (GetCursorPos —
     /// an LL hook runs before the move is applied): `pt` is the system's
