@@ -517,8 +517,30 @@ mod commands {
         let g = PinGrant {
             pin: "1234-5678".into(),
             expires_in_secs: 60,
+            pair_uri: None,
+            addrs: None,
+            port: None,
         };
-        assert_eq!(serde_json::to_value(&g).unwrap()["pin"], "1234-5678");
+        let gv = serde_json::to_value(&g).unwrap();
+        assert_eq!(gv["pin"], "1234-5678");
+        assert!(gv.get("pair_uri").is_none());
+        assert!(gv.get("addrs").is_none());
+        assert!(gv.get("port").is_none());
+
+        let g_full = PinGrant {
+            pin: "1234-5678".into(),
+            expires_in_secs: 60,
+            pair_uri: Some(
+                "tetherly://pair?addrs=192.168.1.50&port=45717&pin=1234-5678&name=desk".into(),
+            ),
+            addrs: Some(vec!["192.168.1.50".into()]),
+            port: Some(45717),
+        };
+        let g_full_val = serde_json::to_value(&g_full).unwrap();
+        assert_eq!(g_full_val["port"], 45717);
+        assert_eq!(g_full_val["addrs"], json!(["192.168.1.50"]));
+        let g_full_back: PinGrant = serde_json::from_value(g_full_val).unwrap();
+        assert_eq!(g_full_back, g_full);
     }
 
     #[test]
@@ -2296,12 +2318,45 @@ fn remote_desktop_and_profile_patch_contract_round_trips() {
             { "kind": "wheel", "dx": 0, "dy": -2 },
             { "kind": "key", "code": 65, "down": true, "mods": 0 },
             { "kind": "text", "text": "你好🌍" },
-            { "kind": "release_all" }
+            { "kind": "release_all" },
+            { "kind": "touch", "pointer_id": 0, "action": 0, "x": 5400, "y": 1200, "pressure": 65535 },
+            { "kind": "touch", "pointer_id": 1, "action": 2, "x": 100, "y": 200 },
+            { "kind": "device_action", "action": 1 }
         ]
     });
     let inp_req: RemoteSessionInputRequest = serde_json::from_value(item_json).unwrap();
-    assert_eq!(inp_req.events.len(), 6);
+    assert_eq!(inp_req.events.len(), 9);
     assert!(matches!(inp_req.events[4], RemoteInputItem::Text { ref text } if text == "你好🌍"));
+    assert!(matches!(
+        inp_req.events[6],
+        RemoteInputItem::Touch {
+            pointer_id: 0,
+            action: 0,
+            x: 5400,
+            y: 1200,
+            pressure: Some(65535)
+        }
+    ));
+    assert!(matches!(
+        inp_req.events[7],
+        RemoteInputItem::Touch {
+            pointer_id: 1,
+            action: 2,
+            x: 100,
+            y: 200,
+            pressure: None
+        }
+    ));
+    assert!(matches!(
+        inp_req.events[8],
+        RemoteInputItem::DeviceAction { action: 1 }
+    ));
+    let touch_rt: RemoteInputItem =
+        serde_json::from_value(serde_json::to_value(&inp_req.events[6]).unwrap()).unwrap();
+    assert_eq!(touch_rt, inp_req.events[6]);
+    let da_rt: RemoteInputItem =
+        serde_json::from_value(serde_json::to_value(&inp_req.events[8]).unwrap()).unwrap();
+    assert_eq!(da_rt, inp_req.events[8]);
     assert!(
         serde_json::from_value::<RemoteSessionInputRequest>(json!({"events": [], "x": 1})).is_err()
     );
@@ -2326,11 +2381,17 @@ fn remote_desktop_and_profile_patch_contract_round_trips() {
         rx_frames: 120,
         rx_bytes: 204_800,
         stream_error: None,
+        direction: Some("push_mirror".into()),
+        allow_control: Some(true),
+        peer_platform: Some("android".into()),
         message: "ok".into(),
         timestamp_ms: 2,
     };
     let rs_val = serde_json::to_value(&rs).unwrap();
     assert!(rs_val.get("stream_error").is_none());
+    assert_eq!(rs_val["direction"], "push_mirror");
+    assert_eq!(rs_val["allow_control"], true);
+    assert_eq!(rs_val["peer_platform"], "android");
     let rs_back: RemoteSessionStatus = serde_json::from_value(rs_val).unwrap();
     assert_eq!(rs_back, rs);
 
@@ -2400,5 +2461,19 @@ fn remote_desktop_and_profile_patch_contract_round_trips() {
     assert!(
         api_ts.contains("codec?: string"),
         "ScreenStatus/RemoteSessionStatus codec must be optional string in TS"
+    );
+    assert!(
+        api_ts.contains("\"kind\": \"touch\"") && api_ts.contains("\"kind\": \"device_action\""),
+        "RemoteInputItem must export touch & device_action in TS"
+    );
+    assert!(
+        api_ts.contains("pair_uri?: string") && api_ts.contains("addrs?: Array<string>"),
+        "PinGrant must export optional pair_uri/addrs/port in TS"
+    );
+    assert!(
+        api_ts.contains("direction?: string")
+            && api_ts.contains("allow_control?: boolean")
+            && api_ts.contains("peer_platform?: string"),
+        "RemoteSessionStatus must export optional direction/allow_control/peer_platform in TS"
     );
 }

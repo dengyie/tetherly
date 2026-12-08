@@ -3871,3 +3871,264 @@ fn m7_4_android_auto_keymap_stays_identity() {
         tetherly_core::KeyMapProfile::identity()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m7_5_v1_http_mobile_touch_device_action_and_pin_pair_uri() {
+    let (da, _ga) = temp_dir("m7-5-desktop");
+    let desktop = Node::start(cfg(da, "desktop", None)).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+
+    let ui_port = tetherly_node::uihttp::bind_and_spawn(desktop.clone_handle(), 0)
+        .await
+        .unwrap();
+    let client_token = tetherly_node::apitoken::read_client(desktop.data_dir())
+        .expect("client.token must be minted beside uihttp");
+
+    // 1. POST /api/v1/pairing/pin/rotate & GET /api/v1/pairing/pin expose port, addrs, and pair_uri.
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/pairing/pin/rotate",
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(st, 201, "{}", String::from_utf8_lossy(&body));
+    let rotated: tetherly_api::PinGrant = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rotated.port, Some(desktop.control_port()));
+    let rotated_addrs = rotated.addrs.as_ref().expect("addrs must be present");
+    if !rotated_addrs.is_empty() {
+        let uri = rotated
+            .pair_uri
+            .as_deref()
+            .expect("pair_uri must be present when non-loopback IPs exist");
+        assert!(uri.starts_with("tetherly://pair?addrs="), "uri={uri}");
+        assert!(
+            uri.contains(&format!("&port={}", desktop.control_port())),
+            "uri={uri}"
+        );
+        assert!(uri.contains("&pin="), "uri={uri}");
+        assert!(uri.contains("&name="), "uri={uri}");
+    } else {
+        assert!(rotated.pair_uri.is_none());
+    }
+
+    let (st, _, body) =
+        v1_raw_http(ui_port, &client_token, "GET", "/api/v1/pairing/pin", None).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let fetched: tetherly_api::PinGrant = serde_json::from_slice(&body).unwrap();
+    assert_eq!(fetched.pin, rotated.pin);
+    assert_eq!(fetched.port, rotated.port);
+    assert_eq!(fetched.addrs, rotated.addrs);
+    assert_eq!(fetched.pair_uri, rotated.pair_uri);
+
+    // 2. Pair Android phone and establish PushMirror session.
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x71; 32], [0x72; 32]);
+    let mobile_dev_id = mobile_id.device_id().clone();
+    let caps = vec![
+        "notify".into(),
+        "screen".into(),
+        "screencodecs=h264".into(),
+        "input".into(),
+        tetherly_core::input_units_cap(),
+        tetherly_core::INPUT_UNICODE_CAP.into(),
+        tetherly_core::INPUT_TOUCH_CAP.into(),
+        tetherly_core::MOBILE_ACTIONS_CAP.into(),
+        tetherly_core::REVERSE_MIRROR_CAP.into(),
+    ];
+    let (mut ctrl_sess, trust) =
+        pair_mobile_client_with_desktop(&desktop, mobile_id.clone(), caps).await;
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    let sid = "rs-mobile-push-http-1";
+    let req = tetherly_core::RemoteSessionRequestFrame {
+        session_id: sid.into(),
+        client_device_id: mobile_dev_id.to_string(),
+        reason: tetherly_core::RemoteSessionReason::UserInitiated,
+        timestamp_ms: 1000,
+        direction: Some(tetherly_core::RemoteSessionDirection::PushMirror),
+        allow_control: Some(true),
+        screen_width: Some(1080),
+        screen_height: Some(2400),
+        keymap_profile: Some("identity".into()),
+    };
+    ctrl_sess
+        .send_bounded(req.to_frame().unwrap())
+        .await
+        .unwrap();
+
+    let resp = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .expect("resp timeout")
+            .expect("resp frame");
+        if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_RESP {
+            break tetherly_core::RemoteSessionRespFrame::from_frame(&f).unwrap();
+        }
+    };
+    assert!(resp.accepted);
+
+    let scr_addr = SocketAddr::from(([127, 0, 0, 1], desktop.screen_port()));
+    let scr_stream = TcpStream::connect(scr_addr).await.unwrap();
+    let scr_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: true,
+        caps: Some(vec![
+            "screen".into(),
+            "screencodecs=h264".into(),
+            tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let _scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg)
+        .await
+        .expect("reverse 45720 connect");
+
+    let inp_addr = SocketAddr::from(([127, 0, 0, 1], desktop.input_port()));
+    let inp_stream = TcpStream::connect(inp_addr).await.unwrap();
+    let inp_cfg = SessionConfig {
+        identity: mobile_id,
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust,
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: false,
+        caps: Some(vec![
+            "input".into(),
+            tetherly_core::input_units_cap(),
+            tetherly_core::INPUT_UNICODE_CAP.into(),
+            tetherly_core::INPUT_TOUCH_CAP.into(),
+            tetherly_core::MOBILE_ACTIONS_CAP.into(),
+            tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg)
+        .await
+        .expect("reverse 45719 connect");
+
+    wait_session_controlling(&desktop, Duration::from_secs(5)).await;
+
+    // 3. GET /api/v1/remote/session exposes push_mirror metadata.
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        "/api/v1/remote/session",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let status: tetherly_api::RemoteSessionStatus = serde_json::from_slice(&body).unwrap();
+    assert!(status.active);
+    assert_eq!(status.direction.as_deref(), Some("push_mirror"));
+    assert_eq!(status.allow_control, Some(true));
+    assert_eq!(status.peer_platform.as_deref(), Some("android"));
+    assert_eq!(status.screen_width, Some(1080));
+    assert_eq!(status.screen_height, Some(2400));
+
+    // 4. Invalid touch.action (>3) or device_action (0 or 12) returns HTTP 400.
+    for bad_body in [
+        r#"{"events":[{"kind":"touch","pointer_id":0,"action":4,"x":100,"y":100}]}"#,
+        r#"{"events":[{"kind":"device_action","action":0}]}"#,
+        r#"{"events":[{"kind":"device_action","action":12}]}"#,
+    ] {
+        let (st, _, resp_body) = v1_raw_http(
+            ui_port,
+            &client_token,
+            "POST",
+            "/api/v1/remote/session/input",
+            Some(bad_body),
+        )
+        .await;
+        assert_eq!(
+            st,
+            400,
+            "expected 400 for {bad_body}, got {st}: {}",
+            String::from_utf8_lossy(&resp_body)
+        );
+    }
+
+    // 5. Valid touch & device_action items over HTTP deliver InputKind::Touch & DeviceAction.
+    let valid_input = serde_json::json!({
+        "events": [
+            { "kind": "touch", "pointer_id": 0, "action": 0, "x": 5400, "y": 1200 },
+            { "kind": "touch", "pointer_id": 0, "action": 2, "x": 5400, "y": 1200 },
+            { "kind": "device_action", "action": 1 }
+        ]
+    })
+    .to_string();
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/remote/session/input",
+        Some(&valid_input),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let in_rep: tetherly_api::RemoteSessionInputReport = serde_json::from_slice(&body).unwrap();
+    assert!(in_rep.ok);
+    assert_eq!(in_rep.sent, 3);
+
+    let mut saw_down = false;
+    let mut saw_up = false;
+    let mut saw_action = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while (!saw_down || !saw_up || !saw_action) && std::time::Instant::now() < deadline {
+        if let Ok(Ok(f)) =
+            tokio::time::timeout(Duration::from_millis(200), inp_sess.recv_inner()).await
+        {
+            if let Ok(ev) = tetherly_core::InputEvent::from_frame(&f) {
+                match ev.kind {
+                    tetherly_core::InputKind::Touch {
+                        pointer_id: 0,
+                        action: 0,
+                        x: 5400,
+                        y: 1200,
+                        pressure: 65535,
+                    } => saw_down = true,
+                    tetherly_core::InputKind::Touch {
+                        pointer_id: 0,
+                        action: 2,
+                        x: 5400,
+                        y: 1200,
+                        pressure: 0,
+                    } => saw_up = true,
+                    tetherly_core::InputKind::DeviceAction { action: 1 } => saw_action = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        saw_down,
+        "phone must receive Touch DOWN with default pressure 65535"
+    );
+    assert!(
+        saw_up,
+        "phone must receive Touch UP with default pressure 0"
+    );
+    assert!(saw_action, "phone must receive DeviceAction Back");
+
+    desktop.remote_session_stop("m7_5 done").await.unwrap();
+    desktop.shutdown();
+}

@@ -156,13 +156,86 @@ pub(super) async fn unblock_device(node: &Node, id: &str) -> Handled {
     Ok(device_json(node, &id))
 }
 
+fn percent_encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn pair_addr_rank(addr: &str) -> (u8, String) {
+    match addr.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, c, _] = v4.octets();
+            if a == 10 && b == 144 && c == 144 {
+                // EasyTier overlay subnet ranks second behind physical LAN RFC1918.
+                (1, addr.to_string())
+            } else if v4.is_private() {
+                (0, addr.to_string())
+            } else {
+                (2, addr.to_string())
+            }
+        }
+        Ok(std::net::IpAddr::V6(_)) => (3, addr.to_string()),
+        Err(_) => (4, addr.to_string()),
+    }
+}
+
+fn sort_and_dedup_pair_addrs(addrs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(addrs.len());
+    for raw in addrs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.sort_by_key(|a| pair_addr_rank(a));
+    out
+}
+
+/// Build a `tetherly://pair?...` QR pairing URI aligned with
+/// `crates/tetherly-android/src/qr.rs`.
+pub(crate) fn build_pair_uri(addrs: &[String], port: u16, pin: &str, name: &str) -> String {
+    let sorted = sort_and_dedup_pair_addrs(addrs);
+    let csv = sorted.join(",");
+    let enc_pin = percent_encode_query_value(pin);
+    let enc_name = percent_encode_query_value(name);
+    format!("tetherly://pair?addrs={csv}&port={port}&pin={enc_pin}&name={enc_name}")
+}
+
 pub(super) fn pin_grant(node: &Node) -> Option<PinGrant> {
     let r = node.pin_report();
     match (r.active, r.pin) {
-        (true, Some(pin)) => Some(PinGrant {
-            pin,
-            expires_in_secs: r.expires_in_secs,
-        }),
+        (true, Some(pin)) => {
+            let raw_addrs: Vec<String> = crate::lan::lan_ips()
+                .into_iter()
+                .filter(|ip| !ip.is_loopback())
+                .map(|ip| ip.to_string())
+                .collect();
+            let addrs = sort_and_dedup_pair_addrs(&raw_addrs);
+            let port = node.control_port();
+            let pair_uri = if addrs.is_empty() {
+                None
+            } else {
+                Some(build_pair_uri(&addrs, port, &pin, &node.name()))
+            };
+            Some(PinGrant {
+                pin,
+                expires_in_secs: r.expires_in_secs,
+                pair_uri,
+                addrs: Some(addrs),
+                port: Some(port),
+            })
+        }
         _ => None,
     }
 }
@@ -680,4 +753,28 @@ pub(super) fn log_level(body: &[u8]) -> Handled {
             revert_at_ms: s.revert_at_ms,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_pair_uri_sorts_dedups_and_percent_encodes() {
+        let addrs = vec![
+            "2001:db8::1".to_string(),
+            "100.64.0.9".to_string(),
+            "10.144.144.10".to_string(),
+            "192.168.1.50".to_string(),
+            "10.144.144.10".to_string(),
+            "10.0.0.5".to_string(),
+            "172.16.0.2".to_string(),
+            "192.168.1.50".to_string(),
+        ];
+        let uri = build_pair_uri(&addrs, 45717, "84920193", "Mango's 电脑/A");
+        assert_eq!(
+            uri,
+            "tetherly://pair?addrs=10.0.0.5,172.16.0.2,192.168.1.50,10.144.144.10,100.64.0.9,2001:db8::1&port=45717&pin=84920193&name=Mango%27s%20%E7%94%B5%E8%84%91%2FA"
+        );
+    }
 }

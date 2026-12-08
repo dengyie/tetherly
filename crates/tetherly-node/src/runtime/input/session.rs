@@ -307,8 +307,25 @@ impl Node {
         }
         let mut normalized_texts = Vec::new();
         for item in events {
-            if let tetherly_api::RemoteInputItem::Text { text } = item {
-                normalized_texts.push(Self::validate_remote_text(text)?);
+            match item {
+                tetherly_api::RemoteInputItem::Text { text } => {
+                    normalized_texts.push(Self::validate_remote_text(text)?);
+                }
+                tetherly_api::RemoteInputItem::Touch { action, .. }
+                    if *action > tetherly_core::TOUCH_ACTION_CANCEL =>
+                {
+                    return Err(CoreError::InvalidPayload(format!(
+                        "invalid touch action {action}"
+                    )));
+                }
+                tetherly_api::RemoteInputItem::DeviceAction { action }
+                    if !(1..=tetherly_core::DEVICE_ACTION_MAX).contains(action) =>
+                {
+                    return Err(CoreError::InvalidPayload(format!(
+                        "invalid device action {action}"
+                    )));
+                }
+                _ => {}
             }
         }
         let keymap = self.resolve_remote_session_keymap();
@@ -377,6 +394,33 @@ impl Node {
                     out.push(InputEvent::leave(s1));
                     out.push(InputEvent::enter(s2));
                     out.push(InputEvent::move_to(s3, rem_x, rem_y));
+                }
+                tetherly_api::RemoteInputItem::Touch {
+                    pointer_id,
+                    action,
+                    x,
+                    y,
+                    pressure,
+                } => {
+                    let p = pressure.unwrap_or(if *action <= 1 { 65535 } else { 0 });
+                    out.push(InputEvent {
+                        seq: next_seq,
+                        kind: InputKind::Touch {
+                            pointer_id: *pointer_id,
+                            action: *action,
+                            x: (*x).clamp(0, tetherly_core::SCREEN_UNITS),
+                            y: (*y).clamp(0, tetherly_core::SCREEN_UNITS),
+                            pressure: p,
+                        },
+                    });
+                    next_seq = next_seq.saturating_add(1);
+                }
+                tetherly_api::RemoteInputItem::DeviceAction { action } => {
+                    out.push(InputEvent {
+                        seq: next_seq,
+                        kind: InputKind::DeviceAction { action: *action },
+                    });
+                    next_seq = next_seq.saturating_add(1);
                 }
             }
         }
@@ -610,6 +654,8 @@ impl Node {
                 session_id: frame.session_id.clone(),
                 peer_id: peer_str.clone(),
                 role: InputTunnelRole::SessionController,
+                direction: tetherly_core::RemoteSessionDirection::PushMirror,
+                allow_control,
                 screen_width: mirror_w,
                 screen_height: mirror_h,
                 started_at_ms: now_ms,
@@ -677,6 +723,19 @@ impl Node {
                 self.reset_embedded_session_flags();
                 return;
             }
+            let peer_platform = self
+                .peer_platform_by_str(&peer_str)
+                .unwrap_or_else(|| "unknown".to_string());
+            self.emit(UiEvent::RemoteMirrorRequested {
+                session_id: frame.session_id.clone(),
+                peer_id: peer_str.clone(),
+                peer_name: alias.clone(),
+                peer_platform,
+                allow_control,
+                screen_width: mirror_w,
+                screen_height: mirror_h,
+                timestamp_ms: now_ms,
+            });
             self.emit(UiEvent::input_tunnel_session_started(
                 &frame.session_id,
                 &peer_str,
@@ -709,6 +768,8 @@ impl Node {
             session_id: frame.session_id.clone(),
             peer_id: peer_str.clone(),
             role: InputTunnelRole::SessionTarget,
+            direction: tetherly_core::RemoteSessionDirection::Standard,
+            allow_control: true,
             screen_width: width,
             screen_height: height,
             started_at_ms: now_ms,

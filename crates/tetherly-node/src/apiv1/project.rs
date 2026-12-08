@@ -171,7 +171,8 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
         | E::MicrophoneSessionStopped { .. }
         | E::BenchSessionStarted { .. }
         | E::BenchSessionFinished { .. }
-        | E::BandwidthProfileUpdated { .. } => Vec::new(),
+        | E::BandwidthProfileUpdated { .. }
+        | E::RemoteMirrorRequested { .. } => Vec::new(),
     }
 }
 
@@ -345,5 +346,21 @@ mod tests {
         })
         .is_empty());
         assert!(marks(UiEvent::MetricsReset { timestamp_ms: 1 }).is_empty());
+
+        let mirror_ev = UiEvent::RemoteMirrorRequested {
+            session_id: "rs_1".into(),
+            peer_id: "tdev_phone".into(),
+            peer_name: "Pixel".into(),
+            peer_platform: "android".into(),
+            allow_control: true,
+            screen_width: 1080,
+            screen_height: 2400,
+            timestamp_ms: 42,
+        };
+        assert!(project(&mirror_ev).is_empty());
+        let payload = diagnostic_payload(&mirror_ev).expect("diagnostic payload");
+        assert_eq!(payload["kind"], "remote_mirror_requested");
+        assert_eq!(payload["peer_platform"], "android");
+        assert_eq!(payload["allow_control"], true);
     }
 }

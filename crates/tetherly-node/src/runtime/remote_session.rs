@@ -340,6 +340,12 @@ impl Node {
                     session_id: session_id.clone(),
                     peer_id: peer_str.clone(),
                     role: CoreRole::SessionController,
+                    direction: if is_reverse_mirror {
+                        RemoteSessionDirection::PullMirror
+                    } else {
+                        RemoteSessionDirection::Standard
+                    },
+                    allow_control: true,
                     screen_width: 0,
                     screen_height: 0,
                     started_at_ms: now_ms,
@@ -1094,13 +1100,14 @@ impl Node {
         &self,
         events: &[tetherly_api::RemoteInputItem],
     ) -> Result<u32, CoreError> {
-        let (session_id, peer_id_str, embedded) = {
+        let (session_id, peer_id_str, embedded, allow_control) = {
             let guard = self.shared.remote_session.lock().expect("remote_session");
             match guard.as_ref() {
                 Some(s) if s.state.role == CoreRole::SessionController => (
                     s.state.session_id.clone(),
                     s.state.peer_id.clone(),
                     s.embedded,
+                    s.state.allow_control,
                 ),
                 Some(_) => {
                     return Err(CoreError::InvalidPayload(
@@ -1114,6 +1121,11 @@ impl Node {
                 }
             }
         };
+        if !allow_control {
+            return Err(CoreError::InvalidPayload(
+                "remote session does not allow control".to_string(),
+            ));
+        }
         if events.is_empty() {
             return Ok(0);
         }
@@ -1146,6 +1158,22 @@ impl Node {
                     let chars = norm.chars().count();
                     normalized_texts.push(norm);
                     chars
+                }
+                tetherly_api::RemoteInputItem::Touch { action, .. } => {
+                    if *action > tetherly_core::TOUCH_ACTION_CANCEL {
+                        return Err(CoreError::InvalidPayload(format!(
+                            "invalid touch action {action}"
+                        )));
+                    }
+                    1
+                }
+                tetherly_api::RemoteInputItem::DeviceAction { action } => {
+                    if !(1..=tetherly_core::DEVICE_ACTION_MAX).contains(action) {
+                        return Err(CoreError::InvalidPayload(format!(
+                            "invalid device action {action}"
+                        )));
+                    }
+                    1
                 }
                 tetherly_api::RemoteInputItem::ReleaseAll => 3,
                 _ => 1,
@@ -1215,6 +1243,35 @@ impl Node {
                             engine.refresh_remote_session();
                             out.extend(engine.drain());
                         }
+                        tetherly_api::RemoteInputItem::Touch {
+                            pointer_id,
+                            action,
+                            x,
+                            y,
+                            pressure,
+                        } => {
+                            let p = pressure.unwrap_or(if *action <= 1 { 65535 } else { 0 });
+                            let seq = engine.next_seq();
+                            engine.note_seq(seq);
+                            out.push(tetherly_core::InputEvent {
+                                seq,
+                                kind: InputKind::Touch {
+                                    pointer_id: *pointer_id,
+                                    action: *action,
+                                    x: (*x).clamp(0, tetherly_core::SCREEN_UNITS),
+                                    y: (*y).clamp(0, tetherly_core::SCREEN_UNITS),
+                                    pressure: p,
+                                },
+                            });
+                        }
+                        tetherly_api::RemoteInputItem::DeviceAction { action } => {
+                            let seq = engine.next_seq();
+                            engine.note_seq(seq);
+                            out.push(tetherly_core::InputEvent {
+                                seq,
+                                kind: InputKind::DeviceAction { action: *action },
+                            });
+                        }
                     }
                 }
                 out
@@ -1238,6 +1295,11 @@ impl Node {
         y: i32,
         pressure: u16,
     ) -> Result<(), CoreError> {
+        if action > tetherly_core::TOUCH_ACTION_CANCEL {
+            return Err(CoreError::InvalidPayload(format!(
+                "invalid touch action {action}"
+            )));
+        }
         let session_id = {
             let guard = self.shared.remote_session.lock().expect("remote_session");
             match guard.as_ref() {
@@ -1315,9 +1377,28 @@ impl Node {
             .lock()
             .expect("last_frame")
             .as_ref()
-            .map(|f| (Some(f.rect.w as u32), Some(f.rect.h as u32)))
+            .map(|f| (f.rect.w as u32, f.rect.h as u32))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| (Some(w), Some(h)))
             .unwrap_or((None, None));
+        let active_meta = self
+            .shared
+            .remote_session
+            .lock()
+            .expect("remote_session")
+            .as_ref()
+            .map(|s| (s.state.direction, s.state.allow_control));
+        let direction = active_meta.map(|(dir, _)| match dir {
+            RemoteSessionDirection::Standard => "standard".to_string(),
+            RemoteSessionDirection::PushMirror => "push_mirror".to_string(),
+            RemoteSessionDirection::PullMirror => "pull_mirror".to_string(),
+        });
+        let allow_control = active_meta.map(|(_, ac)| ac);
         let rep = self.remote_session_report();
+        let peer_platform = rep
+            .peer_id
+            .as_deref()
+            .and_then(|pid| self.peer_platform_by_str(pid));
         let peer_rtt_ms = rep.peer_id.as_deref().and_then(|pid| {
             let id = DeviceId::parse(pid).ok()?;
             self.live_peers()
@@ -1333,8 +1414,8 @@ impl Node {
             phase: rep.message.clone(),
             session_id: rep.session_id,
             peer_id: rep.peer_id,
-            screen_width: rep.screen_width.or(frame_w),
-            screen_height: rep.screen_height.or(frame_h),
+            screen_width: frame_w.or(rep.screen_width),
+            screen_height: frame_h.or(rep.screen_height),
             viewer_pid: rep.viewer_pid,
             preset,
             codec,
@@ -1353,6 +1434,9 @@ impl Node {
                 .lock()
                 .ok()
                 .and_then(|g| g.clone()),
+            direction,
+            allow_control,
+            peer_platform,
             message: rep.message,
             timestamp_ms: now_ms,
         }
@@ -1560,6 +1644,8 @@ mod tests {
                 session_id: "rs_km_emb".into(),
                 peer_id: peer.to_string(),
                 role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 0,
                 screen_height: 0,
                 started_at_ms: 10,
@@ -1679,6 +1765,8 @@ mod tests {
                 session_id: "rs_input_fidelity".into(),
                 peer_id: peer.to_string(),
                 role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 1920,
                 screen_height: 1080,
                 started_at_ms: 1,
@@ -1846,6 +1934,8 @@ mod tests {
                 session_id: "rs_cap_gate".into(),
                 peer_id: peer.to_string(),
                 role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 1920,
                 screen_height: 1080,
                 started_at_ms: 1,
@@ -1958,6 +2048,8 @@ mod tests {
                 session_id: "rs_non_emb".into(),
                 peer_id: peer.to_string(),
                 role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 1920,
                 screen_height: 1080,
                 started_at_ms: 1,
@@ -2096,6 +2188,8 @@ mod tests {
                 session_id: "rs_cp_rect".into(),
                 peer_id: ctrl_id.to_string(),
                 role: CoreRole::SessionTarget,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 1920,
                 screen_height: 1080,
                 started_at_ms: 1,
