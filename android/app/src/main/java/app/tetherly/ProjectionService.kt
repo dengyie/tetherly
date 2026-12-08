@@ -1,0 +1,336 @@
+package app.tetherly
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Display
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Dedicated `foregroundServiceType="mediaProjection"` service for Android 14/15
+ * compliant screen capture and reverse mirroring.
+ *
+ * Strict lifecycle order:
+ * 1. `startForeground(..., FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)` BEFORE `getMediaProjection`.
+ * 2. Register `MediaProjection.Callback` BEFORE `createVirtualDisplay`.
+ * 3. On `MediaProjection.Callback.onStop()` (e.g. Android 15 lockscreen revocation),
+ *    cleanly stops `ScreenEncoder`, `NativeBridge.mirrorStop()`, and the service.
+ */
+class ProjectionService : Service() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var encoder: ScreenEncoder? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null || intent.action == ACTION_STOP) {
+            stopCaptureAndForeground("投屏已停止")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val notif = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(
+                    NOTIF_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                )
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (t: Throwable) {
+            _statusText.value = "前台服务启动失败: ${t.message ?: "unknown"}"
+            _isRunning.value = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+        val data = extractResultData(intent)
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            stopCaptureAndForeground("缺少投屏授权")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val maxLongSide = intent.getIntExtra(EXTRA_MAX_LONG_SIDE, 1600)
+        val fps = intent.getIntExtra(EXTRA_FPS, 30)
+        val bitrateKbps = intent.getIntExtra(EXTRA_BITRATE_KBPS, 3000)
+        val allowControl = intent.getBooleanExtra(EXTRA_ALLOW_CONTROL, true)
+        val pullSessionId = intent.getStringExtra(EXTRA_PULL_SESSION_ID) ?: ""
+
+        // Tear down any previous capture WITHOUT dropping foreground state before getMediaProjection.
+        teardownCapture("正在启动投屏...")
+
+        val mgr = getSystemService(MediaProjectionManager::class.java)
+        val proj = try {
+            mgr?.getMediaProjection(resultCode, data)
+        } catch (t: Throwable) {
+            stopCaptureAndForeground("获取 MediaProjection 失败: ${t.message ?: "unknown"}")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (proj == null) {
+            stopCaptureAndForeground("MediaProjection 不可用")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        projection = proj
+
+        // Must register MediaProjection.Callback BEFORE createVirtualDisplay() (Android 14+ requirement).
+        val cb = object : MediaProjection.Callback() {
+            override fun onStop() {
+                mainHandler.post {
+                    stopCaptureAndForeground("系统已停止投屏")
+                    stopSelf()
+                }
+            }
+        }
+        projectionCallback = cb
+        proj.registerCallback(cb, mainHandler)
+
+        val (rawW, rawH, dpi) = currentDisplayMetrics()
+        val (encW, encH) = VideoCodecUtil.scaleToMaxSide(rawW, rawH, maxLongSide)
+
+        val mirrorErr = NativeBridge.mirrorStart(encW, encH, allowControl, pullSessionId)
+        if (mirrorErr.isNotEmpty()) {
+            stopCaptureAndForeground("投屏通道启动失败: $mirrorErr")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val enc = ScreenEncoder(
+            projection = proj,
+            initialWidth = rawW,
+            initialHeight = rawH,
+            initialDpi = dpi,
+            maxLongSide = maxLongSide,
+            fps = fps,
+            bitrateKbps = bitrateKbps,
+            allowControl = allowControl,
+            onStopped = {
+                mainHandler.post {
+                    stopCaptureAndForeground("投屏已停止")
+                    stopSelf()
+                }
+            },
+        )
+        encoder = enc
+        try {
+            enc.start()
+        } catch (t: Throwable) {
+            stopCaptureAndForeground("编码器启动失败: ${t.message ?: "unknown"}")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        registerDisplayOrientationListener()
+        _isRunning.value = true
+        _statusText.value = "投屏中 (${enc.encodedWidth}x${enc.encodedHeight})"
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        stopCaptureAndForeground("投屏已停止")
+        super.onDestroy()
+    }
+
+    private fun registerDisplayOrientationListener() {
+        val dm = getSystemService(DisplayManager::class.java) ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY) return
+                val (w, h, dpi) = currentDisplayMetrics()
+                encoder?.updateResolution(w, h, dpi)
+            }
+        }
+        displayListener = listener
+        dm.registerDisplayListener(listener, mainHandler)
+    }
+
+    private fun stopCaptureAndForeground(status: String) {
+        teardownCapture(status)
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun teardownCapture(status: String) {
+        val dm = getSystemService(DisplayManager::class.java)
+        displayListener?.let { l ->
+            try {
+                dm?.unregisterDisplayListener(l)
+            } catch (_: Throwable) {
+            }
+        }
+        displayListener = null
+
+        try {
+            encoder?.stop()
+        } catch (_: Throwable) {
+        }
+        encoder = null
+
+        NativeBridge.mirrorStop()
+
+        val cb = projectionCallback
+        val proj = projection
+        projectionCallback = null
+        projection = null
+        if (proj != null) {
+            if (cb != null) {
+                try {
+                    proj.unregisterCallback(cb)
+                } catch (_: Throwable) {
+                }
+            }
+            try {
+                proj.stop()
+            } catch (_: Throwable) {
+            }
+        }
+
+        _isRunning.value = false
+        _statusText.value = status
+    }
+
+    private fun buildNotification(): Notification {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm?.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    "Tetherly 屏幕投屏",
+                    NotificationManager.IMPORTANCE_LOW,
+                ),
+            )
+        }
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, ProjectionService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setContentTitle("Tetherly 投屏进行中")
+            .setContentText("正在向桌面实时投影屏幕")
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_pause, "停止投屏", stopIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun extractResultData(intent: Intent): Intent? {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(EXTRA_DATA)
+        }
+    }
+
+    private fun currentDisplayMetrics(): Triple<Int, Int, Int> {
+        val dm = DisplayMetrics()
+        val wm = getSystemService(WindowManager::class.java)
+        return if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            val dpi = resources.configuration.densityDpi.coerceAtLeast(120)
+            Triple(bounds.width().coerceAtLeast(64), bounds.height().coerceAtLeast(64), dpi)
+        } else if (wm != null) {
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            Triple(
+                dm.widthPixels.coerceAtLeast(64),
+                dm.heightPixels.coerceAtLeast(64),
+                dm.densityDpi.coerceAtLeast(120),
+            )
+        } else {
+            Triple(1080, 2400, 320)
+        }
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "tetherly_projection"
+        private const val NOTIF_ID = 2
+        private const val ACTION_STOP = "app.tetherly.ACTION_STOP_PROJECTION"
+
+        private const val EXTRA_RESULT_CODE = "result_code"
+        private const val EXTRA_DATA = "result_data"
+        private const val EXTRA_MAX_LONG_SIDE = "max_long_side"
+        private const val EXTRA_FPS = "fps"
+        private const val EXTRA_BITRATE_KBPS = "bitrate_kbps"
+        private const val EXTRA_ALLOW_CONTROL = "allow_control"
+        private const val EXTRA_PULL_SESSION_ID = "pull_session_id"
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _statusText = MutableStateFlow("未投屏")
+        val statusText: StateFlow<String> = _statusText.asStateFlow()
+
+        fun start(
+            ctx: Context,
+            resultCode: Int,
+            data: Intent,
+            maxLongSide: Int = 1600,
+            fps: Int = 30,
+            bitrateKbps: Int = 3000,
+            allowControl: Boolean = true,
+            pullSessionId: String = "",
+        ) {
+            val intent = Intent(ctx, ProjectionService::class.java).apply {
+                putExtra(EXTRA_RESULT_CODE, resultCode)
+                putExtra(EXTRA_DATA, data)
+                putExtra(EXTRA_MAX_LONG_SIDE, maxLongSide)
+                putExtra(EXTRA_FPS, fps)
+                putExtra(EXTRA_BITRATE_KBPS, bitrateKbps)
+                putExtra(EXTRA_ALLOW_CONTROL, allowControl)
+                putExtra(EXTRA_PULL_SESSION_ID, pullSessionId)
+            }
+            if (Build.VERSION.SDK_INT >= 26) {
+                ctx.startForegroundService(intent)
+            } else {
+                ctx.startService(intent)
+            }
+        }
+
+        fun stop(ctx: Context) {
+            ctx.stopService(Intent(ctx, ProjectionService::class.java))
+        }
+    }
+}

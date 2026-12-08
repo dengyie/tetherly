@@ -4,9 +4,10 @@ import android.content.Context
 import java.io.File
 
 /**
- * Android Phase 1 session: hand the persisted identity + target address to the
- * native layer, which owns the TCP/Noise loop and reconnects internally. This
- * class only bridges lifecycle and exposes device_id + connection state.
+ * Android session controller: hands the persisted identity + target addresses
+ * to the native layer, which owns the TCP/Noise loops and reconnects
+ * internally. This class bridges lifecycle, multi-host persistence, clipboard,
+ * and reverse-mirror pull requests.
  *
  * The identity is a real Ed25519 keypair generated and persisted by Rust in
  * app-private storage (`filesDir/tetherly/identity.bin`); Kotlin never handles
@@ -54,6 +55,34 @@ class NodeSession(ctx: Context) {
             started = true
         }
     }
+
+    fun startMulti(addrs: List<String>, port: Int, pin: String): String {
+        if (!NativeBridge.ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
+        val err = NativeBridge.attachMulti(dataDir.absolutePath, addrs, port, pin)
+        if (err.isEmpty()) {
+            deviceId = NativeBridge.deviceId()
+            started = true
+        }
+        return err
+    }
+
+    fun listHosts(): List<SavedHost> = NativeBridge.listHosts(dataDir.absolutePath)
+
+    fun saveHost(host: SavedHost): String = NativeBridge.saveHost(dataDir.absolutePath, host)
+
+    fun deleteHost(id: String): String = NativeBridge.deleteHost(dataDir.absolutePath, id)
+
+    fun parsePairUri(uri: String): PairUriResult = NativeBridge.parsePairUri(uri)
+
+    fun sendClip(text: String): Boolean = NativeBridge.sendClip(text)
+
+    fun takeClips(): List<String> = NativeBridge.takeClips()
+
+    fun takePullMirrorRequests(): List<PullMirrorRequest> = NativeBridge.takePullMirrorRequests()
+
+    fun peerPlatform(): String = NativeBridge.peerPlatform()
+
+    fun activeAddr(): String = NativeBridge.activeAddr()
 
     fun stop() {
         started = false
