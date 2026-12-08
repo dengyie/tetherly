@@ -3426,3 +3426,459 @@ async fn m6_21_displays_unicode_and_legacy_peer_compat() {
     host.shutdown();
     visitor.shutdown();
 }
+
+async fn pair_mobile_client_with_desktop(
+    desktop: &Node,
+    mobile_id: tetherly_crypto::Identity,
+    caps: Vec<String>,
+) -> (
+    tetherly_net::session::ActiveSession,
+    Arc<std::sync::Mutex<tetherly_core::MemoryTrustStore>>,
+) {
+    let pin_digits = tetherly_core::pin::parse_pin("25170394").expect("parse pin");
+    desktop.set_pin(pin_digits);
+    let trust = Arc::new(std::sync::Mutex::new(
+        tetherly_core::MemoryTrustStore::default(),
+    ));
+    let addr = SocketAddr::from(([127, 0, 0, 1], desktop.control_port()));
+    let stream = TcpStream::connect(addr).await.expect("connect 45717");
+    let cfg = SessionConfig {
+        identity: mobile_id,
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: Some(pin_digits),
+        pin_created_ms: tetherly_core::ports::SystemClock.unix_ms(),
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: false,
+        screen_only: false,
+        caps: Some(caps),
+    };
+    use tetherly_core::ports::Clock;
+    let _ = cfg.clock.unix_ms();
+    let sess = dial_session(stream, addr, &cfg).await.expect("pair 45717");
+    (sess, trust)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m7_1_mobile_reverse_push_mirror_streams_h264_and_receives_control() {
+    let (da, _ga) = temp_dir("m7-1-desktop");
+    let desktop = Node::start(cfg(da, "desktop", None)).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x41; 32], [0x42; 32]);
+    let mobile_dev_id = mobile_id.device_id().clone();
+    let caps = vec![
+        "notify".into(),
+        "screen".into(),
+        "screencodecs=h264".into(),
+        "input".into(),
+        tetherly_core::input_units_cap(),
+        tetherly_core::INPUT_UNICODE_CAP.into(),
+        tetherly_core::INPUT_TOUCH_CAP.into(),
+        tetherly_core::MOBILE_ACTIONS_CAP.into(),
+        tetherly_core::REVERSE_MIRROR_CAP.into(),
+    ];
+    let (mut ctrl_sess, trust) =
+        pair_mobile_client_with_desktop(&desktop, mobile_id.clone(), caps).await;
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    // 1. Phone requests PushMirror on 45717.
+    let sid = "rs-mobile-push-1";
+    let req = tetherly_core::RemoteSessionRequestFrame {
+        session_id: sid.into(),
+        client_device_id: mobile_dev_id.to_string(),
+        reason: tetherly_core::RemoteSessionReason::UserInitiated,
+        timestamp_ms: 1000,
+        direction: Some(tetherly_core::RemoteSessionDirection::PushMirror),
+        allow_control: Some(true),
+        screen_width: Some(1080),
+        screen_height: Some(2400),
+        keymap_profile: Some("identity".into()),
+    };
+    ctrl_sess
+        .send_bounded(req.to_frame().unwrap())
+        .await
+        .unwrap();
+
+    let resp = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .expect("resp timeout")
+            .expect("resp frame");
+        if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_RESP {
+            break tetherly_core::RemoteSessionRespFrame::from_frame(&f).unwrap();
+        }
+    };
+    assert!(resp.accepted, "push mirror must be accepted");
+    assert_eq!(resp.session_id, sid);
+
+    // 2. Phone dials 45720 with screenrole=source + session=<sid>.
+    let scr_addr = SocketAddr::from(([127, 0, 0, 1], desktop.screen_port()));
+    let scr_stream = TcpStream::connect(scr_addr).await.unwrap();
+    let scr_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: true,
+        caps: Some(vec![
+            "screen".into(),
+            "screencodecs=h264".into(),
+            tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg)
+        .await
+        .expect("reverse 45720 connect");
+
+    // 3. Phone dials 45719 with inputrole=target + session=<sid>.
+    let inp_addr = SocketAddr::from(([127, 0, 0, 1], desktop.input_port()));
+    let inp_stream = TcpStream::connect(inp_addr).await.unwrap();
+    let inp_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: false,
+        caps: Some(vec![
+            "input".into(),
+            tetherly_core::input_units_cap(),
+            tetherly_core::INPUT_UNICODE_CAP.into(),
+            tetherly_core::INPUT_TOUCH_CAP.into(),
+            tetherly_core::MOBILE_ACTIONS_CAP.into(),
+            tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg)
+        .await
+        .expect("reverse 45719 connect");
+
+    wait_session_controlling(&desktop, Duration::from_secs(5)).await;
+
+    // Arm WebCodecs H.264 consumer on desktop, then push Annex-B IDR from phone.
+    let desk_h264 = desktop.clone_handle();
+    let h264_waiter = tokio::spawn(async move {
+        desk_h264
+            .wait_screen_h264_chunk(0, Duration::from_secs(3))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let annex_b = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, // SPS
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, // PPS
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, // IDR
+    ];
+    let rect = tetherly_core::ScreenRect::new(0, 0, 1080, 2400).unwrap();
+    let sf = tetherly_core::ScreenFrame {
+        seq: 1,
+        rect,
+        format: tetherly_core::PixelFormat::Rgba8,
+        codec_tag: tetherly_core::SCREEN_COMPRESS_H264,
+        stride: 0,
+        bytes: annex_b.clone(),
+    };
+    for f in sf.to_frames().unwrap() {
+        scr_sess.send_bounded(f).await.unwrap();
+    }
+
+    let got_chunk = h264_waiter
+        .await
+        .unwrap()
+        .expect("desktop must receive phone H.264 chunk");
+    assert!(got_chunk.len() > 36);
+    assert_eq!(&got_chunk[36..], annex_b.as_slice());
+
+    // Desktop sends Touch + DeviceAction back to phone over 45719.
+    desktop
+        .remote_session_send_touch(0, tetherly_core::TOUCH_ACTION_DOWN, 5400, 1200, 65535)
+        .unwrap();
+    desktop
+        .remote_session_send_device_action(tetherly_core::DEVICE_ACTION_BACK)
+        .unwrap();
+
+    let mut saw_touch = false;
+    let mut saw_action = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while (!saw_touch || !saw_action) && std::time::Instant::now() < deadline {
+        if let Ok(Ok(f)) =
+            tokio::time::timeout(Duration::from_millis(200), inp_sess.recv_inner()).await
+        {
+            if let Ok(ev) = tetherly_core::InputEvent::from_frame(&f) {
+                match ev.kind {
+                    tetherly_core::InputKind::Touch {
+                        pointer_id: 0,
+                        action: 0,
+                        x: 5400,
+                        y: 1200,
+                        ..
+                    } => saw_touch = true,
+                    tetherly_core::InputKind::DeviceAction { action: 1 } => saw_action = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_touch, "phone must receive Touch event from desktop");
+    assert!(saw_action, "phone must receive DeviceAction from desktop");
+
+    desktop.remote_session_stop("m7_1 done").await.unwrap();
+    desktop.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m7_2_unauthorized_reverse_screen_and_input_roles_rejected() {
+    let (da, _ga) = temp_dir("m7-2-desktop");
+    let desktop = Node::start(cfg(da, "desktop", None)).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x51; 32], [0x52; 32]);
+    let (_ctrl_sess, trust) =
+        pair_mobile_client_with_desktop(&desktop, mobile_id.clone(), vec!["notify".into()]).await;
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    // Attempt reverse 45720 WITHOUT negotiating PushMirror/PullMirror first.
+    let scr_addr = SocketAddr::from(([127, 0, 0, 1], desktop.screen_port()));
+    let scr_stream = TcpStream::connect(scr_addr).await.unwrap();
+    let scr_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Rogue-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: true,
+        caps: Some(vec![
+            "screen".into(),
+            tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+            tetherly_core::session_cap("forged-sid"),
+        ]),
+    };
+    let mut scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg).await.unwrap();
+    // Server must close the connection cleanly without attaching viewer!
+    let closed = tokio::time::timeout(Duration::from_secs(2), scr_sess.recv_inner()).await;
+    assert!(
+        matches!(closed, Ok(Err(_))),
+        "unauthorized screenrole=source must be dropped by server: {closed:?}"
+    );
+    assert!(desktop.remote_session_status().is_none());
+
+    // Attempt reverse 45719 WITHOUT authorization.
+    let inp_addr = SocketAddr::from(([127, 0, 0, 1], desktop.input_port()));
+    let inp_stream = TcpStream::connect(inp_addr).await.unwrap();
+    let inp_cfg = SessionConfig {
+        identity: mobile_id,
+        name: "Rogue-Phone".into(),
+        platform: "android".into(),
+        trust,
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: false,
+        caps: Some(vec![
+            "input".into(),
+            tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+            tetherly_core::session_cap("forged-sid"),
+        ]),
+    };
+    let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg).await.unwrap();
+    let inp_closed = tokio::time::timeout(Duration::from_secs(2), inp_sess.recv_inner()).await;
+    assert!(
+        matches!(inp_closed, Ok(Err(_))),
+        "unauthorized inputrole=target must be dropped by server: {inp_closed:?}"
+    );
+
+    desktop.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m7_3_mobile_pull_mirror_from_desktop_initiates_reverse_attach() {
+    let (da, _ga) = temp_dir("m7-3-desktop");
+    let desktop = Node::start(cfg(da, "desktop", None)).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x61; 32], [0x62; 32]);
+    let mobile_dev_id = mobile_id.device_id().clone();
+    let caps = vec![
+        "notify".into(),
+        "screen".into(),
+        "screencodecs=h264".into(),
+        "input".into(),
+        tetherly_core::input_units_cap(),
+        tetherly_core::REVERSE_MIRROR_CAP.into(),
+    ];
+    let (mut ctrl_sess, trust) =
+        pair_mobile_client_with_desktop(&desktop, mobile_id.clone(), caps).await;
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    let desk_scr_port = desktop.screen_port();
+    let desk_inp_port = desktop.input_port();
+    let mobile_task = tokio::spawn(async move {
+        let req = loop {
+            let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+                .await
+                .unwrap()
+                .unwrap();
+            if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_REQUEST {
+                break tetherly_core::RemoteSessionRequestFrame::from_frame(&f).unwrap();
+            }
+        };
+        assert_eq!(
+            req.effective_direction(),
+            tetherly_core::RemoteSessionDirection::PullMirror
+        );
+
+        let resp = tetherly_core::RemoteSessionRespFrame {
+            session_id: req.session_id.clone(),
+            accepted: true,
+            reject_reason: None,
+            screen_width: 1080,
+            screen_height: 2400,
+            keymap_profile: Some("identity".into()),
+            timestamp_ms: 2000,
+        };
+        ctrl_sess
+            .send_bounded(resp.to_frame().unwrap())
+            .await
+            .unwrap();
+
+        let scr_addr = SocketAddr::from(([127, 0, 0, 1], desk_scr_port));
+        let scr_stream = TcpStream::connect(scr_addr).await.unwrap();
+        let scr_cfg = SessionConfig {
+            identity: mobile_id.clone(),
+            name: "Pixel-Phone".into(),
+            platform: "android".into(),
+            trust: Arc::clone(&trust),
+            lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+            tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+            pin: None,
+            pin_created_ms: 0,
+            clock: Arc::new(tetherly_core::ports::SystemClock),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_override: None,
+            resume_only: true,
+            screen_only: true,
+            caps: Some(vec![
+                "screen".into(),
+                "screencodecs=h264".into(),
+                tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+                tetherly_core::session_cap(&req.session_id),
+            ]),
+        };
+        let mut scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg).await.unwrap();
+
+        let inp_addr = SocketAddr::from(([127, 0, 0, 1], desk_inp_port));
+        let inp_stream = TcpStream::connect(inp_addr).await.unwrap();
+        let inp_cfg = SessionConfig {
+            identity: mobile_id,
+            name: "Pixel-Phone".into(),
+            platform: "android".into(),
+            trust,
+            lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+            tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+            pin: None,
+            pin_created_ms: 0,
+            clock: Arc::new(tetherly_core::ports::SystemClock),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_override: None,
+            resume_only: true,
+            screen_only: false,
+            caps: Some(vec![
+                "input".into(),
+                tetherly_core::input_units_cap(),
+                tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+                tetherly_core::session_cap(&req.session_id),
+            ]),
+        };
+        let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg).await.unwrap();
+
+        // Keep channels alive until desktop finishes start + stop.
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                tokio::select! {
+                    _ = scr_sess.recv_inner() => {}
+                    r = inp_sess.recv_inner() => {
+                        if r.is_err() { break; }
+                    }
+                    r = ctrl_sess.recv_inner() => {
+                        if let Ok(f) = r {
+                            if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_CLOSE {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    });
+
+    let rep = desktop
+        .remote_session_start_with_options(
+            &mobile_dev_id.to_string(),
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("desktop pull mirror start");
+    assert!(rep.ok);
+    assert_eq!(rep.screen_width, Some(1080));
+    assert_eq!(rep.screen_height, Some(2400));
+
+    desktop.remote_session_stop("m7_3 done").await.unwrap();
+    let _ = mobile_task.await;
+    desktop.shutdown();
+}
+
+#[test]
+fn m7_4_android_auto_keymap_stays_identity() {
+    let pol = tetherly_node::store::InputTunnelPolicy {
+        keymap: Some("auto".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        pol.resolved_keymap_profile(Some("android")),
+        tetherly_core::KeyMapProfile::identity()
+    );
+    assert_eq!(
+        pol.resolved_keymap_profile(Some("ios")),
+        tetherly_core::KeyMapProfile::identity()
+    );
+}

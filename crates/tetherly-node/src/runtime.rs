@@ -522,6 +522,16 @@ pub(crate) struct H264AccessUnit {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingReverseMirror {
+    pub peer_id: DeviceId,
+    pub session_id: String,
+    pub allow_control: bool,
+    pub expires_at_ms: u64,
+    pub screen_attached: bool,
+    pub input_attached: bool,
+}
+
 struct Shared {
     identity: Identity,
     cfg: NodeConfig,
@@ -1120,6 +1130,10 @@ struct Shared {
     /// Single-flight gate preventing concurrent `remote_session_start` calls
     /// from racing across `.await` points.
     pub(crate) remote_session_starting: std::sync::atomic::AtomicBool,
+    /// ADR-140: Fail-closed authorization slot for mobile peers dialing 45720
+    /// (`screenrole=source`) and 45719 (`inputrole=target`) in reverse.
+    pub(crate) pending_reverse_mirror: Mutex<Option<PendingReverseMirror>>,
+    pub(crate) reverse_mirror_notify: tokio::sync::Notify,
     /// Active remote session quality preset name (e.g. "smooth").
     pub(crate) remote_session_preset: Mutex<Option<String>>,
     /// Most recent fatal/active screen stream error message surfaced to remote status callers.

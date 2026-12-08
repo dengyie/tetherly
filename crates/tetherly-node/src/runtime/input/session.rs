@@ -82,7 +82,7 @@ impl Node {
 
     /// Spawn the outbound pump for an embedded remote desktop session's
     /// dedicated `45719` channel.
-    fn attach_remote_session_input(&self, mut sess: ActiveSession, addr: SocketAddr) {
+    pub(crate) fn attach_remote_session_input(&self, mut sess: ActiveSession, addr: SocketAddr) {
         let peer_id = sess.peer_id.clone();
         let (tx, mut rx) = mpsc::channel::<InnerFrame>(SESSION_QUEUE_DEPTH);
         let gen_id = INPUT_CHANNEL_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
@@ -380,19 +380,39 @@ impl Node {
                 }
             }
         }
-        let count = out.len() as u32;
         let mut last_sent_seq = None;
-        match Self::send_remote_session_frames(&ch.tx, &out, &mut last_sent_seq) {
-            Ok(()) => {
+        let res = self.send_remote_session_frames_outer(&out, &mut last_sent_seq, &mut slot);
+        if res.is_ok() {
+            if let Some(ch) = slot.as_mut() {
                 ch.next_seq = next_seq;
                 ch.rem_x = rem_x;
                 ch.rem_y = rem_y;
                 ch.wheel_rem_x = wheel_rem_x;
                 ch.wheel_rem_y = wheel_rem_y;
+            }
+        }
+        res
+    }
+
+    fn send_remote_session_frames_outer(
+        &self,
+        out: &[InputEvent],
+        last_sent_seq: &mut Option<u64>,
+        slot: &mut Option<RemoteSessionInputChannel>,
+    ) -> Result<u32, CoreError> {
+        let count = out.len() as u32;
+        let Some(ch) = slot.as_mut() else {
+            return Err(CoreError::Json("input channel closed".into()));
+        };
+        match Self::send_remote_session_frames(&ch.tx, out, last_sent_seq) {
+            Ok(()) => {
+                if let Some(last) = out.last() {
+                    ch.next_seq = last.seq.saturating_add(1);
+                }
                 Ok(count)
             }
             Err(e) => {
-                if let Some(sent_seq) = last_sent_seq {
+                if let Some(sent_seq) = *last_sent_seq {
                     ch.next_seq = sent_seq.saturating_add(1);
                 }
                 if ch.tx.is_closed() {
@@ -401,6 +421,24 @@ impl Node {
                 Err(e)
             }
         }
+    }
+
+    /// Send a single low-level `InputKind` event (such as `Touch` or
+    /// `DeviceAction`) over the dedicated embedded / reverse-mirror `45719` channel.
+    pub(crate) fn send_remote_session_raw_event(&self, kind: InputKind) -> Result<(), CoreError> {
+        let mut slot = self
+            .shared
+            .remote_session_input
+            .lock()
+            .expect("remote_session_input");
+        let seq = slot
+            .as_ref()
+            .ok_or_else(|| CoreError::Json("input channel closed".into()))?
+            .next_seq;
+        let ev = InputEvent { seq, kind };
+        let mut last_sent_seq = None;
+        self.send_remote_session_frames_outer(&[ev], &mut last_sent_seq, &mut slot)?;
+        Ok(())
     }
 
     /// Target side: enter Session mode. A single permanent Enter puts the
@@ -514,8 +552,6 @@ impl Node {
             return;
         }
 
-        // Single-session invariant: Busy while this node is already hosting
-        // (or negotiating) a remote session, regardless of requester.
         let policy = self.input_policy();
         let profile = self.peer_profile(peer);
 
@@ -523,6 +559,152 @@ impl Node {
             let layout = self.shared.topology_layout.lock().expect("topology_layout");
             (layout.display.width, layout.display.height)
         };
+
+        // Branch on ADR-140 reverse PushMirror (phone → desktop): desktop becomes
+        // the viewer/controller (`SessionController`, `embedded = true`) and
+        // authorizes the phone to reverse-dial 45720 (`screenrole=source`) and
+        // 45719 (`inputrole=target`).
+        if frame.effective_direction() == tetherly_core::RemoteSessionDirection::PushMirror {
+            let allow_control = frame.allow_control.unwrap_or(true);
+            let pre_reject = if self.remote_session_active() {
+                Some(RemoteSessionRejectReason::Busy)
+            } else if !policy.enabled || !policy.is_peer_eligible(&profile) {
+                Some(RemoteSessionRejectReason::PolicyDisabled)
+            } else {
+                None
+            };
+            if let Some(reason) = pre_reject {
+                let resp = RemoteSessionRespFrame {
+                    session_id: frame.session_id.clone(),
+                    accepted: false,
+                    reject_reason: Some(reason.as_str().to_string()),
+                    screen_width: 0,
+                    screen_height: 0,
+                    keymap_profile: None,
+                    timestamp_ms: now_ms,
+                };
+                if let Ok(inner) = resp.to_frame() {
+                    let _ = self.send_to(peer, inner).await;
+                }
+                self.record_audit(
+                    AuditCategory::Security,
+                    AuditSeverity::Warning,
+                    "reverse_mirror_rejected",
+                    Some(peer_str.clone()),
+                    format!(
+                        "Rejected push mirror request from {}: {}",
+                        peer_str,
+                        reason.as_str()
+                    ),
+                    false,
+                );
+                return;
+            }
+
+            let mirror_w = frame.screen_width.unwrap_or(0).max(1);
+            let mirror_h = frame.screen_height.unwrap_or(0).max(1);
+            let mut sm = RemoteSessionStateMachine::new();
+            let _ = sm.request_received();
+            let _ = sm.accepted();
+            let state = ActiveRemoteSessionState {
+                session_id: frame.session_id.clone(),
+                peer_id: peer_str.clone(),
+                role: InputTunnelRole::SessionController,
+                screen_width: mirror_w,
+                screen_height: mirror_h,
+                started_at_ms: now_ms,
+                last_activity_ms: now_ms,
+            };
+            let accepted = {
+                let mut guard = self.shared.remote_session.lock().expect("remote_session");
+                if guard.is_some() {
+                    false
+                } else {
+                    *guard = Some(RemoteSessionState {
+                        state,
+                        machine: sm,
+                        embedded: true,
+                    });
+                    true
+                }
+            };
+            if !accepted {
+                let resp = RemoteSessionRespFrame {
+                    session_id: frame.session_id.clone(),
+                    accepted: false,
+                    reject_reason: Some(RemoteSessionRejectReason::Busy.as_str().to_string()),
+                    screen_width: 0,
+                    screen_height: 0,
+                    keymap_profile: None,
+                    timestamp_ms: now_ms,
+                };
+                if let Ok(inner) = resp.to_frame() {
+                    let _ = self.send_to(peer, inner).await;
+                }
+                return;
+            }
+
+            self.shared
+                .screen_embedded_viewer
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.screen_set_playout_mode(tetherly_core::ScreenPlayoutMode::ZeroLatency);
+            self.clear_viewer_frame_buffers();
+            let keymap = frame
+                .keymap_profile
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "identity".to_string());
+            *self.shared.remote_session_keymap.lock().expect("rs_keymap") = Some(keymap);
+            self.authorize_reverse_mirror(peer.clone(), frame.session_id.clone(), allow_control);
+
+            let resp = RemoteSessionRespFrame {
+                session_id: frame.session_id.clone(),
+                accepted: true,
+                reject_reason: None,
+                screen_width: width,
+                screen_height: height,
+                keymap_profile: Some("identity".to_string()),
+                timestamp_ms: now_ms,
+            };
+            let send_ok = match resp.to_frame() {
+                Ok(inner) => self.send_to(peer, inner).await.is_ok(),
+                Err(_) => false,
+            };
+            if !send_ok {
+                *self.shared.remote_session.lock().expect("remote_session") = None;
+                *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+                self.clear_reverse_mirror(Some(&frame.session_id));
+                self.reset_embedded_session_flags();
+                return;
+            }
+            self.emit(UiEvent::input_tunnel_session_started(
+                &frame.session_id,
+                &peer_str,
+                &alias,
+                "session_controller",
+                Some(mirror_w),
+                Some(mirror_h),
+                now_ms,
+            ));
+            self.emit(UiEvent::Status {
+                message: format!("收到手机投屏请求：{alias}"),
+            });
+            self.record_audit(
+                AuditCategory::Security,
+                AuditSeverity::Notice,
+                "reverse_mirror_accepted",
+                Some(peer_str.clone()),
+                format!(
+                    "Accepted push mirror {} from {} (allow_control={})",
+                    frame.session_id, peer_str, allow_control
+                ),
+                true,
+            );
+            return;
+        }
+
+        // Single-session invariant: Busy while this node is already hosting
+        // (or negotiating) a remote session, regardless of requester.
         let state = ActiveRemoteSessionState {
             session_id: frame.session_id.clone(),
             peer_id: peer_str.clone(),
@@ -906,6 +1088,7 @@ impl Node {
         }
         *self.shared.remote_session.lock().expect("remote_session") = None;
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+        self.clear_reverse_mirror(Some(&state.session_id));
         self.reset_embedded_session_flags();
         let clean_reason = InputTunnelValidator::sanitize_reason(&frame.reason);
         if clean_reason == "operator"

@@ -170,6 +170,9 @@ fn corpus() -> Vec<Vec<u8>> {
         InputEvent::wheel(5, -3, 4),
         InputEvent::key(6, 0x1E, true, 0x02),
         InputEvent::clip_hint(7),
+        InputEvent::unicode(8, '中' as u32),
+        InputEvent::touch(9, 0, 1, 5000, 5000, 1024),
+        InputEvent::device_action(10, 1),
     ] {
         c.push(ev.to_frame().unwrap().payload);
     }

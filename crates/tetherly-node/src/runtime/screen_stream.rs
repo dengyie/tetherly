@@ -153,6 +153,37 @@ impl Node {
             }
         };
         self.admit_channel(&sess, None, "screen")?;
+        if sess
+            .peer_hello
+            .caps
+            .iter()
+            .any(|c| c == tetherly_core::SCREEN_ROLE_SOURCE_CAP)
+        {
+            let sid = tetherly_core::parse_session_cap(&sess.peer_hello.caps)
+                .ok_or(tetherly_net::NetError::ScreenRequiresTrust)?;
+            if !self.validate_reverse_mirror_attach(&sess.peer_id, &sid, false) {
+                tracing::warn!(
+                    peer = %sess.peer_id,
+                    session_id = %sid,
+                    "rejected unauthorized reverse screenrole=source attach"
+                );
+                self.record_audit(
+                    AuditCategory::Security,
+                    AuditSeverity::Warning,
+                    "reverse_mirror_screen_rejected",
+                    Some(sess.peer_id.to_string()),
+                    format!("Rejected unauthorized reverse screen attach for session {sid}"),
+                    false,
+                );
+                return Err(tetherly_net::NetError::ScreenRequiresTrust);
+            }
+            self.shared
+                .screen_embedded_viewer
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.mark_reverse_mirror_attached(&sid, false);
+            self.attach_screen_client(sess).await;
+            return Ok(());
+        }
         self.attach_screen_server(sess).await;
         Ok(())
     }

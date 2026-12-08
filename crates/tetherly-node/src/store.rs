@@ -2221,7 +2221,10 @@ impl InputTunnelPolicy {
                     return tetherly_core::KeyMapProfile::identity();
                 };
                 let local = std::env::consts::OS;
-                if platform_family(peer_os) == platform_family(local) {
+                let peer_fam = platform_family(peer_os);
+                // Mobile targets (Android/iOS) have no desktop OS modifier swap;
+                // stay identity so Ctrl/Meta pass through cleanly unless overridden.
+                if peer_fam >= 3 || peer_fam == platform_family(local) {
                     return tetherly_core::KeyMapProfile::identity();
                 }
                 #[cfg(target_os = "macos")]
@@ -2245,11 +2248,16 @@ impl InputTunnelPolicy {
 }
 
 /// Collapse a platform string (hello `platform`, `std::env::consts::OS`, or a
-/// marketing name) into a family bucket so `macos`/`darwin`/`ios` compare
-/// equal, `windows` stands alone, and everything else is "other".
+/// marketing name) into a family bucket so `macos`/`darwin` compare equal,
+/// `windows` stands alone, `android` / `ios` have distinct mobile buckets, and
+/// everything else is "other".
 fn platform_family(p: &str) -> u8 {
     let p = p.to_ascii_lowercase();
-    if p.contains("mac") || p.contains("darwin") || p.contains("ios") {
+    if p.contains("android") {
+        3
+    } else if p.contains("ios") || p.contains("iphone") || p.contains("ipad") {
+        4
+    } else if p.contains("mac") || p.contains("darwin") {
         0
     } else if p.contains("win") {
         1
@@ -4154,6 +4162,15 @@ mod tests {
         // Unknown peer defaults safely to identity (never swaps Ctrl <-> Win on Win<->Win).
         assert_eq!(
             auto_pol.resolved_keymap_profile(None),
+            tetherly_core::KeyMapProfile::identity()
+        );
+        // Mobile peers (Android / iOS) stay identity on both Windows and macOS hosts.
+        assert_eq!(
+            auto_pol.resolved_keymap_profile(Some("android")),
+            tetherly_core::KeyMapProfile::identity()
+        );
+        assert_eq!(
+            auto_pol.resolved_keymap_profile(Some("ios")),
             tetherly_core::KeyMapProfile::identity()
         );
 

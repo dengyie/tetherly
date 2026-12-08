@@ -742,6 +742,8 @@ impl Node {
             remote_session_auto_allowed: std::sync::atomic::AtomicBool::new(false),
             remote_session_input: Mutex::new(None),
             remote_session_starting: std::sync::atomic::AtomicBool::new(false),
+            pending_reverse_mirror: Mutex::new(None),
+            reverse_mirror_notify: tokio::sync::Notify::new(),
             remote_session_preset: Mutex::new(None),
             screen_last_error: Mutex::new(None),
             session_heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
@@ -1555,6 +1557,11 @@ impl Node {
                 };
                 let (prev_file, prev_input, prev_screen, prev_caps, prev_rtt) =
                     carried.unwrap_or((None, None, None, Vec::new(), None));
+                let initial_caps = if prev_caps.is_empty() {
+                    sess.peer_hello.caps.clone()
+                } else {
+                    prev_caps
+                };
                 self.shared
                     .session_meta
                     .lock()
@@ -1572,7 +1579,7 @@ impl Node {
                         file_port: prev_file,
                         input_port: prev_input,
                         screen_port: prev_screen,
-                        caps: prev_caps,
+                        caps: initial_caps,
                         path: incoming,
                         rtt_ms: prev_rtt,
                         last_seen_ms: now_ms,

@@ -122,9 +122,15 @@ pub use hello::Hello;
 pub use input::{
     input_units_cap, is_input_type, legacy_compat_frame, CursorSeat, InputClient, InputEvent,
     InputKind, InputServer, InputSink, MemorySink, ScreenEdge, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
-    BTN_X1, BTN_X2, INPUT_MAGIC, INPUT_SINK_TRACE_MAX, INPUT_UNICODE_CAP, LEGACY_SCREEN_UNITS,
-    SCREEN_UNITS, TYPE_INPUT_BUTTON, TYPE_INPUT_CLIP_HINT, TYPE_INPUT_ENTER, TYPE_INPUT_KEY,
-    TYPE_INPUT_LEAVE, TYPE_INPUT_MOVE, TYPE_INPUT_MOVE_FINE, TYPE_INPUT_UNICODE, TYPE_INPUT_WHEEL,
+    BTN_X1, BTN_X2, DEVICE_ACTION_APP_SWITCH, DEVICE_ACTION_BACK, DEVICE_ACTION_HOME,
+    DEVICE_ACTION_LOCK_SCREEN, DEVICE_ACTION_MAX, DEVICE_ACTION_NOTIFICATIONS, DEVICE_ACTION_POWER,
+    DEVICE_ACTION_QUICK_SETTINGS, DEVICE_ACTION_RECENTS, DEVICE_ACTION_ROTATE,
+    DEVICE_ACTION_VOLUME_DOWN, DEVICE_ACTION_VOLUME_UP, INPUT_MAGIC, INPUT_SINK_TRACE_MAX,
+    INPUT_TOUCH_CAP, INPUT_UNICODE_CAP, LEGACY_SCREEN_UNITS, MOBILE_ACTIONS_CAP, SCREEN_UNITS,
+    TOUCH_ACTION_CANCEL, TOUCH_ACTION_DOWN, TOUCH_ACTION_MOVE, TOUCH_ACTION_UP, TYPE_INPUT_BUTTON,
+    TYPE_INPUT_CLIP_HINT, TYPE_INPUT_DEVICE_ACTION, TYPE_INPUT_ENTER, TYPE_INPUT_KEY,
+    TYPE_INPUT_LEAVE, TYPE_INPUT_MOVE, TYPE_INPUT_MOVE_FINE, TYPE_INPUT_TOUCH, TYPE_INPUT_UNICODE,
+    TYPE_INPUT_WHEEL,
 };
 pub use input_tunnel::{
     InputTunnelHeartbeatFrame, InputTunnelReleaseFrame, InputTunnelRequestFrame,
@@ -167,8 +173,10 @@ pub use recommend::{
     StreamingRecommendation,
 };
 pub use remote_session::{
-    RemoteSessionCloseFrame, RemoteSessionPhase, RemoteSessionReason, RemoteSessionRejectReason,
-    RemoteSessionRequestFrame, RemoteSessionRespFrame, RemoteSessionStateMachine,
+    parse_session_cap, session_cap, RemoteSessionCloseFrame, RemoteSessionDirection,
+    RemoteSessionPhase, RemoteSessionReason, RemoteSessionRejectReason, RemoteSessionRequestFrame,
+    RemoteSessionRespFrame, RemoteSessionStateMachine, INPUT_ROLE_TARGET_CAP, REVERSE_MIRROR_CAP,
+    SCREEN_ROLE_SOURCE_CAP,
 };
 pub use replay::ReplayGuard;
 pub use screen::{
