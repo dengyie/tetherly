@@ -217,6 +217,7 @@ pub(super) struct MacTapContext {
 /// layout is undocumented but stable across recent macOS releases).
 #[cfg(target_os = "macos")]
 pub(super) mod dock_swipe {
+    use crate::platform::InputHookSender;
     use objc2_core_foundation::CFMachPort;
     use objc2_core_graphics::{CGEvent, CGEventField};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

@@ -1253,27 +1253,16 @@ async fn m6_7_remote_session_teardown_revokes_auto_allowed_screen() {
     )
     .await;
 
-    // Operator-granted consent survives a session teardown. The operator
-    // grants for a *connected* peer: a real 45720 dial moves the engine to
-    // Requested (the accept handler runs on_peer_connected), then allow —
-    // the same shape as the m5_2 real-handshake path.
-    viewer
-        .open_screen(host.identity().device_id())
-        .await
-        .expect("viewer must reach the host's 45720 screen channel");
-    let start = std::time::Instant::now();
-    loop {
-        if host.screen_state() == ScreenState::Requested {
-            break;
-        }
-        if start.elapsed() > Duration::from_secs(3) {
-            panic!(
-                "host never reached Requested after the operator dial, state={:?}",
-                host.screen_state()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // Operator-granted consent survives a session teardown. The first session's
+    // 45720 channel survives Close and sits at Requested — grant consent on the
+    // live channel (without re-dialing open_screen and racing conn #1's async EOF
+    // against conn #2's connect), then run a second session and verify Allowed
+    // survives teardown.
+    assert_eq!(
+        host.screen_state(),
+        ScreenState::Requested,
+        "45720 channel from first session must remain connected in Requested"
+    );
     host.screen_allow();
     assert!(
         matches!(host.screen_state(), ScreenState::Allowed),
