@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { DevicesState } from "../lib/stores/devices";
+  import { deviceDisplayName, effectiveAlias, type DevicesState } from "../lib/stores/devices";
   import type { SystemState } from "../lib/stores/system";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
@@ -301,8 +301,8 @@
         <span class="dot" data-state="online"></span>
         <div class="main">
           <div class="flex items-center gap-2">
-            <span class="name">{d.alias || d.name}</span>
-            {#if d.alias && d.alias !== d.name}
+            <span class="name">{deviceDisplayName(d)}</span>
+            {#if effectiveAlias(d) && effectiveAlias(d) !== d.name}
               <span class="dim text-[11px]">({d.name})</span>
             {/if}
             {#if d.caps.includes("draghop")}

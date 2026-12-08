@@ -68,18 +68,19 @@
 
 <script lang="ts">
   // Menubar panel (§6.3 / §225): frameless 380-wide popover in Tauri / daemon NSPanel.
-  import type { DevicesState } from "../lib/stores/devices";
+  import type { Device, RemoteSessionStatus } from "../lib/api/gen/api";
+  import { deviceDisplayName, effectiveAlias, type DevicesState } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
   import type { TransfersState } from "../lib/stores/transfers";
   import type { LinkState } from "../lib/transport/transport";
   import type { SettingsState } from "../lib/stores/settings";
-  import type { RemoteSessionStatus } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { onMount } from "svelte";
   import { emitter } from "../lib/transport/traybridge";
   import { isTauri, listenTrayShown } from "../lib/transport/tauri";
   import { brandLogo, brandName } from "../lib/brand";
+  import EditableHeading from "../lib/ui/EditableHeading.svelte";
   import Icon from "../lib/ui/Icon.svelte";
 
   let {
@@ -90,6 +91,7 @@
     link,
     api,
     onRefresh,
+    onDeviceUpdated,
   }: {
     devices: DevicesState;
     input: InputState;
@@ -98,6 +100,7 @@
     link: LinkState;
     api: Api | null;
     onRefresh?: () => void;
+    onDeviceUpdated?: (d: Device) => void;
   } = $props();
 
   const online = $derived([...devices.byId.values()].filter((d) => d.online && d.trusted && !d.blocked));
@@ -131,6 +134,8 @@
   let syncing = $state(false);
   let stoppingRemote = $state(false);
   let attachingPeer = $state<string | null>(null);
+  let editingDeviceId = $state<string | null>(null);
+  let renamingId = $state<string | null>(null);
   let actionError = $state<string | null>(null);
   let actionStatus = $state<string | null>(null);
   let statusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -139,6 +144,7 @@
   let remoteFetchInFlight = false;
   let lastInputRole: string | null | undefined = undefined;
   const REMOTE_SESSION_STALE_MS = 15_000;
+  const utf8Encoder = new TextEncoder();
 
   function showStatus(msg: string) {
     actionStatus = msg;
@@ -153,7 +159,7 @@
     const pid = remoteSession?.peer_id;
     if (!pid) return "远端主机";
     const d = devices.byId.get(pid);
-    return d ? d.alias?.trim() || d.name : pid;
+    return d ? deviceDisplayName(d) : pid;
   });
 
   async function refreshRemoteSession(force = false) {
@@ -242,11 +248,47 @@
     try {
       await api.attachInput({ peer: id });
       const dev = devices.byId.get(id);
-      showStatus(`已请求切入 ${dev ? dev.alias?.trim() || dev.name : id}`);
+      showStatus(`已请求切入 ${dev ? deviceDisplayName(dev) : id}`);
     } catch (e) {
       actionError = e instanceof Error ? e.message : String(e);
     } finally {
       attachingPeer = null;
+    }
+  }
+
+  async function renameDevice(d: Device, rawNext: string) {
+    if (!api || link !== "live" || renamingId !== null) return;
+    const trimmed = rawNext.trim();
+    if (utf8Encoder.encode(trimmed).length > 64) {
+      actionError = "设备名称过长（最多 64 字节）";
+      throw new Error(actionError);
+    }
+    if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
+      actionError = "设备名称不能包含控制字符";
+      throw new Error(actionError);
+    }
+    const currentAlias = effectiveAlias(d);
+    const clearToDefault = trimmed.length === 0 || trimmed === d.name;
+    if (clearToDefault && !currentAlias) {
+      return;
+    }
+    if (!clearToDefault && trimmed === currentAlias) {
+      return;
+    }
+    renamingId = d.id;
+    actionError = null;
+    try {
+      const updated = await api.patchDevice(d.id, { alias: clearToDefault ? "" : trimmed });
+      if (updated && updated.id) {
+        onDeviceUpdated?.(updated);
+      }
+      showStatus(clearToDefault ? `已恢复默认名称 ${d.name}` : `已重命名为 ${trimmed}`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      actionError = msg;
+      throw e;
+    } finally {
+      renamingId = null;
     }
   }
 
@@ -301,14 +343,22 @@
     scheduleResize = coalescer.schedule;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (editingDeviceId !== null) {
+          editingDeviceId = null;
+          return;
+        }
+        const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+        if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
         emitter.send("tray-action", { action: "close" });
       }
     };
     const onWake = () => {
-      if (typeof document === "undefined" || !document.hidden) {
-        reportHeight();
-        void refreshRemoteSession(false);
+      if (typeof document !== "undefined" && document.hidden) {
+        editingDeviceId = null;
+        return;
       }
+      reportHeight();
+      void refreshRemoteSession(false);
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("focus", onWake);
@@ -355,7 +405,7 @@
   <main class="tp-view" bind:this={viewEl}>
     <div class="tp-stack" bind:this={stackEl}>
       {#if actionError}
-        <div class="rounded-lg border border-[var(--err)]/40 bg-[var(--err)]/10 px-2.5 py-1.5 text-[11.5px] text-[var(--err)]" role="alert">
+        <div class="rounded-lg border border-[var(--err)]/40 bg-[var(--err)]/10 px-2.5 py-1.5 text-[11.5px] text-[var(--err)]" role="alert" data-testid="tray-error">
           操作失败：{actionError}
         </div>
       {/if}
@@ -424,18 +474,38 @@
           {#each online as d (d.id)}
             <div class="row compact hov" data-testid="tray-device">
               <span class="ic"><Icon name="monitor" size={14} /></span>
-              <div class="main"><div class="name truncate">{d.alias || d.name}</div></div>
-              <span class="val mono mr-1">{d.rtt_ms != null ? `${d.rtt_ms}ms` : ""}</span>
-              <div class="acts">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  title="打开远程桌面"
-                  data-testid="tray-remote"
-                  onclick={() => emitter.send("tray-action", { action: "open-main", route: "remote", peer: d.id })}
-                >远程</button>
-                <button type="button" class="btn btn-sm" disabled={!api || attachingPeer !== null || link !== "live"} onclick={() => attachPeer(d.id)}>切入</button>
+              <div class="main min-w-0">
+                <EditableHeading
+                  size="sm"
+                  value={effectiveAlias(d) ?? d.name}
+                  displayValue={deviceDisplayName(d)}
+                  placeholder={d.name}
+                  title={effectiveAlias(d) ? `点击改名（原主机名：${d.name}）` : "点击改名"}
+                  ariaLabel={`重命名 ${deviceDisplayName(d)}`}
+                  disabled={!api || link !== "live" || (renamingId !== null && renamingId !== d.id)}
+                  busy={renamingId === d.id}
+                  allowEmpty={true}
+                  showControls={true}
+                  editing={editingDeviceId === d.id}
+                  onEditChange={(open) => {
+                    editingDeviceId = open ? d.id : editingDeviceId === d.id ? null : editingDeviceId;
+                  }}
+                  onCommit={(next) => renameDevice(d, next)}
+                />
               </div>
+              {#if editingDeviceId !== d.id}
+                <span class="val mono mr-1">{d.rtt_ms != null ? `${d.rtt_ms}ms` : ""}</span>
+                <div class="acts">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    title="打开远程桌面"
+                    data-testid="tray-remote"
+                    onclick={() => emitter.send("tray-action", { action: "open-main", route: "remote", peer: d.id })}
+                  >远程</button>
+                  <button type="button" class="btn btn-sm" disabled={!api || attachingPeer !== null || link !== "live"} onclick={() => attachPeer(d.id)}>切入</button>
+                </div>
+              {/if}
             </div>
           {/each}
         {/if}

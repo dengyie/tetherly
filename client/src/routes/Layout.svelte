@@ -6,11 +6,19 @@
   // edge-group semantics (`role="group" aria-label="{左|右|上|下}侧"`).
   import { untrack } from "svelte";
   import type { CrossingConfig, InputPolicyDto, Layout, PeerTopologyDto, System, Topology, TopologyPolicy } from "../lib/api/gen/api";
-  import type { DevicesState } from "../lib/stores/devices";
+  import { deviceDisplayName, type DevicesState } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, peerName as activePeerName } from "../lib/stores/input";
   import type { Api } from "../lib/api/client";
-  import { computeSpatialLayout, oppositeEdge, type EdgeName, type ScaleMode, type SpatialNode } from "../lib/topology/spatial";
+  import {
+    computeCanvasSnap,
+    computeSpatialLayout,
+    oppositeEdge,
+    type EdgeName,
+    type ScaleMode,
+    type SnapCandidate,
+    type SpatialNode,
+  } from "../lib/topology/spatial";
   import { withToast } from "../lib/ui/toast";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
@@ -248,12 +256,12 @@
 
   let draggingNode = $state<{
     id: string;
+    isLocal: boolean;
     startX: number;
     startY: number;
     dx: number;
     dy: number;
-    snapEdge: EdgeName;
-    snapOffset: number;
+    snap: SnapCandidate | null;
   } | null>(null);
 
   const stageRectMap = $derived.by(() => {
@@ -269,41 +277,45 @@
   function commitDragPoint() {
     if (!draggingNode || !hasPendingPt) return;
     hasPendingPt = false;
-    const localNode = spatial.nodes.find((x) => x.isLocal);
-    const rPeer = stageRectMap.get(draggingNode.id);
-    const rLocal = localNode ? stageRectMap.get(localNode.id) : undefined;
-    if (!rPeer || !rLocal) return;
+    const dragged = spatial.nodes.find((x) => x.id === draggingNode!.id);
+    if (!dragged) return;
     const dx = pendingClientPt.x - draggingNode.startX;
     const dy = pendingClientPt.y - draggingNode.startY;
-    const pcx = rPeer.left + rPeer.width / 2 + dx;
-    const pcy = rPeer.top + rPeer.height / 2 + dy;
-    const lcx = rLocal.left + rLocal.width / 2;
-    const lcy = rLocal.top + rLocal.height / 2;
-    const vx = pcx - lcx;
-    const vy = pcy - lcy;
-    const snapEdge: EdgeName =
-      Math.abs(vx) >= Math.abs(vy) ? (vx >= 0 ? "right" : "left") : vy >= 0 ? "bottom" : "top";
-    const s = Math.max(0.01, stageScale);
-    const snapOffset =
-      snapEdge === "left" || snapEdge === "right"
-        ? Math.round((pcy - lcy) / s)
-        : Math.round((pcx - lcx) / s);
-    draggingNode = { ...draggingNode, dx, dy, snapEdge, snapOffset };
+    const snap = computeCanvasSnap({
+      dragged,
+      dx,
+      dy,
+      nodes: spatial.nodes,
+      rectMap: stageRectMap,
+      stageScale,
+      scaleMode,
+    });
+    draggingNode = { ...draggingNode, dx, dy, snap };
   }
 
   function startCanvasDrag(e: PointerEvent, n: SpatialNode) {
-    if (n.isLocal || busy) return;
+    if (busy) return;
+    if (n.isLocal && !spatial.nodes.some((x) => !x.isLocal)) return;
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
     pendingClientPt = { x: e.clientX, y: e.clientY };
     hasPendingPt = false;
+    const initialSnap = computeCanvasSnap({
+      dragged: n,
+      dx: 0,
+      dy: 0,
+      nodes: spatial.nodes,
+      rectMap: stageRectMap,
+      stageScale,
+      scaleMode,
+    });
     draggingNode = {
       id: n.id,
+      isLocal: n.isLocal,
       startX: e.clientX,
       startY: e.clientY,
       dx: 0,
       dy: 0,
-      snapEdge: "right",
-      snapOffset: 0,
+      snap: initialSnap,
     };
   }
 
@@ -334,8 +346,13 @@
     const d = draggingNode;
     draggingNode = null;
     hasPendingPt = false;
-    if (Math.hypot(d.dx, d.dy) < 12) return;
-    void link(d.snapEdge, d.id, oppositeEdge(d.snapEdge), d.snapOffset);
+    if (Math.hypot(d.dx, d.dy) < 12 || !d.snap) return;
+    if (!d.isLocal) {
+      void link(d.snap.localEdge, d.snap.targetPeerId, d.snap.peerEdge, d.snap.offset);
+      return;
+    }
+    const alreadyDirectNeighbor = EDGES.some((e) => peerOf.get(e) === d.snap!.targetPeerId);
+    void moveLocal(d.snap, !alreadyDirectNeighbor);
   }
 
   function cancelCanvasDrag() {
@@ -357,7 +374,7 @@
   function peerName(id: string | null): string {
     if (!id) return "";
     const dev = devices.byId.get(id);
-    return dev ? dev.alias || dev.name : id;
+    return dev ? deviceDisplayName(dev) : id;
   }
   const linkedEdges = $derived(EDGES.filter((e) => peerOf.get(e)));
   const box = $derived.by(() => {
@@ -435,6 +452,27 @@
   }
   function unlink(edge: EdgeName) {
     void run(() => api.unlinkEdge({ edge }), `已断开 ${edgeLabel[edge]}侧`);
+  }
+  async function moveLocal(snap: SnapCandidate, unlinkOtherEdges: boolean) {
+    picking = null;
+    selectedEdge = snap.localEdge;
+    await run(async () => {
+      if (unlinkOtherEdges) {
+        const toUnlink = EDGES.filter((e) => {
+          const p = peerOf.get(e);
+          return p !== null && p !== snap.targetPeerId;
+        });
+        for (const e of toUnlink) {
+          await api.unlinkEdge({ edge: e });
+        }
+      }
+      return api.linkEdge({
+        edge: snap.localEdge,
+        peer: snap.targetPeerId,
+        peer_edge: snap.peerEdge,
+        offset: snap.offset,
+      });
+    }, `已将本机置于 ${peerName(snap.targetPeerId)} ${edgeLabel[snap.visualSideOnAnchor]}侧`);
   }
   const sync = () => run(() => api.syncTopology(), "已向对端同步布局");
   const release = () => run(() => api.releaseInput(), "已收回键鼠");
@@ -537,14 +575,25 @@
         {/each}
       </svg>
 
+      {#if draggingNode?.snap && Math.hypot(draggingNode.dx, draggingNode.dy) >= 12}
+        {@const pr = draggingNode.snap.previewRect}
+        <div
+          data-testid="snap-preview"
+          class="pointer-events-none absolute z-10 rounded-lg border-2 border-dashed border-[var(--accent)] bg-[var(--accent-soft)]/45 transition-all duration-75"
+          style="left: {pr.left}px; top: {pr.top}px; width: {pr.width}px; height: {pr.height}px"
+          aria-hidden="true"
+        ></div>
+      {/if}
+
       {#each spatial.nodes as n (n.id)}
         {@const r = stageRect(n)}
         {@const isDragging = draggingNode?.id === n.id}
         {@const dx = isDragging ? draggingNode!.dx : 0}
         {@const dy = isDragging ? draggingNode!.dy : 0}
         {@const cursorActive = (n.isLocal && !away) || (!n.isLocal && away && seatPeerId === n.id)}
+        {@const draggable = !n.isLocal || spatial.nodes.some((x) => !x.isLocal)}
         <div
-          class="absolute flex flex-col justify-between rounded-lg border px-2 py-1.5 shadow-xs transition-colors {!n.isLocal ? 'cursor-grab active:cursor-grabbing' : ''} {isDragging
+          class="absolute flex flex-col justify-between rounded-lg border px-2 py-1.5 shadow-xs transition-colors {draggable ? 'cursor-grab active:cursor-grabbing' : ''} {isDragging
             ? 'z-20 border-[var(--accent)] bg-[var(--accent-soft)] shadow-md'
             : cursorActive
               ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
@@ -562,8 +611,12 @@
               <span class="dot shrink-0" data-state={n.online ? "online" : "offline"}></span>
               <span class="truncate">{n.label}</span>
             </span>
-            {#if isDragging && draggingNode}
-              <span class="badge badge-accent shrink-0 text-[9px]">吸至{edgeLabel[draggingNode.snapEdge]}侧 ({draggingNode.snapOffset}px)</span>
+            {#if isDragging && draggingNode?.snap}
+              {#if n.isLocal}
+                <span class="badge badge-accent shrink-0 text-[9px]">置于{peerName(draggingNode.snap.anchorId)}{edgeLabel[draggingNode.snap.visualSideOnAnchor]}侧 ({draggingNode.snap.offset}px)</span>
+              {:else}
+                <span class="badge badge-accent shrink-0 text-[9px]">吸至{edgeLabel[draggingNode.snap.localEdge]}侧 ({draggingNode.snap.offset}px)</span>
+              {/if}
             {:else if n.isLocal}
               <span class="badge shrink-0 text-[9px]">本机</span>
             {:else if n.hop > 1}
@@ -583,7 +636,7 @@
         </div>
       {/each}
     </div>
-    <p class="dim m-0 mt-2 text-[11px]">支持直接在画布上拖动对端屏幕进行边缘磁吸连接与偏移对齐；切换「逻辑尺寸 / 物理像素」可核对高分屏映射比例。</p>
+    <p class="dim m-0 mt-2 text-[11px]">支持直接在画布上拖动本机或任意对端屏幕进行边缘磁吸连接与偏移对齐；切换「逻辑尺寸 / 物理像素」可核对高分屏映射比例。</p>
   </div>
 
   <div class="grid gap-x-4 lg:grid-cols-[1fr_280px]">
@@ -623,7 +676,7 @@
                   {:else}
                     {#each trusted as d (d.id)}
                       <button type="button" role="menuitem" class="menu-item" onclick={() => link(edge, d.id)}>
-                        <span class="dot" data-state={d.online ? "online" : ""}></span>{d.alias || d.name}
+                        <span class="dot" data-state={d.online ? "online" : ""}></span>{deviceDisplayName(d)}
                       </button>
                     {/each}
                   {/if}
@@ -692,7 +745,7 @@
           {#each trusted as d (d.id)}
             <div class="row hov cursor-grab active:cursor-grabbing" draggable="true" ondragstart={(e) => onDragStart(e, d.id)} data-device-chip={d.id} role="listitem">
               <span class="dot" data-state={d.online ? "online" : ""}></span>
-              <span class="name truncate">{d.alias || d.name}</span>
+              <span class="name truncate">{deviceDisplayName(d)}</span>
               <span class="val">{EDGES.filter((e) => peerOf.get(e) === d.id).map((e) => edgeLabel[e]).join("") || ""}</span>
             </div>
           {/each}

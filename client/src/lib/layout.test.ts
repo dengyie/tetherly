@@ -231,7 +231,7 @@ describe("layout editor", () => {
         device_id: "self",
         name: "mac",
         platform: "macos",
-        version: "0.6.0",
+        version: "0.6.1",
         api: 1,
         pid: 1,
         uptime_secs: 10,
@@ -313,7 +313,7 @@ describe("layout editor", () => {
         device_id: "self",
         name: "mac",
         platform: "macos",
-        version: "0.6.0",
+        version: "0.6.1",
         api: 1,
         pid: 1,
         uptime_secs: 10,
@@ -341,5 +341,168 @@ describe("layout editor", () => {
     view.unmount();
     await new Promise((r) => setTimeout(r, 300));
     expect(t.calls.length).toBe(callsBeforeUnmount);
+  });
+
+  it("allows dragging the local screen node in 2D canvas and unlinks old neighbor when attaching to another peer", async () => {
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/topology") {
+        return {
+          display: { width: 1470, height: 956, scale_factor: 1 },
+          neighbor_edges: ["top"],
+          neighbors: [{ peer_id: "d1", peer_edge: "bottom", offset: 0 }],
+          config: layout().config,
+          peer_count: 2,
+        };
+      }
+      if (method === "GET" && path === "/api/v1/topology/peers") {
+        return {
+          ok: true,
+          count: 2,
+          peers: [
+            {
+              peer_id: "d1",
+              peer_alias: "WIN1",
+              display: { width: 1920, height: 1080, scale_factor: 1 },
+              config: layout().config,
+              timestamp_ms: 1,
+              neighbors_count: 1,
+              neighbor_edges: ["bottom", "right"],
+              neighbors: [
+                { peer_id: "self", peer_edge: "top", offset: 0 },
+                { peer_id: "d2", peer_edge: "left", offset: 0 },
+              ],
+            },
+            {
+              peer_id: "d2",
+              peer_alias: "WIN2",
+              display: { width: 1920, height: 1080, scale_factor: 1 },
+              config: layout().config,
+              timestamp_ms: 1,
+              neighbors_count: 1,
+              neighbor_edges: ["left"],
+              neighbors: [{ peer_id: "d1", peer_edge: "right", offset: 0 }],
+            },
+          ],
+        };
+      }
+      return {};
+    });
+    const devices: DevicesState = {
+      byId: new Map([
+        ["d1", device("d1", "WIN1")],
+        ["d2", device("d2", "WIN2")],
+      ]),
+      loaded: true,
+    };
+    const system = {
+      system: {
+        device_id: "self",
+        name: "mac-local",
+        platform: "macos",
+        version: "0.6.1",
+        api: 1,
+        pid: 1,
+        uptime_secs: 10,
+        ports: { control: 45717, file: 45718, input: 45719, screen: 45720, ui: 45716 },
+        peers: { live: 2, trusted: 2 },
+        caps: [],
+        features: [],
+        lan_only: false,
+      },
+    };
+    render(
+      Layout,
+      {
+        data: layout({
+          display: { width: 1470, height: 956, scale_factor: 1 },
+          edges: [
+            { edge: "left", peer: null },
+            { edge: "right", peer: null },
+            { edge: "top", peer: "d1" },
+            { edge: "bottom", peer: null },
+          ],
+        }),
+        devices,
+        system,
+        api: new Api(t),
+      },
+    );
+
+    // Wait for debounced refreshSpatial (250ms) so d2 (hop 2 on right of d1) is placed via /topology/peers.
+    await waitFor(() =>
+      expect(t.calls.some((c) => c.path === "/api/v1/topology/peers")).toBe(true),
+    );
+    const localNode = await screen.findByRole("region", { name: "mac-local 屏幕节点" });
+    await screen.findByRole("region", { name: "WIN2 屏幕节点" });
+    expect(localNode.className).toContain("cursor-grab");
+
+    const canvas = screen.getByTestId("spatial-canvas");
+    // WIN2 sits top-right (2nd hop); drag local screen right & up alongside WIN2 (`dy = -140, dx = +360`).
+    await fireEvent.pointerDown(localNode, { clientX: 100, clientY: 200, pointerId: 11 });
+    await fireEvent.pointerMove(canvas, { clientX: 460, clientY: 60 });
+    await waitFor(() => expect(screen.getByTestId("snap-preview")).toBeTruthy());
+    expect(localNode.textContent).toContain("WIN2");
+    await fireEvent.pointerUp(canvas);
+
+    await waitFor(() =>
+      expect(t.calls.some((c) => c.path === "/api/v1/topology/unlinks" && (c.body as { edge?: string }).edge === "top")).toBe(true),
+    );
+    await waitFor(() =>
+      expect(t.calls.some((c) => c.path === "/api/v1/topology/links" && (c.body as { peer?: string }).peer === "d2")).toBe(true),
+    );
+  });
+
+  it("snaps a wide Windows desktop dragged above Mac with small horizontal shift to top instead of right", async () => {
+    const t = new MockTransport();
+    const devices: DevicesState = {
+      byId: new Map([["d1", device("d1", "DESKTOP-VST7EIE", { alias: "家用台式机" })]]),
+      loaded: true,
+    };
+    const system = {
+      system: {
+        device_id: "self",
+        name: "mac-local",
+        platform: "macos",
+        version: "0.6.1",
+        api: 1,
+        pid: 1,
+        uptime_secs: 10,
+        ports: { control: 45717, file: 45718, input: 45719, screen: 45720, ui: 45716 },
+        peers: { live: 1, trusted: 1 },
+        caps: [],
+        features: [],
+        lan_only: false,
+      },
+    };
+    render(Layout, {
+      data: layout({
+        display: { width: 1470, height: 956, scale_factor: 1 },
+        edges: [
+          { edge: "left", peer: null },
+          { edge: "right", peer: "d1" },
+          { edge: "top", peer: null },
+          { edge: "bottom", peer: null },
+        ],
+      }),
+      devices,
+      system,
+      api: new Api(t),
+    });
+
+    const canvas = screen.getByTestId("spatial-canvas");
+    const winNode = await screen.findByRole("region", { name: "家用台式机 屏幕节点" });
+    // Stage width fallback is 760 -> stageScale ~= 0.18; WIN starts right of mac (~+360 stage px).
+    // Drag left onto mac's top edge with a moderate horizontal shift (+40px right of center): normalized math keeps it on `top`.
+    await fireEvent.pointerDown(winNode, { clientX: 500, clientY: 160, pointerId: 21 });
+    await fireEvent.pointerMove(canvas, { clientX: 200, clientY: 60 });
+    await fireEvent.pointerUp(canvas);
+
+    await waitFor(() => expect(t.calls.some((c) => c.path === "/api/v1/topology/links")).toBe(true));
+    const linkCall = t.calls.find((c) => c.path === "/api/v1/topology/links")!;
+    expect((linkCall.body as { edge: string; peer: string; peer_edge: string })).toMatchObject({
+      edge: "top",
+      peer: "d1",
+      peer_edge: "bottom",
+    });
   });
 });

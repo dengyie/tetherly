@@ -264,8 +264,8 @@ fn build(
     let alias = p
         .trusted
         .as_ref()
-        .map(|t| t.alias.clone())
-        .filter(|a| !a.trim().is_empty());
+        .map(|t| t.alias.trim().to_string())
+        .filter(|a| !a.is_empty() && a != &id);
     let name = p
         .live
         .as_ref()
@@ -4388,6 +4388,32 @@ mod tests {
         let d = find(&devs, 5);
         assert!(!d.trusted);
         assert_eq!(d.alias, None);
+    }
+
+    #[test]
+    fn placeholder_device_id_alias_is_suppressed_to_none() {
+        let raw_id = id(6).to_string();
+        let devs = merge(
+            vec![live(6)],
+            vec![trusted(6, &raw_id, false)],
+            vec![discovered(6)],
+            vec![],
+            profile,
+        );
+        let d = find(&devs, 6);
+        assert_eq!(d.name, "live6");
+        assert_eq!(d.alias, None);
+
+        let offline = merge(
+            vec![],
+            vec![trusted(6, &raw_id, false)],
+            vec![],
+            vec![],
+            profile,
+        );
+        let d_off = find(&offline, 6);
+        assert_eq!(d_off.name, raw_id);
+        assert_eq!(d_off.alias, None);
     }
 
     #[test]

@@ -36,6 +36,9 @@ impl Node {
             let mut n = self.shared.node_name.lock().expect("node_name");
             *n = trimmed.to_string();
         }
+        if let Err(e) = crate::store::save_node_name(&self.shared.cfg.data_dir, trimmed) {
+            tracing::warn!(%e, "node name persist failed");
+        }
         if self.is_advertise_enabled() {
             if let Some(tx) = self
                 .shared
@@ -76,6 +79,9 @@ impl Node {
                 ));
             }
             *self.shared.node_name.lock().expect("node_name") = trimmed.to_string();
+            if let Err(e) = crate::store::save_node_name(&self.shared.cfg.data_dir, trimmed) {
+                tracing::warn!(%e, "node name persist failed");
+            }
         }
         if let Some(adv) = advertise {
             let prev = self.shared.advertise.swap(adv, Ordering::SeqCst);

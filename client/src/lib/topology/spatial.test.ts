@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeSpatialLayout } from "./spatial";
+import { computeCanvasSnap, computeSpatialLayout, type StageRect } from "./spatial";
 import type { CrossingConfig, Device, PeerTopologyDto, Topology } from "../api/gen/api";
 
 const cfg: CrossingConfig = {
@@ -163,5 +163,179 @@ describe("computeSpatialLayout", () => {
     });
     expect(res.nodes[0].width).toBe(2940);
     expect(res.nodes[0].height).toBe(1912);
+  });
+
+  it("prefers local device alias over remote hostname and ignores placeholder tdev_* aliases", () => {
+    const res = computeSpatialLayout({
+      localId: "mac",
+      localName: "mac-local",
+      localPlatform: "macos",
+      topology: {
+        display: { width: 1470, height: 956, scale_factor: 1 },
+        neighbor_edges: ["top"],
+        neighbors: [{ peer_id: "tdev_win1", peer_edge: "bottom", offset: 0 }],
+        config: cfg,
+        peer_count: 1,
+      },
+      peerTopologies: [
+        {
+          peer_id: "tdev_win1",
+          peer_alias: "DESKTOP-VST7EIE",
+          display: { width: 1920, height: 1080, scale_factor: 1 },
+          config: cfg,
+          timestamp_ms: 1,
+          neighbors_count: 0,
+          neighbor_edges: [],
+          neighbors: [],
+        },
+      ],
+      devices: [
+        dev("tdev_win1", "DESKTOP-VST7EIE", []),
+        { ...dev("tdev_win1", "DESKTOP-VST7EIE", []), alias: "家用台式机" },
+      ],
+    });
+    expect(res.nodes.find((n) => n.id === "tdev_win1")?.label).toBe("家用台式机");
+
+    const placeholderOnly = computeSpatialLayout({
+      localId: "mac",
+      localName: "mac-local",
+      localPlatform: "macos",
+      topology: {
+        display: { width: 1470, height: 956, scale_factor: 1 },
+        neighbor_edges: ["top"],
+        neighbors: [{ peer_id: "tdev_win1", peer_edge: "bottom", offset: 0 }],
+        config: cfg,
+        peer_count: 1,
+      },
+      peerTopologies: [
+        {
+          peer_id: "tdev_win1",
+          peer_alias: "tdev_win1",
+          display: { width: 1920, height: 1080, scale_factor: 1 },
+          config: cfg,
+          timestamp_ms: 1,
+          neighbors_count: 0,
+          neighbor_edges: [],
+          neighbors: [],
+        },
+      ],
+      devices: [{ ...dev("tdev_win1", "DESKTOP-VST7EIE", []), alias: "tdev_win1" }],
+    });
+    expect(placeholderOnly.nodes.find((n) => n.id === "tdev_win1")?.label).toBe("DESKTOP-VST7EIE");
+  });
+
+  it("normalizes wide-aspect peer drag so horizontal offset above Mac stays top, supports center magnetic snap, and drags local node with inverted offset", () => {
+    const mac = {
+      id: "mac",
+      label: "mac-local",
+      platform: "macos",
+      isLocal: true,
+      online: true,
+      hasDraghop: false,
+      width: 1470,
+      height: 956,
+      scaleFactor: 1,
+      x: 0,
+      y: 0,
+      hop: 0,
+      unplaced: false,
+    };
+    const win = {
+      id: "win",
+      label: "家用台式机",
+      platform: "windows",
+      isLocal: false,
+      online: true,
+      hasDraghop: false,
+      width: 1920,
+      height: 1080,
+      scaleFactor: 1,
+      x: 1534,
+      y: -62,
+      hop: 1,
+      unplaced: false,
+    };
+    const lap = {
+      id: "lap",
+      label: "笔记本",
+      platform: "windows",
+      isLocal: false,
+      online: true,
+      hasDraghop: false,
+      width: 2560,
+      height: 1600,
+      scaleFactor: 1.5,
+      x: 3600,
+      y: -300,
+      hop: 2,
+      unplaced: false,
+    };
+    // 1:10 scale stage rects (stageScale = 0.1)
+    const rectMap = new Map<string, StageRect>([
+      ["mac", { left: 100, top: 200, width: 147, height: 96 }],
+      ["win", { left: 253, top: 194, width: 192, height: 108 }],
+      ["lap", { left: 460, top: 170, width: 256, height: 160 }],
+    ]);
+
+    // Case A: Move wide 1920x1080 Win above Mac AND shifted +12px in stage coords (= +120px logical -> nx=120/169.5=0.71, ny=-110/102=-1.08 => top, NOT right!).
+    // Center of mac is (173.5, 248); center of win initially is (349, 248). Move win center to (173.5 + 12, 248 - 110) => dx = -163.5, dy = -110.
+    const snapPeerTop = computeCanvasSnap({
+      dragged: win,
+      dx: -163.5,
+      dy: -110,
+      nodes: [mac, win, lap],
+      rectMap,
+      stageScale: 0.1,
+      scaleMode: "logical",
+    })!;
+    expect(snapPeerTop.localEdge).toBe("top");
+    expect(snapPeerTop.peerEdge).toBe("bottom");
+    expect(snapPeerTop.offset).toBe(120);
+
+    // Within +-24px snaps magnetically to 0.
+    const snapCenter = computeCanvasSnap({
+      dragged: win,
+      dx: -174,
+      dy: -110,
+      nodes: [mac, win, lap],
+      rectMap,
+      stageScale: 0.1,
+      scaleMode: "logical",
+    })!;
+    expect(snapCenter.localEdge).toBe("top");
+    expect(snapCenter.offset).toBe(0);
+
+    // Case B: Dragging local (`mac`) directly near `win` below win (center at win.x + 12, win.y + 110):
+    // mac center starts at (173.5, 248); move to (349 + 12, 248 + 110) => dx = +187.5, dy = +110.
+    // Because mac sits +12 stage px (+120 logical px) RIGHT of win, win sits -120 logical px relative to mac!
+    const snapLocalUnderWin = computeCanvasSnap({
+      dragged: mac,
+      dx: 187.5,
+      dy: 110,
+      nodes: [mac, win, lap],
+      rectMap,
+      stageScale: 0.1,
+      scaleMode: "logical",
+    })!;
+    expect(snapLocalUnderWin.anchorId).toBe("win");
+    expect(snapLocalUnderWin.visualSideOnAnchor).toBe("bottom");
+    expect(snapLocalUnderWin.localEdge).toBe("top");
+    expect(snapLocalUnderWin.peerEdge).toBe("bottom");
+    expect(snapLocalUnderWin.offset).toBe(-120);
+
+    // Case C: Dragging local (`mac`) far right next to 2-hop `lap` picks `lap` as anchor!
+    const snapLocalRightOfLap = computeCanvasSnap({
+      dragged: mac,
+      dx: 620,
+      dy: 0,
+      nodes: [mac, win, lap],
+      rectMap,
+      stageScale: 0.1,
+      scaleMode: "logical",
+    })!;
+    expect(snapLocalRightOfLap.anchorId).toBe("lap");
+    expect(snapLocalRightOfLap.visualSideOnAnchor).toBe("right");
+    expect(snapLocalRightOfLap.localEdge).toBe("left");
+    expect(snapLocalRightOfLap.peerEdge).toBe("right");
   });
 });

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Activity, ClipContent, ClipHistory, ClipStatus, Device, HandoffInbox, MessageHistory, NotifyCandidates } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { deviceDisplayName } from "../lib/stores/devices";
   import { bytes, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
   import CodeBlock from "../lib/ui/CodeBlock.svelte";
@@ -287,7 +288,7 @@
       <select class="field" bind:value={targetPeer} aria-label="目标设备">
         <option value="">自动选择对端</option>
         {#each onlinePeers as d (d.id)}
-          <option value={d.id}>{d.alias || d.name}</option>
+          <option value={d.id}>{deviceDisplayName(d)}</option>
         {/each}
       </select>
       <input class="input flex-1 min-w-[200px]" bind:value={clipText} placeholder="输入自定义文本推送到对端，或留空同步系统剪贴板" />

@@ -13,5 +13,6 @@ export { default as SideDrawer } from "./SideDrawer.svelte";
 export { default as Tabs } from "./Tabs.svelte";
 export { default as AlertBanner } from "./AlertBanner.svelte";
 export { default as LiveTailLogConsole } from "./LiveTailLogConsole.svelte";
+export { default as EditableHeading } from "./EditableHeading.svelte";
 export * from "./theme";
 export * from "./toast";

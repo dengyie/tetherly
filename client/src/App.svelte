@@ -638,7 +638,18 @@
 
 {#if isTrayPanel}
   <div class="shell h-screen" data-tray="panel">
-    <Tray {devices} {input} {transfers} {settings} link={$linkState} {api} onRefresh={refreshTray} />
+    <Tray
+      {devices}
+      {input}
+      {transfers}
+      {settings}
+      link={$linkState}
+      {api}
+      onRefresh={refreshTray}
+      onDeviceUpdated={(dev) => {
+        devices = applyEvent(devices, { id: 0, type: "device.updated", data: dev });
+      }}
+    />
   </div>
 {:else}
   <div class="shell flex h-screen overflow-hidden" data-tray="main">

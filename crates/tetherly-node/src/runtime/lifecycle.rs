@@ -229,7 +229,8 @@ impl Node {
         } else {
             OverlayStatus::lan_only()
         };
-        let node_name = Mutex::new(cfg.name.clone());
+        let persisted_name = crate::store::load_node_name(&cfg.data_dir);
+        let node_name = Mutex::new(persisted_name.unwrap_or_else(|| cfg.name.clone()));
         let advertise = AtomicBool::new(cfg.advertise);
         let reconnect = AtomicBool::new(cfg.reconnect);
         let initial_blocked = crate::store::load_blocked(&cfg.data_dir);

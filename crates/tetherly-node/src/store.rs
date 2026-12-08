@@ -25,6 +25,7 @@ use tracing::info;
 
 pub const IDENTITY_FILE: &str = "identity.bin";
 pub const TRUST_FILE: &str = "trusted.json";
+pub const NODE_NAME_FILE: &str = "node_name.json";
 pub const ROUTES_FILE: &str = "routes.json";
 pub const BLOCKED_FILE: &str = "blocked.json";
 pub const PROFILES_FILE: &str = "profiles.json";
@@ -501,6 +502,33 @@ pub fn save_trust(dir: &Path, store: &MemoryTrustStore) -> Result<(), NodeStoreE
     let file = TrustFile::from_peers(&store.all());
     let bytes = serde_json::to_vec_pretty(&file)?;
     atomic_write(&dir.join(TRUST_FILE), &bytes)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NodeNameFile {
+    name: String,
+}
+
+/// Load persisted self node display name if valid; returns `None` when absent or invalid.
+pub fn load_node_name(dir: &Path) -> Option<String> {
+    let path = dir.join(NODE_NAME_FILE);
+    let bytes = fs::read(&path).ok()?;
+    let parsed: NodeNameFile = serde_json::from_slice(&bytes).ok()?;
+    let trimmed = parsed.name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Persist the self node display name atomically under `<data_dir>/node_name.json`.
+pub fn save_node_name(dir: &Path, name: &str) -> Result<(), NodeStoreError> {
+    ensure_dir(dir)?;
+    let bytes = serde_json::to_vec_pretty(&NodeNameFile {
+        name: name.trim().to_string(),
+    })?;
+    atomic_write(&dir.join(NODE_NAME_FILE), &bytes)?;
     Ok(())
 }
 
@@ -4698,6 +4726,19 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leaked temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_name_persistence_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tetherly-nodename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_dir(&dir).unwrap();
+
+        assert_eq!(load_node_name(&dir), None);
+        save_node_name(&dir, "  家用台式机  ").unwrap();
+        assert_eq!(load_node_name(&dir).as_deref(), Some("家用台式机"));
 
         let _ = fs::remove_dir_all(&dir);
     }

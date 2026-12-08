@@ -53,7 +53,11 @@ pub(super) fn patch_device(node: &Node, id: &str, body: &[u8]) -> Handled {
     let device_id = node.resolve_peer(id).map_err(core_error)?;
     let id = device_id.to_string();
     if let Some(alias) = &patch.alias {
-        node.set_peer_alias(&device_id, alias).map_err(core_error)?;
+        if alias.trim().is_empty() {
+            node.clear_peer_alias(&device_id).map_err(core_error)?;
+        } else {
+            node.set_peer_alias(&device_id, alias).map_err(core_error)?;
+        }
     }
     if let Some(tags) = patch.tags {
         node.update_peer_profile(&id, None, Some(tags), None, None)

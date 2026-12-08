@@ -1,7 +1,7 @@
 // Tray panel (§6.3): the compact /tray route mounted in the 360×480
 // frameless window. The shell opens it with the #tray fragment; these tests
 // mount App with that fragment pre-set and drive the MockTransport seam.
-import { render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App, { shouldWakeHydrate, WAKE_HYDRATE_STALE_MS } from "../App.svelte";
 import { createTrayResizeCoalescer } from "../routes/Tray.svelte";
@@ -666,5 +666,93 @@ describe("tray panel compact route", () => {
       }),
     );
     await waitFor(() => expect(screen.queryByTestId("tray-remote-bar")).toBeNull());
+  });
+
+  it("supports click-to-rename in tray panel, ignores placeholder tdev_* aliases, guards Escape/IME, and clears back to hostname", async () => {
+    const posted: string[] = [];
+    (globalThis as { tetherlyTray?: unknown }).tetherlyTray = {
+      postMessage: (m: string) => posted.push(m),
+    };
+    const devId = "tdev_cqaz7chymgle7krr";
+    let curDev = device(devId, "bc1f9b33EKV81LW", { alias: devId });
+    const t = new MockTransport((method, path, body) => {
+      if (method === "PATCH" && path === `/api/v1/devices/${encodeURIComponent(devId)}`) {
+        const nextAlias = (body as { alias?: string }).alias ?? "";
+        curDev = { ...curDev, alias: nextAlias.trim() ? nextAlias.trim() : null };
+        return curDev;
+      }
+      return {};
+    });
+    location.hash = "#tray";
+    render(App, { transport: t });
+    t.setLinkState("live");
+    t.emit({
+      id: 1,
+      type: "snapshot",
+      data: snapshot([curDev]),
+    });
+
+    // Placeholder alias equal to raw tdev_* ID must not show; real hostname renders instead.
+    const headingBtn = await screen.findByRole("button", { name: "重命名 bc1f9b33EKV81LW" });
+    expect(headingBtn.textContent).toContain("bc1f9b33EKV81LW");
+
+    // Click to enter inline edit -> row hides 远程/切入 so input fits comfortably.
+    await fireEvent.click(headingBtn);
+    const input = (await screen.findByLabelText("重命名 bc1f9b33EKV81LW")) as HTMLInputElement;
+    expect(input.value).toBe("bc1f9b33EKV81LW");
+    expect(screen.queryByTestId("tray-remote")).toBeNull();
+
+    // IME composing Enter must NOT submit early.
+    await fireEvent.compositionStart(input);
+    await fireEvent.input(input, { target: { value: "liantong" } });
+    await fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(t.calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
+    await fireEvent.compositionEnd(input);
+
+    // Escape cancels editing WITHOUT closing the tray popover.
+    await fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+    expect(posted.filter((m) => JSON.parse(m).action === "close")).toHaveLength(0);
+    expect(screen.getByTestId("tray-remote")).toBeTruthy();
+
+    // Reject >64-byte UTF-8 name cleanly while keeping edit open.
+    await fireEvent.click(screen.getByRole("button", { name: "重命名 bc1f9b33EKV81LW" }));
+    const inputErr = (await screen.findByRole("textbox")) as HTMLInputElement;
+    await fireEvent.input(inputErr, { target: { value: "汉".repeat(22) } }); // 66 UTF-8 bytes
+    await fireEvent.keyDown(inputErr, { key: "Enter" });
+    await waitFor(() => expect(screen.getByTestId("tray-error").textContent).toContain("64 字节"));
+    expect(screen.queryByRole("textbox")).toBeTruthy();
+
+    // Commit valid UTF-8 Chinese name via Enter -> PATCH sent & immediately updated.
+    await fireEvent.input(inputErr, { target: { value: "联通云Win" } });
+    await fireEvent.keyDown(inputErr, { key: "Enter" });
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({
+        method: "PATCH",
+        path: `/api/v1/devices/${encodeURIComponent(devId)}`,
+        body: { alias: "联通云Win" },
+      }),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "重命名 联通云Win" })).toBeTruthy());
+    expect(screen.getByTestId("tray-status").textContent).toContain("已重命名为 联通云Win");
+
+    // Clearing alias back to empty restores hostname.
+    await fireEvent.click(screen.getByRole("button", { name: "重命名 联通云Win" }));
+    const inputClear = (await screen.findByRole("textbox")) as HTMLInputElement;
+    await fireEvent.input(inputClear, { target: { value: "" } });
+    await fireEvent.keyDown(inputClear, { key: "Enter" });
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({
+        method: "PATCH",
+        path: `/api/v1/devices/${encodeURIComponent(devId)}`,
+        body: { alias: "" },
+      }),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "重命名 bc1f9b33EKV81LW" })).toBeTruthy());
+    expect(screen.getByTestId("tray-status").textContent).toContain("已恢复默认名称 bc1f9b33EKV81LW");
+
+    // Escape outside editing still closes the tray popover.
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(posted.map((m) => JSON.parse(m))).toContainEqual({ action: "close" });
   });
 });

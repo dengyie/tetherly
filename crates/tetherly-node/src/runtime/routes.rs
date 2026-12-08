@@ -119,6 +119,30 @@ impl Node {
         Ok(updated)
     }
 
+    #[cfg(test)]
+    pub(crate) fn put_trusted_peer_for_test(&self, peer: tetherly_core::TrustedPeer) {
+        let mut store = self.shared.trust.lock().expect("trust");
+        store.put(peer).expect("put trusted peer for test");
+    }
+
+    /// Clear the local friendly alias for a trusted peer device so UI surfaces fall back to its hostname.
+    pub fn clear_peer_alias(&self, device_id: &DeviceId) -> Result<bool, CoreError> {
+        let updated = {
+            let mut store = self.shared.trust.lock().expect("trust");
+            store.update_alias(device_id, "")?
+        };
+
+        if updated {
+            self.persist_trust();
+            self.emit(UiEvent::PeerAliasChanged {
+                device_id: device_id.to_string(),
+                alias: String::new(),
+            });
+        }
+
+        Ok(updated)
+    }
+
     /// Retrieve the metadata profile for a device. Defaults to empty profile if unrecorded.
     pub fn peer_profile(&self, device_id: &DeviceId) -> PeerProfile {
         let id_str = device_id.to_string();

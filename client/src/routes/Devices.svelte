@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import type { Device, PeerProfilePatch } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { deviceDisplayName, effectiveAlias } from "../lib/stores/devices";
   import { withToast } from "../lib/ui/toast";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import SideDrawer from "../lib/ui/SideDrawer.svelte";
@@ -45,7 +46,7 @@
       if (!q) return true;
       return (
         d.name.toLowerCase().includes(q) ||
-        (d.alias ?? "").toLowerCase().includes(q) ||
+        (effectiveAlias(d) ?? "").toLowerCase().includes(q) ||
         d.id.toLowerCase().includes(q) ||
         (d.addr ?? "").toLowerCase().includes(q)
       );
@@ -74,7 +75,7 @@
       aliasDraftId = id;
       lastProbe = null;
       const dev = id ? untrack(() => list.find((d) => d.id === id) ?? null) : null;
-      aliasDraft = dev?.alias ?? "";
+      aliasDraft = dev ? (effectiveAlias(dev) ?? "") : "";
       groupDraft = dev?.group ?? "";
       deviceTypeDraft = dev?.device_type ?? "other";
     }
@@ -318,8 +319,8 @@
         <span class="ic lg"><Icon name={platformIcon(d.platform)} size={16} /></span>
         <div class="main cursor-pointer" role="button" tabindex="0" onclick={() => (detailId = d.id)} onkeydown={(e) => e.key === "Enter" && (detailId = d.id)}>
           <div class="flex items-center gap-2.5">
-            <span class="name">{d.alias || d.name}</span>
-            {#if d.alias && d.alias !== d.name}
+            <span class="name">{deviceDisplayName(d)}</span>
+            {#if effectiveAlias(d) && effectiveAlias(d) !== d.name}
               <span class="dim text-[11px]">({d.name})</span>
             {/if}
             <StatusIndicator status={d.online ? "online" : "offline"} label={d.online ? "在线" : "离线"} pingMs={d.online ? d.rtt_ms : null} />
@@ -367,7 +368,7 @@
   </div>
 {/if}
 
-<SideDrawer open={!!selectedDevice} title={selectedDevice?.alias || selectedDevice?.name || "设备详情"} description={selectedDevice?.id ?? ""} onclose={() => (detailId = null)}>
+<SideDrawer open={!!selectedDevice} title={(selectedDevice && deviceDisplayName(selectedDevice)) || "设备详情"} description={selectedDevice?.id ?? ""} onclose={() => (detailId = null)}>
   {#if selectedDevice}
     <div class="flex flex-col gap-3">
       <div class="list">

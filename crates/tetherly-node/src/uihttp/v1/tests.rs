@@ -117,3 +117,42 @@ fn path_item_helpers_decode_percent_escapes() {
         "empty name is not an item"
     );
 }
+
+#[test]
+fn patch_device_sets_and_clears_alias() {
+    use crate::runtime::clipboard_policy_tests::temp_test_node_manual_clock;
+    use tetherly_core::{DeviceId, TrustedPeer};
+
+    let (node, dir, _) = temp_test_node_manual_clock("v1-patch-alias", 1_000);
+    let peer_id = DeviceId::from_id_pk(&[42u8; 32]);
+    node.put_trusted_peer_for_test(TrustedPeer {
+        device_id: peer_id.clone(),
+        id_pk: [42u8; 32],
+        n_pk: [43u8; 32],
+        alias: peer_id.to_string(),
+        paired_at: 1,
+        revoked: false,
+    });
+
+    // Set UTF-8 Chinese alias -> returned in Device JSON and persisted.
+    let res_set = devices_mesh::patch_device(
+        &node,
+        peer_id.as_str(),
+        br#"{"alias":"  \u8054\u901a\u4e91Win  "}"#,
+    )
+    .expect("patch set alias ok");
+    assert_eq!(res_set.code, 200);
+    let dev_set: tetherly_api::Device = serde_json::from_slice(&res_set.body).unwrap();
+    assert_eq!(dev_set.alias.as_deref(), Some("联通云Win"));
+    assert_eq!(node.peer_alias(&peer_id).as_deref(), Some("联通云Win"));
+
+    // Clear alias back to empty -> returns 200 with alias=None.
+    let res_clr = devices_mesh::patch_device(&node, peer_id.as_str(), br#"{"alias":""}"#)
+        .expect("patch clear alias ok");
+    assert_eq!(res_clr.code, 200);
+    let dev_clr: tetherly_api::Device = serde_json::from_slice(&res_clr.body).unwrap();
+    assert_eq!(dev_clr.alias, None);
+    assert_eq!(node.peer_alias(&peer_id), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

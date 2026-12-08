@@ -3,6 +3,7 @@
 // edges and peer-advertised neighbor edges (`PeerTopologyDto.neighbors`) so 3+ node
 // chains (`mac-local <-> home-win <-> laptop-win`) render in accurate proportional 2D space.
 import type { Device, DisplayRect, PeerTopologyDto, Topology, TopologyEdgeNeighbor } from "../api/gen/api";
+import { deviceDisplayName } from "../stores/devices";
 
 export type EdgeName = "left" | "right" | "top" | "bottom";
 
@@ -187,9 +188,15 @@ export function computeSpatialLayout(params: {
       const dev = devById.get(targetId);
       const disp = rectDims(pt?.display ?? { width: 1920, height: 1080, scale_factor: 1 }, scaleMode);
       const pos = neighborOffsetPos(cur, edge, disp, neighbor.offset ?? 0, gapPx);
+      const fallbackAlias = pt?.peer_alias?.trim();
+      const label = dev
+        ? deviceDisplayName(dev)
+        : fallbackAlias && fallbackAlias !== targetId
+          ? fallbackAlias
+          : targetId.slice(0, 10);
       const node: SpatialNode = {
         id: targetId,
-        label: pt?.peer_alias ?? dev?.alias ?? dev?.name ?? targetId.slice(0, 10),
+        label,
         platform: dev?.platform ?? "unknown",
         isLocal: false,
         online: dev?.online ?? Boolean(pt),
@@ -225,9 +232,15 @@ export function computeSpatialLayout(params: {
     const pt = peerTopById.get(id);
     const dev = devById.get(id);
     const disp = rectDims(pt?.display ?? { width: 1440, height: 900, scale_factor: 1 }, scaleMode);
+    const fallbackAlias = pt?.peer_alias?.trim();
+    const label = dev
+      ? deviceDisplayName(dev)
+      : fallbackAlias && fallbackAlias !== id
+        ? fallbackAlias
+        : id.slice(0, 10);
     const node: SpatialNode = {
       id,
-      label: pt?.peer_alias ?? dev?.alias ?? dev?.name ?? id.slice(0, 10),
+      label,
       platform: dev?.platform ?? "unknown",
       isLocal: false,
       online: dev?.online ?? false,
@@ -261,5 +274,209 @@ export function computeSpatialLayout(params: {
       width: Math.max(1, maxX - minX),
       height: Math.max(1, maxY - minY),
     },
+  };
+}
+
+export type StageRect = { left: number; top: number; width: number; height: number };
+
+export type SnapCandidate = {
+  targetPeerId: string;
+  localEdge: EdgeName;
+  peerEdge: EdgeName;
+  offset: number;
+  anchorId: string;
+  visualSideOnAnchor: EdgeName;
+  previewRect: StageRect;
+};
+
+function snapRectToAnchorSide(
+  anchor: StageRect,
+  w: number,
+  h: number,
+  sideOnAnchor: EdgeName,
+  gapStagePx: number,
+  tangentialStageDelta: number,
+): StageRect {
+  switch (sideOnAnchor) {
+    case "right":
+      return {
+        left: Math.round(anchor.left + anchor.width + gapStagePx),
+        top: Math.round(anchor.top + (anchor.height - h) / 2 + tangentialStageDelta),
+        width: w,
+        height: h,
+      };
+    case "left":
+      return {
+        left: Math.round(anchor.left - w - gapStagePx),
+        top: Math.round(anchor.top + (anchor.height - h) / 2 + tangentialStageDelta),
+        width: w,
+        height: h,
+      };
+    case "bottom":
+      return {
+        left: Math.round(anchor.left + (anchor.width - w) / 2 + tangentialStageDelta),
+        top: Math.round(anchor.top + anchor.height + gapStagePx),
+        width: w,
+        height: h,
+      };
+    case "top":
+      return {
+        left: Math.round(anchor.left + (anchor.width - w) / 2 + tangentialStageDelta),
+        top: Math.round(anchor.top - h - gapStagePx),
+        width: w,
+        height: h,
+      };
+  }
+}
+
+function finalizeOffset(
+  rawPx: number,
+  axisEdge: EdgeName,
+  rA: StageRect,
+  rB: StageRect,
+  logicalScale: number,
+  centerSnapPx: number,
+): number {
+  const maxSpan =
+    axisEdge === "left" || axisEdge === "right" ? rA.height + rB.height : rA.width + rB.width;
+  const maxOff = Math.min(4096, Math.max(1, Math.round((maxSpan / logicalScale) * 0.85)));
+  const clamped = Math.max(-maxOff, Math.min(maxOff, Math.round(rawPx)));
+  return Math.abs(clamped) <= centerSnapPx ? 0 : clamped;
+}
+
+/**
+ * Resolve magnetic edge snapping & logical pixel offset while dragging either a peer
+ * node around the local display or the local display relative to peer screens.
+ */
+export function computeCanvasSnap(params: {
+  dragged: SpatialNode;
+  dx: number;
+  dy: number;
+  nodes: SpatialNode[];
+  rectMap: Map<string, StageRect>;
+  stageScale: number;
+  scaleMode: ScaleMode;
+  gapStagePx?: number;
+  centerSnapPx?: number;
+}): SnapCandidate | null {
+  const { dragged, dx, dy, nodes, rectMap, stageScale, scaleMode } = params;
+  const localNode = nodes.find((x) => x.isLocal);
+  if (!localNode) return null;
+  const rDragged = rectMap.get(dragged.id);
+  if (!rDragged) return null;
+
+  const logicalScale = Math.max(
+    0.01,
+    stageScale * (scaleMode === "physical" ? localNode.scaleFactor || 1 : 1),
+  );
+  const gap = params.gapStagePx ?? Math.max(8, Math.round(64 * stageScale));
+  const centerSnap = params.centerSnapPx ?? 24;
+
+  if (!dragged.isLocal) {
+    const rAnchor = rectMap.get(localNode.id);
+    if (!rAnchor) return null;
+    const pcx = rDragged.left + rDragged.width / 2 + dx;
+    const pcy = rDragged.top + rDragged.height / 2 + dy;
+    const lcx = rAnchor.left + rAnchor.width / 2;
+    const lcy = rAnchor.top + rAnchor.height / 2;
+    const halfW = Math.max(1, (rAnchor.width + rDragged.width) / 2);
+    const halfH = Math.max(1, (rAnchor.height + rDragged.height) / 2);
+    const nx = (pcx - lcx) / halfW;
+    const ny = (pcy - lcy) / halfH;
+    const localEdge: EdgeName =
+      Math.abs(nx) >= Math.abs(ny) ? (nx >= 0 ? "right" : "left") : ny >= 0 ? "bottom" : "top";
+    const peerEdge = oppositeEdge(localEdge);
+    const rawOffset =
+      localEdge === "left" || localEdge === "right"
+        ? (pcy - lcy) / logicalScale
+        : (pcx - lcx) / logicalScale;
+    const offset = finalizeOffset(rawOffset, localEdge, rAnchor, rDragged, logicalScale, centerSnap);
+    return {
+      targetPeerId: dragged.id,
+      localEdge,
+      peerEdge,
+      offset,
+      anchorId: localNode.id,
+      visualSideOnAnchor: localEdge,
+      previewRect: snapRectToAnchorSide(
+        rAnchor,
+        rDragged.width,
+        rDragged.height,
+        localEdge,
+        gap,
+        offset * logicalScale,
+      ),
+    };
+  }
+
+  const placedPeers = nodes.filter((x) => !x.isLocal && !x.unplaced);
+  const candidates = placedPeers.length > 0 ? placedPeers : nodes.filter((x) => !x.isLocal);
+  if (candidates.length === 0) return null;
+
+  const lcx = rDragged.left + rDragged.width / 2 + dx;
+  const lcy = rDragged.top + rDragged.height / 2 + dy;
+
+  let best: {
+    anchor: SpatialNode;
+    rAnchor: StageRect;
+    halfW: number;
+    halfH: number;
+    acx: number;
+    acy: number;
+    score: number;
+  } | null = null;
+
+  for (const anchor of candidates) {
+    const rAnchor = rectMap.get(anchor.id);
+    if (!rAnchor) continue;
+    const acx = rAnchor.left + rAnchor.width / 2;
+    const acy = rAnchor.top + rAnchor.height / 2;
+    const halfW = Math.max(1, (rAnchor.width + rDragged.width) / 2);
+    const halfH = Math.max(1, (rAnchor.height + rDragged.height) / 2);
+    const gapX = Math.max(0, Math.abs(lcx - acx) - halfW);
+    const gapY = Math.max(0, Math.abs(lcy - acy) - halfH);
+    const gapDist = Math.hypot(gapX, gapY);
+    const normCenterDist = Math.hypot((lcx - acx) / halfW, (lcy - acy) / halfH);
+    const score = gapDist + 0.01 * normCenterDist;
+    if (!best || score < best.score) {
+      best = { anchor, rAnchor, halfW, halfH, acx, acy, score };
+    }
+  }
+  if (!best) return null;
+
+  const nx = (lcx - best.acx) / best.halfW;
+  const ny = (lcy - best.acy) / best.halfH;
+  const visualSideOnAnchor: EdgeName =
+    Math.abs(nx) >= Math.abs(ny) ? (nx >= 0 ? "right" : "left") : ny >= 0 ? "bottom" : "top";
+  const peerEdge = visualSideOnAnchor;
+  const localEdge = oppositeEdge(visualSideOnAnchor);
+  const rawOffset =
+    localEdge === "left" || localEdge === "right"
+      ? (best.acy - lcy) / logicalScale
+      : (best.acx - lcx) / logicalScale;
+  const offset = finalizeOffset(
+    rawOffset,
+    localEdge,
+    best.rAnchor,
+    rDragged,
+    logicalScale,
+    centerSnap,
+  );
+
+  return {
+    targetPeerId: best.anchor.id,
+    localEdge,
+    peerEdge,
+    offset,
+    anchorId: best.anchor.id,
+    visualSideOnAnchor,
+    previewRect: snapRectToAnchorSide(
+      best.rAnchor,
+      rDragged.width,
+      rDragged.height,
+      visualSideOnAnchor,
+      gap,
+      -offset * logicalScale,
+    ),
   };
 }

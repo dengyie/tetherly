@@ -1,6 +1,7 @@
 // Input store: who holds the cursor (seat + optional peer).
 import type { Input, Snapshot } from "../api/gen/api";
 import type { ServerEvent } from "../transport/transport";
+import { deviceDisplayName } from "./devices";
 
 export type InputState = {
   input: Input | null;
@@ -33,12 +34,12 @@ export function isDriven(i: Input | null): boolean {
 /** Display name for the active peer: live device alias or name, else the raw id. */
 export function peerName(
   i: Input | null,
-  byId: Map<string, { name: string; alias?: string | null }>,
+  byId: Map<string, { id?: string; name: string; alias?: string | null }>,
 ): string | null {
   const id = i?.peer;
   if (!id) return null;
   const dev = byId.get(id);
-  return dev ? dev.alias?.trim() || dev.name : id;
+  return dev ? deviceDisplayName({ id: dev.id ?? id, name: dev.name, alias: dev.alias }) : id;
 }
 
 export function applyEvent(state: InputState, ev: ServerEvent): InputState {

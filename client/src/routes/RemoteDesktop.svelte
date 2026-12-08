@@ -19,6 +19,7 @@
     ScreenStatus,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { deviceDisplayName } from "../lib/stores/devices";
   import { RemoteInputQueue } from "../lib/remote/inputQueue";
   import {
     computeContainRect,
@@ -221,7 +222,7 @@
   const activeDeviceName = $derived.by(() => {
     const pid = status?.peer_id || lastErrorPeer || selectedPeer;
     const match = devices.find((d) => d.id === pid);
-    return match ? match.alias || match.name : pid || "远端主机";
+    return match ? deviceDisplayName(match) : pid || "远端主机";
   });
 
   // Notify parent whenever active session state changes.
@@ -1594,7 +1595,7 @@
               <option value="">暂无在线可信设备</option>
             {:else}
               {#each onlineTrusted as d (d.id)}
-                <option value={d.id}>{d.alias || d.name} ({d.platform ?? "?"})</option>
+                <option value={d.id}>{deviceDisplayName(d)} ({d.platform ?? "?"})</option>
               {/each}
             {/if}
           </select>

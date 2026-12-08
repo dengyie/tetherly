@@ -9,6 +9,18 @@ export type DevicesState = {
   loaded: boolean;
 };
 
+/** Effective user-set alias, ignoring empty strings and raw `tdev_...` ID placeholders. */
+export function effectiveAlias(d: { id: string; alias?: string | null }): string | null {
+  const a = d.alias?.trim();
+  if (!a || a === d.id) return null;
+  return a;
+}
+
+/** Friendly display name for a device: effective alias, else hostname/name, else raw device ID. */
+export function deviceDisplayName(d: { id: string; name: string; alias?: string | null }): string {
+  return effectiveAlias(d) || d.name.trim() || d.id;
+}
+
 export function initialDevices(): DevicesState {
   return { byId: new Map(), loaded: false };
 }

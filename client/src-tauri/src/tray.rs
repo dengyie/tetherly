@@ -105,8 +105,8 @@ impl TrayFold {
                     for d in v.devices {
                         self.device_online
                             .insert(d.id.clone(), d.online && d.trusted && !d.blocked);
-                        self.device_names
-                            .insert(d.id, preferred_device_name(&d.name, d.alias.as_deref()));
+                        let label = preferred_device_name(&d.id, &d.name, d.alias.as_deref());
+                        self.device_names.insert(d.id, label);
                     }
                     return true;
                 }
@@ -129,14 +129,14 @@ impl TrayFold {
                 if let Ok(d) = <tetherly_api::Device as Deserialize>::deserialize(src) {
                     self.device_online
                         .insert(d.id.clone(), d.online && d.trusted && !d.blocked);
-                    self.device_names
-                        .insert(d.id, preferred_device_name(&d.name, d.alias.as_deref()));
+                    let label = preferred_device_name(&d.id, &d.name, d.alias.as_deref());
+                    self.device_names.insert(d.id, label);
                     return true;
                 } else if let Ok(d) = <DeviceSlice as Deserialize>::deserialize(src) {
                     self.device_online
                         .insert(d.id.clone(), d.online && d.trusted && !d.blocked);
-                    self.device_names
-                        .insert(d.id, preferred_device_name(&d.name, d.alias.as_deref()));
+                    let label = preferred_device_name(&d.id, &d.name, d.alias.as_deref());
+                    self.device_names.insert(d.id, label);
                     return true;
                 }
                 false
@@ -238,10 +238,10 @@ struct SnapshotSlice {
     general: Option<GeneralSlice>,
 }
 
-fn preferred_device_name(name: &str, alias: Option<&str>) -> String {
+fn preferred_device_name(id: &str, name: &str, alias: Option<&str>) -> String {
     alias
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != id)
         .unwrap_or(name)
         .to_string()
 }
@@ -928,5 +928,17 @@ mod tests {
             &json!({"id": "d2", "name": "BlockedPeer", "online": true, "trusted": true, "blocked": true}),
         );
         assert_eq!(f.online_peers(), 1);
+    }
+
+    #[test]
+    fn preferred_device_name_ignores_placeholder_device_id_alias() {
+        assert_eq!(
+            preferred_device_name("tdev_abc", "DESKTOP-QAU15K5", Some("tdev_abc")),
+            "DESKTOP-QAU15K5"
+        );
+        assert_eq!(
+            preferred_device_name("tdev_abc", "DESKTOP-QAU15K5", Some("联通云Win")),
+            "联通云Win"
+        );
     }
 }

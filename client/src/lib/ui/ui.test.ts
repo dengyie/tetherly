@@ -18,6 +18,7 @@ import ZoomControlBar from "./ZoomControlBar.svelte";
 import SegmentedControl from "./SegmentedControl.svelte";
 import ShortcutsOverlay from "./ShortcutsOverlay.svelte";
 import CodeBlock from "./CodeBlock.svelte";
+import EditableHeading from "./EditableHeading.svelte";
 import { clearToasts, pushToast, toasts, withToast } from "./toast";
 import { applyTheme, resolveTheme } from "./theme";
 import { get } from "svelte/store";
@@ -230,5 +231,49 @@ describe("ConfirmDialog, SideDrawer, Tabs, AlertBanner & LiveTailLogConsole", ()
 
     render(FileDropzone, { maxSizeMb: 16 });
     expect(screen.getByTestId("file-dropzone")).toBeTruthy();
+  });
+
+  it("EditableHeading: click enters edit, IME composition guards Enter/Escape, async errors keep editor open", async () => {
+    const onCommit = vi.fn(async (next: string) => {
+      if (next === "BAD") throw new Error("server rejected");
+    });
+    const onCancel = vi.fn();
+
+    render(EditableHeading, {
+      value: "DESKTOP-1",
+      showControls: true,
+      allowEmpty: true,
+      onCommit,
+      onCancel,
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: /DESKTOP-1/ }));
+    const input = (await screen.findByDisplayValue("DESKTOP-1")) as HTMLInputElement;
+
+    // IME composition should prevent Enter/Escape from prematurely firing.
+    await fireEvent.compositionStart(input);
+    await fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(onCommit).not.toHaveBeenCalled();
+    await fireEvent.compositionEnd(input);
+
+    // Error on async commit keeps editor mounted for retry.
+    await fireEvent.input(input, { target: { value: "BAD" } });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onCommit).toHaveBeenCalledWith("BAD"));
+    expect(screen.queryByDisplayValue("BAD")).toBeTruthy();
+
+    // Valid commit updates & exits edit mode.
+    await fireEvent.input(input, { target: { value: "联通云Win" } });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onCommit).toHaveBeenCalledWith("联通云Win"));
+    await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+
+    // Cancel via Escape restores without calling onCommit.
+    await fireEvent.click(screen.getByRole("button"));
+    const input2 = (await screen.findByRole("textbox")) as HTMLInputElement;
+    await fireEvent.input(input2, { target: { value: "Draft" } });
+    await fireEvent.keyDown(input2, { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("textbox")).toBeNull();
   });
 });

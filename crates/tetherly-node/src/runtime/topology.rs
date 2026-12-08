@@ -166,10 +166,16 @@ impl Node {
         let live = self.live_peers();
         let mut peers = Vec::new();
         for (peer_id_str, frame) in map.iter() {
-            let alias = live
-                .iter()
-                .find(|p| p.device_id.to_string() == *peer_id_str)
-                .map(|p| p.name.clone());
+            let user_alias = DeviceId::parse(peer_id_str)
+                .ok()
+                .and_then(|did| self.peer_alias(&did))
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty() && a != peer_id_str);
+            let alias = user_alias.or_else(|| {
+                live.iter()
+                    .find(|p| p.device_id.to_string() == *peer_id_str)
+                    .map(|p| p.name.clone())
+            });
             peers.push(PeerTopologyItem {
                 peer_id: peer_id_str.clone(),
                 peer_alias: alias,
@@ -277,6 +283,11 @@ impl Node {
 
         let neighbors_count = {
             let mut layout = self.shared.topology_layout.lock().expect("topology_layout");
+            // Keep 1-to-1 peer-edge uniqueness so dragging a screen across edges never leaves
+            // stale duplicate edges for the same peer in `layout.neighbors`.
+            layout
+                .neighbors
+                .retain(|k, v| *k == edge || v.peer_id != peer_str);
             layout.neighbors.insert(edge, neighbor);
             save_topology_layout(&self.shared.cfg.data_dir, &layout).map_err(|e| {
                 CoreError::File(format!("failed to save topology_layout.json: {e}"))
@@ -587,43 +598,73 @@ impl Node {
 
         let my_id = self.shared.identity.device_id().to_string();
         let reciprocal = if policy.auto_link_paired_peers && self.is_trusted(peer) {
-            frame
-                .neighbors
-                .iter()
-                .find(|(_, n)| n.peer_id == my_id)
-                .map(|(peer_edge, n)| {
-                    (
-                        n.peer_edge,
-                        EdgeNeighbor {
-                            peer_id: peer_str.clone(),
-                            peer_edge: *peer_edge,
-                            offset: (-n.offset).clamp(-4096, 4096),
-                        },
-                    )
-                })
+            [
+                DisplayEdge::Top,
+                DisplayEdge::Bottom,
+                DisplayEdge::Left,
+                DisplayEdge::Right,
+            ]
+            .into_iter()
+            .find_map(|peer_edge| {
+                frame
+                    .neighbors
+                    .get(&peer_edge)
+                    .filter(|n| n.peer_id == my_id)
+                    .map(|n| {
+                        (
+                            n.peer_edge,
+                            EdgeNeighbor {
+                                peer_id: peer_str.clone(),
+                                peer_edge,
+                                offset: (-n.offset).clamp(-4096, 4096),
+                            },
+                        )
+                    })
+            })
         } else {
             None
         };
 
-        {
+        let peer_previously_linked_me = {
             let mut cache = self.shared.peer_topologies.lock().expect("peer_topologies");
+            let prev = cache
+                .get(&peer_str)
+                .is_some_and(|old| old.neighbors.values().any(|n| n.peer_id == my_id));
             cache.insert(peer_str.clone(), frame);
-        }
+            prev
+        };
 
         if let Some((my_edge, neighbor)) = reciprocal {
-            let auto_linked = {
+            let (changed, neighbors_count, should_reply) = {
                 let mut layout = self.shared.topology_layout.lock().expect("topology_layout");
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    layout.neighbors.entry(my_edge)
-                {
-                    slot.insert(neighbor.clone());
+                let prev_len = layout.neighbors.len();
+                layout
+                    .neighbors
+                    .retain(|k, v| *k == my_edge || v.peer_id != peer_str);
+                let removed_stale = layout.neighbors.len() != prev_len;
+                let edge_updated = match layout.neighbors.get(&my_edge) {
+                    None => {
+                        layout.neighbors.insert(my_edge, neighbor.clone());
+                        true
+                    }
+                    Some(existing) if existing.peer_id == peer_str => {
+                        if existing != &neighbor {
+                            layout.neighbors.insert(my_edge, neighbor.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Some(_) => false,
+                };
+                if removed_stale || edge_updated {
                     let _ = save_topology_layout(&self.shared.cfg.data_dir, &layout);
-                    Some(layout.neighbors.len())
+                    (true, layout.neighbors.len(), edge_updated)
                 } else {
-                    None
+                    (false, layout.neighbors.len(), false)
                 }
             };
-            if let Some(neighbors_count) = auto_linked {
+            if changed {
                 self.emit(UiEvent::topology_changed(
                     policy.enabled,
                     neighbors_count,
@@ -640,17 +681,52 @@ impl Node {
                     ),
                     true,
                 );
-                // Reply once with our own display & updated neighbor table so
-                // the peer learns our resolution/scale immediately too.
-                let node = self.clone_handle();
-                let target = peer.clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        if let Some(reply) = node.initial_topology_frame_for_peer(&target) {
-                            let _ = node.send_to(&target, reply).await;
-                        }
-                    });
+                if should_reply {
+                    // Reply once with our own display & updated neighbor table so
+                    // the peer learns our resolution/scale immediately too.
+                    let node = self.clone_handle();
+                    let target = peer.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            if let Some(reply) = node.initial_topology_frame_for_peer(&target) {
+                                let _ = node.send_to(&target, reply).await;
+                            }
+                        });
+                    }
                 }
+            }
+        } else if peer_previously_linked_me
+            && policy.auto_link_paired_peers
+            && self.is_trusted(peer)
+        {
+            let removed_count = {
+                let mut layout = self.shared.topology_layout.lock().expect("topology_layout");
+                let prev_len = layout.neighbors.len();
+                layout.neighbors.retain(|_, v| v.peer_id != peer_str);
+                if layout.neighbors.len() != prev_len {
+                    let _ = save_topology_layout(&self.shared.cfg.data_dir, &layout);
+                    Some(layout.neighbors.len())
+                } else {
+                    None
+                }
+            };
+            if let Some(neighbors_count) = removed_count {
+                self.emit(UiEvent::topology_changed(
+                    policy.enabled,
+                    neighbors_count,
+                    now_ms,
+                ));
+                self.record_audit(
+                    AuditCategory::Config,
+                    AuditSeverity::Info,
+                    "topology_neighbor_auto_unlinked",
+                    Some(peer_str.clone()),
+                    format!(
+                        "Removed stale reciprocal edge(s) for peer {} ({}) after peer unlinked",
+                        alias, peer_str
+                    ),
+                    true,
+                );
             }
         }
 
@@ -825,5 +901,166 @@ mod auto_display_tests {
         desktop.shutdown();
         let _ = std::fs::remove_dir_all(dir_laptop);
         let _ = std::fs::remove_dir_all(dir_desktop);
+    }
+
+    #[tokio::test]
+    async fn topology_link_neighbor_deduplicates_previous_edge_for_same_peer() {
+        use tetherly_core::{DisplayEdge, TrustStore};
+        let (mac, dir_mac) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("topo-dedup-mac");
+        let (win, dir_win) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("topo-dedup-win");
+
+        let win_id = win.identity().device_id();
+        mac.shared
+            .trust
+            .lock()
+            .unwrap()
+            .put(tetherly_core::TrustedPeer {
+                device_id: win_id.clone(),
+                alias: "home-win".into(),
+                id_pk: *win.identity().id_pk(),
+                n_pk: *win.identity().n_pk(),
+                paired_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+
+        mac.topology_link_neighbor(
+            DisplayEdge::Right,
+            win_id.as_str(),
+            Some(DisplayEdge::Left),
+            Some(-201),
+        )
+        .await
+        .unwrap();
+        mac.topology_link_neighbor(
+            DisplayEdge::Top,
+            win_id.as_str(),
+            Some(DisplayEdge::Bottom),
+            Some(54),
+        )
+        .await
+        .unwrap();
+
+        let report = mac.topology_layout();
+        assert_eq!(report.neighbors.len(), 1);
+        assert!(!report.neighbors.contains_key(&DisplayEdge::Right));
+        let top = report
+            .neighbors
+            .get(&DisplayEdge::Top)
+            .expect("Top edge present");
+        assert_eq!(top.peer_id, win_id.to_string());
+        assert_eq!(top.peer_edge, DisplayEdge::Bottom);
+        assert_eq!(top.offset, 54);
+
+        mac.shutdown();
+        win.shutdown();
+        let _ = std::fs::remove_dir_all(dir_mac);
+        let _ = std::fs::remove_dir_all(dir_win);
+    }
+
+    #[tokio::test]
+    async fn receive_topology_state_moves_updates_and_unlinks_reciprocal_edge_without_duplicates() {
+        use tetherly_core::{
+            DisplayEdge, EdgeCrossingConfig, EdgeNeighbor, TopologyStateFrame, TrustStore,
+        };
+        let (win, dir_win) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("topo-sync-win");
+        let (mac, dir_mac) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("topo-sync-mac");
+
+        let mac_id = mac.identity().device_id();
+        let win_id = win.identity().device_id();
+        win.shared
+            .trust
+            .lock()
+            .unwrap()
+            .put(tetherly_core::TrustedPeer {
+                device_id: mac_id.clone(),
+                alias: "mac-local".into(),
+                id_pk: *mac.identity().id_pk(),
+                n_pk: *mac.identity().n_pk(),
+                paired_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+
+        // 1) Mac places Win on Mac's Right (`peer_edge = Left, offset = 120`) -> Win gets Left (-120).
+        let mut n1 = std::collections::HashMap::new();
+        n1.insert(
+            DisplayEdge::Right,
+            EdgeNeighbor {
+                peer_id: win_id.to_string(),
+                peer_edge: DisplayEdge::Left,
+                offset: 120,
+            },
+        );
+        win.receive_topology_state(
+            mac_id,
+            TopologyStateFrame {
+                device_id: mac_id.to_string(),
+                display: DisplayRect::new(1470, 956, 1.0),
+                neighbors: n1,
+                config: EdgeCrossingConfig::default(),
+                timestamp_ms: 100,
+            },
+        );
+        assert_eq!(win.topology_layout().neighbors.len(), 1);
+        assert_eq!(
+            win.topology_layout()
+                .neighbors
+                .get(&DisplayEdge::Left)
+                .map(|n| (n.peer_edge, n.offset)),
+            Some((DisplayEdge::Right, -120))
+        );
+
+        // 2) Mac moves Win to Mac's Top (`peer_edge = Bottom, offset = 64`) -> Win drops stale Left and sets Bottom (-64).
+        let mut n2 = std::collections::HashMap::new();
+        n2.insert(
+            DisplayEdge::Top,
+            EdgeNeighbor {
+                peer_id: win_id.to_string(),
+                peer_edge: DisplayEdge::Bottom,
+                offset: 64,
+            },
+        );
+        win.receive_topology_state(
+            mac_id,
+            TopologyStateFrame {
+                device_id: mac_id.to_string(),
+                display: DisplayRect::new(1470, 956, 1.0),
+                neighbors: n2,
+                config: EdgeCrossingConfig::default(),
+                timestamp_ms: 200,
+            },
+        );
+        let rep2 = win.topology_layout();
+        assert_eq!(rep2.neighbors.len(), 1);
+        assert!(!rep2.neighbors.contains_key(&DisplayEdge::Left));
+        assert_eq!(
+            rep2.neighbors
+                .get(&DisplayEdge::Bottom)
+                .map(|n| (n.peer_edge, n.offset)),
+            Some((DisplayEdge::Top, -64))
+        );
+
+        // 3) Mac unlinks Win (empty neighbors) -> Win removes stale Bottom edge cleanly.
+        win.receive_topology_state(
+            mac_id,
+            TopologyStateFrame {
+                device_id: mac_id.to_string(),
+                display: DisplayRect::new(1470, 956, 1.0),
+                neighbors: std::collections::HashMap::new(),
+                config: EdgeCrossingConfig::default(),
+                timestamp_ms: 300,
+            },
+        );
+        assert!(win.topology_layout().neighbors.is_empty());
+
+        win.shutdown();
+        mac.shutdown();
+        let _ = std::fs::remove_dir_all(dir_win);
+        let _ = std::fs::remove_dir_all(dir_mac);
     }
 }
