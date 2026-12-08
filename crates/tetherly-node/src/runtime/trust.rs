@@ -951,6 +951,7 @@ impl Node {
                 });
             }
             let _ = crate::store::save_blocked(&self.shared.cfg.data_dir, &blocked);
+            self.shared.blocked_version.fetch_add(1, Ordering::Release);
             is_already
         };
 
@@ -1083,6 +1084,7 @@ impl Node {
             let removed = blocked.peers.len() < initial_len;
             if removed {
                 let _ = crate::store::save_blocked(&self.shared.cfg.data_dir, &blocked);
+                self.shared.blocked_version.fetch_add(1, Ordering::Release);
             }
             removed
         };

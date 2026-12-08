@@ -11,6 +11,8 @@ use super::*;
 /// primary-monitor behavior).
 static TARGET_MONITOR_RECT: std::sync::Mutex<Option<(i32, i32, u32, u32)>> =
     std::sync::Mutex::new(None);
+static HAS_TARGET_MONITOR_RECT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Map normalized `0..=10000` coordinates within `mon = (ox, oy, mw, mh)` to
 /// virtual desktop pixel coordinates `(px, py)`.
@@ -53,8 +55,19 @@ pub(crate) fn map_monitor_norm_to_virtual_desktop(
 /// Convert `TIN1` screen units (0..=1000, tenths of a percent) to the absolute
 /// coordinates `SendInput` expects (0..=65535 across the primary monitor).
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(super) fn units_to_abs(v: i32) -> i32 {
     v.clamp(0, tetherly_core::SCREEN_UNITS) * 65_535 / tetherly_core::SCREEN_UNITS
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn pixel_to_abs(px: i32, extent: i32) -> i32 {
+    if extent <= 1 {
+        return 0;
+    }
+    let max_px = (extent - 1) as i64;
+    let clamped = (px as i64).clamp(0, max_px);
+    ((clamped * 65_535 + max_px / 2) / max_px) as i32
 }
 
 /// Real injection for the controlled side. `move_abs` receives TIN1 screen
@@ -75,7 +88,11 @@ impl tetherly_core::InputSink for SystemInputSink {
             GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
             SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         };
-        let target_rect = *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect");
+        let target_rect = if HAS_TARGET_MONITOR_RECT.load(std::sync::atomic::Ordering::Acquire) {
+            *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect")
+        } else {
+            None
+        };
         if let Some(mon) = target_rect {
             let (px, py) = monitor_norm_to_pixel(x, y, mon);
             let (vx, vy, vw, vh) = unsafe {
@@ -110,13 +127,10 @@ impl tetherly_core::InputSink for SystemInputSink {
                 + tetherly_core::SCREEN_UNITS as i64 / 2)
                 / (tetherly_core::SCREEN_UNITS as i64);
             let (px, py) = (px as i32, py as i32);
-            unsafe {
-                let _ = SetCursorPos(px, py);
-            }
             inject_mouse(
                 MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                units_to_abs(x),
-                units_to_abs(y),
+                pixel_to_abs(px, w),
+                pixel_to_abs(py, h),
                 0,
             );
         }
@@ -272,7 +286,9 @@ impl tetherly_core::InputSink for SystemInputSink {
     }
 
     fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
+        let has_rect = rect.is_some();
         *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect") = rect;
+        HAS_TARGET_MONITOR_RECT.store(has_rect, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -287,7 +303,11 @@ impl tetherly_core::InputSink for SystemInputSink {
             CGEvent, CGEventField, CGEventTapLocation, CGEventType, CGMouseButton,
         };
 
-        let target_rect = *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect");
+        let target_rect = if HAS_TARGET_MONITOR_RECT.load(std::sync::atomic::Ordering::Acquire) {
+            *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect")
+        } else {
+            None
+        };
         let (px, py) = if let Some(mon) = target_rect {
             let (ix, iy) = monitor_norm_to_pixel(x, y, mon);
             (ix as f64, iy as f64)
@@ -528,7 +548,9 @@ impl tetherly_core::InputSink for SystemInputSink {
     }
 
     fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
+        let has_rect = rect.is_some();
         *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect") = rect;
+        HAS_TARGET_MONITOR_RECT.store(has_rect, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -743,7 +765,9 @@ impl tetherly_core::InputSink for SystemInputSink {
     fn key(&mut self, _code: u16, _down: bool, _mods: u8) {}
     fn unicode(&mut self, _codepoint: u32) {}
     fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
+        let has_rect = rect.is_some();
         *TARGET_MONITOR_RECT.lock().expect("target_monitor_rect") = rect;
+        HAS_TARGET_MONITOR_RECT.store(has_rect, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -857,5 +881,16 @@ mod tests {
                 (0xDE00, false),
             ]))
         );
+    }
+
+    #[test]
+    fn pixel_to_abs_maps_bounds_and_midpoint() {
+        assert_eq!(pixel_to_abs(0, 1920), 0);
+        assert_eq!(pixel_to_abs(-10, 1920), 0);
+        assert_eq!(pixel_to_abs(1919, 1920), 65_535);
+        assert_eq!(pixel_to_abs(5000, 1920), 65_535);
+        assert_eq!(pixel_to_abs(0, 1), 0);
+        let mid = pixel_to_abs(960, 1920);
+        assert!((mid - 32_785).abs() <= 2, "mid={mid}");
     }
 }

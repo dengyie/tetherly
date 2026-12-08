@@ -2492,6 +2492,12 @@ pub async fn input_status(node: &Node) -> InputStatus {
         rx_wheel: rep.rx_wheel,
         rx_keys: rep.rx_keys,
         tx_buttons: rep.tx_buttons,
+        rx_moves_coalesced: rep.rx_moves_coalesced,
+        rx_burst_max: rep.rx_burst_max,
+        rx_apply_last_us: rep.rx_apply_last_us,
+        rx_apply_max_us: rep.rx_apply_max_us,
+        tx_moves_coalesced: rep.tx_moves_coalesced,
+        capture_coalesced: rep.capture_coalesced,
     }
 }
 

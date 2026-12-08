@@ -232,6 +232,18 @@ pub struct InputStatusReport {
     /// Button frames this node pushed as Controller.
     #[serde(default)]
     pub tx_buttons: u64,
+    #[serde(default)]
+    pub rx_moves_coalesced: u64,
+    #[serde(default)]
+    pub rx_burst_max: u64,
+    #[serde(default)]
+    pub rx_apply_last_us: u64,
+    #[serde(default)]
+    pub rx_apply_max_us: u64,
+    #[serde(default)]
+    pub tx_moves_coalesced: u64,
+    #[serde(default)]
+    pub capture_coalesced: u64,
 }
 
 /// Capacity of the input-engine decision ring behind `GET /api/input/trace`.
@@ -650,6 +662,12 @@ impl Node {
             rx_wheel: self.shared.input_rx_wheel.load(Ordering::SeqCst),
             rx_keys: self.shared.input_rx_keys.load(Ordering::SeqCst),
             tx_buttons: self.shared.input_tx_buttons.load(Ordering::SeqCst),
+            rx_moves_coalesced: self.shared.input_rx_moves_coalesced.load(Ordering::Relaxed),
+            rx_burst_max: self.shared.input_rx_burst_max.load(Ordering::Relaxed),
+            rx_apply_last_us: self.shared.input_apply_last_us.load(Ordering::Relaxed),
+            rx_apply_max_us: self.shared.input_apply_max_us.load(Ordering::Relaxed),
+            tx_moves_coalesced: self.shared.input_tx_moves_coalesced.load(Ordering::Relaxed),
+            capture_coalesced: self.shared.input_capture_coalesced.load(Ordering::Relaxed),
         }
     }
 

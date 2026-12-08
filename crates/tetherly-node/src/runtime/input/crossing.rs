@@ -440,6 +440,19 @@ impl Node {
         width: i32,
         height: i32,
     ) -> Result<Option<tetherly_core::ScreenEdge>, CoreError> {
+        self.drive_input_delta_with_seat(x, y, dx, dy, width, height)
+            .map(|(edge, _)| edge)
+    }
+
+    pub fn drive_input_delta_with_seat(
+        &self,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(Option<tetherly_core::ScreenEdge>, CursorSeat), CoreError> {
         // Deskflow alignment: while this node is the *target* of an active
         // input tunnel, its engine must not roam. The cursor on this screen
         // is driven by the remote controller, and a locally-observed position
@@ -462,18 +475,42 @@ impl Node {
         // controller's MOUSE while its keyboard (drive_input_key, which
         // never had this guard) kept working — the "Windows mouse cannot
         // control the Mac" session bug.
-        let session_drives_this_node = self
-            .shared
-            .remote_session
-            .lock()
-            .expect("remote_session")
-            .as_ref()
-            .is_some_and(|s| s.role.is_receiving());
-        if session_drives_this_node
-            || self.active_tunnel_role() == Some(tetherly_core::InputTunnelRole::Target)
-        {
+        let (session_drives_this_node, session_drives_this_node_ctrl, embedded_rd_peer) = {
+            let guard = self.shared.remote_session.lock().expect("remote_session");
+            match guard.as_ref() {
+                Some(s) => (
+                    s.role.is_receiving(),
+                    !s.embedded && !s.role.is_receiving(),
+                    if s.embedded {
+                        Some(s.peer_id.clone())
+                    } else {
+                        None
+                    },
+                ),
+                None => (false, false, None),
+            }
+        };
+        let (tunnel_role, tunnel_ctrl_peer) = {
+            let guard = self
+                .shared
+                .active_input_tunnel
+                .lock()
+                .expect("active_input_tunnel");
+            match guard.as_ref() {
+                Some(s) => (
+                    Some(s.role),
+                    if s.role == tetherly_core::InputTunnelRole::Controller {
+                        Some(s.peer_id.clone())
+                    } else {
+                        None
+                    },
+                ),
+                None => (None, None),
+            }
+        };
+        if session_drives_this_node || tunnel_role == Some(tetherly_core::InputTunnelRole::Target) {
             if session_drives_this_node {
-                return Ok(None);
+                return Ok((None, self.input_engine_seat()));
             }
             // Distance arming: a mouse that just got plugged into this
             // machine (or is being bumped on the desk) must traverse a real
@@ -509,7 +546,7 @@ impl Node {
                 .store(accum, Ordering::SeqCst);
             *self.shared.reverse_last_move.lock().expect("reverse_move") = Some(now);
             self.maybe_auto_reverse(x, y, dx, dy, width, height);
-            return Ok(None);
+            return Ok((None, self.input_engine_seat()));
         }
         // Guard: If the network input channel is not connected and we are not in grace period, never allow crossing into Remote seat.
         let in_grace = {
@@ -520,23 +557,15 @@ impl Node {
                 .expect("deadline");
             dl.map(|d| std::time::Instant::now() < d).unwrap_or(false)
         };
-        // Only a legacy non-embedded full-grab SessionController drives physical
-        // roaming; embedded RD uses DOM events on `remote_session_input` and
-        // never blocks multi-neighbor switching or bypasses the ghost-roam guard.
-        let session_drives_this_node_ctrl = self
-            .shared
-            .remote_session
-            .lock()
-            .expect("remote_session")
-            .as_ref()
-            .is_some_and(|s| !s.embedded && !s.role.is_receiving());
+        let engine_seat_before = self.input_engine_seat();
+        let policy_edge = self.policy_edge_str();
         // Multi-neighbor topology hub: while in the Local seat with no legacy
         // single-edge override, switch the pre-armed outbound channel/grant to
         // whichever live neighbor edge `(x, y)` is approaching.
         if !in_grace
             && !session_drives_this_node_ctrl
-            && self.input_engine_seat() == CursorSeat::Local
-            && self.policy_edge_str().is_none()
+            && engine_seat_before == CursorSeat::Local
+            && policy_edge.is_none()
         {
             if let Some((approach_edge, approach_peer)) =
                 self.approaching_topology_neighbor(x, y, dx, dy, width, height)
@@ -546,16 +575,9 @@ impl Node {
                     .preferred_roam_target
                     .lock()
                     .expect("preferred_roam_target") = Some((approach_edge, approach_peer.clone()));
-                let tunnel_other = self
-                    .shared
-                    .active_input_tunnel
-                    .lock()
-                    .expect("active_input_tunnel")
-                    .as_ref()
-                    .is_some_and(|s| {
-                        s.role == tetherly_core::InputTunnelRole::Controller
-                            && s.peer_id != approach_peer.as_str()
-                    });
+                let tunnel_other = tunnel_ctrl_peer
+                    .as_deref()
+                    .is_some_and(|p| p != approach_peer.as_str());
                 let chan_other = self
                     .shared
                     .input_out_peer
@@ -609,7 +631,7 @@ impl Node {
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
-                    return Ok(None);
+                    return Ok((None, CursorSeat::Local));
                 }
             }
         }
@@ -643,7 +665,7 @@ impl Node {
                     }
                 }
             }
-            return Ok(None);
+            return Ok((None, CursorSeat::Local));
         }
 
         // Ghost-roam guard: a channel WITHOUT a Controller grant must not
@@ -726,12 +748,11 @@ impl Node {
                     }
                 }
             }
-            return Ok(None);
+            return Ok((None, CursorSeat::Local));
         }
 
         let current_peer = self.shared.input_peer.lock().expect("input_peer").clone();
-        let embedded_rd_peer = self.embedded_remote_session_peer();
-        let current_remote_masks = if self.input_engine_seat() == CursorSeat::Remote {
+        let current_remote_masks = if engine_seat_before == CursorSeat::Remote {
             current_peer.as_ref().map(|p| self.remote_topology_masks(p))
         } else {
             None
@@ -740,10 +761,10 @@ impl Node {
         let (edge, remote_hop, mut events, current_seat, local_pos, lmb_down, _active_edge) = {
             let mut server = self.shared.input_engine.lock().expect("engine");
             server.resize(width, height);
-            let policy_edge_opt = self.policy_edge_str().and_then(|e| {
+            let layout = self.shared.topology_layout.lock().expect("topology_layout");
+            let policy_edge_opt = policy_edge.as_deref().and_then(|e| {
                 let se = e.parse::<tetherly_core::ScreenEdge>().ok()?;
                 let de: DisplayEdge = se.into();
-                let layout = self.shared.topology_layout.lock().expect("topology_layout");
                 if layout
                     .neighbors
                     .get(&de)
@@ -757,7 +778,6 @@ impl Node {
             let active_edge = if let Some(se) = policy_edge_opt {
                 se
             } else {
-                let layout = self.shared.topology_layout.lock().expect("topology_layout");
                 current_peer
                     .as_ref()
                     .and_then(|p| {
@@ -788,23 +808,17 @@ impl Node {
                     .unwrap_or(tetherly_core::ScreenEdge::Right)
             };
             server.set_edge(active_edge);
-            {
-                let cfg = self
-                    .shared
-                    .topology_layout
-                    .lock()
-                    .expect("topology_layout")
-                    .config;
-                server.set_tb_redundancy_band(
-                    cfg.redundancy_band_px,
-                    cfg.slow_dwell_ms,
-                    cfg.fast_push_delta_px,
-                );
-                server.set_entry_return_grace(std::time::Duration::from_millis(
-                    cfg.entry_return_grace_ms as u64,
-                ));
-                server.set_remote_speed_percent(cfg.remote_speed_percent);
-            }
+            let cfg = layout.config;
+            drop(layout);
+            server.set_tb_redundancy_band(
+                cfg.redundancy_band_px,
+                cfg.slow_dwell_ms,
+                cfg.fast_push_delta_px,
+            );
+            server.set_entry_return_grace(std::time::Duration::from_millis(
+                cfg.entry_return_grace_ms as u64,
+            ));
+            server.set_remote_speed_percent(cfg.remote_speed_percent);
             if server.seat() == CursorSeat::Remote {
                 if let Some((ret_mask, hop_mask, local_ret, screen_opt)) = current_remote_masks {
                     server.set_remote_topology_edges(None, ret_mask, hop_mask, local_ret);
@@ -892,7 +906,7 @@ impl Node {
                 events,
                 lmb_down,
             )?;
-            return Ok(edge);
+            return Ok((edge, self.input_engine_seat()));
         }
 
         let prev_seat = *self.shared.input_seat.lock().expect("seat");
@@ -1081,7 +1095,7 @@ impl Node {
         }
         // Activity accounting moved into `send_input_events` so every input
         // kind (not just mouse moves) counts as operator activity.
-        Ok(edge)
+        Ok((edge, current_seat))
     }
 
     pub fn drive_input_key(&self, code: u16, down: bool) -> Result<(), CoreError> {

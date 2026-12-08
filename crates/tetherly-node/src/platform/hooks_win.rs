@@ -111,6 +111,7 @@ impl HookControl {
 pub struct HookControl {
     pub(super) keyboard_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) tap_port: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) dock_tap_port: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(super) pressed_modifiers: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u16>>>,
     pub(super) tx: InputHookSender,
 }
@@ -132,13 +133,25 @@ impl HookControl {
             .swap(on, std::sync::atomic::Ordering::SeqCst);
         if on {
             let _ = screen_size();
-            // Proactively ensure the event tap is enabled in WindowServer whenever arming
+            // Proactively ensure the event taps are enabled in WindowServer whenever arming
             let port_addr = self.tap_port.load(std::sync::atomic::Ordering::SeqCst);
             if port_addr != 0 {
                 let port = unsafe { &*(port_addr as *const objc2_core_foundation::CFMachPort) };
                 objc2_core_graphics::CGEvent::tap_enable(port, true);
             }
+            let dock_addr = self.dock_tap_port.load(std::sync::atomic::Ordering::SeqCst);
+            if dock_addr != 0 {
+                let dock_port =
+                    unsafe { &*(dock_addr as *const objc2_core_foundation::CFMachPort) };
+                objc2_core_graphics::CGEvent::tap_enable(dock_port, true);
+            }
         } else {
+            let dock_addr = self.dock_tap_port.load(std::sync::atomic::Ordering::SeqCst);
+            if prev && dock_addr != 0 {
+                let dock_port =
+                    unsafe { &*(dock_addr as *const objc2_core_foundation::CFMachPort) };
+                objc2_core_graphics::CGEvent::tap_enable(dock_port, false);
+            }
             if let Ok(mut pressed) = self.pressed_modifiers.lock() {
                 // Seat returning to Local: flush key-up events for any held modifiers to remote
                 // before clearing, preventing stuck modifiers (Shift, Ctrl, Alt, Command) on target.

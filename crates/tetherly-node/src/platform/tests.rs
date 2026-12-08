@@ -609,11 +609,12 @@ mod daemon_responsiveness_tests {
     // back in under CPU contention: 2.9 s between the fast-push decision
     // and the takeover request. Anything below AboveNormal must be lifted.
     #[test]
-    fn daemon_priority_lifts_every_class_below_above_normal() {
+    fn daemon_priority_lifts_every_class_below_high() {
         for class in [
             WIN_IDLE_PRIORITY_CLASS,
             WIN_BELOW_NORMAL_PRIORITY_CLASS,
             WIN_NORMAL_PRIORITY_CLASS,
+            WIN_ABOVE_NORMAL_PRIORITY_CLASS,
         ] {
             assert!(
                 daemon_priority_needs_raise(class),
@@ -623,14 +624,10 @@ mod daemon_responsiveness_tests {
     }
 
     // An operator who already runs the daemon High/Realtime must never be
-    // demoted, and AboveNormal is already the target.
+    // demoted.
     #[test]
     fn daemon_priority_never_lowers_an_equal_or_higher_class() {
-        for class in [
-            WIN_ABOVE_NORMAL_PRIORITY_CLASS,
-            WIN_HIGH_PRIORITY_CLASS,
-            WIN_REALTIME_PRIORITY_CLASS,
-        ] {
+        for class in [WIN_HIGH_PRIORITY_CLASS, WIN_REALTIME_PRIORITY_CLASS] {
             assert!(
                 !daemon_priority_needs_raise(class),
                 "class {class:#x} must be left alone"
@@ -1094,5 +1091,17 @@ mod secure_input_tests {
             is_rt || qos >= super::qos_sys::QOS_CLASS_USER_INTERACTIVE,
             "expected Mach time-constraint realtime (is_rt={is_rt}) or USER_INTERACTIVE QoS (qos={qos:#x})"
         );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn hook_delta_is_bogus_scales_proportionally_for_mac_logical_resolution() {
+        use super::keymap_display::hook_delta_is_bogus;
+        // 1470x956 => min=956, 956/24 = 39px zone
+        assert!(!hook_delta_is_bogus(400, 0, 1470, 956));
+        assert!(hook_delta_is_bogus(700, 0, 1470, 956));
+        assert!(hook_delta_is_bogus(-700, 0, 1470, 956));
+        assert!(hook_delta_is_bogus(0, 445, 1470, 956));
+        assert!(!hook_delta_is_bogus(0, 300, 1470, 956));
     }
 }

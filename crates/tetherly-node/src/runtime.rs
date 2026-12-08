@@ -1018,6 +1018,8 @@ struct Shared {
     telemetry: Arc<TrafficTelemetry>,
     local_caps: Mutex<std::collections::HashSet<String>>,
     blocked: Mutex<crate::store::BlockedTable>,
+    blocked_version: AtomicU64,
+    screen_streaming_active: AtomicBool,
     auto_accept_trusted: AtomicBool,
     auto_accepted_count: AtomicU64,
     discovered: Mutex<HashMap<String, DiscoveredPeerInfo>>,
@@ -1097,6 +1099,7 @@ struct Shared {
     peer_names: Mutex<HashMap<String, String>>,
     cursor_last_pos: Mutex<(i32, i32)>,
     input_policy: Mutex<InputTunnelPolicy>,
+    input_policy_version: AtomicU64,
     active_input_tunnel: Mutex<Option<ActiveInputTunnelSession>>,
     /// ADR-138 remote desktop session — single slot. In-memory only: a crash
     /// resets to no session by construction (sessions are transient).
@@ -1234,6 +1237,13 @@ struct Shared {
     input_rx_buttons: std::sync::atomic::AtomicU64,
     input_rx_wheel: std::sync::atomic::AtomicU64,
     input_rx_keys: std::sync::atomic::AtomicU64,
+    input_rx_moves_coalesced: std::sync::atomic::AtomicU64,
+    input_rx_burst_max: std::sync::atomic::AtomicU64,
+    input_apply_last_us: std::sync::atomic::AtomicU64,
+    input_apply_max_us: std::sync::atomic::AtomicU64,
+    input_tx_moves_coalesced: std::sync::atomic::AtomicU64,
+    input_capture_coalesced: std::sync::atomic::AtomicU64,
+    input_tx_last_activity_ms: std::sync::atomic::AtomicU64,
     /// Controller-side Button frames handed to the send path.
     input_tx_buttons: std::sync::atomic::AtomicU64,
     /// Distance arming for auto-reverse: accumulated physical movement (px)

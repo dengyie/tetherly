@@ -135,19 +135,27 @@ impl Node {
         *self.shared.reverse_last_tick.lock().expect("reverse_tick") = None;
 
         let edge = self.shared.input_engine.lock().expect("engine").edge();
-        let (cx, cy) = self.shared.input_sink.lock().expect("sink").cursor;
+        let (sx, sy) = self.shared.input_sink.lock().expect("sink").cursor;
         let (w, h) = screen;
+        let (px, py) = (
+            Self::screen_units_to_px(sx, w.max(1) as u32),
+            Self::screen_units_to_px(sy, h.max(1) as u32),
+        );
         let (nx, ny) = match edge {
-            tetherly_core::ScreenEdge::Left if cx < INSET_PX => (INSET_PX, cy),
-            tetherly_core::ScreenEdge::Right if cx >= w - INSET_PX => (w - 1 - INSET_PX, cy),
-            tetherly_core::ScreenEdge::Top if cy < INSET_PX => (cx, INSET_PX),
-            tetherly_core::ScreenEdge::Bottom if cy >= h - INSET_PX => (cx, h - 1 - INSET_PX),
+            tetherly_core::ScreenEdge::Left if px < INSET_PX => (INSET_PX, py),
+            tetherly_core::ScreenEdge::Right if px >= w - INSET_PX => (w - 1 - INSET_PX, py),
+            tetherly_core::ScreenEdge::Top if py < INSET_PX => (px, INSET_PX),
+            tetherly_core::ScreenEdge::Bottom if py >= h - INSET_PX => (px, h - 1 - INSET_PX),
             _ => return None,
         };
-        self.shared.input_sink.lock().expect("sink").cursor = (nx, ny);
+        let (usx, usy) = (
+            Self::px_to_screen_units(nx, w.max(1) as u32),
+            Self::px_to_screen_units(ny, h.max(1) as u32),
+        );
+        self.shared.input_sink.lock().expect("sink").cursor = (usx, usy);
         self.trace_input(
             "target_inset",
-            format!("({cx},{cy})->({nx},{ny}) edge={edge}"),
+            format!("({px},{py})->({nx},{ny}) edge={edge}"),
         );
         crate::platform::warp_mouse_position(nx, ny);
         Some((nx, ny))

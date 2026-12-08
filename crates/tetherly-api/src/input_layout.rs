@@ -347,6 +347,24 @@ pub struct InputStatus {
     pub rx_keys: u64,
     #[cfg_attr(test, ts(type = "number"))]
     pub tx_buttons: u64,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub rx_moves_coalesced: u64,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub rx_burst_max: u64,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub rx_apply_last_us: u64,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub rx_apply_max_us: u64,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub tx_moves_coalesced: u64,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub capture_coalesced: u64,
 }
 
 /// One input-engine decision ring entry (legacy `InputTraceEntry`).

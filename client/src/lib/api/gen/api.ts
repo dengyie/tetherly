@@ -843,7 +843,7 @@ export type InputStatus = { channel_open: boolean,
 /**
  * `CursorSeat` snake_case string (`local`/`remote`).
  */
-seat: string, active_peer?: string, applied: number, dropped: number, rx_buttons: number, rx_wheel: number, rx_keys: number, tx_buttons: number, };
+seat: string, active_peer?: string, applied: number, dropped: number, rx_buttons: number, rx_wheel: number, rx_keys: number, tx_buttons: number, rx_moves_coalesced: number, rx_burst_max: number, rx_apply_last_us: number, rx_apply_max_us: number, tx_moves_coalesced: number, capture_coalesced: number, };
 
 export type InputTraceEntryDto = { ts_ms: number, kind: string, detail: string, };
 

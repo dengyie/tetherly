@@ -137,7 +137,7 @@ impl Node {
             return Err(tetherly_net::NetError::Handshake);
         }
         let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
-        let _ = stream.set_nodelay(true);
+        crate::platform::configure_low_latency_input_tcp(&stream);
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.handshake_timeout = super::RECONNECT_CONNECT_TIMEOUT;
@@ -387,7 +387,9 @@ impl Node {
                 // than wedging input sharing until process restart. Events are
                 // paced by real user input, so retrying cannot busy-spin.
                 let mut cur_ev = ev;
+                let mut seat_hint;
                 loop {
+                    seat_hint = None;
                     match cur_ev {
                         crate::platform::RawInput::Move {
                             mut x,
@@ -397,6 +399,7 @@ impl Node {
                         } => {
                             // Coalesce backlogged consecutive Move frames to eliminate queue delay
                             let mut next_non_move = None;
+                            let mut cap_coalesced: u64 = 0;
                             while let Some(next) = rx.try_recv() {
                                 match next {
                                     crate::platform::RawInput::Move {
@@ -409,6 +412,7 @@ impl Node {
                                         y = ny;
                                         dx += ndx;
                                         dy += ndy;
+                                        cap_coalesced += 1;
                                     }
                                     other => {
                                         next_non_move = Some(other);
@@ -416,27 +420,42 @@ impl Node {
                                     }
                                 }
                             }
+                            if cap_coalesced > 0 {
+                                node.shared
+                                    .input_capture_coalesced
+                                    .fetch_add(cap_coalesced, std::sync::atomic::Ordering::Relaxed);
+                            }
                             let (mw, mh) = crate::platform::cached_screen_size();
                             let (w, h) = (mw.max(1), mh.max(1));
-                            let res = node.drive_input_delta(x, y, dx, dy, w, h);
-                            if let Err(e) = res {
-                                if node.input_engine_seat() == CursorSeat::Remote {
-                                    tracing::warn!(%e, "network error while in remote seat; emergency rescue to local");
-                                    let (events, (cx, cy)) = {
-                                        let mut server =
-                                            node.shared.input_engine.lock().expect("engine");
-                                        server.force_local();
-                                        (server.drain(), server.local_pos())
-                                    };
-                                    let _ = node.send_input_events(events, "hook_rescue");
-                                    *node.shared.input_seat.lock().expect("seat") =
-                                        Some(CursorSeat::Local);
-                                    node.release_input_tunnel_local("emergency rescue to local");
-                                    node.disarm_input_capture();
-                                    crate::platform::warp_mouse_position(cx, cy);
-                                    node.emit(UiEvent::input_seat_changed("local", false, None));
-                                }
-                            }
+                            let (res_ok, seat_after_delta) =
+                                match node.drive_input_delta_with_seat(x, y, dx, dy, w, h) {
+                                    Ok((_edge, seat)) => (true, seat),
+                                    Err(e) => {
+                                        if node.input_engine_seat() == CursorSeat::Remote {
+                                            tracing::warn!(%e, "network error while in remote seat; emergency rescue to local");
+                                            let (events, (cx, cy)) = {
+                                                let mut server =
+                                                    node.shared.input_engine.lock().expect("engine");
+                                                server.force_local();
+                                                (server.drain(), server.local_pos())
+                                            };
+                                            let _ = node.send_input_events(events, "hook_rescue");
+                                            *node.shared.input_seat.lock().expect("seat") =
+                                                Some(CursorSeat::Local);
+                                            node.release_input_tunnel_local(
+                                                "emergency rescue to local",
+                                            );
+                                            node.disarm_input_capture();
+                                            crate::platform::warp_mouse_position(cx, cy);
+                                            node.emit(UiEvent::input_seat_changed(
+                                                "local", false, None,
+                                            ));
+                                        }
+                                        (false, CursorSeat::Local)
+                                    }
+                                };
+                            let _ = res_ok;
+                            seat_hint = Some(seat_after_delta);
                             // Deskflow MSWindowsComputer::onMouseMove
                             // alignment: while roaming Remote on the Windows
                             // hook-diff pipeline, pull the physical cursor
@@ -466,10 +485,10 @@ impl Node {
                             // mice do not suffer warp-echo races. On Windows, WH_MOUSE_LL
                             // returning 1 already pins the physical cursor at park center.
                             #[cfg(target_os = "macos")]
-                            if (dx, dy) != (0, 0) && node.input_engine_seat() == CursorSeat::Remote
+                            if (dx, dy) != (0, 0) && seat_after_delta == CursorSeat::Remote
                             {
                                 if let Some((rx, ry)) = node.roaming_recenter_target(w, h) {
-                                    let (cur_x, cur_y) = crate::platform::cursor_pos();
+                                    let (cur_x, cur_y) = (x, y);
                                     if (cur_x - rx).abs() > w / 4 || (cur_y - ry).abs() > h / 4 {
                                         crate::platform::warp_mouse_position(rx, ry);
                                     }
@@ -535,7 +554,8 @@ impl Node {
                 // The keyboard hook records real keystrokes: arm it only for
                 // the remote seat, disarm the moment the cursor comes home.
                 // Check canonical atomic HookControl state to prevent shadow-variable desync.
-                let remote = node.input_engine_seat() == CursorSeat::Remote;
+                let remote =
+                    seat_hint.unwrap_or_else(|| node.input_engine_seat()) == CursorSeat::Remote;
                 let is_armed = node.is_keyboard_armed();
                 if remote != is_armed {
                     if remote {

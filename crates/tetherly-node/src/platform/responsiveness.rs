@@ -152,12 +152,11 @@ pub(super) fn lock_daemon_image() -> usize {
 }
 
 /// Whether a process running at `class` must be lifted to AboveNormal.
+/// Returns true when the daemon's Windows priority class sits below `High`
+/// (Idle, BelowNormal, Normal, AboveNormal).
 /// Never demotes High/Realtime; unknown values are treated as needing it.
 pub fn daemon_priority_needs_raise(class: u32) -> bool {
-    !matches!(
-        class,
-        WIN_ABOVE_NORMAL_PRIORITY_CLASS | WIN_HIGH_PRIORITY_CLASS | WIN_REALTIME_PRIORITY_CLASS
-    )
+    !matches!(class, WIN_HIGH_PRIORITY_CLASS | WIN_REALTIME_PRIORITY_CLASS)
 }
 
 /// What [`raise_daemon_responsiveness`] managed to apply.
@@ -191,7 +190,7 @@ pub fn raise_daemon_responsiveness() -> DaemonResponsiveness {
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetPriorityClass, ProcessPowerThrottling, SetPriorityClass,
-        SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS,
+        SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
         PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_STATE,
     };
@@ -200,10 +199,12 @@ pub fn raise_daemon_responsiveness() -> DaemonResponsiveness {
         let process = GetCurrentProcess();
         let before = GetPriorityClass(process);
         report.priority_was_low = daemon_priority_needs_raise(before);
-        if report.priority_was_low {
+        if report.priority_was_low && SetPriorityClass(process, HIGH_PRIORITY_CLASS) == 0 {
             SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS);
         }
-        report.priority_ok = !daemon_priority_needs_raise(GetPriorityClass(process));
+        let after = GetPriorityClass(process);
+        report.priority_ok =
+            !daemon_priority_needs_raise(after) || after == WIN_ABOVE_NORMAL_PRIORITY_CLASS;
 
         // ControlMask selects the policy, StateMask=0 turns it OFF.
         let state = PROCESS_POWER_THROTTLING_STATE {
@@ -541,4 +542,28 @@ pub fn lift_current_thread_user_initiated() {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn raise_daemon_responsiveness() -> DaemonResponsiveness {
     DaemonResponsiveness::default()
+}
+
+/// Configure a `45719` input TCP socket for minimal queueing latency:
+/// enable `TCP_NODELAY`, cap kernel buffers via [`tetherly_net::configure_low_latency_tcp`],
+/// and on macOS tag `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VO` (4) so Wi-Fi
+/// WMM prioritizes interactive pointer frames over bulk background transfers.
+pub fn configure_low_latency_input_tcp(stream: &tokio::net::TcpStream) {
+    tetherly_net::configure_low_latency_tcp(stream);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_VO: libc::c_int = 4;
+        let val: libc::c_int = NET_SERVICE_TYPE_VO;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                &val as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
 }
