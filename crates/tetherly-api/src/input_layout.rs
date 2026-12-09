@@ -632,6 +632,20 @@ pub enum RemoteInputItem {
         text: String,
     },
     ReleaseAll,
+    Touch {
+        pointer_id: u8,
+        action: u8,
+        #[cfg_attr(test, ts(type = "number"))]
+        x: i32,
+        #[cfg_attr(test, ts(type = "number"))]
+        y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        pressure: Option<u16>,
+    },
+    DeviceAction {
+        action: u8,
+    },
 }
 
 /// `POST /api/v1/remote/session/input` body.
@@ -691,6 +705,15 @@ pub struct RemoteSessionStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "string"))]
     pub stream_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub allow_control: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub peer_platform: Option<String>,
     pub message: String,
     #[cfg_attr(test, ts(type = "number"))]
     pub timestamp_ms: u64,

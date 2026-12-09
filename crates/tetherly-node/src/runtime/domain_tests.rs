@@ -148,6 +148,7 @@ pub(crate) mod clipboard_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ancs: None,
             ancs_peripheral: "test".into(),
             screen_source: None,
@@ -356,6 +357,7 @@ mod handoff_engine_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ancs: None,
             ancs_peripheral: "test".into(),
             screen_source: None,
@@ -723,6 +725,7 @@ mod media_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ancs: None,
             ancs_peripheral: "test".into(),
             screen_source: None,
@@ -933,6 +936,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ancs: None,
             ancs_peripheral: "test".into(),
             screen_source: None,
@@ -1079,6 +1083,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ancs: None,
             ancs_peripheral: "test".into(),
             screen_source: None,
@@ -1286,6 +1291,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ..Default::default()
         };
         let clock = Arc::new(ManualClock::new(10_000));
@@ -1418,6 +1424,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ..Default::default()
         };
         let clock = Arc::new(ManualClock::new(10_000));
@@ -1480,6 +1487,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ..Default::default()
         };
         let clock = Arc::new(ManualClock::new(20_000));
@@ -1565,6 +1573,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ..Default::default()
         };
         let clock = Arc::new(ManualClock::new(30_000));
@@ -1634,6 +1643,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ..Default::default()
         };
         let clock = Arc::new(ManualClock::new(40_000));
@@ -1718,6 +1728,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ..Default::default()
         };
         let clock = Arc::new(ManualClock::new(50_000));
@@ -1795,6 +1806,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             screen_trendline_mode: tetherly_core::ScreenTrendlineMode::Auto,
             ..Default::default()
         };
@@ -1885,6 +1897,7 @@ mod locator_policy_tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             screen_harq_mode: tetherly_core::ScreenHarqMode::Auto,
             ..Default::default()
         };

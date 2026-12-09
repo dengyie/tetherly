@@ -205,7 +205,13 @@ describe("WebCodecs H.264 parser and player", () => {
     )!;
     expect(player.submitPacket(idrPkt)).toBe(true);
     expect(configs).toEqual([
-      { codec: "avc1.64001F", hardwareAcceleration: "prefer-hardware", optimizeForLatency: true },
+      {
+        codec: "avc1.64001F",
+        codedWidth: 1280,
+        codedHeight: 720,
+        hardwareAcceleration: "prefer-hardware",
+        optimizeForLatency: true,
+      },
     ]);
     expect(decodedChunks).toEqual([{ type: "key", timestamp: 2000, byteLength: idrPkt.data.byteLength }]);
     expect(player.isWaitingForKeyframe).toBe(false);
@@ -463,5 +469,118 @@ describe("WebCodecs H.264 parser and player", () => {
     expect(getContextSpy).toHaveBeenCalledTimes(1);
     expect(getContextSpy).toHaveBeenCalledWith("2d", { alpha: false });
     expect(drawImage).toHaveBeenCalledTimes(2);
+  });
+
+  it("resets decoder on orientation dimension change and drops stale generation frames", () => {
+    const configs: Array<{ codec: string; codedWidth?: number; codedHeight?: number }> = [];
+    const outputCbs: Array<(f: VideoFrame) => void> = [];
+    let state: CodecState = "unconfigured";
+
+    class RotatingDecoder {
+      decodeQueueSize = 0;
+      get state() {
+        return state;
+      }
+      constructor(init: { output: (f: VideoFrame) => void; error: (err: Error) => void }) {
+        outputCbs.push(init.output);
+        void init.error;
+      }
+      configure(cfg: { codec: string; codedWidth?: number; codedHeight?: number }) {
+        configs.push(cfg);
+        state = "configured";
+      }
+      decode() {}
+      reset() {
+        state = "unconfigured";
+      }
+      close() {
+        state = "closed";
+      }
+    }
+    class FakeChunk {
+      constructor(_init: unknown) {}
+    }
+
+    globalThis.VideoDecoder = RotatingDecoder as unknown as typeof VideoDecoder;
+    globalThis.EncodedVideoChunk = FakeChunk as unknown as typeof EncodedVideoChunk;
+
+    const canvas = document.createElement("canvas");
+    vi.spyOn(canvas, "getContext").mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+    const onFrame = vi.fn();
+    const onNeedKeyframe = vi.fn();
+    const player = new WebCodecsH264Player({ canvas, onFrame, onNeedKeyframe });
+
+    const portraitIdr = parseH264Packet(
+      buildH264Packet({
+        gen: 1,
+        seq: 1,
+        width: 864,
+        height: 1920,
+        flags: H264_FLAG_IDR | H264_FLAG_H264,
+        tsUs: 1000,
+        payload: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88]),
+      }),
+    )!;
+    const landscapeDelta = parseH264Packet(
+      buildH264Packet({
+        gen: 2,
+        seq: 2,
+        width: 1920,
+        height: 864,
+        flags: H264_FLAG_H264,
+        tsUs: 2000,
+        payload: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a]),
+      }),
+    )!;
+    const landscapeIdr = parseH264Packet(
+      buildH264Packet({
+        gen: 3,
+        seq: 3,
+        width: 1920,
+        height: 864,
+        flags: H264_FLAG_IDR | H264_FLAG_H264,
+        tsUs: 3000,
+        payload: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88]),
+      }),
+    )!;
+
+    expect(player.submitPacket(portraitIdr)).toBe(true);
+    const staleOutput = outputCbs[outputCbs.length - 1]!;
+
+    // Non-IDR of new dimensions must reset decoder, request keyframe, and drop delta.
+    expect(player.submitPacket(landscapeDelta)).toBe(false);
+    expect(onNeedKeyframe).toHaveBeenCalledTimes(1);
+
+    // New landscape IDR reconfigures with 1920x864.
+    expect(player.submitPacket(landscapeIdr)).toBe(true);
+    expect(configs).toHaveLength(2);
+    expect(configs[1]).toMatchObject({ codedWidth: 1920, codedHeight: 864 });
+
+    // Late frame from the old portrait generation must be closed and ignored!
+    const staleClose = vi.fn();
+    staleOutput({
+      codedWidth: 864,
+      codedHeight: 1920,
+      displayWidth: 864,
+      displayHeight: 1920,
+      timestamp: 1000,
+      close: staleClose,
+    } as unknown as VideoFrame);
+    expect(staleClose).toHaveBeenCalledTimes(1);
+    expect(onFrame).not.toHaveBeenCalled();
+
+    // Current landscape generation draws normally.
+    const freshOutput = outputCbs[outputCbs.length - 1]!;
+    const freshClose = vi.fn();
+    freshOutput({
+      codedWidth: 1920,
+      codedHeight: 864,
+      displayWidth: 1920,
+      displayHeight: 864,
+      timestamp: 3000,
+      close: freshClose,
+    } as unknown as VideoFrame);
+    expect(freshClose).toHaveBeenCalledTimes(1);
+    expect(onFrame).toHaveBeenCalledWith({ width: 1920, height: 864, timestampUs: 3000 });
   });
 });

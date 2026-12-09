@@ -517,3 +517,77 @@ pub struct DoctorReport {
     pub fail_count: usize,
     pub checks: Vec<DoctorCheck>,
 }
+
+/// `GET /api/v1/relay` and `PATCH /api/v1/relay` — self-hosted blind relay config & connection status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RelayStatus {
+    pub enabled: bool,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub addr: Option<String>,
+    pub has_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_error: Option<String>,
+}
+
+/// `PATCH /api/v1/relay` — update self-hosted blind relay configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RelayConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub token: Option<String>,
+}
+
+impl RelayConfigPatch {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none() && self.addr.is_none() && self.token.is_none()
+    }
+}
+
+/// `GET /api/v1/airplay` and `POST /api/v1/airplay/start|stop` — AirPlay 2 sidecar status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AirPlayStatus {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub binary_path: Option<String>,
+    pub running: bool,
+    pub service_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub rtp_port: Option<u16>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub frames_rx: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub width: u16,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub height: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_error: Option<String>,
+}
+
+/// `POST /api/v1/airplay/start` — optional overrides for the AirPlay 2 sidecar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct AirPlayStartRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub service_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub binary_path: Option<String>,
+}

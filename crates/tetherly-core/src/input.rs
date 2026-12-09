@@ -20,8 +20,32 @@ pub const TYPE_INPUT_KEY: u16 = 0x0406;
 pub const TYPE_INPUT_CLIP_HINT: u16 = 0x0407;
 pub const TYPE_INPUT_MOVE_FINE: u16 = 0x0408;
 pub const TYPE_INPUT_UNICODE: u16 = 0x0409;
+pub const TYPE_INPUT_TOUCH: u16 = 0x040A;
+pub const TYPE_INPUT_DEVICE_ACTION: u16 = 0x040B;
 /// Peer capability token advertising `TYPE_INPUT_UNICODE` support in `CapsUpdate`.
 pub const INPUT_UNICODE_CAP: &str = "inputunicode=1";
+/// Peer capability token advertising multi-touch `TYPE_INPUT_TOUCH` support.
+pub const INPUT_TOUCH_CAP: &str = "inputtouch=1";
+/// Peer capability token advertising `TYPE_INPUT_DEVICE_ACTION` support.
+pub const MOBILE_ACTIONS_CAP: &str = "mobileactions=1";
+
+pub const TOUCH_ACTION_DOWN: u8 = 0;
+pub const TOUCH_ACTION_MOVE: u8 = 1;
+pub const TOUCH_ACTION_UP: u8 = 2;
+pub const TOUCH_ACTION_CANCEL: u8 = 3;
+
+pub const DEVICE_ACTION_BACK: u8 = 1;
+pub const DEVICE_ACTION_HOME: u8 = 2;
+pub const DEVICE_ACTION_RECENTS: u8 = 3;
+pub const DEVICE_ACTION_NOTIFICATIONS: u8 = 4;
+pub const DEVICE_ACTION_QUICK_SETTINGS: u8 = 5;
+pub const DEVICE_ACTION_POWER: u8 = 6;
+pub const DEVICE_ACTION_VOLUME_UP: u8 = 7;
+pub const DEVICE_ACTION_VOLUME_DOWN: u8 = 8;
+pub const DEVICE_ACTION_ROTATE: u8 = 9;
+pub const DEVICE_ACTION_LOCK_SCREEN: u8 = 10;
+pub const DEVICE_ACTION_APP_SWITCH: u8 = 11;
+pub const DEVICE_ACTION_MAX: u8 = DEVICE_ACTION_APP_SWITCH;
 
 pub const INPUT_MAGIC: [u8; 4] = *b"TIN1";
 pub const INPUT_PROTO: u8 = 1;
@@ -58,12 +82,37 @@ pub const LEGACY_SCREEN_UNITS: i32 = 1000;
 pub enum InputKind {
     Enter,
     Leave,
-    Move { x: i32, y: i32 },
-    Button { mask: u8, down: bool },
-    Wheel { dx: i16, dy: i16 },
-    Key { code: u16, down: bool, mods: u8 },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Button {
+        mask: u8,
+        down: bool,
+    },
+    Wheel {
+        dx: i16,
+        dy: i16,
+    },
+    Key {
+        code: u16,
+        down: bool,
+        mods: u8,
+    },
     ClipHint,
-    Unicode { codepoint: u32 },
+    Unicode {
+        codepoint: u32,
+    },
+    Touch {
+        pointer_id: u8,
+        action: u8,
+        x: i32,
+        y: i32,
+        pressure: u16,
+    },
+    DeviceAction {
+        action: u8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +178,26 @@ impl InputEvent {
         }
     }
 
+    pub fn touch(seq: u64, pointer_id: u8, action: u8, x: i32, y: i32, pressure: u16) -> Self {
+        Self {
+            seq,
+            kind: InputKind::Touch {
+                pointer_id,
+                action,
+                x,
+                y,
+                pressure,
+            },
+        }
+    }
+
+    pub fn device_action(seq: u64, action: u8) -> Self {
+        Self {
+            seq,
+            kind: InputKind::DeviceAction { action },
+        }
+    }
+
     fn type_id(&self) -> u16 {
         match self.kind {
             InputKind::Enter => TYPE_INPUT_ENTER,
@@ -139,6 +208,8 @@ impl InputEvent {
             InputKind::Key { .. } => TYPE_INPUT_KEY,
             InputKind::ClipHint => TYPE_INPUT_CLIP_HINT,
             InputKind::Unicode { .. } => TYPE_INPUT_UNICODE,
+            InputKind::Touch { .. } => TYPE_INPUT_TOUCH,
+            InputKind::DeviceAction { .. } => TYPE_INPUT_DEVICE_ACTION,
         }
     }
 
@@ -169,6 +240,22 @@ impl InputEvent {
             InputKind::Unicode { codepoint } => {
                 out.extend_from_slice(&codepoint.to_be_bytes());
             }
+            InputKind::Touch {
+                pointer_id,
+                action,
+                x,
+                y,
+                pressure,
+            } => {
+                out.push(pointer_id);
+                out.push(action);
+                out.extend_from_slice(&x.to_be_bytes());
+                out.extend_from_slice(&y.to_be_bytes());
+                out.extend_from_slice(&pressure.to_be_bytes());
+            }
+            InputKind::DeviceAction { action } => {
+                out.push(action);
+            }
         }
         out
     }
@@ -179,7 +266,9 @@ impl InputEvent {
             return Err(CoreError::PayloadTooLarge);
         }
         let flags = match self.kind {
-            InputKind::Unicode { .. } => 0,
+            InputKind::Unicode { .. }
+            | InputKind::Touch { .. }
+            | InputKind::DeviceAction { .. } => 0,
             _ => FLAG_MUST_UNDERSTAND,
         };
         Ok(InnerFrame {
@@ -250,6 +339,8 @@ pub fn is_input_type(ty: u16) -> bool {
             | TYPE_INPUT_KEY
             | TYPE_INPUT_CLIP_HINT
             | TYPE_INPUT_UNICODE
+            | TYPE_INPUT_TOUCH
+            | TYPE_INPUT_DEVICE_ACTION
     )
 }
 
@@ -348,6 +439,39 @@ fn decode_event(ty: u16, payload: &[u8]) -> Result<InputEvent, CoreError> {
                 return Err(CoreError::InputFrame);
             }
             InputKind::Unicode { codepoint }
+        }
+        TYPE_INPUT_TOUCH => {
+            if rest.len() != 12 {
+                return Err(CoreError::TruncatedFrame);
+            }
+            let pointer_id = rest[0];
+            let action = rest[1];
+            let x = i32::from_be_bytes(rest[2..6].try_into().unwrap());
+            let y = i32::from_be_bytes(rest[6..10].try_into().unwrap());
+            let pressure = u16::from_be_bytes(rest[10..12].try_into().unwrap());
+            if action > TOUCH_ACTION_CANCEL
+                || !(0..=SCREEN_UNITS).contains(&x)
+                || !(0..=SCREEN_UNITS).contains(&y)
+            {
+                return Err(CoreError::InputFrame);
+            }
+            InputKind::Touch {
+                pointer_id,
+                action,
+                x,
+                y,
+                pressure,
+            }
+        }
+        TYPE_INPUT_DEVICE_ACTION => {
+            if rest.len() != 1 {
+                return Err(CoreError::TruncatedFrame);
+            }
+            let action = rest[0];
+            if !(1..=DEVICE_ACTION_MAX).contains(&action) {
+                return Err(CoreError::InputFrame);
+            }
+            InputKind::DeviceAction { action }
         }
         _ => return Err(CoreError::InputFrame),
     };
@@ -467,6 +591,8 @@ pub trait InputSink: Send + Sync {
     fn wheel(&mut self, dx: i16, dy: i16);
     fn key(&mut self, code: u16, down: bool, mods: u8);
     fn unicode(&mut self, _codepoint: u32) {}
+    fn touch(&mut self, _pointer_id: u8, _action: u8, _x: i32, _y: i32, _pressure: u16) {}
+    fn device_action(&mut self, _action: u8) {}
     fn set_target_monitor_rect(&mut self, _rect: Option<(i32, i32, u32, u32)>) {}
 }
 
@@ -544,6 +670,21 @@ impl InputSink for MemorySink {
         }
         self.unicode_chars.push(codepoint);
         self.record(InputKind::Unicode { codepoint });
+    }
+
+    fn touch(&mut self, pointer_id: u8, action: u8, x: i32, y: i32, pressure: u16) {
+        self.cursor = (x, y);
+        self.record(InputKind::Touch {
+            pointer_id,
+            action,
+            x,
+            y,
+            pressure,
+        });
+    }
+
+    fn device_action(&mut self, action: u8) {
+        self.record(InputKind::DeviceAction { action });
     }
 
     fn set_target_monitor_rect(&mut self, rect: Option<(i32, i32, u32, u32)>) {
@@ -1952,6 +2093,30 @@ impl<S: InputSink> InputClient<S> {
             InputKind::Unicode { codepoint } => {
                 if self.focused && self.allow_keyboard {
                     self.sink.unicode(codepoint);
+                    self.applied = self.applied.saturating_add(1);
+                } else {
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+                Ok(None)
+            }
+            InputKind::Touch {
+                pointer_id,
+                action,
+                x,
+                y,
+                pressure,
+            } => {
+                if self.focused && self.allow_mouse {
+                    self.sink.touch(pointer_id, action, x, y, pressure);
+                    self.applied = self.applied.saturating_add(1);
+                } else {
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+                Ok(None)
+            }
+            InputKind::DeviceAction { action } => {
+                if self.focused && (self.allow_keyboard || self.allow_mouse) {
+                    self.sink.device_action(action);
                     self.applied = self.applied.saturating_add(1);
                 } else {
                     self.dropped = self.dropped.saturating_add(1);
@@ -3484,5 +3649,48 @@ mod tests {
         cli.set_allow_keyboard(true);
         cli.apply(InputEvent::unicode(3, '字' as u32)).unwrap();
         assert_eq!(cli.sink().unicode_chars, vec!['字' as u32]);
+    }
+
+    #[test]
+    fn touch_and_device_action_roundtrip_and_validate_bounds() {
+        let touch = InputEvent::touch(21, 2, TOUCH_ACTION_MOVE, 4321, 8765, 32768);
+        let frame = touch.to_frame().unwrap();
+        assert!(is_input_type(frame.ty));
+        assert_eq!(frame.ty, TYPE_INPUT_TOUCH);
+        assert_eq!(frame.flags, 0);
+        assert_eq!(InputEvent::from_frame(&frame).unwrap(), touch);
+
+        let bad_action = InputEvent::touch(22, 0, 99, 100, 100, 0)
+            .to_frame()
+            .unwrap();
+        assert_eq!(
+            InputEvent::from_frame(&bad_action),
+            Err(CoreError::InputFrame)
+        );
+
+        let bad_coord = InputEvent::touch(23, 0, TOUCH_ACTION_DOWN, SCREEN_UNITS + 1, 0, 0)
+            .to_frame()
+            .unwrap();
+        assert_eq!(
+            InputEvent::from_frame(&bad_coord),
+            Err(CoreError::InputFrame)
+        );
+
+        let dev_act = InputEvent::device_action(24, DEVICE_ACTION_BACK);
+        let da_frame = dev_act.to_frame().unwrap();
+        assert!(is_input_type(da_frame.ty));
+        assert_eq!(da_frame.ty, TYPE_INPUT_DEVICE_ACTION);
+        assert_eq!(da_frame.flags, 0);
+        assert_eq!(InputEvent::from_frame(&da_frame).unwrap(), dev_act);
+
+        let bad_da = InputEvent::device_action(25, 0).to_frame().unwrap();
+        assert_eq!(InputEvent::from_frame(&bad_da), Err(CoreError::InputFrame));
+
+        let mut cli = InputClient::new(MemorySink::default());
+        cli.apply(InputEvent::enter(1)).unwrap();
+        cli.apply(touch).unwrap();
+        cli.apply(dev_act).unwrap();
+        assert_eq!(cli.sink().cursor, (4321, 8765));
+        assert_eq!(cli.sink().applied.len(), 2);
     }
 }

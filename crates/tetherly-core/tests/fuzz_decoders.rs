@@ -128,6 +128,7 @@ fn corpus() -> Vec<Vec<u8>> {
         FileDecision {
             transfer_id: "tr_abc".into(),
             resume_from: None,
+            reverse_pull: false,
         }
         .accept_frame()
         .unwrap()
@@ -137,10 +138,17 @@ fn corpus() -> Vec<Vec<u8>> {
         FileDecision {
             transfer_id: "tr_abc".into(),
             resume_from: Some(65536),
+            reverse_pull: false,
         }
         .accept_frame()
         .unwrap()
         .payload,
+    );
+    c.push(
+        FileDecision::accept_reverse_pull("tr_rev", Some(65536))
+            .accept_frame()
+            .unwrap()
+            .payload,
     );
     c.push(
         FileDone {
@@ -170,6 +178,9 @@ fn corpus() -> Vec<Vec<u8>> {
         InputEvent::wheel(5, -3, 4),
         InputEvent::key(6, 0x1E, true, 0x02),
         InputEvent::clip_hint(7),
+        InputEvent::unicode(8, '中' as u32),
+        InputEvent::touch(9, 0, 1, 5000, 5000, 1024),
+        InputEvent::device_action(10, 1),
     ] {
         c.push(ev.to_frame().unwrap().payload);
     }

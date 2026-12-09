@@ -10,6 +10,7 @@
 
 pub mod dragbadge;
 pub mod events;
+pub mod mirrorwin;
 pub mod proxy;
 pub mod shelllog;
 pub mod token;
@@ -835,6 +836,116 @@ fn set_fullscreen(app: AppHandle, fullscreen: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteMirrorLaunch {
+    session_id: String,
+    peer_id: String,
+    peer_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+fn parse_remote_mirror_launch(ty: &str, data: &serde_json::Value) -> Option<RemoteMirrorLaunch> {
+    if ty != "diagnostic" {
+        return None;
+    }
+    if data.get("kind").and_then(|v| v.as_str()) != Some("remote_mirror_requested") {
+        return None;
+    }
+    let payload = data.get("payload")?.as_object()?;
+    let peer_id = payload
+        .get("peer_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let session_id = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let peer_name = payload
+        .get("peer_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let width = payload
+        .get("screen_width")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    let height = payload
+        .get("screen_height")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    Some(RemoteMirrorLaunch {
+        session_id,
+        peer_id,
+        peer_name,
+        width,
+        height,
+    })
+}
+
+fn remember_mirror_launch(
+    seen: &std::sync::Mutex<std::collections::VecDeque<String>>,
+    session_id: &str,
+) -> bool {
+    if session_id.is_empty() {
+        return true;
+    }
+    let Ok(mut guard) = seen.lock() else {
+        return true;
+    };
+    if guard.iter().any(|s| s == session_id) {
+        return false;
+    }
+    if guard.len() >= 64 {
+        guard.pop_front();
+    }
+    guard.push_back(session_id.to_string());
+    true
+}
+
+fn forget_mirror_sessions_on_idle(
+    seen: &std::sync::Mutex<std::collections::VecDeque<String>>,
+    ty: &str,
+    data: &serde_json::Value,
+) {
+    if ty != "diagnostic" || data.get("kind").and_then(|v| v.as_str()) != Some("remote_session") {
+        return;
+    }
+    let Some(payload) = data.get("payload").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let is_idle = payload.get("active").and_then(|v| v.as_bool()) == Some(false)
+        || matches!(payload.get("phase").and_then(|v| v.as_str()), Some("idle"))
+        || matches!(payload.get("state").and_then(|v| v.as_str()), Some("idle"));
+    if !is_idle {
+        return;
+    }
+    let sid = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_airplay = payload.get("peer_id").and_then(|v| v.as_str()) == Some("airplay");
+    if let Ok(mut guard) = seen.lock() {
+        guard.retain(|s| {
+            if sid.is_some_and(|id| s == id) {
+                return false;
+            }
+            if is_airplay && s.starts_with("rs_airplay") {
+                return false;
+            }
+            true
+        });
+    }
+}
+
 fn run() {
     let shell_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -914,7 +1025,11 @@ fn run() {
             set_fullscreen,
             stage_send_files,
             get_shell_prefs,
-            set_shell_prefs
+            set_shell_prefs,
+            mirrorwin::open_phone_mirror,
+            mirrorwin::resize_phone_mirror,
+            mirrorwin::set_phone_mirror_always_on_top,
+            mirrorwin::close_phone_mirror
         ])
         .setup(|app| {
             let start_minimized =
@@ -972,6 +1087,8 @@ fn run() {
                 .inner()
                 .clone();
             let sse_app = handle.clone();
+            let seen_mirror_sessions =
+                std::sync::Mutex::new(std::collections::VecDeque::<String>::new());
             tauri::async_runtime::spawn(events::run(
                 sse_app.clone(),
                 port,
@@ -1018,6 +1135,31 @@ fn run() {
                     if let Some(carry) = dragbadge::carry_from_frame(&frame.ty, &frame.data) {
                         dragbadge::apply(app, carry);
                         return false;
+                    }
+                    if let Some(launch) = parse_remote_mirror_launch(&frame.ty, &frame.data) {
+                        if remember_mirror_launch(&seen_mirror_sessions, &launch.session_id) {
+                            let mirror_app = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(e) = mirrorwin::open_phone_mirror(
+                                    mirror_app,
+                                    launch.peer_id,
+                                    launch.peer_name,
+                                    launch.width,
+                                    launch.height,
+                                    Some(true),
+                                )
+                                .await
+                                {
+                                    tracing::warn!(error = %e, "auto-open phone mirror failed");
+                                }
+                            });
+                        }
+                    } else {
+                        forget_mirror_sessions_on_idle(
+                            &seen_mirror_sessions,
+                            &frame.ty,
+                            &frame.data,
+                        );
                     }
                     if frame.ty == "settings.changed" {
                         app.state::<BannerSwitchCache>().invalidate();
@@ -1513,5 +1655,50 @@ mod tests {
             linux_daemon_candidates(Some(lin_exe)),
             vec![std::path::PathBuf::from("/usr/bin/tetherly")]
         );
+    }
+
+    #[test]
+    fn parses_remote_mirror_requested_diagnostic_and_dedups_sessions() {
+        let diag = serde_json::json!({
+            "kind": "remote_mirror_requested",
+            "payload": {
+                "kind": "remote_mirror_requested",
+                "session_id": "rs_airplay_7",
+                "peer_id": "airplay",
+                "peer_name": "Living Room iPhone",
+                "peer_platform": "ios",
+                "allow_control": false,
+                "screen_width": 1170,
+                "screen_height": 2532,
+                "timestamp_ms": 42
+            }
+        });
+        let parsed = parse_remote_mirror_launch("diagnostic", &diag).expect("parsed launch");
+        assert_eq!(
+            parsed,
+            RemoteMirrorLaunch {
+                session_id: "rs_airplay_7".into(),
+                peer_id: "airplay".into(),
+                peer_name: Some("Living Room iPhone".into()),
+                width: Some(1170),
+                height: Some(2532),
+            }
+        );
+        assert!(parse_remote_mirror_launch("system.changed", &diag).is_none());
+
+        let seen = std::sync::Mutex::new(std::collections::VecDeque::new());
+        assert!(remember_mirror_launch(&seen, "rs_airplay_7"));
+        assert!(!remember_mirror_launch(&seen, "rs_airplay_7"));
+
+        let idle = serde_json::json!({
+            "kind": "remote_session",
+            "payload": {
+                "active": false,
+                "peer_id": "airplay",
+                "session_id": "rs_airplay_7"
+            }
+        });
+        forget_mirror_sessions_on_idle(&seen, "diagnostic", &idle);
+        assert!(remember_mirror_launch(&seen, "rs_airplay_7"));
     }
 }

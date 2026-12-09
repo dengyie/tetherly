@@ -293,6 +293,7 @@ fn build(
         path: p.live.as_ref().map(|l| match l.path {
             PathKind::Lan => LinkPath::Lan,
             PathKind::Overlay => LinkPath::Overlay,
+            PathKind::Relay => LinkPath::Relay,
         }),
         addr: p.live.as_ref().map(|l| l.addr.to_string()),
         rtt_ms: p.live.as_ref().and_then(|l| l.rtt_ms),

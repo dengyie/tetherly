@@ -30,6 +30,12 @@ pub(crate) enum Cmd {
         /// Disable overlay bind/scan (LAN only).
         #[arg(long, default_value_t = false)]
         no_overlay: bool,
+        /// Optional self-hosted blind relay address (host:port). Enables relay registration.
+        #[arg(long)]
+        relay_addr: Option<String>,
+        /// Optional shared access token for the blind relay.
+        #[arg(long)]
+        relay_token: Option<String>,
         /// Stream an adb device's screen (serial, e.g. 10.144.144.51:5555)
         /// instead of the local DXGI desktop.
         #[arg(long)]

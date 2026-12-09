@@ -100,6 +100,10 @@ pub struct ActiveRemoteSessionState {
     pub session_id: String,
     pub peer_id: String,
     pub role: InputTunnelRole,
+    #[serde(default)]
+    pub direction: tetherly_core::RemoteSessionDirection,
+    #[serde(default)]
+    pub allow_control: bool,
     /// Host physical resolution — the viewer's viewport mapping baseline.
     pub screen_width: u32,
     pub screen_height: u32,

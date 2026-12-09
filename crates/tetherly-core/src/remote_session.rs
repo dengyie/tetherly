@@ -28,6 +28,41 @@ use crate::frame::{
 };
 use crate::input_tunnel::InputTunnelValidator;
 
+/// Peer capability token advertising support for desktop-initiated reverse mirroring.
+pub const REVERSE_MIRROR_CAP: &str = "reverse_mirror=1";
+/// Channel-level capability token on 45720 declaring the dialer pushes screen frames.
+pub const SCREEN_ROLE_SOURCE_CAP: &str = "screenrole=source";
+/// Channel-level capability token on 45719 declaring the dialer accepts reverse input.
+pub const INPUT_ROLE_TARGET_CAP: &str = "inputrole=target";
+
+pub fn session_cap(session_id: &str) -> String {
+    format!("session={session_id}")
+}
+
+pub fn parse_session_cap(caps: &[String]) -> Option<String> {
+    for cap in caps {
+        if let Some(raw) = cap.strip_prefix("session=") {
+            if let Ok(valid) = InputTunnelValidator::validate_session_id(raw) {
+                return Some(valid);
+            }
+        }
+    }
+    None
+}
+
+/// Direction of a remote desktop / mirror session negotiated on 45717.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteSessionDirection {
+    /// Standard ADR-138: requester views & controls responder (desktop → desktop or phone → desktop).
+    #[default]
+    Standard,
+    /// Phone → desktop mirror: requester (phone) pushes screen & accepts reverse control from responder.
+    PushMirror,
+    /// Desktop → phone mirror: requester (desktop) asks mobile responder to reverse-dial 45720/45719.
+    PullMirror,
+}
+
 /// Why the viewer initiated a remote session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -115,13 +150,38 @@ pub struct RemoteSessionRequestFrame {
     pub reason: RemoteSessionReason,
     #[serde(default)]
     pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<RemoteSessionDirection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_control: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keymap_profile: Option<String>,
 }
 
 impl RemoteSessionRequestFrame {
+    pub fn effective_direction(&self) -> RemoteSessionDirection {
+        self.direction.unwrap_or_default()
+    }
+
     pub fn sanitize(&mut self) {
         self.session_id = InputTunnelValidator::validate_session_id(&self.session_id)
             .unwrap_or_else(|_| String::new());
         self.client_device_id = self.client_device_id.trim().to_string();
+        self.keymap_profile = match self.keymap_profile.as_deref() {
+            Some(profile) => {
+                let clean = InputTunnelValidator::sanitize_reason(profile);
+                if clean == "unspecified" || clean.is_empty() {
+                    None
+                } else {
+                    Some(clean)
+                }
+            }
+            None => None,
+        };
     }
 
     pub fn to_frame(&self) -> Result<InnerFrame, CoreError> {
@@ -358,6 +418,11 @@ mod tests {
             client_device_id: "dev-mac-viewer".into(),
             reason: RemoteSessionReason::UserInitiated,
             timestamp_ms: TS,
+            direction: None,
+            allow_control: None,
+            screen_width: None,
+            screen_height: None,
+            keymap_profile: None,
         }
     }
 
@@ -519,5 +584,46 @@ mod tests {
         assert_eq!(json, "\"AllowRequired\"");
         let json = serde_json::to_string(&RemoteSessionReason::ApiTriggered).expect("json");
         assert_eq!(json, "\"ApiTriggered\"");
+    }
+
+    #[test]
+    fn request_backward_compat_and_reverse_mirror_roundtrip() {
+        // Legacy v0.6.2 payload without direction/allow_control/screen/keymap fields.
+        let legacy = br#"{"session_id":"rs-1","client_device_id":"dev-1","reason":"UserInitiated","timestamp_ms":42}"#;
+        let decoded = RemoteSessionRequestFrame::from_payload(legacy).expect("legacy json");
+        assert_eq!(
+            decoded.effective_direction(),
+            RemoteSessionDirection::Standard
+        );
+        assert_eq!(decoded.allow_control, None);
+
+        let push = RemoteSessionRequestFrame {
+            session_id: "mirror-1".into(),
+            client_device_id: "dev-android".into(),
+            reason: RemoteSessionReason::UserInitiated,
+            timestamp_ms: TS,
+            direction: Some(RemoteSessionDirection::PushMirror),
+            allow_control: Some(true),
+            screen_width: Some(1080),
+            screen_height: Some(2400),
+            keymap_profile: Some("identity".into()),
+        };
+        let frame = push.to_frame().expect("serialize push");
+        let back = RemoteSessionRequestFrame::from_frame(&frame).expect("deserialize push");
+        assert_eq!(push, back);
+        assert_eq!(
+            back.effective_direction(),
+            RemoteSessionDirection::PushMirror
+        );
+
+        assert_eq!(
+            parse_session_cap(&[
+                "screen".into(),
+                SCREEN_ROLE_SOURCE_CAP.into(),
+                session_cap("mirror-1"),
+            ]),
+            Some("mirror-1".to_string())
+        );
+        assert_eq!(parse_session_cap(&["session=bad;id".into()]), None);
     }
 }

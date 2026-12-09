@@ -587,6 +587,16 @@ pub enum UiEvent {
         reason: String,
         timestamp_ms: u64,
     },
+    RemoteMirrorRequested {
+        session_id: String,
+        peer_id: String,
+        peer_name: String,
+        peer_platform: String,
+        allow_control: bool,
+        screen_width: u32,
+        screen_height: u32,
+        timestamp_ms: u64,
+    },
     InputTunnelPolicyChanged {
         enabled: bool,
         allow_inbound_control: bool,

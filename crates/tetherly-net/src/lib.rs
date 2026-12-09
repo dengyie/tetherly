@@ -8,6 +8,7 @@ pub mod dispatch;
 pub mod error;
 pub mod filechan;
 pub mod mdns;
+pub mod relay;
 pub mod session;
 
 pub use codec::TaggedReader;
@@ -19,6 +20,10 @@ pub use filechan::{
     FILE_MAGIC_V2,
 };
 pub use mdns::SERVICE_TYPE;
+pub use relay::{
+    relay_accept, relay_dial, relay_register, run_relay_server, RelayChannel, RelayHostControl,
+    RelayServerConfig, DEFAULT_RELAY_PORT, RELAY_HANDSHAKE_TIMEOUT, RELAY_MAX_LINE_BYTES,
+};
 pub use session::{
     accept_session, configure_low_latency_tcp, dial_session, serve_pong_once, ActiveSession,
     SessionConfig, CONTROL_PORT, FILE_PORT, HANDSHAKE_TIMEOUT, INPUT_PORT, SCREEN_PORT,

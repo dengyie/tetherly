@@ -16,7 +16,7 @@ use crate::store::{
 use crate::telemetry::TrafficTelemetry;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tetherly_core::frame::{ping, pong, CapsUpdate, InnerFrame};
 use tetherly_core::liveness::Liveness;
@@ -268,6 +268,10 @@ impl Node {
         let initial_bandwidth_profiles = load_bandwidth_profiles(&cfg.data_dir);
         let initial_gesture_map = load_gesture_map(&cfg.data_dir);
         let initial_peer_names = crate::store::load_peer_names(&cfg.data_dir);
+        let mut initial_relay_config = crate::store::load_relay_config(&cfg.data_dir);
+        if cfg.relay.enabled || cfg.relay.addr.is_some() {
+            initial_relay_config = cfg.relay.clone();
+        }
         let shared = Arc::new(Shared {
             identity,
             cfg,
@@ -423,6 +427,7 @@ impl Node {
             screen_playback: Mutex::new(None),
             screen_last_frame: Mutex::new(None),
             screen_last_h264: Mutex::new(std::collections::VecDeque::new()),
+            screen_last_h264_idr: Mutex::new(None),
             screen_h264_discontinuity: AtomicBool::new(false),
             screen_h264_gen: AtomicU64::new(0),
             screen_h264_notify: Arc::new(tokio::sync::Notify::new()),
@@ -611,6 +616,7 @@ impl Node {
             screen_inline_encode_thread: std::sync::Mutex::new(String::new()),
             file_admission: Arc::new(Semaphore::new(FILE_HANDLER_LIMIT)),
             shutdown,
+            requested_exit_code: AtomicI32::new(0),
             overlay: Mutex::new(initial_overlay),
             ancs: Mutex::new(ancs),
             ancs_source,
@@ -745,6 +751,8 @@ impl Node {
             remote_session_auto_allowed: std::sync::atomic::AtomicBool::new(false),
             remote_session_input: Mutex::new(None),
             remote_session_starting: std::sync::atomic::AtomicBool::new(false),
+            pending_reverse_mirror: Mutex::new(None),
+            reverse_mirror_notify: tokio::sync::Notify::new(),
             remote_session_preset: Mutex::new(None),
             screen_last_error: Mutex::new(None),
             session_heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
@@ -812,6 +820,12 @@ impl Node {
             active_tray_sse: std::sync::atomic::AtomicUsize::new(0),
             reconcile_listeners_lock: AsyncMutex::new(()),
             bound_listener_handles: Mutex::new(HashMap::new()),
+            relay_config: Mutex::new(initial_relay_config),
+            relay_status: Mutex::new(RelayRuntimeStatus::default()),
+            relay_notify: Arc::new(tokio::sync::Notify::new()),
+            relay_synth_seq: AtomicU32::new(1),
+            airplay: Arc::new(crate::airplay::AirPlayManager::new()),
+            airplay_binary_override: Mutex::new(None),
         });
         Ok(Self { shared })
     }
@@ -823,6 +837,10 @@ impl Node {
     /// Subscribe to the shutdown signal.
     pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
         self.shared.shutdown.subscribe()
+    }
+
+    pub fn requested_exit_code(&self) -> i32 {
+        self.shared.requested_exit_code.load(Ordering::SeqCst)
     }
 
     pub fn clone_handle(&self) -> Self {
@@ -928,6 +946,7 @@ impl Node {
         } else {
             self.spawn_lan_listener_reconcile();
         }
+        self.spawn_relay();
         self.spawn_reconnect();
         self.spawn_clipboard_auto_sync();
         self.spawn_stale_temp_sweep();
@@ -962,7 +981,7 @@ impl Node {
             let addr = l.local_addr().ok();
             let handle =
                 node_file_accept_loop(self.clone_handle(), l, "file", |node, s, a| async move {
-                    node.accept_file(s, a).await
+                    node.accept_file_or_reverse_pull(s, a).await
                 });
             self.record_listener_handle(addr, handle);
         }
@@ -1154,7 +1173,7 @@ impl Node {
                             self.clone_handle(),
                             l,
                             "file",
-                            |n, s, a| async move { n.accept_file(s, a).await },
+                            |n, s, a| async move { n.accept_file_or_reverse_pull(s, a).await },
                         ),
                         "input" => node_accept_loop(
                             self.clone_handle(),
@@ -1191,7 +1210,7 @@ impl Node {
                             self.clone_handle(),
                             l,
                             "overlay file",
-                            |n, s, a| async move { n.accept_file(s, a).await },
+                            |n, s, a| async move { n.accept_file_or_reverse_pull(s, a).await },
                         ),
                         "input" => node_accept_loop(
                             self.clone_handle(),
@@ -1440,6 +1459,10 @@ impl Node {
             )
         };
 
+        self.shared
+            .requested_exit_code
+            .store(exit_code, Ordering::SeqCst);
+
         let node = self.clone_handle();
         // Clamp the hand-off window: the port bind retry budget on the new
         // daemon is ~1s (20 x 50ms), so a much larger delay would guarantee
@@ -1449,7 +1472,9 @@ impl Node {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
             node.shutdown();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // Safety net: if `node.run()` stalls during shutdown, force-exit with
+            // the requested code so the supervisor still respawns us.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             std::process::exit(exit_code);
         });
 
@@ -1481,8 +1506,17 @@ impl Node {
 
     pub(super) fn attach_with_direction<'a>(
         &'a self,
+        sess: ActiveSession,
+        direction: super::SessionDirection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        self.attach_with_direction_and_path(sess, direction, None)
+    }
+
+    pub(super) fn attach_with_direction_and_path<'a>(
+        &'a self,
         mut sess: ActiveSession,
         direction: super::SessionDirection,
+        path_override: Option<PathKind>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let peer_id = sess.peer_id.clone();
@@ -1495,24 +1529,35 @@ impl Node {
                 .expect("peer_platforms")
                 .insert(peer_id.clone(), platform.clone());
             let addr = sess.peer_addr;
-            if let std::net::IpAddr::V4(v4) = addr.ip() {
-                if tetherly_core::in_overlay(v4, &self.shared.cfg.overlay.cidrs) {
-                    self.shared
-                        .overlay_peer_cache
-                        .lock()
-                        .expect("overlay_peer_cache")
-                        .insert(v4, super::OverlayPeerScanEntry::KnownPeer(peer_id.clone()));
+            if path_override != Some(PathKind::Relay) {
+                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                    if tetherly_core::in_overlay(v4, &self.shared.cfg.overlay.cidrs) {
+                        self.shared
+                            .overlay_peer_cache
+                            .lock()
+                            .expect("overlay_peer_cache")
+                            .insert(v4, super::OverlayPeerScanEntry::KnownPeer(peer_id.clone()));
+                    }
                 }
             }
-            let incoming = path_kind(addr, &self.shared.cfg.overlay.cidrs);
+            let incoming =
+                path_override.unwrap_or_else(|| path_kind(addr, &self.shared.cfg.overlay.cidrs));
             let (tx, mut rx) = mpsc::channel::<InnerFrame>(SESSION_QUEUE_DEPTH);
             let replaced = {
                 let mut sessions = self.shared.sessions.lock().await;
                 let carried = {
                     let live = self.shared.live.lock().expect("live");
                     if let Some(cur) = live.get(&peer_id) {
-                        if cur.path == PathKind::Lan && incoming == PathKind::Overlay {
-                            debug!(peer = %peer_id, %addr, "keep LAN; drop overlay attach");
+                        if tetherly_core::prefer_existing(cur.path, incoming) == cur.path
+                            && cur.path != incoming
+                        {
+                            debug!(
+                                peer = %peer_id,
+                                %addr,
+                                existing = ?cur.path,
+                                ?incoming,
+                                "keep higher-priority path; drop attach"
+                            );
                             return false;
                         }
                         let channel_alive =
@@ -1565,6 +1610,11 @@ impl Node {
                 };
                 let (prev_file, prev_input, prev_screen, prev_caps, prev_rtt) =
                     carried.unwrap_or((None, None, None, Vec::new(), None));
+                let initial_caps = if prev_caps.is_empty() {
+                    sess.peer_hello.caps.clone()
+                } else {
+                    prev_caps
+                };
                 self.shared
                     .session_meta
                     .lock()
@@ -1582,7 +1632,7 @@ impl Node {
                         file_port: prev_file,
                         input_port: prev_input,
                         screen_port: prev_screen,
-                        caps: prev_caps,
+                        caps: initial_caps,
                         path: incoming,
                         rtt_ms: prev_rtt,
                         last_seen_ms: now_ms,
@@ -1606,6 +1656,7 @@ impl Node {
             match incoming {
                 PathKind::Lan => info!(peer = %peer_id, %addr, "path lan"),
                 PathKind::Overlay => info!(peer = %peer_id, %addr, "path overlay"),
+                PathKind::Relay => info!(peer = %peer_id, %addr, "path relay"),
             }
             if let Some(frame) = self.build_local_caps_frame() {
                 let _ = tx.try_send(frame);
@@ -2368,7 +2419,12 @@ impl Node {
                 }
             }
             SessionEvent::FileAccept(d) => {
-                debug!(transfer = %d.transfer_id, resume = ?d.resume_from, "peer accepted");
+                debug!(
+                    transfer = %d.transfer_id,
+                    resume = ?d.resume_from,
+                    reverse_pull = d.reverse_pull,
+                    "peer accepted"
+                );
                 self.on_peer_accepted_file(&d).await;
             }
             SessionEvent::FileReject(d) => {
@@ -2450,16 +2506,8 @@ impl Node {
                 if let Some(lan_ips_str) =
                     update.caps.iter().find_map(|c| c.strip_prefix("lanips="))
                 {
-                    let is_overlay = {
-                        self.shared
-                            .live
-                            .lock()
-                            .expect("live")
-                            .get(peer)
-                            .map(|p| p.path == PathKind::Overlay)
-                            .unwrap_or(false)
-                    };
-                    if is_overlay {
+                    let can_promote = self.peer_on_overlay(peer);
+                    if can_promote {
                         let ips = parse_valid_lan_promotion_ips(lan_ips_str);
                         if ips.is_empty() {
                             return Ok(());
@@ -2661,14 +2709,14 @@ impl Node {
         Ok(())
     }
 
-    /// True while the live session to `peer` runs over the overlay path.
+    /// True while the live session to `peer` runs over overlay or relay (promotable to LAN).
     fn peer_on_overlay(&self, peer: &DeviceId) -> bool {
         self.shared
             .live
             .lock()
             .expect("live")
             .get(peer)
-            .is_some_and(|p| p.path == PathKind::Overlay)
+            .is_some_and(|p| matches!(p.path, PathKind::Overlay | PathKind::Relay))
     }
 
     /// Handshake for an overlay→LAN promotion on an already-connected probe
@@ -3461,6 +3509,22 @@ mod tests {
         assert!(
             err.contains("update staging directory"),
             "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_requested_exit_code_defaults_zero_and_persists_through_shutdown() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("exit-code-persist");
+        assert_eq!(node.requested_exit_code(), 0);
+        node.shared
+            .requested_exit_code
+            .store(crate::platform::EXIT_HOT_RESTART, Ordering::SeqCst);
+        node.shutdown();
+        assert_eq!(
+            node.requested_exit_code(),
+            crate::platform::EXIT_HOT_RESTART
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,0 +1,4 @@
+module CTetherlyMobile {
+    header "../../../../crates/tetherly-android/include/tetherly_mobile.h"
+    export *
+}

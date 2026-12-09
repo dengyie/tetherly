@@ -1,0 +1,14 @@
+{
+  "$schema": "gen/schemas/desktop-schema.json",
+  "identifier": "phone-mirror",
+  "description": "Floating phone mirror window permissions for drag, always-on-top, resize, and close.",
+  "windows": [
+    "phone-mirror"
+  ],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-set-size",
+    "core:window:allow-close"
+  ]
+}

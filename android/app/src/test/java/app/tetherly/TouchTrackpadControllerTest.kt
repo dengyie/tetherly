@@ -1,0 +1,139 @@
+package app.tetherly
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TouchTrackpadControllerTest {
+    private class RecordingEmitter : TouchTrackpadController.InputEmitter {
+        val moves = mutableListOf<Pair<Int, Int>>()
+        val buttons = mutableListOf<Pair<Int, Boolean>>()
+        val wheels = mutableListOf<Pair<Int, Int>>()
+        var keyboardToggles = 0
+
+        override fun sendMove(x: Int, y: Int) {
+            moves += x to y
+        }
+
+        override fun sendButton(mask: Int, down: Boolean) {
+            buttons += mask to down
+        }
+
+        override fun sendWheel(dx: Int, dy: Int) {
+            wheels += dx to dy
+        }
+
+        override fun onToggleKeyboard() {
+            keyboardToggles += 1
+        }
+    }
+
+    @Test
+    fun pointerDeltaAcceleratesNonLinearlyAndClamps() {
+        val emitter = RecordingEmitter()
+        val ctrl = TouchTrackpadController(emitter)
+        ctrl.setCursor(5000, 5000)
+
+        // Slow precision movement (10px in 50ms -> v = 0.2 px/ms)
+        ctrl.onPointerDelta(10f, 0f, 50L)
+        val slowDx = ctrl.cursorX - 5000
+        assertTrue("slow delta should advance cursor", slowDx > 0)
+
+        // Reset and apply fast swipe of same distance in 2ms (v = 5.0 px/ms)
+        ctrl.setCursor(5000, 5000)
+        ctrl.onPointerDelta(10f, 0f, 2L)
+        val fastDx = ctrl.cursorX - 5000
+        assertTrue("fast swipe should accelerate more than slow move", fastDx > slowDx)
+
+        // Clamp upper & lower bounds
+        ctrl.onPointerDelta(100_000f, 100_000f, 10L)
+        assertEquals(10_000, ctrl.cursorX)
+        assertEquals(10_000, ctrl.cursorY)
+
+        ctrl.onPointerDelta(-100_000f, -100_000f, 10L)
+        assertEquals(0, ctrl.cursorX)
+        assertEquals(0, ctrl.cursorY)
+    }
+
+    @Test
+    fun tapsDragScrollAndKeyboardGesturesEmitExpectedEvents() {
+        val emitter = RecordingEmitter()
+        val ctrl = TouchTrackpadController(emitter)
+
+        ctrl.onTap()
+        assertEquals(
+            listOf(
+                TouchTrackpadController.BTN_LEFT to true,
+                TouchTrackpadController.BTN_LEFT to false,
+            ),
+            emitter.buttons,
+        )
+
+        emitter.buttons.clear()
+        ctrl.onTwoFingerTap()
+        assertEquals(
+            listOf(
+                TouchTrackpadController.BTN_RIGHT to true,
+                TouchTrackpadController.BTN_RIGHT to false,
+            ),
+            emitter.buttons,
+        )
+
+        emitter.buttons.clear()
+        ctrl.setDragActive(true)
+        assertTrue(ctrl.dragActive)
+        assertEquals(listOf(TouchTrackpadController.BTN_LEFT to true), emitter.buttons)
+        // Tapping while dragActive drops the drag
+        ctrl.onTap()
+        assertFalse(ctrl.dragActive)
+        assertEquals(
+            listOf(
+                TouchTrackpadController.BTN_LEFT to true,
+                TouchTrackpadController.BTN_LEFT to false,
+            ),
+            emitter.buttons,
+        )
+
+        ctrl.onThreeFingerTap()
+        assertEquals(1, emitter.keyboardToggles)
+
+        ctrl.onTwoFingerScroll(0f, 36f)
+        assertEquals(listOf(0 to 3), emitter.wheels)
+    }
+
+    @Test
+    fun directTouchAndPinchZoomClampProperly() {
+        val emitter = RecordingEmitter()
+        val ctrl = TouchTrackpadController(emitter)
+        ctrl.mode = ControlMode.DIRECT_TOUCH
+
+        ctrl.onDirectTouch(1234, 5678, down = true, move = false)
+        assertEquals(1234, ctrl.cursorX)
+        assertEquals(5678, ctrl.cursorY)
+        assertEquals(listOf(1234 to 5678), emitter.moves)
+        assertEquals(listOf(TouchTrackpadController.BTN_LEFT to true), emitter.buttons)
+
+        ctrl.onDirectTouch(1500, 6000, down = false, move = true)
+        assertEquals(1500, ctrl.cursorX)
+        assertEquals(6000, ctrl.cursorY)
+        assertEquals(1, emitter.buttons.size)
+
+        ctrl.onDirectTouch(20_000, -50, down = false, move = false)
+        assertEquals(10_000, ctrl.cursorX)
+        assertEquals(0, ctrl.cursorY)
+        assertEquals(TouchTrackpadController.BTN_LEFT to false, emitter.buttons.last())
+
+        ctrl.onPinchZoom(2.5f)
+        assertEquals(2.5f, ctrl.zoomScale, 0.001f)
+        ctrl.onPinchZoom(10.0f)
+        assertEquals(4.0f, ctrl.zoomScale, 0.001f)
+        ctrl.updatePan(25f, -40f, maxPanX = 100f, maxPanY = 100f)
+        assertEquals(25f, ctrl.panX, 0.001f)
+        assertEquals(-40f, ctrl.panY, 0.001f)
+        ctrl.onPinchZoom(0.1f)
+        assertEquals(1.0f, ctrl.zoomScale, 0.001f)
+        assertEquals(0.0f, ctrl.panX, 0.001f)
+        assertEquals(0.0f, ctrl.panY, 0.001f)
+    }
+}

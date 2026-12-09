@@ -31,6 +31,17 @@ pub(super) async fn get_screen_status(node: &Node) -> Handled {
     ))
 }
 
+/// `GET /remote/session/audio`: bidirectional screen audio status & counters.
+pub(super) async fn get_remote_session_audio(node: &Node) -> Handled {
+    Ok(json(200, &node.remote_session_audio_status()))
+}
+
+/// `PATCH /remote/session/audio`: toggle screen audio enabled/muted state.
+pub(super) async fn patch_remote_session_audio(node: &Node, body: &[u8]) -> Handled {
+    let patch = parse_body::<RemoteSessionAudioPatch>(body)?;
+    Ok(json(200, &node.patch_remote_session_audio(patch)))
+}
+
 /// `GET /screen/frame` (ADR-138): long-poll for the latest decoded RGBA8 viewer
 /// frame newer than `?after_seq=` (`?timeout_ms=`, max 5000ms).
 ///

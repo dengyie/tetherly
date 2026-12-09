@@ -30,6 +30,15 @@ pub const TYPE_SCREEN_ANNOTATION: u16 = 0x050a;
 pub const TYPE_SCREEN_DISPLAYS: u16 = 0x050b;
 /// Peer capability token advertising `TYPE_SCREEN_DISPLAYS` support in `CapsUpdate`.
 pub const SCREEN_DISPLAYS_CAP: &str = "screendisplays=1";
+/// Screen audio channel inner type (bidirectional 48kHz PCM S16LE).
+pub const TYPE_SCREEN_AUDIO: u16 = 0x050c;
+/// Peer capability token advertising `TYPE_SCREEN_AUDIO` support.
+pub const SCREEN_AUDIO_CAP: &str = "screenaudio=1";
+pub const AUDIO_MAGIC: [u8; 4] = *b"TMA1";
+pub const AUDIO_PROTO: u8 = 1;
+pub const AUDIO_CODEC_PCM_S16LE: u8 = 1;
+pub const AUDIO_HEADER_LEN: usize = 27;
+pub const AUDIO_MAX_PAYLOAD: usize = 32 * 1024;
 
 pub const SCREEN_MAGIC: [u8; 4] = *b"TMV1";
 pub const SCREEN_PROTO: u8 = 1;
@@ -393,6 +402,7 @@ pub fn is_screen_type(ty: u16) -> bool {
             | TYPE_SCREEN_PROFILE
             | TYPE_SCREEN_ANNOTATION
             | TYPE_SCREEN_DISPLAYS
+            | TYPE_SCREEN_AUDIO
     )
 }
 
@@ -2018,6 +2028,105 @@ impl ScreenDisplaysFrame {
     }
 }
 
+/// Bidirectional screen audio PCM chunk (`TYPE_SCREEN_AUDIO`, 27-byte `TMA1` header).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenAudioFrame {
+    pub seq: u64,
+    pub pts_us: u64,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub codec: u8,
+    pub pcm: Vec<u8>,
+}
+
+impl ScreenAudioFrame {
+    fn validate(&self) -> Result<(), CoreError> {
+        if !(8_000..=192_000).contains(&self.sample_rate) {
+            return Err(CoreError::ScreenFrame);
+        }
+        if !(1..=2).contains(&self.channels) {
+            return Err(CoreError::ScreenFrame);
+        }
+        if self.codec != AUDIO_CODEC_PCM_S16LE {
+            return Err(CoreError::ScreenFrame);
+        }
+        if self.pcm.is_empty() {
+            return Err(CoreError::ScreenFrame);
+        }
+        if self.pcm.len() > AUDIO_MAX_PAYLOAD {
+            return Err(CoreError::ScreenTooLarge);
+        }
+        if self.pcm.len() % (self.channels as usize * 2) != 0 {
+            return Err(CoreError::ScreenFrame);
+        }
+        Ok(())
+    }
+
+    pub fn encode_payload(&self) -> Result<Vec<u8>, CoreError> {
+        self.validate()?;
+        let mut out = Vec::with_capacity(AUDIO_HEADER_LEN + self.pcm.len());
+        out.extend_from_slice(&AUDIO_MAGIC);
+        out.push(AUDIO_PROTO);
+        out.extend_from_slice(&self.seq.to_be_bytes());
+        out.extend_from_slice(&self.pts_us.to_be_bytes());
+        out.extend_from_slice(&self.sample_rate.to_be_bytes());
+        out.push(self.channels);
+        out.push(self.codec);
+        out.extend_from_slice(&self.pcm);
+        Ok(out)
+    }
+
+    /// Encode as a non-mandatory `InnerFrame` (`flags: 0`) so older peers ignore
+    /// unknown `TYPE_SCREEN_AUDIO` frames cleanly instead of dropping the channel.
+    pub fn to_frame(&self) -> Result<InnerFrame, CoreError> {
+        let payload = self.encode_payload()?;
+        if payload.len() > INNER_PAYLOAD_MAX {
+            return Err(CoreError::ScreenTooLarge);
+        }
+        Ok(InnerFrame {
+            ty: TYPE_SCREEN_AUDIO,
+            flags: 0,
+            msg_id: 0,
+            payload,
+        })
+    }
+
+    pub fn from_frame(frame: &InnerFrame) -> Result<Self, CoreError> {
+        if frame.ty != TYPE_SCREEN_AUDIO {
+            return Err(CoreError::ScreenFrame);
+        }
+        Self::decode_payload(&frame.payload)
+    }
+
+    pub fn decode_payload(payload: &[u8]) -> Result<Self, CoreError> {
+        if payload.len() < AUDIO_HEADER_LEN {
+            return Err(CoreError::TruncatedFrame);
+        }
+        if payload[0..4] != AUDIO_MAGIC {
+            return Err(CoreError::ScreenFrame);
+        }
+        if payload[4] != AUDIO_PROTO {
+            return Err(CoreError::UnsupportedProto);
+        }
+        let seq = u64::from_be_bytes(payload[5..13].try_into().unwrap());
+        let pts_us = u64::from_be_bytes(payload[13..21].try_into().unwrap());
+        let sample_rate = u32::from_be_bytes(payload[21..25].try_into().unwrap());
+        let channels = payload[25];
+        let codec = payload[26];
+        let pcm = payload[AUDIO_HEADER_LEN..].to_vec();
+        let frame = Self {
+            seq,
+            pts_us,
+            sample_rate,
+            channels,
+            codec,
+            pcm,
+        };
+        frame.validate()?;
+        Ok(frame)
+    }
+}
+
 #[cfg(test)]
 mod displays_wire_tests {
     use super::*;
@@ -2049,5 +2158,125 @@ mod displays_wire_tests {
         assert_eq!(decoded.active_display_id, 1);
         assert_eq!(decoded.displays.len(), SCREEN_MAX_DISPLAYS);
         assert!(decoded.displays.iter().all(|d| d.title.len() <= 64));
+    }
+
+    #[test]
+    fn screen_audio_frame_roundtrips_and_rejects_invalid() {
+        let audio = ScreenAudioFrame {
+            seq: 42,
+            pts_us: 1_234_567,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: AUDIO_CODEC_PCM_S16LE,
+            pcm: vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80],
+        };
+        let frame = audio.to_frame().unwrap();
+        assert_eq!(frame.ty, TYPE_SCREEN_AUDIO);
+        assert_eq!(frame.flags, 0);
+        assert!(is_screen_type(frame.ty));
+        let decoded = ScreenAudioFrame::from_frame(&frame).unwrap();
+        assert_eq!(decoded, audio);
+
+        // Mono round-trip at 44.1 kHz
+        let mono = ScreenAudioFrame {
+            seq: 1,
+            pts_us: 0,
+            sample_rate: 44_100,
+            channels: 1,
+            codec: AUDIO_CODEC_PCM_S16LE,
+            pcm: vec![1, 2, 3, 4],
+        };
+        assert_eq!(
+            ScreenAudioFrame::from_frame(&mono.to_frame().unwrap()).unwrap(),
+            mono
+        );
+
+        // Wrong frame type
+        let mut wrong_ty = frame.clone();
+        wrong_ty.ty = TYPE_SCREEN_FRAME;
+        assert!(matches!(
+            ScreenAudioFrame::from_frame(&wrong_ty),
+            Err(CoreError::ScreenFrame)
+        ));
+
+        // Truncated payload
+        assert!(matches!(
+            ScreenAudioFrame::decode_payload(&frame.payload[..AUDIO_HEADER_LEN - 1]),
+            Err(CoreError::TruncatedFrame)
+        ));
+
+        // Bad magic
+        let mut bad_magic = frame.payload.clone();
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            ScreenAudioFrame::decode_payload(&bad_magic),
+            Err(CoreError::ScreenFrame)
+        ));
+
+        // Unsupported proto
+        let mut bad_proto = frame.payload.clone();
+        bad_proto[4] = 99;
+        assert!(matches!(
+            ScreenAudioFrame::decode_payload(&bad_proto),
+            Err(CoreError::UnsupportedProto)
+        ));
+
+        // Out-of-bounds sample rate
+        let bad_rate = ScreenAudioFrame {
+            sample_rate: 7_999,
+            ..audio.clone()
+        };
+        assert!(matches!(bad_rate.to_frame(), Err(CoreError::ScreenFrame)));
+        let bad_rate_hi = ScreenAudioFrame {
+            sample_rate: 192_001,
+            ..audio.clone()
+        };
+        assert!(matches!(
+            bad_rate_hi.to_frame(),
+            Err(CoreError::ScreenFrame)
+        ));
+
+        // Invalid channels
+        for ch in [0u8, 3u8] {
+            let bad_ch = ScreenAudioFrame {
+                channels: ch,
+                ..audio.clone()
+            };
+            assert!(matches!(bad_ch.to_frame(), Err(CoreError::ScreenFrame)));
+        }
+
+        // Unsupported codec
+        let bad_codec = ScreenAudioFrame {
+            codec: 2,
+            ..audio.clone()
+        };
+        assert!(matches!(bad_codec.to_frame(), Err(CoreError::ScreenFrame)));
+
+        // Empty PCM
+        let empty_pcm = ScreenAudioFrame {
+            pcm: Vec::new(),
+            ..audio.clone()
+        };
+        assert!(matches!(empty_pcm.to_frame(), Err(CoreError::ScreenFrame)));
+
+        // Unaligned S16LE PCM for stereo (6 bytes is not divisible by 4)
+        let unaligned_pcm = ScreenAudioFrame {
+            pcm: vec![0u8; 6],
+            ..audio.clone()
+        };
+        assert!(matches!(
+            unaligned_pcm.to_frame(),
+            Err(CoreError::ScreenFrame)
+        ));
+
+        // Oversize payload (> AUDIO_MAX_PAYLOAD)
+        let oversize = ScreenAudioFrame {
+            pcm: vec![0u8; AUDIO_MAX_PAYLOAD + 4],
+            ..audio
+        };
+        assert!(matches!(
+            oversize.to_frame(),
+            Err(CoreError::ScreenTooLarge)
+        ));
     }
 }

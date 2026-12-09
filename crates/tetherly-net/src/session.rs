@@ -52,7 +52,7 @@ pub fn configure_low_latency_tcp(stream: &TcpStream) {
     let _ = sock.set_send_buffer_size(32 * 1024);
     let _ = sock.set_recv_buffer_size(32 * 1024);
     let _ = sock.set_tos_v4(0xB8);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "ios", target_os = "tvos", target_os = "watchos")))]
     {
         let _ = sock.set_tclass_v6(0xB8);
     }

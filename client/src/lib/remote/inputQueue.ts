@@ -39,6 +39,7 @@ export type RemoteInputQueueOptions = {
   send: (events: RemoteInputItem[]) => Promise<unknown>;
   isActive: () => boolean;
   canSendMove?: () => boolean;
+  onError?: (err: unknown) => void;
   maxQueue?: number;
   batchSize?: number;
   retryDelaysMs?: readonly number[];
@@ -160,7 +161,7 @@ export class RemoteInputQueue {
         batch = [];
         this.retryCount = 0;
       }
-    } catch {
+    } catch (err) {
       if (this._epoch !== flushEpoch) return;
       const keep = batch.filter((e) => e.kind !== "move");
       if (keep.length > 0) {
@@ -185,6 +186,9 @@ export class RemoteInputQueue {
         );
         this.queue.length = 0;
         this.retryCount = 0;
+        if (hadNonReleaseInput) {
+          this.opts.onError?.(err);
+        }
         if (this.opts.isActive() && hadNonReleaseInput) {
           void this.opts.send([{ kind: "release_all" }]).catch(() => {});
         }

@@ -950,6 +950,7 @@ mod tests {
             advertise: false,
             reconnect: false,
             overlay: OverlayConfig::default(),
+            relay: crate::store::RelayConfig::default(),
             ancs: None,
             ancs_peripheral: "test".into(),
             screen_source,

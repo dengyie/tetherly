@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum LinkPath {
     Lan,
     Overlay,
+    Relay,
 }
 
 /// One device this node knows about: trusted, live, discovered or blocked.
@@ -112,6 +113,21 @@ pub struct PinGrant {
     pub pin: String,
     #[cfg_attr(test, ts(type = "number"))]
     pub expires_in_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub pair_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub addrs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub relay_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub device_id: Option<String>,
 }
 
 // ---- §156a: profiles domain ----

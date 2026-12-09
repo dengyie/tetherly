@@ -517,8 +517,38 @@ mod commands {
         let g = PinGrant {
             pin: "1234-5678".into(),
             expires_in_secs: 60,
+            pair_uri: None,
+            addrs: None,
+            port: None,
+            relay_addr: None,
+            device_id: None,
         };
-        assert_eq!(serde_json::to_value(&g).unwrap()["pin"], "1234-5678");
+        let gv = serde_json::to_value(&g).unwrap();
+        assert_eq!(gv["pin"], "1234-5678");
+        assert!(gv.get("pair_uri").is_none());
+        assert!(gv.get("addrs").is_none());
+        assert!(gv.get("port").is_none());
+        assert!(gv.get("relay_addr").is_none());
+        assert!(gv.get("device_id").is_none());
+
+        let g_full = PinGrant {
+            pin: "1234-5678".into(),
+            expires_in_secs: 60,
+            pair_uri: Some(
+                "tetherly://pair?addrs=192.168.1.50&port=45717&pin=1234-5678&name=desk".into(),
+            ),
+            addrs: Some(vec!["192.168.1.50".into()]),
+            port: Some(45717),
+            relay_addr: Some("relay.example.com:45721".into()),
+            device_id: Some("tdev_host1".into()),
+        };
+        let g_full_val = serde_json::to_value(&g_full).unwrap();
+        assert_eq!(g_full_val["port"], 45717);
+        assert_eq!(g_full_val["addrs"], json!(["192.168.1.50"]));
+        assert_eq!(g_full_val["relay_addr"], "relay.example.com:45721");
+        assert_eq!(g_full_val["device_id"], "tdev_host1");
+        let g_full_back: PinGrant = serde_json::from_value(g_full_val).unwrap();
+        assert_eq!(g_full_back, g_full);
     }
 
     #[test]
@@ -2296,12 +2326,45 @@ fn remote_desktop_and_profile_patch_contract_round_trips() {
             { "kind": "wheel", "dx": 0, "dy": -2 },
             { "kind": "key", "code": 65, "down": true, "mods": 0 },
             { "kind": "text", "text": "你好🌍" },
-            { "kind": "release_all" }
+            { "kind": "release_all" },
+            { "kind": "touch", "pointer_id": 0, "action": 0, "x": 5400, "y": 1200, "pressure": 65535 },
+            { "kind": "touch", "pointer_id": 1, "action": 2, "x": 100, "y": 200 },
+            { "kind": "device_action", "action": 1 }
         ]
     });
     let inp_req: RemoteSessionInputRequest = serde_json::from_value(item_json).unwrap();
-    assert_eq!(inp_req.events.len(), 6);
+    assert_eq!(inp_req.events.len(), 9);
     assert!(matches!(inp_req.events[4], RemoteInputItem::Text { ref text } if text == "你好🌍"));
+    assert!(matches!(
+        inp_req.events[6],
+        RemoteInputItem::Touch {
+            pointer_id: 0,
+            action: 0,
+            x: 5400,
+            y: 1200,
+            pressure: Some(65535)
+        }
+    ));
+    assert!(matches!(
+        inp_req.events[7],
+        RemoteInputItem::Touch {
+            pointer_id: 1,
+            action: 2,
+            x: 100,
+            y: 200,
+            pressure: None
+        }
+    ));
+    assert!(matches!(
+        inp_req.events[8],
+        RemoteInputItem::DeviceAction { action: 1 }
+    ));
+    let touch_rt: RemoteInputItem =
+        serde_json::from_value(serde_json::to_value(&inp_req.events[6]).unwrap()).unwrap();
+    assert_eq!(touch_rt, inp_req.events[6]);
+    let da_rt: RemoteInputItem =
+        serde_json::from_value(serde_json::to_value(&inp_req.events[8]).unwrap()).unwrap();
+    assert_eq!(da_rt, inp_req.events[8]);
     assert!(
         serde_json::from_value::<RemoteSessionInputRequest>(json!({"events": [], "x": 1})).is_err()
     );
@@ -2326,11 +2389,17 @@ fn remote_desktop_and_profile_patch_contract_round_trips() {
         rx_frames: 120,
         rx_bytes: 204_800,
         stream_error: None,
+        direction: Some("push_mirror".into()),
+        allow_control: Some(true),
+        peer_platform: Some("android".into()),
         message: "ok".into(),
         timestamp_ms: 2,
     };
     let rs_val = serde_json::to_value(&rs).unwrap();
     assert!(rs_val.get("stream_error").is_none());
+    assert_eq!(rs_val["direction"], "push_mirror");
+    assert_eq!(rs_val["allow_control"], true);
+    assert_eq!(rs_val["peer_platform"], "android");
     let rs_back: RemoteSessionStatus = serde_json::from_value(rs_val).unwrap();
     assert_eq!(rs_back, rs);
 
@@ -2401,4 +2470,78 @@ fn remote_desktop_and_profile_patch_contract_round_trips() {
         api_ts.contains("codec?: string"),
         "ScreenStatus/RemoteSessionStatus codec must be optional string in TS"
     );
+    assert!(
+        api_ts.contains("\"kind\": \"touch\"") && api_ts.contains("\"kind\": \"device_action\""),
+        "RemoteInputItem must export touch & device_action in TS"
+    );
+    assert!(
+        api_ts.contains("pair_uri?: string") && api_ts.contains("addrs?: Array<string>"),
+        "PinGrant must export optional pair_uri/addrs/port in TS"
+    );
+    assert!(
+        api_ts.contains("direction?: string")
+            && api_ts.contains("allow_control?: boolean")
+            && api_ts.contains("peer_platform?: string"),
+        "RemoteSessionStatus must export optional direction/allow_control/peer_platform in TS"
+    );
+    assert!(
+        api_ts.contains("\"relay\"")
+            && api_ts.contains("relay_addr?: string")
+            && api_ts.contains("RelayStatus")
+            && api_ts.contains("RelayConfigPatch")
+            && api_ts.contains("AirPlayStatus")
+            && api_ts.contains("AirPlayStartRequest"),
+        "Relay and AirPlay Wave 3-5 contract types must be exported in TS"
+    );
+}
+
+#[test]
+fn relay_and_airplay_contracts_roundtrip_and_reject_unknown_fields() {
+    use serde_json::json;
+    use tetherly_api::*;
+
+    assert_eq!(
+        serde_json::to_value(LinkPath::Relay).unwrap(),
+        json!("relay")
+    );
+
+    let rs = RelayStatus {
+        enabled: true,
+        connected: true,
+        addr: Some("relay.example.com:45721".into()),
+        has_token: true,
+        last_error: None,
+    };
+    let rs_val = serde_json::to_value(&rs).unwrap();
+    assert!(rs_val.get("last_error").is_none());
+    let rs_back: RelayStatus = serde_json::from_value(rs_val).unwrap();
+    assert_eq!(rs_back, rs);
+
+    let patch: RelayConfigPatch =
+        serde_json::from_value(json!({"enabled": true, "addr": "1.2.3.4:45721"})).unwrap();
+    assert!(!patch.is_empty());
+    assert!(serde_json::from_value::<RelayConfigPatch>(json!({}))
+        .unwrap()
+        .is_empty());
+    assert!(serde_json::from_value::<RelayConfigPatch>(json!({"bogus": 1})).is_err());
+
+    let ap = AirPlayStatus {
+        available: true,
+        binary_path: Some("/usr/local/bin/uxplay-mini".into()),
+        running: false,
+        service_name: "Tetherly AirPlay".into(),
+        rtp_port: Some(5000),
+        frames_rx: 42,
+        width: 1920,
+        height: 1080,
+        last_error: None,
+    };
+    let ap_back: AirPlayStatus =
+        serde_json::from_value(serde_json::to_value(&ap).unwrap()).unwrap();
+    assert_eq!(ap_back, ap);
+
+    let start: AirPlayStartRequest =
+        serde_json::from_value(json!({"service_name": "Desk"})).unwrap();
+    assert_eq!(start.service_name.as_deref(), Some("Desk"));
+    assert!(serde_json::from_value::<AirPlayStartRequest>(json!({"unknown": true})).is_err());
 }

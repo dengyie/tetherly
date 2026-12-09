@@ -97,6 +97,7 @@ fn cfg(dir: PathBuf, name: &str, overlay: OverlayConfig) -> NodeConfig {
         screen_display_id: 0,
         screen_sink: None,
         input_sink: None,
+        relay: tetherly_node::store::RelayConfig::default(),
     }
 }
 

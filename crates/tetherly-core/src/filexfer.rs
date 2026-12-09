@@ -265,6 +265,7 @@ impl FileHub {
         Ok(FileDecision {
             transfer_id: transfer_id.to_string(),
             resume_from: resume,
+            reverse_pull: false,
         })
     }
 
@@ -296,6 +297,7 @@ impl FileHub {
         Ok(FileDecision {
             transfer_id: transfer_id.to_string(),
             resume_from: Some(total),
+            reverse_pull: false,
         })
     }
 
@@ -311,6 +313,7 @@ impl FileHub {
         Ok(FileDecision {
             transfer_id: transfer_id.to_string(),
             resume_from: None,
+            reverse_pull: false,
         })
     }
 

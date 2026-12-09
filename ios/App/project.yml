@@ -1,0 +1,50 @@
+name: TetherlyIOSApp
+options:
+  bundleIdPrefix: app.tetherly.ios
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TETHERLY_APP_BUNDLE_ID: app.tetherly.ios
+    TETHERLY_APP_GROUP_ID: group.app.tetherly.shared
+    DEVELOPMENT_TEAM: ""
+packages:
+  TetherlyIOS:
+    path: ../TetherlyIOS
+targets:
+  TetherlyApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: TetherlyApp/TetherlyAppMain.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(TETHERLY_APP_BUNDLE_ID)
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - "-ObjC"
+          - "-lresolv"
+    info:
+      path: TetherlyApp/Info.plist
+    entitlements:
+      path: TetherlyApp/TetherlyApp.entitlements
+    dependencies:
+      - package: TetherlyIOS
+      - framework: ../TetherlyIOS/Frameworks/TetherlyMobile.xcframework
+        embed: false
+      - target: BroadcastUpload
+        embed: true
+  BroadcastUpload:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ../TetherlyIOS/BroadcastExtension/SampleHandler.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(TETHERLY_APP_BUNDLE_ID).BroadcastUpload
+    info:
+      path: BroadcastUpload/Info.plist
+    entitlements:
+      path: BroadcastUpload/BroadcastUpload.entitlements

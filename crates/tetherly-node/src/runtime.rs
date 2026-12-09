@@ -14,13 +14,13 @@ use crate::store::{
     ActionPolicy, AudioRoutingPolicy, AutoAcceptPolicy, BandwidthProfileTable, BatteryPolicy,
     BenchPolicy, CameraPolicy, ClipboardPolicy, FocusPolicy, HandoffInboxTable, HandoffPolicy,
     InputTunnelPolicy, LocalActionDefinition, LocatorPolicy, MediaControlPolicy, MicrophonePolicy,
-    ProfileTable, RouteTable, TopologyLayout, TopologyPolicy, VirtualDisplayPolicy,
+    ProfileTable, RelayConfig, RouteTable, TopologyLayout, TopologyPolicy, VirtualDisplayPolicy,
 };
 use crate::telemetry::TrafficTelemetry;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tetherly_core::frame::InnerFrame;
@@ -68,6 +68,7 @@ mod media;
 mod messages;
 mod notify;
 mod overlay;
+mod relay;
 mod remote_session;
 mod routes;
 mod screen_control;
@@ -101,6 +102,7 @@ pub use locate::*;
 pub use media::*;
 pub use messages::*;
 pub use notify::*;
+pub use relay::RelayRuntimeStatus;
 pub use remote_session::RemoteSessionStartReport;
 pub use routes::*;
 pub use screen_dto::*;
@@ -162,6 +164,8 @@ pub struct NodeConfig {
     pub ui_port: u16,
     /// EasyTier sidecar. Missing binary/RPC is success (LAN only).
     pub overlay: OverlayConfig,
+    /// Optional self-hosted blind E2E relay.
+    pub relay: RelayConfig,
     /// ANCS link to a phone. `None` until the platform BLE layer is attached;
     /// tests attach a `MemoryAncsTransport`.
     pub ancs: Option<Arc<dyn AncsTransport>>,
@@ -262,6 +266,7 @@ impl Default for NodeConfig {
             reconnect: true,
             ui_port: 45716,
             overlay: OverlayConfig::default(),
+            relay: RelayConfig::default(),
             ancs: None,
             ancs_peripheral: "local-iphone".into(),
             screen_source: None,
@@ -522,6 +527,16 @@ pub(crate) struct H264AccessUnit {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingReverseMirror {
+    pub peer_id: DeviceId,
+    pub session_id: String,
+    pub allow_control: bool,
+    pub expires_at_ms: u64,
+    pub screen_attached: bool,
+    pub input_attached: bool,
+}
+
 struct Shared {
     identity: Identity,
     cfg: NodeConfig,
@@ -623,6 +638,9 @@ struct Shared {
     pub(crate) screen_frame_gen: AtomicU64,
     /// Queued H.264 Annex-B access units received from the remote peer (for WebCodecs pass-through).
     pub(crate) screen_last_h264: Mutex<std::collections::VecDeque<(u64, H264AccessUnit)>>,
+    /// Latest H.264 IDR access unit cached for cold WebCodecs viewers attaching
+    /// after >60 P-frames have evicted the opening IDR from `screen_last_h264`.
+    pub(crate) screen_last_h264_idr: Mutex<Option<H264AccessUnit>>,
     /// Set when the H.264 FIFO ring overflows or clears so the next packet flags discontinuity.
     pub(crate) screen_h264_discontinuity: AtomicBool,
     /// Monotonic generation counter for `screen_last_h264`.
@@ -1003,6 +1021,7 @@ struct Shared {
     /// number of pre-auth sockets beyond the process-wide bound.
     file_admission: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
+    requested_exit_code: AtomicI32,
     overlay: Mutex<OverlayStatus>,
     /// ANCS ingress. Present only when a transport was attached.
     ancs: Mutex<Option<AncsIngress>>,
@@ -1123,6 +1142,10 @@ struct Shared {
     /// Single-flight gate preventing concurrent `remote_session_start` calls
     /// from racing across `.await` points.
     pub(crate) remote_session_starting: std::sync::atomic::AtomicBool,
+    /// ADR-140: Fail-closed authorization slot for mobile peers dialing 45720
+    /// (`screenrole=source`) and 45719 (`inputrole=target`) in reverse.
+    pub(crate) pending_reverse_mirror: Mutex<Option<PendingReverseMirror>>,
+    pub(crate) reverse_mirror_notify: tokio::sync::Notify,
     /// Active remote session quality preset name (e.g. "smooth").
     pub(crate) remote_session_preset: Mutex<Option<String>>,
     /// Most recent fatal/active screen stream error message surfaced to remote status callers.
@@ -1316,6 +1339,12 @@ struct Shared {
     /// their bound `SocketAddr` so evicted/stale interfaces stop accepting and
     /// drop their underlying OS listener before any rebind on the same IP.
     pub(crate) bound_listener_handles: Mutex<HashMap<SocketAddr, tokio::task::AbortHandle>>,
+    relay_config: Mutex<RelayConfig>,
+    relay_status: Mutex<RelayRuntimeStatus>,
+    relay_notify: Arc<tokio::sync::Notify>,
+    relay_synth_seq: AtomicU32,
+    pub(crate) airplay: Arc<crate::airplay::AirPlayManager>,
+    pub(crate) airplay_binary_override: Mutex<Option<String>>,
 }
 
 /// Value of `Shared.pending_drag_drops`.
@@ -1327,7 +1356,57 @@ pub(crate) struct PendingDragDrop {
     pub(crate) remaining: u32,
 }
 
+/// Per-node bidirectional screen audio state (keyed by `Shared` heap address
+/// and cleaned on `Drop` so `lifecycle.rs` needs no edits).
+pub(crate) struct ScreenAudioState {
+    pub(crate) enabled: AtomicBool,
+    pub(crate) muted: AtomicBool,
+    pub(crate) frames_tx: AtomicU64,
+    pub(crate) frames_rx: AtomicU64,
+    pub(crate) backend: Mutex<String>,
+}
+
+impl Default for ScreenAudioState {
+    fn default() -> Self {
+        let backend = if crate::screen::audio::WasapiLoopbackCapture::is_supported() {
+            "wasapi"
+        } else {
+            "unavailable"
+        };
+        Self {
+            enabled: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
+            frames_tx: AtomicU64::new(0),
+            frames_rx: AtomicU64::new(0),
+            backend: Mutex::new(backend.to_string()),
+        }
+    }
+}
+
+fn screen_audio_registry() -> &'static Mutex<HashMap<usize, Arc<ScreenAudioState>>> {
+    static REG: std::sync::OnceLock<Mutex<HashMap<usize, Arc<ScreenAudioState>>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = screen_audio_registry().lock() {
+            reg.remove(&(self as *const Shared as usize));
+        }
+    }
+}
+
 impl Shared {
+    pub(crate) fn screen_audio(&self) -> Arc<ScreenAudioState> {
+        let key = self as *const Shared as usize;
+        let mut reg = screen_audio_registry()
+            .lock()
+            .expect("screen_audio_registry");
+        reg.entry(key)
+            .or_insert_with(|| Arc::new(ScreenAudioState::default()))
+            .clone()
+    }
     /// Lock the screen engine for a QoE adjustment, tolerating poisoning: an
     /// unrelated panic while holding the engine lock must cost us the quality
     /// adaptation, not the whole frame-pump task (`expect` here turned a

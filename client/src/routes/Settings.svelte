@@ -6,6 +6,8 @@
     GestureMapDto,
     NotifyConfigReportDto,
     NotifyDndMode,
+    RelayConfigPatch,
+    RelayStatus,
     Settings,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
@@ -21,6 +23,7 @@
   import { validateDisplayName } from "../lib/stores/devices";
   import { pushToast, withToast } from "../lib/ui/toast";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
+  import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import Switch from "../lib/ui/Switch.svelte";
   import Tabs from "../lib/ui/Tabs.svelte";
@@ -30,10 +33,12 @@
     data,
     api,
     transport = null,
+    relayTick,
   }: {
     data: Settings | null;
     api: Api;
     transport?: Transport | null;
+    relayTick?: number;
   } = $props();
 
   let tab = $state("general");
@@ -48,6 +53,15 @@
   let clipAutoClearDraft = $state<string | number>("0");
   let maxFileMbDraft = $state<string | number>("");
   let confirmAction: "restart" | "shutdown" | null = $state(null);
+
+  let relay = $state<RelayStatus | null>(null);
+  let relayLoading = $state(false);
+  let relayBusy = $state(false);
+  let relayLoadError = $state<string | null>(null);
+  let relayAddrDraft = $state("");
+  let relayTokenDraft = $state("");
+  let relayAddrSynced = $state(false);
+  let relayReqSeq = 0;
 
   // Preserve exact mount contract tested in `settings.test.ts`: only `gestureMap` fetches eagerly on mount.
   onMount(() => {
@@ -134,9 +148,112 @@
     await saveAutoAcceptMaxSize();
   }
 
+  async function loadRelay(forceSyncAddr = false) {
+    if (tab !== "network") return;
+    const reqId = ++relayReqSeq;
+    relayLoading = true;
+    relayLoadError = null;
+    try {
+      const st = await api.relayStatus();
+      if (reqId !== relayReqSeq || tab !== "network") return;
+      relay = st;
+      if (!relayAddrSynced || forceSyncAddr) {
+        relayAddrDraft = st.addr ?? "";
+        relayAddrSynced = true;
+      }
+    } catch (e) {
+      if (reqId !== relayReqSeq || tab !== "network") return;
+      relayLoadError = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (reqId === relayReqSeq) {
+        relayLoading = false;
+      }
+    }
+  }
+
+  async function toggleRelayEnabled(next: boolean) {
+    if (relayBusy) return;
+    relayBusy = true;
+    try {
+      await withToast(async () => {
+        const res = await api.patchRelay({ enabled: next });
+        relay = res;
+        relayAddrDraft = res.addr ?? relayAddrDraft;
+        relayAddrSynced = true;
+      }, next ? "已启用自建盲中继" : "已关闭自建盲中继");
+    } finally {
+      relayBusy = false;
+    }
+  }
+
+  async function saveRelayConfig() {
+    if (relayBusy) return;
+    const addr = relayAddrDraft.trim();
+    const token = relayTokenDraft.trim();
+    const patch: RelayConfigPatch = { addr };
+    if (token.length > 0) {
+      patch.token = token;
+    }
+    relayBusy = true;
+    try {
+      const ok = await withToast(async () => {
+        const res = await api.patchRelay(patch);
+        relay = res;
+        relayAddrDraft = res.addr ?? "";
+        relayAddrSynced = true;
+        if (token.length > 0) relayTokenDraft = "";
+      }, "中继配置已保存");
+      if (ok) relayLoadError = null;
+    } finally {
+      relayBusy = false;
+    }
+  }
+
+  async function clearRelayToken() {
+    if (relayBusy) return;
+    relayBusy = true;
+    try {
+      await withToast(async () => {
+        const res = await api.patchRelay({ token: "" });
+        relay = res;
+        relayTokenDraft = "";
+      }, "已清除中继鉴权 Token");
+    } finally {
+      relayBusy = false;
+    }
+  }
+
   $effect(() => {
     void tab;
     void loadPolicies();
+  });
+
+  $effect(() => {
+    void tab;
+    void relayTick;
+    void loadRelay();
+  });
+
+  $effect(() => {
+    if (relayTick !== undefined || tab !== "network" || !transport) return;
+    let disposed = false;
+    const unsubscribe = transport.subscribe(
+      null,
+      (ev) => {
+        if (disposed || tab !== "network") return;
+        if (ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
+          const diag = ev.data as { kind?: unknown };
+          if (diag.kind === "relay_status") {
+            void loadRelay(false);
+          }
+        }
+      },
+      () => {},
+    );
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
   });
 
   async function patchGestureMode(sticky: boolean) {
@@ -212,6 +329,7 @@
   tabs={[
     { id: "general", label: "常规与手势", icon: "settings" },
     { id: "policies", label: "同步与通知策略", icon: "shield" },
+    { id: "network", label: "网络与中继", icon: "globe" },
     { id: "maintenance", label: "维护与生命周期", icon: "power" },
   ]}
   ariaLabel="设置分组"
@@ -443,6 +561,110 @@
       <div class="row compact"><div class="main name">累计自动接收数</div><span class="val mono">{autoAccept.auto_accepted_count}</span></div>
     </div>
   {/if}
+{:else if tab === "network"}
+  <div class="list-title">
+    自建 E2E 盲中继（tetherly-relay）
+    <span class="acts">
+      <button type="button" class="btn btn-sm" disabled={relayLoading || relayBusy} onclick={() => void loadRelay(true)}>
+        <Icon name="refresh" size={12} />刷新状态
+      </button>
+    </span>
+  </div>
+  <div class="list" data-testid="relay-settings-card">
+    {#if relayLoading && !relay}
+      <div class="empty">加载中继配置…</div>
+    {:else if relayLoadError && !relay}
+      <div class="row flex-wrap">
+        <div class="main">
+          <div class="name text-[var(--err)]">加载中继状态失败</div>
+          <div class="sub">{relayLoadError}</div>
+        </div>
+        <button type="button" class="btn btn-sm" onclick={() => void loadRelay(true)}>重试</button>
+      </div>
+    {:else if relay}
+      <div class="row flex-wrap">
+        <div class="main">
+          <div class="name flex flex-wrap items-center gap-2">
+            <span>连接状态</span>
+            <span class="badge {relay.connected ? 'badge-ok' : relay.enabled ? 'badge-warn' : ''}">
+              {relay.connected ? "已连接" : relay.enabled ? "未连接" : "未启用"}
+            </span>
+            <span class="badge {relay.has_token ? 'badge-accent' : ''}">
+              {relay.has_token ? "已配置 Token" : "无鉴权 Token"}
+            </span>
+          </div>
+          <div class="sub">跨网段或 NAT 受限时通过自建盲中继转发端到端加密流量。</div>
+        </div>
+      </div>
+
+      {#if relay.last_error}
+        <div class="row" role="alert">
+          <span class="ic text-[var(--err)]"><Icon name="alert-triangle" size={15} /></span>
+          <div class="main">
+            <div class="name text-[var(--err)]">最近错误</div>
+            <div class="sub break-all text-[var(--err)]">{relay.last_error}</div>
+          </div>
+        </div>
+      {/if}
+
+      <div class="row">
+        <div class="main">
+          <div class="name">启用自建盲中继</div>
+          <div class="sub">开启后将保持与中继节点的长连接，并在配对二维码中附带中继兜底地址。</div>
+        </div>
+        <Switch checked={relay.enabled} aria-busy={relayBusy} label="启用自建盲中继" onchange={(v) => void toggleRelayEnabled(v)} />
+      </div>
+
+      <form
+        class="flex flex-col"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void saveRelayConfig();
+        }}
+      >
+        <div class="row flex-wrap gap-2">
+          <div class="main min-w-[200px]">
+            <label class="name" for="relay-addr">中继服务器地址</label>
+            <div class="sub">格式为 <span class="mono">host:port</span>，默认端口 <span class="mono">45721</span>。</div>
+          </div>
+          <input
+            id="relay-addr"
+            class="input w-64 mono"
+            bind:value={relayAddrDraft}
+            disabled={relayBusy}
+            placeholder="relay.example.com:45721"
+            aria-label="中继服务器地址"
+          />
+        </div>
+
+        <div class="row flex-wrap gap-2">
+          <div class="main min-w-[200px]">
+            <label class="name" for="relay-token">鉴权 Token（可选）</label>
+            <div class="sub">
+              {relay.has_token ? "当前已保存 Token；留空保存将保留现有 Token。" : "服务端要求鉴权时填写，留空表示不设置。"}
+            </div>
+          </div>
+          <div class="acts flex-wrap">
+            <input
+              id="relay-token"
+              type="password"
+              class="input w-52 mono"
+              bind:value={relayTokenDraft}
+              disabled={relayBusy}
+              placeholder={relay.has_token ? "留空保持现有 Token" : "可选：输入 Token"}
+              aria-label="中继鉴权 Token"
+            />
+            {#if relay.has_token}
+              <button type="button" class="btn btn-sm btn-text btn-danger" disabled={relayBusy} onclick={() => void clearRelayToken()}>
+                清除 Token
+              </button>
+            {/if}
+            <button type="submit" class="btn btn-sm btn-primary" disabled={relayBusy}>保存配置</button>
+          </div>
+        </div>
+      </form>
+    {/if}
+  </div>
 {:else if tab === "maintenance"}
   <div class="list-title">Daemon 生命周期控制</div>
   <div class="list">
