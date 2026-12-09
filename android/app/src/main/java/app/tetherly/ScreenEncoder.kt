@@ -41,6 +41,7 @@ class ScreenEncoder(
     private var bitrateKbps: Int = 3000,
     private val allowControl: Boolean = true,
     private val onStopped: () -> Unit = {},
+    private val onResolutionUpdated: (Int, Int) -> Unit = { _, _ -> },
     private val onAccessibilityRequired: () -> Unit = {},
 ) {
     private val encoderLock = Any()
@@ -57,6 +58,9 @@ class ScreenEncoder(
 
     @Volatile
     private var spsPps: ByteArray? = null
+
+    @Volatile
+    private var codecGen: Long = 0L
 
     @Volatile
     private var scalePct: Int = 100
@@ -152,6 +156,7 @@ class ScreenEncoder(
         synchronized(encoderLock) {
             if (!running && codec == null && virtualDisplay == null) return
             running = false
+            codecGen++
             directiveJob?.cancel()
             inputJob?.cancel()
             directiveJob = null
@@ -257,17 +262,24 @@ class ScreenEncoder(
             vd.surface = null
         } catch (_: Throwable) {
         }
+        codecGen++
         releaseCodecLocked()
         spsPps = null
         encodedWidth = targetW
         encodedHeight = targetH
 
+        // Resize virtual display BEFORE attaching the replacement codec surface so
+        // SurfaceFlinger never delivers old-orientation frames into the new encoder.
+        vd.resize(targetW, targetH, dpi)
         val newSurface = configureCodecLocked(targetW, targetH, handler)
         vd.surface = newSurface
-        vd.resize(targetW, targetH, dpi)
+        onResolutionUpdated(targetW, targetH)
     }
 
     private fun configureCodecLocked(width: Int, height: Int, handler: Handler): Surface {
+        val myGen = ++codecGen
+        val myW = width
+        val myH = height
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
@@ -296,7 +308,7 @@ class ScreenEncoder(
                     index: Int,
                     info: MediaCodec.BufferInfo,
                 ) {
-                    if (!running) {
+                    if (!running || myGen != codecGen) {
                         try {
                             codec.releaseOutputBuffer(index, false)
                         } catch (_: Throwable) {
@@ -325,7 +337,7 @@ class ScreenEncoder(
                         }
                     }
 
-                    if (bytes == null || bytes.isEmpty()) return
+                    if (bytes == null || bytes.isEmpty() || myGen != codecGen) return
 
                     if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
                         spsPps = bytes
@@ -335,11 +347,11 @@ class ScreenEncoder(
                     val isIdr = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 ||
                         VideoCodecUtil.isAnnexBIdr(bytes)
                     val payload = VideoCodecUtil.prependSpsPpsIfNeeded(spsPps, bytes, isIdr)
-                    NativeBridge.mirrorPushH264(encodedWidth, encodedHeight, isIdr, payload)
+                    NativeBridge.mirrorPushH264(myW, myH, isIdr, payload)
                 }
 
                 override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                    if (running) {
+                    if (running && myGen == codecGen) {
                         onStopped()
                     }
                 }

@@ -572,6 +572,10 @@ private fun TetherlyMainScreen(
                             }
                         },
                         onRemoteControl = {
+                            if (ProjectionService.isRunning.value || NativeBridge.mirrorState() != 0) {
+                                ProjectionService.stop(context)
+                                NativeBridge.mirrorStop()
+                            }
                             if (connState != 2 && (host.addrs.isNotEmpty() || !host.relayServer.isNullOrBlank())) {
                                 session.attachHost(host, "")
                             }
@@ -588,6 +592,9 @@ private fun TetherlyMainScreen(
                                     snackbarHostState.showSnackbar("投屏已在运行中")
                                 }
                             } else {
+                                if (NativeBridge.rdState() in 1..3) {
+                                    NativeBridge.rdStop()
+                                }
                                 if (connState != 2 && (host.addrs.isNotEmpty() || !host.relayServer.isNullOrBlank())) {
                                     session.attachHost(host, "")
                                 }

@@ -290,6 +290,7 @@ private fun RemoteDesktopScreen(
     var audioMuted by remember { mutableStateOf(false) }
     var stickyMods by remember { mutableIntStateOf(0) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
+    var reconnectSeq by remember { mutableIntStateOf(0) }
     val audioPlayer = remember { RemoteAudioPlayer() }
 
     // Used to trigger Compose redraws when TouchTrackpadController mutates internal cursor/zoom fields.
@@ -349,14 +350,49 @@ private fun RemoteDesktopScreen(
         }
     }
 
-    // Start remote desktop session and poll state / display list.
-    LaunchedEffect(initialPreset) {
+    // Start remote desktop session (auto-stopping any active mirror first) and poll state / display list.
+    LaunchedEffect(initialPreset, reconnectSeq) {
+        if (ProjectionService.isRunning.value || NativeBridge.mirrorState() != 0) {
+            statusBanner = "正在结束手机投屏并切换控制..."
+            ProjectionService.stop(context)
+            withContext(Dispatchers.IO) {
+                NativeBridge.mirrorStop()
+                repeat(16) {
+                    if (NativeBridge.mirrorState() == 0) return@withContext
+                    delay(50)
+                }
+            }
+            delay(200)
+        }
+
         val startErr = withContext(Dispatchers.IO) {
             NativeBridge.rdStart(initialPreset)
         }
         if (startErr.isNotEmpty()) {
             rdError = startErr
         }
+
+        // Wait up to 2.5s for handshake; if rejected as Busy from an active mirror teardown race, retry once.
+        var retriedBusy = false
+        for (i in 0 until 25) {
+            rdState = NativeBridge.rdState()
+            rdError = NativeBridge.rdLastError()
+            if (rdState in 2..3) break
+            if (rdState == 4) {
+                if (!retriedBusy && rdError.contains("Busy", ignoreCase = true)) {
+                    retriedBusy = true
+                    delay(450)
+                    withContext(Dispatchers.IO) {
+                        NativeBridge.rdStop()
+                        NativeBridge.rdStart(initialPreset)
+                    }
+                    continue
+                }
+                break
+            }
+            delay(100)
+        }
+
         val sz = NativeBridge.rdScreenSize()
         if (sz.first > 0 && sz.second > 0) {
             remoteSize = sz
@@ -876,12 +912,33 @@ private fun RemoteDesktopScreen(
                     color = Color(0xCC161B22),
                     tonalElevation = 4.dp,
                 ) {
-                    Text(
-                        text = topStatusText,
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelMedium,
+                    Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = topStatusText,
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                        if (rdState == 4 && statusBanner == null) {
+                            Text(
+                                text = "重试",
+                                color = Color(0xFF64B5F6),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0x3364B5F6))
+                                    .clickable {
+                                        NativeBridge.rdStop()
+                                        reconnectSeq++
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                 }
             }
 

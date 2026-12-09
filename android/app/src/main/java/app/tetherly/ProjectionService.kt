@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -21,6 +22,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.Surface
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -47,6 +49,15 @@ class ProjectionService : Service() {
     private var audioCapture: MirrorAudioCapture? = null
     private var displayListener: DisplayManager.DisplayListener? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var lastDispatchedRawSize: Pair<Int, Int>? = null
+    private val debouncedRotateRunnable = Runnable {
+        val (w, h, dpi) = currentDisplayMetrics()
+        val sz = w to h
+        if (lastDispatchedRawSize != sz) {
+            lastDispatchedRawSize = sz
+            encoder?.updateResolution(w, h, dpi)
+        }
+    }
     @Volatile
     private var lastA11yWarnAtMs: Long = 0L
 
@@ -123,6 +134,7 @@ class ProjectionService : Service() {
         proj.registerCallback(cb, mainHandler)
 
         val (rawW, rawH, dpi) = currentDisplayMetrics()
+        lastDispatchedRawSize = rawW to rawH
         val (encW, encH) = VideoCodecUtil.scaleToMaxSide(rawW, rawH, maxLongSide)
 
         val mirrorErr = NativeBridge.mirrorStart(encW, encH, allowControl, pullSessionId)
@@ -146,6 +158,17 @@ class ProjectionService : Service() {
                 mainHandler.post {
                     stopCaptureAndForeground("投屏已停止")
                     stopSelf()
+                }
+            },
+            onResolutionUpdated = { encW, encH ->
+                mainHandler.post {
+                    if (_isRunning.value) {
+                        _statusText.value = if (allowControl && !TetherlyInputService.isRunning.value) {
+                            "投屏中 (${encW}x${encH}) · ⚠️ 需开启无障碍才能反控"
+                        } else {
+                            "投屏中 (${encW}x${encH})"
+                        }
+                    }
                 }
             },
             onAccessibilityRequired = {
@@ -221,6 +244,16 @@ class ProjectionService : Service() {
         super.onDestroy()
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        scheduleDebouncedOrientationUpdate()
+    }
+
+    private fun scheduleDebouncedOrientationUpdate() {
+        mainHandler.removeCallbacks(debouncedRotateRunnable)
+        mainHandler.postDelayed(debouncedRotateRunnable, 180L)
+    }
+
     private fun registerDisplayOrientationListener() {
         val dm = getSystemService(DisplayManager::class.java) ?: return
         val listener = object : DisplayManager.DisplayListener {
@@ -228,8 +261,7 @@ class ProjectionService : Service() {
             override fun onDisplayRemoved(displayId: Int) {}
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId != Display.DEFAULT_DISPLAY) return
-                val (w, h, dpi) = currentDisplayMetrics()
-                encoder?.updateResolution(w, h, dpi)
+                scheduleDebouncedOrientationUpdate()
             }
         }
         displayListener = listener
@@ -245,6 +277,8 @@ class ProjectionService : Service() {
     }
 
     private fun teardownCapture(status: String) {
+        mainHandler.removeCallbacks(debouncedRotateRunnable)
+        lastDispatchedRawSize = null
         releaseWakeLock()
         val dm = getSystemService(DisplayManager::class.java)
         displayListener?.let { l ->
@@ -333,22 +367,41 @@ class ProjectionService : Service() {
     }
 
     private fun currentDisplayMetrics(): Triple<Int, Int, Int> {
-        val dm = DisplayMetrics()
-        val wm = getSystemService(WindowManager::class.java)
-        return if (Build.VERSION.SDK_INT >= 30 && wm != null) {
-            val bounds = wm.maximumWindowMetrics.bounds
-            val dpi = resources.configuration.densityDpi.coerceAtLeast(120)
-            Triple(bounds.width().coerceAtLeast(64), bounds.height().coerceAtLeast(64), dpi)
-        } else if (wm != null) {
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(dm)
-            Triple(
-                dm.widthPixels.coerceAtLeast(64),
-                dm.heightPixels.coerceAtLeast(64),
-                dm.densityDpi.coerceAtLeast(120),
-            )
+        val dm = getSystemService(DisplayManager::class.java)
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val dpi = resources.configuration.densityDpi.coerceAtLeast(120)
+
+        var baseW = 0
+        var baseH = 0
+        val mode = display?.mode
+        if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+            baseW = mode.physicalWidth
+            baseH = mode.physicalHeight
         } else {
-            Triple(1080, 2400, 320)
+            val wm = getSystemService(WindowManager::class.java)
+            if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+                val b = wm.maximumWindowMetrics.bounds
+                baseW = b.width()
+                baseH = b.height()
+            } else if (wm != null) {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(metrics)
+                baseW = metrics.widthPixels
+                baseH = metrics.heightPixels
+            }
+        }
+        if (baseW < 64 || baseH < 64) {
+            return Triple(1080, 2400, dpi)
+        }
+        val shortSide = minOf(baseW, baseH).coerceAtLeast(64)
+        val longSide = maxOf(baseW, baseH).coerceAtLeast(64)
+        val rot = display?.rotation ?: Surface.ROTATION_0
+        val isLandscape = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
+        return if (isLandscape) {
+            Triple(longSide, shortSide, dpi)
+        } else {
+            Triple(shortSide, longSide, dpi)
         }
     }
 

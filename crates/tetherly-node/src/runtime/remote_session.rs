@@ -2581,4 +2581,124 @@ mod tests {
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn same_peer_mirror_is_superseded_by_standard_request_while_other_peer_gets_busy() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("mirror-handoff");
+        {
+            let mut pol = node.shared.input_policy.lock().unwrap();
+            pol.enabled = true;
+            pol.allow_inbound_control = true;
+        }
+        let phone = DeviceId::from_id_pk(&[77u8; 32]);
+        let other = DeviceId::from_id_pk(&[78u8; 32]);
+        let (phone_tx, mut phone_rx) = tokio::sync::mpsc::channel(16);
+        let (other_tx, mut other_rx) = tokio::sync::mpsc::channel(16);
+        {
+            let mut sessions = node.shared.sessions.lock().await;
+            sessions.insert(phone.clone(), phone_tx);
+            sessions.insert(other.clone(), other_tx);
+        }
+        {
+            let mut trust = node.shared.trust.lock().unwrap();
+            trust.peers.insert(
+                phone.clone(),
+                tetherly_core::TrustedPeer {
+                    device_id: phone.clone(),
+                    id_pk: [77u8; 32],
+                    n_pk: [77u8; 32],
+                    alias: "phone".into(),
+                    paired_at: 1,
+                    revoked: false,
+                },
+            );
+            trust.peers.insert(
+                other.clone(),
+                tetherly_core::TrustedPeer {
+                    device_id: other.clone(),
+                    id_pk: [78u8; 32],
+                    n_pk: [78u8; 32],
+                    alias: "other".into(),
+                    paired_at: 1,
+                    revoked: false,
+                },
+            );
+        }
+
+        // Seed active PushMirror session for `phone`.
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "mirror_phone_1".into(),
+                peer_id: phone.to_string(),
+                role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::PushMirror,
+                allow_control: true,
+                screen_width: 864,
+                screen_height: 1920,
+                started_at_ms: 100,
+                last_activity_ms: 100,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        // 1. Different peer requesting Standard while `phone` is mirroring must still get Busy.
+        let other_req = RemoteSessionRequestFrame {
+            session_id: "rd_other_1".into(),
+            client_device_id: other.to_string(),
+            reason: RemoteSessionReason::UserInitiated,
+            timestamp_ms: 200,
+            direction: None,
+            allow_control: None,
+            screen_width: None,
+            screen_height: None,
+            keymap_profile: None,
+        };
+        node.receive_remote_session_request(&other, other_req).await;
+        assert_eq!(
+            node.shared
+                .remote_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.state.session_id.as_str()),
+            Some("mirror_phone_1")
+        );
+        let other_frame = other_rx.try_recv().expect("other peer receives Busy resp");
+        let other_resp = tetherly_core::RemoteSessionRespFrame::from_frame(&other_frame)
+            .expect("decode Busy resp");
+        assert!(!other_resp.accepted);
+        assert_eq!(other_resp.reject_reason.as_deref(), Some("Busy"));
+
+        // 2. Same `phone` switching directly to Standard supersedes its PushMirror session cleanly.
+        let phone_req = RemoteSessionRequestFrame {
+            session_id: "rd_phone_2".into(),
+            client_device_id: phone.to_string(),
+            reason: RemoteSessionReason::UserInitiated,
+            timestamp_ms: 300,
+            direction: None,
+            allow_control: None,
+            screen_width: None,
+            screen_height: None,
+            keymap_profile: None,
+        };
+        node.receive_remote_session_request(&phone, phone_req).await;
+        let guard = node.shared.remote_session.lock().unwrap();
+        let active = guard.as_ref().expect("phone Standard session accepted");
+        assert_eq!(active.state.session_id, "rd_phone_2");
+        assert_eq!(active.state.role, CoreRole::SessionTarget);
+        assert_eq!(active.state.direction, RemoteSessionDirection::Standard);
+        drop(guard);
+        let phone_frame = phone_rx.try_recv().expect("phone receives accepted resp");
+        let phone_resp = tetherly_core::RemoteSessionRespFrame::from_frame(&phone_frame)
+            .expect("decode accept resp");
+        assert!(phone_resp.accepted);
+        assert_eq!(phone_resp.session_id, "rd_phone_2");
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

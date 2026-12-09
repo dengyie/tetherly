@@ -779,9 +779,25 @@ impl Node {
         let _ = sm.request_received();
         let _ = sm.accepted();
 
-        // Pre-check before evicting any active roaming tunnel so a rejected request
-        // (Busy / PolicyDisabled) never disturbs an ongoing roaming session.
-        let pre_reject_reason = if self.remote_session_active() {
+        // Allow the same peer to seamlessly switch from phone mirroring (PushMirror /
+        // PullMirror) into controlling this desktop (`Standard`), rather than failing with
+        // Busy when the mirror teardown frame races or the user taps directly. Different
+        // peers still receive Busy.
+        let same_peer_mirror = {
+            let guard = self.shared.remote_session.lock().expect("remote_session");
+            guard.as_ref().and_then(|s| {
+                let is_mirror = matches!(
+                    s.state.direction,
+                    tetherly_core::RemoteSessionDirection::PushMirror
+                        | tetherly_core::RemoteSessionDirection::PullMirror
+                );
+                (s.state.peer_id == peer_str && is_mirror).then(|| s.state.clone())
+            })
+        };
+
+        // Pre-check before evicting any active roaming tunnel or mirror so a rejected
+        // request (Busy / PolicyDisabled) never disturbs an ongoing session.
+        let pre_reject_reason = if self.remote_session_active() && same_peer_mirror.is_none() {
             Some(RemoteSessionRejectReason::Busy)
         } else if !policy.enabled
             || !policy.allow_inbound_control
@@ -817,6 +833,46 @@ impl Node {
                 false,
             );
             return;
+        }
+
+        if let Some(mirror_state) = same_peer_mirror {
+            let cleared = {
+                let mut guard = self.shared.remote_session.lock().expect("remote_session");
+                if guard
+                    .as_ref()
+                    .is_some_and(|s| s.state.session_id == mirror_state.session_id)
+                {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+                self.clear_reverse_mirror(Some(&mirror_state.session_id));
+                self.reset_embedded_session_flags();
+                self.close_remote_session_input();
+                let _ = self.screen_stop().await;
+                self.emit(UiEvent::input_tunnel_session_closed(
+                    &mirror_state.session_id,
+                    &mirror_state.peer_id,
+                    &alias,
+                    "superseded by remote control request",
+                    now_ms,
+                ));
+                self.record_audit(
+                    AuditCategory::Security,
+                    AuditSeverity::Notice,
+                    "reverse_mirror_superseded",
+                    Some(peer_str.clone()),
+                    format!(
+                        "Superseded active mirror {} from {} for incoming remote control {}",
+                        mirror_state.session_id, peer_str, frame.session_id
+                    ),
+                    true,
+                );
+            }
         }
 
         // Evict any existing roaming tunnel (Controller OR 3rd-peer Target) BEFORE

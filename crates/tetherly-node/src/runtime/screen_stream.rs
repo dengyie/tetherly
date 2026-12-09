@@ -6307,12 +6307,15 @@ impl Node {
                 .screen_h264_gen
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                 + 1;
+            let dims_changed = guard
+                .back()
+                .is_some_and(|(_, prev)| prev.width != unit.width || prev.height != unit.height);
             if unit.is_idr {
                 guard.clear();
                 self.shared
                     .screen_h264_discontinuity
                     .store(false, Ordering::Release);
-            } else if guard.len() >= 60 {
+            } else if dims_changed || guard.len() >= 60 {
                 guard.clear();
                 self.shared
                     .screen_h264_discontinuity

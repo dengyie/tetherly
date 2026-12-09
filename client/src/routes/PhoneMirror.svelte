@@ -92,6 +92,7 @@
   let selfResizeUntilMs = 0;
   let lastKnownWinW = typeof window !== "undefined" ? window.innerWidth : 360;
   let lastKnownWinH = typeof window !== "undefined" ? window.innerHeight : 824;
+  let resizeTimer: ReturnType<typeof setTimeout> | null = null;
 
   const active = $derived(Boolean(status?.active));
   const activePeerId = $derived((status?.active && status.peer_id) || targetPeerId);
@@ -209,6 +210,11 @@
     lastVideoW = videoW;
     lastVideoH = videoH;
 
+    if (resizeTimer !== null) {
+      clearTimeout(resizeTimer);
+      resizeTimer = null;
+    }
+
     const chromeH = currentChromeHeight();
     const curW = window.innerWidth || 360;
     const curH = window.innerHeight || 824;
@@ -219,15 +225,15 @@
       const defaultH = videoH >= videoW ? Math.max(curH, 760) : Math.max(curH, 460);
       next = computeAspectLockedWindowSize(videoW, videoH, defaultW, defaultH, chromeH, "auto");
     } else if ((prevW > prevH) !== (videoW > videoH)) {
-      const swappedW = Math.max(240, curH - chromeH);
-      const swappedH = Math.max(240, curW) + chromeH;
-      next = computeAspectLockedWindowSize(videoW, videoH, swappedW, swappedH, chromeH, "auto");
+      const targetW = videoH >= videoW ? 380 : 780;
+      const targetH = videoH >= videoW ? 800 : 440;
+      next = computeAspectLockedWindowSize(videoW, videoH, targetW, targetH, chromeH, "auto");
     } else {
       next = computeAspectLockedWindowSize(videoW, videoH, curW, curH, chromeH, "width");
     }
 
-    if (Math.abs(next.width - curW) > 4 || Math.abs(next.height - curH) > 4) {
-      selfResizeUntilMs = Date.now() + 400;
+    if (Math.abs(next.width - curW) > 6 || Math.abs(next.height - curH) > 6) {
+      selfResizeUntilMs = Date.now() + 900;
       lastKnownWinW = next.width;
       lastKnownWinH = next.height;
       void resizePhoneMirrorWindow(next.width, next.height);
@@ -1012,7 +1018,6 @@
       }
     };
 
-    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const onWinResize = () => {
       if (Date.now() < selfResizeUntilMs || frameWidth <= 0 || frameHeight <= 0) return;
       if (resizeTimer !== null) clearTimeout(resizeTimer);
@@ -1023,6 +1028,7 @@
         const curH = window.innerHeight;
         const dw = Math.abs(curW - lastKnownWinW);
         const dh = Math.abs(curH - lastKnownWinH);
+        if (dw <= 12 && dh <= 12) return;
         const basis: "width" | "height" = dw >= dh ? "width" : "height";
         const next = computeAspectLockedWindowSize(
           frameWidth,
@@ -1032,8 +1038,8 @@
           currentChromeHeight(),
           basis,
         );
-        if (Math.abs(next.width - curW) > 4 || Math.abs(next.height - curH) > 4) {
-          selfResizeUntilMs = Date.now() + 400;
+        if (Math.abs(next.width - curW) > 12 || Math.abs(next.height - curH) > 12) {
+          selfResizeUntilMs = Date.now() + 900;
           lastKnownWinW = next.width;
           lastKnownWinH = next.height;
           void resizePhoneMirrorWindow(next.width, next.height);
@@ -1041,7 +1047,7 @@
           lastKnownWinW = curW;
           lastKnownWinH = curH;
         }
-      }, 140);
+      }, 220);
     };
 
     const onVis = () => {

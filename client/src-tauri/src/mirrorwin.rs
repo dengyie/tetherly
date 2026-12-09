@@ -82,8 +82,18 @@ fn resize_keeping_center<R: Runtime>(
         let old_h = f64::from(size.height) / scale;
         let center_x = old_x + old_w * 0.5;
         let center_y = old_y + old_h * 0.5;
-        let new_x = (center_x - width * 0.5).round();
-        let new_y = (center_y - height * 0.5).max(0.0).round();
+        let mut new_x = (center_x - width * 0.5).round();
+        let mut new_y = (center_y - height * 0.5).max(0.0).round();
+        if let Ok(Some(mon)) = w.current_monitor().or_else(|_| w.primary_monitor()) {
+            let mon_pos = mon.position();
+            let mon_size = mon.size();
+            let mx = f64::from(mon_pos.x) / scale;
+            let my = f64::from(mon_pos.y) / scale;
+            let mw = (f64::from(mon_size.width) / scale).max(width);
+            let mh = (f64::from(mon_size.height) / scale).max(height);
+            new_x = new_x.clamp(mx, (mx + mw - width).max(mx)).round();
+            new_y = new_y.clamp(my, (my + mh - height).max(my)).round();
+        }
         let _ = w.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
             new_x, new_y,
         )));
@@ -102,7 +112,7 @@ fn build_mirror_window(
     let builder = WebviewWindowBuilder::new(app, MIRROR_LABEL, WebviewUrl::App(hash.into()))
         .title(title)
         .inner_size(win_w, win_h)
-        .min_inner_size(240.0, 320.0)
+        .min_inner_size(240.0, 260.0)
         .max_inner_size(1600.0, 1200.0)
         .resizable(true)
         .always_on_top(true)
@@ -190,7 +200,7 @@ pub fn resize_phone_mirror(app: tauri::AppHandle, width: f64, height: f64) -> Re
         return Err("width and height must be finite numbers".to_string());
     }
     let w_clamped = width.clamp(240.0, 1600.0);
-    let h_clamped = height.clamp(280.0, 1200.0);
+    let h_clamped = height.clamp(260.0, 1200.0);
     let Some(win) = app.get_webview_window(MIRROR_LABEL) else {
         return Ok(());
     };

@@ -153,6 +153,9 @@ export class WebCodecsH264Player {
 
   private decoder: VideoDecoder | null = null;
   private configuredCodec: string | null = null;
+  private configuredW = 0;
+  private configuredH = 0;
+  private decoderInstanceSeq = 0;
   private hardwareAcceleration: HardwareAcceleration = "prefer-hardware";
   private swFallbackAttempted = false;
   private swProbeInFlight = false;
@@ -205,6 +208,15 @@ export class WebCodecsH264Player {
       return false;
     }
 
+    if (this.configuredW > 0 && (pkt.width !== this.configuredW || pkt.height !== this.configuredH)) {
+      this.closeDecoder();
+      this.waitingForKeyframe = true;
+      if (!pkt.isIdr) {
+        this.onNeedKeyframe?.();
+        return false;
+      }
+    }
+
     if (this.waitingForKeyframe && !pkt.isIdr) {
       return false;
     }
@@ -223,7 +235,7 @@ export class WebCodecsH264Player {
     try {
       const spsCodec = extractAvcCodecFromAnnexB(pkt.data);
       const targetCodec = spsCodec ?? this.configuredCodec ?? this.defaultCodec;
-      this.ensureConfigured(targetCodec);
+      this.ensureConfigured(targetCodec, pkt.width, pkt.height);
 
       if (!this.decoder || this.decoder.state !== "configured") {
         return false;
@@ -259,29 +271,36 @@ export class WebCodecsH264Player {
     this.closeDecoder();
   }
 
-  private ensureConfigured(codec: string): void {
+  private ensureConfigured(codec: string, width: number, height: number): void {
     if (!this.decoder || this.decoder.state === "closed") {
       this.configuredCodec = null;
+      this.configuredW = 0;
+      this.configuredH = 0;
+      const instanceSeq = (this.decoderInstanceSeq += 1);
       this.decoder = new VideoDecoder({
-        output: (frame) => this.handleOutput(frame),
+        output: (frame) => this.handleOutput(frame, instanceSeq),
         error: (err) => this.handleFailure(err),
       });
     }
 
-    if (this.configuredCodec !== codec || this.decoder.state !== "configured") {
+    const dimsDiffer = width > 0 && height > 0 && (this.configuredW !== width || this.configuredH !== height);
+    if (this.configuredCodec !== codec || dimsDiffer || this.decoder.state !== "configured") {
       this.decoder.configure({
         codec,
+        ...(width > 0 && height > 0 ? { codedWidth: width, codedHeight: height } : {}),
         hardwareAcceleration: this.hardwareAcceleration,
         optimizeForLatency: true,
       });
       this.configuredCodec = codec;
+      this.configuredW = width;
+      this.configuredH = height;
     }
   }
 
-  private handleOutput(frame: VideoFrame): void {
+  private handleOutput(frame: VideoFrame, instanceSeq: number): void {
     this.activeFrames.add(frame);
     try {
-      if (this.disposed || this.failed) return;
+      if (this.disposed || this.failed || instanceSeq !== this.decoderInstanceSeq) return;
 
       const codedW = frame.codedWidth || 0;
       const codedH = frame.codedHeight || 0;
@@ -372,6 +391,9 @@ export class WebCodecsH264Player {
   }
 
   private closeDecoder(): void {
+    this.decoderInstanceSeq += 1;
+    this.configuredW = 0;
+    this.configuredH = 0;
     if (!this.decoder) return;
     try {
       if (this.decoder.state !== "closed") {
