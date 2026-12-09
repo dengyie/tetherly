@@ -272,6 +272,7 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
 
 /// Normalize Windows WinINET `ProxyServer` strings into a curl `--proxy` URL.
 /// Handles both `127.0.0.1:7897` and `http=127.0.0.1:7897;https=127.0.0.1:7897`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn parse_win_proxy_server(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -345,7 +346,7 @@ fn resolve_proxy_for_system_curl() -> Option<String> {
     }
     #[cfg(windows)]
     {
-        return read_windows_user_wininet_proxy();
+        read_windows_user_wininet_proxy()
     }
     #[cfg(not(windows))]
     {
@@ -363,10 +364,8 @@ fn read_windows_user_wininet_proxy() -> Option<String> {
 
     const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     let (root, path): (HKEY, String) = if crate::cred::process_runs_as_local_system() {
-        match crate::cred::console_user_sid() {
-            Some(sid) => (HKEY_USERS, format!(r"{sid}\{SUBKEY}")),
-            None => return None,
-        }
+        let sid = crate::cred::console_user_sid()?;
+        (HKEY_USERS, format!(r"{sid}\{SUBKEY}"))
     } else {
         (HKEY_CURRENT_USER, SUBKEY.to_string())
     };
@@ -718,7 +717,7 @@ fn cleanup_old_update_caches_in(updates_dir: &Path, keep: usize) {
             }
         }
     }
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, old_dir) in dirs.into_iter().skip(keep) {
         let _ = std::fs::remove_dir_all(old_dir);
     }
@@ -1697,6 +1696,7 @@ fn can_install_desktop_shell(kind: Option<ShellInstallerKind>) -> bool {
                 let probe = app.join(".tetherly-write-probe");
                 if std::fs::OpenOptions::new()
                     .create(true)
+                    .truncate(true)
                     .write(true)
                     .open(&probe)
                     .is_ok()
@@ -1725,6 +1725,7 @@ fn is_dir_writable_pf() -> bool {
     let probe = dir.join(format!(".tetherly-write-probe-{}", std::process::id()));
     match std::fs::OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .open(&probe)
     {
