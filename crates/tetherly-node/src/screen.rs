@@ -26,6 +26,12 @@ use tetherly_core::{
 // shape `cred` uses: each imports only absolute paths so it compiles for its
 // target standalone. `screen.rs` stays the OS-agnostic assembly point.
 #[cfg(target_os = "macos")]
+#[path = "screen/h264_hw_macos.rs"]
+mod h264_hw_macos;
+#[cfg(windows)]
+#[path = "screen/h264_hw_win.rs"]
+mod h264_hw_win;
+#[cfg(target_os = "macos")]
 #[path = "screen/macos.rs"]
 mod macos;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -127,6 +133,33 @@ impl ScreenCodecPort for ZstdCodec {
 // H.264 codec (OpenH264, ADR-079)
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn bgra_bt601_luma(b: u8, g: u8, r: u8) -> u8 {
+    let luma = 16 + (16763 * r as u32 + 32909 * g as u32 + 6391 * b as u32) / 65536;
+    luma.min(255) as u8
+}
+
+#[inline]
+fn bgra_bt601_box_chroma(bgra: &[u8], w: usize, h: usize, erow: usize, ecol: usize) -> (u8, u8) {
+    // 2×2 box average of the chroma of the four covering
+    // pixels (clamped at source edges for odd dimensions).
+    let mut us = 0i64;
+    let mut vs = 0i64;
+    for dy in 0..2 {
+        for dx in 0..2 {
+            let rr = (erow + dy).min(h - 1);
+            let cc = (ecol + dx).min(w - 1);
+            let q = (rr * w + cc) * 4;
+            let (bb, gg, rr2) = (bgra[q] as i64, bgra[q + 1] as i64, bgra[q + 2] as i64);
+            us += -9676 * rr2 - 18988 * gg + 28672 * bb;
+            vs += 28672 * rr2 - 24001 * gg - 4663 * bb;
+        }
+    }
+    let cu = 128 + (us / 4) / 65536;
+    let cv = 128 + (vs / 4) / 65536;
+    (cu.clamp(0, 255) as u8, cv.clamp(0, 255) as u8)
+}
+
 /// Convert tightly packed BGRA8 (`w * h * 4` bytes) into BT.601 limited-range
 /// I420 planes inside caller-owned scratch buffers so repeated frames reuse
 /// allocations. Odd dimensions are padded by clamping edge pixels.
@@ -155,34 +188,130 @@ fn bgra_to_i420_into(
         for ecol in 0..ew {
             let col = ecol.min(w - 1);
             let px = (row * w + col) * 4;
-            let (b, g, r) = (bgra[px] as u32, bgra[px + 1] as u32, bgra[px + 2] as u32);
-            let luma = 16 + (16763 * r + 32909 * g + 6391 * b) / 65536;
-            y[erow * ew + ecol] = luma.min(255) as u8;
+            y[erow * ew + ecol] = bgra_bt601_luma(bgra[px], bgra[px + 1], bgra[px + 2]);
             if erow % 2 == 0 && ecol % 2 == 0 {
-                // 2×2 box average of the chroma of the four covering
-                // pixels (clamped at source edges for odd dimensions).
-                let mut us = 0i64;
-                let mut vs = 0i64;
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let rr = (erow + dy).min(h - 1);
-                        let cc = (ecol + dx).min(w - 1);
-                        let q = (rr * w + cc) * 4;
-                        let (bb, gg, rr2) =
-                            (bgra[q] as i64, bgra[q + 1] as i64, bgra[q + 2] as i64);
-                        us += -9676 * rr2 - 18988 * gg + 28672 * bb;
-                        vs += 28672 * rr2 - 24001 * gg - 4663 * bb;
-                    }
-                }
-                let cu = 128 + (us / 4) / 65536;
-                let cv = 128 + (vs / 4) / 65536;
+                let (cu, cv) = bgra_bt601_box_chroma(bgra, w, h, erow, ecol);
                 let idx = (erow / 2) * cw + (ecol / 2);
-                u[idx] = cu.clamp(0, 255) as u8;
-                v[idx] = cv.clamp(0, 255) as u8;
+                u[idx] = cu;
+                v[idx] = cv;
             }
         }
     }
     Ok((ew, eh))
+}
+
+/// Convert tightly packed BGRA8 (`w * h * 4` bytes) into BT.601 limited-range
+/// NV12 (planar Y followed by interleaved UV) inside a caller-owned scratch
+/// buffer. Odd dimensions are padded by clamping edge pixels identically to
+/// `bgra_to_i420_into`.
+pub(crate) fn bgra_to_nv12_into(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+    nv12: &mut Vec<u8>,
+) -> Result<(usize, usize), CoreError> {
+    if w == 0 || h == 0 || bgra.len() != w * h * 4 {
+        return Err(CoreError::ScreenCodec(
+            "bgra buffer does not match dims".into(),
+        ));
+    }
+    let ew = w + (w & 1);
+    let eh = h + (h & 1);
+    let y_len = ew * eh;
+    let uv_len = ew * (eh / 2);
+    nv12.resize(y_len + uv_len, 0);
+    let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
+    for erow in 0..eh {
+        let row = erow.min(h - 1);
+        for ecol in 0..ew {
+            let col = ecol.min(w - 1);
+            let px = (row * w + col) * 4;
+            y_plane[erow * ew + ecol] = bgra_bt601_luma(bgra[px], bgra[px + 1], bgra[px + 2]);
+            if erow % 2 == 0 && ecol % 2 == 0 {
+                let (cu, cv) = bgra_bt601_box_chroma(bgra, w, h, erow, ecol);
+                let uv_idx = (erow / 2) * ew + ecol;
+                uv_plane[uv_idx] = cu;
+                uv_plane[uv_idx + 1] = cv;
+            }
+        }
+    }
+    Ok((ew, eh))
+}
+
+/// Convert length-prefixed AVCC NALUs into `00 00 00 01` Annex-B byte stream,
+/// optionally prepending cached SPS/PPS parameter sets before an IDR access unit.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn avcc_to_annex_b(
+    avcc: &[u8],
+    nal_len_size: usize,
+    sps_pps: &[&[u8]],
+    prepend_params: bool,
+) -> Vec<u8> {
+    if nal_len_size == 0 || nal_len_size > 4 || avcc.is_empty() {
+        return Vec::new();
+    }
+    let mut nalus: Vec<&[u8]> = Vec::new();
+    let mut has_inline_sps = false;
+    let mut has_inline_pps = false;
+    let mut pos = 0usize;
+    while pos + nal_len_size <= avcc.len() {
+        let mut nal_len = 0usize;
+        for &b in &avcc[pos..pos + nal_len_size] {
+            nal_len = (nal_len << 8) | (b as usize);
+        }
+        pos += nal_len_size;
+        if nal_len == 0 {
+            continue;
+        }
+        if pos.saturating_add(nal_len) > avcc.len() {
+            break;
+        }
+        let nalu = &avcc[pos..pos + nal_len];
+        match nalu[0] & 0x1F {
+            7 => has_inline_sps = true,
+            8 => has_inline_pps = true,
+            _ => {}
+        }
+        nalus.push(nalu);
+        pos += nal_len;
+    }
+    if nalus.is_empty() {
+        return Vec::new();
+    }
+
+    let extra_params_len: usize = if prepend_params && (!has_inline_sps || !has_inline_pps) {
+        sps_pps.iter().map(|p| 4 + p.len()).sum()
+    } else {
+        0
+    };
+    let payload_len: usize = nalus.iter().map(|n| 4 + n.len()).sum();
+    let mut out = Vec::with_capacity(extra_params_len + payload_len);
+
+    if prepend_params && (!has_inline_sps || !has_inline_pps) {
+        for &param in sps_pps {
+            let trimmed = if let Some(rest) = param.strip_prefix(&[0, 0, 0, 1]) {
+                rest
+            } else if let Some(rest) = param.strip_prefix(&[0, 0, 1]) {
+                rest
+            } else {
+                param
+            };
+            if !trimmed.is_empty() {
+                let ty = trimmed[0] & 0x1F;
+                if (ty == 7 && has_inline_sps) || (ty == 8 && has_inline_pps) {
+                    continue;
+                }
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(trimmed);
+            }
+        }
+    }
+
+    for nalu in nalus {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nalu);
+    }
+    out
 }
 
 struct I420Ref<'a> {
@@ -260,8 +389,120 @@ impl openh264::formats::YUVSource for I420 {
     }
 }
 
+/// Encoder backend preference parsed from `TETHERLY_H264_ENCODER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum H264EncoderPreference {
+    #[default]
+    Auto,
+    Hardware,
+    Software,
+}
+
+impl H264EncoderPreference {
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("hw" | "hardware") => Self::Hardware,
+            Some("sw" | "software" | "openh264") => Self::Software,
+            _ => Self::Auto,
+        }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        let val = std::env::var("TETHERLY_H264_ENCODER").ok();
+        Self::parse(val.as_deref())
+    }
+}
+
+enum H264EncoderBackend {
+    OpenH264(Box<openh264::encoder::Encoder>),
+    #[cfg(windows)]
+    WmfHw(h264_hw_win::WmfH264Encoder),
+    #[cfg(target_os = "macos")]
+    VideoToolbox(h264_hw_macos::VtH264Encoder),
+}
+
+struct H264BuildParams {
+    raw_w: usize,
+    raw_h: usize,
+    ew: usize,
+    eh: usize,
+    bitrate_bps: u32,
+    fps: u32,
+    min_qp: u8,
+    max_qp: u8,
+}
+
+impl H264EncoderBackend {
+    fn is_hardware(&self) -> bool {
+        match self {
+            Self::OpenH264(_) => false,
+            #[cfg(windows)]
+            Self::WmfHw(_) => true,
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(_) => true,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::OpenH264(_) => "openh264",
+            #[cfg(windows)]
+            Self::WmfHw(_) => "wmf-hw",
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(_) => "videotoolbox",
+        }
+    }
+}
+
+fn build_openh264_encoder(
+    bitrate_bps: u32,
+    fps: u32,
+    min_qp: u8,
+    max_qp: u8,
+) -> Result<Box<openh264::encoder::Encoder>, CoreError> {
+    let qp_range = openh264::encoder::QpRange::new(min_qp, max_qp);
+    let config = openh264::encoder::EncoderConfig::new()
+        .bitrate(openh264::encoder::BitRate::from_bps(bitrate_bps))
+        .max_frame_rate(openh264::encoder::FrameRate::from_hz(fps as f32))
+        .qp(qp_range)
+        .skip_frames(false)
+        // Note: OpenH264's `ScreenContentRealTime` overrides
+        // `bEnableSceneChangeDetect` back to `true`, turning full-screen
+        // shifts/scrolls into IDR keyframes; keep `CameraVideoRealTime`
+        // so smooth P-frame delta coding and explicit IDRs stay intact.
+        .usage_type(openh264::encoder::UsageType::CameraVideoRealTime);
+    openh264::encoder::Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+        .map(Box::new)
+        .map_err(|e| CoreError::ScreenCodec(format!("openh264 encoder: {e}")))
+}
+
+fn try_build_hw_backend(params: &H264BuildParams) -> Result<H264EncoderBackend, CoreError> {
+    #[cfg(windows)]
+    {
+        h264_hw_win::WmfH264Encoder::new(params.ew, params.eh, params.bitrate_bps, params.fps)
+            .map(H264EncoderBackend::WmfHw)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        h264_hw_macos::VtH264Encoder::new(
+            params.raw_w,
+            params.raw_h,
+            params.bitrate_bps,
+            params.fps,
+        )
+        .map(H264EncoderBackend::VideoToolbox)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = params;
+        Err(CoreError::ScreenCodec(
+            "no hardware H.264 encoder available on this platform".into(),
+        ))
+    }
+}
+
 struct H264EncoderState {
-    encoder: openh264::encoder::Encoder,
+    backend: H264EncoderBackend,
     w: usize,
     h: usize,
     /// Target bitrate for the next build; updated hot by the ADR-078 tier.
@@ -291,10 +532,14 @@ struct H264EncoderState {
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
+    /// Reusable NV12 scratch buffer for hardware encoders (WMF).
+    nv12_buf: Vec<u8>,
 }
 
 const H264_REBUILD_DEADBAND_PCT: u32 = 25;
 const H264_REBUILD_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+const HW_H264_MIN_WIDTH: usize = 256;
+const HW_H264_MIN_HEIGHT: usize = 144;
 
 fn exceeds_deadband_pct(built: u32, target: u32, pct: u32) -> bool {
     if built == 0 {
@@ -311,6 +556,7 @@ fn exceeds_deadband_pct(built: u32, target: u32, pct: u32) -> bool {
 /// `Send + Sync` via `Mutex`: one viewer stream at a time by design, and the
 /// encoder contexts are far too expensive to rebuild per frame.
 pub struct H264Codec {
+    preference: H264EncoderPreference,
     bitrate_bps: std::sync::atomic::AtomicU32,
     fps: std::sync::atomic::AtomicU32,
     scale_pct: std::sync::atomic::AtomicU32,
@@ -325,6 +571,7 @@ pub struct H264Codec {
 impl std::fmt::Debug for H264Codec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("H264Codec")
+            .field("preference", &self.preference)
             .field("bitrate_bps", &self.bitrate_bps)
             .field("fps", &self.fps)
             .field("scale_pct", &self.scale_pct)
@@ -337,7 +584,12 @@ impl std::fmt::Debug for H264Codec {
 
 impl H264Codec {
     pub fn new(bitrate_bps: u32) -> Self {
+        Self::new_with_preference(bitrate_bps, H264EncoderPreference::from_env())
+    }
+
+    pub(crate) fn new_with_preference(bitrate_bps: u32, preference: H264EncoderPreference) -> Self {
         Self {
+            preference,
             bitrate_bps: std::sync::atomic::AtomicU32::new(bitrate_bps.clamp(100_000, 50_000_000)),
             fps: std::sync::atomic::AtomicU32::new(tetherly_core::SCREEN_FPS_DEFAULT),
             scale_pct: std::sync::atomic::AtomicU32::new(tetherly_core::SCREEN_SCALE_DEFAULT_PCT),
@@ -350,6 +602,15 @@ impl H264Codec {
             enc: Mutex::new(None),
             dec: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_backend_name(&self) -> &'static str {
+        self.enc
+            .lock()
+            .expect("h264 enc")
+            .as_ref()
+            .map_or("uninitialized", |s| s.backend.name())
     }
 
     /// Hot bitrate update (ADR-078 auto-tiering): takes effect on the next
@@ -430,13 +691,78 @@ impl H264Codec {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn build_backend_for(
+        preference: H264EncoderPreference,
+        params: &H264BuildParams,
+    ) -> Result<H264EncoderBackend, CoreError> {
+        match preference {
+            H264EncoderPreference::Software => {
+                build_openh264_encoder(params.bitrate_bps, params.fps, params.min_qp, params.max_qp)
+                    .map(H264EncoderBackend::OpenH264)
+            }
+            H264EncoderPreference::Hardware => try_build_hw_backend(params),
+            H264EncoderPreference::Auto => {
+                if params.ew < HW_H264_MIN_WIDTH || params.eh < HW_H264_MIN_HEIGHT {
+                    tracing::info!(
+                        w = params.raw_w,
+                        h = params.raw_h,
+                        "frame dimensions below hardware H.264 minimum ({HW_H264_MIN_WIDTH}x{HW_H264_MIN_HEIGHT}); using OpenH264"
+                    );
+                    build_openh264_encoder(
+                        params.bitrate_bps,
+                        params.fps,
+                        params.min_qp,
+                        params.max_qp,
+                    )
+                    .map(H264EncoderBackend::OpenH264)
+                } else {
+                    match try_build_hw_backend(params) {
+                        Ok(hw) => {
+                            tracing::info!(
+                                backend = hw.name(),
+                                w = params.raw_w,
+                                h = params.raw_h,
+                                bitrate_bps = params.bitrate_bps,
+                                fps = params.fps,
+                                "initialized hardware H.264 encoder"
+                            );
+                            Ok(hw)
+                        }
+                        Err(e) => {
+                            tracing::info!(
+                                error = %e,
+                                "hardware H.264 encoder unavailable; falling back to OpenH264"
+                            );
+                            build_openh264_encoder(
+                                params.bitrate_bps,
+                                params.fps,
+                                params.min_qp,
+                                params.max_qp,
+                            )
+                            .map(H264EncoderBackend::OpenH264)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn encode_with(
         state: &mut H264EncoderState,
-        w: usize,
-        h: usize,
+        raw: &[u8],
+        raw_w: usize,
+        raw_h: usize,
         need_idr: bool,
+        preference: H264EncoderPreference,
     ) -> Result<Vec<u8>, CoreError> {
-        let dims_changed = state.w != w || state.h != h;
+        let ew = raw_w + (raw_w & 1);
+        let eh = raw_h + (raw_h & 1);
+        let (target_w, target_h) = match &state.backend {
+            #[cfg(target_os = "macos")]
+            H264EncoderBackend::VideoToolbox(_) => (raw_w, raw_h),
+            _ => (ew, eh),
+        };
+        let dims_changed = state.w != target_w || state.h != target_h;
         let profile_or_qp_changed = state.built_profile != state.profile
             || state.built_min_qp != state.min_qp
             || state.built_max_qp != state.max_qp;
@@ -450,50 +776,162 @@ impl H264Codec {
                 H264_REBUILD_DEADBAND_PCT,
             ) || exceeds_deadband_pct(state.built_fps, state.fps, H264_REBUILD_DEADBAND_PCT));
         let config_changed = dims_changed || profile_or_qp_changed || rate_or_fps_changed;
+
+        let mut force_keyframe = need_idr;
+        let mut target_w = target_w;
+        let mut target_h = target_h;
         if config_changed {
             // Geometry, profile/QP, or significant (>=25% after >=2s cooldown) rate/fps change:
-            // a fresh encoder emits SPS/PPS + IDR for the new parameters, while small AIMD ticks
-            // avoid tearing down the live encoder context.
-            let qp_range = openh264::encoder::QpRange::new(state.min_qp, state.max_qp);
-            let config = openh264::encoder::EncoderConfig::new()
-                .bitrate(openh264::encoder::BitRate::from_bps(state.bitrate_bps))
-                .max_frame_rate(openh264::encoder::FrameRate::from_hz(state.fps as f32))
-                .qp(qp_range)
-                .skip_frames(false);
-            // Note: OpenH264's `ScreenContentRealTime` overrides
-            // `bEnableSceneChangeDetect` back to `true`, turning full-screen
-            // shifts/scrolls into IDR keyframes; keep `CameraVideoRealTime`
-            // so smooth P-frame delta coding and explicit IDRs stay intact.
-            let _ = state.profile;
-            let config = config.usage_type(openh264::encoder::UsageType::CameraVideoRealTime);
-            state.encoder = openh264::encoder::Encoder::with_api_config(
-                openh264::OpenH264API::from_source(),
-                config,
-            )
-            .map_err(|e| CoreError::ScreenCodec(format!("openh264 encoder: {e}")))?;
-            state.w = w;
-            state.h = h;
+            // emit a fresh IDR for the new parameters, while small AIMD ticks avoid tearing down
+            // or resetting the live encoder context.
+            if dims_changed
+                && preference == H264EncoderPreference::Auto
+                && state.backend.is_hardware()
+                && (ew < HW_H264_MIN_WIDTH || eh < HW_H264_MIN_HEIGHT)
+            {
+                let sw_enc = build_openh264_encoder(
+                    state.bitrate_bps,
+                    state.fps,
+                    state.min_qp,
+                    state.max_qp,
+                )?;
+                state.backend = H264EncoderBackend::OpenH264(sw_enc);
+                target_w = ew;
+                target_h = eh;
+            } else {
+                match &mut state.backend {
+                    H264EncoderBackend::OpenH264(enc) => {
+                        *enc = build_openh264_encoder(
+                            state.bitrate_bps,
+                            state.fps,
+                            state.min_qp,
+                            state.max_qp,
+                        )?;
+                    }
+                    #[cfg(windows)]
+                    H264EncoderBackend::WmfHw(enc) => {
+                        if dims_changed {
+                            *enc = h264_hw_win::WmfH264Encoder::new(
+                                ew,
+                                eh,
+                                state.bitrate_bps,
+                                state.fps,
+                            )?;
+                        } else {
+                            enc.reconfigure(state.bitrate_bps, state.fps);
+                            force_keyframe = true;
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    H264EncoderBackend::VideoToolbox(enc) => {
+                        if dims_changed {
+                            *enc = h264_hw_macos::VtH264Encoder::new(
+                                raw_w,
+                                raw_h,
+                                state.bitrate_bps,
+                                state.fps,
+                            )?;
+                        } else if enc.reconfigure(state.bitrate_bps, state.fps).is_err() {
+                            *enc = h264_hw_macos::VtH264Encoder::new(
+                                raw_w,
+                                raw_h,
+                                state.bitrate_bps,
+                                state.fps,
+                            )?;
+                        }
+                        force_keyframe = true;
+                    }
+                }
+            }
+            state.w = target_w;
+            state.h = target_h;
             state.built_bitrate_bps = state.bitrate_bps;
             state.built_fps = state.fps;
             state.built_profile = state.profile;
             state.built_min_qp = state.min_qp;
             state.built_max_qp = state.max_qp;
             state.last_rebuild_at = Some(std::time::Instant::now());
-        } else if need_idr {
-            // Only an IDR was requested and parameters match: force an intra frame
-            // without destroying and rebuilding the live OpenH264 encoder context.
-            state.encoder.force_intra_frame();
+        } else if force_keyframe {
+            if let H264EncoderBackend::OpenH264(enc) = &mut state.backend {
+                enc.force_intra_frame();
+            }
         }
-        let yuv = I420Ref {
-            w,
-            h,
-            y: &state.y_buf,
-            u: &state.u_buf,
-            v: &state.v_buf,
+
+        let encode_res = match &mut state.backend {
+            H264EncoderBackend::OpenH264(enc) => {
+                bgra_to_i420_into(
+                    raw,
+                    raw_w,
+                    raw_h,
+                    &mut state.y_buf,
+                    &mut state.u_buf,
+                    &mut state.v_buf,
+                )?;
+                let yuv = I420Ref {
+                    w: ew,
+                    h: eh,
+                    y: &state.y_buf,
+                    u: &state.u_buf,
+                    v: &state.v_buf,
+                };
+                enc.encode(&yuv)
+                    .map(|s| s.to_vec())
+                    .map_err(|e| CoreError::ScreenCodec(format!("openh264 encode: {e}")))
+            }
+            #[cfg(windows)]
+            H264EncoderBackend::WmfHw(enc) => {
+                bgra_to_nv12_into(raw, raw_w, raw_h, &mut state.nv12_buf)?;
+                enc.encode(&state.nv12_buf, force_keyframe)
+            }
+            #[cfg(target_os = "macos")]
+            H264EncoderBackend::VideoToolbox(enc) => enc.encode(raw, force_keyframe),
         };
-        match state.encoder.encode(&yuv) {
-            Ok(stream) => Ok(stream.to_vec()),
-            Err(e) => Err(CoreError::ScreenCodec(format!("openh264 encode: {e}"))),
+
+        match encode_res {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if state.backend.is_hardware() && preference == H264EncoderPreference::Auto => {
+                tracing::info!(
+                    backend = state.backend.name(),
+                    error = %e,
+                    "hardware H.264 encode failed; falling back to OpenH264"
+                );
+                let mut sw_enc = build_openh264_encoder(
+                    state.bitrate_bps,
+                    state.fps,
+                    state.min_qp,
+                    state.max_qp,
+                )?;
+                bgra_to_i420_into(
+                    raw,
+                    raw_w,
+                    raw_h,
+                    &mut state.y_buf,
+                    &mut state.u_buf,
+                    &mut state.v_buf,
+                )?;
+                let yuv = I420Ref {
+                    w: ew,
+                    h: eh,
+                    y: &state.y_buf,
+                    u: &state.u_buf,
+                    v: &state.v_buf,
+                };
+                let bytes = sw_enc
+                    .encode(&yuv)
+                    .map(|s| s.to_vec())
+                    .map_err(|err| CoreError::ScreenCodec(format!("openh264 encode: {err}")))?;
+                state.backend = H264EncoderBackend::OpenH264(sw_enc);
+                state.w = ew;
+                state.h = eh;
+                state.built_bitrate_bps = state.bitrate_bps;
+                state.built_fps = state.fps;
+                state.built_profile = state.profile;
+                state.built_min_qp = state.min_qp;
+                state.built_max_qp = state.max_qp;
+                state.last_rebuild_at = Some(std::time::Instant::now());
+                Ok(bytes)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -651,56 +1089,80 @@ impl ScreenCodecPort for H264Codec {
         let need_idr = self
             .force_idr
             .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let raw_w = w as usize;
+        let raw_h = h as usize;
+        if raw_w == 0 || raw_h == 0 || raw.len() != raw_w * raw_h * 4 {
+            if need_idr {
+                self.force_idr
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Err(CoreError::ScreenCodec(
+                "bgra buffer does not match dims".into(),
+            ));
+        }
+        let ew = raw_w + (raw_w & 1);
+        let eh = raw_h + (raw_h & 1);
+
         let mut guard = self.enc.lock().expect("h264 enc");
         if guard.is_none() {
-            let encoder = openh264::encoder::Encoder::new()
-                .map_err(|e| CoreError::ScreenCodec(format!("openh264 encoder: {e}")))?;
+            let bitrate_bps = self.bitrate_bps();
+            let fps = self.fps();
+            let profile = self.content_profile();
             let (min_qp, max_qp) = self.qp_range();
-            *guard = Some(H264EncoderState {
-                encoder,
-                w: 0,
-                h: 0,
-                bitrate_bps: self.bitrate_bps(),
-                built_bitrate_bps: 0,
-                fps: self.fps(),
-                built_fps: 0,
-                profile: self.content_profile(),
-                built_profile: tetherly_core::ScreenContentProfile::Text,
+            let params = H264BuildParams {
+                raw_w,
+                raw_h,
+                ew,
+                eh,
+                bitrate_bps,
+                fps,
                 min_qp,
                 max_qp,
-                built_min_qp: 0,
-                built_max_qp: 0,
-                last_rebuild_at: None,
+            };
+            let backend = match Self::build_backend_for(self.preference, &params) {
+                Ok(b) => b,
+                Err(e) => {
+                    if need_idr {
+                        self.force_idr
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Err(e);
+                }
+            };
+            let (built_w, built_h) = match &backend {
+                #[cfg(target_os = "macos")]
+                H264EncoderBackend::VideoToolbox(_) => (raw_w, raw_h),
+                _ => (ew, eh),
+            };
+            *guard = Some(H264EncoderState {
+                backend,
+                w: built_w,
+                h: built_h,
+                bitrate_bps,
+                built_bitrate_bps: bitrate_bps,
+                fps,
+                built_fps: fps,
+                profile,
+                built_profile: profile,
+                min_qp,
+                max_qp,
+                built_min_qp: min_qp,
+                built_max_qp: max_qp,
+                last_rebuild_at: Some(std::time::Instant::now()),
                 y_buf: Vec::new(),
                 u_buf: Vec::new(),
                 v_buf: Vec::new(),
+                nv12_buf: Vec::new(),
             });
         }
         let state = guard.as_mut().expect("encoder just inserted");
-        let (ew, eh) = match bgra_to_i420_into(
-            raw,
-            w as usize,
-            h as usize,
-            &mut state.y_buf,
-            &mut state.u_buf,
-            &mut state.v_buf,
-        ) {
-            Ok(dims) => dims,
-            Err(e) => {
-                if need_idr {
-                    self.force_idr
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                return Err(e);
-            }
-        };
         state.bitrate_bps = self.bitrate_bps();
         state.fps = self.fps();
         state.profile = self.content_profile();
         let (min_qp, max_qp) = self.qp_range();
         state.min_qp = min_qp;
         state.max_qp = max_qp;
-        let res = Self::encode_with(state, ew, eh, need_idr);
+        let res = Self::encode_with(state, raw, raw_w, raw_h, need_idr, self.preference);
         if res.is_err() {
             *guard = None;
         }
@@ -4807,5 +5269,163 @@ mod h264_tests {
             encoded.active_display_rect(),
             Some((-1920, 120, 1920, 1080))
         );
+    }
+
+    #[test]
+    fn h264_bgra_to_nv12_even_and_odd_dims_match_i420() {
+        use super::{bgra_to_i420_into, bgra_to_nv12_into};
+
+        // Even 4x2 frame with distinct colors (blue, green, red, white)
+        let even_bgra = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, // row 0
+            16, 32, 64, 255, 128, 64, 32, 255, 200, 150, 100, 255, 0, 0, 0, 255, // row 1
+        ];
+        let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        let (ew, eh) = bgra_to_i420_into(&even_bgra, 4, 2, &mut y, &mut u, &mut v).unwrap();
+        assert_eq!((ew, eh), (4, 2));
+
+        let mut nv12 = Vec::new();
+        let (nw, nh) = bgra_to_nv12_into(&even_bgra, 4, 2, &mut nv12).unwrap();
+        assert_eq!((nw, nh), (4, 2));
+        assert_eq!(nv12.len(), 4 * 2 * 3 / 2);
+        assert_eq!(&nv12[..8], &y[..]);
+        assert_eq!(nv12[8], u[0]);
+        assert_eq!(nv12[9], v[0]);
+        assert_eq!(nv12[10], u[1]);
+        assert_eq!(nv12[11], v[1]);
+
+        // Odd 5x3 frame padded to 6x4
+        let odd_bgra = synthetic_frame(5, 3, 1);
+        let (ew2, eh2) = bgra_to_i420_into(&odd_bgra, 5, 3, &mut y, &mut u, &mut v).unwrap();
+        assert_eq!((ew2, eh2), (6, 4));
+        let (nw2, nh2) = bgra_to_nv12_into(&odd_bgra, 5, 3, &mut nv12).unwrap();
+        assert_eq!((nw2, nh2), (6, 4));
+        assert_eq!(nv12.len(), 6 * 4 * 3 / 2);
+        assert_eq!(&nv12[..24], &y[..]);
+        for i in 0..(3 * 2) {
+            assert_eq!(nv12[24 + i * 2], u[i]);
+            assert_eq!(nv12[24 + i * 2 + 1], v[i]);
+        }
+
+        // Pixel sanity: pure white -> Y=234 (BT.601 fixed-point floor), U=128, V=128
+        let white = [255u8; 4 * 4];
+        bgra_to_nv12_into(&white, 2, 2, &mut nv12).unwrap();
+        assert_eq!(&nv12[..4], &[234, 234, 234, 234]);
+        assert_eq!(&nv12[4..6], &[128, 128]);
+    }
+
+    #[test]
+    fn h264_avcc_to_annex_b_converts_and_prepends_params() {
+        use super::avcc_to_annex_b;
+
+        let sps = [0x67u8, 0x42, 0xE0, 0x1E];
+        let pps = [0x68u8, 0xCE, 0x3C, 0x80];
+        let idr = [0x65u8, 0x88, 0x84, 0x21];
+        let p_slice = [0x41u8, 0x9A, 0x01];
+
+        // 4-byte length-prefixed IDR -> prepends SPS + PPS when prepend_params = true
+        let mut avcc_idr = Vec::new();
+        avcc_idr.extend_from_slice(&(idr.len() as u32).to_be_bytes());
+        avcc_idr.extend_from_slice(&idr);
+        let annex_idr = avcc_to_annex_b(&avcc_idr, 4, &[&sps, &pps], true);
+        let mut expected_idr = Vec::new();
+        expected_idr.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr.extend_from_slice(&sps);
+        expected_idr.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr.extend_from_slice(&pps);
+        expected_idr.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr.extend_from_slice(&idr);
+        assert_eq!(annex_idr, expected_idr);
+
+        // 2-byte length-prefixed P-frame without SPS/PPS prepending
+        let mut avcc_p = Vec::new();
+        avcc_p.extend_from_slice(&(p_slice.len() as u16).to_be_bytes());
+        avcc_p.extend_from_slice(&p_slice);
+        let annex_p = avcc_to_annex_b(&avcc_p, 2, &[&sps, &pps], false);
+        assert_eq!(annex_p, vec![0, 0, 0, 1, 0x41, 0x9A, 0x01]);
+
+        // Inline SPS/PPS already present -> not duplicated even when prepend_params = true
+        let mut avcc_inline = Vec::new();
+        for nal in [&sps[..], &pps[..], &idr[..]] {
+            avcc_inline.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            avcc_inline.extend_from_slice(nal);
+        }
+        assert_eq!(
+            avcc_to_annex_b(&avcc_inline, 4, &[&sps, &pps], true),
+            expected_idr
+        );
+    }
+
+    #[test]
+    fn h264_encoder_preference_parsing() {
+        use super::H264EncoderPreference;
+
+        assert_eq!(
+            H264EncoderPreference::parse(None),
+            H264EncoderPreference::Auto
+        );
+        assert_eq!(
+            H264EncoderPreference::parse(Some("")),
+            H264EncoderPreference::Auto
+        );
+        assert_eq!(
+            H264EncoderPreference::parse(Some("auto")),
+            H264EncoderPreference::Auto
+        );
+        assert_eq!(
+            H264EncoderPreference::parse(Some(" HW ")),
+            H264EncoderPreference::Hardware
+        );
+        assert_eq!(
+            H264EncoderPreference::parse(Some("hardware")),
+            H264EncoderPreference::Hardware
+        );
+        assert_eq!(
+            H264EncoderPreference::parse(Some("sw")),
+            H264EncoderPreference::Software
+        );
+        assert_eq!(
+            H264EncoderPreference::parse(Some("Software")),
+            H264EncoderPreference::Software
+        );
+        assert_eq!(
+            H264EncoderPreference::parse(Some("openh264")),
+            H264EncoderPreference::Software
+        );
+    }
+
+    #[test]
+    fn h264_codec_auto_roundtrip_emits_valid_annex_b_keyframes() {
+        use super::H264EncoderPreference;
+
+        let (w, h) = (320usize, 240usize);
+        for pref in [H264EncoderPreference::Auto, H264EncoderPreference::Software] {
+            let codec = H264Codec::new_with_preference(2_000_000, pref);
+            let f0 = synthetic_frame(w, h, 0);
+            let f1 = synthetic_frame(w, h, 1);
+            let f2 = synthetic_frame(w, h, 2);
+
+            let p0 = codec.compress_frame(&f0, w as u16, h as u16).unwrap();
+            assert_eq!(first_vcl_nal_type(&p0), 5, "first frame must be IDR");
+            let d0 = codec
+                .decompress_frame(&p0, w as u16, h as u16, f0.len())
+                .unwrap();
+            assert_eq!(d0.len(), f0.len());
+
+            let p1 = codec.compress_frame(&f1, w as u16, h as u16).unwrap();
+            let d1 = codec
+                .decompress_frame(&p1, w as u16, h as u16, f1.len())
+                .unwrap();
+            assert_eq!(d1.len(), f1.len());
+
+            codec.force_idr();
+            let p2 = codec.compress_frame(&f2, w as u16, h as u16).unwrap();
+            assert_eq!(first_vcl_nal_type(&p2), 5, "force_idr must emit IDR");
+            let d2 = codec
+                .decompress_frame(&p2, w as u16, h as u16, f2.len())
+                .unwrap();
+            assert_eq!(d2.len(), f2.len());
+            assert_ne!(codec.active_backend_name(), "uninitialized");
+        }
     }
 }
