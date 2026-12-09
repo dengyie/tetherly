@@ -2701,4 +2701,70 @@ mod tests {
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test]
+    async fn stale_reverse_mirror_is_cleaned_up_on_screen_disconnect_without_affecting_standard() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("mirror-disconnect-cleanup");
+        let phone = DeviceId::from_id_pk(&[81u8; 32]);
+
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "mirror_disc_1".into(),
+                peer_id: phone.to_string(),
+                role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::PushMirror,
+                allow_control: true,
+                screen_width: 864,
+                screen_height: 1920,
+                started_at_ms: 100,
+                last_activity_ms: 100,
+            },
+            machine: sm,
+            embedded: true,
+        });
+        node.authorize_reverse_mirror(phone.clone(), "mirror_disc_1".into(), true);
+
+        let cleared_id = node.cleanup_stale_reverse_mirror_for_peer(&phone, "eof");
+        assert_eq!(cleared_id.as_deref(), Some("mirror_disc_1"));
+        assert!(node.shared.remote_session.lock().unwrap().is_none());
+        assert!(!node.validate_reverse_mirror_attach(&phone, "mirror_disc_1", false));
+
+        // Non-mirror Standard session must not be cleared by reverse-mirror disconnect cleanup.
+        let mut sm2 = RemoteSessionStateMachine::new();
+        sm2.request_received().unwrap();
+        sm2.accepted().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "std_keep_1".into(),
+                peer_id: phone.to_string(),
+                role: CoreRole::SessionTarget,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 200,
+                last_activity_ms: 200,
+            },
+            machine: sm2,
+            embedded: false,
+        });
+        assert!(node
+            .cleanup_stale_reverse_mirror_for_peer(&phone, "eof")
+            .is_none());
+        assert_eq!(
+            node.shared
+                .remote_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.state.session_id.as_str()),
+            Some("std_keep_1")
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

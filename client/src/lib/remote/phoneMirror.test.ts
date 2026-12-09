@@ -1,10 +1,20 @@
 import { describe, expect, it } from "vitest";
+import { WheelAccumulator } from "./keymap";
 import {
   buildPinchTouchEvents,
   computeAspectLockedWindowSize,
   DEVICE_ACTION,
   isMobilePlatform,
+  loadPhoneMirrorSensitivity,
+  matchPhoneMirrorSensitivityPreset,
+  normalizePhoneMirrorSensitivity,
   parsePhoneMirrorHash,
+  PHONE_MIRROR_SENSITIVITY_KEY,
+  PHONE_MIRROR_SENSITIVITY_PRESETS,
+  PHONE_WHEEL_STEP_PX,
+  savePhoneMirrorSensitivity,
+  scalePhoneDragPoint,
+  scalePhoneWheelDeltas,
   supportsPhoneMirror,
   TOUCH_ACTION,
 } from "./phoneMirror";
@@ -140,5 +150,63 @@ describe("phoneMirror helpers", () => {
         expect(ev.y).toBeLessThanOrEqual(10_000);
       }
     }
+  });
+
+  it("normalizes, matches presets, and persists phone mirror sensitivity with low default", () => {
+    expect(normalizePhoneMirrorSensitivity()).toEqual({ wheel: 0.5, drag: 0.6 });
+    expect(normalizePhoneMirrorSensitivity({ wheel: 9, drag: -1 })).toEqual({
+      wheel: 2.0,
+      drag: 0.3,
+    });
+    expect(matchPhoneMirrorSensitivityPreset(PHONE_MIRROR_SENSITIVITY_PRESETS.low)).toBe("low");
+    expect(matchPhoneMirrorSensitivityPreset(PHONE_MIRROR_SENSITIVITY_PRESETS.normal)).toBe(
+      "normal",
+    );
+    expect(matchPhoneMirrorSensitivityPreset(PHONE_MIRROR_SENSITIVITY_PRESETS.fast)).toBe("fast");
+    expect(matchPhoneMirrorSensitivityPreset({ wheel: 0.7, drag: 0.6 })).toBe("custom");
+
+    const map = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        map.set(k, v);
+      },
+    };
+    expect(loadPhoneMirrorSensitivity(storage)).toEqual({ wheel: 0.5, drag: 0.6 });
+    savePhoneMirrorSensitivity({ wheel: 1.2, drag: 0.85 }, storage);
+    expect(loadPhoneMirrorSensitivity(storage)).toEqual({ wheel: 1.2, drag: 0.85 });
+
+    map.set(PHONE_MIRROR_SENSITIVITY_KEY, "{bad json");
+    expect(loadPhoneMirrorSensitivity(storage)).toEqual({ wheel: 0.5, drag: 0.6 });
+  });
+
+  it("scales mouse wheel deltas across sensitivity levels and accumulates detents accurately", () => {
+    const atLow = new WheelAccumulator(PHONE_WHEEL_STEP_PX, 10);
+    const sLow = scalePhoneWheelDeltas(0, 100, 0, 0.5);
+    expect(atLow.push(sLow.dx, sLow.dy, 0)).toEqual({ dx: 0, dy: -1 });
+
+    const atNormal = new WheelAccumulator(PHONE_WHEEL_STEP_PX, 10);
+    const sNormal = scalePhoneWheelDeltas(0, 100, 0, 1.0);
+    expect(atNormal.push(sNormal.dx, sNormal.dy, 0)).toEqual({ dx: 0, dy: -2 });
+
+    const atFast = new WheelAccumulator(PHONE_WHEEL_STEP_PX, 10);
+    const sFast = scalePhoneWheelDeltas(0, 100, 0, 1.5);
+    expect(atFast.push(sFast.dx, sFast.dy, 0)).toEqual({ dx: 0, dy: -3 });
+
+    const atLine = new WheelAccumulator(PHONE_WHEEL_STEP_PX, 10);
+    const sLine = scalePhoneWheelDeltas(0, 3, 1, 0.5);
+    expect(atLine.push(sLine.dx, sLine.dy, 0)).toEqual({ dx: 0, dy: -1 });
+  });
+
+  it("scales drag displacement around anchor while keeping 1.0x exact and clamping to bounds", () => {
+    expect(
+      scalePhoneDragPoint({ x: 5000, y: 7000 }, { x: 5000, y: 4000 }, 0.6),
+    ).toEqual({ x: 5000, y: 5200 });
+    expect(
+      scalePhoneDragPoint({ x: 5000, y: 7000 }, { x: 1234, y: 4321 }, 1.0),
+    ).toEqual({ x: 1234, y: 4321 });
+    expect(
+      scalePhoneDragPoint({ x: 9000, y: 1000 }, { x: 10000, y: 0 }, 1.5),
+    ).toEqual({ x: 10000, y: 0 });
   });
 });

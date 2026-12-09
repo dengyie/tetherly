@@ -26,8 +26,143 @@ const MAX_CONTENT_W = 1440;
 const MIN_CONTENT_H = 240;
 const MAX_CONTENT_H = 960;
 
+export const PHONE_MIRROR_SENSITIVITY_KEY = "tetherly.phoneMirror.scrollSensitivity.v1";
+export const PHONE_WHEEL_STEP_PX = 50;
+export const PHONE_WHEEL_LINE_PX = 34;
+export const PHONE_WHEEL_PAGE_PX = 150;
+export const PHONE_WHEEL_SENSITIVITY_MIN = 0.2;
+export const PHONE_WHEEL_SENSITIVITY_MAX = 2.0;
+export const PHONE_WHEEL_SENSITIVITY_DEFAULT = 0.5;
+export const PHONE_DRAG_SENSITIVITY_MIN = 0.3;
+export const PHONE_DRAG_SENSITIVITY_MAX = 1.5;
+export const PHONE_DRAG_SENSITIVITY_DEFAULT = 0.6;
+
+export type PhoneMirrorSensitivity = {
+  wheel: number;
+  drag: number;
+};
+
+export type PhoneMirrorSensitivityPreset = "low" | "normal" | "fast" | "custom";
+
+export const PHONE_MIRROR_SENSITIVITY_PRESETS: Record<
+  "low" | "normal" | "fast",
+  PhoneMirrorSensitivity
+> = {
+  low: { wheel: 0.5, drag: 0.6 },
+  normal: { wheel: 1.0, drag: 1.0 },
+  fast: { wheel: 1.5, drag: 1.2 },
+};
+
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
+}
+
+function roundSensitivity(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+export function normalizePhoneMirrorSensitivity(
+  raw?: Partial<PhoneMirrorSensitivity> | null,
+): PhoneMirrorSensitivity {
+  const wheelRaw =
+    raw && typeof raw.wheel === "number" && Number.isFinite(raw.wheel)
+      ? raw.wheel
+      : PHONE_WHEEL_SENSITIVITY_DEFAULT;
+  const dragRaw =
+    raw && typeof raw.drag === "number" && Number.isFinite(raw.drag)
+      ? raw.drag
+      : PHONE_DRAG_SENSITIVITY_DEFAULT;
+  return {
+    wheel: roundSensitivity(
+      clamp(wheelRaw, PHONE_WHEEL_SENSITIVITY_MIN, PHONE_WHEEL_SENSITIVITY_MAX),
+    ),
+    drag: roundSensitivity(
+      clamp(dragRaw, PHONE_DRAG_SENSITIVITY_MIN, PHONE_DRAG_SENSITIVITY_MAX),
+    ),
+  };
+}
+
+export function matchPhoneMirrorSensitivityPreset(
+  s: PhoneMirrorSensitivity,
+): PhoneMirrorSensitivityPreset {
+  for (const preset of ["low", "normal", "fast"] as const) {
+    const p = PHONE_MIRROR_SENSITIVITY_PRESETS[preset];
+    if (Math.abs(s.wheel - p.wheel) < 0.01 && Math.abs(s.drag - p.drag) < 0.01) {
+      return preset;
+    }
+  }
+  return "custom";
+}
+
+export function loadPhoneMirrorSensitivity(
+  storage?: Pick<Storage, "getItem"> | null,
+): PhoneMirrorSensitivity {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const raw = store?.getItem(PHONE_MIRROR_SENSITIVITY_KEY);
+    if (!raw) return normalizePhoneMirrorSensitivity();
+    const parsed = JSON.parse(raw) as Partial<PhoneMirrorSensitivity> | null;
+    return normalizePhoneMirrorSensitivity(parsed);
+  } catch {
+    return normalizePhoneMirrorSensitivity();
+  }
+}
+
+export function savePhoneMirrorSensitivity(
+  s: PhoneMirrorSensitivity,
+  storage?: Pick<Storage, "setItem"> | null,
+): PhoneMirrorSensitivity {
+  const normalized = normalizePhoneMirrorSensitivity(s);
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    store?.setItem(PHONE_MIRROR_SENSITIVITY_KEY, JSON.stringify(normalized));
+  } catch {
+    // ignore storage quota / privacy mode failures
+  }
+  return normalized;
+}
+
+export function scalePhoneWheelDeltas(
+  deltaX: number,
+  deltaY: number,
+  deltaMode: number,
+  wheelSensitivity: number,
+): { dx: number; dy: number } {
+  const sens = clamp(
+    Number.isFinite(wheelSensitivity) ? wheelSensitivity : PHONE_WHEEL_SENSITIVITY_DEFAULT,
+    PHONE_WHEEL_SENSITIVITY_MIN,
+    PHONE_WHEEL_SENSITIVITY_MAX,
+  );
+  const modeScale =
+    deltaMode === 1 ? PHONE_WHEEL_LINE_PX : deltaMode === 2 ? PHONE_WHEEL_PAGE_PX : 1;
+  const safeX = Number.isFinite(deltaX) ? deltaX : 0;
+  const safeY = Number.isFinite(deltaY) ? deltaY : 0;
+  return {
+    dx: safeX * modeScale * sens,
+    dy: safeY * modeScale * sens,
+  };
+}
+
+export function scalePhoneDragPoint(
+  anchor: { x: number; y: number },
+  raw: { x: number; y: number },
+  dragSensitivity: number,
+): { x: number; y: number } {
+  const sens = clamp(
+    Number.isFinite(dragSensitivity) ? dragSensitivity : PHONE_DRAG_SENSITIVITY_DEFAULT,
+    PHONE_DRAG_SENSITIVITY_MIN,
+    PHONE_DRAG_SENSITIVITY_MAX,
+  );
+  if (Math.abs(sens - 1) < 1e-4) {
+    return {
+      x: clamp(Math.round(raw.x), 0, 10_000),
+      y: clamp(Math.round(raw.y), 0, 10_000),
+    };
+  }
+  return {
+    x: clamp(Math.round(anchor.x + (raw.x - anchor.x) * sens), 0, 10_000),
+    y: clamp(Math.round(anchor.y + (raw.y - anchor.y) * sens), 0, 10_000),
+  };
 }
 
 export function isMobilePlatform(platform?: string | null): boolean {

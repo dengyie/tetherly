@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
+import android.media.AudioManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -47,6 +48,11 @@ class ProjectionService : Service() {
     private var projectionCallback: MediaProjection.Callback? = null
     private var encoder: ScreenEncoder? = null
     private var audioCapture: MirrorAudioCapture? = null
+    private var audioForwardingActive: Boolean = false
+    private var mutedPhoneSpeakerByUs: Boolean = false
+    private var savedMusicVolume: Int = -1
+    private var currentAllowControl: Boolean = true
+    private var currentHasRecordAudio: Boolean = false
     private var displayListener: DisplayManager.DisplayListener? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastDispatchedRawSize: Pair<Int, Int>? = null
@@ -70,9 +76,19 @@ class ProjectionService : Service() {
             return START_NOT_STICKY
         }
 
+        val hasRecordAudio = Build.VERSION.SDK_INT < 29 ||
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val notif = buildNotification()
         try {
-            if (Build.VERSION.SDK_INT >= 29) {
+            if (Build.VERSION.SDK_INT >= 34) {
+                val fgsTypes = if (hasRecordAudio) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+                startForeground(NOTIF_ID, notif, fgsTypes)
+            } else if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(
                     NOTIF_ID,
                     notif,
@@ -101,6 +117,9 @@ class ProjectionService : Service() {
         val bitrateKbps = intent.getIntExtra(EXTRA_BITRATE_KBPS, 3000)
         val allowControl = intent.getBooleanExtra(EXTRA_ALLOW_CONTROL, true)
         val pullSessionId = intent.getStringExtra(EXTRA_PULL_SESSION_ID) ?: ""
+        val mutePhoneSpeaker = intent.getBooleanExtra(EXTRA_MUTE_PHONE_SPEAKER, true)
+        currentAllowControl = allowControl
+        currentHasRecordAudio = hasRecordAudio
 
         // Tear down any previous capture WITHOUT dropping foreground state before getMediaProjection.
         teardownCapture("正在启动投屏...")
@@ -163,11 +182,7 @@ class ProjectionService : Service() {
             onResolutionUpdated = { encW, encH ->
                 mainHandler.post {
                     if (_isRunning.value) {
-                        _statusText.value = if (allowControl && !TetherlyInputService.isRunning.value) {
-                            "投屏中 (${encW}x${encH}) · ⚠️ 需开启无障碍才能反控"
-                        } else {
-                            "投屏中 (${encW}x${encH})"
-                        }
+                        _statusText.value = buildRunningStatusText(encW, encH)
                     }
                 }
             },
@@ -195,24 +210,83 @@ class ProjectionService : Service() {
             return START_NOT_STICKY
         }
 
-        val hasRecordAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+        audioForwardingActive = false
         if (Build.VERSION.SDK_INT >= 29 && hasRecordAudio) {
             val cap = MirrorAudioCapture(proj, hasRecordAudioPermission = true)
             if (cap.start()) {
                 audioCapture = cap
+                audioForwardingActive = true
+                if (mutePhoneSpeaker) {
+                    mutePhoneSpeakerForMirror()
+                }
             }
         }
 
         registerDisplayOrientationListener()
         acquireWakeLock()
         _isRunning.value = true
-        _statusText.value = if (allowControl && !TetherlyInputService.isRunning.value) {
-            "投屏中 (${enc.encodedWidth}x${enc.encodedHeight}) · ⚠️ 需开启无障碍才能反控"
-        } else {
-            "投屏中 (${enc.encodedWidth}x${enc.encodedHeight})"
-        }
+        _statusText.value = buildRunningStatusText(enc.encodedWidth, enc.encodedHeight)
         return START_NOT_STICKY
+    }
+
+    private fun buildRunningStatusText(encW: Int, encH: Int): String {
+        val parts = ArrayList<String>(3)
+        parts.add("投屏中 (${encW}x${encH})")
+        when {
+            audioForwardingActive && mutedPhoneSpeakerByUs -> parts.add("电脑播放音频")
+            audioForwardingActive -> parts.add("同步音频")
+            Build.VERSION.SDK_INT >= 29 && !currentHasRecordAudio -> parts.add("⚠️ 未授权音频权限")
+        }
+        if (currentAllowControl && !TetherlyInputService.isRunning.value) {
+            parts.add("⚠️ 需开启无障碍才能反控")
+        }
+        return parts.joinToString(" · ")
+    }
+
+    private fun mutePhoneSpeakerForMirror() {
+        val am = getSystemService(AudioManager::class.java) ?: return
+        try {
+            val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val alreadyMuted = if (Build.VERSION.SDK_INT >= 23) {
+                am.isStreamMute(AudioManager.STREAM_MUSIC) || curVol == 0
+            } else {
+                curVol == 0
+            }
+            if (!SpeakerMutePolicy.shouldMutePhoneSpeaker(true, audioForwardingActive, alreadyMuted)) {
+                return
+            }
+            savedMusicVolume = curVol
+            if (Build.VERSION.SDK_INT >= 23) {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+            }
+            val stillAudible = am.getStreamVolume(AudioManager.STREAM_MUSIC) > 0 &&
+                !(Build.VERSION.SDK_INT >= 23 && am.isStreamMute(AudioManager.STREAM_MUSIC))
+            if (stillAudible) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+            }
+            mutedPhoneSpeakerByUs = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun restorePhoneSpeakerIfMuted() {
+        val wasMutedByUs = mutedPhoneSpeakerByUs
+        val prevVol = savedMusicVolume
+        mutedPhoneSpeakerByUs = false
+        savedMusicVolume = -1
+        audioForwardingActive = false
+        if (!wasMutedByUs) return
+        val am = getSystemService(AudioManager::class.java) ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            }
+            val nowVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (SpeakerMutePolicy.shouldRestoreVolume(true, prevVol, nowVol)) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, prevVol, 0)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun acquireWakeLock() {
@@ -277,6 +351,7 @@ class ProjectionService : Service() {
     }
 
     private fun teardownCapture(status: String) {
+        restorePhoneSpeakerIfMuted()
         mainHandler.removeCallbacks(debouncedRotateRunnable)
         lastDispatchedRawSize = null
         releaseWakeLock()
@@ -418,6 +493,7 @@ class ProjectionService : Service() {
         private const val EXTRA_BITRATE_KBPS = "bitrate_kbps"
         private const val EXTRA_ALLOW_CONTROL = "allow_control"
         private const val EXTRA_PULL_SESSION_ID = "pull_session_id"
+        private const val EXTRA_MUTE_PHONE_SPEAKER = "mute_phone_speaker"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -434,6 +510,7 @@ class ProjectionService : Service() {
             bitrateKbps: Int = 3000,
             allowControl: Boolean = true,
             pullSessionId: String = "",
+            mutePhoneSpeaker: Boolean = true,
         ) {
             val intent = Intent(ctx, ProjectionService::class.java).apply {
                 putExtra(EXTRA_RESULT_CODE, resultCode)
@@ -443,6 +520,7 @@ class ProjectionService : Service() {
                 putExtra(EXTRA_BITRATE_KBPS, bitrateKbps)
                 putExtra(EXTRA_ALLOW_CONTROL, allowControl)
                 putExtra(EXTRA_PULL_SESSION_ID, pullSessionId)
+                putExtra(EXTRA_MUTE_PHONE_SPEAKER, mutePhoneSpeaker)
             }
             if (Build.VERSION.SDK_INT >= 26) {
                 ctx.startForegroundService(intent)

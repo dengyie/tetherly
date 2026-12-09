@@ -196,6 +196,20 @@ class RemoteAudioPlayer {
     }
 }
 
+object SpeakerMutePolicy {
+    fun shouldMutePhoneSpeaker(
+        wantMutePhone: Boolean,
+        audioCaptureStarted: Boolean,
+        alreadyMuted: Boolean,
+    ): Boolean = wantMutePhone && audioCaptureStarted && !alreadyMuted
+
+    fun shouldRestoreVolume(
+        mutedByUs: Boolean,
+        savedVolume: Int,
+        currentVolume: Int,
+    ): Boolean = mutedByUs && savedVolume > 0 && currentVolume == 0
+}
+
 /**
  * Optional Android 10+ (API 29+) internal playback audio capture during reverse screen mirroring.
  * Requires `RECORD_AUDIO` permission and `MediaProjection`; fails silently if unavailable.
@@ -206,6 +220,10 @@ class MirrorAudioCapture(
 ) {
     private val stopped = AtomicBoolean(false)
     private var workerThread: Thread? = null
+
+    @Volatile
+    var framesPushed: Long = 0L
+        private set
 
     @Volatile
     private var audioRecord: AudioRecord? = null
@@ -242,8 +260,10 @@ class MirrorAudioCapture(
                 return false
             }
             audioRecord = record
+            framesPushed = 0L
             stopped.set(false)
             record.startRecording()
+            Log.i(TAG, "MirrorAudioCapture started: ${SAMPLE_RATE}Hz ${CHANNELS}ch")
 
             val t = Thread({
                 val buf = ByteArray(CHUNK_BYTES)
@@ -263,7 +283,9 @@ class MirrorAudioCapture(
                     if (aligned > 0) {
                         val payload = if (aligned == buf.size) buf.copyOf() else buf.copyOf(aligned)
                         val ptsUs = SystemClock.elapsedRealtimeNanos() / 1_000L
-                        NativeBridge.mirrorPushAudio(ptsUs, SAMPLE_RATE, CHANNELS, payload)
+                        if (NativeBridge.mirrorPushAudio(ptsUs, SAMPLE_RATE, CHANNELS, payload)) {
+                            framesPushed += 1L
+                        }
                     }
                 }
             }, "TetherlyMirrorAudio").apply {
@@ -301,6 +323,7 @@ class MirrorAudioCapture(
             } catch (_: Throwable) {
             }
         }
+        Log.i(TAG, "MirrorAudioCapture stopped (pushed=$framesPushed)")
     }
 
     companion object {

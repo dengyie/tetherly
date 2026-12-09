@@ -81,4 +81,17 @@ class AudioEngineTest {
         assertFalse(VideoDecoder.isPreferredHardwareDecoder("c2.android.avc.decoder"))
         assertFalse(VideoDecoder.isPreferredHardwareDecoder("OMX.google.h264.decoder"))
     }
+
+    @Test
+    fun speakerMutePolicyMutesOnlyWhenCaptureActiveAndRestoresOnlyIfStillMuted() {
+        assertTrue(SpeakerMutePolicy.shouldMutePhoneSpeaker(wantMutePhone = true, audioCaptureStarted = true, alreadyMuted = false))
+        assertFalse(SpeakerMutePolicy.shouldMutePhoneSpeaker(wantMutePhone = false, audioCaptureStarted = true, alreadyMuted = false))
+        assertFalse(SpeakerMutePolicy.shouldMutePhoneSpeaker(wantMutePhone = true, audioCaptureStarted = false, alreadyMuted = false))
+        assertFalse(SpeakerMutePolicy.shouldMutePhoneSpeaker(wantMutePhone = true, audioCaptureStarted = true, alreadyMuted = true))
+
+        assertTrue(SpeakerMutePolicy.shouldRestoreVolume(mutedByUs = true, savedVolume = 8, currentVolume = 0))
+        assertFalse(SpeakerMutePolicy.shouldRestoreVolume(mutedByUs = false, savedVolume = 8, currentVolume = 0))
+        assertFalse(SpeakerMutePolicy.shouldRestoreVolume(mutedByUs = true, savedVolume = 0, currentVolume = 0))
+        assertFalse(SpeakerMutePolicy.shouldRestoreVolume(mutedByUs = true, savedVolume = 8, currentVolume = 5))
+    }
 }

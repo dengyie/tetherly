@@ -562,7 +562,7 @@ mod win_wasapi {
             audio_client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 0,
-                1_000_000, // 100 ms buffer
+                1_600_000, // 160 ms buffer absorbs wireless/TCP arrival bursts
                 0,
                 mix_ptr,
                 None,
@@ -592,8 +592,15 @@ mod win_wasapi {
             drain_only(rx);
             return;
         }
+        tracing::info!(
+            rate = mix.sample_rate,
+            channels = mix.channels,
+            is_float = mix.is_float,
+            buffer_frames,
+            "wasapi player started"
+        );
 
-        while let Ok(frame) = rx.recv() {
+        'play_loop: while let Ok(frame) = rx.recv() {
             let rendered = convert_s16le_to_render_format(
                 &frame.pcm,
                 frame.sample_rate,
@@ -606,25 +613,45 @@ mod win_wasapi {
             if total_frames == 0 {
                 continue;
             }
-            let padding = match unsafe { audio_client.GetCurrentPadding() } {
-                Ok(p) => p,
-                Err(_) => break,
-            };
-            let avail = buffer_frames.saturating_sub(padding) as usize;
-            let write_frames = total_frames.min(avail);
-            if write_frames == 0 {
-                continue;
-            }
-            let write_bytes = write_frames * mix.frame_bytes;
-            if let Ok(dst_ptr) = unsafe { render_client.GetBuffer(write_frames as u32) } {
-                if !dst_ptr.is_null() {
-                    // SAFETY: `GetBuffer(write_frames)` returns writable buffer of `write_bytes`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(rendered.as_ptr(), dst_ptr, write_bytes);
+            let mut offset_frames = 0usize;
+            let mut retries = 0u8;
+            while offset_frames < total_frames {
+                let padding = match unsafe { audio_client.GetCurrentPadding() } {
+                    Ok(p) => p,
+                    Err(_) => break 'play_loop,
+                };
+                let avail = buffer_frames.saturating_sub(padding) as usize;
+                let remaining = total_frames - offset_frames;
+                let write_frames = remaining.min(avail);
+                if write_frames == 0 {
+                    retries = retries.saturating_add(1);
+                    if retries >= 8 {
+                        break;
                     }
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
-                if unsafe { render_client.ReleaseBuffer(write_frames as u32, 0) }.is_err() {
-                    break;
+                retries = 0;
+                let src_off = offset_frames * mix.frame_bytes;
+                let write_bytes = write_frames * mix.frame_bytes;
+                match unsafe { render_client.GetBuffer(write_frames as u32) } {
+                    Ok(dst_ptr) => {
+                        if !dst_ptr.is_null() {
+                            // SAFETY: `GetBuffer(write_frames)` returns writable buffer of `write_bytes`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    rendered[src_off..].as_ptr(),
+                                    dst_ptr,
+                                    write_bytes,
+                                );
+                            }
+                        }
+                        if unsafe { render_client.ReleaseBuffer(write_frames as u32, 0) }.is_err() {
+                            break 'play_loop;
+                        }
+                        offset_frames += write_frames;
+                    }
+                    Err(_) => break 'play_loop,
                 }
             }
         }

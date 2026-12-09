@@ -3686,9 +3686,54 @@ impl Node {
                 );
                 node.shared.screen_sink.close();
                 node.reset_screen_frame_buffers();
+                let audio_st = node.shared.screen_audio();
+                audio_st.frames_rx.store(0, Ordering::Relaxed);
+                audio_st.frames_tx.store(0, Ordering::Relaxed);
+                let _ = node.cleanup_stale_reverse_mirror_for_peer(&peer_id, close_reason);
                 node.emit(UiEvent::screen_state_changed("idle", false, None));
             }
         });
+    }
+
+    pub(super) fn cleanup_stale_reverse_mirror_for_peer(
+        &self,
+        peer_id: &DeviceId,
+        reason: &str,
+    ) -> Option<String> {
+        let peer_str = peer_id.to_string();
+        let stale = {
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
+            let is_peer_mirror = guard.as_ref().is_some_and(|s| {
+                s.state.peer_id == peer_str
+                    && matches!(
+                        s.state.direction,
+                        tetherly_core::RemoteSessionDirection::PushMirror
+                            | tetherly_core::RemoteSessionDirection::PullMirror
+                    )
+            });
+            if is_peer_mirror {
+                guard.take().map(|s| s.state)
+            } else {
+                None
+            }
+        };
+        let m = stale?;
+        *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+        self.clear_reverse_mirror(Some(&m.session_id));
+        self.reset_embedded_session_flags();
+        self.close_remote_session_input();
+        let alias = self
+            .peer_alias(peer_id)
+            .unwrap_or_else(|| m.peer_id.clone());
+        let now_ms = self.shared.clock.unix_ms();
+        self.emit(UiEvent::input_tunnel_session_closed(
+            &m.session_id,
+            &m.peer_id,
+            &alias,
+            reason,
+            now_ms,
+        ));
+        Some(m.session_id)
     }
 
     /// Release large frame buffers and tile caches held between screen

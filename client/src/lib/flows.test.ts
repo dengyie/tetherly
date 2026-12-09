@@ -1466,4 +1466,63 @@ describe("app flows over MockTransport", () => {
     });
     await waitFor(() => expect(mirrorOpens).toHaveLength(3));
   });
+
+  it("PhoneMirror: auto-closes mirror window and releases resources when phone stops mirroring", async () => {
+    const prevHash = location.hash;
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    let closeCalls = 0;
+    let sessionActive = true;
+    location.hash = "#phone-mirror&peer=dev-phone-1&name=HD1900&attach=1";
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string) => {
+          if (cmd === "close_phone_mirror") closeCalls += 1;
+          return {} as T;
+        },
+      },
+      event: {
+        listen: () => Promise.resolve(() => {}),
+      },
+    };
+    try {
+      const t = new MockTransport(async (method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return sessionActive
+            ? {
+                active: true,
+                session_id: "mirror_1",
+                peer_id: "dev-phone-1",
+                direction: "push_mirror",
+                allow_control: true,
+                phase: "streaming",
+              }
+            : { active: false, phase: "idle" };
+        }
+        if (method === "GET" && path === "/api/v1/remote/session/audio") {
+          return { enabled: true, muted: false, available: true, backend: "wasapi", frames_tx: 0, frames_rx: 5 };
+        }
+        if (method === "POST" && path === "/api/v1/screen/keyframe") return { ok: true };
+        return {};
+      });
+
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      await waitFor(() =>
+        expect(t.calls.some((c) => c.method === "GET" && c.path === "/api/v1/remote/session/audio")).toBe(true),
+      );
+      expect(closeCalls).toBe(0);
+
+      sessionActive = false;
+      t.emit({
+        id: 1,
+        type: "diagnostic",
+        data: { kind: "screen_state_changed", payload: { state: "idle" } },
+      });
+
+      await waitFor(() => expect(closeCalls).toBe(1));
+      view.unmount();
+    } finally {
+      location.hash = prevHash;
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
 });

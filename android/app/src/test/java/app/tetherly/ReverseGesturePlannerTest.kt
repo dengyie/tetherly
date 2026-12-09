@@ -64,7 +64,24 @@ class ReverseGesturePlannerTest {
 
     @Test
     fun wheelSwipeScalesToScreenHeight() {
-        val plan = ReverseGesturePlanner.computeWheelSwipe(
+        val single = ReverseGesturePlanner.computeWheelSwipe(
+            cursorX = 540f,
+            cursorY = 1200f,
+            dx = 0,
+            dy = -1,
+            screenW = 1080,
+            screenH = 2400,
+        )
+        assertNotNull(single)
+        val s1 = single!!
+        val dist1 = s1.startY - s1.endY
+        assertTrue("Expected gentle single-detent scroll (~108px), got $dist1", dist1 in 90f..140f)
+        assertTrue(
+            "Expected gentle wheel duration",
+            s1.durationMs in ReverseGesturePlanner.WHEEL_DURATION_MS..ReverseGesturePlanner.WHEEL_MAX_DURATION_MS,
+        )
+
+        val doubleStep = ReverseGesturePlanner.computeWheelSwipe(
             cursorX = 540f,
             cursorY = 1200f,
             dx = 0,
@@ -72,12 +89,41 @@ class ReverseGesturePlannerTest {
             screenW = 1080,
             screenH = 2400,
         )
-        assertNotNull(plan)
-        val swipe = plan!!
-        assertEquals(1200f, swipe.startY, 0.1f)
-        assertTrue("Expected noticeable downward scroll", swipe.startY - swipe.endY >= 400f)
-        assertEquals(ReverseGesturePlanner.WHEEL_DURATION_MS, swipe.durationMs)
+        assertNotNull(doubleStep)
+        val s2 = doubleStep!!
+        val dist2 = s2.startY - s2.endY
+        assertTrue("Expected 2-detent scroll (~216px), got $dist2", dist2 in 180f..260f)
+        assertTrue(
+            "Expected scaled wheel duration",
+            s2.durationMs in ReverseGesturePlanner.WHEEL_DURATION_MS..ReverseGesturePlanner.WHEEL_MAX_DURATION_MS,
+        )
         assertNull(ReverseGesturePlanner.computeWheelSwipe(540f, 1200f, 0, 0, 1080, 2400))
+    }
+
+    @Test
+    fun fastFlickClampsToMinimumSwipeDurationAndSmallJitterStaysTap() {
+        val fastPlan = ReverseGesturePlanner.planLeftMouseRelease(
+            downX = 540f,
+            downY = 1600f,
+            endX = 540f,
+            endY = 1000f,
+            rawPoints = listOf(PointPx(540f, 1600f), PointPx(540f, 1300f), PointPx(540f, 1000f)),
+            elapsedMs = 50L,
+            liveDragActive = false,
+        )
+        assertTrue(fastPlan is PlannedMouseRelease.Swipe)
+        assertEquals(ReverseGesturePlanner.SWIPE_MIN_MS, (fastPlan as PlannedMouseRelease.Swipe).durationMs)
+
+        val jitterPlan = ReverseGesturePlanner.planLeftMouseRelease(
+            downX = 540f,
+            downY = 1200f,
+            endX = 540f,
+            endY = 1214f,
+            rawPoints = listOf(PointPx(540f, 1200f), PointPx(540f, 1214f)),
+            elapsedMs = 60L,
+            liveDragActive = false,
+        )
+        assertTrue(jitterPlan is PlannedMouseRelease.Tap)
     }
 
     @Test

@@ -198,6 +198,14 @@ private fun hasPostNotificationsPermission(ctx: Context): Boolean {
     ) == PackageManager.PERMISSION_GRANTED
 }
 
+private fun hasRecordAudioPermission(ctx: Context): Boolean {
+    if (Build.VERSION.SDK_INT < 29) return true
+    return ContextCompat.checkSelfPermission(
+        ctx,
+        Manifest.permission.RECORD_AUDIO,
+    ) == PackageManager.PERMISSION_GRANTED
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TetherlyMainScreen(
@@ -235,12 +243,16 @@ private fun TetherlyMainScreen(
     var notifEnabled by remember {
         mutableStateOf(isNotificationListenerEnabled(context) && hasPostNotificationsPermission(context))
     }
+    var recordAudioGranted by remember { mutableStateOf(hasRecordAudioPermission(context)) }
     var proStatus by remember { mutableStateOf(AndroidProHelper.inspect(context)) }
     var savedHosts by remember { mutableStateOf(session.listHosts()) }
 
     var allowControl by remember { mutableStateOf(true) }
+    var mutePhoneOnMirror by remember { mutableStateOf(prefs.mutePhoneOnMirror) }
     var selectedResolution by remember { mutableStateOf(MirrorResolution.P1080) }
     var remoteDesktopPreset by remember { mutableStateOf("smooth") }
+    var recordAudioPromptedThisSession by remember { mutableStateOf(false) }
+    var pendingProjectionAfterAudioPerm by remember { mutableStateOf(false) }
 
     var showAddHostDialog by remember { mutableStateOf(false) }
     var prefillPairUri by remember { mutableStateOf("") }
@@ -275,6 +287,7 @@ private fun TetherlyMainScreen(
                 bitrateKbps = selectedResolution.bitrateKbps,
                 allowControl = pendingAllowControl,
                 pullSessionId = pendingPullSessionId,
+                mutePhoneSpeaker = mutePhoneOnMirror,
             )
             scope.launch { snackbarHostState.showSnackbar("已开始屏幕投屏") }
         } else {
@@ -283,11 +296,45 @@ private fun TetherlyMainScreen(
         pendingPullSessionId = ""
     }
 
+    fun launchMediaProjectionSystemPrompt() {
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    val recordAudioLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val hasAudio = granted || hasRecordAudioPermission(context)
+        recordAudioGranted = hasAudio
+        if (pendingProjectionAfterAudioPerm) {
+            pendingProjectionAfterAudioPerm = false
+            launchMediaProjectionSystemPrompt()
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    if (hasAudio) {
+                        "已授予音频捕获权限，投屏时将由电脑播放音频"
+                    } else {
+                        "未授予音频捕获权限，投屏音频将保留在手机"
+                    },
+                )
+            }
+        }
+    }
+
     fun requestMediaProjection(pullSessionId: String, allowCtrl: Boolean) {
         pendingPullSessionId = pullSessionId
         pendingAllowControl = allowCtrl
-        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+        if (Build.VERSION.SDK_INT >= 29 &&
+            !hasRecordAudioPermission(context) &&
+            !recordAudioPromptedThisSession
+        ) {
+            recordAudioPromptedThisSession = true
+            pendingProjectionAfterAudioPerm = true
+            recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            launchMediaProjectionSystemPrompt()
+        }
     }
 
     fun refreshHosts() {
@@ -302,6 +349,7 @@ private fun TetherlyMainScreen(
             routeKind = session.routeKind()
             deviceId = session.identity
             notifEnabled = isNotificationListenerEnabled(context) && hasPostNotificationsPermission(context)
+            recordAudioGranted = hasRecordAudioPermission(context)
             savedHosts = session.listHosts()
 
             if (isForeground && pendingPullRequest == null) {
@@ -494,6 +542,7 @@ private fun TetherlyMainScreen(
                         PermissionPill("通知", notifEnabled)
                         PermissionPill("无障碍", accessibilityRunning)
                         PermissionPill("投屏", projectionRunning)
+                        PermissionPill("音频捕获", recordAudioGranted)
                         PermissionPill("PRO 免弹窗", proStatus.projectMediaAllowed)
                     }
                 }
@@ -681,6 +730,33 @@ private fun TetherlyMainScreen(
                         )
                     }
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "投屏时仅电脑播放音频（静音手机）",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "默认开启：授权音频捕获后，投屏期间自动静音手机扬声器，停止后恢复原音量",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = mutePhoneOnMirror,
+                            onCheckedChange = {
+                                mutePhoneOnMirror = it
+                                prefs.mutePhoneOnMirror = it
+                            },
+                        )
+                    }
+
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = "投屏清晰度",
@@ -761,6 +837,13 @@ private fun TetherlyMainScreen(
                             openBatteryOptimizationSettings(context)
                         }) {
                             Text("电池优化设置")
+                        }
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            OutlinedButton(onClick = {
+                                recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }) {
+                                Text(if (recordAudioGranted) "音频权限已开启" else "授权音频捕获")
+                            }
                         }
                     }
 

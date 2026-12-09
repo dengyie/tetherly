@@ -62,6 +62,12 @@ class TetherlyInputService : AccessibilityService() {
 
     private val gestureQueue = ArrayDeque<GestureDescription>()
 
+    // Coalesced wheel state so rapid wheel ticks merge into one smooth scroll rather than queuing a burst.
+    private var pendingWheelDx: Int = 0
+    private var pendingWheelDy: Int = 0
+    private var pendingWheelScreenW: Int = 0
+    private var pendingWheelScreenH: Int = 0
+
     // Buffered touch trajectories for atomic tap / swipe / multi-finger pinch
     private data class TouchTrack(
         val pointerId: Int,
@@ -135,6 +141,10 @@ class TetherlyInputService : AccessibilityService() {
         pendingDragPoint = null
         pendingDragClose = false
         gestureQueue.clear()
+        pendingWheelDx = 0
+        pendingWheelDy = 0
+        pendingWheelScreenW = 0
+        pendingWheelScreenH = 0
         touchTracks.clear()
         touchLivePointerId = null
     }
@@ -143,6 +153,16 @@ class TetherlyInputService : AccessibilityService() {
         if (events.isEmpty()) return
         val (screenW, screenH) = screenBounds()
         val closedTouchBatch = ArrayList<TouchTrack>()
+        var batchWheelDx = 0
+        var batchWheelDy = 0
+
+        fun flushWheelBatch() {
+            if (batchWheelDx != 0 || batchWheelDy != 0) {
+                handleWheel(batchWheelDx, batchWheelDy, screenW, screenH)
+                batchWheelDx = 0
+                batchWheelDy = 0
+            }
+        }
 
         fun flushTouchBatchIfReady() {
             if (touchTracks.isEmpty() && closedTouchBatch.isNotEmpty()) {
@@ -158,6 +178,9 @@ class TetherlyInputService : AccessibilityService() {
         }
 
         for (cmd in events) {
+            if (cmd !is RemoteInputCmd.Wheel) {
+                flushWheelBatch()
+            }
             when (cmd) {
                 is RemoteInputCmd.Move -> {
                     val pt = ReverseGesturePlanner.normToPx(cmd.x, cmd.y, screenW, screenH)
@@ -171,7 +194,9 @@ class TetherlyInputService : AccessibilityService() {
                     handleButton(cmd.mask, cmd.down)
                 }
                 is RemoteInputCmd.Wheel -> {
-                    handleWheel(cmd.dx, cmd.dy, screenW, screenH)
+                    val cap = ReverseGesturePlanner.WHEEL_MAX_DETENTS
+                    batchWheelDx = (batchWheelDx + cmd.dx).coerceIn(-cap, cap)
+                    batchWheelDy = (batchWheelDy + cmd.dy).coerceIn(-cap, cap)
                 }
                 is RemoteInputCmd.Touch -> {
                     handleTouch(cmd, screenW, screenH, closedTouchBatch)
@@ -194,6 +219,7 @@ class TetherlyInputService : AccessibilityService() {
                 }
             }
         }
+        flushWheelBatch()
         flushTouchBatchIfReady()
     }
 
@@ -201,6 +227,8 @@ class TetherlyInputService : AccessibilityService() {
         when (mask) {
             BTN_LEFT -> {
                 if (down) {
+                    pendingWheelDx = 0
+                    pendingWheelDy = 0
                     if (!leftDown) {
                         leftDown = true
                         leftDownAtMs = SystemClock.uptimeMillis()
@@ -384,6 +412,19 @@ class TetherlyInputService : AccessibilityService() {
     }
 
     private fun handleWheel(dx: Int, dy: Int, screenW: Int, screenH: Int) {
+        if (dx == 0 && dy == 0) return
+        if (gestureInFlight || gestureQueue.isNotEmpty()) {
+            val cap = ReverseGesturePlanner.WHEEL_MAX_DETENTS
+            pendingWheelDx = (pendingWheelDx + dx).coerceIn(-cap, cap)
+            pendingWheelDy = (pendingWheelDy + dy).coerceIn(-cap, cap)
+            pendingWheelScreenW = screenW
+            pendingWheelScreenH = screenH
+            return
+        }
+        dispatchWheelNow(dx, dy, screenW, screenH)
+    }
+
+    private fun dispatchWheelNow(dx: Int, dy: Int, screenW: Int, screenH: Int) {
         val plan = ReverseGesturePlanner.computeWheelSwipe(
             cursorX = cursorPxX,
             cursorY = cursorPxY,
@@ -397,7 +438,7 @@ class TetherlyInputService : AccessibilityService() {
             lineTo(plan.endX, plan.endY)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, plan.durationMs, false)
-        enqueueOrDispatch(GestureDescription.Builder().addStroke(stroke).build())
+        dispatchNextGesture(GestureDescription.Builder().addStroke(stroke).build())
     }
 
     private fun handleTouch(
@@ -409,6 +450,8 @@ class TetherlyInputService : AccessibilityService() {
         val pt = ReverseGesturePlanner.normToPx(cmd.x, cmd.y, screenW, screenH)
         when (cmd.action) {
             TOUCH_ACTION_DOWN -> {
+                pendingWheelDx = 0
+                pendingWheelDy = 0
                 if (touchTracks.size >= GestureDescription.getMaxStrokeCount()) return
                 if (touchTracks.size == 1 && touchLivePointerId != null) {
                     // Cancel any stale single-finger live drag before switching to multi-touch
@@ -507,6 +550,8 @@ class TetherlyInputService : AccessibilityService() {
             liveDragStroke = null
             pendingDragPoint = null
             pendingDragClose = false
+            pendingWheelDx = 0
+            pendingWheelDy = 0
             touchLivePointerId = null
             touchTracks.clear()
         } else {
@@ -527,6 +572,14 @@ class TetherlyInputService : AccessibilityService() {
         val queued = gestureQueue.pollFirst()
         if (queued != null) {
             dispatchNextGesture(queued)
+        } else if (pendingWheelDx != 0 || pendingWheelDy != 0) {
+            val wdx = pendingWheelDx
+            val wdy = pendingWheelDy
+            pendingWheelDx = 0
+            pendingWheelDy = 0
+            if (pendingWheelScreenW > 0 && pendingWheelScreenH > 0) {
+                dispatchWheelNow(wdx, wdy, pendingWheelScreenW, pendingWheelScreenH)
+            }
         }
     }
 

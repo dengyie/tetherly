@@ -12,4 +12,8 @@ class Prefs(ctx: Context) {
     var pin: String
         get() = p.getString("pin", "") ?: ""
         set(v) { p.edit().putString("pin", v).apply() }
+
+    var mutePhoneOnMirror: Boolean
+        get() = p.getBoolean("mute_phone_on_mirror", true)
+        set(v) { p.edit().putBoolean("mute_phone_on_mirror", v).apply() }
 }

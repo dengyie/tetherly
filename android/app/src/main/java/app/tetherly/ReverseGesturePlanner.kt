@@ -43,14 +43,16 @@ data class TouchPointerTrajectory(
  */
 object ReverseGesturePlanner {
     const val COORD_MAX = 10_000
-    const val DRAG_SLOP_PX = 12f
+    const val DRAG_SLOP_PX = 16f
     const val TAP_DURATION_MS = 55L
-    const val SWIPE_MIN_MS = 80L
-    const val SWIPE_MAX_MS = 420L
+    const val SWIPE_MIN_MS = 130L
+    const val SWIPE_MAX_MS = 480L
     const val LIVE_DRAG_SWITCH_MS = 350L
     const val LONG_PRESS_MS = 450L
     const val LIVE_STEP_MS = 40L
-    const val WHEEL_DURATION_MS = 160L
+    const val WHEEL_DURATION_MS = 220L
+    const val WHEEL_MAX_DURATION_MS = 380L
+    const val WHEEL_MAX_DETENTS = 12
     const val MAX_STROKE_POINTS = 24
 
     fun normToPx(nx: Int, ny: Int, width: Int, height: Int): PointPx {
@@ -129,12 +131,12 @@ object ReverseGesturePlanner {
         if (dx == 0 && dy == 0) return null
         val safeW = screenW.coerceAtLeast(100)
         val safeH = screenH.coerceAtLeast(100)
-        val stepPx = (safeH * 0.14f).coerceIn(140f, 420f)
-        val maxDeltaX = safeW * 0.6f
-        val maxDeltaY = safeH * 0.6f
+        val stepPx = (safeH * 0.045f).coerceIn(48f, 130f)
+        val maxDeltaX = safeW * 0.55f
+        val maxDeltaY = safeH * 0.55f
 
-        val deltaX = (dx.coerceIn(-6, 6) * stepPx).coerceIn(-maxDeltaX, maxDeltaX)
-        val deltaY = (dy.coerceIn(-6, 6) * stepPx).coerceIn(-maxDeltaY, maxDeltaY)
+        val deltaX = (dx.coerceIn(-WHEEL_MAX_DETENTS, WHEEL_MAX_DETENTS) * stepPx).coerceIn(-maxDeltaX, maxDeltaX)
+        val deltaY = (dy.coerceIn(-WHEEL_MAX_DETENTS, WHEEL_MAX_DETENTS) * stepPx).coerceIn(-maxDeltaY, maxDeltaY)
 
         val marginX = (safeW * 0.05f).coerceAtLeast(24f)
         val marginY = (safeH * 0.08f).coerceAtLeast(32f)
@@ -142,17 +144,22 @@ object ReverseGesturePlanner {
         val startY = cursorY.coerceIn(marginY, (safeH - marginY).coerceAtLeast(marginY))
 
         val endX = (startX + deltaX).coerceIn(4f, (safeW - 4).toFloat())
-        val endY = (startY + deltaY).coerceIn(4f, (safeH - 4).toFloat())
-        if (hypot(endX - startX, endY - startY) < 4f) return null
+        val endY = (startY + deltaY).coerceAtInBounds(safeH)
+        val dist = hypot(endX - startX, endY - startY)
+        if (dist < 4f) return null
 
+        val durationMs = (WHEEL_DURATION_MS + (dist * 0.16f).roundToLong())
+            .coerceIn(WHEEL_DURATION_MS, WHEEL_MAX_DURATION_MS)
         return WheelSwipePlan(
             startX = startX,
             startY = startY,
             endX = endX,
             endY = endY,
-            durationMs = WHEEL_DURATION_MS,
+            durationMs = durationMs,
         )
     }
+
+    private fun Float.coerceAtInBounds(limit: Int): Float = coerceIn(4f, (limit - 4).toFloat())
 
     fun planTouchGestureBatch(
         trajectories: List<TouchPointerTrajectory>,

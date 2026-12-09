@@ -18,7 +18,18 @@
     buildPinchTouchEvents,
     computeAspectLockedWindowSize,
     DEVICE_ACTION,
+    loadPhoneMirrorSensitivity,
+    matchPhoneMirrorSensitivityPreset,
     parsePhoneMirrorHash,
+    PHONE_DRAG_SENSITIVITY_MAX,
+    PHONE_DRAG_SENSITIVITY_MIN,
+    PHONE_MIRROR_SENSITIVITY_PRESETS,
+    PHONE_WHEEL_SENSITIVITY_MAX,
+    PHONE_WHEEL_SENSITIVITY_MIN,
+    PHONE_WHEEL_STEP_PX,
+    savePhoneMirrorSensitivity,
+    scalePhoneDragPoint,
+    scalePhoneWheelDeltas,
     TOUCH_ACTION,
   } from "../lib/remote/phoneMirror";
   import { runH264FramePump, runScreenFramePump } from "../lib/remote/pump";
@@ -34,6 +45,7 @@
   import { isTauri, type TauriBridge } from "../lib/transport/tauri";
   import type { LinkState, Transport } from "../lib/transport/transport";
   import Icon from "../lib/ui/Icon.svelte";
+  import SegmentedControl from "../lib/ui/SegmentedControl.svelte";
   import { pushToast } from "../lib/ui/toast";
 
   let { api, transport }: { api: Api; transport: Transport } = $props();
@@ -65,6 +77,10 @@
   let alwaysOnTop = $state(true);
   let scrcpyShortcuts = $state(true);
   let touchMode = $state(false);
+  const initialSens = loadPhoneMirrorSensitivity();
+  let wheelSensitivity = $state(initialSens.wheel);
+  let dragSensitivity = $state(initialSens.drag);
+  let sensitivityOpen = $state(false);
   let audioMuted = $state(false);
   let audioBusy = $state(false);
   let canvasFocused = $state(false);
@@ -78,14 +94,17 @@
   let imeInputEl = $state<HTMLTextAreaElement | null>(null);
 
   let sessionEpoch = 0;
+  let autoClosing = false;
   let activeWcPlayer: WebCodecsH264Player | null = null;
   let imageDataCache: { w: number; h: number; img: ImageData } | null = null;
   let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
   let activeTouchPointerId: number | null = null;
+  let dragAnchor: { x: number; y: number } | null = null;
+  let dragLastMapped: { x: number; y: number } | null = null;
   let isImeComposing = false;
   let imeCommitSuppressUntil = 0;
   const IME_COMMIT_SUPPRESS_CODES = new Set<string>(["Space", "Enter", "NumpadEnter"]);
-  const wheelAcc = new WheelAccumulator(40, 10);
+  const wheelAcc = new WheelAccumulator(PHONE_WHEEL_STEP_PX, 10);
 
   let lastVideoW = 0;
   let lastVideoH = 0;
@@ -99,6 +118,23 @@
   const isAirPlay = $derived(activePeerId === "airplay");
   const readOnly = $derived(isAirPlay || status?.allow_control === false);
   const canControl = $derived(active && !readOnly);
+  const activeSensitivityPreset = $derived(
+    matchPhoneMirrorSensitivityPreset({ wheel: wheelSensitivity, drag: dragSensitivity }),
+  );
+  const sensitivityPresetOptions = $derived(
+    activeSensitivityPreset === "custom"
+      ? [
+          { value: "low", label: "低敏" },
+          { value: "normal", label: "标准" },
+          { value: "fast", label: "灵敏" },
+          { value: "custom", label: "自定义" },
+        ]
+      : [
+          { value: "low", label: "低敏" },
+          { value: "normal", label: "标准" },
+          { value: "fast", label: "灵敏" },
+        ],
+  );
   const displayPeerName = $derived.by(() => {
     const dev = activePeerId ? devicesById.get(activePeerId) : undefined;
     if (dev) return deviceDisplayName(dev);
@@ -139,6 +175,22 @@
     inputQueue.clear();
     wheelAcc.reset();
     activeTouchPointerId = null;
+    dragAnchor = null;
+    dragLastMapped = null;
+  }
+
+  function applySensitivity(nextWheel: number, nextDrag: number) {
+    const saved = savePhoneMirrorSensitivity({ wheel: nextWheel, drag: nextDrag });
+    wheelSensitivity = saved.wheel;
+    dragSensitivity = saved.drag;
+    wheelAcc.reset();
+  }
+
+  function selectSensitivityPreset(preset: string) {
+    if (preset === "low" || preset === "normal" || preset === "fast") {
+      const target = PHONE_MIRROR_SENSITIVITY_PRESETS[preset];
+      applySensitivity(target.wheel, target.drag);
+    }
   }
 
   function sendImmediate(events: RemoteInputItem[]) {
@@ -277,6 +329,56 @@
     }
   }
 
+  function releaseCanvasAndDecoder() {
+    if (resizeTimer !== null) {
+      clearTimeout(resizeTimer);
+      resizeTimer = null;
+    }
+    if (activeWcPlayer) {
+      activeWcPlayer.dispose();
+      activeWcPlayer = null;
+    }
+    imageDataCache = null;
+    cachedCanvasBox = null;
+    clearInputQueueState();
+    if (canvasEl) {
+      canvasEl.width = 0;
+      canvasEl.height = 0;
+    }
+  }
+
+  async function handleRemoteMirrorEnded() {
+    if (autoClosing || isAirPlay) return;
+    autoClosing = true;
+    sessionEpoch += 1;
+    releaseCanvasAndDecoder();
+    status = null;
+    frameSeq = 0;
+    frameWidth = 0;
+    frameHeight = 0;
+    measuredFps = 0;
+    lastVideoW = 0;
+    lastVideoH = 0;
+    streamError = null;
+    sensitivityOpen = false;
+    await closePhoneMirrorWindow();
+  }
+
+  async function verifyRemoteMirrorEnded(expectedPeerId: string) {
+    if (autoClosing || isAirPlay || busy || !active) return;
+    const rs = await api.remoteSession().catch(() => null);
+    if (autoClosing || isAirPlay || busy || !active) return;
+    if (
+      !rs ||
+      !rs.active ||
+      rs.phase === "idle" ||
+      (expectedPeerId && rs.peer_id && rs.peer_id !== expectedPeerId) ||
+      rs.direction === "standard"
+    ) {
+      await handleRemoteMirrorEnded();
+    }
+  }
+
   function attachSession(nextStatus: RemoteSessionStatus) {
     status = nextStatus;
     if (nextStatus.allow_control === false || nextStatus.peer_id === "airplay") {
@@ -288,6 +390,12 @@
       streamError = nextStatus.stream_error?.trim() || null;
       sessionGen += 1;
       void api.screenKeyframe().catch(() => {});
+      void api
+        .getRemoteSessionAudio()
+        .then((st) => {
+          if (typeof st?.muted === "boolean") audioMuted = st.muted;
+        })
+        .catch(() => {});
       if (nextStatus.allow_control !== false && nextStatus.peer_id !== "airplay") {
         queueMicrotask(() => focusStageInput());
       }
@@ -302,6 +410,7 @@
       return;
     }
     const epoch = ++sessionEpoch;
+    autoClosing = false;
     busy = true;
     clearInputQueueState();
     frameSeq = 0;
@@ -389,11 +498,19 @@
     if (!pt) return;
     if (touchMode) {
       if (activeTouchPointerId === e.pointerId) {
-        sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.MOVE, x: pt.x, y: pt.y, pressure: 1 }]);
+        const mapped = dragAnchor ? scalePhoneDragPoint(dragAnchor, pt, dragSensitivity) : pt;
+        dragLastMapped = mapped;
+        sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.MOVE, x: mapped.x, y: mapped.y, pressure: 1 }]);
       }
       return;
     }
-    inputQueue.scheduleMove(pt.x, pt.y);
+    if (dragAnchor !== null) {
+      const mapped = scalePhoneDragPoint(dragAnchor, pt, dragSensitivity);
+      dragLastMapped = mapped;
+      inputQueue.scheduleMove(mapped.x, mapped.y);
+    } else {
+      inputQueue.scheduleMove(pt.x, pt.y);
+    }
   }
 
   function onPointerDown(e: PointerEvent) {
@@ -424,6 +541,8 @@
     if (touchMode) {
       e.preventDefault();
       activeTouchPointerId = e.pointerId;
+      dragAnchor = { x: pt.x, y: pt.y };
+      dragLastMapped = { x: pt.x, y: pt.y };
       sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.DOWN, x: pt.x, y: pt.y, pressure: 1 }]);
       return;
     }
@@ -432,6 +551,10 @@
     const batch: RemoteInputItem[] = [{ kind: "move", x: pt.x, y: pt.y }];
     if (mask !== null) {
       e.preventDefault();
+      if (mask === 1) {
+        dragAnchor = { x: pt.x, y: pt.y };
+        dragLastMapped = { x: pt.x, y: pt.y };
+      }
       batch.push({ kind: "button", mask, down: true });
     }
     sendImmediate(batch);
@@ -457,10 +580,15 @@
 
     if (touchMode) {
       if (activeTouchPointerId === e.pointerId) {
+        const finalPt = pt
+          ? (dragAnchor ? scalePhoneDragPoint(dragAnchor, pt, dragSensitivity) : pt)
+          : dragLastMapped;
         activeTouchPointerId = null;
+        dragAnchor = null;
+        dragLastMapped = null;
         e.preventDefault();
-        const tx = pt?.x ?? 5000;
-        const ty = pt?.y ?? 5000;
+        const tx = finalPt?.x ?? 5000;
+        const ty = finalPt?.y ?? 5000;
         sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.UP, x: tx, y: ty, pressure: 0 }]);
       }
       return;
@@ -468,10 +596,21 @@
 
     const mask = buttonMaskOf(e.button);
     const batch: RemoteInputItem[] = [];
-    if (pt) batch.push({ kind: "move", x: pt.x, y: pt.y });
-    if (mask !== null) {
+    if (mask === 1 && dragAnchor !== null) {
+      const finalPt = pt
+        ? scalePhoneDragPoint(dragAnchor, pt, dragSensitivity)
+        : dragLastMapped;
+      dragAnchor = null;
+      dragLastMapped = null;
+      if (finalPt) batch.push({ kind: "move", x: finalPt.x, y: finalPt.y });
       e.preventDefault();
       batch.push({ kind: "button", mask, down: false });
+    } else {
+      if (pt) batch.push({ kind: "move", x: pt.x, y: pt.y });
+      if (mask !== null) {
+        e.preventDefault();
+        batch.push({ kind: "button", mask, down: false });
+      }
     }
     if (batch.length > 0) sendImmediate(batch);
   }
@@ -479,6 +618,8 @@
   function onPointerCancel(e: PointerEvent) {
     if (!canvasEl) return;
     inputQueue.cancelPendingMove();
+    dragAnchor = null;
+    dragLastMapped = null;
     try {
       if (canvasEl.hasPointerCapture(e.pointerId)) {
         canvasEl.releasePointerCapture(e.pointerId);
@@ -506,7 +647,8 @@
       sendImmediate(buildPinchTouchEvents(cx, cy, e.deltaY < 0));
       return;
     }
-    const delta = wheelAcc.push(e.deltaX, e.deltaY, e.deltaMode);
+    const scaled = scalePhoneWheelDeltas(e.deltaX, e.deltaY, e.deltaMode, wheelSensitivity);
+    const delta = wheelAcc.push(scaled.dx, scaled.dy, 0);
     if (delta) {
       sendImmediate([{ kind: "wheel", dx: delta.dx, dy: delta.dy }]);
     }
@@ -561,6 +703,8 @@
     isImeComposing = false;
     canvasFocused = false;
     wheelAcc.reset();
+    dragAnchor = null;
+    dragLastMapped = null;
     if (canControl) {
       sendImmediate([{ kind: "release_all" }]);
     }
@@ -699,7 +843,8 @@
 
   async function closeMirror() {
     sessionEpoch += 1;
-    clearInputQueueState();
+    autoClosing = true;
+    releaseCanvasAndDecoder();
     try {
       await api.stopRemoteSession({ reason: "user closed mirror" });
     } catch {
@@ -933,6 +1078,25 @@
     };
   });
 
+  // Watch non-AirPlay mobile mirror session and auto-close desktop window once phone stops mirroring.
+  $effect(() => {
+    if (isAirPlay || !active || busy || autoClosing) return;
+    const peerId = activePeerId;
+    let disposed = false;
+    let inFlight = false;
+    const timer = setInterval(() => {
+      if (disposed || inFlight || autoClosing) return;
+      inFlight = true;
+      void verifyRemoteMirrorEnded(peerId).finally(() => {
+        inFlight = false;
+      });
+    }, 2500);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  });
+
   onMount(() => {
     let unlistenMirrorPeer: (() => void) | null = null;
     let disposed = false;
@@ -966,40 +1130,55 @@
             next.set(dev.id, dev);
             devicesById = next;
           }
-        } else if (ev.type === "diagnostic" && ev.data && typeof ev.data === "object" && isAirPlay) {
+        } else if (ev.type === "input.changed" && !isAirPlay && active && !busy) {
+          void verifyRemoteMirrorEnded(activePeerId);
+        } else if (ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
           const diag = ev.data as { kind?: unknown; payload?: unknown };
           const payload =
             diag.payload && typeof diag.payload === "object"
               ? (diag.payload as Record<string, unknown>)
               : null;
-          if (diag.kind === "remote_mirror_requested" && payload?.peer_id === "airplay" && !active) {
-            void api
-              .remoteSession()
-              .then((rs) => {
-                if (rs?.active && rs.peer_id === "airplay" && !active) {
-                  attachSession(rs);
-                }
-              })
-              .catch(() => {});
-          } else if (
-            (diag.kind === "remote_session" &&
-              (payload?.active === false || payload?.phase === "idle" || payload?.state === "idle")) ||
-            (diag.kind === "airplay_status" && payload?.running === false)
-          ) {
-            const note = typeof payload?.last_error === "string" ? payload.last_error : null;
-            handleAirPlayStopped(note);
-          } else if (diag.kind === "screen_state_changed" && payload?.state === "idle" && active) {
-            void verifyAirPlayTeardown();
+          if (isAirPlay) {
+            if (diag.kind === "remote_mirror_requested" && payload?.peer_id === "airplay" && !active) {
+              void api
+                .remoteSession()
+                .then((rs) => {
+                  if (rs?.active && rs.peer_id === "airplay" && !active) {
+                    attachSession(rs);
+                  }
+                })
+                .catch(() => {});
+            } else if (
+              (diag.kind === "remote_session" &&
+                (payload?.active === false || payload?.phase === "idle" || payload?.state === "idle")) ||
+              (diag.kind === "airplay_status" && payload?.running === false)
+            ) {
+              const note = typeof payload?.last_error === "string" ? payload.last_error : null;
+              handleAirPlayStopped(note);
+            } else if (diag.kind === "screen_state_changed" && payload?.state === "idle" && active) {
+              void verifyAirPlayTeardown();
+            }
+          } else if (active && !busy) {
+            if (
+              (diag.kind === "screen_state_changed" && payload?.state === "idle") ||
+              (diag.kind === "remote_session" &&
+                (payload?.active === false || payload?.phase === "idle" || payload?.state === "idle"))
+            ) {
+              void verifyRemoteMirrorEnded(activePeerId);
+            }
           }
         } else if (
-          isAirPlay &&
           (ev.type === "remote_session" || ev.type === "remote_session.changed") &&
           ev.data &&
           typeof ev.data === "object"
         ) {
           const rs = ev.data as Record<string, unknown>;
           if (rs.active === false || rs.phase === "idle" || rs.state === "idle") {
-            handleAirPlayStopped();
+            if (isAirPlay) {
+              handleAirPlayStopped();
+            } else if (active && !busy) {
+              void verifyRemoteMirrorEnded(activePeerId);
+            }
           }
         }
       },
@@ -1059,13 +1238,32 @@
 
     const onBlur = () => {
       canvasFocused = false;
+      dragAnchor = null;
+      dragLastMapped = null;
       if (canControl) sendImmediate([{ kind: "release_all" }]);
+    };
+
+    const onDocPointerDown = (e: PointerEvent) => {
+      if (!sensitivityOpen) return;
+      if (e.target instanceof Element && e.target.closest('[data-mirror-sensitivity-root="1"]')) {
+        return;
+      }
+      sensitivityOpen = false;
+    };
+
+    const onDocKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && sensitivityOpen) {
+        sensitivityOpen = false;
+        focusStageInput();
+      }
     };
 
     window.addEventListener("hashchange", onHashChange);
     window.addEventListener("resize", onWinResize);
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVis);
+    document.addEventListener("pointerdown", onDocPointerDown);
+    document.addEventListener("keydown", onDocKeyDown);
 
     return () => {
       disposed = true;
@@ -1076,6 +1274,8 @@
       window.removeEventListener("resize", onWinResize);
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVis);
+      document.removeEventListener("pointerdown", onDocPointerDown);
+      document.removeEventListener("keydown", onDocKeyDown);
     };
   });
 </script>
@@ -1163,11 +1363,124 @@
         <Icon name={touchMode ? "smartphone" : "mouse"} size={14} />
       </button>
 
+      <div class="relative" data-mirror-sensitivity-root="1">
+        <button
+          type="button"
+          class="icon {(sensitivityOpen || activeSensitivityPreset !== 'low') && !readOnly ? 'text-[var(--accent)]' : ''}"
+          data-testid="mirror-sensitivity-btn"
+          title={readOnly
+            ? "仅观看模式：已禁用滑动反控"
+            : `滑动灵敏度（滚轮 ${wheelSensitivity.toFixed(1)}x / 拖拽 ${dragSensitivity.toFixed(2)}x）`}
+          aria-label="调节滑动灵敏度"
+          aria-expanded={sensitivityOpen && !readOnly}
+          disabled={readOnly}
+          onclick={() => (sensitivityOpen = !sensitivityOpen)}
+        >
+          <Icon name="sliders" size={14} />
+        </button>
+
+        {#if sensitivityOpen && !readOnly}
+          <div
+            class="menu absolute right-0 top-full z-40 mt-1 w-64 max-w-[calc(100vw-16px)] p-3"
+            role="dialog"
+            tabindex="-1"
+            aria-label="滑动灵敏度设置"
+            data-testid="mirror-sensitivity-popover"
+            onmousedown={(e) => e.stopPropagation()}
+            onpointerdown={(e) => e.stopPropagation()}
+          >
+            <div class="flex flex-col gap-2.5 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-medium text-[var(--fg)]">滑动灵敏度</span>
+                <span class="rounded bg-[var(--card-2)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                  {activeSensitivityPreset === "low"
+                    ? "低敏 (默认)"
+                    : activeSensitivityPreset === "normal"
+                      ? "标准"
+                      : activeSensitivityPreset === "fast"
+                        ? "灵敏"
+                        : "自定义"}
+                </span>
+              </div>
+
+              <SegmentedControl
+                size="sm"
+                fullWidth={true}
+                value={activeSensitivityPreset}
+                ariaLabel="滑动灵敏度档位"
+                options={sensitivityPresetOptions}
+                onchange={(v) => selectSensitivityPreset(v)}
+              />
+
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[var(--fg-2)]">滚轮灵敏度</span>
+                <span class="mono font-medium">{wheelSensitivity.toFixed(1)}x</span>
+              </div>
+              <input
+                type="range"
+                min={PHONE_WHEEL_SENSITIVITY_MIN}
+                max={PHONE_WHEEL_SENSITIVITY_MAX}
+                step="0.1"
+                value={wheelSensitivity}
+                oninput={(e) =>
+                  applySensitivity(
+                    Number((e.currentTarget as HTMLInputElement).value),
+                    dragSensitivity,
+                  )}
+                aria-label="滚轮滑动灵敏度"
+              />
+
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[var(--fg-2)]">拖拽灵敏度</span>
+                <span class="mono font-medium">{dragSensitivity.toFixed(2)}x</span>
+              </div>
+              <input
+                type="range"
+                min={PHONE_DRAG_SENSITIVITY_MIN}
+                max={PHONE_DRAG_SENSITIVITY_MAX}
+                step="0.05"
+                value={dragSensitivity}
+                oninput={(e) =>
+                  applySensitivity(
+                    wheelSensitivity,
+                    Number((e.currentTarget as HTMLInputElement).value),
+                  )}
+                aria-label="鼠标拖拽滑动灵敏度"
+              />
+
+              <div class="text-[11px] leading-snug text-[var(--muted)]">
+                默认低敏更稳；拖拽设为 1.00x 可恢复 1:1 跟手
+              </div>
+
+              <div class="flex justify-end gap-1.5 border-t border-[var(--line-2)] pt-2">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  onclick={() => selectSensitivityPreset("low")}
+                >
+                  恢复默认
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  onclick={() => {
+                    sensitivityOpen = false;
+                    focusStageInput();
+                  }}
+                >
+                  完成
+                </button>
+              </div>
+            </div>
+          </div>
+        {/if}
+      </div>
+
       <button
         type="button"
         class="icon {audioMuted ? 'text-[var(--warn)]' : ''}"
         data-testid="mirror-audio-mute"
-        title={audioMuted ? "取消静音" : "静音"}
+        title={audioMuted ? "电脑音频已静音（点击取消静音）" : "电脑播放手机音频中（点击静音）"}
         aria-label={audioMuted ? "取消静音" : "静音"}
         aria-pressed={audioMuted}
         disabled={!active || audioBusy}
