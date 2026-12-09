@@ -5816,12 +5816,17 @@ impl Node {
 
     /// True while a screen stream is actively emitting frames.
     pub fn screen_is_streaming(&self) -> bool {
-        self.shared
+        let streaming = self
+            .shared
             .screen_engine
             .lock()
             .expect("screen")
             .state()
-            .is_streaming()
+            .is_streaming();
+        self.shared
+            .screen_streaming_active
+            .store(streaming, Ordering::Relaxed);
+        streaming
     }
 
     /// Check if target frame pacing interval has elapsed for the outbound screen pump (ADR-083).
@@ -5839,7 +5844,11 @@ impl Node {
     pub fn screen_pacing_sleep_duration(&self) -> std::time::Duration {
         let now_us = self.shared.clock.unix_us();
         let engine = self.shared.screen_engine.lock().expect("screen");
-        if !engine.state().is_streaming() {
+        let streaming = engine.state().is_streaming();
+        self.shared
+            .screen_streaming_active
+            .store(streaming, Ordering::Relaxed);
+        if !streaming {
             return std::time::Duration::from_millis(50);
         }
         let rem_us = engine.remaining_pacing_us(now_us);
@@ -5864,7 +5873,11 @@ impl Node {
     }
 
     pub fn screen_state(&self) -> ScreenState {
-        self.shared.screen_engine.lock().expect("screen").state()
+        let state = self.shared.screen_engine.lock().expect("screen").state();
+        self.shared
+            .screen_streaming_active
+            .store(state.is_streaming(), Ordering::Relaxed);
+        state
     }
 
     pub fn screen_stats(&self) -> ScreenStats {

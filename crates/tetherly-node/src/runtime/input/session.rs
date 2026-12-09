@@ -64,7 +64,7 @@ impl Node {
             SocketAddr::new(p.addr.ip(), port)
         };
         let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
-        let _ = stream.set_nodelay(true);
+        crate::platform::configure_low_latency_input_tcp(&stream);
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.handshake_timeout = super::RECONNECT_CONNECT_TIMEOUT;

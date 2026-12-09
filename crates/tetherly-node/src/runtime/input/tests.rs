@@ -3821,6 +3821,160 @@ mod multi_peer_coexistence_tests {
         let _ = std::fs::remove_dir_all(d_p2);
     }
 
+    #[tokio::test]
+    async fn three_node_idle_pre_arms_do_not_ping_pong_or_supersede() {
+        let (hub_cfg, d_hub) = ephemeral_cfg("hub-win");
+        let hub = Node::start(hub_cfg).unwrap();
+        let hub_run = hub.clone_handle();
+        tokio::spawn(async move {
+            let _ = hub_run.run().await;
+        });
+
+        let (p1_cfg, d_p1) = ephemeral_cfg("mac-peer");
+        let p1 = Node::start(p1_cfg).unwrap();
+        let p1_run = p1.clone_handle();
+        tokio::spawn(async move {
+            let _ = p1_run.run().await;
+        });
+
+        let (p2_cfg, d_p2) = ephemeral_cfg("laptop-peer");
+        let p2 = Node::start(p2_cfg).unwrap();
+        let p2_run = p2.clone_handle();
+        tokio::spawn(async move {
+            let _ = p2_run.run().await;
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while (hub.control_port() == 0 || hub.input_port() == 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let pin1 = [1, 2, 3, 4, 5, 6, 7, 8];
+        hub.set_pin(pin1);
+        p1.set_pin(pin1);
+        p1.dial(hub.control_addr()).await.unwrap();
+
+        let pin2 = [8, 7, 6, 5, 4, 3, 2, 1];
+        hub.set_pin(pin2);
+        p2.set_pin(pin2);
+        p2.dial(hub.control_addr()).await.unwrap();
+
+        let p1_id = p1.identity().device_id().clone();
+        let p2_id = p2.identity().device_id().clone();
+
+        // Both peers are idle (hub is in Local seat); p2 pre-arms first.
+        hub.receive_input_tunnel_request(
+            &p2_id,
+            InputTunnelRequestFrame {
+                session_id: "tun_prearm_p2".into(),
+                client_device_id: p2_id.to_string(),
+                requested_edge: Some(DisplayEdge::Left),
+                entry_x: None,
+                entry_y: None,
+                timestamp_ms: tetherly_core::now_ms(),
+            },
+        )
+        .await;
+        assert_eq!(
+            hub.shared
+                .active_input_tunnel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.peer_id.as_str()),
+            Some(p2_id.as_str())
+        );
+
+        // Background idle pre-arm from p1 while hub is still Local must NOT
+        // supersede p2's existing Target pre-arm or churn active_input_tunnel.
+        hub.receive_input_tunnel_request(
+            &p1_id,
+            InputTunnelRequestFrame {
+                session_id: "tun_prearm_p1".into(),
+                client_device_id: p1_id.to_string(),
+                requested_edge: Some(DisplayEdge::Top),
+                entry_x: None,
+                entry_y: None,
+                timestamp_ms: tetherly_core::now_ms(),
+            },
+        )
+        .await;
+        assert_eq!(
+            hub.shared
+                .active_input_tunnel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.peer_id.as_str()),
+            Some(p2_id.as_str()),
+            "idle pre-arm from p1 while Local must not supersede p2's Target pre-arm"
+        );
+
+        // Active crossing request (with entry coordinates) from p1 DOES take over.
+        hub.receive_input_tunnel_request(
+            &p1_id,
+            InputTunnelRequestFrame {
+                session_id: "tun_cross_p1".into(),
+                client_device_id: p1_id.to_string(),
+                requested_edge: Some(DisplayEdge::Top),
+                entry_x: Some(500),
+                entry_y: Some(0),
+                timestamp_ms: tetherly_core::now_ms(),
+            },
+        )
+        .await;
+        assert_eq!(
+            hub.shared
+                .active_input_tunnel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.peer_id.as_str()),
+            Some(p1_id.as_str()),
+            "active edge crossing with entry coords must still take over"
+        );
+
+        hub.shutdown();
+        p1.shutdown();
+        p2.shutdown();
+        let _ = std::fs::remove_dir_all(d_hub);
+        let _ = std::fs::remove_dir_all(d_p1);
+        let _ = std::fs::remove_dir_all(d_p2);
+    }
+
+    #[test]
+    fn inset_target_cursor_after_leave_converts_screen_units_to_pixels() {
+        let (hub, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("leave-inset-hub");
+        hub.shared
+            .input_engine
+            .lock()
+            .unwrap()
+            .set_edge(tetherly_core::ScreenEdge::Right);
+
+        // sx=3000 on 1920px wide screen is ~576px (not near right edge 1904px);
+        // without SCREEN_UNITS->px conversion, 3000 >= 1904 falsely insetted!
+        hub.shared.input_sink.lock().unwrap().cursor = (3000, 5000);
+        assert_eq!(hub.inset_target_cursor_after_leave((1920, 1080)), None);
+
+        // sx=9990 on 1920px is ~1917px >= 1904px -> insets to (1903, 540) and
+        // stores back SCREEN_UNITS (~9917), not raw pixels (1903).
+        hub.shared.input_sink.lock().unwrap().cursor = (9990, 5000);
+        assert_eq!(
+            hub.inset_target_cursor_after_leave((1920, 1080)),
+            Some((1903, 540))
+        );
+        let stored = hub.shared.input_sink.lock().unwrap().cursor;
+        assert!(
+            stored.0 > 9000 && stored.0 < 10_000,
+            "stored x must be in SCREEN_UNITS, got {stored:?}"
+        );
+
+        hub.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn multi_neighbor_approaching_edge_switches_preferred_roam_target() {
         let (hub, _dir) =

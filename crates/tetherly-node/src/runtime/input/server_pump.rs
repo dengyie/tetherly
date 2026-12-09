@@ -21,9 +21,22 @@ impl Node {
         if events.is_empty() {
             return Ok(());
         }
-        if let Ok(mut guard) = self.shared.active_input_tunnel.lock() {
-            if let Some(ref mut session) = *guard {
-                session.last_activity_ms = self.shared.clock.unix_ms();
+        let now_ms = self.shared.clock.unix_ms();
+        let prev_ms = self
+            .shared
+            .input_tx_last_activity_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let has_non_move = events
+            .iter()
+            .any(|ev| !matches!(ev.kind, tetherly_core::InputKind::Move { .. }));
+        if has_non_move || now_ms.saturating_sub(prev_ms) >= 250 {
+            self.shared
+                .input_tx_last_activity_ms
+                .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut guard) = self.shared.active_input_tunnel.lock() {
+                if let Some(ref mut session) = *guard {
+                    session.last_activity_ms = now_ms;
+                }
             }
         }
         if notify_drag {
@@ -75,43 +88,58 @@ impl Node {
             .as_ref()
             .map(|(_, tx)| tx.clone());
         if let Some(tx) = tx_opt {
-            // All-or-nothing: reserve every slot before sending any frame, so
-            // queue pressure can never deliver a key-down without its key-up
-            // (or an Enter without its Move). Moves are the only frames shed
-            // to make the rest fit; order is preserved either way.
-            let is_move =
-                |ev: &InputEvent| matches!(ev.kind, tetherly_core::InputKind::Move { .. });
-            let frames = events
-                .iter()
-                .map(|ev| Ok((is_move(ev), ev.to_frame()?)))
-                .collect::<Result<Vec<_>, CoreError>>()?;
-            let essential = frames.iter().filter(|(mv, _)| !mv).count();
-            let reserved = match tx.try_reserve_many(frames.len()) {
-                Ok(p) => Ok((p, false)),
-                Err(mpsc::error::TrySendError::Full(())) if essential < frames.len() => {
-                    if essential == 0 {
+            if let [ev] = events.as_slice() {
+                let is_mv = matches!(ev.kind, tetherly_core::InputKind::Move { .. });
+                let frame = ev.to_frame()?;
+                match tx.try_send(frame) {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        if is_mv {
+                            return Ok(());
+                        }
+                        return Err(CoreError::Json("input queue full; peer too slow".into()));
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
+            } else {
+                // All-or-nothing: reserve every slot before sending any frame, so
+                // queue pressure can never deliver a key-down without its key-up
+                // (or an Enter without its Move). Moves are the only frames shed
+                // to make the rest fit; order is preserved either way.
+                let is_move =
+                    |ev: &InputEvent| matches!(ev.kind, tetherly_core::InputKind::Move { .. });
+                let frames = events
+                    .iter()
+                    .map(|ev| Ok((is_move(ev), ev.to_frame()?)))
+                    .collect::<Result<Vec<_>, CoreError>>()?;
+                let essential = frames.iter().filter(|(mv, _)| !mv).count();
+                let reserved = match tx.try_reserve_many(frames.len()) {
+                    Ok(p) => Ok((p, false)),
+                    Err(mpsc::error::TrySendError::Full(())) if essential < frames.len() => {
+                        if essential == 0 {
+                            return Ok(());
+                        }
+                        tx.try_reserve_many(essential).map(|p| (p, true))
+                    }
+                    Err(e) => Err(e),
+                };
+                match reserved {
+                    Ok((mut permits, shed_moves)) => {
+                        for (mv, frame) in frames {
+                            if shed_moves && mv {
+                                continue;
+                            }
+                            if let Some(p) = permits.next() {
+                                p.send(frame);
+                            }
+                        }
                         return Ok(());
                     }
-                    tx.try_reserve_many(essential).map(|p| (p, true))
-                }
-                Err(e) => Err(e),
-            };
-            match reserved {
-                Ok((mut permits, shed_moves)) => {
-                    for (mv, frame) in frames {
-                        if shed_moves && mv {
-                            continue;
-                        }
-                        if let Some(p) = permits.next() {
-                            p.send(frame);
-                        }
+                    Err(mpsc::error::TrySendError::Full(())) => {
+                        return Err(CoreError::Json("input queue full; peer too slow".into()));
                     }
-                    return Ok(());
+                    Err(mpsc::error::TrySendError::Closed(())) => {}
                 }
-                Err(mpsc::error::TrySendError::Full(())) => {
-                    return Err(CoreError::Json("input queue full; peer too slow".into()));
-                }
-                Err(mpsc::error::TrySendError::Closed(())) => {}
             }
         }
 
@@ -169,25 +197,36 @@ impl Node {
         Err(CoreError::Json("input channel closed".into()))
     }
 
-    pub(super) fn coalesce_outbound_move(
+    pub(super) fn coalesce_outbound_move_counted(
         first: InnerFrame,
         rx: &mut mpsc::Receiver<InnerFrame>,
-    ) -> (InnerFrame, Option<InnerFrame>) {
+    ) -> (InnerFrame, Option<InnerFrame>, u64) {
         let is_move = |f: &InnerFrame| {
             f.ty == tetherly_core::TYPE_INPUT_MOVE_FINE || f.ty == tetherly_core::TYPE_INPUT_MOVE
         };
         if !is_move(&first) {
-            return (first, None);
+            return (first, None, 0);
         }
         let mut latest = first;
+        let mut coalesced: u64 = 0;
         while let Ok(next) = rx.try_recv() {
             if is_move(&next) {
                 latest = next;
+                coalesced += 1;
             } else {
-                return (latest, Some(next));
+                return (latest, Some(next), coalesced);
             }
         }
-        (latest, None)
+        (latest, None, coalesced)
+    }
+
+    #[cfg(test)]
+    pub(super) fn coalesce_outbound_move(
+        first: InnerFrame,
+        rx: &mut mpsc::Receiver<InnerFrame>,
+    ) -> (InnerFrame, Option<InnerFrame>) {
+        let (latest, next, _) = Self::coalesce_outbound_move_counted(first, rx);
+        (latest, next)
     }
 
     pub(crate) fn attach_input_server(&self, mut sess: ActiveSession) {
@@ -383,7 +422,13 @@ impl Node {
                     }
                 };
                 if let Some(first) = first_outbound {
-                    let (mut frame, next_pending) = Self::coalesce_outbound_move(first, &mut rx);
+                    let (mut frame, next_pending, coalesced) =
+                        Self::coalesce_outbound_move_counted(first, &mut rx);
+                    if coalesced > 0 {
+                        node.shared
+                            .input_tx_moves_coalesced
+                            .fetch_add(coalesced, std::sync::atomic::Ordering::Relaxed);
+                    }
                     pending_outbound = next_pending;
                     if frame.ty == tetherly_core::TYPE_INPUT_MOVE_FINE && !fine_ok {
                         if fine_probe_at.elapsed() >= std::time::Duration::from_secs(1) {

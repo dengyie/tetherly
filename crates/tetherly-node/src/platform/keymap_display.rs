@@ -31,18 +31,18 @@ pub(crate) fn tap_reports_button(mask: u8, armed: bool) -> bool {
 /// Returns true when the delta must be dropped (zeroed) as bogus.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn hook_delta_is_bogus(dx: i32, dy: i32, width: i32, height: i32) -> bool {
-    const BOGUS_ZONE_PX: i32 = 10;
     let (w, h) = (width.max(1), height.max(1));
+    let bogus_zone = (w.min(h) / 24).clamp(10, 48);
     let (cx, cy) = (w / 2, h / 2);
     let bogus_x = if dx > 0 {
-        dx + BOGUS_ZONE_PX > w - cx
+        dx + bogus_zone > w - cx
     } else {
-        -dx + BOGUS_ZONE_PX > cx
+        -dx + bogus_zone > cx
     };
     let bogus_y = if dy > 0 {
-        dy + BOGUS_ZONE_PX > h - cy
+        dy + bogus_zone > h - cy
     } else {
-        -dy + BOGUS_ZONE_PX > cy
+        -dy + bogus_zone > cy
     };
     bogus_x || bogus_y
 }

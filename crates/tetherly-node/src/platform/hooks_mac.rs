@@ -294,12 +294,14 @@ pub(super) mod dock_swipe {
         let ctx = &*(user_info as *const DockSwipeContext);
         let cg_event = event.as_ref();
 
-        // Tap-disabled self-heal (same as the main input tap).
+        // Tap-disabled self-heal (only while armed so local idle stays disabled).
         if event_type.0 == 0xFFFF_FFFE || event_type.0 == 0xFFFF_FFFF {
-            let port = ctx.tap_port.load(Ordering::SeqCst);
-            if port != 0 {
-                let p = unsafe { &*(port as *const CFMachPort) };
-                CGEvent::tap_enable(p, true);
+            if ctx.armed.load(Ordering::Acquire) {
+                let port = ctx.tap_port.load(Ordering::SeqCst);
+                if port != 0 {
+                    let p = unsafe { &*(port as *const CFMachPort) };
+                    CGEvent::tap_enable(p, true);
+                }
             }
             return event.as_ptr();
         }
@@ -439,6 +441,7 @@ pub(super) mod dock_swipe {
 #[cfg(target_os = "macos")]
 pub fn start_dock_swipe_tap(
     armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dock_tap_port: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     tx: InputHookSender,
 ) -> Result<(), CoreError> {
     use objc2_core_foundation::{kCFRunLoopCommonModes, CFMachPort, CFRunLoop};
@@ -510,13 +513,13 @@ pub fn start_dock_swipe_tap(
             };
             if let Some(rl) = CFRunLoop::current() {
                 rl.add_source(Some(&rl_source), kCFRunLoopCommonModes);
-                CGEvent::tap_enable(&port, true);
+                let port_addr = &*port as *const CFMachPort as usize;
                 // The context was leaked (still valid): update its tap port
                 // through the same pointer the callback uses.
                 let ctx_ref = &*(user_info_ptr as *const dock_swipe::DockSwipeContext);
-                ctx_ref
-                    .tap_port
-                    .store(&*port as *const CFMachPort as usize, Ordering::SeqCst);
+                ctx_ref.tap_port.store(port_addr, Ordering::SeqCst);
+                dock_tap_port.store(port_addr, Ordering::SeqCst);
+                CGEvent::tap_enable(&port, ctx_ref.armed.load(Ordering::SeqCst));
                 let _ = ready_tx.send(Ok(()));
                 CFRunLoop::run();
             } else {
@@ -575,6 +578,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
 
     let keyboard_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tap_port = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dock_tap_port = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pressed_modifiers =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let tx_swipe = tx.clone();
@@ -582,6 +586,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
     let control = HookControl {
         keyboard_armed: std::sync::Arc::clone(&keyboard_armed),
         tap_port: std::sync::Arc::clone(&tap_port),
+        dock_tap_port: std::sync::Arc::clone(&dock_tap_port),
         pressed_modifiers: std::sync::Arc::clone(&pressed_modifiers),
         tx: tx.clone(),
     };
@@ -1133,10 +1138,11 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
     // not leave an orphan session tap.
     {
         let armed = std::sync::Arc::clone(&keyboard_armed);
+        let dock_port = std::sync::Arc::clone(&dock_tap_port);
         std::thread::Builder::new()
             .name("dock-swipe-tap".into())
             .spawn(move || {
-                if let Err(e) = start_dock_swipe_tap(armed, tx_swipe) {
+                if let Err(e) = start_dock_swipe_tap(armed, dock_port, tx_swipe) {
                     tracing::warn!("dock-swipe tap unavailable: {e}");
                 }
             })

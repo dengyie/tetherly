@@ -123,16 +123,15 @@ impl Node {
             (None, None) => (None, None),
         };
 
-        // Multi-controller coexistence (3+ devices): while another peer
-        // actively holds the Remote cursor seat on this Target screen, a
-        // background idle pre-arm (`entry_x == None && entry_y == None`) from
+        // Multi-controller coexistence (3+ devices): while another peer already
+        // holds an active Target pre-arm or active roam on this Target screen,
+        // a background idle pre-arm (`entry_x == None && entry_y == None`) from
         // a third node's watcher must NOT hijack `active_input_tunnel`,
-        // `input_peer`, or `engine.edge()` mid-roam. Acknowledge with screen
-        // dimensions so the idle peer's watcher stays satisfied without
-        // disturbing the live roaming session.
+        // `input_peer`, or `engine.edge()` and trigger superseded ping-pong.
+        // Acknowledge with screen dimensions so the idle peer's watcher stays
+        // satisfied without disturbing the existing Target grant.
         let other_peer_roaming_here = clamped_entry_x.is_none()
             && clamped_entry_y.is_none()
-            && self.input_seat() == Some(CursorSeat::Remote)
             && self
                 .shared
                 .active_input_tunnel
@@ -1203,6 +1202,9 @@ impl Node {
         save_input_policy(&self.shared.cfg.data_dir, &policy)
             .map_err(|e| CoreError::File(format!("failed to save input_policy.json: {e}")))?;
         *self.shared.input_policy.lock().expect("input_policy") = policy.clone();
+        self.shared
+            .input_policy_version
+            .fetch_add(1, Ordering::Release);
         self.shared
             .input_engine
             .lock()

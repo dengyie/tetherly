@@ -857,9 +857,18 @@ impl Node {
     /// Wake up squelch controller immediately (e.g. upon user input or client interaction) (ADR-089).
     /// Uses try_lock to avoid stalling high-frequency input dispatch when the video engine is encoding.
     pub fn screen_force_wake_squelch(&self) {
+        if !self.shared.screen_streaming_active.load(Ordering::Relaxed) {
+            return;
+        }
         let now_us = self.shared.clock.unix_us();
         if let Ok(mut engine) = self.shared.screen_engine.try_lock() {
-            engine.force_wake_squelch(now_us);
+            let streaming = engine.state().is_streaming();
+            self.shared
+                .screen_streaming_active
+                .store(streaming, Ordering::Relaxed);
+            if streaming {
+                engine.force_wake_squelch(now_us);
+            }
         }
     }
 

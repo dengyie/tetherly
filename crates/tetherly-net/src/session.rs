@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::codec::{
-    read_len_prefixed, write_len_prefixed, TaggedReader, MAX_OUTER, TAG_DATA, TAG_REKEY,
+    read_len_prefixed, write_len_prefixed, BufferedTcpReader, TaggedReader, MAX_OUTER, TAG_DATA,
+    TAG_REKEY,
 };
 use crate::error::NetError;
 use std::collections::VecDeque;
@@ -21,7 +22,7 @@ use tetherly_crypto::identity::Identity;
 use tetherly_crypto::noise::{prologue, NoiseHandshake, NoiseTransport};
 use tetherly_crypto::pairbind::{decrypt_pairbind, encrypt_pairbind, PairBind, PairBindRole};
 use tetherly_crypto::spake::SpakeRole;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
@@ -42,11 +43,26 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// queueing frames into the void. 15s is far past any healthy LAN round trip.
 pub const SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Tune an input-channel TCP socket for minimal queueing latency:
+/// enable `TCP_NODELAY`, cap kernel send/receive buffers to 32 KiB to avoid
+/// multi-hundred-millisecond bufferbloat, and request DSCP EF (`0xB8`).
+pub fn configure_low_latency_tcp(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = socket2::SockRef::from(stream);
+    let _ = sock.set_send_buffer_size(32 * 1024);
+    let _ = sock.set_recv_buffer_size(32 * 1024);
+    let _ = sock.set_tos_v4(0xB8);
+    #[cfg(not(windows))]
+    {
+        let _ = sock.set_tclass_v6(0xB8);
+    }
+}
+
 pub struct ActiveSession {
     pub peer_id: DeviceId,
     pub peer_hello: Hello,
     pub peer_addr: SocketAddr,
-    reader: BufReader<OwnedReadHalf>,
+    reader: BufferedTcpReader,
     writer: OwnedWriteHalf,
     tagged_reader: TaggedReader,
     transport: NoiseTransport,
@@ -225,6 +241,31 @@ impl ActiveSession {
             return Err(NetError::Replay);
         }
         Ok(frame)
+    }
+
+    /// Non-blockingly receive the next already-available inner data frame without
+    /// waiting on the socket. Used on the input receiver hot path to coalesce
+    /// backlogged `Move` frames down to the latest pointer position.
+    ///
+    /// Leaves EOF, partial frames, pending outbox flushes, and in-band rekeys
+    /// for the async [`Self::recv_inner`] loop.
+    pub fn try_recv_inner(&mut self) -> Result<Option<InnerFrame>, NetError> {
+        if !self.outbox.is_empty() || self.rekey_due(unix_now()) {
+            return Ok(None);
+        }
+        let frame = if let Some(frame) = self.pending.pop_front() {
+            frame
+        } else {
+            let Some(body) = self.tagged_reader.try_read_tagged_data(&mut self.reader)? else {
+                return Ok(None);
+            };
+            let plain = self.transport.decrypt(&body)?;
+            InnerFrame::decode(&plain)?
+        };
+        if !self.replay.check_and_record(frame.msg_id) {
+            return Err(NetError::Replay);
+        }
+        Ok(Some(frame))
     }
 
     /// Advance an in-band rekey if the transport is due, and run it to
@@ -738,7 +779,7 @@ async fn finish_noise(
         peer_id: remote_hello.device_id.clone(),
         peer_hello: remote_hello.clone(),
         peer_addr,
-        reader: BufReader::with_capacity(8192, reader),
+        reader: BufferedTcpReader::with_capacity(8192, reader),
         writer,
         tagged_reader: TaggedReader::new(),
         transport,
