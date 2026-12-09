@@ -16,7 +16,7 @@ use crate::store::{
 use crate::telemetry::TrafficTelemetry;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tetherly_core::frame::{ping, pong, CapsUpdate, InnerFrame};
 use tetherly_core::liveness::Liveness;
@@ -616,6 +616,7 @@ impl Node {
             screen_inline_encode_thread: std::sync::Mutex::new(String::new()),
             file_admission: Arc::new(Semaphore::new(FILE_HANDLER_LIMIT)),
             shutdown,
+            requested_exit_code: AtomicI32::new(0),
             overlay: Mutex::new(initial_overlay),
             ancs: Mutex::new(ancs),
             ancs_source,
@@ -836,6 +837,10 @@ impl Node {
     /// Subscribe to the shutdown signal.
     pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
         self.shared.shutdown.subscribe()
+    }
+
+    pub fn requested_exit_code(&self) -> i32 {
+        self.shared.requested_exit_code.load(Ordering::SeqCst)
     }
 
     pub fn clone_handle(&self) -> Self {
@@ -1454,6 +1459,10 @@ impl Node {
             )
         };
 
+        self.shared
+            .requested_exit_code
+            .store(exit_code, Ordering::SeqCst);
+
         let node = self.clone_handle();
         // Clamp the hand-off window: the port bind retry budget on the new
         // daemon is ~1s (20 x 50ms), so a much larger delay would guarantee
@@ -1463,7 +1472,9 @@ impl Node {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
             node.shutdown();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // Safety net: if `node.run()` stalls during shutdown, force-exit with
+            // the requested code so the supervisor still respawns us.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             std::process::exit(exit_code);
         });
 
@@ -3498,6 +3509,21 @@ mod tests {
         assert!(
             err.contains("update staging directory"),
             "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_requested_exit_code_defaults_zero_and_persists_through_shutdown() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("exit-code-persist");
+        assert_eq!(node.requested_exit_code(), 0);
+        node.shared
+            .requested_exit_code
+            .store(crate::platform::EXIT_HOT_RESTART, Ordering::SeqCst);
+        node.shutdown();
+        assert_eq!(
+            node.requested_exit_code(),
+            crate::platform::EXIT_HOT_RESTART
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -530,6 +530,12 @@ pub(crate) async fn run(
     }
 
     node.run().await?;
+    let exit_code = node.requested_exit_code();
+    if exit_code != 0 {
+        drop(_tray);
+        drop(node);
+        std::process::exit(exit_code);
+    }
     Ok(())
 }
 

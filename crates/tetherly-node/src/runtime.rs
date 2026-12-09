@@ -20,7 +20,7 @@ use crate::telemetry::TrafficTelemetry;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tetherly_core::frame::InnerFrame;
@@ -1021,6 +1021,7 @@ struct Shared {
     /// number of pre-auth sockets beyond the process-wide bound.
     file_admission: Arc<Semaphore>,
     shutdown: watch::Sender<bool>,
+    requested_exit_code: AtomicI32,
     overlay: Mutex<OverlayStatus>,
     /// ANCS ingress. Present only when a transport was attached.
     ancs: Mutex<Option<AncsIngress>>,
