@@ -106,10 +106,17 @@ impl Node {
         {
             *self.shared.relay_config.lock().expect("relay_config") = next;
         }
-        {
+        let was_connected = {
             let mut st = self.shared.relay_status.lock().expect("relay_status");
+            let prev = st.connected;
             st.connected = false;
             st.last_error = None;
+            prev
+        };
+        if was_connected {
+            self.emit(UiEvent::Status {
+                message: "relay_status: reconnecting".to_string(),
+            });
         }
         self.shared.relay_notify.notify_one();
         Ok(self.relay_status_v1())
@@ -148,10 +155,17 @@ impl Node {
                     .map(str::to_string);
 
                 let Some(relay_addr) = addr.filter(|_| cfg.enabled) else {
-                    {
+                    let changed = {
                         let mut st = node.shared.relay_status.lock().expect("relay_status");
+                        let was_active = st.connected || st.last_error.is_some();
                         st.connected = false;
                         st.last_error = None;
+                        was_active
+                    };
+                    if changed {
+                        node.emit(UiEvent::Status {
+                            message: "relay_status: disabled".to_string(),
+                        });
                     }
                     backoff = RELAY_BACKOFF_MIN;
                     tokio::select! {
@@ -176,6 +190,10 @@ impl Node {
                         continue;
                     }
                     _ = notify.notified() => {
+                        {
+                            let mut st = node.shared.relay_status.lock().expect("relay_status");
+                            st.connected = false;
+                        }
                         backoff = RELAY_BACKOFF_MIN;
                         continue;
                     }
@@ -190,6 +208,9 @@ impl Node {
                             st.connected = true;
                             st.last_error = None;
                         }
+                        node.emit(UiEvent::Status {
+                            message: format!("relay_status: connected addr={relay_addr}"),
+                        });
                         backoff = RELAY_BACKOFF_MIN;
 
                         let mut config_changed = false;
@@ -202,6 +223,17 @@ impl Node {
                                 }
                                 _ = notify.notified() => {
                                     config_changed = true;
+                                    let was_connected = {
+                                        let mut st = node.shared.relay_status.lock().expect("relay_status");
+                                        let prev = st.connected;
+                                        st.connected = false;
+                                        prev
+                                    };
+                                    if was_connected {
+                                        node.emit(UiEvent::Status {
+                                            message: format!("relay_status: disconnected addr={relay_addr} reason=config_changed"),
+                                        });
+                                    }
                                     break;
                                 }
                                 incoming = ctrl.next_incoming() => {
@@ -216,9 +248,14 @@ impl Node {
                                         }
                                         Err(e) => {
                                             warn!(%relay_addr, %e, "relay control closed");
-                                            let mut st = node.shared.relay_status.lock().expect("relay_status");
-                                            st.connected = false;
-                                            st.last_error = Some(e.to_string());
+                                            {
+                                                let mut st = node.shared.relay_status.lock().expect("relay_status");
+                                                st.connected = false;
+                                                st.last_error = Some(e.to_string());
+                                            }
+                                            node.emit(UiEvent::Status {
+                                                message: format!("relay_status: disconnected addr={relay_addr} error={e}"),
+                                            });
                                             break;
                                         }
                                     }
@@ -233,9 +270,14 @@ impl Node {
                     }
                     Err(e) => {
                         debug!(%relay_addr, %e, "relay registration failed");
-                        let mut st = node.shared.relay_status.lock().expect("relay_status");
-                        st.connected = false;
-                        st.last_error = Some(e.to_string());
+                        {
+                            let mut st = node.shared.relay_status.lock().expect("relay_status");
+                            st.connected = false;
+                            st.last_error = Some(e.to_string());
+                        }
+                        node.emit(UiEvent::Status {
+                            message: format!("relay_status: error addr={relay_addr} error={e}"),
+                        });
                     }
                 }
 

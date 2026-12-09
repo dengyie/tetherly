@@ -3553,6 +3553,11 @@ impl Node {
             .lock()
             .expect("last_h264")
             .clear();
+        *self
+            .shared
+            .screen_last_h264_idr
+            .lock()
+            .expect("last_h264_idr") = None;
         self.shared
             .screen_h264_discontinuity
             .store(false, std::sync::atomic::Ordering::Release);
@@ -6124,6 +6129,7 @@ impl Node {
     /// with a strictly monotonic generation id for WebCodecs pass-through.
     pub(crate) fn publish_screen_h264_unit(&self, unit: crate::runtime::H264AccessUnit) {
         let mut request_idr = false;
+        let idr_snapshot = unit.is_idr.then(|| unit.clone());
         {
             let mut guard = self.shared.screen_last_h264.lock().expect("last_h264");
             let new_gen = self
@@ -6144,6 +6150,13 @@ impl Node {
                 request_idr = true;
             }
             guard.push_back((new_gen, unit));
+        }
+        if let Some(idr_unit) = idr_snapshot {
+            *self
+                .shared
+                .screen_last_h264_idr
+                .lock()
+                .expect("last_h264_idr") = Some(idr_unit);
         }
         if request_idr {
             if let Ok(ctl_guard) = self.shared.screen_ctl.try_lock() {
@@ -6201,6 +6214,39 @@ impl Node {
         watermark_active || annotations_active || laser_active
     }
 
+    fn pack_h264_chunk(
+        h264_gen: u64,
+        unit: &crate::runtime::H264AccessUnit,
+        gap_discontinuity: bool,
+    ) -> Vec<u8> {
+        let mut flags: u32 = if unit.is_idr { 0b11 } else { 0b10 };
+        if gap_discontinuity {
+            flags |= 0b100;
+        }
+        let mut out = Vec::with_capacity(36 + unit.data.len());
+        out.extend_from_slice(&h264_gen.to_le_bytes());
+        out.extend_from_slice(&unit.seq.to_le_bytes());
+        out.extend_from_slice(&(unit.width as u32).to_le_bytes());
+        out.extend_from_slice(&(unit.height as u32).to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&unit.ts_us.to_le_bytes());
+        out.extend_from_slice(&unit.data);
+        out
+    }
+
+    fn clear_h264_buffers_for_overlay(&self) {
+        self.shared
+            .screen_last_h264
+            .lock()
+            .expect("last_h264")
+            .clear();
+        *self
+            .shared
+            .screen_last_h264_idr
+            .lock()
+            .expect("last_h264_idr") = None;
+    }
+
     /// Wait up to `timeout` for an encoded H.264 Annex-B access unit newer
     /// than `after_gen`, packing `[gen: u64 LE][seq: u64 LE][w: u32 LE][h: u32 LE][flags: u32 LE (bit0=is_idr, bit1=1, bit2=discontinuity)][ts_us: u64 LE][annex_b_bytes]`.
     pub async fn wait_screen_h264_chunk(
@@ -6209,11 +6255,7 @@ impl Node {
         timeout: std::time::Duration,
     ) -> Option<Vec<u8>> {
         if self.overlays_suppress_h264() {
-            self.shared
-                .screen_last_h264
-                .lock()
-                .expect("last_h264")
-                .clear();
+            self.clear_h264_buffers_for_overlay();
             return None;
         }
         let now_mono = self.shared.clock.monotonic_ms().saturating_add(1);
@@ -6253,14 +6295,37 @@ impl Node {
 
         let take_if_newer = || -> Option<Vec<u8>> {
             if self.overlays_suppress_h264() {
-                self.shared
-                    .screen_last_h264
-                    .lock()
-                    .expect("last_h264")
-                    .clear();
+                self.clear_h264_buffers_for_overlay();
                 return None;
             }
             let guard = self.shared.screen_last_h264.lock().expect("last_h264");
+            if after_gen == 0 {
+                if let Some((idr_gen, idr_unit)) = guard.iter().find(|(_, u)| u.is_idr) {
+                    if *idr_gen > 0 {
+                        self.shared
+                            .screen_h264_discontinuity
+                            .store(false, Ordering::Release);
+                        return Some(Self::pack_h264_chunk(*idr_gen, idr_unit, false));
+                    }
+                }
+                if let Some(cached_idr) = self
+                    .shared
+                    .screen_last_h264_idr
+                    .lock()
+                    .expect("last_h264_idr")
+                    .clone()
+                {
+                    let latest_gen = guard
+                        .back()
+                        .map(|(g, _)| *g)
+                        .unwrap_or_else(|| self.shared.screen_h264_gen.load(Ordering::Acquire))
+                        .max(1);
+                    self.shared
+                        .screen_h264_discontinuity
+                        .store(false, Ordering::Release);
+                    return Some(Self::pack_h264_chunk(latest_gen, &cached_idr, false));
+                }
+            }
             let (h264_gen, unit) = guard.iter().find(|(g, _)| *g > after_gen)?;
             let h264_gen = *h264_gen;
             if h264_gen == 0 {
@@ -6273,29 +6338,13 @@ impl Node {
             let gap_discontinuity = !unit.is_idr
                 && (disc
                     || (after_gen > 0 && guard.front().is_some_and(|(fg, _)| *fg > after_gen + 1)));
-            let mut flags: u32 = if unit.is_idr { 0b11 } else { 0b10 };
-            if gap_discontinuity {
-                flags |= 0b100;
-            }
-            let mut out = Vec::with_capacity(36 + unit.data.len());
-            out.extend_from_slice(&h264_gen.to_le_bytes());
-            out.extend_from_slice(&unit.seq.to_le_bytes());
-            out.extend_from_slice(&(unit.width as u32).to_le_bytes());
-            out.extend_from_slice(&(unit.height as u32).to_le_bytes());
-            out.extend_from_slice(&flags.to_le_bytes());
-            out.extend_from_slice(&unit.ts_us.to_le_bytes());
-            out.extend_from_slice(&unit.data);
-            Some(out)
+            Some(Self::pack_h264_chunk(h264_gen, unit, gap_discontinuity))
         };
 
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if self.overlays_suppress_h264() {
-                self.shared
-                    .screen_last_h264
-                    .lock()
-                    .expect("last_h264")
-                    .clear();
+                self.clear_h264_buffers_for_overlay();
                 return None;
             }
             let notified = self.shared.screen_h264_notify.notified();
@@ -6985,6 +7034,51 @@ mod wave2_track1_tests {
             .expect("idr chunk");
         let idr_flags = u32::from_le_bytes(idr_pkt[24..28].try_into().unwrap());
         assert_eq!(idr_flags, 0b11);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cold_viewer_receives_cached_idr_after_60_frame_ring_overflow() {
+        let (node, dir) = start_test_node("h264-idr-cache");
+
+        // Publish 1 opening IDR followed by 65 P-frames (ring capacity 60 overflows).
+        let idr_bytes = vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88];
+        node.publish_screen_h264_unit(crate::runtime::H264AccessUnit {
+            seq: 1,
+            width: 1080,
+            height: 1920,
+            is_idr: true,
+            ts_us: 1000,
+            data: idr_bytes.clone(),
+        });
+        for seq in 2..=66u64 {
+            node.publish_screen_h264_unit(crate::runtime::H264AccessUnit {
+                seq,
+                width: 1080,
+                height: 1920,
+                is_idr: false,
+                ts_us: seq * 1000,
+                data: vec![0, 0, 0, 1, 0x41, seq as u8],
+            });
+        }
+
+        // Cold viewer attaches with after_gen=0 and NO screen_ctl -> receives cached IDR immediately.
+        let pkt = node
+            .wait_screen_h264_chunk(0, std::time::Duration::from_millis(20))
+            .await
+            .expect("cached IDR must be returned immediately");
+        assert_eq!(u32::from_le_bytes(pkt[16..20].try_into().unwrap()), 1080);
+        assert_eq!(u32::from_le_bytes(pkt[20..24].try_into().unwrap()), 1920);
+        assert_eq!(u32::from_le_bytes(pkt[24..28].try_into().unwrap()), 0b11);
+        assert_eq!(&pkt[36..], idr_bytes.as_slice());
+
+        // clear_viewer_frame_buffers clears cached IDR as well.
+        node.clear_viewer_frame_buffers();
+        assert!(node
+            .wait_screen_h264_chunk(0, std::time::Duration::from_millis(20))
+            .await
+            .is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

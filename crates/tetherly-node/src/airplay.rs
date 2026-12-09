@@ -6,11 +6,13 @@
 //! They run strictly as an optional, user-installed external OS process sending
 //! unencrypted decoded H.264 RTP packets over loopback UDP (`127.0.0.1`).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tetherly_core::CoreError;
+use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -283,6 +285,7 @@ pub struct RtpH264Depacketizer {
     fu_active: bool,
     fu_last_seq: Option<u16>,
     fu_buf: Vec<u8>,
+    pending: VecDeque<DepacketizedAu>,
 }
 
 impl Default for RtpH264Depacketizer {
@@ -308,6 +311,7 @@ impl RtpH264Depacketizer {
             fu_active: false,
             fu_last_seq: None,
             fu_buf: Vec::new(),
+            pending: VecDeque::new(),
         }
     }
 
@@ -330,7 +334,6 @@ impl RtpH264Depacketizer {
                     self.height = h;
                 }
                 self.au_has_sps = true;
-                self.au_is_idr = true;
             }
             8 => {
                 self.pps = Some(nal.to_vec());
@@ -402,11 +405,13 @@ impl RtpH264Depacketizer {
         })
     }
 
-    /// Feed a raw RFC 3550 / RFC 6184 RTP packet and return a completed
-    /// Annex-B access unit when an access-unit boundary is reached.
-    pub fn push_rtp_packet(&mut self, pkt: &[u8]) -> Option<DepacketizedAu> {
+    /// Feed a raw RFC 3550 / RFC 6184 RTP packet and return all completed
+    /// Annex-B access units (e.g. both a timestamp-boundary `prior_au` and a
+    /// marker-completed current AU).
+    pub fn push_rtp_packet_many(&mut self, pkt: &[u8]) -> Vec<DepacketizedAu> {
+        let mut out: Vec<DepacketizedAu> = self.pending.drain(..).collect();
         if pkt.len() < 12 || (pkt[0] >> 6) != 2 {
-            return None;
+            return out;
         }
 
         let padding = (pkt[0] & 0x20) != 0;
@@ -419,34 +424,37 @@ impl RtpH264Depacketizer {
 
         let mut start = 12 + csrc_count * 4;
         if start > pkt.len() {
-            return None;
+            return out;
         }
         if extension {
             if start + 4 > pkt.len() {
-                return None;
+                return out;
             }
             let ext_words = usize::from(u16::from_be_bytes([pkt[start + 2], pkt[start + 3]]));
-            start = start.checked_add(4 + ext_words * 4)?;
+            let Some(next_start) = start.checked_add(4 + ext_words * 4) else {
+                return out;
+            };
+            start = next_start;
             if start > pkt.len() {
-                return None;
+                return out;
             }
         }
 
         let mut end = pkt.len();
         if padding {
             if end <= start {
-                return None;
+                return out;
             }
             let pad_len = usize::from(pkt[end - 1]);
             if pad_len == 0 || pad_len > end - start {
-                return None;
+                return out;
             }
             end -= pad_len;
         }
 
         let payload = &pkt[start..end];
         if payload.is_empty() {
-            return None;
+            return out;
         }
 
         let mut prior_au = None;
@@ -517,11 +525,30 @@ impl RtpH264Depacketizer {
             _ => {}
         }
 
-        if marker {
-            self.take_au(rtp_ts).or(prior_au)
-        } else {
-            prior_au
+        if let Some(au) = prior_au {
+            out.push(au);
         }
+        if marker {
+            if let Some(au) = self.take_au(rtp_ts) {
+                out.push(au);
+            }
+        }
+        out
+    }
+
+    /// Feed a raw RFC 3550 / RFC 6184 RTP packet and return the next completed
+    /// Annex-B access unit, buffering any second AU produced on a simultaneous
+    /// timestamp change + marker boundary for [`Self::next_pending_au`].
+    pub fn push_rtp_packet(&mut self, pkt: &[u8]) -> Option<DepacketizedAu> {
+        let batch = self.push_rtp_packet_many(pkt);
+        self.pending.extend(batch);
+        self.pending.pop_front()
+    }
+
+    /// Drain any buffered access unit produced alongside a timestamp-change
+    /// boundary on an earlier [`Self::push_rtp_packet`] call.
+    pub fn next_pending_au(&mut self) -> Option<DepacketizedAu> {
+        self.pending.pop_front()
     }
 }
 
@@ -563,6 +590,18 @@ fn find_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Validate that an AirPlay sidecar path has a basename of `uxplay` or
+/// `uxplay-mini` (case-insensitive, ignoring optional `.exe` suffix) so
+/// arbitrary executables cannot be launched via override settings.
+pub fn is_valid_airplay_binary_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(stem, "uxplay" | "uxplay-mini")
+}
+
 /// Locate a user-installed external AirPlay 2 sidecar binary (`uxplay-mini`
 /// or `uxplay`). Never auto-downloads or embeds GPL-3.0 binaries.
 pub fn detect_airplay_binary(override_path: Option<&str>, data_dir: &Path) -> Option<PathBuf> {
@@ -570,9 +609,10 @@ pub fn detect_airplay_binary(override_path: Option<&str>, data_dir: &Path) -> Op
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
+            if is_valid_airplay_binary_path(&p) && p.is_file() {
                 return Some(p);
             }
+            return None;
         }
     }
 
@@ -690,6 +730,21 @@ impl AirPlayManager {
         binary_override: Option<String>,
         on_frame: Arc<dyn Fn(DepacketizedAu) + Send + Sync>,
     ) -> Result<AirPlayRuntimeStatus, CoreError> {
+        if let Some(raw) = binary_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !is_valid_airplay_binary_path(Path::new(raw)) {
+                let msg = "invalid AirPlay binary override: basename must be uxplay or uxplay-mini"
+                    .to_string();
+                if let Ok(mut st) = self.state.lock() {
+                    st.last_error = Some(msg.clone());
+                }
+                return Err(CoreError::InvalidConfig(msg));
+            }
+        }
+
         let bin = detect_airplay_binary(binary_override.as_deref(), data_dir).ok_or_else(|| {
             let msg = "AirPlay sidecar binary (uxplay-mini or uxplay) not found".to_string();
             if let Ok(mut st) = self.state.lock() {
@@ -726,13 +781,13 @@ impl AirPlayManager {
         let is_mini = bin
             .file_stem()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s.to_ascii_lowercase().contains("uxplay-mini"));
+            .is_some_and(|s| s.eq_ignore_ascii_case("uxplay-mini"));
 
         let mut cmd = Command::new(&bin);
         cmd.kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         if is_mini {
             cmd.args(["-n", &svc_name, "-vrtp", &format!("127.0.0.1:{port}")]);
@@ -750,6 +805,14 @@ impl AirPlayManager {
             }
             CoreError::ScreenRefused(msg)
         })?;
+
+        let last_stderr_line: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let slot = Arc::clone(&last_stderr_line);
+            tokio::spawn(async move {
+                drain_stderr_last_line(stderr, slot).await;
+            })
+        });
 
         self.frames_rx.store(0, Ordering::Release);
         self.width.store(0, Ordering::Release);
@@ -789,13 +852,27 @@ impl AirPlayManager {
                         }
                     }
                     status = child.wait() => {
+                        if let Some(handle) = stderr_task {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(50),
+                                handle,
+                            )
+                            .await;
+                        }
+                        let stderr_line = last_stderr_line.lock().ok().and_then(|g| g.clone());
                         match status {
                             Ok(s) if s.success() => {}
                             Ok(s) => {
-                                exit_err = Some(format!("airplay sidecar exited with {s}"));
+                                exit_err = Some(match stderr_line {
+                                    Some(line) => format!("airplay sidecar exited with {s}: {line}"),
+                                    None => format!("airplay sidecar exited with {s}"),
+                                });
                             }
                             Err(e) => {
-                                exit_err = Some(format!("airplay sidecar wait failed: {e}"));
+                                exit_err = Some(match stderr_line {
+                                    Some(line) => format!("airplay sidecar wait failed: {e}: {line}"),
+                                    None => format!("airplay sidecar wait failed: {e}"),
+                                });
                             }
                         }
                         break;
@@ -803,7 +880,7 @@ impl AirPlayManager {
                     recv = udp.recv(&mut buf) => {
                         match recv {
                             Ok(n) => {
-                                if let Some(au) = depkt.push_rtp_packet(&buf[..n]) {
+                                for au in depkt.push_rtp_packet_many(&buf[..n]) {
                                     frames_rx.fetch_add(1, Ordering::Relaxed);
                                     if au.width > 0 {
                                         width_atom.store(au.width, Ordering::Relaxed);
@@ -851,6 +928,11 @@ impl AirPlayManager {
         })
     }
 
+    /// Return true while the sidecar process is currently running.
+    pub fn is_running(&self) -> bool {
+        self.state.lock().map(|st| st.running).unwrap_or(false)
+    }
+
     /// Stop any running AirPlay sidecar process and clear running state.
     pub fn stop(&self) {
         if let Ok(mut st) = self.state.lock() {
@@ -859,6 +941,47 @@ impl AirPlayManager {
             }
             st.running = false;
             st.rtp_port = None;
+        }
+    }
+}
+
+async fn drain_stderr_last_line<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    slot: Arc<Mutex<Option<String>>>,
+) {
+    const MAX_LINE_BYTES: usize = 512;
+    let mut buf = [0u8; 2048];
+    let mut cur_line = Vec::<u8>::with_capacity(MAX_LINE_BYTES);
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => {
+                if !cur_line.is_empty() {
+                    let s = String::from_utf8_lossy(&cur_line).trim().to_string();
+                    if !s.is_empty() {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(s);
+                        }
+                    }
+                }
+                break;
+            }
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !cur_line.is_empty() {
+                            let s = String::from_utf8_lossy(&cur_line).trim().to_string();
+                            cur_line.clear();
+                            if !s.is_empty() {
+                                if let Ok(mut g) = slot.lock() {
+                                    *g = Some(s);
+                                }
+                            }
+                        }
+                    } else if cur_line.len() < MAX_LINE_BYTES {
+                        cur_line.push(b);
+                    }
+                }
+            }
         }
     }
 }
@@ -924,7 +1047,10 @@ mod tests {
             .expect("STAP-A AU");
         assert_eq!(au1.width, 1920);
         assert_eq!(au1.height, 1080);
-        assert!(au1.is_idr);
+        assert!(
+            !au1.is_idr,
+            "slice-less SPS/PPS marker must not be marked IDR"
+        );
         assert_eq!(au1.ts_us, 0);
 
         // 2. Single NAL IDR (without inline SPS -> cached SPS+PPS auto-prepended)
@@ -1028,10 +1154,97 @@ mod tests {
         }
 
         assert_eq!(received.len(), 2);
+        assert!(!received[0].is_idr);
         assert_eq!(received[0].width, 1080);
         assert_eq!(received[0].height, 1920);
         assert!(received[1].is_idr);
         assert_eq!(received[1].width, 1080);
         assert_eq!(received[1].height, 1920);
+    }
+
+    #[test]
+    fn depacketizer_timestamp_change_plus_marker_preserves_prior_au() {
+        let mut depkt = RtpH264Depacketizer::new();
+
+        // Packet 1: ts=90000, marker=false (buffered P-frame slice without marker).
+        let p1 = [0x41, 0x01, 0x02];
+        assert!(depkt
+            .push_rtp_packet(&make_rtp_packet(1, 90_000, false, &p1))
+            .is_none());
+
+        // Packet 2: ts=93000 (changed!), marker=true (single-packet IDR).
+        // Must emit BOTH prior_au (90000, P-frame) and current AU (93000, IDR).
+        let p2 = [0x65, 0x88, 0x84];
+        let au1 = depkt
+            .push_rtp_packet(&make_rtp_packet(2, 93_000, true, &p2))
+            .expect("prior AU must not be dropped");
+        assert!(!au1.is_idr);
+        assert_eq!(au1.annex_b, vec![0, 0, 0, 1, 0x41, 0x01, 0x02]);
+
+        let au2 = depkt
+            .next_pending_au()
+            .expect("marker-completed AU must also be preserved");
+        assert!(au2.is_idr);
+        assert_eq!(au2.annex_b, vec![0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        assert!(depkt.next_pending_au().is_none());
+    }
+
+    #[test]
+    fn detect_airplay_binary_validates_override_basename() {
+        let dir =
+            std::env::temp_dir().join(format!("tetherly-airplay-bin-val-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let evil = dir.join("evil.exe");
+        let sh_like = dir.join("uxplay.sh");
+        let valid_uxplay = dir.join("uxplay");
+        let valid_mini = dir.join("UxPlay-Mini.EXE");
+        for p in [&evil, &sh_like, &valid_uxplay, &valid_mini] {
+            std::fs::write(p, b"stub").unwrap();
+        }
+
+        assert!(!is_valid_airplay_binary_path(&evil));
+        assert!(!is_valid_airplay_binary_path(&sh_like));
+        assert!(!is_valid_airplay_binary_path(Path::new("/bin/sh")));
+        assert!(is_valid_airplay_binary_path(&valid_uxplay));
+        assert!(is_valid_airplay_binary_path(&valid_mini));
+
+        // Even with valid binary in data_dir/bin, an invalid explicit override must return None.
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("uxplay-mini.exe"), b"stub").unwrap();
+
+        assert!(detect_airplay_binary(Some(evil.to_str().unwrap()), &dir).is_none());
+        assert!(detect_airplay_binary(Some(sh_like.to_str().unwrap()), &dir).is_none());
+        assert_eq!(
+            detect_airplay_binary(Some(valid_uxplay.to_str().unwrap()), &dir),
+            Some(valid_uxplay.clone())
+        );
+        assert_eq!(
+            detect_airplay_binary(Some(valid_mini.to_str().unwrap()), &dir),
+            Some(valid_mini.clone())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_stderr_reader_captures_last_non_empty_line() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(2048);
+        let slot = Arc::new(Mutex::new(None));
+        let task = tokio::spawn(drain_stderr_last_line(rx, Arc::clone(&slot)));
+
+        tx.write_all(b"booting sidecar...\n\nerror: mdns bind failed\n   \n")
+            .await
+            .unwrap();
+        drop(tx);
+        task.await.unwrap();
+
+        assert_eq!(
+            slot.lock().unwrap().as_deref(),
+            Some("error: mdns bind failed")
+        );
     }
 }

@@ -427,6 +427,7 @@ impl Node {
             screen_playback: Mutex::new(None),
             screen_last_frame: Mutex::new(None),
             screen_last_h264: Mutex::new(std::collections::VecDeque::new()),
+            screen_last_h264_idr: Mutex::new(None),
             screen_h264_discontinuity: AtomicBool::new(false),
             screen_h264_gen: AtomicU64::new(0),
             screen_h264_notify: Arc::new(tokio::sync::Notify::new()),

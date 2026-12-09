@@ -141,7 +141,7 @@ jobs:
           set -euo pipefail
           # bullseye is glibc 2.31, so any GLIBC_2.32+ symbol means the build
           # did not happen against the pinned container and must not ship.
-          for bin in target/release/tetherly target/release/tetherly-cli; do
+          for bin in target/release/tetherly target/release/tetherly-cli target/release/tetherly-relay; do
             objdump -T "${bin}" | grep -Eo 'GLIBC_[0-9]+\.[0-9]+' | sort -u
             if objdump -T "${bin}" | grep -E 'GLIBC_2\.(3[2-9]|[4-9][0-9])' ; then
               echo "linux binary ${bin} requires a glibc newer than 2.31" >&2
@@ -153,7 +153,7 @@ jobs:
           set -euo pipefail
           # §212: explicit architecture gate (Batch 5 "build/file/lipo" item) —
           # a silent cross-target slip must not become a release asset.
-          for bin in target/release/tetherly target/release/tetherly-cli; do
+          for bin in target/release/tetherly target/release/tetherly-cli target/release/tetherly-relay; do
             file "${bin}" | grep -qE 'x86-64'
             if file "${bin}" | grep -qE 'arm64|aarch64'; then
               echo "linux binary ${bin} built for the wrong architecture" >&2
@@ -166,6 +166,7 @@ jobs:
           mkdir -p dist
           cp target/release/tetherly dist/tetherly-linux-x86_64
           cp target/release/tetherly-cli dist/tetherly-cli-linux-x86_64
+          cp target/release/tetherly-relay dist/tetherly-relay-linux-x86_64
           ls -l dist
       - uses: actions/upload-artifact@v7
         with:
@@ -245,7 +246,7 @@ jobs:
                   off += 20
               return dlls
 
-          for exe in ["target/release/tetherly.exe", "target/release/tetherly-cli.exe"]:
+          for exe in ["target/release/tetherly.exe", "target/release/tetherly-cli.exe", "target/release/tetherly-relay.exe"]:
               dlls = pe_imports(exe)
               bad = sorted(d.decode() for d in dlls if d in BANNED)
               print(f"{exe}: {len(dlls)} DLL imports (banned={bad})")
@@ -263,13 +264,16 @@ jobs:
           if [ "${RUNNER_OS}" = "Windows" ]; then ext=".exe"; fi
           file "target/release/tetherly${ext}"
           file "target/release/tetherly-cli${ext}"
+          file "target/release/tetherly-relay${ext}"
           if [ "${RUNNER_OS}" = "macOS" ]; then
             file "target/release/tetherly" | grep -qE 'arm64|aarch64'
             file "target/release/tetherly-cli" | grep -qE 'arm64|aarch64'
+            file "target/release/tetherly-relay" | grep -qE 'arm64|aarch64'
             file "target/release/tetherly-viewer" | grep -qE 'arm64|aarch64'
           else
             file "target/release/tetherly${ext}" | grep -qE 'x86-64'
             file "target/release/tetherly-cli${ext}" | grep -qE 'x86-64'
+            file "target/release/tetherly-relay${ext}" | grep -qE 'x86-64'
           fi
       - name: stage artifacts
         shell: bash
@@ -280,6 +284,7 @@ jobs:
           mkdir -p dist
           cp "target/release/tetherly${ext}" "dist/tetherly-${{ matrix.name }}${ext}"
           cp "target/release/tetherly-cli${ext}" "dist/tetherly-cli-${{ matrix.name }}${ext}"
+          cp "target/release/tetherly-relay${ext}" "dist/tetherly-relay-${{ matrix.name }}${ext}"
           # The AppKit viewer subprocess only exists on macOS (elsewhere the
           # bin is an honest stub); ship it where it can present.
           if [ "${RUNNER_OS}" = "macOS" ]; then

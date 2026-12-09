@@ -15,13 +15,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
 pub const DEFAULT_RELAY_PORT: u16 = 45721;
 pub const RELAY_MAX_LINE_BYTES: usize = 512;
 pub const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_HOST_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Compute the recommended host control-channel read timeout (`3 * ping_interval`,
+/// floored at 30 seconds) so silent NAT/firewall blackholes are detected cleanly.
+pub fn host_read_timeout_for_ping(ping_interval: Duration) -> Duration {
+    ping_interval.saturating_mul(3).max(Duration::from_secs(30))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayChannel {
@@ -56,8 +64,11 @@ impl RelayChannel {
 pub struct RelayServerConfig {
     pub token: Option<String>,
     pub max_pending_per_host: usize,
+    pub max_connections: usize,
+    pub max_hosts: usize,
     pub rendezvous_ttl: Duration,
     pub ping_interval: Duration,
+    pub idle_tunnel_timeout: Duration,
 }
 
 impl Default for RelayServerConfig {
@@ -65,24 +76,59 @@ impl Default for RelayServerConfig {
         Self {
             token: None,
             max_pending_per_host: 32,
+            max_connections: 4096,
+            max_hosts: 1024,
             rendezvous_ttl: Duration::from_secs(15),
             ping_interval: Duration::from_secs(20),
+            idle_tunnel_timeout: Duration::from_secs(300),
         }
     }
+}
+
+/// Atomic runtime metrics exposed by the blind relay server.
+#[derive(Debug, Default)]
+pub struct RelayServerStats {
+    pub active_hosts: AtomicU64,
+    pub active_tunnels: AtomicU64,
+    pub total_tunnels: AtomicU64,
+    pub bytes_relayed: AtomicU64,
+    pub auth_rejections: AtomicU64,
 }
 
 /// Host control channel connected to a relay server.
 pub struct RelayHostControl {
     stream: TcpStream,
+    read_timeout: Duration,
 }
 
 impl RelayHostControl {
+    /// Override the control-channel read timeout (builder style).
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.set_read_timeout(timeout);
+        self
+    }
+
+    /// Update the control-channel read timeout used by [`Self::next_incoming`].
+    pub fn set_read_timeout(&mut self, timeout: Duration) {
+        self.read_timeout = timeout.max(Duration::from_millis(1));
+    }
+
+    /// Current control-channel read timeout.
+    pub fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
     /// Wait for the next incoming rendezvous from the relay, transparently
     /// answering server `TRLY1 PING` heartbeats with `TRLY1 PONG`.
+    ///
+    /// Times out with [`NetError::Timeout`] if no line arrives within
+    /// `self.read_timeout` (default `60s`, i.e. `3 * ping_interval` >= 30s)
+    /// so silent NAT/firewall blackholes trigger reconnect instead of hanging.
     pub async fn next_incoming(&mut self) -> Result<(String, RelayChannel), NetError> {
         loop {
-            let line = read_line_bounded(&mut self.stream)
+            let line = tokio::time::timeout(self.read_timeout, read_line_bounded(&mut self.stream))
                 .await
+                .map_err(|_| NetError::Timeout)?
                 .map_err(line_err_to_net)?;
             let parts: Vec<&str> = line.split(' ').collect();
             match parts.as_slice() {
@@ -141,7 +187,7 @@ fn relay_err_to_net(reason: &str) -> NetError {
     let kind = match reason {
         "bad_token" => std::io::ErrorKind::PermissionDenied,
         "host_offline" | "unknown_rendezvous" => std::io::ErrorKind::ConnectionRefused,
-        "pending_limit" => std::io::ErrorKind::WouldBlock,
+        "pending_limit" | "server_busy" | "host_limit" => std::io::ErrorKind::WouldBlock,
         "timeout" => return NetError::Timeout,
         _ => std::io::ErrorKind::InvalidData,
     };
@@ -284,23 +330,51 @@ fn normalize_relay_addr(addr: &str) -> Result<String, NetError> {
     Ok(format!("{trimmed}:{DEFAULT_RELAY_PORT}"))
 }
 
-async fn connect_relay(relay_addr: &str) -> Result<(TcpStream, SocketAddr), NetError> {
+async fn connect_relay(
+    relay_addr: &str,
+    timeout: Duration,
+) -> Result<(TcpStream, SocketAddr), NetError> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let normalized = normalize_relay_addr(relay_addr)?;
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&normalized).await?.collect();
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(timeout, tokio::net::lookup_host(&normalized))
+            .await
+            .map_err(|_| NetError::Timeout)??
+            .collect();
     if addrs.is_empty() {
         return Err(NetError::Io(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
             "relay address resolved to no sockets",
         )));
     }
+    let total = addrs.len();
     let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => {
+    for (idx, addr) in addrs.into_iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(NetError::Timeout);
+        }
+        // Bound per-address connect so an unreachable AAAA record never
+        // consumes the entire handshake budget before IPv4 is tried.
+        let step_timeout = if idx + 1 < total {
+            Duration::from_secs(3)
+                .min((remaining / 2).max(Duration::from_millis(250)))
+                .min(remaining)
+        } else {
+            Duration::from_secs(3).min(remaining)
+        };
+        match tokio::time::timeout(step_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
                 return Ok((stream, addr));
             }
-            Err(e) => last_err = Some(e),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                last_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "relay address connect timed out",
+                ));
+            }
         }
     }
     Err(NetError::Io(last_err.unwrap_or_else(|| {
@@ -323,7 +397,7 @@ pub async fn relay_dial(
     let target = target_device_id.to_string();
 
     tokio::time::timeout(timeout, async move {
-        let (mut stream, peer_addr) = connect_relay(relay_addr).await?;
+        let (mut stream, peer_addr) = connect_relay(relay_addr, timeout).await?;
         let req = format!("TRLY1 DIAL {target} {} {tok}\n", channel.as_str());
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
@@ -356,7 +430,7 @@ pub async fn relay_register(
     let dev = device_id.to_string();
 
     tokio::time::timeout(timeout, async move {
-        let (mut stream, _) = connect_relay(relay_addr).await?;
+        let (mut stream, _) = connect_relay(relay_addr, timeout).await?;
         let req = format!("TRLY1 REGISTER {dev} {tok}\n");
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
@@ -364,7 +438,10 @@ pub async fn relay_register(
             .await
             .map_err(line_err_to_net)?;
         if resp == "TRLY1 REGISTERED" {
-            return Ok(RelayHostControl { stream });
+            return Ok(RelayHostControl {
+                stream,
+                read_timeout: DEFAULT_HOST_READ_TIMEOUT,
+            });
         }
         if let Some(reason) = resp.strip_prefix("TRLY1 ERR ") {
             return Err(relay_err_to_net(reason.trim()));
@@ -389,7 +466,7 @@ pub async fn relay_accept(
     let rdv = rendezvous_id.to_string();
 
     tokio::time::timeout(timeout, async move {
-        let (mut stream, _) = connect_relay(relay_addr).await?;
+        let (mut stream, _) = connect_relay(relay_addr, timeout).await?;
         let req = format!("TRLY1 ACCEPT {rdv} {tok}\n");
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
@@ -415,11 +492,13 @@ struct HostEntry {
 
 struct PendingRendezvous {
     host_device_id: String,
-    tx: oneshot::Sender<TcpStream>,
+    tx: oneshot::Sender<(TcpStream, OwnedSemaphorePermit)>,
 }
 
 struct RelayState {
     cfg: RelayServerConfig,
+    stats: Arc<RelayServerStats>,
+    conn_semaphore: Arc<Semaphore>,
     next_conn_id: AtomicU64,
     hosts: Mutex<HashMap<String, HostEntry>>,
     pending: Mutex<HashMap<String, PendingRendezvous>>,
@@ -444,33 +523,63 @@ impl Drop for PendingGuard {
 pub async fn run_relay_server(
     listener: TcpListener,
     cfg: RelayServerConfig,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<(), NetError> {
+    run_relay_server_with_stats(
+        listener,
+        cfg,
+        shutdown,
+        Arc::new(RelayServerStats::default()),
+    )
+    .await
+}
+
+/// Run the self-hosted `TRLY1` blind relay server with shared [`RelayServerStats`]
+/// metrics until `shutdown` signals `true`, cancelling and draining active tunnel
+/// tasks cleanly on exit.
+pub async fn run_relay_server_with_stats(
+    listener: TcpListener,
+    cfg: RelayServerConfig,
+    mut shutdown: watch::Receiver<bool>,
+    stats: Arc<RelayServerStats>,
+) -> Result<(), NetError> {
+    let max_conns = cfg.max_connections.max(1);
     let state = Arc::new(RelayState {
         cfg,
+        stats,
+        conn_semaphore: Arc::new(Semaphore::new(max_conns)),
         next_conn_id: AtomicU64::new(1),
         hosts: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
     });
+    let mut tasks = tokio::task::JoinSet::new();
 
     loop {
         if *shutdown.borrow() {
             break;
         }
+        while tasks.try_join_next().is_some() {}
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
                 }
             }
+            _ = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, peer_addr)) => {
+                    Ok((mut stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
+                        let Ok(permit) = state.conn_semaphore.clone().try_acquire_owned() else {
+                            tasks.spawn(async move {
+                                send_err(&mut stream, "server_busy").await;
+                            });
+                            continue;
+                        };
                         let state = state.clone();
                         let stop = shutdown.clone();
-                        tokio::spawn(async move {
-                            handle_client(stream, peer_addr, state, stop).await;
+                        tasks.spawn(async move {
+                            handle_client(stream, peer_addr, state, stop, permit).await;
                         });
                     }
                     Err(e) => {
@@ -481,7 +590,25 @@ pub async fn run_relay_server(
             }
         }
     }
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
     Ok(())
+}
+
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 async fn send_err(stream: &mut TcpStream, reason: &str) {
@@ -494,21 +621,26 @@ async fn handle_client(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     state: Arc<RelayState>,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
+    permit: OwnedSemaphorePermit,
 ) {
-    let line =
-        match tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, read_line_bounded(&mut stream)).await {
-            Ok(Ok(l)) => l,
-            Ok(Err(LineReadError::TooLong)) => {
-                send_err(&mut stream, "line_too_long").await;
-                return;
+    let line = tokio::select! {
+        _ = wait_shutdown(&mut shutdown) => return,
+        res = tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, read_line_bounded(&mut stream)) => {
+            match res {
+                Ok(Ok(l)) => l,
+                Ok(Err(LineReadError::TooLong)) => {
+                    send_err(&mut stream, "line_too_long").await;
+                    return;
+                }
+                Ok(Err(LineReadError::InvalidLine)) => {
+                    send_err(&mut stream, "malformed").await;
+                    return;
+                }
+                Ok(Err(LineReadError::Eof | LineReadError::Io(_))) | Err(_) => return,
             }
-            Ok(Err(LineReadError::InvalidLine)) => {
-                send_err(&mut stream, "malformed").await;
-                return;
-            }
-            Ok(Err(LineReadError::Eof | LineReadError::Io(_))) | Err(_) => return,
-        };
+        }
+    };
 
     let parts: Vec<&str> = line.split(' ').collect();
     match parts.as_slice() {
@@ -518,9 +650,11 @@ async fn handle_client(
                 return;
             }
             if !verify_token(state.cfg.token.as_deref(), token_or_dash) {
+                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
                 send_err(&mut stream, "bad_token").await;
                 return;
             }
+            let _permit = permit;
             handle_host_register(stream, (*device_id).to_string(), state, shutdown).await;
         }
         ["TRLY1", "DIAL", target_device_id, channel_str, token_or_dash] => {
@@ -533,9 +667,11 @@ async fn handle_client(
                 return;
             }
             if !verify_token(state.cfg.token.as_deref(), token_or_dash) {
+                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
                 send_err(&mut stream, "bad_token").await;
                 return;
             }
+            let _permit = permit;
             handle_dial(
                 stream,
                 peer_addr,
@@ -552,6 +688,7 @@ async fn handle_client(
                 return;
             }
             if !verify_token(state.cfg.token.as_deref(), token_or_dash) {
+                state.stats.auth_rejections.fetch_add(1, Ordering::Relaxed);
                 send_err(&mut stream, "bad_token").await;
                 return;
             }
@@ -564,7 +701,7 @@ async fn handle_client(
                 send_err(&mut stream, "unknown_rendezvous").await;
                 return;
             };
-            if pending.tx.send(stream).is_err() {
+            if pending.tx.send((stream, permit)).is_err() {
                 debug!(rendezvous_id = *rendezvous_id, "dialer gone before accept");
             }
         }
@@ -582,9 +719,22 @@ async fn handle_host_register(
 ) {
     let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<String>(64);
-    {
+    let host_limit_hit = {
         let mut hosts = state.hosts.lock().expect("relay hosts");
-        hosts.insert(device_id.clone(), HostEntry { conn_id, tx });
+        if !hosts.contains_key(&device_id) && hosts.len() >= state.cfg.max_hosts {
+            true
+        } else {
+            hosts.insert(device_id.clone(), HostEntry { conn_id, tx });
+            state
+                .stats
+                .active_hosts
+                .store(hosts.len() as u64, Ordering::Relaxed);
+            false
+        }
+    };
+    if host_limit_hit {
+        send_err(&mut stream, "host_limit").await;
+        return;
     }
 
     if write_line_timeout(&mut stream, b"TRLY1 REGISTERED\n", RELAY_HANDSHAKE_TIMEOUT)
@@ -662,6 +812,10 @@ fn remove_host_if_current(state: &RelayState, device_id: &str, conn_id: u64) {
     let mut hosts = state.hosts.lock().expect("relay hosts");
     if hosts.get(device_id).is_some_and(|h| h.conn_id == conn_id) {
         hosts.remove(device_id);
+        state
+            .stats
+            .active_hosts
+            .store(hosts.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -687,7 +841,7 @@ async fn handle_dial(
         return;
     };
 
-    let (tx, rx) = oneshot::channel::<TcpStream>();
+    let (tx, rx) = oneshot::channel::<(TcpStream, OwnedSemaphorePermit)>();
     let limit_hit = {
         let mut pending = state.pending.lock().expect("relay pending");
         let host_pending = pending
@@ -723,15 +877,15 @@ async fn handle_dial(
         return;
     }
 
-    let host_stream = tokio::select! {
-        _ = shutdown.changed() => {
+    let (mut host_stream, _host_permit) = tokio::select! {
+        _ = wait_shutdown(&mut shutdown) => {
             drop(guard);
             return;
         }
         res = tokio::time::timeout(state.cfg.rendezvous_ttl, rx) => {
             drop(guard);
             match res {
-                Ok(Ok(stream)) => stream,
+                Ok(Ok(accepted)) => accepted,
                 Ok(Err(_)) => {
                     send_err(&mut client_stream, "host_offline").await;
                     return;
@@ -744,7 +898,6 @@ async fn handle_dial(
         }
     };
 
-    let mut host_stream = host_stream;
     let (res_c, res_h) = tokio::join!(
         write_line_timeout(&mut client_stream, b"TRLY1 OK\n", RELAY_HANDSHAKE_TIMEOUT),
         write_line_timeout(&mut host_stream, b"TRLY1 OK\n", RELAY_HANDSHAKE_TIMEOUT),
@@ -754,7 +907,97 @@ async fn handle_dial(
         return;
     }
 
-    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut host_stream).await;
+    bridge_streams(client_stream, host_stream, peer_addr, &state, shutdown).await;
+}
+
+struct TunnelGuard {
+    stats: Arc<RelayServerStats>,
+}
+
+impl Drop for TunnelGuard {
+    fn drop(&mut self) {
+        self.stats.active_tunnels.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn copy_half(
+    mut reader: OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+    stats: &RelayServerStats,
+    last_activity_ms: &AtomicU64,
+    start: tokio::time::Instant,
+) {
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => {
+                let _ = writer.shutdown().await;
+                break;
+            }
+            Ok(n) => {
+                if writer.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+                stats.bytes_relayed.fetch_add(n as u64, Ordering::Relaxed);
+                let elapsed = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                last_activity_ms.store(elapsed, Ordering::Relaxed);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+async fn wait_idle_timeout(
+    idle_timeout: Duration,
+    last_activity_ms: &AtomicU64,
+    start: tokio::time::Instant,
+) {
+    if idle_timeout.is_zero() {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let timeout_ms = idle_timeout.as_millis().min(u64::MAX as u128) as u64;
+    loop {
+        let now_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last_ms = last_activity_ms.load(Ordering::Relaxed);
+        let idle_for = now_ms.saturating_sub(last_ms);
+        if idle_for >= timeout_ms {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis((timeout_ms - idle_for).max(1))).await;
+    }
+}
+
+async fn bridge_streams(
+    client_stream: TcpStream,
+    host_stream: TcpStream,
+    peer_addr: SocketAddr,
+    state: &RelayState,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    state.stats.total_tunnels.fetch_add(1, Ordering::Relaxed);
+    state.stats.active_tunnels.fetch_add(1, Ordering::Relaxed);
+    let _tunnel_guard = TunnelGuard {
+        stats: state.stats.clone(),
+    };
+
+    let start = tokio::time::Instant::now();
+    let last_activity_ms = AtomicU64::new(0);
+    let (cr, cw) = client_stream.into_split();
+    let (hr, hw) = host_stream.into_split();
+
+    let c2h = copy_half(cr, hw, &state.stats, &last_activity_ms, start);
+    let h2c = copy_half(hr, cw, &state.stats, &last_activity_ms, start);
+
+    tokio::select! {
+        _ = async { tokio::join!(c2h, h2c); } => {}
+        _ = wait_shutdown(&mut shutdown) => {
+            debug!(%peer_addr, "relay tunnel cancelled on shutdown");
+        }
+        _ = wait_idle_timeout(state.cfg.idle_tunnel_timeout, &last_activity_ms, start) => {
+            debug!(%peer_addr, "relay tunnel closed on idle timeout");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -910,6 +1153,7 @@ mod tests {
             max_pending_per_host: 1,
             rendezvous_ttl: Duration::from_secs(5),
             ping_interval: Duration::from_secs(60),
+            ..Default::default()
         };
         let (addr, shutdown, handle) = spawn_test_relay(cfg).await;
         let addr_str = addr.to_string();
@@ -975,6 +1219,7 @@ mod tests {
             max_pending_per_host: 4,
             rendezvous_ttl: Duration::from_secs(5),
             ping_interval: Duration::from_millis(80),
+            ..Default::default()
         };
         let (addr, shutdown, handle) = spawn_test_relay(cfg).await;
         let addr_str = addr.to_string();
@@ -1009,5 +1254,218 @@ mod tests {
 
         let _ = shutdown.send(true);
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn host_blackhole_read_timeout() {
+        assert_eq!(
+            host_read_timeout_for_ping(Duration::from_secs(5)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            host_read_timeout_for_ping(Duration::from_secs(20)),
+            Duration::from_secs(60)
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let line = read_line_bounded(&mut sock).await.unwrap();
+            assert!(line.starts_with("TRLY1 REGISTER "));
+            sock.write_all(b"TRLY1 REGISTERED\n").await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut host = relay_register(
+            &addr.to_string(),
+            "tdev_blackhole",
+            None,
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap()
+        .with_read_timeout(Duration::from_millis(80));
+        assert_eq!(host.read_timeout(), Duration::from_millis(80));
+
+        let started = std::time::Instant::now();
+        let err = host
+            .next_incoming()
+            .await
+            .expect_err("blackhole must time out");
+        assert!(matches!(err, NetError::Timeout), "got {err:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn enforces_max_hosts_and_max_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let stats = Arc::new(RelayServerStats::default());
+        let cfg = RelayServerConfig {
+            max_hosts: 1,
+            max_connections: 2,
+            ..Default::default()
+        };
+        let stats_srv = stats.clone();
+        let handle = tokio::spawn(async move {
+            let _ = run_relay_server_with_stats(listener, cfg, rx, stats_srv).await;
+        });
+        let addr_str = addr.to_string();
+
+        let _host1 = relay_register(&addr_str, "tdev_h1", None, RELAY_HANDSHAKE_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(stats.active_hosts.load(Ordering::Relaxed), 1);
+
+        let err = relay_register(&addr_str, "tdev_h2", None, RELAY_HANDSHAKE_TIMEOUT)
+            .await
+            .err()
+            .expect("max_hosts should reject second host");
+        assert!(err.to_string().contains("host_limit"), "err: {err}");
+        assert_eq!(stats.active_hosts.load(Ordering::Relaxed), 1);
+
+        let idle_conn = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let mut third_conn = TcpStream::connect(addr).await.unwrap();
+        let resp = read_line_bounded(&mut third_conn).await.unwrap();
+        assert_eq!(resp, "TRLY1 ERR server_busy");
+
+        drop(idle_conn);
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn stats_track_hosts_tunnels_bytes_and_auth_rejections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let stats = Arc::new(RelayServerStats::default());
+        let cfg = RelayServerConfig {
+            token: Some("secret-tok".into()),
+            ..Default::default()
+        };
+        let stats_srv = stats.clone();
+        let handle = tokio::spawn(async move {
+            let _ = run_relay_server_with_stats(listener, cfg, rx, stats_srv).await;
+        });
+        let addr_str = addr.to_string();
+
+        let _ = relay_register(
+            &addr_str,
+            "tdev_bad",
+            Some("wrong"),
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(stats.auth_rejections.load(Ordering::Relaxed), 1);
+
+        let mut host = relay_register(
+            &addr_str,
+            "tdev_stats",
+            Some("secret-tok"),
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.active_hosts.load(Ordering::Relaxed), 1);
+
+        let dial_addr = addr_str.clone();
+        let dial = tokio::spawn(async move {
+            relay_dial(
+                &dial_addr,
+                "tdev_stats",
+                RelayChannel::Control,
+                Some("secret-tok"),
+                RELAY_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        });
+        let (rdv, _) = host.next_incoming().await.unwrap();
+        let mut h_stream =
+            relay_accept(&addr_str, &rdv, Some("secret-tok"), RELAY_HANDSHAKE_TIMEOUT)
+                .await
+                .unwrap();
+        let (mut c_stream, _) = dial.await.unwrap().unwrap();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(stats.active_tunnels.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.total_tunnels.load(Ordering::Relaxed), 1);
+
+        c_stream.write_all(b"0123456789").await.unwrap();
+        let mut buf = [0u8; 10];
+        h_stream.read_exact(&mut buf).await.unwrap();
+        h_stream.write_all(b"abcdefg").await.unwrap();
+        let mut buf2 = [0u8; 7];
+        c_stream.read_exact(&mut buf2).await.unwrap();
+        assert_eq!(stats.bytes_relayed.load(Ordering::Relaxed), 17);
+
+        drop(c_stream);
+        drop(h_stream);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stats.active_tunnels.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.total_tunnels.load(Ordering::Relaxed), 1);
+
+        drop(host);
+        let _ = tx.send(true);
+        let _ = handle.await;
+        assert_eq!(stats.active_hosts.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_active_bridged_tunnels() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let stats = Arc::new(RelayServerStats::default());
+        let stats_srv = stats.clone();
+        let handle = tokio::spawn(async move {
+            let _ =
+                run_relay_server_with_stats(listener, RelayServerConfig::default(), rx, stats_srv)
+                    .await;
+        });
+        let addr_str = addr.to_string();
+
+        let mut host = relay_register(&addr_str, "tdev_drain", None, RELAY_HANDSHAKE_TIMEOUT)
+            .await
+            .unwrap();
+        let dial_addr = addr_str.clone();
+        let dial = tokio::spawn(async move {
+            relay_dial(
+                &dial_addr,
+                "tdev_drain",
+                RelayChannel::Screen,
+                None,
+                RELAY_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        });
+        let (rdv, _) = host.next_incoming().await.unwrap();
+        let mut h_stream = relay_accept(&addr_str, &rdv, None, RELAY_HANDSHAKE_TIMEOUT)
+            .await
+            .unwrap();
+        let (mut c_stream, _) = dial.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(stats.active_tunnels.load(Ordering::Relaxed), 1);
+
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("relay shutdown must drain within 2s")
+            .unwrap();
+        assert_eq!(stats.active_tunnels.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.active_hosts.load(Ordering::Relaxed), 0);
+
+        let mut tmp = [0u8; 1];
+        assert!(matches!(c_stream.read(&mut tmp).await, Ok(0) | Err(_)));
+        assert!(matches!(h_stream.read(&mut tmp).await, Ok(0) | Err(_)));
     }
 }

@@ -2495,7 +2495,7 @@ impl Node {
             cancels.insert(transfer_id.to_string(), cancel_tx);
             (outbound, cancel_rx)
         };
-        let (addr, file_port, token) = {
+        let (addr, file_port, token, path_kind) = {
             let live = self.shared.live.lock().expect("live");
             let Some(peer) = live.get(&outbound.peer) else {
                 warn!(transfer = %transfer_id, "accepted file but peer gone");
@@ -2507,8 +2507,31 @@ impl Node {
                 return;
             };
             let token = tetherly_crypto::file_token(&peer.handshake_hash, transfer_id.as_bytes());
-            (peer.addr, peer.file_port.unwrap_or(self.file_port()), token)
+            (
+                peer.addr,
+                peer.file_port.unwrap_or(self.file_port()),
+                token,
+                peer.path,
+            )
         };
+        if path_kind == tetherly_core::PathKind::Relay {
+            warn!(
+                transfer = %transfer_id,
+                peer = %outbound.peer,
+                "direct TCP file transfer is not supported over blind relay path"
+            );
+            self.shared
+                .transfer_cancels
+                .lock()
+                .expect("cancels")
+                .remove(transfer_id);
+            self.set_transfer_phase(
+                transfer_id,
+                TransferPhase::Failed,
+                Some("direct TCP file transfer is not supported over blind relay path".into()),
+            );
+            return;
+        }
         let start = decision.resume_from.unwrap_or(0);
         let mut cancel_rx = cancel_rx;
         let node = self.clone_handle();

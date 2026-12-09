@@ -638,6 +638,9 @@ struct Shared {
     pub(crate) screen_frame_gen: AtomicU64,
     /// Queued H.264 Annex-B access units received from the remote peer (for WebCodecs pass-through).
     pub(crate) screen_last_h264: Mutex<std::collections::VecDeque<(u64, H264AccessUnit)>>,
+    /// Latest H.264 IDR access unit cached for cold WebCodecs viewers attaching
+    /// after >60 P-frames have evicted the opening IDR from `screen_last_h264`.
+    pub(crate) screen_last_h264_idr: Mutex<Option<H264AccessUnit>>,
     /// Set when the H.264 FIFO ring overflows or clears so the next packet flags discontinuity.
     pub(crate) screen_h264_discontinuity: AtomicBool,
     /// Monotonic generation counter for `screen_last_h264`.

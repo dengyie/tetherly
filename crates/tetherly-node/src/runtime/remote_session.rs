@@ -76,6 +76,11 @@ impl Node {
             .lock()
             .expect("last_h264")
             .clear();
+        *self
+            .shared
+            .screen_last_h264_idr
+            .lock()
+            .expect("last_h264_idr") = None;
         self.shared
             .screen_h264_discontinuity
             .store(false, std::sync::atomic::Ordering::Release);
@@ -814,6 +819,11 @@ impl Node {
                 timestamp_ms: now_ms,
             });
         };
+        let is_airplay =
+            state.state.peer_id == "airplay" || state.state.session_id.starts_with("rs_airplay");
+        if is_airplay {
+            self.shared.airplay.stop();
+        }
         let peer_id = DeviceId::parse(&state.peer_id).ok();
         *self.shared.remote_session.lock().expect("remote_session") = None;
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
@@ -1659,6 +1669,71 @@ impl Node {
         }
     }
 
+    fn handle_airplay_au(
+        &self,
+        session_id: &str,
+        advertised_name: &str,
+        announced: &std::sync::atomic::AtomicBool,
+        au: crate::airplay::DepacketizedAu,
+    ) {
+        let now_ms = self.shared.clock.unix_ms();
+        let w = u32::from(au.width);
+        let h = u32::from(au.height);
+        let allow_push = {
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
+            match guard.as_mut() {
+                Some(cur) if cur.state.peer_id != "airplay" => false,
+                Some(cur) => {
+                    if w > 0 && h > 0 {
+                        cur.state.screen_width = w;
+                        cur.state.screen_height = h;
+                    }
+                    cur.state.last_activity_ms = now_ms;
+                    true
+                }
+                None => {
+                    let mut sm = RemoteSessionStateMachine::new();
+                    let _ = sm.request_received();
+                    let _ = sm.accepted();
+                    *guard = Some(RemoteSessionState {
+                        state: crate::runtime::input::ActiveRemoteSessionState {
+                            session_id: session_id.to_string(),
+                            peer_id: "airplay".to_string(),
+                            role: CoreRole::SessionController,
+                            direction: RemoteSessionDirection::PushMirror,
+                            allow_control: false,
+                            screen_width: w,
+                            screen_height: h,
+                            started_at_ms: now_ms,
+                            last_activity_ms: now_ms,
+                        },
+                        machine: sm,
+                        embedded: true,
+                    });
+                    true
+                }
+            }
+        };
+        if !allow_push {
+            return;
+        }
+
+        self.push_external_h264_frame(au.seq, au.width, au.height, au.is_idr, au.ts_us, au.annex_b);
+
+        if w > 0 && h > 0 && !announced.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.emit(UiEvent::RemoteMirrorRequested {
+                session_id: session_id.to_string(),
+                peer_id: "airplay".to_string(),
+                peer_name: advertised_name.to_string(),
+                peer_platform: "ios".to_string(),
+                allow_control: false,
+                screen_width: w,
+                screen_height: h,
+                timestamp_ms: now_ms,
+            });
+        }
+    }
+
     /// Start external AirPlay 2 sidecar (`uxplay-mini` / `uxplay`) streaming into
     /// Tetherly's H.264 viewer slot and opening a read-only floating phone mirror window.
     pub async fn airplay_start_v1(
@@ -1666,18 +1741,48 @@ impl Node {
         service_name: Option<String>,
         binary_path: Option<String>,
     ) -> Result<tetherly_api::AirPlayStatus, CoreError> {
+        let cleaned_bin = binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref raw) = cleaned_bin {
+            if !crate::airplay::is_valid_airplay_binary_path(std::path::Path::new(raw)) {
+                return Err(CoreError::InvalidConfig(
+                    "invalid AirPlay binary override: basename must be uxplay or uxplay-mini"
+                        .to_string(),
+                ));
+            }
+        }
         {
-            let cleaned = binary_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
             *self
                 .shared
                 .airplay_binary_override
                 .lock()
-                .expect("airplay_bin") = cleaned;
+                .expect("airplay_bin") = cleaned_bin.clone();
         }
+
+        static AIRPLAY_SESSION_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let airplay_session_id = format!(
+            "rs_airplay_{}",
+            AIRPLAY_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        );
+
+        let non_airplay_active = {
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
+            if guard.as_ref().is_some_and(|s| s.state.peer_id == "airplay") {
+                *guard = None;
+            }
+            guard.as_ref().is_some_and(|s| s.state.peer_id != "airplay")
+        };
+        if !non_airplay_active {
+            self.shared
+                .screen_embedded_viewer
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.clear_viewer_frame_buffers();
+        }
+
         let node = self.clone_handle();
         let advertised_name = service_name
             .as_deref()
@@ -1686,68 +1791,33 @@ impl Node {
             .unwrap_or("Tetherly AirPlay")
             .to_string();
         let announced = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let st = self
+        let sid_cb = airplay_session_id.clone();
+        let start_res = self
             .shared
             .airplay
             .start_with_callback(
                 self.data_dir(),
                 service_name,
-                binary_path,
+                cleaned_bin,
                 Arc::new(move |au| {
-                    node.push_external_h264_frame(
-                        au.seq, au.width, au.height, au.is_idr, au.ts_us, au.annex_b,
-                    );
-                    let w = (au.width as u32).max(1);
-                    let h = (au.height as u32).max(1);
-                    let now_ms = node.shared.clock.unix_ms();
-                    let mut guard = node.shared.remote_session.lock().expect("remote_session");
-                    let should_activate = match guard.as_ref() {
-                        None => true,
-                        Some(cur) if cur.state.peer_id == "airplay" => false,
-                        Some(_) => false,
-                    };
-                    if should_activate {
-                        let mut sm = RemoteSessionStateMachine::new();
-                        let _ = sm.request_received();
-                        let _ = sm.accepted();
-                        *guard = Some(RemoteSessionState {
-                            state: crate::runtime::input::ActiveRemoteSessionState {
-                                session_id: "rs_airplay".to_string(),
-                                peer_id: "airplay".to_string(),
-                                role: CoreRole::SessionController,
-                                direction: RemoteSessionDirection::PushMirror,
-                                allow_control: false,
-                                screen_width: w,
-                                screen_height: h,
-                                started_at_ms: now_ms,
-                                last_activity_ms: now_ms,
-                            },
-                            machine: sm,
-                            embedded: true,
-                        });
-                    } else if let Some(cur) = guard.as_mut() {
-                        if cur.state.peer_id == "airplay" {
-                            cur.state.screen_width = w;
-                            cur.state.screen_height = h;
-                            cur.state.last_activity_ms = now_ms;
-                        }
+                    if !node.shared.airplay.is_running() {
+                        return;
                     }
-                    drop(guard);
-                    if !announced.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        node.emit(UiEvent::RemoteMirrorRequested {
-                            session_id: "rs_airplay".to_string(),
-                            peer_id: "airplay".to_string(),
-                            peer_name: advertised_name.clone(),
-                            peer_platform: "ios".to_string(),
-                            allow_control: false,
-                            screen_width: w,
-                            screen_height: h,
-                            timestamp_ms: now_ms,
-                        });
-                    }
+                    node.handle_airplay_au(&sid_cb, &advertised_name, &announced, au);
                 }),
             )
-            .await?;
+            .await;
+        let st = match start_res {
+            Ok(st) => st,
+            Err(e) => {
+                if !non_airplay_active {
+                    self.shared
+                        .screen_embedded_viewer
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+        };
         Ok(tetherly_api::AirPlayStatus {
             available: st.available,
             binary_path: st.binary_path,
@@ -2407,5 +2477,108 @@ mod tests {
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(d_host);
         let _ = std::fs::remove_dir_all(d_ctrl);
+    }
+
+    #[tokio::test]
+    async fn airplay_au_guards_non_airplay_session_and_waits_for_nonzero_dims() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("airplay-guard");
+        let mut events = node.subscribe();
+        let announced = std::sync::atomic::AtomicBool::new(false);
+
+        // 1. Non-AirPlay session active -> AU must be skipped completely.
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_android_1".into(),
+                peer_id: "tdev_android".into(),
+                role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::PushMirror,
+                allow_control: true,
+                screen_width: 1080,
+                screen_height: 2400,
+                started_at_ms: 100,
+                last_activity_ms: 100,
+            },
+            machine: sm,
+            embedded: true,
+        });
+        node.handle_airplay_au(
+            "rs_airplay_1",
+            "iPhone",
+            &announced,
+            crate::airplay::DepacketizedAu {
+                seq: 1,
+                width: 1170,
+                height: 2532,
+                is_idr: true,
+                ts_us: 0,
+                annex_b: vec![0, 0, 0, 1, 0x65, 0x88],
+            },
+        );
+        assert!(!announced.load(std::sync::atomic::Ordering::Acquire));
+        assert!(node.shared.screen_last_h264.lock().unwrap().is_empty());
+
+        // 2. Idle -> 0x0 AU pushes frame but does NOT emit RemoteMirrorRequested yet.
+        *node.shared.remote_session.lock().unwrap() = None;
+        node.handle_airplay_au(
+            "rs_airplay_1",
+            "iPhone",
+            &announced,
+            crate::airplay::DepacketizedAu {
+                seq: 2,
+                width: 0,
+                height: 0,
+                is_idr: false,
+                ts_us: 1000,
+                annex_b: vec![0, 0, 0, 1, 0x41, 0x01],
+            },
+        );
+        assert!(!announced.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(node.shared.screen_last_h264.lock().unwrap().len(), 1);
+
+        // 3. Real dimensions arrive -> emits RemoteMirrorRequested with rs_airplay_1.
+        node.handle_airplay_au(
+            "rs_airplay_1",
+            "iPhone",
+            &announced,
+            crate::airplay::DepacketizedAu {
+                seq: 3,
+                width: 1170,
+                height: 2532,
+                is_idr: true,
+                ts_us: 2000,
+                annex_b: vec![0, 0, 0, 1, 0x65, 0x99],
+            },
+        );
+        assert!(announced.load(std::sync::atomic::Ordering::Acquire));
+        let ev = tokio::time::timeout(std::time::Duration::from_millis(200), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            UiEvent::RemoteMirrorRequested {
+                session_id,
+                peer_id,
+                screen_width,
+                screen_height,
+                ..
+            } => {
+                assert_eq!(session_id, "rs_airplay_1");
+                assert_eq!(peer_id, "airplay");
+                assert_eq!(screen_width, 1170);
+                assert_eq!(screen_height, 2532);
+            }
+            other => panic!("expected RemoteMirrorRequested, got {other:?}"),
+        }
+
+        // 4. Stopping airplay session via remote_session_stop clears session + IDR cache.
+        let rep = node.remote_session_stop("test done").await.unwrap();
+        assert_eq!(rep.session_id.as_deref(), Some("rs_airplay_1"));
+        assert!(node.shared.remote_session.lock().unwrap().is_none());
+        assert!(node.shared.screen_last_h264_idr.lock().unwrap().is_none());
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
