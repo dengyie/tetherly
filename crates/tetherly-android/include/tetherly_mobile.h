@@ -247,6 +247,23 @@ char *tetherly_mirror_take_directive_json(void);
  */
 char *tetherly_mirror_take_inputs_json(void);
 
+/**
+ * Block up to timeout_ms for the next PCM S16LE audio chunk with gen > after_gen.
+ * Returns empty TetherlyBytes (len == 0) on timeout/stop, else 13-byte LE header
+ * [gen:u64][sample_rate:u32][channels:u8] + PCM S16LE payload.
+ * Caller must release with tetherly_bytes_free().
+ */
+TetherlyBytes tetherly_rd_poll_audio(uint64_t after_gen, uint64_t timeout_ms);
+
+/** Push one PCM S16LE audio chunk from ReplayKit/AudioRecord to the connected desktop. */
+bool tetherly_mirror_push_audio(
+    uint64_t pts_us,
+    uint32_t sample_rate,
+    uint8_t channels,
+    const uint8_t *pcm_ptr,
+    size_t pcm_len
+);
+
 #ifdef __cplusplus
 }
 #endif

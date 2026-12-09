@@ -22,6 +22,16 @@ class NodeSession(ctx: Context) {
     @Volatile
     private var deviceId: String = ""
 
+    init {
+        try {
+            val resolved = NativeBridge.localDeviceId(dataDir.absolutePath)
+            if (resolved.isNotEmpty()) {
+                deviceId = resolved
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     @Volatile
     private var started: Boolean = false
 

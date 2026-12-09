@@ -1,5 +1,6 @@
 package app.tetherly
 
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -26,11 +27,21 @@ object NativeBridge {
         return isLoaded
     }
 
+    fun friendlyDeviceName(): String = cleanDeviceName(Build.MODEL)
+
+    fun cleanDeviceName(model: String?): String =
+        model?.trim()?.takeIf { it.isNotEmpty() } ?: "Android"
+
+    fun localDeviceId(dataDir: String): String {
+        if (!ensureLoaded()) return ""
+        return safeString { nativeLocalDeviceId(dataDir) }
+    }
+
     /** Start/replace the session. Returns "" on success, else an error string. */
     fun attach(dataDir: String, host: String, port: Int, pin: String): String {
         if (!ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
         return try {
-            nativeAttach(dataDir, host, port, pin)
+            nativeAttach(dataDir, host, port, pin, friendlyDeviceName())
         } catch (t: Throwable) {
             "native attach 失败:${t.message}"
         }
@@ -40,7 +51,7 @@ object NativeBridge {
     fun attachHost(dataDir: String, host: SavedHost, pin: String = ""): String {
         if (!ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
         return try {
-            nativeAttachHost(dataDir, savedHostToJson(host), pin)
+            nativeAttachHost(dataDir, savedHostToJson(host), pin, friendlyDeviceName())
         } catch (t: Throwable) {
             "native attachHost 失败:${t.message}"
         }
@@ -51,7 +62,7 @@ object NativeBridge {
         if (!ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
         val addrsCsv = addrs.map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
         return try {
-            nativeAttachMulti(dataDir, addrsCsv, port, pin)
+            nativeAttachMulti(dataDir, addrsCsv, port, pin, friendlyDeviceName())
         } catch (t: Throwable) {
             "native attachMulti 失败:${t.message}"
         }
@@ -352,6 +363,17 @@ object NativeBridge {
         return VideoCodecUtil.parseH264Packet(raw)
     }
 
+    fun rdPollAudio(afterGen: Long, timeoutMs: Int): AudioPacket? {
+        if (!isLoaded) return null
+        val raw = try {
+            nativeRdPollAudio(afterGen, timeoutMs)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        if (raw.isEmpty()) return null
+        return parseAudioPacket(raw)
+    }
+
     fun rdSwitchDisplay(displayId: Int) {
         if (!isLoaded) return
         try {
@@ -447,6 +469,15 @@ object NativeBridge {
         if (!isLoaded) return false
         return try {
             nativeMirrorPushH264(width, height, isIdr, annexB)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun mirrorPushAudio(ptsUs: Long, sampleRate: Int, channels: Int, pcm: ByteArray): Boolean {
+        if (!isLoaded || pcm.isEmpty()) return false
+        return try {
+            nativeMirrorPushAudio(ptsUs, sampleRate, channels, pcm)
         } catch (_: Throwable) {
             false
         }
@@ -573,6 +604,7 @@ object NativeBridge {
         host: String,
         port: Int,
         pin: String,
+        deviceName: String,
     ): String
 
     private external fun nativeAttachMulti(
@@ -580,13 +612,17 @@ object NativeBridge {
         addrsCsv: String,
         port: Int,
         pin: String,
+        deviceName: String,
     ): String
 
     private external fun nativeAttachHost(
         dataDir: String,
         hostJson: String,
         pin: String,
+        deviceName: String,
     ): String
+
+    private external fun nativeLocalDeviceId(dataDir: String): String
 
     private external fun nativeSendNotify(
         uid: String,
@@ -624,6 +660,7 @@ object NativeBridge {
     private external fun nativeRdScreenSize(): Long
     private external fun nativeRdDisplays(): String
     private external fun nativeRdPollH264(afterGen: Long, timeoutMs: Int): ByteArray
+    private external fun nativeRdPollAudio(afterGen: Long, timeoutMs: Int): ByteArray?
     private external fun nativeRdSwitchDisplay(displayId: Int)
     private external fun nativeRdSetPreset(preset: String)
     private external fun nativeRdRequestKeyframe()
@@ -652,6 +689,12 @@ object NativeBridge {
 
     private external fun nativeMirrorTakeDirective(): String
     private external fun nativeMirrorTakeInputs(): String
+    private external fun nativeMirrorPushAudio(
+        ptsUs: Long,
+        sampleRate: Int,
+        channels: Int,
+        pcm: ByteArray,
+    ): Boolean
 }
 
 data class PhoneNotify(

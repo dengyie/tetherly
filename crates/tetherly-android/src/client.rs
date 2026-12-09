@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use tetherly_core::frame::{
     decode_unix_ms, ping, pong, CapsUpdate, ClipSet, FileDecision, FileDone, FileOffer, InnerFrame,
-    NotifyReply, TYPE_CAPS_UPDATE, TYPE_CLIP_SET, TYPE_FILE_OFFER, TYPE_NOTIFY_REPLY, TYPE_PING,
-    TYPE_PONG, TYPE_REMOTE_SESSION_CLOSE, TYPE_REMOTE_SESSION_REQUEST, TYPE_REMOTE_SESSION_RESP,
+    NotifyReply, FILE_REVERSE_PULL_MAGIC, TYPE_CAPS_UPDATE, TYPE_CLIP_SET, TYPE_FILE_OFFER,
+    TYPE_NOTIFY_REPLY, TYPE_PING, TYPE_PONG, TYPE_REMOTE_SESSION_CLOSE,
+    TYPE_REMOTE_SESSION_REQUEST, TYPE_REMOTE_SESSION_RESP,
 };
 use tetherly_core::input_tunnel::InputTunnelValidator;
 use tetherly_core::liveness::Liveness;
@@ -23,7 +24,7 @@ use tetherly_core::session::LockoutTable;
 use tetherly_core::{
     hex_lower, DeviceId, IncrementalSha256, NotifyPush, RemoteSessionCloseFrame,
     RemoteSessionDirection, RemoteSessionRequestFrame, RemoteSessionRespFrame, TcpLimiter,
-    FILE_MAX, FILE_TOKEN_TTL_MS,
+    FILE_MAX, FILE_TOKEN_TTL_MS, SCREEN_AUDIO_CAP,
 };
 use tetherly_crypto::file_token;
 use tetherly_crypto::identity::Identity;
@@ -36,6 +37,7 @@ use tetherly_net::session::{
     INPUT_PORT, SCREEN_PORT,
 };
 use tetherly_net::NetError;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{info, warn};
@@ -50,6 +52,7 @@ const PHONE_CAPS: &[&str] = &[
     "screen",
     "screencodecs=h264",
     "screendisplays=1",
+    SCREEN_AUDIO_CAP,
     "input",
     "inputunits=10000",
     "inputunicode=1",
@@ -499,6 +502,12 @@ impl SessionHandle {
         self.stop.store(true, Ordering::SeqCst);
         self.stop_notify.notify_waiters();
     }
+}
+
+/// Load or create the persisted mobile identity and return its `tdev_...` device ID.
+pub fn load_or_create_device_id(data_dir: &Path) -> Result<String, ClientError> {
+    let identity = load_or_create_identity(data_dir)?;
+    Ok(identity.device_id().as_str().to_string())
 }
 
 /// One mobile client. `start` / `start_multi` / `start_multi_with_relay` consumes it
@@ -1219,6 +1228,7 @@ impl Worker {
         sess: &mut ActiveSession,
         offer: FileOffer,
         caps_sent: &mut bool,
+        is_relayed: bool,
     ) -> Result<(), NetError> {
         let tid = offer.transfer_id.trim().to_string();
         let total_size: u64 = offer.files.iter().map(|f| f.size).sum();
@@ -1227,6 +1237,7 @@ impl Worker {
                 if let Ok(rej) = (FileDecision {
                     transfer_id: tid,
                     resume_from: None,
+                    reverse_pull: false,
                 })
                 .reject_frame()
                 {
@@ -1236,18 +1247,30 @@ impl Worker {
             return Ok(());
         };
 
-        if tid.is_empty()
-            || total_size > FILE_MAX
-            || self
-                .bound_file_port
+        let bound_port = *self
+            .bound_file_port
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let use_reverse_pull = is_relayed || bound_port.is_none();
+        let pull_route = if use_reverse_pull {
+            self.active_route
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .is_none()
+                .clone()
+        } else {
+            None
+        };
+
+        if tid.is_empty()
+            || tid.len() > 128
+            || total_size > FILE_MAX
+            || (use_reverse_pull && pull_route.is_none())
         {
             if !tid.is_empty() {
                 if let Ok(rej) = (FileDecision {
                     transfer_id: tid,
                     resume_from: None,
+                    reverse_pull: false,
                 })
                 .reject_frame()
                 {
@@ -1263,6 +1286,7 @@ impl Worker {
             if let Ok(rej) = (FileDecision {
                 transfer_id: tid,
                 resume_from: None,
+                reverse_pull: false,
             })
             .reject_frame()
             {
@@ -1273,18 +1297,15 @@ impl Worker {
 
         let safe_name = sanitize_inbound_filename(&first.name);
         let token = file_token(sess.handshake_hash(), tid.as_bytes());
-        self.register_pending_file(
-            tid.clone(),
-            PendingFileOffer {
-                file_name: safe_name,
-                size: total_size,
-                expected_sha256: first.sha256.to_ascii_lowercase(),
-                token,
-                inbox_dir,
-                sha256_trailer: first.sha256_trailer,
-                created_at: Instant::now(),
-            },
-        );
+        let offer_ctx = PendingFileOffer {
+            file_name: safe_name,
+            size: total_size,
+            expected_sha256: first.sha256.to_ascii_lowercase(),
+            token,
+            inbox_dir,
+            sha256_trailer: first.sha256_trailer,
+            created_at: Instant::now(),
+        };
 
         if !*caps_sent {
             if let Some(caps_frame) = self.build_caps_update_frame() {
@@ -1293,9 +1314,41 @@ impl Worker {
             }
         }
 
+        if let Some(route) = pull_route {
+            if let Ok(accept) = FileDecision::accept_reverse_pull(tid.clone(), None).accept_frame()
+            {
+                sess.send_bounded(accept).await?;
+                let peer_file_port = self
+                    .peer_ports
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .file_port;
+                let received_files = self.received_files.clone();
+                let outbound_tx = self.outbound_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = pull_file_over_route(
+                        route,
+                        peer_file_port,
+                        tid,
+                        offer_ctx,
+                        received_files,
+                        outbound_tx,
+                    )
+                    .await
+                    {
+                        warn!(%e, "reverse-pull mobile file receive failed");
+                    }
+                });
+            }
+            return Ok(());
+        }
+
+        self.register_pending_file(tid.clone(), offer_ctx);
+
         if let Ok(accept) = (FileDecision {
             transfer_id: tid,
             resume_from: None,
+            reverse_pull: false,
         })
         .accept_frame()
         {
@@ -1309,6 +1362,7 @@ impl Worker {
         sess: &mut ActiveSession,
         frame: InnerFrame,
         caps_sent: &mut bool,
+        is_relayed: bool,
     ) -> Result<(), NetError> {
         match frame.ty {
             TYPE_PING => {
@@ -1345,7 +1399,10 @@ impl Worker {
                 Err(e) => warn!(%e, "malformed caps.update dropped"),
             },
             TYPE_FILE_OFFER => match FileOffer::from_payload(&frame.payload) {
-                Ok(offer) => self.handle_file_offer(sess, offer, caps_sent).await?,
+                Ok(offer) => {
+                    self.handle_file_offer(sess, offer, caps_sent, is_relayed)
+                        .await?
+                }
                 Err(e) => warn!(%e, "malformed file.offer dropped"),
             },
             TYPE_REMOTE_SESSION_REQUEST => {
@@ -1489,7 +1546,8 @@ impl Worker {
                 inbound = sess.recv_inner() => {
                     let frame = inbound?;
                     liveness.on_inbound(clock.monotonic_ms());
-                    self.handle_inbound(sess, frame, &mut caps_sent).await?;
+                    self.handle_inbound(sess, frame, &mut caps_sent, is_relayed)
+                        .await?;
                 }
                 _ = lan_probe.tick(), if is_relayed => {
                     self.spawn_lan_promotion_probe(&probe_in_flight);
@@ -1548,14 +1606,59 @@ fn spawn_file_listener(
     });
 }
 
+async fn pull_file_over_route(
+    route: ActiveRoute,
+    peer_file_port: u16,
+    transfer_id: String,
+    offer: PendingFileOffer,
+    received_files: Arc<Mutex<VecDeque<ReceivedFile>>>,
+    outbound_tx: mpsc::Sender<InnerFrame>,
+) -> Result<(), NetError> {
+    let mut stream = match route {
+        ActiveRoute::Relayed {
+            relay_addr,
+            target_device_id,
+            relay_token,
+        } => {
+            let (stream, _) = relay_dial(
+                &relay_addr,
+                &target_device_id,
+                RelayChannel::File,
+                relay_token.as_deref(),
+                CONNECT_TIMEOUT,
+            )
+            .await?;
+            stream
+        }
+        ActiveRoute::Direct(control_addr) => {
+            let target = SocketAddr::new(control_addr.ip(), peer_file_port);
+            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
+                .await
+                .map_err(|_| NetError::Timeout)??
+        }
+    };
+    let _ = stream.set_nodelay(true);
+
+    let tid_bytes = transfer_id.as_bytes();
+    let tid_len = u16::try_from(tid_bytes.len()).map_err(|_| NetError::Handshake)?;
+    let mut req = Vec::with_capacity(4 + 32 + 2 + tid_bytes.len() + 8);
+    req.extend_from_slice(&FILE_REVERSE_PULL_MAGIC);
+    req.extend_from_slice(&offer.token);
+    req.extend_from_slice(&tid_len.to_be_bytes());
+    req.extend_from_slice(tid_bytes);
+    req.extend_from_slice(&0u64.to_be_bytes());
+    stream.write_all(&req).await?;
+    stream.flush().await?;
+
+    receive_file_from_stream(stream, transfer_id, offer, received_files, outbound_tx).await
+}
+
 async fn handle_inbound_file_stream(
     mut stream: TcpStream,
     pending_files: Arc<Mutex<HashMap<String, PendingFileOffer>>>,
     received_files: Arc<Mutex<VecDeque<ReceivedFile>>>,
     outbound_tx: mpsc::Sender<InnerFrame>,
 ) -> Result<(), NetError> {
-    static PART_SEQ: AtomicU64 = AtomicU64::new(1);
-
     let _ = stream.set_nodelay(true);
     let (transfer_id, total, start) =
         read_header_with_timeout(&mut stream, FILE_HEADER_TIMEOUT).await?;
@@ -1564,6 +1667,58 @@ async fn handle_inbound_file_stream(
         guard.remove(&transfer_id)
     }
     .ok_or_else(|| NetError::File("unknown transfer".into()))?;
+
+    receive_file_after_header(
+        stream,
+        transfer_id,
+        total,
+        start,
+        offer,
+        received_files,
+        outbound_tx,
+    )
+    .await
+}
+
+async fn receive_file_from_stream<S>(
+    mut stream: S,
+    transfer_id: String,
+    offer: PendingFileOffer,
+    received_files: Arc<Mutex<VecDeque<ReceivedFile>>>,
+    outbound_tx: mpsc::Sender<InnerFrame>,
+) -> Result<(), NetError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (rx_tid, total, start) = read_header_with_timeout(&mut stream, FILE_HEADER_TIMEOUT).await?;
+    if rx_tid != transfer_id {
+        return Err(NetError::Handshake);
+    }
+    receive_file_after_header(
+        stream,
+        transfer_id,
+        total,
+        start,
+        offer,
+        received_files,
+        outbound_tx,
+    )
+    .await
+}
+
+async fn receive_file_after_header<S>(
+    mut stream: S,
+    transfer_id: String,
+    total: u64,
+    start: u64,
+    offer: PendingFileOffer,
+    received_files: Arc<Mutex<VecDeque<ReceivedFile>>>,
+    outbound_tx: mpsc::Sender<InnerFrame>,
+) -> Result<(), NetError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
     if start != 0 || total != offer.size || total > FILE_MAX {
         return Err(NetError::Handshake);
@@ -1598,11 +1753,14 @@ async fn handle_inbound_file_stream(
             |_, _| Ok(()),
         )
         .await?;
-        if offer.sha256_trailer {
-            recv_digest_trailer(&mut stream, &offer.token, &transfer_id).await
+        let final_digest = if offer.sha256_trailer {
+            recv_digest_trailer(&mut stream, &offer.token, &transfer_id).await?
         } else {
-            Ok(digest)
-        }
+            digest
+        };
+        part_file.flush().await?;
+        let _ = part_file.sync_data().await;
+        Ok(final_digest)
     }
     .await;
 
@@ -1641,7 +1799,9 @@ async fn handle_inbound_file_stream(
     })
     .to_frame()
     {
-        let _ = outbound_tx.try_send(done_frame);
+        if outbound_tx.try_send(done_frame).is_err() {
+            warn!(transfer = %transfer_id, "outbound queue full dropping file.done");
+        }
     }
 
     let final_name = final_path

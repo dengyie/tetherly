@@ -5,15 +5,18 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.util.Log
 import android.view.Surface
 
 /**
  * Hardware H.264 `MediaCodec` decoder rendering zero-copy straight to a
- * `SurfaceView` [Surface] for remote desktop viewing.
+ * `TextureView` / `SurfaceView` [Surface] for remote desktop viewing.
  *
  * Prefers non-software codecs (`!c2.android.*` and `!OMX.google.*`), applies
- * low-latency decoder parameters, waits for the first IDR after startup or
- * stream discontinuity, and notifies callers on output format changes.
+ * low-latency decoder parameters, automatically falls back to software AVC
+ * (`c2.android.avc.decoder` / `OMX.google.h264.decoder`) if the hardware
+ * decoder fails, waits for the first IDR after startup or stream discontinuity,
+ * and notifies callers on output format changes.
  */
 class VideoDecoder(
     private val surface: Surface,
@@ -24,11 +27,14 @@ class VideoDecoder(
     private val bufferInfo = MediaCodec.BufferInfo()
 
     private var codec: MediaCodec? = null
+    private var activeCodecName: String = ""
     private var configuredW: Int = 0
     private var configuredH: Int = 0
     private var waitingForKeyframe: Boolean = true
     private var released: Boolean = false
+    private var forceSoftwareFallback: Boolean = false
     private var frameIndex: Long = 0L
+    private var renderedFrameCount: Long = 0L
 
     fun start(initialWidth: Int = 1280, initialHeight: Int = 720) {
         synchronized(lock) {
@@ -51,12 +57,11 @@ class VideoDecoder(
         synchronized(lock) {
             if (released) return
 
-            if (packet.discontinuity) {
+            val isIdr = packet.isIdr || VideoCodecUtil.isAnnexBIdr(packet.annexB)
+            if (packet.discontinuity && !isIdr) {
                 resetLocked()
                 shouldRequestKeyframe = true
             }
-
-            val isIdr = packet.isIdr || VideoCodecUtil.isAnnexBIdr(packet.annexB)
             var readyToDecode = true
             if (waitingForKeyframe) {
                 if (!isIdr) {
@@ -96,8 +101,15 @@ class VideoDecoder(
                             }
                         }
                         resolutionToNotify = drainOutputLocked(mc)
-                    } catch (_: Throwable) {
-                        resetLocked()
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "decoder feed failed ($activeCodecName): ${t.message}")
+                        if (!forceSoftwareFallback) {
+                            forceSoftwareFallback = true
+                            releaseCodecLocked()
+                            waitingForKeyframe = true
+                        } else {
+                            resetLocked()
+                        }
                         shouldRequestKeyframe = true
                     }
                 }
@@ -139,13 +151,22 @@ class VideoDecoder(
 
     private fun drainOutputLocked(mc: MediaCodec): Pair<Int, Int>? {
         var newResolution: Pair<Int, Int>? = null
+        var firstIteration = true
         while (true) {
-            val outIdx = mc.dequeueOutputBuffer(bufferInfo, 0L)
+            val timeoutUs = if (firstIteration) OUTPUT_FIRST_TIMEOUT_US else 0L
+            firstIteration = false
+            val outIdx = mc.dequeueOutputBuffer(bufferInfo, timeoutUs)
             when {
                 outIdx >= 0 -> {
                     val render = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0 &&
-                        bufferInfo.size > 0
+                        (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                     mc.releaseOutputBuffer(outIdx, render)
+                    if (render) {
+                        renderedFrameCount += 1
+                        if (renderedFrameCount == 1L) {
+                            Log.i(TAG, "first H.264 output frame decoded ($activeCodecName)")
+                        }
+                    }
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val fmt = mc.outputFormat
@@ -175,19 +196,53 @@ class VideoDecoder(
     }
 
     private fun configureCodecLocked(width: Int, height: Int) {
-        val mc = createPreferredDecoder()
-        val format = buildDecoderFormat(width, height, includeOptionalLatencyKeys = true)
         try {
-            mc.configure(format, surface, null, 0)
-        } catch (_: Throwable) {
-            // Some SoC decoders reject aggressive operating-rate/low-latency hints.
-            val fallbackFormat = buildDecoderFormat(width, height, includeOptionalLatencyKeys = false)
-            mc.configure(fallbackFormat, surface, null, 0)
+            val (mc, name) = createPreferredDecoder(preferSoftware = forceSoftwareFallback)
+            configureAndStartLocked(mc, name, width, height)
+        } catch (firstErr: Throwable) {
+            if (!forceSoftwareFallback) {
+                Log.w(
+                    TAG,
+                    "hardware decoder failed (${firstErr.message}); falling back to software AVC",
+                )
+                forceSoftwareFallback = true
+                releaseCodecLocked()
+                val (swMc, swName) = createPreferredDecoder(preferSoftware = true)
+                configureAndStartLocked(swMc, swName, width, height)
+            } else {
+                throw firstErr
+            }
         }
-        mc.start()
-        codec = mc
-        configuredW = width
-        configuredH = height
+    }
+
+    private fun configureAndStartLocked(
+        mc: MediaCodec,
+        codecName: String,
+        width: Int,
+        height: Int,
+    ) {
+        try {
+            val format = buildDecoderFormat(width, height, includeOptionalLatencyKeys = true)
+            try {
+                mc.configure(format, surface, null, 0)
+            } catch (_: Throwable) {
+                // Some SoC decoders reject aggressive operating-rate/low-latency hints.
+                val fallbackFormat = buildDecoderFormat(width, height, includeOptionalLatencyKeys = false)
+                mc.configure(fallbackFormat, surface, null, 0)
+            }
+            mc.start()
+            codec = mc
+            activeCodecName = codecName
+            configuredW = width
+            configuredH = height
+            Log.i(TAG, "configured H.264 decoder: $codecName (${width}x${height})")
+        } catch (t: Throwable) {
+            try {
+                mc.release()
+            } catch (_: Throwable) {
+            }
+            throw t
+        }
     }
 
     private fun buildDecoderFormat(
@@ -206,16 +261,26 @@ class VideoDecoder(
         }
     }
 
-    private fun createPreferredDecoder(): MediaCodec {
-        val hwName = findHardwareAvcDecoderName()
-        if (hwName != null) {
+    private fun createPreferredDecoder(preferSoftware: Boolean): Pair<MediaCodec, String> {
+        val candidateName = if (preferSoftware) {
+            findSoftwareAvcDecoderName()
+        } else {
+            findHardwareAvcDecoderName()
+        }
+        if (candidateName != null) {
             try {
-                return MediaCodec.createByCodecName(hwName)
+                return MediaCodec.createByCodecName(candidateName) to candidateName
             } catch (_: Throwable) {
                 // Fall through to system default AVC decoder.
             }
         }
-        return MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val fallback = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val name = try {
+            fallback.name
+        } catch (_: Throwable) {
+            MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+        return fallback to name
     }
 
     private fun findHardwareAvcDecoderName(): String? {
@@ -228,12 +293,32 @@ class VideoDecoder(
             if (info.isEncoder) continue
             if (!supportsAvc(info)) continue
             val name = info.name
-            if (!name.startsWith("c2.android.") && !name.startsWith("OMX.google.")) {
+            if (isPreferredHardwareDecoder(name)) {
                 return name
             }
         }
         return null
     }
+
+    private fun findSoftwareAvcDecoderName(): String? {
+        val infos = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        } catch (_: Throwable) {
+            return null
+        }
+        for (info in infos) {
+            if (info.isEncoder) continue
+            if (!supportsAvc(info)) continue
+            val name = info.name
+            if (isSoftwareAvcName(name)) {
+                return name
+            }
+        }
+        return null
+    }
+
+    private fun isSoftwareAvcName(name: String): Boolean =
+        name.startsWith("c2.android.") || name.startsWith("OMX.google.")
 
     private fun supportsAvc(info: MediaCodecInfo): Boolean {
         return info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
@@ -249,12 +334,23 @@ class VideoDecoder(
         } catch (_: Throwable) {
         }
         codec = null
+        activeCodecName = ""
         configuredW = 0
         configuredH = 0
     }
 
     companion object {
+        private const val TAG = "TetherlyVideoDecoder"
         private const val INPUT_TIMEOUT_US = 10_000L
+        private const val OUTPUT_FIRST_TIMEOUT_US = 8_000L
         private const val FRAME_PTS_STEP_US = 16_666L
+
+        internal fun isPreferredHardwareDecoder(name: String): Boolean {
+            val lower = name.lowercase()
+            return !lower.startsWith("c2.android.") &&
+                !lower.startsWith("omx.google.") &&
+                !lower.startsWith("c2.va.") &&
+                !lower.startsWith("omx.va.")
+        }
     }
 }

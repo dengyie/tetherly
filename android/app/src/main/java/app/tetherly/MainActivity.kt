@@ -1182,7 +1182,7 @@ private fun AddPairHostDialog(
                     OutlinedTextField(
                         value = pin,
                         onValueChange = { pin = it.trim() },
-                        label = { Text("8 位 PIN（首次）") },
+                        label = { Text("首次 PIN", maxLines = 1) },
                         singleLine = true,
                         modifier = Modifier.weight(1.4f),
                     )
@@ -1216,7 +1216,7 @@ private fun AddPairHostDialog(
                 OutlinedTextField(
                     value = deviceId,
                     onValueChange = { deviceId = it.trim() },
-                    label = { Text("电脑设备 ID（Relay 必填，粘贴链接自动填入）") },
+                    label = { Text("电脑设备 ID（中继必填）", maxLines = 1) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

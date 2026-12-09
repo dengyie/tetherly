@@ -110,7 +110,7 @@ jobs:
           test -f "$LIB_PATH"
           HEADER_SYMS="$(grep -oE '\btetherly_[a-z0-9_]+\(' crates/tetherly-android/include/tetherly_mobile.h | tr -d '(' | sort -u)"
           HEADER_COUNT="$(echo "$HEADER_SYMS" | wc -l | tr -d ' ')"
-          test "$HEADER_COUNT" -eq 42
+          test "$HEADER_COUNT" -eq 44
           HOST_TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
           LLVM_NM="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/llvm-nm"
           EXPORTED_SYMS="$("$LLVM_NM" --extern-only --defined-only "$LIB_PATH")"

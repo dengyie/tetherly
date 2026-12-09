@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Canonical C-ABI (`tetherly_mobile.h`) for iOS / Swift and other native hosts.
-//! Matches all 42 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
+//! Matches all 44 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -17,6 +17,7 @@ use crate::rd_viewer::{RemoteViewerHandle, RD_IDLE};
 use crate::store::{delete_host, load_hosts, upsert_host, SavedHost};
 
 const MAX_MIRROR_ANNEX_B_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MIRROR_AUDIO_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct InitConfig {
@@ -766,6 +767,50 @@ pub extern "C" fn tetherly_mirror_take_inputs_json() -> *mut c_char {
     })
 }
 
+/// Block up to `timeout_ms` for the next PCM S16LE audio chunk with `gen > after_gen`.
+#[no_mangle]
+pub extern "C" fn tetherly_rd_poll_audio(after_gen: u64, timeout_ms: u64) -> TetherlyBytes {
+    ffi_guard(
+        TetherlyBytes {
+            ptr: ptr::null_mut(),
+            len: 0,
+        },
+        || {
+            let Some(rd) = clone_rd_viewer() else {
+                return TetherlyBytes {
+                    ptr: ptr::null_mut(),
+                    len: 0,
+                };
+            };
+            match rd.poll_audio(after_gen, timeout_ms) {
+                Some(bytes) => vec_to_tetherly_bytes(bytes),
+                None => TetherlyBytes {
+                    ptr: ptr::null_mut(),
+                    len: 0,
+                },
+            }
+        },
+    )
+}
+
+/// Push one PCM S16LE audio chunk from ReplayKit/AudioRecord to the connected desktop.
+#[no_mangle]
+pub extern "C" fn tetherly_mirror_push_audio(
+    pts_us: u64,
+    sample_rate: u32,
+    channels: u8,
+    pcm_ptr: *const u8,
+    pcm_len: usize,
+) -> bool {
+    ffi_guard(false, || {
+        if pcm_ptr.is_null() || pcm_len == 0 || pcm_len > MAX_MIRROR_AUDIO_BYTES {
+            return false;
+        }
+        let pcm = unsafe { std::slice::from_raw_parts(pcm_ptr, pcm_len) };
+        clone_mirror_host().is_some_and(|m| m.push_audio(pts_us, sample_rate, channels, pcm))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,6 +857,21 @@ mod tests {
         assert!(polled.ptr.is_null());
         assert_eq!(polled.len, 0);
         tetherly_bytes_free(polled);
+
+        let polled_audio = tetherly_rd_poll_audio(0, 1);
+        assert!(polled_audio.ptr.is_null());
+        assert_eq!(polled_audio.len, 0);
+        tetherly_bytes_free(polled_audio);
+
+        assert!(!tetherly_mirror_push_audio(0, 48_000, 2, ptr::null(), 0));
+        let dummy_pcm = [0u8; 4];
+        assert!(!tetherly_mirror_push_audio(
+            0,
+            48_000,
+            2,
+            dummy_pcm.as_ptr(),
+            dummy_pcm.len()
+        ));
 
         // Null data_dir fails cleanly.
         let init_null = take_c_str(tetherly_init(ptr::null(), ptr::null(), ptr::null()));

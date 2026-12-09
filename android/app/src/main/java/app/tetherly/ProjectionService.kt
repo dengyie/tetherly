@@ -1,5 +1,6 @@
 package app.tetherly
 
+import android.Manifest
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
@@ -41,6 +43,7 @@ class ProjectionService : Service() {
     private var projection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var encoder: ScreenEncoder? = null
+    private var audioCapture: MirrorAudioCapture? = null
     private var displayListener: DisplayManager.DisplayListener? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -151,6 +154,15 @@ class ProjectionService : Service() {
             return START_NOT_STICKY
         }
 
+        val hasRecordAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= 29 && hasRecordAudio) {
+            val cap = MirrorAudioCapture(proj, hasRecordAudioPermission = true)
+            if (cap.start()) {
+                audioCapture = cap
+            }
+        }
+
         registerDisplayOrientationListener()
         acquireWakeLock()
         _isRunning.value = true
@@ -220,6 +232,12 @@ class ProjectionService : Service() {
             }
         }
         displayListener = null
+
+        try {
+            audioCapture?.stop()
+        } catch (_: Throwable) {
+        }
+        audioCapture = null
 
         try {
             encoder?.stop()

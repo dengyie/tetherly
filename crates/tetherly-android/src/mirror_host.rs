@@ -13,12 +13,14 @@ use tetherly_core::session::LockoutTable;
 use tetherly_core::{
     input_units_cap, session_cap, ControlMsg, InputEvent, InputKind, PixelFormat,
     RemoteSessionCloseFrame, RemoteSessionDirection, RemoteSessionReason,
-    RemoteSessionRequestFrame, RemoteSessionRespFrame, ScreenFrame, ScreenRect, TcpLimiter,
-    INPUT_ROLE_TARGET_CAP, INPUT_TOUCH_CAP, INPUT_UNICODE_CAP, MOBILE_ACTIONS_CAP,
-    SCREEN_COMPRESS_H264, SCREEN_ROLE_SOURCE_CAP, TYPE_SCREEN_CONTROL,
+    RemoteSessionRequestFrame, RemoteSessionRespFrame, ScreenAudioFrame, ScreenFrame, ScreenRect,
+    TcpLimiter, AUDIO_CODEC_PCM_S16LE, INPUT_ROLE_TARGET_CAP, INPUT_TOUCH_CAP, INPUT_UNICODE_CAP,
+    MOBILE_ACTIONS_CAP, SCREEN_AUDIO_CAP, SCREEN_COMPRESS_H264, SCREEN_ROLE_SOURCE_CAP,
+    TYPE_SCREEN_CONTROL,
 };
 use tetherly_net::relay::RelayChannel;
 use tetherly_net::session::{dial_session, ActiveSession, SessionConfig, HANDSHAKE_TIMEOUT};
+use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::client::SessionHandle;
@@ -32,6 +34,7 @@ const SIGNAL_TIMEOUT: Duration = Duration::from_secs(6);
 const CHANNEL_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
 const TEARDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
 const OUTBOUND_SLOT_CAP: usize = 2;
+const AUDIO_OUTBOUND_CAP: usize = 32;
 const INPUT_INBOX_CAP: usize = 256;
 
 static NEXT_MIRROR_SID: AtomicU64 = AtomicU64::new(1);
@@ -204,6 +207,8 @@ struct MirrorShared {
     last_error: Mutex<Option<String>>,
     outbound_slot: Mutex<VecDeque<PendingH264Frame>>,
     outbound_notify: tokio::sync::Notify,
+    audio_seq: AtomicU64,
+    audio_tx: mpsc::Sender<InnerFrame>,
     directive: Mutex<EncoderDirective>,
     inputs: Mutex<VecDeque<InboundControlEvent>>,
     stop: AtomicBool,
@@ -240,11 +245,14 @@ impl MirrorHostHandle {
             }
         };
 
+        let (audio_tx, audio_rx) = mpsc::channel::<InnerFrame>(AUDIO_OUTBOUND_CAP);
         let shared = Arc::new(MirrorShared {
             state: AtomicI32::new(MIRROR_CONNECTING),
             last_error: Mutex::new(None),
             outbound_slot: Mutex::new(VecDeque::with_capacity(OUTBOUND_SLOT_CAP)),
             outbound_notify: tokio::sync::Notify::new(),
+            audio_seq: AtomicU64::new(0),
+            audio_tx,
             directive: Mutex::new(EncoderDirective::default()),
             inputs: Mutex::new(VecDeque::with_capacity(INPUT_INBOX_CAP)),
             stop: AtomicBool::new(false),
@@ -256,7 +264,16 @@ impl MirrorHostHandle {
         };
         let sess_handle = session.clone();
         session.runtime().spawn(async move {
-            run_mirror_host(sess_handle, shared, peer_id, session_id, cfg, is_pull).await;
+            run_mirror_host(
+                sess_handle,
+                shared,
+                peer_id,
+                session_id,
+                cfg,
+                is_pull,
+                audio_rx,
+            )
+            .await;
         });
         Ok(handle)
     }
@@ -322,6 +339,33 @@ impl MirrorHostHandle {
         }
         self.shared.outbound_notify.notify_one();
         true
+    }
+
+    /// Push one PCM S16LE audio chunk onto the bounded screen outbound queue.
+    /// Drops silently when the queue is full so H.264 video remains ultra-low-latency.
+    pub fn push_audio(&self, pts_us: u64, sample_rate: u32, channels: u8, pcm: &[u8]) -> bool {
+        if self.shared.stop.load(Ordering::Acquire)
+            || self.shared.state.load(Ordering::Acquire) != MIRROR_STREAMING
+            || pcm.is_empty()
+            || !(8_000..=192_000).contains(&sample_rate)
+            || !(1..=2).contains(&channels)
+            || pcm.len() % (channels as usize * 2) != 0
+        {
+            return false;
+        }
+        let seq = self.shared.audio_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let audio = ScreenAudioFrame {
+            seq,
+            pts_us,
+            sample_rate,
+            channels,
+            codec: AUDIO_CODEC_PCM_S16LE,
+            pcm: pcm.to_vec(),
+        };
+        let Ok(frame) = audio.to_frame() else {
+            return false;
+        };
+        self.shared.audio_tx.try_send(frame).is_ok()
     }
 
     /// Drain pending encoder directives as JSON, or `""` when none are pending.
@@ -411,6 +455,7 @@ async fn run_mirror_host(
     session_id: String,
     cfg: MirrorHostConfig,
     is_pull: bool,
+    mut audio_rx: mpsc::Receiver<InnerFrame>,
 ) {
     if is_pull {
         let resp = RemoteSessionRespFrame {
@@ -491,6 +536,7 @@ async fn run_mirror_host(
             "screen".into(),
             "screencodecs=h264".into(),
             SCREEN_ROLE_SOURCE_CAP.into(),
+            SCREEN_AUDIO_CAP.into(),
             sid_cap.clone(),
         ]),
     };
@@ -657,6 +703,12 @@ async fn run_mirror_host(
                 }
             }
             _ = &mut out_fut => {}
+            Some(audio_frame) = audio_rx.recv() => {
+                if let Err(e) = screen_sess.send_bounded(audio_frame).await {
+                    fatal_err = Some(format!("mirror audio send failed: {e}"));
+                    break;
+                }
+            }
             scr_rx = screen_sess.recv_inner() => {
                 match scr_rx {
                     Ok(frame) => {
@@ -788,11 +840,14 @@ mod tests {
 
     #[test]
     fn move_coalescing_and_directive_json_format() {
+        let (audio_tx, _audio_rx) = mpsc::channel(AUDIO_OUTBOUND_CAP);
         let shared = MirrorShared {
             state: AtomicI32::new(MIRROR_STREAMING),
             last_error: Mutex::new(None),
             outbound_slot: Mutex::new(VecDeque::new()),
             outbound_notify: tokio::sync::Notify::new(),
+            audio_seq: AtomicU64::new(0),
+            audio_tx,
             directive: Mutex::new(EncoderDirective {
                 request_idr: true,
                 bitrate_kbps: Some(2500),
@@ -839,5 +894,12 @@ mod tests {
         assert_eq!(dir_val["scale_pct"], 75);
         assert_eq!(dir_val["stop"], false);
         assert_eq!(handle.take_directive_json(), "");
+
+        // Invalid audio args are rejected cleanly without panicking.
+        assert!(!handle.push_audio(0, 48_000, 2, &[]));
+        assert!(!handle.push_audio(0, 0, 2, &[0, 0, 0, 0]));
+        assert!(!handle.push_audio(0, 48_000, 3, &[0, 0, 0, 0, 0, 0]));
+        assert!(!handle.push_audio(0, 48_000, 2, &[0, 0, 0]));
+        assert!(handle.push_audio(100, 48_000, 2, &[1, 2, 3, 4]));
     }
 }

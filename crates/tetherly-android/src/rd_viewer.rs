@@ -12,8 +12,9 @@ use tetherly_core::session::LockoutTable;
 use tetherly_core::{
     input_units_cap, ControlMsg, InputEvent, InputKind, RemoteSessionCloseFrame,
     RemoteSessionDirection, RemoteSessionReason, RemoteSessionRequestFrame, ScreenAssembler,
-    ScreenDisplaysFrame, TcpLimiter, INPUT_UNICODE_CAP, SCREEN_COMPRESS_H264, SCREEN_UNITS,
-    TYPE_SCREEN_DISPLAYS, TYPE_SCREEN_FRAME,
+    ScreenAudioFrame, ScreenDisplaysFrame, ScreenFecAssembler, ScreenFecShard, ScreenFrame,
+    TcpLimiter, INPUT_UNICODE_CAP, SCREEN_AUDIO_CAP, SCREEN_COMPRESS_H264, SCREEN_UNITS,
+    TYPE_SCREEN_AUDIO, TYPE_SCREEN_DISPLAYS, TYPE_SCREEN_FEC, TYPE_SCREEN_FRAME,
 };
 use tetherly_net::relay::RelayChannel;
 use tetherly_net::session::{dial_session, ActiveSession, SessionConfig, HANDSHAKE_TIMEOUT};
@@ -29,6 +30,7 @@ pub const RD_CONTROLLING: i32 = 3;
 pub const RD_ERROR: i32 = 4;
 
 const H264_FIFO_CAP: usize = 30;
+const AUDIO_FIFO_CAP: usize = 32;
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(6);
 const CHANNEL_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
 const TEARDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
@@ -56,6 +58,20 @@ struct H264Queue {
     discontinuity: bool,
 }
 
+#[derive(Clone)]
+struct AudioUnit {
+    gen: u64,
+    sample_rate: u32,
+    channels: u8,
+    pcm: Vec<u8>,
+}
+
+#[derive(Default)]
+struct AudioQueue {
+    chunks: VecDeque<AudioUnit>,
+    next_gen: u64,
+}
+
 struct ViewerShared {
     state: AtomicI32,
     last_error: Mutex<Option<String>>,
@@ -63,6 +79,8 @@ struct ViewerShared {
     displays: Mutex<Option<ScreenDisplaysFrame>>,
     h264: Mutex<H264Queue>,
     h264_cv: Condvar,
+    audio: Mutex<AudioQueue>,
+    audio_cv: Condvar,
     ctl_tx: mpsc::Sender<ControlMsg>,
     input_queue: Mutex<VecDeque<InputKind>>,
     input_notify: tokio::sync::Notify,
@@ -101,6 +119,8 @@ impl RemoteViewerHandle {
             displays: Mutex::new(None),
             h264: Mutex::new(H264Queue::default()),
             h264_cv: Condvar::new(),
+            audio: Mutex::new(AudioQueue::default()),
+            audio_cv: Condvar::new(),
             ctl_tx,
             input_queue: Mutex::new(VecDeque::new()),
             input_notify: tokio::sync::Notify::new(),
@@ -131,6 +151,7 @@ impl RemoteViewerHandle {
         self.shared.stop_notify.notify_waiters();
         self.shared.input_notify.notify_waiters();
         self.shared.h264_cv.notify_all();
+        self.shared.audio_cv.notify_all();
     }
 
     pub fn state_code(&self) -> i32 {
@@ -220,6 +241,41 @@ impl RemoteViewerHandle {
             guard = next_guard;
             if wait_res.timed_out() && guard.frames.is_empty() {
                 return Vec::new();
+            }
+        }
+    }
+
+    /// Block up to `timeout_ms` for the next decoded PCM audio chunk with `gen > after_gen`.
+    /// Returns `None` on timeout/stop, or `[gen:u64 LE][sample_rate:u32 LE][channels:u8][pcm...]`.
+    pub fn poll_audio(&self, after_gen: u64, timeout_ms: u64) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut guard = self.shared.audio.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            while let Some(front) = guard.chunks.front() {
+                if front.gen <= after_gen {
+                    guard.chunks.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if let Some(unit) = guard.chunks.pop_front() {
+                return Some(pack_audio_unit(&unit));
+            }
+            if self.shared.stop.load(Ordering::Acquire) {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (next_guard, wait_res) = self
+                .shared
+                .audio_cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() && guard.chunks.is_empty() {
+                return None;
             }
         }
     }
@@ -337,6 +393,15 @@ fn pack_h264_unit(unit: &H264Unit) -> Vec<u8> {
     out
 }
 
+fn pack_audio_unit(unit: &AudioUnit) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13 + unit.pcm.len());
+    out.extend_from_slice(&unit.gen.to_le_bytes());
+    out.extend_from_slice(&unit.sample_rate.to_le_bytes());
+    out.push(unit.channels);
+    out.extend_from_slice(&unit.pcm);
+    out
+}
+
 fn preset_to_control_msg(preset: &str) -> Result<ControlMsg, String> {
     let normalized = preset.trim().to_ascii_lowercase();
     let (codec, scale_pct, fps, profile, bitrate_kbps, qp_max) = match normalized.as_str() {
@@ -388,6 +453,7 @@ fn set_viewer_error(shared: &ViewerShared, msg: impl Into<String>) {
     *shared.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.into());
     shared.state.store(RD_ERROR, Ordering::Release);
     shared.h264_cv.notify_all();
+    shared.audio_cv.notify_all();
 }
 
 async fn dial_subchannel(
@@ -480,6 +546,7 @@ async fn run_viewer(
             "screen".into(),
             "screencodecs=h264".into(),
             "screendisplays=1".into(),
+            SCREEN_AUDIO_CAP.into(),
         ]),
     };
 
@@ -498,18 +565,6 @@ async fn run_viewer(
             }
         }
     };
-
-    if let Ok(f) = initial_encoder.to_frame() {
-        let _ = screen_sess.send_bounded(f).await;
-    }
-    if let Ok(f) = ControlMsg::Start.to_frame() {
-        if let Err(e) = screen_sess.send_bounded(f).await {
-            set_viewer_error(&shared, format!("screen start failed: {e}"));
-            send_close(&session, &session_id, "screen start failed");
-            return;
-        }
-    }
-    shared.state.store(RD_STREAMING, Ordering::Release);
 
     let input_cfg = SessionConfig {
         identity: session.identity().clone(),
@@ -532,6 +587,8 @@ async fn run_viewer(
         ]),
     };
 
+    // Dial input BEFORE sending ControlMsg::Start so the screen receive loop
+    // starts pumping immediately without stalling frame 1 behind an input dial.
     let mut input_sess = tokio::select! {
         _ = shared.stop_notify.notified() => {
             teardown(&session, &session_id, Some(&mut screen_sess), None, 1).await;
@@ -548,6 +605,25 @@ async fn run_viewer(
         }
     };
 
+    if let Ok(f) = initial_encoder.to_frame() {
+        let _ = screen_sess.send_bounded(f).await;
+    }
+    if let Ok(f) = ControlMsg::Start.to_frame() {
+        if let Err(e) = screen_sess.send_bounded(f).await {
+            set_viewer_error(&shared, format!("screen start failed: {e}"));
+            teardown(
+                &session,
+                &session_id,
+                Some(&mut screen_sess),
+                Some(&mut input_sess),
+                1,
+            )
+            .await;
+            return;
+        }
+    }
+    shared.state.store(RD_STREAMING, Ordering::Release);
+
     if let Ok(f) = InputEvent::enter(1).to_frame() {
         let _ = input_sess.send_bounded(f).await;
     }
@@ -558,6 +634,8 @@ async fn run_viewer(
     shared.state.store(RD_CONTROLLING, Ordering::Release);
 
     let mut assembler = ScreenAssembler::new();
+    let mut fec_assembler = ScreenFecAssembler::new();
+    let mut last_seq: u64 = 0;
     let close_notify = session.remote_close_notify();
     let mut fatal_err: Option<String> = None;
 
@@ -640,7 +718,16 @@ async fn run_viewer(
             scr = screen_sess.recv_inner() => {
                 match scr {
                     Ok(frame) => {
-                        if let Err(e) = handle_screen_frame(&shared, &mut screen_sess, &mut assembler, frame).await {
+                        if let Err(e) = handle_screen_frame(
+                            &shared,
+                            &mut screen_sess,
+                            &mut assembler,
+                            &mut fec_assembler,
+                            &mut last_seq,
+                            frame,
+                        )
+                        .await
+                        {
                             fatal_err = Some(e);
                             break;
                         }
@@ -688,12 +775,81 @@ async fn run_viewer(
     }
     shared.state.store(RD_IDLE, Ordering::Release);
     shared.h264_cv.notify_all();
+    shared.audio_cv.notify_all();
+}
+
+async fn deliver_screen_frame(
+    shared: &ViewerShared,
+    screen_sess: &mut ActiveSession,
+    last_seq: &mut u64,
+    sf: ScreenFrame,
+) -> Result<(), String> {
+    if sf.seq <= *last_seq {
+        return Ok(());
+    }
+    let prev_seq = *last_seq;
+    *last_seq = sf.seq;
+    let gap = prev_seq != 0 && sf.seq > prev_seq + 1;
+
+    let mut overflow_keyframe = false;
+    if sf.codec_tag == SCREEN_COMPRESS_H264 {
+        let w = sf.rect.w as u32;
+        let h = sf.rect.h as u32;
+        if w > 0 && h > 0 {
+            let mut sz = shared.screen_size.lock().unwrap_or_else(|e| e.into_inner());
+            if *sz != (w, h) {
+                *sz = (w, h);
+            }
+        }
+        let is_idr = h264_annex_b_is_idr(&sf.bytes);
+        {
+            let mut q = shared.h264.lock().unwrap_or_else(|e| e.into_inner());
+            if q.frames.len() >= H264_FIFO_CAP {
+                q.frames.retain(|f| f.is_idr);
+                if q.frames.len() >= H264_FIFO_CAP {
+                    q.frames.pop_front();
+                }
+                q.discontinuity = true;
+                overflow_keyframe = true;
+            }
+            if gap && !is_idr {
+                q.discontinuity = true;
+            }
+            if is_idr {
+                q.discontinuity = false;
+            }
+            q.next_gen = q.next_gen.saturating_add(1);
+            let gen = q.next_gen;
+            let discont = q.discontinuity;
+            q.frames.push_back(H264Unit {
+                gen,
+                seq: sf.seq,
+                width: w,
+                height: h,
+                is_idr,
+                discontinuity: discont,
+                data: sf.bytes,
+            });
+        }
+        shared.h264_cv.notify_all();
+    }
+    if gap || overflow_keyframe {
+        if let Ok(kf) = ControlMsg::KeyframeRequest.to_frame() {
+            let _ = screen_sess.send_bounded(kf).await;
+        }
+    }
+    if let Ok(ack) = (ControlMsg::Ack { seq: sf.seq }).to_frame() {
+        let _ = screen_sess.send_bounded(ack).await;
+    }
+    Ok(())
 }
 
 async fn handle_screen_frame(
     shared: &ViewerShared,
     screen_sess: &mut ActiveSession,
     assembler: &mut ScreenAssembler,
+    fec_assembler: &mut ScreenFecAssembler,
+    last_seq: &mut u64,
     frame: InnerFrame,
 ) -> Result<(), String> {
     match frame.ty {
@@ -710,56 +866,38 @@ async fn handle_screen_frame(
             }
             Err(e) => warn!(%e, "malformed screen displays frame dropped"),
         },
-        TYPE_SCREEN_FRAME => match assembler.push(&frame) {
-            Ok(Some(sf)) => {
-                if sf.codec_tag == SCREEN_COMPRESS_H264 {
-                    let w = sf.rect.w as u32;
-                    let h = sf.rect.h as u32;
-                    if w > 0 && h > 0 {
-                        let mut sz = shared.screen_size.lock().unwrap_or_else(|e| e.into_inner());
-                        if *sz != (w, h) {
-                            *sz = (w, h);
-                        }
+        TYPE_SCREEN_AUDIO => match ScreenAudioFrame::from_frame(&frame) {
+            Ok(audio) => {
+                {
+                    let mut q = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.chunks.len() >= AUDIO_FIFO_CAP {
+                        q.chunks.pop_front();
                     }
-                    let is_idr = h264_annex_b_is_idr(&sf.bytes);
-                    let mut request_keyframe = false;
-                    {
-                        let mut q = shared.h264.lock().unwrap_or_else(|e| e.into_inner());
-                        if q.frames.len() >= H264_FIFO_CAP {
-                            q.frames.retain(|f| f.is_idr);
-                            if q.frames.len() >= H264_FIFO_CAP {
-                                q.frames.pop_front();
-                            }
-                            q.discontinuity = true;
-                            request_keyframe = true;
-                        }
-                        if is_idr {
-                            q.discontinuity = false;
-                        }
-                        q.next_gen = q.next_gen.saturating_add(1);
-                        let gen = q.next_gen;
-                        let discont = q.discontinuity;
-                        q.frames.push_back(H264Unit {
-                            gen,
-                            seq: sf.seq,
-                            width: w,
-                            height: h,
-                            is_idr,
-                            discontinuity: discont,
-                            data: sf.bytes,
-                        });
-                    }
-                    shared.h264_cv.notify_all();
-                    if request_keyframe {
-                        let _ = shared.ctl_tx.try_send(ControlMsg::KeyframeRequest);
-                    }
+                    q.next_gen = q.next_gen.saturating_add(1);
+                    let gen = q.next_gen;
+                    q.chunks.push_back(AudioUnit {
+                        gen,
+                        sample_rate: audio.sample_rate,
+                        channels: audio.channels,
+                        pcm: audio.pcm,
+                    });
                 }
-                if let Ok(ack) = (ControlMsg::Ack { seq: sf.seq }).to_frame() {
-                    let _ = screen_sess.send_bounded(ack).await;
-                }
+                shared.audio_cv.notify_all();
             }
+            Err(e) => warn!(%e, "malformed screen audio frame dropped"),
+        },
+        TYPE_SCREEN_FRAME => match assembler.push(&frame) {
+            Ok(Some(sf)) => deliver_screen_frame(shared, screen_sess, last_seq, sf).await?,
             Ok(None) => {}
             Err(e) => warn!(%e, "screen frame assembly error"),
+        },
+        TYPE_SCREEN_FEC => match ScreenFecShard::from_inner_frame(&frame) {
+            Ok(shard) => match fec_assembler.push_shard(shard) {
+                Ok(Some(sf)) => deliver_screen_frame(shared, screen_sess, last_seq, sf).await?,
+                Ok(None) => {}
+                Err(e) => warn!(%e, "screen fec assembly error"),
+            },
+            Err(e) => warn!(%e, "malformed screen fec shard dropped"),
         },
         _ => {}
     }

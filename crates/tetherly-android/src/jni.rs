@@ -18,7 +18,7 @@ use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use tetherly_core::NotifyPush;
 
-use crate::client::{AndroidClient, RelayTarget, SessionHandle};
+use crate::client::{load_or_create_device_id, AndroidClient, RelayTarget, SessionHandle};
 use crate::mirror_host::{MirrorHostConfig, MirrorHostHandle, MIRROR_IDLE};
 use crate::qr::{parse_pair_uri, PairUri};
 use crate::rd_viewer::{RemoteViewerHandle, RD_IDLE};
@@ -100,22 +100,33 @@ fn stop_all_subchannels() {
     }
 }
 
+fn clean_device_name(device_name: &str) -> &str {
+    let trimmed = device_name.trim();
+    if trimmed.is_empty() {
+        "Android"
+    } else {
+        trimmed
+    }
+}
+
 fn attach_inner(
     data_dir: &str,
     host: &str,
     port: u16,
     pin: &str,
+    device_name: &str,
 ) -> Result<(String, [u8; 32]), String> {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| format!("bad address {host}:{port}: {e}"))?;
-    attach_multi_inner(data_dir, vec![addr], pin)
+    attach_multi_inner(data_dir, vec![addr], pin, device_name)
 }
 
 fn attach_multi_inner(
     data_dir: &str,
     addrs: Vec<SocketAddr>,
     pin: &str,
+    device_name: &str,
 ) -> Result<(String, [u8; 32]), String> {
     if addrs.is_empty() {
         return Err("no valid addresses provided".to_string());
@@ -125,7 +136,8 @@ fn attach_multi_inner(
     } else {
         Some(tetherly_core::pin::parse_pin(pin).map_err(|e| format!("bad PIN: {e}"))?)
     };
-    let client = AndroidClient::load_or_create(data_dir, "Android").map_err(|e| e.to_string())?;
+    let client = AndroidClient::load_or_create(data_dir, clean_device_name(device_name))
+        .map_err(|e| e.to_string())?;
     let device_id = client.device_id().as_str().to_string();
     let id_pk = client.id_pk();
     stop_all_subchannels();
@@ -148,6 +160,7 @@ fn attach_host_inner(
     data_dir: &str,
     host: SavedHost,
     pin: &str,
+    device_name: &str,
 ) -> Result<(String, [u8; 32]), String> {
     let addrs = host.ordered_addrs();
     let relay = host.relay_addr.as_ref().map(|relay_addr| RelayTarget {
@@ -163,7 +176,8 @@ fn attach_host_inner(
     } else {
         Some(tetherly_core::pin::parse_pin(pin).map_err(|e| format!("bad PIN: {e}"))?)
     };
-    let client = AndroidClient::load_or_create(data_dir, "Android").map_err(|e| e.to_string())?;
+    let client = AndroidClient::load_or_create(data_dir, clean_device_name(device_name))
+        .map_err(|e| e.to_string())?;
     let device_id = client.device_id().as_str().to_string();
     let id_pk = client.id_pk();
     stop_all_subchannels();
@@ -240,16 +254,18 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeAttach<'local>(
     host: JString<'local>,
     port: jint,
     pin: JString<'local>,
+    device_name: JString<'local>,
 ) -> JString<'local> {
     jni_guard(JString::default(), || {
         let data_dir = read(&mut env, &data_dir);
         let host = read(&mut env, &host);
         let pin = read(&mut env, &pin);
+        let device_name = read(&mut env, &device_name);
         let port = u16::try_from(port)
             .ok()
             .filter(|&p| p != 0)
             .unwrap_or(45717);
-        let msg = match attach_inner(&data_dir, &host, port, &pin) {
+        let msg = match attach_inner(&data_dir, &host, port, &pin, &device_name) {
             Ok(_) => String::new(),
             Err(e) => e,
         };
@@ -266,17 +282,19 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeAttachMulti<'local>(
     addrs_csv: JString<'local>,
     port: jint,
     pin: JString<'local>,
+    device_name: JString<'local>,
 ) -> JString<'local> {
     jni_guard(JString::default(), || {
         let data_dir = read(&mut env, &data_dir);
         let addrs_csv = read(&mut env, &addrs_csv);
         let pin = read(&mut env, &pin);
+        let device_name = read(&mut env, &device_name);
         let default_port = u16::try_from(port)
             .ok()
             .filter(|&p| p != 0)
             .unwrap_or(45717);
         let msg = match parse_addrs_csv(&addrs_csv, default_port)
-            .and_then(|addrs| attach_multi_inner(&data_dir, addrs, &pin))
+            .and_then(|addrs| attach_multi_inner(&data_dir, addrs, &pin, &device_name))
         {
             Ok(_) => String::new(),
             Err(e) => e,
@@ -293,18 +311,34 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeAttachHost<'local>(
     data_dir: JString<'local>,
     host_json: JString<'local>,
     pin: JString<'local>,
+    device_name: JString<'local>,
 ) -> JString<'local> {
     jni_guard(JString::default(), || {
         let data_dir = read(&mut env, &data_dir);
         let host_json = read(&mut env, &host_json);
         let pin = read(&mut env, &pin);
+        let device_name = read(&mut env, &device_name);
         let msg = match SavedHost::from_json_str(&host_json)
-            .and_then(|host| attach_host_inner(&data_dir, host, &pin))
+            .and_then(|host| attach_host_inner(&data_dir, host, &pin, &device_name))
         {
             Ok(_) => String::new(),
             Err(e) => e,
         };
         new_jstring(&mut env, &msg)
+    })
+}
+
+/// Return the persisted local `tdev_...` device ID (creating the identity if absent).
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeLocalDeviceId<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    data_dir: JString<'local>,
+) -> JString<'local> {
+    jni_guard(JString::default(), || {
+        let dir = read(&mut env, &data_dir);
+        let id = load_or_create_device_id(Path::new(&dir)).unwrap_or_default();
+        new_jstring(&mut env, &id)
     })
 }
 
@@ -761,6 +795,24 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRdPollH264<'local>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRdPollAudio<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    after_gen: jlong,
+    timeout_ms: jint,
+) -> JByteArray<'local> {
+    jni_guard(JByteArray::default(), || {
+        let Some(rd) = clone_rd_viewer() else {
+            return JByteArray::default();
+        };
+        match rd.poll_audio(after_gen.max(0) as u64, timeout_ms.max(0) as u64) {
+            Some(bytes) => new_jbyte_array(&env, &bytes),
+            None => JByteArray::default(),
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRdSwitchDisplay(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -1007,5 +1059,32 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeMirrorTakeInputs<'lo
             .map(|m| m.take_inputs_json())
             .unwrap_or_default();
         new_jstring(&mut env, &json)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeMirrorPushAudio<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    pts_us: jlong,
+    sample_rate: jint,
+    channels: jint,
+    pcm: JByteArray<'local>,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let bytes = read_bytes(&env, &pcm);
+        let ok = clone_mirror_host().is_some_and(|m| {
+            m.push_audio(
+                pts_us.max(0) as u64,
+                sample_rate.max(0) as u32,
+                channels.clamp(0, u8::MAX as i32) as u8,
+                &bytes,
+            )
+        });
+        if ok {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
     })
 }

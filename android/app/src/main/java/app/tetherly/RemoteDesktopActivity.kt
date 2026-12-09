@@ -3,14 +3,15 @@ package app.tetherly
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.Surface
+import android.view.TextureView
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -288,8 +289,10 @@ private fun RemoteDesktopScreen(
 
     var showPanel by remember { mutableStateOf(false) }
     var showKeyboard by remember { mutableStateOf(false) }
+    var audioMuted by remember { mutableStateOf(false) }
     var stickyMods by remember { mutableIntStateOf(0) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
+    val audioPlayer = remember { RemoteAudioPlayer() }
 
     var imeValue by remember { mutableStateOf(TextFieldValue("")) }
     val imeFocusRequester = remember { FocusRequester() }
@@ -402,15 +405,43 @@ private fun RemoteDesktopScreen(
         }
     }
 
-    // Decoder lifecycle bound to SurfaceHolder + background H.264 polling loop.
+    // Decoder lifecycle bound to TextureView SurfaceTexture + background H.264/audio polling loops.
     val decoderLock = remember { Any() }
     var activeDecoder by remember { mutableStateOf<VideoDecoder?>(null) }
+    var activeSurface by remember { mutableStateOf<Surface?>(null) }
+
+    DisposableEffect(audioPlayer) {
+        onDispose {
+            audioPlayer.release()
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
             synchronized(decoderLock) {
                 activeDecoder?.release()
                 activeDecoder = null
+                activeSurface?.release()
+                activeSurface = null
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            var lastAudioGen = 0L
+            while (isActive) {
+                if (rdState in 2..3) {
+                    val pkt = NativeBridge.rdPollAudio(lastAudioGen, 100)
+                    if (pkt != null) {
+                        lastAudioGen = pkt.gen
+                        if (!audioMuted) {
+                            audioPlayer.writePacket(pkt)
+                        }
+                    }
+                } else {
+                    delay(100)
+                }
             }
         }
     }
@@ -429,12 +460,7 @@ private fun RemoteDesktopScreen(
                     }
                     synchronized(decoderLock) {
                         val dec = activeDecoder
-                        if (dec != null) {
-                            if (pkt.discontinuity) {
-                                dec.reset()
-                            }
-                            dec.feed(pkt)
-                        }
+                        dec?.feed(pkt)
                     }
                 }
             }
@@ -553,42 +579,54 @@ private fun RemoteDesktopScreen(
                         .offset { IntOffset(rectLeft.roundToInt(), rectTop.roundToInt()) }
                         .size(fittedWidthDp, fittedHeightDp),
                     factory = { ctx ->
-                        SurfaceView(ctx).apply {
-                            holder.addCallback(
-                                object : SurfaceHolder.Callback {
-                                    override fun surfaceCreated(holder: SurfaceHolder) {
-                                        synchronized(decoderLock) {
-                                            activeDecoder?.release()
-                                            activeDecoder = VideoDecoder(
-                                                surface = holder.surface,
-                                                onResolutionChanged = { w, h ->
-                                                    if (w > 0 && h > 0) {
-                                                        remoteSize = w to h
-                                                    }
-                                                },
-                                                onRequestKeyframe = {
-                                                    NativeBridge.rdRequestKeyframe()
-                                                },
-                                            )
-                                        }
-                                        NativeBridge.rdRequestKeyframe()
+                        TextureView(ctx).apply {
+                            isOpaque = true
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(
+                                    surfaceTexture: SurfaceTexture,
+                                    width: Int,
+                                    height: Int,
+                                ) {
+                                    val surf = Surface(surfaceTexture)
+                                    synchronized(decoderLock) {
+                                        activeDecoder?.release()
+                                        activeSurface?.release()
+                                        activeSurface = surf
+                                        activeDecoder = VideoDecoder(
+                                            surface = surf,
+                                            onResolutionChanged = { w, h ->
+                                                if (w > 0 && h > 0) {
+                                                    remoteSize = w to h
+                                                }
+                                            },
+                                            onRequestKeyframe = {
+                                                NativeBridge.rdRequestKeyframe()
+                                            },
+                                        )
                                     }
+                                    NativeBridge.rdRequestKeyframe()
+                                }
 
-                                    override fun surfaceChanged(
-                                        holder: SurfaceHolder,
-                                        format: Int,
-                                        width: Int,
-                                        height: Int,
-                                    ) = Unit
+                                override fun onSurfaceTextureSizeChanged(
+                                    surfaceTexture: SurfaceTexture,
+                                    width: Int,
+                                    height: Int,
+                                ) = Unit
 
-                                    override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                        synchronized(decoderLock) {
-                                            activeDecoder?.release()
-                                            activeDecoder = null
-                                        }
+                                override fun onSurfaceTextureDestroyed(
+                                    surfaceTexture: SurfaceTexture,
+                                ): Boolean {
+                                    synchronized(decoderLock) {
+                                        activeDecoder?.release()
+                                        activeDecoder = null
+                                        activeSurface?.release()
+                                        activeSurface = null
                                     }
-                                },
-                            )
+                                    return true
+                                }
+
+                                override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
+                            }
                         }
                     },
                 )
@@ -819,7 +857,7 @@ private fun RemoteDesktopScreen(
                 0 -> "连接桌面中..."
                 1 -> "连接中 · $hostName"
                 2 -> null
-                3 -> "控制中"
+                3 -> null
                 4 -> "错误: $rdError"
                 else -> if (rdError.isNotEmpty()) rdError else "准备中..."
             }
@@ -1055,11 +1093,27 @@ private fun RemoteDesktopScreen(
                                 }
                             }
 
-                            // Clipboard sync
+                            // Clipboard sync, audio mute & disconnect
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                FilterChip(
+                                    selected = audioMuted,
+                                    onClick = {
+                                        val nextMuted = !audioMuted
+                                        audioMuted = nextMuted
+                                        audioPlayer.setMuted(nextMuted)
+                                        statusBanner = if (nextMuted) "声音已静音" else "声音已开启"
+                                    },
+                                    label = {
+                                        Text(
+                                            if (audioMuted) "静音" else "声音",
+                                            fontSize = 11.sp,
+                                        )
+                                    },
+                                )
                                 OutlinedButton(
                                     onClick = {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
