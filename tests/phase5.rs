@@ -4760,3 +4760,318 @@ async fn m8_3_relay_blackhole_reconnect() {
     let _ = r3_stop_tx.send(true);
     let _ = r3_task.await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m8_4_relay_reverse_file_transfer_desktop_to_mobile() {
+    use tetherly_core::frame::{FileDecision, FileOffer, FILE_REVERSE_PULL_MAGIC, TYPE_FILE_OFFER};
+    use tetherly_net::filechan::{read_header_with_timeout, recv_chunks_to_sink, CHUNK};
+    use tetherly_net::relay::{
+        relay_dial, run_relay_server, RelayChannel, RelayServerConfig, RELAY_HANDSHAKE_TIMEOUT,
+    };
+    use tetherly_node::runtime::TransferPhase;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Spin up a local blind TCP relay server.
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap().to_string();
+    let (relay_stop_tx, relay_stop_rx) = tokio::sync::watch::channel(false);
+    let relay_task = tokio::spawn(async move {
+        let cfg = RelayServerConfig {
+            token: Some("m8-4-secret".into()),
+            ..Default::default()
+        };
+        let _ = run_relay_server(relay_listener, cfg, relay_stop_rx).await;
+    });
+
+    // 2. Start desktop Node configured with the relay.
+    let (da, _ga) = temp_dir("m8-4-desktop");
+    let mut desktop_cfg = cfg(da, "desktop-relay-file", None);
+    desktop_cfg.relay = tetherly_node::store::RelayConfig {
+        enabled: true,
+        addr: Some(relay_addr.clone()),
+        token: Some("m8-4-secret".into()),
+    };
+    let desktop = Node::start(desktop_cfg).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+    let desktop_id = desktop.identity().device_id().to_string();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !desktop.relay_status_v1().connected && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(desktop.relay_status_v1().connected);
+
+    // 3. Pair mobile peer strictly over RelayChannel::Control (no reachable LAN file_port).
+    let pin = tetherly_core::pin::parse_pin("48291035").unwrap();
+    desktop.set_pin(pin);
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x84; 32], [0x85; 32]);
+    let trust = Arc::new(std::sync::Mutex::new(
+        tetherly_core::MemoryTrustStore::default(),
+    ));
+    let (ctrl_stream, ctrl_peer_addr) = relay_dial(
+        &relay_addr,
+        &desktop_id,
+        RelayChannel::Control,
+        Some("m8-4-secret"),
+        RELAY_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .expect("relay control dial");
+    let ctrl_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-File-Relay".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: Some(pin),
+        pin_created_ms: tetherly_core::Clock::unix_ms(&tetherly_core::ports::SystemClock),
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: false,
+        screen_only: false,
+        caps: Some(vec!["files".into()]),
+    };
+    let mut ctrl_sess = dial_session(ctrl_stream, ctrl_peer_addr, &ctrl_cfg)
+        .await
+        .expect("pair via relay");
+    wait_live(&desktop, Duration::from_secs(5)).await;
+    let peers = desktop.live_peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].path, tetherly_core::PathKind::Relay);
+
+    // 4. Offer a real multi-chunk file from desktop -> mobile.
+    let payload: Vec<u8> = (0..150_000).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let expected_sha256 = tetherly_core::hex_sha256(&payload);
+    let staging_dir = desktop.send_staging_dir();
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    let staged_path = staging_dir.join("relay_reverse_test.bin");
+    std::fs::write(&staged_path, &payload).unwrap();
+
+    let tid = desktop
+        .offer_and_send_file(mobile_id.device_id(), &staged_path, Some("relay_photo.bin"))
+        .await
+        .expect("offer_and_send_file");
+
+    let offer = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .expect("recv FileOffer timeout")
+            .expect("recv FileOffer");
+        if f.ty == TYPE_FILE_OFFER {
+            break FileOffer::from_payload(&f.payload).unwrap();
+        }
+    };
+    assert_eq!(offer.transfer_id, tid);
+    assert_eq!(offer.files.len(), 1);
+    assert_eq!(offer.files[0].size, payload.len() as u64);
+    assert_eq!(offer.files[0].sha256, expected_sha256);
+
+    // 5. Send FileDecision::accept_reverse_pull(tid, None) and verify desktop stays armed (not Failed).
+    ctrl_sess
+        .send_bounded(
+            FileDecision::accept_reverse_pull(tid.clone(), None)
+                .accept_frame()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let armed = desktop.transfer_by_id(&tid).expect("active transfer");
+    assert_eq!(
+        armed.phase,
+        TransferPhase::Transferring,
+        "reverse-pull accept must not fail over PathKind::Relay: {:?}",
+        armed.error
+    );
+
+    // Helper to build a TFLR header.
+    let build_tflr = |tok: &[u8; 32], transfer_id: &str, start: u64| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(4 + 32 + 2 + transfer_id.len() + 8);
+        buf.extend_from_slice(&FILE_REVERSE_PULL_MAGIC);
+        buf.extend_from_slice(tok);
+        buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
+        buf.extend_from_slice(transfer_id.as_bytes());
+        buf.extend_from_slice(&start.to_be_bytes());
+        buf
+    };
+
+    // 6. Invalid token TFLR probe must fail closed WITHOUT consuming pending_out.
+    {
+        let (mut bad_stream, _) = relay_dial(
+            &relay_addr,
+            &desktop_id,
+            RelayChannel::File,
+            Some("m8-4-secret"),
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .expect("relay file dial (bad token)");
+        bad_stream
+            .write_all(&build_tflr(&[0xAB; 32], &tid, 0))
+            .await
+            .unwrap();
+        bad_stream.flush().await.unwrap();
+        let mut probe = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(3), bad_stream.read(&mut probe))
+            .await
+            .expect("bad token response timeout")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "invalid TFLR token must receive zero bytes and close");
+    }
+    let still_armed = desktop.transfer_by_id(&tid).expect("still armed");
+    assert_eq!(still_armed.phase, TransferPhase::Transferring);
+
+    // 7. Valid TFLR pull over RelayChannel::File streams exact encrypted chunks and completes.
+    let valid_token = tetherly_crypto::file_token(ctrl_sess.handshake_hash(), tid.as_bytes());
+    let (mut file_stream, _) = relay_dial(
+        &relay_addr,
+        &desktop_id,
+        RelayChannel::File,
+        Some("m8-4-secret"),
+        RELAY_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .expect("relay file dial (valid)");
+    file_stream
+        .write_all(&build_tflr(&valid_token, &tid, 0))
+        .await
+        .unwrap();
+    file_stream.flush().await.unwrap();
+
+    let (hdr_tid, total, start) =
+        read_header_with_timeout(&mut file_stream, Duration::from_secs(5))
+            .await
+            .expect("read TFL2 header");
+    assert_eq!(hdr_tid, tid);
+    assert_eq!(total, payload.len() as u64);
+    assert_eq!(start, 0);
+
+    let mut received = Vec::with_capacity(payload.len());
+    let digest = recv_chunks_to_sink(
+        &mut file_stream,
+        &mut received,
+        &valid_token,
+        &tid,
+        total,
+        start,
+        tetherly_core::FILE_MAX,
+        tetherly_core::IncrementalSha256::new(),
+        |_off, _len| Ok(()),
+    )
+    .await
+    .expect("recv_chunks_to_sink");
+    assert_eq!(received, payload);
+    assert_eq!(tetherly_core::hex_lower(&digest), expected_sha256);
+
+    let comp_dl = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let tr = desktop.transfer_by_id(&tid).expect("transfer_by_id");
+        if tr.phase == TransferPhase::Completed {
+            assert_eq!(tr.transferred, payload.len() as u64);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < comp_dl,
+            "desktop transfer did not reach Completed: {tr:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 8. Resumed reverse-pull from chunk boundary (start = CHUNK) via TFLR.
+    let resume_offset = CHUNK as u64;
+    let payload2: Vec<u8> = (0..150_000).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    let expected_sha2 = tetherly_core::hex_sha256(&payload2);
+    let staged_path2 = staging_dir.join("relay_reverse_resume.bin");
+    std::fs::write(&staged_path2, &payload2).unwrap();
+    let tid2 = desktop
+        .offer_and_send_file(
+            mobile_id.device_id(),
+            &staged_path2,
+            Some("relay_resume.bin"),
+        )
+        .await
+        .expect("offer_and_send_file resume");
+    let _offer2 = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .unwrap()
+            .unwrap();
+        if f.ty == TYPE_FILE_OFFER {
+            let o = FileOffer::from_payload(&f.payload).unwrap();
+            if o.transfer_id == tid2 {
+                break o;
+            }
+        }
+    };
+    ctrl_sess
+        .send_bounded(
+            FileDecision::accept_reverse_pull(tid2.clone(), Some(resume_offset))
+                .accept_frame()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let token2 = tetherly_crypto::file_token(ctrl_sess.handshake_hash(), tid2.as_bytes());
+    let (mut file_stream2, _) = relay_dial(
+        &relay_addr,
+        &desktop_id,
+        RelayChannel::File,
+        Some("m8-4-secret"),
+        RELAY_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .expect("relay file dial (resume)");
+    file_stream2
+        .write_all(&build_tflr(&token2, &tid2, resume_offset))
+        .await
+        .unwrap();
+    file_stream2.flush().await.unwrap();
+
+    let (hdr_tid2, total2, start2) =
+        read_header_with_timeout(&mut file_stream2, Duration::from_secs(5))
+            .await
+            .expect("read resumed TFL2 header");
+    assert_eq!(hdr_tid2, tid2);
+    assert_eq!(total2, payload2.len() as u64);
+    assert_eq!(start2, resume_offset);
+
+    let mut resumed_buf = payload2[..resume_offset as usize].to_vec();
+    let mut prefix_hasher = tetherly_core::IncrementalSha256::new();
+    prefix_hasher.update(&resumed_buf);
+    let digest2 = recv_chunks_to_sink(
+        &mut file_stream2,
+        &mut resumed_buf,
+        &token2,
+        &tid2,
+        total2,
+        start2,
+        tetherly_core::FILE_MAX,
+        prefix_hasher,
+        |_off, _len| Ok(()),
+    )
+    .await
+    .expect("recv resumed chunks");
+    assert_eq!(resumed_buf, payload2);
+    assert_eq!(tetherly_core::hex_lower(&digest2), expected_sha2);
+
+    let comp_dl2 = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let tr = desktop.transfer_by_id(&tid2).expect("transfer_by_id 2");
+        if tr.phase == TransferPhase::Completed {
+            assert_eq!(tr.transferred, payload2.len() as u64);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < comp_dl2,
+            "resumed desktop transfer did not reach Completed: {tr:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    desktop.shutdown();
+    let _ = relay_stop_tx.send(true);
+    let _ = relay_task.await;
+}

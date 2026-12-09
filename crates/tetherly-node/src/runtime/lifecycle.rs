@@ -976,7 +976,7 @@ impl Node {
             let addr = l.local_addr().ok();
             let handle =
                 node_file_accept_loop(self.clone_handle(), l, "file", |node, s, a| async move {
-                    node.accept_file(s, a).await
+                    node.accept_file_or_reverse_pull(s, a).await
                 });
             self.record_listener_handle(addr, handle);
         }
@@ -1168,7 +1168,7 @@ impl Node {
                             self.clone_handle(),
                             l,
                             "file",
-                            |n, s, a| async move { n.accept_file(s, a).await },
+                            |n, s, a| async move { n.accept_file_or_reverse_pull(s, a).await },
                         ),
                         "input" => node_accept_loop(
                             self.clone_handle(),
@@ -1205,7 +1205,7 @@ impl Node {
                             self.clone_handle(),
                             l,
                             "overlay file",
-                            |n, s, a| async move { n.accept_file(s, a).await },
+                            |n, s, a| async move { n.accept_file_or_reverse_pull(s, a).await },
                         ),
                         "input" => node_accept_loop(
                             self.clone_handle(),
@@ -2408,7 +2408,12 @@ impl Node {
                 }
             }
             SessionEvent::FileAccept(d) => {
-                debug!(transfer = %d.transfer_id, resume = ?d.resume_from, "peer accepted");
+                debug!(
+                    transfer = %d.transfer_id,
+                    resume = ?d.resume_from,
+                    reverse_pull = d.reverse_pull,
+                    "peer accepted"
+                );
                 self.on_peer_accepted_file(&d).await;
             }
             SessionEvent::FileReject(d) => {

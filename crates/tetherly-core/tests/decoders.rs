@@ -265,8 +265,16 @@ proptest! {
     }
 
     #[test]
-    fn file_decision_roundtrips(transfer_id in text(24), resume in prop::option::of(any::<u64>())) {
-        let a = FileDecision { transfer_id, resume_from: resume };
+    fn file_decision_roundtrips(
+        transfer_id in text(24),
+        resume in prop::option::of(any::<u64>()),
+        reverse_pull in any::<bool>(),
+    ) {
+        let a = FileDecision {
+            transfer_id,
+            resume_from: resume,
+            reverse_pull,
+        };
         let payload = a.accept_frame().unwrap().payload;
         prop_assert_eq!(FileDecision::from_payload(&payload).unwrap(), a);
     }

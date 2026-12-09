@@ -128,6 +128,7 @@ fn corpus() -> Vec<Vec<u8>> {
         FileDecision {
             transfer_id: "tr_abc".into(),
             resume_from: None,
+            reverse_pull: false,
         }
         .accept_frame()
         .unwrap()
@@ -137,10 +138,17 @@ fn corpus() -> Vec<Vec<u8>> {
         FileDecision {
             transfer_id: "tr_abc".into(),
             resume_from: Some(65536),
+            reverse_pull: false,
         }
         .accept_frame()
         .unwrap()
         .payload,
+    );
+    c.push(
+        FileDecision::accept_reverse_pull("tr_rev", Some(65536))
+            .accept_frame()
+            .unwrap()
+            .payload,
     );
     c.push(
         FileDone {

@@ -53,7 +53,7 @@ impl Node {
                         node.clone_handle(),
                         l,
                         "overlay file",
-                        |n, s, a| async move { n.accept_file(s, a).await },
+                        |n, s, a| async move { n.accept_file_or_reverse_pull(s, a).await },
                     );
                     node.record_listener_handle(addr, handle);
                 }

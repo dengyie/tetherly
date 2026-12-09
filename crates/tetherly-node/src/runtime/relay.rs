@@ -334,7 +334,7 @@ impl Node {
                     },
                 };
                 let _permit = permit;
-                self.accept_file(stream, synth_addr).await
+                self.accept_file_or_reverse_pull(stream, synth_addr).await
             }
         };
         if let Err(e) = res {

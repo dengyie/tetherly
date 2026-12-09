@@ -6,12 +6,15 @@ use crate::events::UiEvent;
 use crate::store::{AutoAcceptPolicy, TargetSelector};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tetherly_core::frame::{FileDone, FileOffer, IncrementalSha256};
+use std::task::{Context, Poll};
+use tetherly_core::frame::{FileDone, FileOffer, IncrementalSha256, FILE_REVERSE_PULL_MAGIC};
 use tetherly_core::{CoreError, DeviceId};
 use tetherly_net::filechan::{
     read_header_with_timeout as read_file_header, FILE_CONNECT_TIMEOUT, FILE_HEADER_TIMEOUT,
 };
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -326,6 +329,47 @@ pub fn stage_cli_send_path(
     Ok((staged, Some(safe_name)))
 }
 
+struct PrefixedStream<S> {
+    prefix: [u8; 4],
+    pos: usize,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let avail = &self.prefix[self.pos..];
+            let take = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..take]);
+            self.pos += take;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 impl Node {
     /// Validate a path supplied to any privileged file-send operation.
     pub fn validate_send_source_path(
@@ -340,11 +384,185 @@ impl Node {
         crate::store::send_staging_dir(&self.shared.cfg.data_dir)
     }
 
-    pub async fn accept_file(
+    /// Accept either an inbound push file upload (`TFL1`/`TFL2`) or an
+    /// authenticated reverse-pull request (`TFLR`) over TCP or `RelayChannel::File`.
+    pub async fn accept_file_or_reverse_pull(
         &self,
         mut stream: TcpStream,
-        _addr: SocketAddr,
+        peer_addr: SocketAddr,
     ) -> Result<(), tetherly_net::NetError> {
+        let mut magic = [0u8; 4];
+        tokio::time::timeout(FILE_HEADER_TIMEOUT, stream.read_exact(&mut magic))
+            .await
+            .map_err(|_| tetherly_net::NetError::Timeout)??;
+        if magic == FILE_REVERSE_PULL_MAGIC {
+            self.handle_reverse_pull(stream, peer_addr).await
+        } else {
+            let prefixed = PrefixedStream {
+                prefix: magic,
+                pos: 0,
+                inner: stream,
+            };
+            self.accept_file_stream(prefixed, peer_addr).await
+        }
+    }
+
+    async fn handle_reverse_pull(
+        &self,
+        mut stream: TcpStream,
+        peer_addr: SocketAddr,
+    ) -> Result<(), tetherly_net::NetError> {
+        let (token, tid, start) = tokio::time::timeout(FILE_HEADER_TIMEOUT, async {
+            let mut token = [0u8; 32];
+            stream.read_exact(&mut token).await?;
+            let mut len_buf = [0u8; 2];
+            stream.read_exact(&mut len_buf).await?;
+            let tid_len = u16::from_be_bytes(len_buf) as usize;
+            if tid_len == 0 || tid_len > 128 {
+                return Err(tetherly_net::NetError::Handshake);
+            }
+            let mut tid_bytes = vec![0u8; tid_len];
+            stream.read_exact(&mut tid_bytes).await?;
+            let tid =
+                String::from_utf8(tid_bytes).map_err(|_| tetherly_net::NetError::Handshake)?;
+            let mut start_buf = [0u8; 8];
+            stream.read_exact(&mut start_buf).await?;
+            let start = u64::from_be_bytes(start_buf);
+            Ok::<_, tetherly_net::NetError>((token, tid, start))
+        })
+        .await
+        .map_err(|_| tetherly_net::NetError::Timeout)??;
+
+        // Peek peer without removing from `pending_out` so an unauthenticated
+        // probe cannot pop a legitimate pending offer.
+        let peer_id = {
+            let pending = self.shared.pending_out.lock().expect("pending");
+            match pending.get(&tid) {
+                Some(entry) => entry.peer.clone(),
+                None => {
+                    warn!(transfer = %tid, %peer_addr, "reverse pull for unknown transfer");
+                    return Err(tetherly_net::NetError::File("unknown transfer".into()));
+                }
+            }
+        };
+        let expected_token = match self.file_token_for(&peer_id, &tid) {
+            Some(tok) => tok,
+            None => {
+                warn!(transfer = %tid, peer = %peer_id, %peer_addr, "reverse pull for offline peer");
+                return Err(tetherly_net::NetError::File("peer offline".into()));
+            }
+        };
+        let mut diff = 0u8;
+        for (a, b) in token.iter().zip(expected_token.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            warn!(transfer = %tid, peer = %peer_id, %peer_addr, "reverse pull token mismatch");
+            return Err(tetherly_net::NetError::Handshake);
+        }
+
+        let (outbound, mut cancel_rx) = {
+            let mut cancels = self.shared.transfer_cancels.lock().expect("cancels");
+            let mut pending = self.shared.pending_out.lock().expect("pending");
+            let mut transfers = self.shared.active_transfers.lock().expect("transfers");
+
+            if transfers
+                .get(&tid)
+                .is_some_and(|t| t.phase == TransferPhase::Failed)
+            {
+                pending.remove(&tid);
+                return Err(tetherly_net::NetError::File("cancelled by user".into()));
+            }
+            let Some(outbound) = pending.remove(&tid) else {
+                return Err(tetherly_net::NetError::File(
+                    "transfer no longer pending".into(),
+                ));
+            };
+            if outbound.peer != peer_id {
+                return Err(tetherly_net::NetError::Handshake);
+            }
+            if start > outbound.size
+                || (start > 0 && start % tetherly_net::filechan::CHUNK as u64 != 0)
+            {
+                warn!(
+                    transfer = %tid,
+                    start,
+                    size = outbound.size,
+                    "reverse pull invalid resume offset"
+                );
+                drop(transfers);
+                drop(pending);
+                drop(cancels);
+                self.set_transfer_phase(
+                    &tid,
+                    TransferPhase::Failed,
+                    Some("invalid resume offset".into()),
+                );
+                return Err(tetherly_net::NetError::Handshake);
+            }
+            let now = self.shared.clock.unix_ms();
+            if let Some(t) = transfers.get_mut(&tid) {
+                t.transferred = start;
+                if start > 0 {
+                    t.resume_offset = Some(start);
+                    t.is_resumed = true;
+                }
+                t.phase = TransferPhase::Transferring;
+                t.updated_ms = now;
+            }
+            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+            cancels.insert(tid.clone(), cancel_tx);
+            (outbound, cancel_rx)
+        };
+
+        let send_fut =
+            self.send_outbound_over_stream(&mut stream, &tid, outbound, start, &expected_token);
+        let res = tokio::select! {
+            _ = &mut cancel_rx => {
+                info!(transfer = %tid, "reverse-pull outbound transfer cancelled by user");
+                self.shared.transfer_cancels.lock().expect("cancels").remove(&tid);
+                self.set_transfer_phase(
+                    &tid,
+                    TransferPhase::Failed,
+                    Some("cancelled by user".into()),
+                );
+                return Err(tetherly_net::NetError::File("cancelled by user".into()));
+            }
+            r = send_fut => {
+                self.shared.transfer_cancels.lock().expect("cancels").remove(&tid);
+                r
+            }
+        };
+
+        match res {
+            Ok(()) => {
+                self.set_transfer_phase(&tid, TransferPhase::Completed, None);
+                Ok(())
+            }
+            Err(e) => {
+                warn!(%e, transfer = %tid, "reverse-pull file data send failed");
+                self.set_transfer_phase(&tid, TransferPhase::Failed, Some(e.to_string()));
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn accept_file(
+        &self,
+        stream: TcpStream,
+        addr: SocketAddr,
+    ) -> Result<(), tetherly_net::NetError> {
+        self.accept_file_stream(stream, addr).await
+    }
+
+    async fn accept_file_stream<S>(
+        &self,
+        mut stream: S,
+        _addr: SocketAddr,
+    ) -> Result<(), tetherly_net::NetError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
         // Header is unauthenticated (id/total/start). It only names the
         // transfer; the token (HKDF over the Noise handshake + transfer_id)
         // gates every chunk, so a forged id simply fails to decrypt.
@@ -2453,17 +2671,22 @@ impl Node {
                 pending.remove(transfer_id);
                 return;
             }
-            let Some(outbound) = pending.remove(transfer_id) else {
+            let Some(outbound) = pending.get(transfer_id) else {
                 return;
             };
 
             let start = decision.resume_from.unwrap_or(0);
             if start > outbound.size {
                 warn!(transfer = %transfer_id, "resume offset beyond local data; aborting");
-                t.phase = TransferPhase::Failed;
-                t.error = Some("invalid resume offset".into());
-                t.speed_bps = 0;
-                t.updated_ms = self.shared.clock.unix_ms();
+                pending.remove(transfer_id);
+                drop(transfers);
+                drop(pending);
+                drop(cancels);
+                self.set_transfer_phase(
+                    transfer_id,
+                    TransferPhase::Failed,
+                    Some("invalid resume offset".into()),
+                );
                 return;
             }
 
@@ -2473,6 +2696,7 @@ impl Node {
             if start == outbound.size && start > 0 && !streamed {
                 // v0.3.1: the receiver already holds this content (dedupe);
                 // nothing to send.
+                pending.remove(transfer_id);
                 t.transferred = start;
                 t.phase = TransferPhase::Transferring;
                 t.updated_ms = now;
@@ -2483,6 +2707,35 @@ impl Node {
                 self.set_transfer_phase(transfer_id, TransferPhase::Completed, None);
                 return;
             }
+            if start > 0 && start % tetherly_net::filechan::CHUNK as u64 != 0 {
+                warn!(transfer = %transfer_id, start, "unaligned resume offset; aborting");
+                pending.remove(transfer_id);
+                drop(transfers);
+                drop(pending);
+                drop(cancels);
+                self.set_transfer_phase(
+                    transfer_id,
+                    TransferPhase::Failed,
+                    Some("invalid resume offset".into()),
+                );
+                return;
+            }
+            if decision.reverse_pull {
+                // Peer behind NAT/relay will pull chunks directly via `TFLR`
+                // on `RelayChannel::File` or TCP `file_port`; keep `pending_out`
+                // armed until the peer pulls or TTL/cancel clears it.
+                t.transferred = start;
+                if start > 0 {
+                    t.resume_offset = Some(start);
+                    t.is_resumed = true;
+                }
+                t.phase = TransferPhase::Transferring;
+                t.updated_ms = now;
+                debug!(transfer = %transfer_id, start, "outbound transfer armed for reverse pull");
+                return;
+            }
+
+            let outbound = pending.remove(transfer_id).expect("checked above");
             t.transferred = start;
             if start > 0 {
                 t.resume_offset = Some(start);
@@ -2624,16 +2877,70 @@ impl Node {
         });
     }
 
-    /// v0.4.1: send the folder tar of `scan` from `start` as it is
-    /// generated, then the digest trailer. The generator runs ahead on a
-    /// blocking thread; on a resume it re-hashes the prefix before the data
-    /// channel opens. A folder changed since the scan aborts without a
-    /// trailer, so the receiver never accepts it.
-    #[allow(clippy::too_many_arguments)]
-    async fn send_dir_stream(
+    async fn send_outbound_over_stream(
         &self,
-        peer_addr: SocketAddr,
-        file_port: u16,
+        stream: &mut TcpStream,
+        transfer_id: &str,
+        outbound: OutboundFile,
+        start: u64,
+        token: &[u8; 32],
+    ) -> Result<(), tetherly_net::NetError> {
+        match outbound.source {
+            OutboundSource::Path(p) => {
+                let mut f = tokio::fs::File::open(&p).await?;
+                if start > 0 {
+                    use tokio::io::AsyncSeekExt;
+                    if let Err(e) = f.seek(std::io::SeekFrom::Start(start)).await {
+                        warn!(%e, transfer = %transfer_id, "failed to seek in source file");
+                        return Err(tetherly_net::NetError::Io(e));
+                    }
+                }
+                let node_prog = self.clone_handle();
+                let tid_prog = transfer_id.to_string();
+                let mut file_reader = tokio::io::BufReader::with_capacity(256 * 1024, f);
+                tetherly_net::filechan::send_stream_from_with_progress(
+                    &mut file_reader,
+                    stream,
+                    token,
+                    transfer_id,
+                    outbound.size,
+                    start,
+                    move |offset, len| {
+                        node_prog.update_transfer_progress(&tid_prog, offset + len as u64);
+                        node_prog.shared.telemetry.record_file_tx(len as u64);
+                        Ok(())
+                    },
+                )
+                .await
+            }
+            OutboundSource::Bytes(ref b) => {
+                let res = tetherly_net::filechan::send_chunks_from(
+                    stream,
+                    token,
+                    transfer_id,
+                    outbound.size,
+                    start,
+                    &b[start as usize..],
+                )
+                .await;
+                if res.is_ok() {
+                    self.update_transfer_progress(transfer_id, outbound.size);
+                    self.shared
+                        .telemetry
+                        .record_file_tx(outbound.size.saturating_sub(start));
+                }
+                res
+            }
+            OutboundSource::Dir(scan) => {
+                self.send_dir_over_stream(stream, token, transfer_id, scan, start)
+                    .await
+            }
+        }
+    }
+
+    async fn send_dir_over_stream(
+        &self,
+        stream: &mut TcpStream,
         token: &[u8; 32],
         transfer_id: &str,
         scan: std::sync::Arc<super::bundle::DirScan>,
@@ -2643,15 +2950,11 @@ impl Node {
         let total = scan.total;
         let (mut reader, generator) = super::bundle::spawn_dir_stream(scan, start);
         reader.prime().await;
-        let dest = SocketAddr::new(peer_addr.ip(), file_port);
-        let mut stream = tokio::time::timeout(FILE_CONNECT_TIMEOUT, TcpStream::connect(dest))
-            .await
-            .map_err(|_| NetError::Timeout)??;
         let node_prog = self.clone_handle();
         let tid_prog = transfer_id.to_string();
         let sent = tetherly_net::filechan::send_stream_from_with_progress(
             &mut reader,
-            &mut stream,
+            stream,
             token,
             transfer_id,
             total,
@@ -2671,14 +2974,8 @@ impl Node {
             .and_then(|r| r);
         match (sent, generated) {
             (Ok(()), Ok(digest)) => {
-                tetherly_net::filechan::send_digest_trailer(
-                    &mut stream,
-                    token,
-                    transfer_id,
-                    &digest,
-                )
-                .await?;
-                use tokio::io::AsyncWriteExt;
+                tetherly_net::filechan::send_digest_trailer(stream, token, transfer_id, &digest)
+                    .await?;
                 stream.flush().await?;
                 Ok(())
             }
@@ -2689,6 +2986,30 @@ impl Node {
             // cause; any channel error is its consequence (early EOF).
             (_, Err(g)) => Err(NetError::File(g.to_string())),
         }
+    }
+
+    /// v0.4.1: send the folder tar of `scan` from `start` as it is
+    /// generated, then the digest trailer. The generator runs ahead on a
+    /// blocking thread; on a resume it re-hashes the prefix before the data
+    /// channel opens. A folder changed since the scan aborts without a
+    /// trailer, so the receiver never accepts it.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_dir_stream(
+        &self,
+        peer_addr: SocketAddr,
+        file_port: u16,
+        token: &[u8; 32],
+        transfer_id: &str,
+        scan: std::sync::Arc<super::bundle::DirScan>,
+        start: u64,
+    ) -> Result<(), tetherly_net::NetError> {
+        use tetherly_net::NetError;
+        let dest = SocketAddr::new(peer_addr.ip(), file_port);
+        let mut stream = tokio::time::timeout(FILE_CONNECT_TIMEOUT, TcpStream::connect(dest))
+            .await
+            .map_err(|_| NetError::Timeout)??;
+        self.send_dir_over_stream(&mut stream, token, transfer_id, scan, start)
+            .await
     }
 
     /// Send file bytes from `start` (the resume offset) to the end of `data`,
@@ -3039,6 +3360,7 @@ impl Node {
         let reject_decision = tetherly_core::FileDecision {
             transfer_id: transfer_id.to_string(),
             resume_from: None,
+            reverse_pull: false,
         };
         if let Ok(frame) = reject_decision.reject_frame() {
             let _ = self.send_to(&peer_to_notify, frame).await;
@@ -3912,6 +4234,7 @@ mod dedupe_tests {
         node.on_peer_accepted_file(&FileDecision {
             transfer_id: tid.clone(),
             resume_from: Some(3),
+            reverse_pull: false,
         })
         .await;
         let t = node.transfer_by_id(&tid).unwrap();
