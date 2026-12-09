@@ -110,13 +110,15 @@ jobs:
           test -f "$LIB_PATH"
           HEADER_SYMS="$(grep -oE '\btetherly_[a-z0-9_]+\(' crates/tetherly-android/include/tetherly_mobile.h | tr -d '(' | sort -u)"
           HEADER_COUNT="$(echo "$HEADER_SYMS" | wc -l | tr -d ' ')"
-          test "$HEADER_COUNT" -eq 44
+          test "$HEADER_COUNT" -eq 45
           HOST_TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
           LLVM_NM="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/llvm-nm"
           EXPORTED_SYMS="$("$LLVM_NM" --extern-only --defined-only "$LIB_PATH")"
           for sym in $HEADER_SYMS; do
             echo "$EXPORTED_SYMS" | grep -qE "[[:space:]]_?${sym}$" || { echo "Missing C-ABI symbol: $sym"; exit 1; }
           done
+      - name: run TetherlyIOSCore Swift unit tests
+        run: swift test --package-path ios/TetherlyIOSCore
       - name: build TetherlyIOS Swift package for iOS Simulator
         run: |
           cd ios/TetherlyIOS

@@ -5,6 +5,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import SwiftUI
+import TetherlyIOSCore
 import UIKit
 
 /// UIView backed directly by `AVSampleBufferDisplayLayer` for hardware-accelerated H.264 playback.
@@ -81,7 +82,7 @@ public struct VideoDisplayView: UIViewRepresentable {
         coordinator.stop()
     }
 
-    public final class Coordinator {
+    public final class Coordinator: @unchecked Sendable {
         var onVideoSizeChanged: ((UInt32, UInt32) -> Void)?
 
         private weak var displayView: SampleBufferDisplayUIView?
@@ -91,6 +92,7 @@ public struct VideoDisplayView: UIViewRepresentable {
         )
         private let stateLock = NSLock()
         private var running = false
+        private var activeObserver: NSObjectProtocol?
 
         private var lastGeneration: UInt64 = 0
         private var lastWidth: UInt32 = 0
@@ -104,6 +106,10 @@ public struct VideoDisplayView: UIViewRepresentable {
             self.onVideoSizeChanged = onVideoSizeChanged
         }
 
+        deinit {
+            removeActiveObserver()
+        }
+
         func attach(displayView: SampleBufferDisplayUIView) {
             self.displayView = displayView
         }
@@ -115,7 +121,12 @@ public struct VideoDisplayView: UIViewRepresentable {
                 return
             }
             running = true
+            let needsObserver = (activeObserver == nil)
             stateLock.unlock()
+
+            if needsObserver {
+                installActiveObserver()
+            }
 
             decodeQueue.async { [weak self] in
                 self?.decodeLoop()
@@ -128,8 +139,69 @@ public struct VideoDisplayView: UIViewRepresentable {
             running = false
             stateLock.unlock()
 
+            removeActiveObserver()
+
             if wasRunning {
-                resetDecoderState(flushLayer: true)
+                flushDisplayLayer()
+                decodeQueue.async { [weak self] in
+                    self?.resetDecoderState(flushLayer: false)
+                }
+            }
+        }
+
+        private func installActiveObserver() {
+            let obs = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleDidBecomeActive()
+            }
+
+            stateLock.lock()
+            if !running {
+                stateLock.unlock()
+                NotificationCenter.default.removeObserver(obs)
+                return
+            }
+            let old = activeObserver
+            activeObserver = obs
+            stateLock.unlock()
+
+            if let old {
+                NotificationCenter.default.removeObserver(old)
+            }
+        }
+
+        private func removeActiveObserver() {
+            stateLock.lock()
+            let old = activeObserver
+            activeObserver = nil
+            stateLock.unlock()
+
+            if let old {
+                NotificationCenter.default.removeObserver(old)
+            }
+        }
+
+        private func handleDidBecomeActive() {
+            guard isRunning else { return }
+            if let layer = displayView?.displayLayer {
+                if #available(iOS 17.0, *) {
+                    let renderer = layer.sampleBufferRenderer
+                    if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                        renderer.flush()
+                    }
+                } else {
+                    if layer.status == .failed || layer.requiresFlushToResumeDecoding {
+                        layer.flush()
+                    }
+                }
+            }
+            decodeQueue.async { [weak self] in
+                guard let self, self.isRunning else { return }
+                self.awaitingIDR = true
+                TetherlyBridge.requestKeyframe()
             }
         }
 
@@ -163,7 +235,7 @@ public struct VideoDisplayView: UIViewRepresentable {
                     }
                 }
 
-                if frame.discontinuity {
+                if frame.discontinuity && !frame.isIDR {
                     resetDecoderState(flushLayer: true)
                     TetherlyBridge.requestKeyframe()
                 }
@@ -173,7 +245,7 @@ public struct VideoDisplayView: UIViewRepresentable {
         }
 
         private func processAnnexBFrame(_ frame: H264PackedFrame) {
-            let nalUnits = Self.splitAnnexBNALUnits(frame.annexB)
+            let nalUnits = AnnexBParser.splitNALUnits(frame.annexB)
             guard !nalUnits.isEmpty else { return }
 
             var vclUnits: [Data] = []
@@ -337,19 +409,25 @@ public struct VideoDisplayView: UIViewRepresentable {
             }
 
             DispatchQueue.main.async { [weak self] in
-                guard let layer = self?.displayView?.displayLayer else { return }
+                guard let self, let layer = self.displayView?.displayLayer else { return }
                 if #available(iOS 17.0, *) {
                     let renderer = layer.sampleBufferRenderer
-                    if renderer.status == .failed {
+                    if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
                         renderer.flush()
-                        TetherlyBridge.requestKeyframe()
+                        self.decodeQueue.async { [weak self] in
+                            self?.awaitingIDR = true
+                            TetherlyBridge.requestKeyframe()
+                        }
                         return
                     }
                     renderer.enqueue(sampleBuffer)
                 } else {
-                    if layer.status == .failed {
+                    if layer.status == .failed || layer.requiresFlushToResumeDecoding {
                         layer.flush()
-                        TetherlyBridge.requestKeyframe()
+                        self.decodeQueue.async { [weak self] in
+                            self?.awaitingIDR = true
+                            TetherlyBridge.requestKeyframe()
+                        }
                         return
                     }
                     layer.enqueue(sampleBuffer)
@@ -364,6 +442,10 @@ public struct VideoDisplayView: UIViewRepresentable {
             cachedPPS = nil
 
             guard flushLayer else { return }
+            flushDisplayLayer()
+        }
+
+        private func flushDisplayLayer() {
             DispatchQueue.main.async { [weak self] in
                 guard let layer = self?.displayView?.displayLayer else { return }
                 if #available(iOS 17.0, *) {
@@ -372,44 +454,6 @@ public struct VideoDisplayView: UIViewRepresentable {
                     layer.flush()
                 }
             }
-        }
-
-        /// Split an H.264 Annex-B byte stream into individual NAL units (3-byte & 4-byte start codes).
-        private static func splitAnnexBNALUnits(_ data: Data) -> [Data] {
-            var units: [Data] = []
-            data.withUnsafeBytes { rawBuf in
-                let bytes = rawBuf.bindMemory(to: UInt8.self)
-                let count = bytes.count
-                guard count >= 4 else { return }
-
-                var i = 0
-                var currentStart: Int?
-
-                while i < count {
-                    let startCodeLen: Int
-                    if i + 3 < count,
-                       bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 0, bytes[i + 3] == 1 {
-                        startCodeLen = 4
-                    } else if i + 2 < count,
-                              bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
-                        startCodeLen = 3
-                    } else {
-                        i += 1
-                        continue
-                    }
-
-                    if let start = currentStart, start < i {
-                        units.append(data.subdata(in: start..<i))
-                    }
-                    i += startCodeLen
-                    currentStart = i
-                }
-
-                if let start = currentStart, start < count {
-                    units.append(data.subdata(in: start..<count))
-                }
-            }
-            return units
         }
     }
 }

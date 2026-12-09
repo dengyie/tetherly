@@ -27,3 +27,6 @@ android/app/src/main/jniLibs/
 # ui/index.html).
 client/node_modules/
 __pycache__/
+# Built locally by scripts/build-ios-xcframework.sh and XcodeGen; never committed.
+ios/TetherlyIOS/Frameworks/TetherlyMobile.xcframework/
+ios/App/*.xcodeproj/

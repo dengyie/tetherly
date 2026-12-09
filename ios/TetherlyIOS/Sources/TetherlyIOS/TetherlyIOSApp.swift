@@ -16,6 +16,7 @@ public struct TetherlyIOSApp: App {
 }
 
 public struct TetherlyRootView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var bridge = TetherlyBridge()
     @StateObject private var lanBrowser = LanBrowser()
     @State private var incomingPairUri: String?
@@ -35,6 +36,12 @@ public struct TetherlyRootView: View {
             // Extension (`SampleHandler`) over App Group `mirror.sock`.
             // If targeting `#available(iOS 27.0, *)` in the future with in-app ScreenCaptureKit
             // (`SCStream`), frames can feed `tetherly_mirror_push_h264` directly without IPC.
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                bridge.syncLocalClipboardIfNeeded()
+                bridge.refreshStatus()
+            }
         }
         .onOpenURL { url in
             if url.scheme?.lowercased() == "tetherly" {

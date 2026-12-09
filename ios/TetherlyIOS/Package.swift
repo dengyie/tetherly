@@ -12,6 +12,9 @@ let package = Package(
             targets: ["TetherlyIOS"]
         )
     ],
+    dependencies: [
+        .package(path: "../TetherlyIOSCore")
+    ],
     targets: [
         // C-ABI header module wrapping crates/tetherly-android/include/tetherly_mobile.h.
         // In the Xcode app project, also link TetherlyMobile.xcframework (built via
@@ -22,16 +25,21 @@ let package = Package(
         ),
         .target(
             name: "TetherlyIOS",
-            dependencies: ["CTetherlyMobile"],
+            dependencies: [
+                "CTetherlyMobile",
+                .product(name: "TetherlyIOSCore", package: "TetherlyIOSCore")
+            ],
             path: "Sources/TetherlyIOS",
             swiftSettings: [
                 .define("TETHERLY_IOS")
             ],
             linkerSettings: [
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("Network"),
+                .linkedFramework("QuickLook"),
                 .linkedFramework("ReplayKit"),
                 .linkedFramework("UIKit"),
                 .linkedFramework("VideoToolbox"),

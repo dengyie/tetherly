@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Canonical C-ABI (`tetherly_mobile.h`) for iOS / Swift and other native hosts.
-//! Matches all 44 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
+//! Matches all 45 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -10,7 +10,9 @@ use std::ptr;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::client::{AndroidClient, RelayTarget, SessionHandle, STATE_ERROR, STATE_IDLE};
+use crate::client::{
+    load_or_create_device_id, AndroidClient, RelayTarget, SessionHandle, STATE_ERROR, STATE_IDLE,
+};
 use crate::mirror_host::{MirrorHostConfig, MirrorHostHandle, MIRROR_IDLE};
 use crate::qr::{parse_pair_uri, PairUri};
 use crate::rd_viewer::{RemoteViewerHandle, RD_IDLE};
@@ -195,6 +197,18 @@ pub extern "C" fn tetherly_init(
             platform,
         });
         string_to_c("")
+    })
+}
+
+/// Return the persisted local mobile device ID (`tdev_...`), or `""` before `tetherly_init()`.
+#[no_mangle]
+pub extern "C" fn tetherly_local_device_id() -> *mut c_char {
+    ffi_guard(string_to_c(""), || {
+        let id = clone_init_cfg()
+            .ok()
+            .and_then(|cfg| load_or_create_device_id(&cfg.data_dir).ok())
+            .unwrap_or_default();
+        string_to_c(&id)
     })
 }
 
@@ -850,6 +864,7 @@ mod tests {
         assert_eq!(take_c_str(tetherly_peer_platform()), "");
         assert_eq!(take_c_str(tetherly_list_hosts()), "[]");
         assert_eq!(take_c_str(tetherly_take_received_files_json()), "");
+        assert_eq!(take_c_str(tetherly_local_device_id()), "");
         assert!(!tetherly_send_clip(ptr::null()));
         assert!(!tetherly_reject_pull_mirror(ptr::null(), ptr::null()));
 
@@ -890,6 +905,13 @@ mod tests {
             )),
             ""
         );
+
+        let local_id = take_c_str(tetherly_local_device_id());
+        assert!(
+            local_id.starts_with("tdev_"),
+            "unexpected local_id: {local_id}"
+        );
+        assert_eq!(take_c_str(tetherly_local_device_id()), local_id);
 
         // parse_pair_uri with relay fields.
         let c_uri = CString::new(

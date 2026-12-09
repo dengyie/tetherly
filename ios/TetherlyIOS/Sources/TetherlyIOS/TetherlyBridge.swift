@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+import AVFoundation
 import CTetherlyMobile
 import Darwin
 import Foundation
+@_exported import TetherlyIOSCore
 import UIKit
 
 public enum TetherlyConnectionState: Int32, Sendable {
@@ -184,26 +186,34 @@ public struct EncoderDirective: Codable, Equatable, Sendable {
     }
 }
 
-public struct H264PackedFrame: Sendable {
-    public let generation: UInt64
-    public let sequence: UInt64
-    public let width: UInt32
-    public let height: UInt32
-    public let isIDR: Bool
-    public let isH264: Bool
-    public let discontinuity: Bool
-    public let annexB: Data
-}
-
 /// Thread-safe bridge between SwiftUI / VideoToolbox / ReplayKit and the Rust C-ABI (`tetherly_mobile.h`).
 @MainActor
 public final class TetherlyBridge: ObservableObject {
-    public static let appGroupID = "group.app.tetherly.shared"
-    public static let broadcastExtensionBundleID = "app.tetherly.ios.BroadcastUpload"
+    public static var appGroupID: String {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "TetherlyAppGroupID") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "group.app.tetherly.shared"
+    }
+
+    public static var broadcastExtensionBundleID: String {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "TetherlyBroadcastExtensionBundleID") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "app.tetherly.ios.BroadcastUpload"
+    }
+
     public static let mirrorSocketFileName = "mirror.sock"
 
     @Published public private(set) var initialized = false
     @Published public private(set) var initError: String?
+    @Published public private(set) var localDeviceId: String = ""
     @Published public private(set) var connectionState: TetherlyConnectionState = .idle
     @Published public private(set) var connectedPeer: String = ""
     @Published public private(set) var lastError: String = ""
@@ -221,12 +231,14 @@ public final class TetherlyBridge: ObservableObject {
     @Published public private(set) var mirrorState: TetherlyMirrorState = .idle
     @Published public private(set) var mirrorLastError: String = ""
     @Published public private(set) var mirrorFrameCount: UInt64 = 0
+    @Published public private(set) var mirrorAudioFrameCount: UInt64 = 0
     @Published public private(set) var pendingPullMirrorRequests: [PullMirrorRequest] = []
     @Published public private(set) var receivedFiles: [ReceivedFile] = []
 
     @Published public var clipboardSyncEnabled = true
 
     private var lastSyncedClipboard: String = ""
+    private var inboxDirectoryURL: URL?
     private let cleanup = BridgeCleanup()
 
     private final class BridgeCleanup: @unchecked Sendable {
@@ -335,7 +347,9 @@ public final class TetherlyBridge: ObservableObject {
         let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dataDir = docsURL.appendingPathComponent("tetherly", isDirectory: true)
+        let inboxDir = dataDir.appendingPathComponent("inbox", isDirectory: true)
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
 
         let deviceName = UIDevice.current.name.isEmpty ? "iPhone" : UIDevice.current.name
         let err = dataDir.path.withCString { dirPtr in
@@ -347,9 +361,12 @@ public final class TetherlyBridge: ObservableObject {
         }
 
         if err.isEmpty {
+            inboxDirectoryURL = inboxDir
             initialized = true
             initError = nil
+            localDeviceId = Self.consumeCString(tetherly_local_device_id())
             reloadHosts()
+            reloadInboxFiles()
             startClipboardObserver()
             startPolling()
             startMirrorSocketServer()
@@ -455,7 +472,65 @@ public final class TetherlyBridge: ObservableObject {
     }
 
     public func dismissReceivedFile(id: String) {
+        deleteReceivedFile(id: id, removeFromDisk: false)
+    }
+
+    public func deleteReceivedFile(id: String, removeFromDisk: Bool) {
+        if removeFromDisk,
+           let file = receivedFiles.first(where: { $0.id == id }),
+           let inboxDir = inboxDirectoryURL {
+            let inboxPath = inboxDir.standardizedFileURL.path
+            let targetURL = URL(fileURLWithPath: file.path).standardizedFileURL
+            let targetPath = targetURL.path
+            let prefix = inboxPath.hasSuffix("/") ? inboxPath : inboxPath + "/"
+            if targetPath.hasPrefix(prefix) {
+                try? FileManager.default.removeItem(at: targetURL)
+            }
+        }
         receivedFiles.removeAll { $0.id == id }
+    }
+
+    public func reloadInboxFiles() {
+        guard let inboxDir = inboxDirectoryURL else { return }
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: inboxDir,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        var scanned: [(date: Date, file: ReceivedFile)] = []
+        for url in urls {
+            let name = url.lastPathComponent
+            if name.hasSuffix(".part") { continue }
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true else {
+                continue
+            }
+            let size = UInt64(max(0, values.fileSize ?? 0))
+            let modDate = values.contentModificationDate ?? Date.distantPast
+            let file = ReceivedFile(
+                id: "disk:\(name)",
+                name: name,
+                path: url.path,
+                size: size,
+                isApk: url.pathExtension.lowercased() == "apk"
+            )
+            scanned.append((modDate, file))
+        }
+        scanned.sort { $0.date > $1.date }
+
+        for entry in scanned {
+            if !receivedFiles.contains(where: { $0.id == entry.file.id || $0.path == entry.file.path }) {
+                receivedFiles.append(entry.file)
+            }
+        }
+    }
+
+    public func syncLocalClipboardIfNeeded() {
+        handleLocalPasteboardChanged()
     }
 
     // MARK: - Remote Desktop (Phone -> Desktop)
@@ -517,33 +592,59 @@ public final class TetherlyBridge: ObservableObject {
         let bytes = tetherly_rd_poll_h264(afterGen, timeoutMs)
         defer { tetherly_bytes_free(bytes) }
 
-        guard let ptr = bytes.ptr, bytes.len > 28 else {
+        guard let ptr = bytes.ptr, bytes.len > VideoPacketCodec.headerSize else {
             return nil
         }
+        return VideoPacketCodec.parseH264PackedFrame(Data(bytes: ptr, count: bytes.len))
+    }
 
-        let buf = UnsafeBufferPointer(start: ptr, count: bytes.len)
-        let gen = readUInt64LE(buf, offset: 0)
-        let seq = readUInt64LE(buf, offset: 8)
-        let w = readUInt32LE(buf, offset: 16)
-        let h = readUInt32LE(buf, offset: 20)
-        let flags = readUInt32LE(buf, offset: 24)
-        let annexB = Data(bytes: ptr.advanced(by: 28), count: bytes.len - 28)
+    /// Blocking background poll for the next PCM S16LE audio chunk from Rust.
+    public nonisolated static func pollAudioPacket(afterGen: UInt64, timeoutMs: UInt64) -> AudioPackedPacket? {
+        let bytes = tetherly_rd_poll_audio(afterGen, timeoutMs)
+        defer { tetherly_bytes_free(bytes) }
 
-        return H264PackedFrame(
-            generation: gen,
-            sequence: seq,
-            width: w,
-            height: h,
-            isIDR: (flags & 1) != 0,
-            isH264: (flags & 2) != 0,
-            discontinuity: (flags & 4) != 0,
-            annexB: annexB
-        )
+        guard let ptr = bytes.ptr, bytes.len > AudioPacketCodec.headerSize else {
+            return nil
+        }
+        return AudioPacketCodec.parseAudioPackedPacket(Data(bytes: ptr, count: bytes.len))
+    }
+
+    @discardableResult
+    public nonisolated static func pushMirrorH264(
+        width: UInt32,
+        height: UInt32,
+        isIDR: Bool,
+        annexB: Data
+    ) -> Bool {
+        guard !annexB.isEmpty else { return false }
+        return annexB.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return tetherly_mirror_push_h264(width, height, isIDR, base, annexB.count)
+        }
+    }
+
+    @discardableResult
+    public nonisolated static func pushMirrorAudio(
+        ptsUs: UInt64,
+        sampleRate: UInt32,
+        channels: UInt8,
+        pcm: Data
+    ) -> Bool {
+        guard !pcm.isEmpty else { return false }
+        return pcm.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return tetherly_mirror_push_audio(ptsUs, sampleRate, channels, base, pcm.count)
+        }
+    }
+
+    public nonisolated static func takeMirrorInputsJson() -> String {
+        Self.consumeCString(tetherly_mirror_take_inputs_json())
     }
 
     // MARK: - Reverse Screen Mirror (Phone -> Desktop)
 
     public func stopMirror() {
+        cleanup.getMirrorServer()?.requestStopActiveBroadcast()
         tetherly_mirror_stop()
         refreshStatus()
     }
@@ -568,6 +669,11 @@ public final class TetherlyBridge: ObservableObject {
             onFrameCount: { [weak self] frameCount in
                 Task { @MainActor [weak self] in
                     self?.mirrorFrameCount = frameCount
+                }
+            },
+            onAudioFrameCount: { [weak self] audioCount in
+                Task { @MainActor [weak self] in
+                    self?.mirrorAudioFrameCount = audioCount
                 }
             },
             onStateChange: { [weak self] errMsg in
@@ -649,8 +755,8 @@ public final class TetherlyBridge: ObservableObject {
         if connectionState == .connected {
             pollInboundClipboard()
             pollPullMirrorRequests()
-            pollReceivedFiles()
         }
+        pollReceivedFiles()
     }
 
     private func pollInboundClipboard() {
@@ -678,9 +784,6 @@ public final class TetherlyBridge: ObservableObject {
         for req in reqs where !pendingPullMirrorRequests.contains(where: { $0.sessionId == req.sessionId }) {
             pendingPullMirrorRequests.append(req)
         }
-        if let latest = pendingPullMirrorRequests.last {
-            cleanup.setPendingPullSessionId(latest.sessionId)
-        }
     }
 
     private func pollReceivedFiles() {
@@ -690,8 +793,14 @@ public final class TetherlyBridge: ObservableObject {
               let files = try? JSONDecoder().decode([ReceivedFile].self, from: data) else {
             return
         }
-        for file in files where !receivedFiles.contains(where: { $0.id == file.id }) {
-            receivedFiles.append(file)
+        for file in files {
+            if let existingIdx = receivedFiles.firstIndex(where: { $0.id == file.id || $0.path == file.path }) {
+                if receivedFiles[existingIdx].id != file.id {
+                    receivedFiles[existingIdx] = file
+                }
+            } else {
+                receivedFiles.insert(file, at: 0)
+            }
         }
     }
 
@@ -700,46 +809,130 @@ public final class TetherlyBridge: ObservableObject {
         defer { tetherly_string_free(ptr) }
         return String(cString: ptr)
     }
+}
 
-    private nonisolated static func readUInt32LE(_ buf: UnsafeBufferPointer<UInt8>, offset: Int) -> UInt32 {
-        UInt32(buf[offset])
-            | (UInt32(buf[offset + 1]) << 8)
-            | (UInt32(buf[offset + 2]) << 16)
-            | (UInt32(buf[offset + 3]) << 24)
+// MARK: - Background Keepalive & App Group Unix Domain Socket Server
+
+/// Minimal silent `AVAudioEngine` + `AVAudioSourceNode` keepalive used solely while an active ReplayKit
+/// broadcast client is connected so iOS does not suspend `MirrorSocketServer` after 30s in the background.
+private final class MirrorBackgroundKeepalive: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var running = false
+
+    func start() {
+        lock.lock()
+        if running {
+            lock.unlock()
+            return
+        }
+        running = true
+        lock.unlock()
+
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true)
+
+        let newEngine = AVAudioEngine()
+        let outFormat = newEngine.outputNode.outputFormat(forBus: 0)
+        let format: AVAudioFormat
+        if outFormat.sampleRate > 0 && outFormat.channelCount > 0 {
+            format = outFormat
+        } else if let fallback = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1) {
+            format = fallback
+        } else {
+            lock.lock()
+            running = false
+            lock.unlock()
+            return
+        }
+
+        let node = AVAudioSourceNode(format: format) { isSilence, _, _, outputData in
+            isSilence.pointee = true
+            let abl = UnsafeMutableAudioBufferListPointer(outputData)
+            for buffer in abl {
+                if let ptr = buffer.mData {
+                    memset(ptr, 0, Int(buffer.mDataByteSize))
+                }
+            }
+            return noErr
+        }
+
+        newEngine.attach(node)
+        newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
+
+        do {
+            try newEngine.start()
+        } catch {
+            newEngine.stop()
+            newEngine.detach(node)
+            lock.lock()
+            running = false
+            lock.unlock()
+            return
+        }
+
+        lock.lock()
+        if !running {
+            lock.unlock()
+            newEngine.stop()
+            newEngine.detach(node)
+            return
+        }
+        engine = newEngine
+        sourceNode = node
+        lock.unlock()
     }
 
-    private nonisolated static func readUInt64LE(_ buf: UnsafeBufferPointer<UInt8>, offset: Int) -> UInt64 {
-        let lo = UInt64(readUInt32LE(buf, offset: offset))
-        let hi = UInt64(readUInt32LE(buf, offset: offset + 4))
-        return lo | (hi << 32)
+    func stop() {
+        lock.lock()
+        let wasRunning = running
+        running = false
+        let oldEngine = engine
+        let oldNode = sourceNode
+        engine = nil
+        sourceNode = nil
+        lock.unlock()
+
+        guard wasRunning || oldEngine != nil else { return }
+        if let oldNode {
+            oldEngine?.detach(oldNode)
+        }
+        oldEngine?.stop()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }
 
-// MARK: - App Group Unix Domain Socket Server
-
-/// Background POSIX `AF_UNIX` stream socket server receiving `[u32le len][u8 is_idr][u16le w][u16le h][annex_b]`
-/// frames from the ReplayKit Broadcast Upload Extension and pushing directly into `tetherly_mirror_push_h264`.
-private final class MirrorSocketServer {
-    private static let maxFrameBytes = 16 * 1024 * 1024
-
+/// Background POSIX `AF_UNIX` stream socket server receiving video & audio packets from the ReplayKit
+/// Broadcast Upload Extension (`SampleHandler`) and forwarding reverse encoder directives back to it.
+private final class MirrorSocketServer: @unchecked Sendable {
     private let socketPath: String
     private let queue = DispatchQueue(label: "app.tetherly.ios.mirror-sock", qos: .userInteractive)
     private let takePullSessionId: @Sendable () -> String?
     private let onFrameCount: @Sendable (UInt64) -> Void
+    private let onAudioFrameCount: @Sendable (UInt64) -> Void
     private let onStateChange: @Sendable (String?) -> Void
 
+    private let clientLock = NSLock()
+    private let writeLock = NSLock()
+    private let keepalive = MirrorBackgroundKeepalive()
+
     private var serverFd: Int32 = -1
+    private var activeClientFd: Int32 = -1
     private var running = false
 
     init(
         socketPath: String,
         takePullSessionId: @escaping @Sendable () -> String?,
         onFrameCount: @escaping @Sendable (UInt64) -> Void,
+        onAudioFrameCount: @escaping @Sendable (UInt64) -> Void,
         onStateChange: @escaping @Sendable (String?) -> Void
     ) {
         self.socketPath = socketPath
         self.takePullSessionId = takePullSessionId
         self.onFrameCount = onFrameCount
+        self.onAudioFrameCount = onAudioFrameCount
         self.onStateChange = onStateChange
     }
 
@@ -756,7 +949,23 @@ private final class MirrorSocketServer {
         if fd >= 0 {
             Darwin.close(fd)
         }
+        clientLock.lock()
+        let clientFd = activeClientFd
+        clientLock.unlock()
+        if clientFd >= 0 {
+            Darwin.shutdown(clientFd, SHUT_RDWR)
+        }
+        keepalive.stop()
         Darwin.unlink(socketPath)
+    }
+
+    func requestStopActiveBroadcast() {
+        clientLock.lock()
+        let fd = activeClientFd
+        clientLock.unlock()
+        guard fd >= 0 else { return }
+        let cmdBytes = MirrorSocketCodec.encodeDirectiveCommand(.stop, arg: 0)
+        _ = writeExact(fd: fd, bytes: cmdBytes)
     }
 
     private func runAcceptLoop() {
@@ -830,12 +1039,26 @@ private final class MirrorSocketServer {
     }
 
     private func handleClient(_ clientFd: Int32) {
-        var header = [UInt8](repeating: 0, count: 9)
+        var header = [UInt8](repeating: 0, count: MirrorSocketCodec.headerSize)
         var payload = [UInt8]()
         var mirrorStarted = false
         var frames: UInt64 = 0
+        var audioFrames: UInt64 = 0
+
+        clientLock.lock()
+        activeClientFd = clientFd
+        clientLock.unlock()
+        keepalive.start()
+        onFrameCount(0)
+        onAudioFrameCount(0)
 
         defer {
+            clientLock.lock()
+            if activeClientFd == clientFd {
+                activeClientFd = -1
+            }
+            clientLock.unlock()
+            keepalive.stop()
             if mirrorStarted {
                 tetherly_mirror_stop()
                 onStateChange(nil)
@@ -843,63 +1066,143 @@ private final class MirrorSocketServer {
         }
 
         while running {
-            guard readExact(fd: clientFd, into: &header, count: 9) else {
+            guard readExact(fd: clientFd, into: &header, count: MirrorSocketCodec.headerSize),
+                  let parsed = MirrorSocketCodec.parsePacketHeader(header) else {
                 break
             }
 
-            let len = Int(UInt32(header[0])
-                | (UInt32(header[1]) << 8)
-                | (UInt32(header[2]) << 16)
-                | (UInt32(header[3]) << 24))
-            let isIdr = header[4] != 0
-            let w = UInt32(UInt16(header[5]) | (UInt16(header[6]) << 8))
-            let h = UInt32(UInt16(header[7]) | (UInt16(header[8]) << 8))
-
-            guard len > 0, len <= Self.maxFrameBytes, w > 0, h > 0 else {
+            if payload.count < parsed.length {
+                payload = [UInt8](repeating: 0, count: parsed.length)
+            }
+            guard readExact(fd: clientFd, into: &payload, count: parsed.length) else {
                 break
             }
 
-            if payload.count < len {
-                payload = [UInt8](repeating: 0, count: len)
-            }
-            guard readExact(fd: clientFd, into: &payload, count: len) else {
-                break
-            }
+            switch parsed.kind {
+            case .videoPFrame, .videoIDR:
+                let w = UInt32(parsed.width)
+                let h = UInt32(parsed.height)
+                let isIdr = parsed.kind == .videoIDR
 
-            if !mirrorStarted {
-                let pullSid = takePullSessionId()?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let startErr: String
-                if let pullSid, !pullSid.isEmpty {
-                    startErr = pullSid.withCString { sidPtr in
-                        TetherlyBridge.consumeCString(tetherly_mirror_start(w, h, false, sidPtr))
+                if !mirrorStarted {
+                    let pullSid = takePullSessionId()?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let startErr: String
+                    if let pullSid, !pullSid.isEmpty {
+                        startErr = pullSid.withCString { sidPtr in
+                            TetherlyBridge.consumeCString(tetherly_mirror_start(w, h, false, sidPtr))
+                        }
+                    } else {
+                        startErr = TetherlyBridge.consumeCString(tetherly_mirror_start(w, h, false, nil))
                     }
-                } else {
-                    startErr = TetherlyBridge.consumeCString(tetherly_mirror_start(w, h, false, nil))
+                    if !startErr.isEmpty {
+                        onStateChange(startErr)
+                        return
+                    }
+                    mirrorStarted = true
+                    onStateChange(nil)
                 }
-                if !startErr.isEmpty {
-                    onStateChange(startErr)
-                    break
+
+                _ = payload.withUnsafeBufferPointer { buf in
+                    tetherly_mirror_push_h264(w, h, isIdr, buf.baseAddress, parsed.length)
                 }
-                mirrorStarted = true
-                onStateChange(nil)
+
+                frames &+= 1
+                if frames == 1 || (frames % 15) == 0 {
+                    onFrameCount(frames)
+                }
+
+            case .audioPCM:
+                guard mirrorStarted else {
+                    continue
+                }
+                let audioData = Data(payload.prefix(parsed.length))
+                if let audio = MirrorSocketCodec.parseAudioPayload(audioData) {
+                    _ = TetherlyBridge.pushMirrorAudio(
+                        ptsUs: audio.ptsUs,
+                        sampleRate: audio.sampleRate,
+                        channels: audio.channels,
+                        pcm: audio.pcm
+                    )
+                    audioFrames &+= 1
+                    if audioFrames == 1 || (audioFrames % 15) == 0 {
+                        onAudioFrameCount(audioFrames)
+                    }
+                }
             }
 
-            _ = payload.withUnsafeBufferPointer { buf in
-                tetherly_mirror_push_h264(w, h, isIdr, buf.baseAddress, len)
-            }
-
-            frames &+= 1
-            if frames == 1 || (frames % 15) == 0 {
-                onFrameCount(frames)
-            }
-
-            let directiveJson = TetherlyBridge.consumeCString(tetherly_mirror_take_directive_json())
-            if !directiveJson.isEmpty,
-               let data = directiveJson.data(using: .utf8),
-               let directive = try? JSONDecoder().decode(EncoderDirective.self, from: data),
-               directive.stop {
+            if mirrorStarted && forwardPendingDirectives(to: clientFd) {
                 break
             }
+        }
+    }
+
+    /// Drains pending encoder directives from Rust and transmits 5B commands back to ReplayKit.
+    /// Returns `true` if a `stop` directive was issued.
+    private func forwardPendingDirectives(to clientFd: Int32) -> Bool {
+        var shouldStop = false
+        while true {
+            let directiveJson = TetherlyBridge.consumeCString(tetherly_mirror_take_directive_json())
+            guard !directiveJson.isEmpty,
+                  let data = directiveJson.data(using: .utf8),
+                  let directive = try? JSONDecoder().decode(EncoderDirective.self, from: data) else {
+                break
+            }
+
+            if directive.requestIdr {
+                _ = writeExact(
+                    fd: clientFd,
+                    bytes: MirrorSocketCodec.encodeDirectiveCommand(.requestIdr, arg: 1)
+                )
+            }
+            if let bitrateKbps = directive.bitrateKbps {
+                _ = writeExact(
+                    fd: clientFd,
+                    bytes: MirrorSocketCodec.encodeDirectiveCommand(.setBitrateKbps, arg: bitrateKbps)
+                )
+            }
+            if let fps = directive.fps {
+                _ = writeExact(
+                    fd: clientFd,
+                    bytes: MirrorSocketCodec.encodeDirectiveCommand(.setFps, arg: UInt32(fps))
+                )
+            }
+            if let scalePct = directive.scalePct {
+                _ = writeExact(
+                    fd: clientFd,
+                    bytes: MirrorSocketCodec.encodeDirectiveCommand(.setScalePct, arg: UInt32(scalePct))
+                )
+            }
+            if directive.stop {
+                _ = writeExact(
+                    fd: clientFd,
+                    bytes: MirrorSocketCodec.encodeDirectiveCommand(.stop, arg: 0)
+                )
+                shouldStop = true
+                break
+            }
+        }
+        return shouldStop
+    }
+
+    private func writeExact(fd: Int32, bytes: [UInt8]) -> Bool {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
+        let total = bytes.count
+        var offset = 0
+        return bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            while offset < total {
+                let n = Darwin.send(fd, base.advanced(by: offset), total - offset, 0)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
         }
     }
 

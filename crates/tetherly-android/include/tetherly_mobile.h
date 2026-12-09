@@ -71,6 +71,12 @@ void tetherly_bytes_free(TetherlyBytes bytes);
 char *tetherly_init(const char *data_dir, const char *device_name, const char *platform);
 
 /**
+ * Return the persisted local mobile device ID ("tdev_..."), or "" before tetherly_init().
+ * Caller must free with tetherly_string_free().
+ */
+char *tetherly_local_device_id(void);
+
+/**
  * Parse a pairing URI (`tetherly://pair?...`) into JSON:
  * {"ok":bool,"addrs":[...],"port":u16,"pin":"...","name":"...","relay_server":"...","relay_token":"...","device_id":"...","error":"..."}.
  * Caller must free with tetherly_string_free().
