@@ -246,6 +246,7 @@ private fun TetherlyMainScreen(
     var prefillPairUri by remember { mutableStateOf("") }
     var pendingPullRequest by remember { mutableStateOf<PullMirrorRequest?>(null) }
     var pendingApkFile by remember { mutableStateOf<ReceivedFile?>(null) }
+    var showAccessibilityGuideDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(incomingPairUri) {
         val uri = incomingPairUri
@@ -301,7 +302,6 @@ private fun TetherlyMainScreen(
             routeKind = session.routeKind()
             deviceId = session.identity
             notifEnabled = isNotificationListenerEnabled(context) && hasPostNotificationsPermission(context)
-            proStatus = AndroidProHelper.inspect(context)
             savedHosts = session.listHosts()
 
             if (isForeground && pendingPullRequest == null) {
@@ -353,6 +353,7 @@ private fun TetherlyMainScreen(
 
     LaunchedEffect(isForeground) {
         if (!isForeground) return@LaunchedEffect
+        proStatus = AndroidProHelper.inspect(context)
         while (isActive) {
             val clips = session.takeClips()
             val latest = clips.lastOrNull { it.isNotEmpty() }
@@ -590,10 +591,14 @@ private fun TetherlyMainScreen(
                                 if (connState != 2 && (host.addrs.isNotEmpty() || !host.relayServer.isNullOrBlank())) {
                                     session.attachHost(host, "")
                                 }
-                                requestMediaProjection(
-                                    pullSessionId = "",
-                                    allowCtrl = allowControl,
-                                )
+                                if (allowControl && !accessibilityRunning) {
+                                    showAccessibilityGuideDialog = true
+                                } else {
+                                    requestMediaProjection(
+                                        pullSessionId = "",
+                                        allowCtrl = allowControl,
+                                    )
+                                }
                             }
                         },
                         onSyncClipboard = {
@@ -828,6 +833,39 @@ private fun TetherlyMainScreen(
             dismissButton = {
                 TextButton(onClick = { pendingApkFile = null }) {
                     Text("稍后")
+                }
+            },
+        )
+    }
+
+    // Accessibility Required Guide Dialog before starting controllable mirror
+    if (showAccessibilityGuideDialog) {
+        AlertDialog(
+            onDismissRequest = { showAccessibilityGuideDialog = false },
+            title = { Text("需要开启无障碍服务") },
+            text = {
+                Text(
+                    "开启「Tetherly」无障碍服务后，电脑才能点击、滑动并使用返回/主页等底部按键。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showAccessibilityGuideDialog = false
+                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }) {
+                    Text("前往开启无障碍")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showAccessibilityGuideDialog = false
+                    requestMediaProjection(
+                        pullSessionId = "",
+                        allowCtrl = allowControl,
+                    )
+                }) {
+                    Text("先投屏（稍后开启）")
                 }
             },
         )

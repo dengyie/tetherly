@@ -1,5 +1,6 @@
 package app.tetherly
 
+import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
@@ -30,6 +31,7 @@ import kotlinx.coroutines.launch
  * screens always deliver initial/final frames.
  */
 class ScreenEncoder(
+    private val appContext: Context,
     private val projection: MediaProjection,
     initialWidth: Int,
     initialHeight: Int,
@@ -39,6 +41,7 @@ class ScreenEncoder(
     private var bitrateKbps: Int = 3000,
     private val allowControl: Boolean = true,
     private val onStopped: () -> Unit = {},
+    private val onAccessibilityRequired: () -> Unit = {},
 ) {
     private val encoderLock = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -111,7 +114,17 @@ class ScreenEncoder(
                 while (isActive && running) {
                     val cmds = NativeBridge.mirrorTakeInputs()
                     if (cmds.isNotEmpty()) {
-                        TetherlyInputService.dispatch(cmds)
+                        if (TetherlyInputService.isRunning.value) {
+                            TetherlyInputService.dispatch(cmds)
+                        } else {
+                            val neededA11y = TetherlyInputService.handleFallbackWithoutAccessibility(
+                                appContext,
+                                cmds,
+                            )
+                            if (neededA11y) {
+                                onAccessibilityRequired()
+                            }
+                        }
                     }
                     delay(INPUT_POLL_MS)
                 }

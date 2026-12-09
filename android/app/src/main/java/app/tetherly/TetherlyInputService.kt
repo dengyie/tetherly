@@ -3,6 +3,7 @@ package app.tetherly
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.media.AudioManager
@@ -10,9 +11,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -22,13 +25,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.ArrayDeque
+import kotlin.math.hypot
 
 /**
  * AccessibilityService providing reverse remote-control injection for
  * standard (non-ADB) phone mirroring:
- * - Incremental continuous drag via `StrokeDescription(..., willContinue = true)`
- * - Multi-touch tracking via `TYPE_INPUT_TOUCH`
- * - Smooth wheel scroll strokes
+ * - Atomic Tap vs Fling Swipe vs Long-Press Live Drag (fixes click-as-0px-drag)
+ * - Batched multi-touch pinch & touch tracking via `TYPE_INPUT_TOUCH`
+ * - Proportional screen-scaled wheel scrolling
  * - Unicode text injection via API 33+ `InputMethod` with `ACTION_SET_TEXT` fallback
  * - Android navigation & device global actions (`1..=11`)
  *
@@ -39,22 +43,51 @@ class TetherlyInputService : AccessibilityService() {
 
     private var cursorPxX: Float = 0f
     private var cursorPxY: Float = 0f
+
+    // Left mouse button state (atomic click/swipe promotion to live drag)
     private var leftDown: Boolean = false
-    private var dragStroke: GestureDescription.StrokeDescription? = null
+    private var leftDownAtMs: Long = 0L
+    private var leftDownX: Float = 0f
+    private var leftDownY: Float = 0f
+    private val leftPoints = ArrayList<PointPx>(32)
+
+    // Live drag state (engaged only when dragging > 350ms or holding > 450ms)
+    private var liveDragStroke: GestureDescription.StrokeDescription? = null
     private var dragLastX: Float = 0f
     private var dragLastY: Float = 0f
     private var gestureInFlight: Boolean = false
     private var pendingDragPoint: Pair<Float, Float>? = null
     private var pendingDragClose: Boolean = false
+    private var lastLiveStepMs: Long = 0L
 
     private val gestureQueue = ArrayDeque<GestureDescription>()
-    private val activeTouches = LinkedHashMap<Int, TouchPointerState>()
 
-    private data class TouchPointerState(
-        var x: Float,
-        var y: Float,
-        var stroke: GestureDescription.StrokeDescription?,
+    // Buffered touch trajectories for atomic tap / swipe / multi-finger pinch
+    private data class TouchTrack(
+        val pointerId: Int,
+        val downAtMs: Long,
+        val points: MutableList<PointPx>,
     )
+
+    private val touchTracks = LinkedHashMap<Int, TouchTrack>()
+    private var touchLivePointerId: Int? = null
+
+    private val holdPromoteRunnable = Runnable {
+        if (leftDown && liveDragStroke == null && !gestureInFlight) {
+            val heldMs = SystemClock.uptimeMillis() - leftDownAtMs
+            if (heldMs >= ReverseGesturePlanner.LONG_PRESS_MS) {
+                promoteLeftToLiveDrag()
+            }
+        }
+        val liveTouchId = touchLivePointerId
+        if (liveTouchId == null && touchTracks.size == 1 && liveDragStroke == null && !gestureInFlight) {
+            val only = touchTracks.values.first()
+            val heldMs = SystemClock.uptimeMillis() - only.downAtMs
+            if (heldMs >= ReverseGesturePlanner.LONG_PRESS_MS) {
+                promoteTouchToLiveDrag(only)
+            }
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -71,12 +104,14 @@ class TetherlyInputService : AccessibilityService() {
         cursorPxY = h * 0.5f
         instance = this
         _isRunning.value = true
+        Log.i(TAG, "onServiceConnected: bounds=${w}x${h}")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         clearState()
         _isRunning.value = false
         if (instance === this) instance = null
+        Log.i(TAG, "onUnbind")
         return super.onUnbind(intent)
     }
 
@@ -92,36 +127,55 @@ class TetherlyInputService : AccessibilityService() {
     override fun onInterrupt() {}
 
     private fun clearState() {
+        mainHandler.removeCallbacks(holdPromoteRunnable)
         leftDown = false
-        dragStroke = null
+        leftPoints.clear()
+        liveDragStroke = null
         gestureInFlight = false
         pendingDragPoint = null
         pendingDragClose = false
         gestureQueue.clear()
-        activeTouches.clear()
+        touchTracks.clear()
+        touchLivePointerId = null
     }
 
     private fun handleEvents(events: List<RemoteInputCmd>) {
         if (events.isEmpty()) return
         val (screenW, screenH) = screenBounds()
+        val closedTouchBatch = ArrayList<TouchTrack>()
+
+        fun flushTouchBatchIfReady() {
+            if (touchTracks.isEmpty() && closedTouchBatch.isNotEmpty()) {
+                val planned = ReverseGesturePlanner.planTouchGestureBatch(
+                    closedTouchBatch.map {
+                        val dur = (SystemClock.uptimeMillis() - it.downAtMs).coerceAtLeast(1L)
+                        TouchPointerTrajectory(it.pointerId, it.points.toList(), dur)
+                    },
+                )
+                closedTouchBatch.clear()
+                dispatchMultiTouch(planned)
+            }
+        }
+
         for (cmd in events) {
             when (cmd) {
                 is RemoteInputCmd.Move -> {
-                    val (px, py) = normToPx(cmd.x, cmd.y, screenW, screenH)
-                    cursorPxX = px
-                    cursorPxY = py
+                    val pt = ReverseGesturePlanner.normToPx(cmd.x, cmd.y, screenW, screenH)
+                    cursorPxX = pt.x
+                    cursorPxY = pt.y
                     if (leftDown) {
-                        onDragMove(px, py)
+                        onLeftButtonMove(pt.x, pt.y)
                     }
                 }
                 is RemoteInputCmd.Button -> {
-                    handleButton(cmd.mask, cmd.down, screenW, screenH)
+                    handleButton(cmd.mask, cmd.down)
                 }
                 is RemoteInputCmd.Wheel -> {
                     handleWheel(cmd.dx, cmd.dy, screenW, screenH)
                 }
                 is RemoteInputCmd.Touch -> {
-                    handleTouch(cmd, screenW, screenH)
+                    handleTouch(cmd, screenW, screenH, closedTouchBatch)
+                    flushTouchBatchIfReady()
                 }
                 is RemoteInputCmd.Unicode -> {
                     handleUnicode(cmd.codepoint)
@@ -135,172 +189,278 @@ class TetherlyInputService : AccessibilityService() {
                 RemoteInputCmd.Enter -> {}
                 RemoteInputCmd.Leave -> {
                     if (leftDown) {
-                        leftDown = false
-                        finishDrag(cursorPxX, cursorPxY)
+                        handleButton(BTN_LEFT, down = false)
                     }
                 }
             }
         }
+        flushTouchBatchIfReady()
     }
 
-    private fun handleButton(mask: Int, down: Boolean, screenW: Int, screenH: Int) {
+    private fun handleButton(mask: Int, down: Boolean) {
         when (mask) {
             BTN_LEFT -> {
                 if (down) {
                     if (!leftDown) {
                         leftDown = true
-                        dragStroke = null
-                        dragLastX = cursorPxX
-                        dragLastY = cursorPxY
+                        leftDownAtMs = SystemClock.uptimeMillis()
+                        leftDownX = cursorPxX
+                        leftDownY = cursorPxY
+                        leftPoints.clear()
+                        leftPoints.add(PointPx(cursorPxX, cursorPxY))
                         pendingDragPoint = null
                         pendingDragClose = false
+                        mainHandler.removeCallbacks(holdPromoteRunnable)
+                        mainHandler.postDelayed(holdPromoteRunnable, ReverseGesturePlanner.LONG_PRESS_MS)
                     }
                 } else if (leftDown) {
                     leftDown = false
-                    if (dragStroke == null && !gestureInFlight) {
-                        dispatchTap(cursorPxX, cursorPxY)
-                    } else {
-                        finishDrag(cursorPxX, cursorPxY)
+                    mainHandler.removeCallbacks(holdPromoteRunnable)
+                    val elapsedMs = SystemClock.uptimeMillis() - leftDownAtMs
+                    val plan = ReverseGesturePlanner.planLeftMouseRelease(
+                        downX = leftDownX,
+                        downY = leftDownY,
+                        endX = cursorPxX,
+                        endY = cursorPxY,
+                        rawPoints = leftPoints,
+                        elapsedMs = elapsedMs,
+                        liveDragActive = liveDragStroke != null || gestureInFlight && pendingDragPoint != null,
+                    )
+                    leftPoints.clear()
+                    when (plan) {
+                        is PlannedMouseRelease.Tap -> dispatchTap(plan.x, plan.y, plan.durationMs)
+                        is PlannedMouseRelease.Swipe -> dispatchPolyline(plan.points, plan.durationMs)
+                        PlannedMouseRelease.CloseLiveDrag -> finishLiveDrag(cursorPxX, cursorPxY)
                     }
                 }
             }
-            BTN_RIGHT -> {
-                if (down) performGlobalAction(GLOBAL_ACTION_BACK)
-            }
-            BTN_MIDDLE -> {
-                if (down) performGlobalAction(GLOBAL_ACTION_HOME)
-            }
-            BTN_X1 -> {
-                if (down) performGlobalAction(GLOBAL_ACTION_RECENTS)
-            }
-            BTN_X2 -> {
-                if (down) performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-            }
+            BTN_RIGHT -> if (down) performGlobalLogged(GLOBAL_ACTION_BACK, "right_back")
+            BTN_MIDDLE -> if (down) performGlobalLogged(GLOBAL_ACTION_HOME, "middle_home")
+            BTN_X1 -> if (down) performGlobalLogged(GLOBAL_ACTION_RECENTS, "x1_recents")
+            BTN_X2 -> if (down) performGlobalLogged(GLOBAL_ACTION_NOTIFICATIONS, "x2_notifications")
         }
     }
 
-    private fun onDragMove(px: Float, py: Float) {
-        if (gestureInFlight) {
+    private fun onLeftButtonMove(px: Float, py: Float) {
+        if (liveDragStroke != null) {
+            stepLiveDrag(px, py)
+            return
+        }
+        val last = leftPoints.lastOrNull()
+        if (last == null || hypot(px - last.x, py - last.y) >= 2f) {
+            leftPoints.add(PointPx(px, py))
+        }
+        val elapsedMs = SystemClock.uptimeMillis() - leftDownAtMs
+        if (elapsedMs >= ReverseGesturePlanner.LIVE_DRAG_SWITCH_MS &&
+            ReverseGesturePlanner.pathLength(leftPoints) > ReverseGesturePlanner.DRAG_SLOP_PX
+        ) {
+            promoteLeftToLiveDrag()
+        }
+    }
+
+    private fun promoteLeftToLiveDrag() {
+        if (liveDragStroke != null || gestureInFlight) return
+        mainHandler.removeCallbacks(holdPromoteRunnable)
+        val path = buildPath(leftPoints)
+        val stroke = GestureDescription.StrokeDescription(
+            path,
+            0L,
+            ReverseGesturePlanner.LIVE_STEP_MS,
+            true,
+        )
+        val endPt = leftPoints.lastOrNull() ?: PointPx(cursorPxX, cursorPxY)
+        liveDragStroke = stroke
+        dragLastX = endPt.x
+        dragLastY = endPt.y
+        lastLiveStepMs = SystemClock.uptimeMillis()
+        dispatchNextGesture(GestureDescription.Builder().addStroke(stroke).build())
+    }
+
+    private fun promoteTouchToLiveDrag(track: TouchTrack) {
+        if (liveDragStroke != null || gestureInFlight) return
+        touchLivePointerId = track.pointerId
+        val path = buildPath(track.points)
+        val stroke = GestureDescription.StrokeDescription(
+            path,
+            0L,
+            ReverseGesturePlanner.LIVE_STEP_MS,
+            true,
+        )
+        val endPt = track.points.lastOrNull() ?: PointPx(cursorPxX, cursorPxY)
+        liveDragStroke = stroke
+        dragLastX = endPt.x
+        dragLastY = endPt.y
+        lastLiveStepMs = SystemClock.uptimeMillis()
+        dispatchNextGesture(GestureDescription.Builder().addStroke(stroke).build())
+    }
+
+    private fun stepLiveDrag(px: Float, py: Float) {
+        val now = SystemClock.uptimeMillis()
+        if (gestureInFlight || now - lastLiveStepMs < ReverseGesturePlanner.LIVE_STEP_MS) {
             pendingDragPoint = px to py
             return
         }
-        val prevStroke = dragStroke
+        val prev = liveDragStroke ?: return
+        if (hypot(px - dragLastX, py - dragLastY) < 1f) {
+            return
+        }
         val path = Path().apply {
             moveTo(dragLastX, dragLastY)
             lineTo(px, py)
         }
-        val nextStroke = if (prevStroke == null) {
-            GestureDescription.StrokeDescription(path, 0L, DRAG_STEP_MS, true)
-        } else {
-            prevStroke.continueStroke(path, 0L, DRAG_STEP_MS, true)
-        }
-        dragStroke = nextStroke
+        val next = prev.continueStroke(path, 0L, ReverseGesturePlanner.LIVE_STEP_MS, true)
+        liveDragStroke = next
         dragLastX = px
         dragLastY = py
-        dispatchNextGesture(GestureDescription.Builder().addStroke(nextStroke).build())
+        lastLiveStepMs = now
+        dispatchNextGesture(GestureDescription.Builder().addStroke(next).build())
     }
 
-    private fun finishDrag(px: Float, py: Float) {
+    private fun finishLiveDrag(px: Float, py: Float) {
         if (gestureInFlight) {
             pendingDragPoint = px to py
             pendingDragClose = true
             return
         }
-        val stroke = dragStroke
-        if (stroke == null) {
-            dispatchTap(px, py)
-            return
-        }
+        val stroke = liveDragStroke ?: return
         val path = Path().apply {
             moveTo(dragLastX, dragLastY)
-            lineTo(px, py)
+            if (hypot(px - dragLastX, py - dragLastY) >= 1f) {
+                lineTo(px, py)
+            }
         }
-        val closing = stroke.continueStroke(path, 0L, DRAG_STEP_MS, false)
-        dragStroke = null
+        val closing = stroke.continueStroke(path, 0L, ReverseGesturePlanner.LIVE_STEP_MS, false)
+        liveDragStroke = null
         pendingDragPoint = null
         pendingDragClose = false
         dispatchNextGesture(GestureDescription.Builder().addStroke(closing).build())
     }
 
-    private fun dispatchTap(px: Float, py: Float) {
+    private fun dispatchTap(px: Float, py: Float, durationMs: Long = ReverseGesturePlanner.TAP_DURATION_MS) {
         val path = Path().apply { moveTo(px, py) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, TAP_DURATION_MS, false)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(25L), false)
         enqueueOrDispatch(GestureDescription.Builder().addStroke(stroke).build())
+    }
+
+    private fun dispatchPolyline(points: List<PointPx>, durationMs: Long) {
+        if (points.isEmpty()) return
+        val path = buildPath(points)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(30L), false)
+        enqueueOrDispatch(GestureDescription.Builder().addStroke(stroke).build())
+    }
+
+    private fun dispatchMultiTouch(trajectories: List<TouchPointerTrajectory>) {
+        if (trajectories.isEmpty()) return
+        val maxStrokes = GestureDescription.getMaxStrokeCount()
+        val builder = GestureDescription.Builder()
+        var added = 0
+        for (t in trajectories.take(maxStrokes)) {
+            if (t.points.isEmpty()) continue
+            val path = buildPath(t.points)
+            val stroke = GestureDescription.StrokeDescription(path, 0L, t.durationMs.coerceAtLeast(30L), false)
+            builder.addStroke(stroke)
+            added++
+        }
+        if (added > 0) {
+            enqueueOrDispatch(builder.build())
+        }
+    }
+
+    private fun buildPath(points: List<PointPx>): Path {
+        val path = Path()
+        val first = points.first()
+        path.moveTo(first.x, first.y)
+        var lastX = first.x
+        var lastY = first.y
+        for (i in 1 until points.size) {
+            val pt = points[i]
+            if (hypot(pt.x - lastX, pt.y - lastY) >= 0.5f) {
+                path.lineTo(pt.x, pt.y)
+                lastX = pt.x
+                lastY = pt.y
+            }
+        }
+        return path
     }
 
     private fun handleWheel(dx: Int, dy: Int, screenW: Int, screenH: Int) {
-        if (dx == 0 && dy == 0) return
-        val startX = cursorPxX.coerceIn(1f, (screenW - 2).coerceAtLeast(1).toFloat())
-        val startY = cursorPxY.coerceIn(1f, (screenH - 2).coerceAtLeast(1).toFloat())
-        val deltaX = (dx.coerceIn(-10, 10) * WHEEL_STEP_PX)
-        val deltaY = (dy.coerceIn(-10, 10) * WHEEL_STEP_PX)
-        val endX = (startX + deltaX).coerceIn(0f, (screenW - 1).coerceAtLeast(1).toFloat())
-        val endY = (startY + deltaY).coerceIn(0f, (screenH - 1).coerceAtLeast(1).toFloat())
-        if (endX == startX && endY == startY) return
-
+        val plan = ReverseGesturePlanner.computeWheelSwipe(
+            cursorX = cursorPxX,
+            cursorY = cursorPxY,
+            dx = dx,
+            dy = dy,
+            screenW = screenW,
+            screenH = screenH,
+        ) ?: return
         val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
+            moveTo(plan.startX, plan.startY)
+            lineTo(plan.endX, plan.endY)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, SCROLL_DURATION_MS, false)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, plan.durationMs, false)
         enqueueOrDispatch(GestureDescription.Builder().addStroke(stroke).build())
     }
 
-    private fun handleTouch(cmd: RemoteInputCmd.Touch, screenW: Int, screenH: Int) {
-        val (px, py) = normToPx(cmd.x, cmd.y, screenW, screenH)
+    private fun handleTouch(
+        cmd: RemoteInputCmd.Touch,
+        screenW: Int,
+        screenH: Int,
+        closedTouchBatch: MutableList<TouchTrack>,
+    ) {
+        val pt = ReverseGesturePlanner.normToPx(cmd.x, cmd.y, screenW, screenH)
         when (cmd.action) {
             TOUCH_ACTION_DOWN -> {
-                if (activeTouches.size >= GestureDescription.getMaxStrokeCount()) return
-                val path = Path().apply { moveTo(px, py) }
-                val stroke = GestureDescription.StrokeDescription(path, 0L, DRAG_STEP_MS, true)
-                activeTouches[cmd.pointerId] = TouchPointerState(px, py, stroke)
-                dispatchTouchSnapshot()
+                if (touchTracks.size >= GestureDescription.getMaxStrokeCount()) return
+                if (touchTracks.size == 1 && touchLivePointerId != null) {
+                    // Cancel any stale single-finger live drag before switching to multi-touch
+                    liveDragStroke = null
+                    touchLivePointerId = null
+                }
+                val track = TouchTrack(
+                    pointerId = cmd.pointerId,
+                    downAtMs = SystemClock.uptimeMillis(),
+                    points = mutableListOf(pt),
+                )
+                touchTracks[cmd.pointerId] = track
+                if (touchTracks.size == 1) {
+                    mainHandler.removeCallbacks(holdPromoteRunnable)
+                    mainHandler.postDelayed(holdPromoteRunnable, ReverseGesturePlanner.LONG_PRESS_MS)
+                } else {
+                    mainHandler.removeCallbacks(holdPromoteRunnable)
+                }
             }
             TOUCH_ACTION_MOVE -> {
-                val state = activeTouches[cmd.pointerId] ?: return
-                val prev = state.stroke
-                val path = Path().apply {
-                    moveTo(state.x, state.y)
-                    lineTo(px, py)
+                val track = touchTracks[cmd.pointerId] ?: return
+                if (touchLivePointerId == cmd.pointerId && liveDragStroke != null) {
+                    stepLiveDrag(pt.x, pt.y)
+                    return
                 }
-                state.stroke = prev?.continueStroke(path, 0L, DRAG_STEP_MS, true)
-                    ?: GestureDescription.StrokeDescription(path, 0L, DRAG_STEP_MS, true)
-                state.x = px
-                state.y = py
-                dispatchTouchSnapshot()
+                val last = track.points.lastOrNull()
+                if (last == null || hypot(pt.x - last.x, pt.y - last.y) >= 2f) {
+                    track.points.add(pt)
+                }
+                if (touchTracks.size == 1 &&
+                    touchLivePointerId == null &&
+                    (SystemClock.uptimeMillis() - track.downAtMs) >= ReverseGesturePlanner.LIVE_DRAG_SWITCH_MS &&
+                    ReverseGesturePlanner.pathLength(track.points) > ReverseGesturePlanner.DRAG_SLOP_PX
+                ) {
+                    mainHandler.removeCallbacks(holdPromoteRunnable)
+                    promoteTouchToLiveDrag(track)
+                }
             }
             TOUCH_ACTION_UP, TOUCH_ACTION_CANCEL -> {
-                val state = activeTouches.remove(cmd.pointerId) ?: return
-                val prev = state.stroke ?: return
-                val path = Path().apply {
-                    moveTo(state.x, state.y)
-                    lineTo(px, py)
+                val track = touchTracks.remove(cmd.pointerId) ?: return
+                mainHandler.removeCallbacks(holdPromoteRunnable)
+                if (touchLivePointerId == cmd.pointerId) {
+                    touchLivePointerId = null
+                    finishLiveDrag(pt.x, pt.y)
+                    return
                 }
-                val closing = prev.continueStroke(path, 0L, DRAG_STEP_MS, false)
-                val builder = GestureDescription.Builder().addStroke(closing)
-                for ((_, other) in activeTouches) {
-                    val otherStroke = other.stroke ?: continue
-                    val holdPath = Path().apply { moveTo(other.x, other.y) }
-                    val cont = otherStroke.continueStroke(holdPath, 0L, DRAG_STEP_MS, true)
-                    other.stroke = cont
-                    builder.addStroke(cont)
+                val last = track.points.lastOrNull()
+                if (last == null || hypot(pt.x - last.x, pt.y - last.y) >= 1f) {
+                    track.points.add(pt)
                 }
-                enqueueOrDispatch(builder.build())
+                closedTouchBatch.add(track)
             }
-        }
-    }
-
-    private fun dispatchTouchSnapshot() {
-        if (activeTouches.isEmpty()) return
-        val builder = GestureDescription.Builder()
-        var count = 0
-        for ((_, state) in activeTouches) {
-            val s = state.stroke ?: continue
-            builder.addStroke(s)
-            count += 1
-        }
-        if (count > 0) {
-            enqueueOrDispatch(builder.build())
         }
     }
 
@@ -325,15 +485,18 @@ class TetherlyInputService : AccessibilityService() {
                     }
 
                     override fun onCancelled(gestureDescription: GestureDescription?) {
+                        Log.w(TAG, "dispatchGesture onCancelled")
                         onGestureFinished(cancelled = true)
                     }
                 },
                 mainHandler,
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "dispatchGesture threw: ${t.message}")
             false
         }
         if (!accepted) {
+            Log.w(TAG, "dispatchGesture returned false (rejected by framework)")
             onGestureFinished(cancelled = true)
         }
     }
@@ -341,22 +504,23 @@ class TetherlyInputService : AccessibilityService() {
     private fun onGestureFinished(cancelled: Boolean) {
         gestureInFlight = false
         if (cancelled) {
-            dragStroke = null
+            liveDragStroke = null
             pendingDragPoint = null
             pendingDragClose = false
-            activeTouches.clear()
+            touchLivePointerId = null
+            touchTracks.clear()
         } else {
             val pendingPt = pendingDragPoint
             val shouldClose = pendingDragClose
             pendingDragPoint = null
             pendingDragClose = false
-            if (shouldClose) {
+            if (shouldClose && liveDragStroke != null) {
                 val target = pendingPt ?: (cursorPxX to cursorPxY)
-                finishDrag(target.first, target.second)
+                finishLiveDrag(target.first, target.second)
                 return
             }
-            if (leftDown && pendingPt != null) {
-                onDragMove(pendingPt.first, pendingPt.second)
+            if ((leftDown || touchLivePointerId != null) && pendingPt != null && liveDragStroke != null) {
+                stepLiveDrag(pendingPt.first, pendingPt.second)
                 return
             }
         }
@@ -400,8 +564,8 @@ class TetherlyInputService : AccessibilityService() {
             VK_BACK -> deleteAroundCursor(before = 1, after = 0)
             VK_DELETE -> deleteAroundCursor(before = 0, after = 1)
             VK_RETURN -> handleReturnKey()
-            VK_ESCAPE -> performGlobalAction(GLOBAL_ACTION_BACK)
-            VK_HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
+            VK_ESCAPE -> performGlobalLogged(GLOBAL_ACTION_BACK, "key_escape_back")
+            VK_HOME -> performGlobalLogged(GLOBAL_ACTION_HOME, "key_home")
             VK_TAB -> handleUnicode('\t'.code)
             else -> {
                 if ((cmd.mods and (MOD_CTRL or MOD_ALT or MOD_WIN)) == 0) {
@@ -488,42 +652,37 @@ class TetherlyInputService : AccessibilityService() {
         else -> null
     }
 
+    private fun performGlobalLogged(action: Int, name: String) {
+        val ok = try {
+            performGlobalAction(action)
+        } catch (t: Throwable) {
+            Log.w(TAG, "performGlobalAction($name) threw: ${t.message}")
+            false
+        }
+        if (!ok) {
+            Log.w(TAG, "performGlobalAction($name) returned false")
+        }
+    }
+
     private fun handleDeviceAction(action: Int) {
         when (action) {
-            DEVICE_ACTION_BACK -> performGlobalAction(GLOBAL_ACTION_BACK)
-            DEVICE_ACTION_HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
-            DEVICE_ACTION_RECENTS, DEVICE_ACTION_APP_SWITCH -> performGlobalAction(GLOBAL_ACTION_RECENTS)
-            DEVICE_ACTION_NOTIFICATIONS -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-            DEVICE_ACTION_QUICK_SETTINGS -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-            DEVICE_ACTION_POWER -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
-            DEVICE_ACTION_VOLUME_UP -> adjustMusicVolume(AudioManager.ADJUST_RAISE)
-            DEVICE_ACTION_VOLUME_DOWN -> adjustMusicVolume(AudioManager.ADJUST_LOWER)
-            DEVICE_ACTION_ROTATE -> toggleRotationIfPermitted()
+            DEVICE_ACTION_BACK -> performGlobalLogged(GLOBAL_ACTION_BACK, "back")
+            DEVICE_ACTION_HOME -> performGlobalLogged(GLOBAL_ACTION_HOME, "home")
+            DEVICE_ACTION_RECENTS, DEVICE_ACTION_APP_SWITCH ->
+                performGlobalLogged(GLOBAL_ACTION_RECENTS, "recents")
+            DEVICE_ACTION_NOTIFICATIONS ->
+                performGlobalLogged(GLOBAL_ACTION_NOTIFICATIONS, "notifications")
+            DEVICE_ACTION_QUICK_SETTINGS ->
+                performGlobalLogged(GLOBAL_ACTION_QUICK_SETTINGS, "quick_settings")
+            DEVICE_ACTION_POWER -> performGlobalLogged(GLOBAL_ACTION_POWER_DIALOG, "power")
+            DEVICE_ACTION_VOLUME_UP -> adjustMusicVolume(this, AudioManager.ADJUST_RAISE)
+            DEVICE_ACTION_VOLUME_DOWN -> adjustMusicVolume(this, AudioManager.ADJUST_LOWER)
+            DEVICE_ACTION_ROTATE -> toggleRotationIfPermitted(this)
             DEVICE_ACTION_LOCK_SCREEN -> {
                 if (Build.VERSION.SDK_INT >= 28) {
-                    performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                    performGlobalLogged(GLOBAL_ACTION_LOCK_SCREEN, "lock_screen")
                 }
             }
-        }
-    }
-
-    private fun adjustMusicVolume(direction: Int) {
-        try {
-            val am = getSystemService(AudioManager::class.java)
-            am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun toggleRotationIfPermitted() {
-        try {
-            if (!Settings.System.canWrite(this)) return
-            val cr = contentResolver
-            val current = Settings.System.getInt(cr, Settings.System.USER_ROTATION, Surface.ROTATION_0)
-            val next = if (current == Surface.ROTATION_0) Surface.ROTATION_90 else Surface.ROTATION_0
-            Settings.System.putInt(cr, Settings.System.ACCELEROMETER_ROTATION, 0)
-            Settings.System.putInt(cr, Settings.System.USER_ROTATION, next)
-        } catch (_: Throwable) {
         }
     }
 
@@ -540,15 +699,9 @@ class TetherlyInputService : AccessibilityService() {
         }
     }
 
-    private fun normToPx(nx: Int, ny: Int, width: Int, height: Int): Pair<Float, Float> {
-        val maxX = (width - 1).coerceAtLeast(1).toFloat()
-        val maxY = (height - 1).coerceAtLeast(1).toFloat()
-        val px = (nx.coerceIn(0, COORD_MAX) / COORD_MAX.toFloat() * maxX).coerceIn(0f, maxX)
-        val py = (ny.coerceIn(0, COORD_MAX) / COORD_MAX.toFloat() * maxY).coerceIn(0f, maxY)
-        return px to py
-    }
-
     companion object {
+        private const val TAG = "TetherlyInput"
+
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
@@ -562,7 +715,56 @@ class TetherlyInputService : AccessibilityService() {
             svc.mainHandler.post { svc.handleEvents(copy) }
         }
 
-        private const val COORD_MAX = 10_000
+        /**
+         * Executes hardware-only actions (`VOLUME_UP`, `VOLUME_DOWN`, `ROTATE` with WRITE_SETTINGS)
+         * even while AccessibilityService is disabled. Returns `true` if any remaining command
+         * required the AccessibilityService (tap/swipe/nav/key).
+         */
+        fun handleFallbackWithoutAccessibility(ctx: Context, events: List<RemoteInputCmd>): Boolean {
+            var neededAccessibility = false
+            for (cmd in events) {
+                when (cmd) {
+                    is RemoteInputCmd.DeviceAction -> when (cmd.action) {
+                        DEVICE_ACTION_VOLUME_UP -> adjustMusicVolume(ctx, AudioManager.ADJUST_RAISE)
+                        DEVICE_ACTION_VOLUME_DOWN -> adjustMusicVolume(ctx, AudioManager.ADJUST_LOWER)
+                        DEVICE_ACTION_ROTATE -> {
+                            if (!toggleRotationIfPermitted(ctx)) neededAccessibility = true
+                        }
+                        else -> neededAccessibility = true
+                    }
+                    is RemoteInputCmd.Button,
+                    is RemoteInputCmd.Touch,
+                    is RemoteInputCmd.Wheel,
+                    is RemoteInputCmd.Key,
+                    is RemoteInputCmd.Unicode -> neededAccessibility = true
+                    else -> {}
+                }
+            }
+            return neededAccessibility
+        }
+
+        private fun adjustMusicVolume(ctx: Context, direction: Int) {
+            try {
+                val am = ctx.getSystemService(AudioManager::class.java)
+                am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+            } catch (_: Throwable) {
+            }
+        }
+
+        private fun toggleRotationIfPermitted(ctx: Context): Boolean {
+            return try {
+                if (!Settings.System.canWrite(ctx)) return false
+                val cr = ctx.contentResolver
+                val current = Settings.System.getInt(cr, Settings.System.USER_ROTATION, Surface.ROTATION_0)
+                val next = if (current == Surface.ROTATION_0) Surface.ROTATION_90 else Surface.ROTATION_0
+                Settings.System.putInt(cr, Settings.System.ACCELEROMETER_ROTATION, 0)
+                Settings.System.putInt(cr, Settings.System.USER_ROTATION, next)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
         private const val BTN_LEFT = 1
         private const val BTN_RIGHT = 2
         private const val BTN_MIDDLE = 4
@@ -599,10 +801,6 @@ class TetherlyInputService : AccessibilityService() {
         private const val MOD_ALT = 4
         private const val MOD_WIN = 8
 
-        private const val DRAG_STEP_MS = 16L
-        private const val TAP_DURATION_MS = 40L
-        private const val SCROLL_DURATION_MS = 60L
-        private const val WHEEL_STEP_PX = 48f
         private const val MAX_GESTURE_QUEUE = 64
     }
 }

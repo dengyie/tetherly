@@ -113,10 +113,18 @@
     return "connecting";
   });
 
+  let lastInputErrorAt = 0;
   const inputQueue = new RemoteInputQueue({
     send: (events) => api.sendRemoteInput({ events }),
     isActive: () => canControl,
     canSendMove: () => canControl && !touchMode,
+    onError: () => {
+      const now = performance.now();
+      if (now - lastInputErrorAt >= 5000) {
+        lastInputErrorAt = now;
+        pushToast("控制指令发送失败，请检查投屏连接与手机无障碍权限", "warning", 3500);
+      }
+    },
   });
 
   function currentChromeHeight(): number {
@@ -1316,8 +1324,10 @@
     bind:this={bottomBarEl}
     class="flex h-10 shrink-0 items-center justify-around gap-0.5 border-t border-[var(--line)] bg-[var(--card-2)] px-1.5 {readOnly ? 'opacity-50' : ''}"
     role="toolbar"
+    tabindex="-1"
     aria-label="手机硬件与导航按键"
     aria-disabled={readOnly}
+    onmousedown={(e) => e.preventDefault()}
   >
     <button type="button" class="icon" title="返回" aria-label="返回" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.BACK)}>
       <Icon name="chevron-left" size={15} />

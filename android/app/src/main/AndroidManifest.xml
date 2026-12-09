@@ -44,6 +44,7 @@
             android:name=".RemoteDesktopActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
             android:exported="false"
+            android:screenOrientation="sensorLandscape"
             android:windowSoftInputMode="adjustResize"/>
         <service
             android:name=".NotifyListener"

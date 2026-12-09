@@ -22,6 +22,7 @@ import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +47,8 @@ class ProjectionService : Service() {
     private var audioCapture: MirrorAudioCapture? = null
     private var displayListener: DisplayManager.DisplayListener? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var lastA11yWarnAtMs: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -130,6 +133,7 @@ class ProjectionService : Service() {
         }
 
         val enc = ScreenEncoder(
+            appContext = applicationContext,
             projection = proj,
             initialWidth = rawW,
             initialHeight = rawH,
@@ -142,6 +146,20 @@ class ProjectionService : Service() {
                 mainHandler.post {
                     stopCaptureAndForeground("投屏已停止")
                     stopSelf()
+                }
+            },
+            onAccessibilityRequired = {
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - lastA11yWarnAtMs >= 8_000L) {
+                    lastA11yWarnAtMs = now
+                    mainHandler.post {
+                        _statusText.value = "投屏中 · ⚠️ 未开启无障碍，电脑点击/按键无法生效"
+                        Toast.makeText(
+                            applicationContext,
+                            "请先在 Tetherly 中开启「无障碍服务」，电脑才能控制手机",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
                 }
             },
         )
@@ -166,7 +184,11 @@ class ProjectionService : Service() {
         registerDisplayOrientationListener()
         acquireWakeLock()
         _isRunning.value = true
-        _statusText.value = "投屏中 (${enc.encodedWidth}x${enc.encodedHeight})"
+        _statusText.value = if (allowControl && !TetherlyInputService.isRunning.value) {
+            "投屏中 (${enc.encodedWidth}x${enc.encodedHeight}) · ⚠️ 需开启无障碍才能反控"
+        } else {
+            "投屏中 (${enc.encodedWidth}x${enc.encodedHeight})"
+        }
         return START_NOT_STICKY
     }
 

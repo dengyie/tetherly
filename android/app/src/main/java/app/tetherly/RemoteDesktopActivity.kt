@@ -3,6 +3,7 @@ package app.tetherly
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.os.SystemClock
@@ -20,6 +21,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -42,10 +44,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -68,22 +68,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -142,10 +136,12 @@ class RemoteDesktopActivity : ComponentActivity() {
     @Volatile var viewportPanY: Float = 0f
 
     @Volatile var imeComposing: Boolean = false
+    @Volatile var imeVisible: Boolean = false
     @Volatile var stickyModifiersMask: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
@@ -170,7 +166,7 @@ class RemoteDesktopActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
+        if (hasFocus && !imeVisible) hideSystemBars()
     }
 
     override fun onDestroy() {
@@ -288,15 +284,13 @@ private fun RemoteDesktopScreen(
     var displaysSnapshot by remember { mutableStateOf(DisplaysSnapshot(0, emptyList())) }
 
     var showPanel by remember { mutableStateOf(false) }
-    var showKeyboard by remember { mutableStateOf(false) }
+    var showImeBar by remember { mutableStateOf(false) }
+    var showVirtualKeyboard by remember { mutableStateOf(false) }
+    var isLandscape by remember { mutableStateOf(true) }
     var audioMuted by remember { mutableStateOf(false) }
     var stickyMods by remember { mutableIntStateOf(0) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     val audioPlayer = remember { RemoteAudioPlayer() }
-
-    var imeValue by remember { mutableStateOf(TextFieldValue("")) }
-    val imeFocusRequester = remember { FocusRequester() }
-    val softwareKeyboard = LocalSoftwareKeyboardController.current
 
     // Used to trigger Compose redraws when TouchTrackpadController mutates internal cursor/zoom fields.
     var renderTick by remember { mutableLongStateOf(0L) }
@@ -318,7 +312,9 @@ private fun RemoteDesktopScreen(
                 }
 
                 override fun onToggleKeyboard() {
-                    showKeyboard = !showKeyboard
+                    val next = !showImeBar
+                    showImeBar = next
+                    if (next) showVirtualKeyboard = false
                 }
             },
         )
@@ -326,25 +322,30 @@ private fun RemoteDesktopScreen(
 
     var controlMode by remember { mutableStateOf(controller.mode) }
 
-    // Synchronize sticky modifiers with Activity for hardware key combos.
+    // Synchronize sticky modifiers and IME visibility with Activity.
     LaunchedEffect(stickyMods) {
         activity.stickyModifiersMask = stickyMods
+    }
+
+    LaunchedEffect(showImeBar) {
+        activity.imeVisible = showImeBar
+    }
+
+    fun toggleOrientation() {
+        val nextLandscape = !isLandscape
+        isLandscape = nextLandscape
+        activity.requestedOrientation = if (nextLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+        statusBanner = if (nextLandscape) "已切换至横屏" else "已切换至竖屏"
     }
 
     LaunchedEffect(statusBanner) {
         if (statusBanner != null) {
             delay(2_200)
             statusBanner = null
-        }
-    }
-
-    LaunchedEffect(showKeyboard) {
-        if (showKeyboard) {
-            delay(60)
-            imeFocusRequester.requestFocus()
-            softwareKeyboard?.show()
-        } else {
-            softwareKeyboard?.hide()
         }
     }
 
@@ -528,9 +529,13 @@ private fun RemoteDesktopScreen(
             val containerH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
             if (!pillInitialized) {
-                pillOffsetX = (containerW - with(density) { 210.dp.toPx() }).coerceAtLeast(16f)
-                pillOffsetY = with(density) { 20.dp.toPx() }
+                pillOffsetX = (containerW - with(density) { 290.dp.toPx() }).coerceAtLeast(16f)
+                pillOffsetY = with(density) { 16.dp.toPx() }
                 pillInitialized = true
+            }
+            LaunchedEffect(containerW, containerH) {
+                pillOffsetX = pillOffsetX.coerceIn(0f, (containerW - 160f).coerceAtLeast(0f))
+                pillOffsetY = pillOffsetY.coerceIn(0f, (containerH - 80f).coerceAtLeast(0f))
             }
 
             val containRect = remember(containerW, containerH, remoteSize) {
@@ -880,14 +885,14 @@ private fun RemoteDesktopScreen(
                 }
             }
 
-            // Draggable floating control pill (collapsed / expanded).
+            // Draggable floating control pill (quick actions / expanded panel).
             Box(
                 modifier = Modifier
                     .offset {
                         IntOffset(
                             pillOffsetX.roundToInt().coerceIn(
                                 0,
-                                (containerW - 120f).roundToInt().coerceAtLeast(0),
+                                (containerW - 160f).roundToInt().coerceAtLeast(0),
                             ),
                             pillOffsetY.roundToInt().coerceIn(
                                 0,
@@ -899,7 +904,7 @@ private fun RemoteDesktopScreen(
                         detectDragGestures { change, dragAmount ->
                             change.consume()
                             pillOffsetX = (pillOffsetX + dragAmount.x)
-                                .coerceIn(0f, (containerW - 120f).coerceAtLeast(0f))
+                                .coerceIn(0f, (containerW - 160f).coerceAtLeast(0f))
                             pillOffsetY = (pillOffsetY + dragAmount.y)
                                 .coerceIn(0f, (containerH - 80f).coerceAtLeast(0f))
                         }
@@ -907,9 +912,8 @@ private fun RemoteDesktopScreen(
             ) {
                 if (!showPanel) {
                     Surface(
-                        onClick = { showPanel = true },
                         shape = RoundedCornerShape(999.dp),
-                        color = Color(0xCC1B222C),
+                        color = Color(0xD41B222C),
                         tonalElevation = 6.dp,
                         modifier = Modifier.border(
                             1.dp,
@@ -918,9 +922,9 @@ private fun RemoteDesktopScreen(
                         ),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Box(
                                 modifier = Modifier
@@ -934,14 +938,33 @@ private fun RemoteDesktopScreen(
                                         CircleShape,
                                     ),
                             )
-                            Text(
-                                text = if (controlMode == ControlMode.TRACKPAD) {
-                                    "触控板 · 控制"
-                                } else {
-                                    "直触 · 控制"
+                            PillQuickChip(
+                                label = "输入法",
+                                active = showImeBar,
+                                onClick = {
+                                    val next = !showImeBar
+                                    showImeBar = next
+                                    if (next) showVirtualKeyboard = false
                                 },
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            PillQuickChip(
+                                label = "PC键盘",
+                                active = showVirtualKeyboard,
+                                onClick = {
+                                    val next = !showVirtualKeyboard
+                                    showVirtualKeyboard = next
+                                    if (next) showImeBar = false
+                                },
+                            )
+                            PillQuickChip(
+                                label = if (isLandscape) "切竖屏" else "切横屏",
+                                active = false,
+                                onClick = { toggleOrientation() },
+                            )
+                            PillQuickChip(
+                                label = "更多",
+                                active = false,
+                                onClick = { showPanel = true },
                             )
                         }
                     }
@@ -984,7 +1007,7 @@ private fun RemoteDesktopScreen(
                                 }
                             }
 
-                            // Trackpad / Direct + Keyboard toggle
+                            // Trackpad / Direct + Orientation toggle
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1013,13 +1036,39 @@ private fun RemoteDesktopScreen(
                                     )
                                 }
                                 FilledTonalButton(
+                                    onClick = { toggleOrientation() },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(if (isLandscape) "切换竖屏" else "切换横屏", fontSize = 12.sp)
+                                }
+                            }
+
+                            // Soft IME + Virtual PC Keyboard toggles
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilledTonalButton(
                                     onClick = {
-                                        showKeyboard = !showKeyboard
+                                        val next = !showImeBar
+                                        showImeBar = next
+                                        if (next) showVirtualKeyboard = false
                                         showPanel = false
                                     },
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Text(if (showKeyboard) "隐藏键盘" else "打开键盘", fontSize = 12.sp)
+                                    Text(if (showImeBar) "隐藏输入法" else "系统输入法", fontSize = 12.sp)
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        val next = !showVirtualKeyboard
+                                        showVirtualKeyboard = next
+                                        if (next) showImeBar = false
+                                        showPanel = false
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(if (showVirtualKeyboard) "隐藏PC键盘" else "PC 虚拟键盘", fontSize = 12.sp)
                                 }
                             }
 
@@ -1159,187 +1208,73 @@ private fun RemoteDesktopScreen(
                 }
             }
 
-            // Sticky modifier & macro toolbar + Chinese IME input bridge above keyboard.
-            if (showKeyboard) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .imePadding()
-                        .background(Color(0xEB11161D))
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    // Horizontally scrollable sticky modifiers, navigation keys, and OS macros.
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ModifierChip(
-                            label = "Ctrl",
-                            active = (stickyMods and MOD_CTRL) != 0,
-                            onClick = { toggleStickyMod(MOD_CTRL, VK_CONTROL) },
-                        )
-                        ModifierChip(
-                            label = "Alt",
-                            active = (stickyMods and MOD_ALT) != 0,
-                            onClick = { toggleStickyMod(MOD_ALT, VK_MENU) },
-                        )
-                        ModifierChip(
-                            label = if (isMacPeer) "Cmd" else "Win",
-                            active = (stickyMods and MOD_WIN) != 0,
-                            onClick = { toggleStickyMod(MOD_WIN, VK_LWIN) },
-                        )
-                        ModifierChip(
-                            label = "Shift",
-                            active = (stickyMods and MOD_SHIFT) != 0,
-                            onClick = { toggleStickyMod(MOD_SHIFT, VK_SHIFT) },
-                        )
-
-                        MacroButton("Esc") { sendTapKey(VK_ESCAPE) }
-                        MacroButton("Tab") { sendTapKey(VK_TAB) }
-                        MacroButton("←") { sendTapKey(VK_LEFT) }
-                        MacroButton("↑") { sendTapKey(VK_UP) }
-                        MacroButton("↓") { sendTapKey(VK_DOWN) }
-                        MacroButton("→") { sendTapKey(VK_RIGHT) }
-                        MacroButton("Del") { sendTapKey(VK_DELETE) }
-
-                        MacroButton("Ctrl+C", highlighted = !isMacPeer) {
-                            sendMacro(VK_CONTROL, 0x43)
-                        }
-                        MacroButton("Ctrl+V", highlighted = !isMacPeer) {
-                            sendMacro(VK_CONTROL, 0x56)
-                        }
-                        MacroButton("Ctrl+Z", highlighted = !isMacPeer) {
-                            sendMacro(VK_CONTROL, 0x5A)
-                        }
-                        MacroButton("Alt+Tab", highlighted = !isMacPeer) {
-                            sendMacro(VK_MENU, VK_TAB)
-                        }
-                        MacroButton("Win+D", highlighted = !isMacPeer) {
-                            sendMacro(VK_LWIN, 0x44)
-                        }
-                        MacroButton("Cmd+Space", highlighted = isMacPeer) {
-                            sendMacro(VK_LWIN, VK_SPACE)
-                        }
-                        MacroButton("Ctrl+Alt+Del", highlighted = !isMacPeer) {
-                            sendMacro(VK_CONTROL, VK_MENU, VK_DELETE)
+            // Native Android IME bridge + sticky modifiers bar
+            RemoteImeBridgeField(
+                activity = activity,
+                visible = showImeBar,
+                stickyMods = stickyMods,
+                onComposingChanged = { composing -> activity.imeComposing = composing },
+                onCommitText = { committed ->
+                    // When Ctrl/Alt/Win sticky modifiers are active and user types single ASCII key,
+                    // dispatch real Win32 VK + modifiers instead of Unicode so Ctrl+C / Win+R work!
+                    if ((stickyMods and (MOD_CTRL or MOD_ALT or MOD_WIN)) != 0 && committed.length == 1) {
+                        val mapped = asciiCharToWinVk(committed[0])
+                        if (mapped != null) {
+                            val (vk, needShift) = mapped
+                            val extra = if (needShift) MOD_SHIFT else 0
+                            sendTapKey(vk, extraMods = extra)
+                            return@RemoteImeBridgeField
                         }
                     }
+                    commitImeText(committed, stickyMods)
+                    releaseAllStickyMods()
+                },
+                onTapControlVk = { vk -> sendTapKey(vk) },
+                onToggleMod = { bit, vk -> toggleStickyMod(bit, vk) },
+                onSendMacro = { vks -> sendMacro(*vks) },
+                onClose = {
+                    showImeBar = false
+                    activity.imeComposing = false
+                },
+                isMacPeer = isMacPeer,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
 
-                    // Compact IME input bridge: commits finished Unicode/Chinese text without sending composing pinyin.
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(38.dp)
-                                .background(Color(0xFF1E2631), RoundedCornerShape(10.dp))
-                                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            if (imeValue.text.isEmpty()) {
-                                Text(
-                                    text = "输入中文或英文发送至电脑…",
-                                    color = Color(0xFF7D8A99),
-                                    fontSize = 13.sp,
-                                )
-                            }
-                            BasicTextField(
-                                value = imeValue,
-                                onValueChange = { updated ->
-                                    if (updated.composition != null) {
-                                        activity.imeComposing = true
-                                        imeValue = updated
-                                    } else {
-                                        activity.imeComposing = false
-                                        val committed = updated.text
-                                        if (committed.isNotEmpty()) {
-                                            commitImeText(committed, stickyMods)
-                                            releaseAllStickyMods()
-                                        }
-                                        imeValue = TextFieldValue("")
-                                    }
-                                },
-                                singleLine = false,
-                                textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
-                                cursorBrush = SolidColor(Color(0xFF64B5F6)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .focusRequester(imeFocusRequester)
-                                    .onPreviewKeyEvent { keyEv ->
-                                        val native = keyEv.nativeKeyEvent
-                                        if (native.action == KeyEvent.ACTION_DOWN && imeValue.text.isEmpty()) {
-                                            when (native.keyCode) {
-                                                KeyEvent.KEYCODE_DEL -> {
-                                                    sendTapKey(VK_BACK)
-                                                    return@onPreviewKeyEvent true
-                                                }
-                                                KeyEvent.KEYCODE_ENTER -> {
-                                                    sendTapKey(VK_RETURN)
-                                                    return@onPreviewKeyEvent true
-                                                }
-                                            }
-                                        }
-                                        false
-                                    },
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                showKeyboard = false
-                                activity.imeComposing = false
-                            },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text("收起键盘", fontSize = 12.sp)
-                        }
-                    }
-                }
+            // Built-in simulated PC virtual keyboard (Esc / F1-F12 / QWERTY / Ctrl / Alt / Win)
+            if (showVirtualKeyboard) {
+                SimulatedPcKeyboardPanel(
+                    stickyMods = stickyMods,
+                    isMacPeer = isMacPeer,
+                    onToggleMod = { bit, vk -> toggleStickyMod(bit, vk) },
+                    onTapKey = { vk -> sendTapKey(vk) },
+                    onSendMacro = { vks -> sendMacro(*vks) },
+                    onSwitchToIme = {
+                        showVirtualKeyboard = false
+                        showImeBar = true
+                    },
+                    onClose = { showVirtualKeyboard = false },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun ModifierChip(label: String, active: Boolean, onClick: () -> Unit) {
-    FilterChip(
-        selected = active,
-        onClick = onClick,
-        label = { Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium) },
-        colors = FilterChipDefaults.filterChipColors(
-            selectedContainerColor = Color(0xFF1E88E5),
-            selectedLabelColor = Color.White,
-        ),
-    )
-}
-
-@Composable
-private fun MacroButton(
-    label: String,
-    highlighted: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val container = if (highlighted) Color(0xFF283548) else Color(0xFF1B222C)
-    val border = if (highlighted) Color(0xFF64B5F6) else Color(0x33FFFFFF)
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(8.dp),
-        color = container,
-        modifier = Modifier.border(1.dp, border, RoundedCornerShape(8.dp)),
+private fun PillQuickChip(label: String, active: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (active) Color(0xFF1E88E5) else Color(0xFF28313D))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             color = Color.White,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
         )
     }
 }

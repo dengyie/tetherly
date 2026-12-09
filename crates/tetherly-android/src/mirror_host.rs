@@ -702,6 +702,29 @@ async fn run_mirror_host(
                     break;
                 }
             }
+            inp_rx = recv_optional_input(&mut input_sess) => {
+                match inp_rx {
+                    Ok(frame) => {
+                        if frame.ty == TYPE_PING {
+                            let ts = decode_unix_ms(&frame.payload).unwrap_or(0);
+                            if let Some(ref mut inp) = input_sess {
+                                if let Err(e) = inp.send_bounded(pong(ts)).await {
+                                    fatal_err = Some(format!("mirror input pong failed: {e}"));
+                                    break;
+                                }
+                            }
+                        } else if let Ok(ev) = InputEvent::from_frame(&frame) {
+                            if let Some(ctrl) = InboundControlEvent::from_input_kind(ev.kind) {
+                                push_inbound_event(&shared, ctrl);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        fatal_err = Some(format!("mirror input channel closed: {e}"));
+                        break;
+                    }
+                }
+            }
             _ = &mut out_fut => {}
             Some(audio_frame) = audio_rx.recv() => {
                 if let Err(e) = screen_sess.send_bounded(audio_frame).await {
@@ -723,29 +746,6 @@ async fn run_mirror_host(
                     }
                     Err(e) => {
                         fatal_err = Some(format!("mirror screen channel closed: {e}"));
-                        break;
-                    }
-                }
-            }
-            inp_rx = recv_optional_input(&mut input_sess) => {
-                match inp_rx {
-                    Ok(frame) => {
-                        if frame.ty == TYPE_PING {
-                            let ts = decode_unix_ms(&frame.payload).unwrap_or(0);
-                            if let Some(ref mut inp) = input_sess {
-                                if let Err(e) = inp.send_bounded(pong(ts)).await {
-                                    fatal_err = Some(format!("mirror input pong failed: {e}"));
-                                    break;
-                                }
-                            }
-                        } else if let Ok(ev) = InputEvent::from_frame(&frame) {
-                            if let Some(ctrl) = InboundControlEvent::from_input_kind(ev.kind) {
-                                push_inbound_event(&shared, ctrl);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        fatal_err = Some(format!("mirror input channel closed: {e}"));
                         break;
                     }
                 }
