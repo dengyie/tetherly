@@ -14,7 +14,8 @@ use crate::store::{
     ActionPolicy, AudioRoutingPolicy, AutoAcceptPolicy, BandwidthProfileTable, BatteryPolicy,
     BenchPolicy, CameraPolicy, ClipboardPolicy, FocusPolicy, HandoffInboxTable, HandoffPolicy,
     InputTunnelPolicy, LocalActionDefinition, LocatorPolicy, MediaControlPolicy, MicrophonePolicy,
-    ProfileTable, RelayConfig, RouteTable, TopologyLayout, TopologyPolicy, VirtualDisplayPolicy,
+    ProfileTable, RelayConfig, RouteTable, TopologyLayout, TopologyPolicy, UpdateConfig,
+    VirtualDisplayPolicy,
 };
 use crate::telemetry::TrafficTelemetry;
 use std::collections::{HashMap, VecDeque};
@@ -83,6 +84,7 @@ mod shell_reveal;
 mod storage;
 mod topology;
 mod trust;
+mod updater;
 mod virtual_display;
 
 pub use actions::*;
@@ -110,6 +112,7 @@ pub use shell_reveal::*;
 pub use storage::*;
 pub use topology::*;
 pub use trust::*;
+pub use updater::UpdateRuntimeState;
 pub use virtual_display::*;
 
 struct OsRng;
@@ -1345,6 +1348,9 @@ struct Shared {
     relay_synth_seq: AtomicU32,
     pub(crate) airplay: Arc<crate::airplay::AirPlayManager>,
     pub(crate) airplay_binary_override: Mutex<Option<String>>,
+    update_config: Mutex<UpdateConfig>,
+    update_state: Mutex<UpdateRuntimeState>,
+    update_notify: Arc<tokio::sync::Notify>,
 }
 
 /// Value of `Shared.pending_drag_drops`.

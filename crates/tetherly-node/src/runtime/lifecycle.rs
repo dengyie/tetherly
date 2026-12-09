@@ -272,6 +272,7 @@ impl Node {
         if cfg.relay.enabled || cfg.relay.addr.is_some() {
             initial_relay_config = cfg.relay.clone();
         }
+        let initial_update_config = crate::store::load_update_config(&cfg.data_dir);
         let shared = Arc::new(Shared {
             identity,
             cfg,
@@ -826,6 +827,9 @@ impl Node {
             relay_synth_seq: AtomicU32::new(1),
             airplay: Arc::new(crate::airplay::AirPlayManager::new()),
             airplay_binary_override: Mutex::new(None),
+            update_config: Mutex::new(initial_update_config),
+            update_state: Mutex::new(UpdateRuntimeState::default()),
+            update_notify: Arc::new(tokio::sync::Notify::new()),
         });
         Ok(Self { shared })
     }
@@ -947,6 +951,8 @@ impl Node {
             self.spawn_lan_listener_reconcile();
         }
         self.spawn_relay();
+        self.cleanup_old_update_caches();
+        self.spawn_updater();
         self.spawn_reconnect();
         self.spawn_clipboard_auto_sync();
         self.spawn_stale_temp_sweep();

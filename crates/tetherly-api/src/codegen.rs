@@ -455,6 +455,11 @@ mod bindings {
             decl::<RelayConfigPatch>(&cfg),
             decl::<AirPlayStatus>(&cfg),
             decl::<AirPlayStartRequest>(&cfg),
+            decl::<UpdatePhase>(&cfg),
+            decl::<UpdateStatus>(&cfg),
+            decl::<UpdateConfigPatch>(&cfg),
+            decl::<UpdateCheckRequest>(&cfg),
+            decl::<UpdateApplyRequest>(&cfg),
         ] {
             out.push_str(&d);
             out.push('\n');

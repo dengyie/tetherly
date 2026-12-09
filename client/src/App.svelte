@@ -55,7 +55,7 @@
   import { applyEvent as settingsEvent, initialSettings, type SettingsState } from "./lib/stores/settings";
   import { applyEvent as activityEvent, initialActivity, type ActivityState } from "./lib/stores/activity";
   import { HYDRATED_SECTIONS, hydrateCoreSnapshot, hydrateSections, sectionOf, type HydratedSection } from "./lib/stores/hydrate";
-  import type { Snapshot } from "./lib/api/gen/api";
+  import type { Snapshot, UpdateStatus } from "./lib/api/gen/api";
   import { Api } from "./lib/api/client";
   import type { Transport } from "./lib/transport/transport";
   import { brandLogo, brandName } from "./lib/brand";
@@ -122,6 +122,10 @@
   let activityTick = $state(0);
   let layoutTick = $state(0);
   let relayTick = $state(0);
+  let updateTick = $state(0);
+  let updateInfo = $state<UpdateStatus | null>(null);
+  let updateBannerDismissed = $state(false);
+  let settingsInitialTab = $state<string | undefined>(undefined);
   let inbox: InboxState = $state.raw(initialInbox());
   let layout: LayoutState = $state.raw(initialLayout());
   let settings: SettingsState = $state.raw(initialSettings());
@@ -372,6 +376,7 @@
     let sawRealSnapshot = false;
     let hydratedOnce = false;
     let coreHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+    let updateProbeTimer: ReturnType<typeof setTimeout> | null = null;
     let lastSectionsHydrateMs = 0;
     let nextSseUid = 0;
     let lastTransferSig = "";
@@ -522,6 +527,18 @@
             }
           } else if (diag.kind === "relay_status") {
             relayTick += 1;
+          } else if (diag.kind === "update_status_changed") {
+            updateTick += 1;
+            if (!isTrayPanel && api) {
+              void api
+                .updateStatus()
+                .then((st) => {
+                  if (st && typeof st.update_available === "boolean") {
+                    updateInfo = st;
+                  }
+                })
+                .catch(() => {});
+            }
           } else if (
             diag.kind === "remote_session" &&
             payload &&
@@ -599,6 +616,20 @@
           }
           hydratedOnce = true;
           triggerHydration(ev.id, false);
+          if (!isTrayPanel && !isPhoneMirror && api && updateProbeTimer === null) {
+            updateProbeTimer = setTimeout(() => {
+              updateProbeTimer = null;
+              if (stopped || !api) return;
+              void api
+                .updateStatus()
+                .then((st) => {
+                  if (!stopped && st && typeof st.update_available === "boolean") {
+                    updateInfo = st;
+                  }
+                })
+                .catch(() => {});
+            }, 1500);
+          }
         }
       },
       (st) => {
@@ -700,6 +731,7 @@
       stopped = true;
       refreshImpl = null;
       if (coreHydrateTimer !== null) clearTimeout(coreHydrateTimer);
+      if (updateProbeTimer !== null) clearTimeout(updateProbeTimer);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisChange);
       }
@@ -845,6 +877,9 @@
         >
           <span class="nav-ic"><Icon name="settings" size={15} /></span>
           设置
+          {#if updateInfo?.update_available}
+            <span class="dot ml-auto" data-state="online" title="发现新版本"></span>
+          {/if}
         </button>
         <div class="gw" title="守护进程 {daemonAddr}">
           <span class="dot" data-state={$linkState}></span>
@@ -892,6 +927,31 @@
               onaction={() => void handleReconnect()}
               onsecondary={() => void handleRestartDaemon()}
               ondismiss={() => (bannerDismissed = true)}
+            />
+          {/if}
+
+          {#if $linkState === "live" && updateInfo?.update_available && !updateBannerDismissed}
+            <AlertBanner
+              tone="info"
+              title="发现新版本 {updateInfo.latest_tag ?? (updateInfo.latest_version ? `v${updateInfo.latest_version}` : '')}"
+              description="当前运行 v{updateInfo.current_version}，可一键从 GitHub Releases 自动下载、校验并重启更新。"
+              actionText={updateInfo.can_self_update ? "立即更新" : ""}
+              secondaryActionText="查看详情"
+              dismissible
+              onaction={() => {
+                settingsInitialTab = "maintenance";
+                page = "settings";
+                mobileNavOpen = false;
+                if (api) {
+                  void withToast(() => api!.applyUpdate(), "已开始后台更新");
+                }
+              }}
+              onsecondary={() => {
+                settingsInitialTab = "maintenance";
+                page = "settings";
+                mobileNavOpen = false;
+              }}
+              ondismiss={() => (updateBannerDismissed = true)}
             />
           {/if}
 
@@ -950,7 +1010,15 @@
           {:else if page === "activity" && api}
             <Activity data={activity.activity} devices={[...devices.byId.values()]} {api} domainTick={activityTick} />
           {:else if page === "settings" && api}
-            <Settings data={settings.settings} {api} transport={activeTransport} {relayTick} />
+            <Settings
+              data={settings.settings}
+              {api}
+              transport={activeTransport}
+              {relayTick}
+              {updateTick}
+              initialTab={settingsInitialTab}
+              onInitialTabConsumed={() => (settingsInitialTab = undefined)}
+            />
           {:else if page === "layout" && api}
             <Layout data={layout.layout} {devices} {input} {system} {api} domainTick={layoutTick} />
           {:else if page === "diagnostics" && api}

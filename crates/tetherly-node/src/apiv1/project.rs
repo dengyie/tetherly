@@ -172,7 +172,8 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
         | E::BenchSessionStarted { .. }
         | E::BenchSessionFinished { .. }
         | E::BandwidthProfileUpdated { .. }
-        | E::RemoteMirrorRequested { .. } => Vec::new(),
+        | E::RemoteMirrorRequested { .. }
+        | E::UpdateStatusChanged { .. } => Vec::new(),
     }
 }
 

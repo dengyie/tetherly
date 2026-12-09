@@ -119,6 +119,10 @@ import type {
   TopologyUnlinkRequest,
   TrafficTelemetry,
   Transfers,
+  UpdateApplyRequest,
+  UpdateCheckRequest,
+  UpdateConfigPatch,
+  UpdateStatus,
 } from "./gen/api";
 import type { Transport } from "../transport/transport";
 
@@ -167,6 +171,18 @@ export class Api {
   }
   shutdownSystem(): Promise<Record<string, unknown>> {
     return this.t.request("POST", "/api/v1/system/shutdown", {});
+  }
+  updateStatus(): Promise<UpdateStatus> {
+    return this.t.request("GET", "/api/v1/system/update");
+  }
+  patchUpdateConfig(patch: UpdateConfigPatch): Promise<UpdateStatus> {
+    return this.t.request("PATCH", "/api/v1/system/update", patch);
+  }
+  checkUpdate(req: UpdateCheckRequest = {}): Promise<UpdateStatus> {
+    return this.t.request("POST", "/api/v1/system/update/check", req);
+  }
+  applyUpdate(req: UpdateApplyRequest = {}): Promise<UpdateStatus> {
+    return this.t.request("POST", "/api/v1/system/update/apply", req);
   }
 
   devices(): Promise<Device[]> {
