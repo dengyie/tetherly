@@ -1,14 +1,16 @@
 # 深度 Review 修复路线图
 
-## 速读（当前有效 · 维护于 2026-11-19）
+> **ARCHIVED：历史审计与修复证据（非当前发布门禁）。** 本文件对应 v0.2.65–v0.2.71 审计轮次，保留 finding、批次、回归和现场证据，供追溯根因和验证修复。旧版“发布冻结”“禁止新 tag/release/deploy”只在当时审计窗口成立，不能作为当前操作指令。当前版本、限制和未完成修复以 [`STATUS.md`](STATUS.md) 为准；新的 finding 不要直接追加到本文件。
 
-- **【2026-11-28 已归档】** 本路线图对应 v0.2.69 审计轮，所列发布冻结早已解除（此后 v0.2.70–v0.4.0 均经三平台 CI + 生产部署验收）；下文仅作历史审计记录，不再是发布门禁。当前阶段交接见 `docs/HANDOFF_NATIVE_DRAG_v0.3.md`。
-- 当前审计基线为 workspace `v0.2.69`（§213 起，随 Cargo.toml/tag 口径同步）；本文件是 review 实施合同，不替代 `docs/DEVELOPMENT.md` 的实现合同。
-- 深度 review 已确认发布阻断项：本地权限边界、HTTP/文件资源上界、会话 teardown 原子性、Android/release/deploy 门禁均存在待修问题；在 P1 修复和定向回归完成前禁止新 tag、release、生产部署。
+## 历史速读（维护于 2026-11-19；已归档）
+
+- **【2026-11-28 已归档】** 本路线图对应 v0.2.69 审计轮，所列发布冻结早已解除（此后 v0.2.70–v0.4.0 均经三平台 CI + 生产部署验收）；下文仅作历史审计记录，不再是发布门禁。该轮阶段交接见 `docs/HANDOFF_NATIVE_DRAG_v0.3.md`。
+- 该轮审计基线为 workspace `v0.2.69`（§213 起，随 Cargo.toml/tag 口径同步）；本文件是历史 review 实施合同，不替代 `docs/DEVELOPMENT.md` 的当前实现合同。
+- 该轮深度 review 当时确认的发布阻断项包括本地权限边界、HTTP/文件资源上界、会话 teardown 原子性和 Android/release/deploy 门禁；对应冻结只约束当时的 v0.2.x 审计窗口。
 - 修复顺序固定为：取证基线 → P1 安全/资源/发布阻断 → P2 生命周期与可靠性 → CI/release/deploy gate → 仅以 GitHub CI 和现场证据判定可发布。
-- 当前修复轮已完成 Batch 1、Batch 2 主要资源边界、Batch 3 主要状态原子性和 Batch 4 clipboard/browser/Tauri 的本地代码与定向 GREEN；未运行 GitHub CI、Android/Windows/macOS release、生产部署或真实设备验收，故本文件仍不是发布批准。
-- 当前明确残余为 timeout/cancel/shutdown 后 partial/sidecar 策略的现场确认、Android 真机/Gradle 证据，以及三平台 CI、artifact provenance、现场 readiness/rollback。multi-peer 失败分支和 shutdown 已统一复用 terminal transition，清理 pending/cancel 状态并更新 outbox/stats；两条高层集成证据（inbound stalled-transfer、multi-peer queue-full 隔离）已按 RED→GREEN 落地。发布冻结继续有效。
-- `Cargo.toml`、tag 和现场 health 是二进制版本依据；仓库 `DEVELOPMENT.md` 顶部、Obsidian canonical 速读和 `.codex-memory/todo.md` 存在历史版本漂移，不能互相静默覆盖。
+- 该轮修复已完成 Batch 1、Batch 2 主要资源边界、Batch 3 主要状态原子性和 Batch 4 clipboard/browser/Tauri 的本地代码与定向 GREEN；当时未运行 GitHub CI、Android/Windows/macOS release、生产部署或真实设备验收，因此该文件不构成发布批准。
+- 该轮记录的残余是 timeout/cancel/shutdown 后 partial/sidecar 策略的现场确认、Android 真机/Gradle 证据，以及三平台 CI、artifact provenance、现场 readiness/rollback；这些是历史证据，不代表当前 v0.6.4 的未完成队列。multi-peer 失败分支和 shutdown 当时已统一复用 terminal transition，清理 pending/cancel 状态并更新 outbox/stats；两条高层集成证据（inbound stalled-transfer、multi-peer queue-full 隔离）按 RED→GREEN 落地。
+- `Cargo.toml`、tag 和现场 health 是二进制版本依据；本段保留了当时仓库 `DEVELOPMENT.md`、Obsidian canonical 速读和 `.codex-memory/todo.md` 的版本漂移记录，当前口径已收敛到 [`STATUS.md`](STATUS.md)。
 
 ## 1. 范围与判定口径
 
@@ -195,7 +197,7 @@
   - Batch 5：CI frontend build gate、release tag/version prepare、Android `assembleRelease`/manifest/signature inspection、artifact checksum/immutable publish、Windows readiness/rollback、smoke/crossing/HARQ/TWCC v1 route/token migration 代码落地；workflow YAML（Ruby parser）、shell/Python syntax、`git diff --check` 通过；未触发 GitHub CI/release。
   - Existing fresh evidence retained：`cargo test -p tetherly-loopback --lib --locked` = **12 passed**；`cargo test -p tetherly-api --lib --locked` bindings + contract = **43 passed**；`cargo check -p tetherly-cli` 通过；目标 legacy-route grep 通过。
   - Residual：timeout/cancel/shutdown 后 inbound `.part`/resume sidecar 保留策略尚未做现场确认；Android Gradle/unit/NDK/真机、真实浏览器/WebView、三平台 GitHub CI、Windows ACL/junction/readiness/rollback、macOS artifact、release provenance 和生产部署均未验证。
-- **文档治理**：本机固定 Obsidian `doc-lookup`/`doc-check` 路径不存在，未伪造治理通过；发布冻结继续有效。
+- **历史文档治理记录**：当时本机固定 Obsidian `doc-lookup`/`doc-check` 路径不存在，未伪造治理通过；该轮发布冻结属于历史状态。
 - **2026-11-19 深度优化迭代（本地）**：
   - 前端门禁根因修复：`pnpm check` 的 13 个错误中 4 个源于 `tetherly-api` `render()` decl 列表漏登 `TransferStats`/`TrayOwner`/`DisplayModeDto`（生成的 api.ts 引用悬空），补 decl + `TETHERLY_API_BLESS=1` 重新 bless 后，临时 shim `api-contract-shims.d.ts` 已删除；其余 9 个为测试 fixture 缺新字段（`Device.group`、`System.lan_only`、`Transfers.stats`、`SettingsGeneral.tray_owner`），最小补齐。最终 `pnpm check` 0 errors / `pnpm test` 36 passed。
   - P3 storage/open 路径脱敏：storage 报告与 inbox open 报告按 tier 分级返回（Admin 真实路径，client token 相对占位）；`granted` tier 穿透两层 route。回归 `inbox_open_path_is_redacted_below_admin` + `v1_file_domains_serve_and_gate`。
