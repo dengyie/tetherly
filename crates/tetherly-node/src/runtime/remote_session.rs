@@ -2584,8 +2584,7 @@ mod tests {
 
     #[tokio::test]
     async fn same_peer_mirror_is_superseded_by_standard_request_while_other_peer_gets_busy() {
-        let (node, dir) =
-            crate::runtime::clipboard_policy_tests::temp_test_node("mirror-handoff");
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("mirror-handoff");
         {
             let mut pol = node.shared.input_policy.lock().unwrap();
             pol.enabled = true;

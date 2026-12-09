@@ -3515,7 +3515,8 @@ mod tests {
 
     #[test]
     fn test_requested_exit_code_defaults_zero_and_persists_through_shutdown() {
-        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("exit-code-persist");
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("exit-code-persist");
         assert_eq!(node.requested_exit_code(), 0);
         node.shared
             .requested_exit_code
