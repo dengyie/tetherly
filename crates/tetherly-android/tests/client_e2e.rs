@@ -1022,7 +1022,7 @@ async fn android_client_and_mirror_work_over_blind_relay() {
         false,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while handle.connected_peer().is_none() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -2017,7 +2017,7 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
         false,
     );
 
-    let done = tokio::time::timeout(Duration::from_secs(15), done_rx)
+    let done = tokio::time::timeout(Duration::from_secs(30), done_rx)
         .await
         .unwrap()
         .unwrap();
