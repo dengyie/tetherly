@@ -98,6 +98,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios-sim
+          components: llvm-tools
       - uses: Swatinem/rust-cache@v2
       - name: verify C-ABI header syntax
         run: clang -fsyntax-only -x c -std=c11 -Wall -Wextra -Werror crates/tetherly-android/include/tetherly_mobile.h
@@ -110,9 +111,11 @@ jobs:
           HEADER_SYMS="$(grep -oE '\btetherly_[a-z0-9_]+\(' crates/tetherly-android/include/tetherly_mobile.h | tr -d '(' | sort -u)"
           HEADER_COUNT="$(echo "$HEADER_SYMS" | wc -l | tr -d ' ')"
           test "$HEADER_COUNT" -eq 42
-          EXPORTED_SYMS="$(nm -gU "$LIB_PATH")"
+          HOST_TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
+          LLVM_NM="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/llvm-nm"
+          EXPORTED_SYMS="$("$LLVM_NM" --extern-only --defined-only "$LIB_PATH")"
           for sym in $HEADER_SYMS; do
-            echo "$EXPORTED_SYMS" | grep -qE "[[:space:]]_${sym}$" || { echo "Missing C-ABI symbol: $sym"; exit 1; }
+            echo "$EXPORTED_SYMS" | grep -qE "[[:space:]]_?${sym}$" || { echo "Missing C-ABI symbol: $sym"; exit 1; }
           done
       - name: build TetherlyIOS Swift package for iOS Simulator
         run: |

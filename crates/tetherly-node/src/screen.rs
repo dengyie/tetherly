@@ -204,6 +204,7 @@ fn bgra_to_i420_into(
 /// NV12 (planar Y followed by interleaved UV) inside a caller-owned scratch
 /// buffer. Odd dimensions are padded by clamping edge pixels identically to
 /// `bgra_to_i420_into`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn bgra_to_nv12_into(
     bgra: &[u8],
     w: usize,
@@ -533,6 +534,7 @@ struct H264EncoderState {
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
     /// Reusable NV12 scratch buffer for hardware encoders (WMF).
+    #[cfg_attr(not(windows), allow(dead_code))]
     nv12_buf: Vec<u8>,
 }
 
@@ -777,6 +779,7 @@ impl H264Codec {
             ) || exceeds_deadband_pct(state.built_fps, state.fps, H264_REBUILD_DEADBAND_PCT));
         let config_changed = dims_changed || profile_or_qp_changed || rate_or_fps_changed;
 
+        #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
         let mut force_keyframe = need_idr;
         let mut target_w = target_w;
         let mut target_h = target_h;
@@ -824,14 +827,7 @@ impl H264Codec {
                     }
                     #[cfg(target_os = "macos")]
                     H264EncoderBackend::VideoToolbox(enc) => {
-                        if dims_changed {
-                            *enc = h264_hw_macos::VtH264Encoder::new(
-                                raw_w,
-                                raw_h,
-                                state.bitrate_bps,
-                                state.fps,
-                            )?;
-                        } else if enc.reconfigure(state.bitrate_bps, state.fps).is_err() {
+                        if dims_changed || enc.reconfigure(state.bitrate_bps, state.fps).is_err() {
                             *enc = h264_hw_macos::VtH264Encoder::new(
                                 raw_w,
                                 raw_h,
@@ -852,8 +848,10 @@ impl H264Codec {
             state.built_max_qp = state.max_qp;
             state.last_rebuild_at = Some(std::time::Instant::now());
         } else if force_keyframe {
-            if let H264EncoderBackend::OpenH264(enc) = &mut state.backend {
-                enc.force_intra_frame();
+            match &mut state.backend {
+                H264EncoderBackend::OpenH264(enc) => enc.force_intra_frame(),
+                #[cfg(any(windows, target_os = "macos"))]
+                _ => {}
             }
         }
 
