@@ -2,9 +2,13 @@
 //! Bidirectional screen audio: WASAPI loopback capture & render player on
 //! Windows, plus pure-Rust sample rate / channel conversion helpers.
 
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::sync::Arc;
-use tetherly_core::{ScreenAudioFrame, AUDIO_CODEC_PCM_S16LE};
+use tetherly_core::ScreenAudioFrame;
+#[cfg(windows)]
+use tetherly_core::AUDIO_CODEC_PCM_S16LE;
 
 pub const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const TARGET_AUDIO_CHANNELS: u8 = 2;
