@@ -45,6 +45,7 @@
   let airplayBusy = $state(false);
   let airplayNameDraft = $state("");
   let airplayNameSynced = $state(false);
+  const airplayRunning = $derived(Boolean(airplay?.running));
 
   async function loadAirplay(syncName = false) {
     try {
@@ -61,6 +62,23 @@
 
   onMount(() => {
     void loadAirplay(true);
+  });
+
+  $effect(() => {
+    if (!airplayRunning) return;
+    let disposed = false;
+    let inFlight = false;
+    const timer = setInterval(() => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      void loadAirplay(false).finally(() => {
+        inFlight = false;
+      });
+    }, 2000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
   });
 
   async function handleStartAirplay() {
@@ -407,6 +425,21 @@
             <Icon name="play" size={12} />启动 AirPlay
           </button>
         {:else}
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={airplayBusy}
+            onclick={() =>
+              void openPhoneMirrorWindow({
+                peerId: "airplay",
+                peerName: airplay?.service_name || "AirPlay 2",
+                width: airplay && airplay.width > 0 ? airplay.width : undefined,
+                height: airplay && airplay.height > 0 ? airplay.height : undefined,
+                autoAttach: true,
+              })}
+          >
+            <Icon name="smartphone" size={12} />打开投屏小窗
+          </button>
           <button type="button" class="btn btn-sm btn-danger" disabled={airplayBusy} onclick={() => void handleStopAirplay()}>
             <Icon name="square" size={12} />停止 AirPlay
           </button>

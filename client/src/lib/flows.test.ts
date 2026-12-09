@@ -8,6 +8,7 @@ import App from "../App.svelte";
 import Devices from "../routes/Devices.svelte";
 import Diagnostics from "../routes/Diagnostics.svelte";
 import Overview from "../routes/Overview.svelte";
+import PhoneMirror from "../routes/PhoneMirror.svelte";
 import { Api } from "./api/client";
 import { MockTransport } from "../lib/transport/mock";
 import type { TauriBridge } from "./transport/tauri";
@@ -1117,5 +1118,274 @@ describe("app flows over MockTransport", () => {
     // copyBundle falls back to execCommand("copy") when navigator.clipboard rejects.
     await fireEvent.click(screen.getByRole("button", { name: "复制诊断包" }));
     await waitFor(() => expect(execMock).toHaveBeenCalledWith("copy"));
+  });
+
+  it("Devices: AirPlay card offers 打开投屏小窗 and polls /api/v1/airplay every 2s while running", async () => {
+    vi.useFakeTimers();
+    try {
+      let framesRx = 12;
+      let running = true;
+      const mirrorOpens: Array<Record<string, unknown>> = [];
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+        core: {
+          invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === "open_phone_mirror" && args) mirrorOpens.push(args);
+            return {} as T;
+          },
+        },
+        event: {
+          listen: () => Promise.resolve(() => {}),
+        },
+      };
+
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/airplay") {
+          return {
+            available: true,
+            running,
+            service_name: "LivingRoom",
+            rtp_port: 5000,
+            frames_rx: framesRx,
+            width: 1170,
+            height: 2532,
+          };
+        }
+        return {};
+      });
+
+      const view = render(Devices, { list: [], api: new Api(t) });
+      await vi.advanceTimersByTimeAsync(10);
+      const openBtn = screen.getByRole("button", { name: /打开投屏小窗/ });
+      expect(screen.getByText("12")).toBeTruthy();
+
+      await fireEvent.click(openBtn);
+      expect(mirrorOpens).toHaveLength(1);
+      expect(mirrorOpens[0]).toMatchObject({
+        peerId: "airplay",
+        peerName: "LivingRoom",
+        width: 1170,
+        height: 2532,
+        autoAttach: true,
+      });
+
+      framesRx = 24;
+      await vi.advanceTimersByTimeAsync(2050);
+      expect(screen.getByText("24")).toBeTruthy();
+
+      running = false;
+      await vi.advanceTimersByTimeAsync(2050);
+      const callsBeforeUnmount = t.calls.filter((c) => c.path === "/api/v1/airplay").length;
+      await vi.advanceTimersByTimeAsync(4100);
+      expect(t.calls.filter((c) => c.path === "/api/v1/airplay").length).toBe(callsBeforeUnmount);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("PhoneMirror: handles AirPlay connect/reconnect without startRemoteSession, disables drag-drop, shows mode banner, and cleans up on teardown", async () => {
+    const prevHash = location.hash;
+    location.hash = "#phone-mirror&peer=airplay&name=LivingRoom&attach=1";
+    try {
+      let sessionActive = false;
+      let airplayRunning = false;
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return sessionActive
+            ? {
+                ok: true,
+                active: true,
+                phase: "streaming",
+                session_id: "rs_airplay_1",
+                peer_id: "airplay",
+                allow_control: false,
+                codec: "zstd",
+                rx_frames: 1,
+                rx_bytes: 100,
+                message: "streaming",
+                timestamp_ms: 1,
+              }
+            : {
+                ok: true,
+                active: false,
+                phase: "idle",
+                rx_frames: 0,
+                rx_bytes: 0,
+                message: "idle",
+                timestamp_ms: 1,
+              };
+        }
+        if (method === "GET" && path === "/api/v1/airplay") {
+          return {
+            available: true,
+            running: airplayRunning,
+            service_name: "LivingRoom",
+            frames_rx: 0,
+            width: 0,
+            height: 0,
+          };
+        }
+        if (method === "POST" && path === "/api/v1/airplay/start") {
+          airplayRunning = true;
+          return {
+            available: true,
+            running: true,
+            service_name: "LivingRoom",
+            frames_rx: 0,
+            width: 0,
+            height: 0,
+          };
+        }
+        return {};
+      });
+
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      await waitFor(() => expect(t.calls.some((c) => c.path === "/api/v1/airplay/start")).toBe(true));
+      expect(t.calls.some((c) => c.path === "/api/v1/remote/session/start")).toBe(false);
+
+      // Drag-and-drop must stay disabled in AirPlay mode.
+      const region = screen.getByRole("region", { name: "手机投屏小窗" });
+      await fireEvent.dragEnter(region);
+      expect(screen.queryByTestId("mirror-drop-overlay")).toBeNull();
+
+      // Activate synthetic AirPlay session via remote_mirror_requested diagnostic SSE.
+      sessionActive = true;
+      t.emit({
+        id: 1,
+        type: "diagnostic",
+        data: {
+          kind: "remote_mirror_requested",
+          payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
+        },
+      });
+      const banner = await screen.findByTestId("mirror-readonly-banner");
+      expect(banner.textContent).toContain("AirPlay 2 镜像模式：仅观看（无反控）");
+
+      // Teardown via remote_session idle diagnostic SSE.
+      sessionActive = false;
+      t.emit({
+        id: 2,
+        type: "diagnostic",
+        data: {
+          kind: "remote_session",
+          payload: { session_id: "rs_airplay_1", peer_id: "airplay", active: false, phase: "idle" },
+        },
+      });
+      const stopped = await screen.findByTestId("airplay-stopped-overlay");
+      expect(stopped.textContent).toContain("AirPlay 2 投屏已结束");
+
+      await fireEvent.click(screen.getByRole("button", { name: "重新连接" }));
+      await waitFor(() =>
+        expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/airplay").length).toBeGreaterThanOrEqual(2),
+      );
+      expect(t.calls.some((c) => c.path === "/api/v1/remote/session/start")).toBe(false);
+      view.unmount();
+    } finally {
+      location.hash = prevHash;
+    }
+  });
+
+  it("PhoneMirror: shows ReplayKit read-only banner for non-AirPlay read-only mirror", async () => {
+    const prevHash = location.hash;
+    location.hash = "#phone-mirror&peer=ios-1&name=iPhone&attach=1";
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_ios_1",
+            peer_id: "ios-1",
+            allow_control: false,
+            codec: "zstd",
+            rx_frames: 1,
+            rx_bytes: 100,
+            message: "streaming",
+            timestamp_ms: 1,
+          };
+        }
+        return {};
+      });
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      const banner = await screen.findByTestId("mirror-readonly-banner");
+      expect(banner.textContent).toContain("iOS 镜像模式：仅观看（无反控）");
+      view.unmount();
+    } finally {
+      location.hash = prevHash;
+    }
+  });
+
+  it("App: dedupes active handledMirrorSessionIds and evicts on AirPlay teardown", async () => {
+    const mirrorOpens: Array<Record<string, unknown>> = [];
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "link_state") return "live" as T;
+          if (cmd === "daemon_info") return { port: 45716 } as T;
+          if (cmd === "open_phone_mirror" && args) mirrorOpens.push(args);
+          return {} as T;
+        },
+      },
+      event: {
+        listen: () => Promise.resolve(() => {}),
+      },
+    };
+    const t = new MockTransport();
+    render(App, { transport: t });
+    t.setLinkState("live");
+    t.emit({ id: 1, type: "snapshot", data: snapshot([]) });
+
+    t.emit({
+      id: 2,
+      type: "diagnostic",
+      data: {
+        kind: "remote_mirror_requested",
+        payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
+      },
+    });
+    await waitFor(() => expect(mirrorOpens).toHaveLength(1));
+
+    // Same active session_id is deduped.
+    t.emit({
+      id: 3,
+      type: "diagnostic",
+      data: {
+        kind: "remote_mirror_requested",
+        payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
+      },
+    });
+    await Promise.resolve();
+    expect(mirrorOpens).toHaveLength(1);
+
+    // Distinct sequence opens normally.
+    t.emit({
+      id: 4,
+      type: "diagnostic",
+      data: {
+        kind: "remote_mirror_requested",
+        payload: { session_id: "rs_airplay_2", peer_id: "airplay", peer_name: "LivingRoom" },
+      },
+    });
+    await waitFor(() => expect(mirrorOpens).toHaveLength(2));
+
+    // Teardown evicts rs_airplay_* so a future session can open cleanly.
+    t.emit({
+      id: 5,
+      type: "diagnostic",
+      data: {
+        kind: "airplay_status",
+        payload: { running: false },
+      },
+    });
+    t.emit({
+      id: 6,
+      type: "diagnostic",
+      data: {
+        kind: "remote_mirror_requested",
+        payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
+      },
+    });
+    await waitFor(() => expect(mirrorOpens).toHaveLength(3));
   });
 });

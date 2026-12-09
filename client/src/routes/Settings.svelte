@@ -33,10 +33,12 @@
     data,
     api,
     transport = null,
+    relayTick,
   }: {
     data: Settings | null;
     api: Api;
     transport?: Transport | null;
+    relayTick?: number;
   } = $props();
 
   let tab = $state("general");
@@ -59,6 +61,7 @@
   let relayAddrDraft = $state("");
   let relayTokenDraft = $state("");
   let relayAddrSynced = $state(false);
+  let relayReqSeq = 0;
 
   // Preserve exact mount contract tested in `settings.test.ts`: only `gestureMap` fetches eagerly on mount.
   onMount(() => {
@@ -147,19 +150,24 @@
 
   async function loadRelay(forceSyncAddr = false) {
     if (tab !== "network") return;
+    const reqId = ++relayReqSeq;
     relayLoading = true;
     relayLoadError = null;
     try {
       const st = await api.relayStatus();
+      if (reqId !== relayReqSeq || tab !== "network") return;
       relay = st;
       if (!relayAddrSynced || forceSyncAddr) {
         relayAddrDraft = st.addr ?? "";
         relayAddrSynced = true;
       }
     } catch (e) {
+      if (reqId !== relayReqSeq || tab !== "network") return;
       relayLoadError = e instanceof Error ? e.message : String(e);
     } finally {
-      relayLoading = false;
+      if (reqId === relayReqSeq) {
+        relayLoading = false;
+      }
     }
   }
 
@@ -218,7 +226,34 @@
   $effect(() => {
     void tab;
     void loadPolicies();
+  });
+
+  $effect(() => {
+    void tab;
+    void relayTick;
     void loadRelay();
+  });
+
+  $effect(() => {
+    if (relayTick !== undefined || tab !== "network" || !transport) return;
+    let disposed = false;
+    const unsubscribe = transport.subscribe(
+      null,
+      (ev) => {
+        if (disposed || tab !== "network") return;
+        if (ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
+          const diag = ev.data as { kind?: unknown };
+          if (diag.kind === "relay_status") {
+            void loadRelay(false);
+          }
+        }
+      },
+      () => {},
+    );
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
   });
 
   async function patchGestureMode(sticky: boolean) {

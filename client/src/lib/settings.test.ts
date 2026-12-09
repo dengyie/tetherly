@@ -187,4 +187,37 @@ describe("settings page", () => {
       body: { max_file_size: null },
     });
   });
+
+  it("defers /api/v1/relay until network tab and refreshes on relay_status diagnostic SSE", async () => {
+    let connected = false;
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/relay") {
+        return {
+          enabled: true,
+          connected,
+          addr: "relay.example.com:45721",
+          has_token: false,
+        };
+      }
+      return {};
+    });
+
+    render(Settings, { data: settings(), api: new Api(t), transport: t });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.calls.some((c) => c.path === "/api/v1/relay")).toBe(false);
+
+    await fireEvent.click(screen.getByRole("tab", { name: /网络与中继/ }));
+    expect(await screen.findByText("未连接")).toBeTruthy();
+    expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/relay")).toHaveLength(1);
+
+    connected = true;
+    t.emit({
+      id: 10,
+      type: "diagnostic",
+      data: { kind: "relay_status", payload: { enabled: true, connected: true } },
+    });
+
+    await waitFor(() => expect(screen.getByText("已连接")).toBeTruthy());
+    expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/relay")).toHaveLength(2);
+  });
 });

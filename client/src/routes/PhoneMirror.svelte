@@ -51,6 +51,8 @@
   let busy = $state(false);
   let sessionGen = $state(0);
   let streamError = $state<string | null>(null);
+  let airplayStopped = $state(false);
+  let airplayStopNote = $state<string | null>(null);
   let pageHidden = $state(typeof document !== "undefined" ? document.hidden : false);
 
   let frameSeq = $state(0);
@@ -90,13 +92,14 @@
   let lastKnownWinH = typeof window !== "undefined" ? window.innerHeight : 824;
 
   const active = $derived(Boolean(status?.active));
-  const readOnly = $derived(status?.allow_control === false);
-  const canControl = $derived(active && !readOnly);
   const activePeerId = $derived((status?.active && status.peer_id) || targetPeerId);
+  const isAirPlay = $derived(activePeerId === "airplay");
+  const readOnly = $derived(isAirPlay || status?.allow_control === false);
+  const canControl = $derived(active && !readOnly);
   const displayPeerName = $derived.by(() => {
     const dev = activePeerId ? devicesById.get(activePeerId) : undefined;
     if (dev) return deviceDisplayName(dev);
-    return targetPeerName || activePeerId || "手机投屏";
+    return targetPeerName || (isAirPlay ? "AirPlay 2" : activePeerId) || "手机投屏";
   });
   const preferH264 = $derived(
     WebCodecsH264Player.isSupported() && !webcodecsFallback && status?.codec !== "zstd",
@@ -104,6 +107,7 @@
   const statusDotState = $derived.by(() => {
     if (linkState === "offline" || streamError) return "error";
     if (active && frameSeq > 0) return "online";
+    if (airplayStopped) return "offline";
     return "connecting";
   });
 
@@ -220,16 +224,55 @@
     }
   }
 
+  function handleAirPlayStopped(note?: string | null) {
+    sessionEpoch += 1;
+    clearInputQueueState();
+    status = null;
+    streamError = null;
+    frameSeq = 0;
+    frameWidth = 0;
+    frameHeight = 0;
+    measuredFps = 0;
+    lastVideoW = 0;
+    lastVideoH = 0;
+    webcodecsFallback = false;
+    imageDataCache = null;
+    if (canvasEl) {
+      const ctx = canvasEl.getContext("2d", { alpha: false });
+      ctx?.clearRect(0, 0, canvasEl.width, canvasEl.height);
+    }
+    airplayStopped = true;
+    airplayStopNote = note?.trim() || null;
+  }
+
+  async function verifyAirPlayTeardown() {
+    if (!isAirPlay) return;
+    const [airplaySt, rs] = await Promise.all([
+      api.airplayStatus().catch(() => null),
+      api.remoteSession().catch(() => null),
+    ]);
+    if (!isAirPlay) return;
+    if (airplaySt && !airplaySt.running) {
+      handleAirPlayStopped(airplaySt.last_error);
+      return;
+    }
+    if (rs && (!rs.active || rs.phase === "idle" || rs.peer_id !== "airplay")) {
+      handleAirPlayStopped(airplaySt?.last_error);
+    }
+  }
+
   function attachSession(nextStatus: RemoteSessionStatus) {
     status = nextStatus;
-    if (nextStatus.allow_control === false) {
+    if (nextStatus.allow_control === false || nextStatus.peer_id === "airplay") {
       clearInputQueueState();
     }
     if (nextStatus.active) {
+      airplayStopped = false;
+      airplayStopNote = null;
       streamError = nextStatus.stream_error?.trim() || null;
       sessionGen += 1;
       void api.screenKeyframe().catch(() => {});
-      if (nextStatus.allow_control !== false) {
+      if (nextStatus.allow_control !== false && nextStatus.peer_id !== "airplay") {
         queueMicrotask(() => focusStageInput());
       }
     } else if (nextStatus.stream_error?.trim()) {
@@ -252,6 +295,8 @@
     lastVideoH = 0;
     webcodecsFallback = false;
     streamError = null;
+    airplayStopped = false;
+    airplayStopNote = null;
 
     try {
       if (autoAttach) {
@@ -269,6 +314,29 @@
           attachSession(retried);
           return;
         }
+      }
+
+      if (peerId === "airplay") {
+        let airplaySt = await api.airplayStatus();
+        if (epoch !== sessionEpoch) return;
+        if (!airplaySt.running) {
+          airplaySt = await api.startAirplay();
+          if (epoch !== sessionEpoch) return;
+        }
+        if (!airplaySt.running) {
+          status = null;
+          streamError = airplaySt.last_error?.trim() || "AirPlay 2 接收器未运行";
+          return;
+        }
+        const currentSession = await api.remoteSession().catch(() => null);
+        if (epoch !== sessionEpoch) return;
+        if (currentSession?.active && currentSession.peer_id === "airplay") {
+          attachSession(currentSession);
+          return;
+        }
+        status = null;
+        streamError = null;
+        return;
       }
 
       const started = await api.startRemoteSession({
@@ -544,7 +612,7 @@
   }
 
   async function sendDroppedPaths(paths: string[], peerId: string) {
-    if (paths.length === 0 || !peerId || sendingDropFiles) return;
+    if (paths.length === 0 || !peerId || peerId === "airplay" || sendingDropFiles) return;
     sendingDropFiles = true;
     try {
       const tauriBridge = isTauri() ? (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ : undefined;
@@ -579,7 +647,7 @@
     htmlDragDepth = 0;
     dragOver = false;
     const peerId = activePeerId;
-    if (!peerId || sendingDropFiles) return;
+    if (!peerId || isAirPlay || sendingDropFiles) return;
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
     sendingDropFiles = true;
@@ -766,10 +834,10 @@
     };
   });
 
-  // Tauri native drag-and-drop directly onto the mirrored phone.
+  // Tauri native drag-and-drop directly onto the mirrored phone (disabled for AirPlay).
   $effect(() => {
     const peerId = activePeerId;
-    if (!peerId) {
+    if (!peerId || isAirPlay) {
       dragOver = false;
       return;
     }
@@ -777,6 +845,44 @@
       (paths) => void sendDroppedPaths(paths, peerId),
       (over) => (dragOver = over),
     );
+  });
+
+  // Watch AirPlay receiver & synthetic session lifecycle for clean attach and teardown.
+  $effect(() => {
+    if (!isAirPlay || airplayStopped || streamError || busy) return;
+    let disposed = false;
+    let inFlight = false;
+    const poll = async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      try {
+        const [airplaySt, rs] = await Promise.all([
+          api.airplayStatus().catch(() => null),
+          api.remoteSession().catch(() => null),
+        ]);
+        if (disposed || !isAirPlay) return;
+        if (airplaySt && !airplaySt.running) {
+          handleAirPlayStopped(airplaySt.last_error);
+          return;
+        }
+        if (active) {
+          if (rs && (!rs.active || rs.phase === "idle" || rs.peer_id !== "airplay")) {
+            handleAirPlayStopped(airplaySt?.last_error);
+          }
+        } else if (rs?.active && rs.peer_id === "airplay") {
+          attachSession(rs);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(() => {
+      void poll();
+    }, 2000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
   });
 
   onMount(() => {
@@ -811,6 +917,41 @@
             const next = new Map(devicesById);
             next.set(dev.id, dev);
             devicesById = next;
+          }
+        } else if (ev.type === "diagnostic" && ev.data && typeof ev.data === "object" && isAirPlay) {
+          const diag = ev.data as { kind?: unknown; payload?: unknown };
+          const payload =
+            diag.payload && typeof diag.payload === "object"
+              ? (diag.payload as Record<string, unknown>)
+              : null;
+          if (diag.kind === "remote_mirror_requested" && payload?.peer_id === "airplay" && !active) {
+            void api
+              .remoteSession()
+              .then((rs) => {
+                if (rs?.active && rs.peer_id === "airplay" && !active) {
+                  attachSession(rs);
+                }
+              })
+              .catch(() => {});
+          } else if (
+            (diag.kind === "remote_session" &&
+              (payload?.active === false || payload?.phase === "idle" || payload?.state === "idle")) ||
+            (diag.kind === "airplay_status" && payload?.running === false)
+          ) {
+            const note = typeof payload?.last_error === "string" ? payload.last_error : null;
+            handleAirPlayStopped(note);
+          } else if (diag.kind === "screen_state_changed" && payload?.state === "idle" && active) {
+            void verifyAirPlayTeardown();
+          }
+        } else if (
+          isAirPlay &&
+          (ev.type === "remote_session" || ev.type === "remote_session.changed") &&
+          ev.data &&
+          typeof ev.data === "object"
+        ) {
+          const rs = ev.data as Record<string, unknown>;
+          if (rs.active === false || rs.phase === "idle" || rs.state === "idle") {
+            handleAirPlayStopped();
           }
         }
       },
@@ -896,18 +1037,18 @@
   role="region"
   aria-label="手机投屏小窗"
   ondragenter={(e) => {
-    if (!activePeerId) return;
+    if (!activePeerId || isAirPlay) return;
     e.preventDefault();
     htmlDragDepth += 1;
     dragOver = true;
   }}
   ondragover={(e) => {
-    if (!activePeerId) return;
+    if (!activePeerId || isAirPlay) return;
     e.preventDefault();
     dragOver = true;
   }}
   ondragleave={() => {
-    if (!activePeerId) return;
+    if (!activePeerId || isAirPlay) return;
     htmlDragDepth = Math.max(0, htmlDragDepth - 1);
     if (htmlDragDepth === 0) dragOver = false;
   }}
@@ -1047,11 +1188,13 @@
         class="pointer-events-none absolute left-1/2 top-2 z-10 -translate-x-1/2 flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--line)] bg-black/75 px-3 py-1 text-[11px] text-white backdrop-blur-xs"
       >
         <Icon name="eye" size={12} />
-        <span>当前为只读镜像（如 iOS ReplayKit 广播），已禁用触控与按键反控</span>
+        <span>
+          {isAirPlay ? "AirPlay 2 镜像模式：仅观看（无反控）" : "iOS 镜像模式：仅观看（无反控）"}
+        </span>
       </div>
     {/if}
 
-    {#if dragOver}
+    {#if dragOver && !isAirPlay}
       <div
         data-testid="mirror-drop-overlay"
         class="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[var(--accent)] bg-black/75 px-4 text-center text-xs font-medium text-white backdrop-blur-xs"
@@ -1075,10 +1218,29 @@
           <Icon name="refresh" size={12} />重新连接
         </button>
       </div>
+    {:else if airplayStopped}
+      <div
+        data-testid="airplay-stopped-overlay"
+        class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 bg-black/80 px-5 text-center text-white"
+      >
+        <Icon name="smartphone" size={22} class="text-[var(--muted)]" />
+        <div class="text-xs font-medium">AirPlay 2 投屏已结束</div>
+        <div class="max-w-[280px] text-[11px] text-white/75">
+          {airplayStopNote ?? "iPhone/iPad 已断开镜像连接，或接收器已停止运行"}
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={busy}
+          onclick={() => void connectToTarget(targetPeerId, false)}
+        >
+          <Icon name="refresh" size={12} />重新连接
+        </button>
+      </div>
     {:else if frameSeq === 0}
       <div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/60 text-xs text-white/80">
         <Icon name="smartphone" size={20} />
-        <span>正在连接 {displayPeerName} 画面…</span>
+        <span>{isAirPlay ? `正在等待 ${displayPeerName} 屏幕镜像连接…` : `正在连接 ${displayPeerName} 画面…`}</span>
       </div>
     {/if}
   </div>

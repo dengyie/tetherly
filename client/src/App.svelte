@@ -121,6 +121,7 @@
   let transfersTick = $state(0);
   let activityTick = $state(0);
   let layoutTick = $state(0);
+  let relayTick = $state(0);
   let inbox: InboxState = $state.raw(initialInbox());
   let layout: LayoutState = $state.raw(initialLayout());
   let settings: SettingsState = $state.raw(initialSettings());
@@ -445,7 +446,27 @@
         });
     };
     refreshImpl = () => triggerHydration(0, true, true);
+    const MAX_HANDLED_MIRROR_SESSIONS = 32;
     const handledMirrorSessionIds = new Set<string>();
+    const rememberMirrorSession = (sessionId: string) => {
+      if (!sessionId) return;
+      if (handledMirrorSessionIds.has(sessionId)) {
+        handledMirrorSessionIds.delete(sessionId);
+      }
+      handledMirrorSessionIds.add(sessionId);
+      while (handledMirrorSessionIds.size > MAX_HANDLED_MIRROR_SESSIONS) {
+        const oldest = handledMirrorSessionIds.values().next().value;
+        if (oldest === undefined) break;
+        handledMirrorSessionIds.delete(oldest);
+      }
+    };
+    const clearAirPlayMirrorSessions = () => {
+      for (const id of [...handledMirrorSessionIds]) {
+        if (id === "rs_airplay" || id.startsWith("rs_airplay_")) {
+          handledMirrorSessionIds.delete(id);
+        }
+      }
+    };
 
     const unsubscribe = t.subscribe(
       null,
@@ -469,10 +490,16 @@
         }
 
         apply(ev);
+        if (ev.type === "snapshot") {
+          handledMirrorSessionIds.clear();
+        }
         if (!isTrayPanel && ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
           const diag = ev.data as { kind?: unknown; payload?: unknown };
-          if (diag.kind === "remote_mirror_requested" && diag.payload && typeof diag.payload === "object") {
-            const payload = diag.payload as Record<string, unknown>;
+          const payload =
+            diag.payload && typeof diag.payload === "object"
+              ? (diag.payload as Record<string, unknown>)
+              : null;
+          if (diag.kind === "remote_mirror_requested" && payload) {
             const sessionId = typeof payload.session_id === "string" ? payload.session_id : "";
             const peerId = typeof payload.peer_id === "string" ? payload.peer_id : "";
             const rawName = typeof payload.peer_name === "string" ? payload.peer_name.trim() : "";
@@ -481,7 +508,7 @@
             const screenH =
               typeof payload.screen_height === "number" && payload.screen_height > 0 ? payload.screen_height : undefined;
             if (peerId && (!sessionId || !handledMirrorSessionIds.has(sessionId))) {
-              if (sessionId) handledMirrorSessionIds.add(sessionId);
+              if (sessionId) rememberMirrorSession(sessionId);
               const matched = d.byId.get(peerId);
               const peerName = rawName || (matched ? deviceDisplayName(matched) : peerId);
               pushToast(`收到手机投屏：${peerName}`, "info");
@@ -492,6 +519,43 @@
                 height: screenH,
                 autoAttach: true,
               });
+            }
+          } else if (diag.kind === "relay_status") {
+            relayTick += 1;
+          } else if (
+            diag.kind === "remote_session" &&
+            payload &&
+            (payload.active === false || payload.phase === "idle" || payload.state === "idle")
+          ) {
+            if (typeof payload.session_id === "string" && payload.session_id) {
+              handledMirrorSessionIds.delete(payload.session_id);
+            }
+            if (payload.peer_id === "airplay") {
+              clearAirPlayMirrorSessions();
+            }
+          } else if (diag.kind === "airplay_status" && payload && payload.running === false) {
+            clearAirPlayMirrorSessions();
+          } else if (diag.kind === "screen_state_changed" && payload && payload.state === "idle") {
+            if (typeof payload.session_id === "string" && payload.session_id) {
+              handledMirrorSessionIds.delete(payload.session_id);
+            }
+            if (payload.peer === "airplay") {
+              clearAirPlayMirrorSessions();
+            }
+          }
+        } else if (
+          !isTrayPanel &&
+          (ev.type === "remote_session" || ev.type === "remote_session.changed") &&
+          ev.data &&
+          typeof ev.data === "object"
+        ) {
+          const rs = ev.data as Record<string, unknown>;
+          if (rs.active === false || rs.phase === "idle" || rs.state === "idle") {
+            if (typeof rs.session_id === "string" && rs.session_id) {
+              handledMirrorSessionIds.delete(rs.session_id);
+            }
+            if (rs.peer_id === "airplay") {
+              clearAirPlayMirrorSessions();
             }
           }
         }
@@ -886,7 +950,7 @@
           {:else if page === "activity" && api}
             <Activity data={activity.activity} devices={[...devices.byId.values()]} {api} domainTick={activityTick} />
           {:else if page === "settings" && api}
-            <Settings data={settings.settings} {api} transport={activeTransport} />
+            <Settings data={settings.settings} {api} transport={activeTransport} {relayTick} />
           {:else if page === "layout" && api}
             <Layout data={layout.layout} {devices} {input} {system} {api} domainTick={layoutTick} />
           {:else if page === "diagnostics" && api}
