@@ -449,6 +449,8 @@ mod bindings {
             decl::<RemoteSessionInputRequest>(&cfg),
             decl::<RemoteSessionInputReport>(&cfg),
             decl::<RemoteSessionStatus>(&cfg),
+            decl::<RemoteSessionAudioStatus>(&cfg),
+            decl::<RemoteSessionAudioPatch>(&cfg),
             decl::<RelayStatus>(&cfg),
             decl::<RelayConfigPatch>(&cfg),
             decl::<AirPlayStatus>(&cfg),

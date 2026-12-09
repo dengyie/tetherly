@@ -1415,6 +1415,10 @@ export type RemoteSessionInputReport = { ok: boolean, sent: number, };
 
 export type RemoteSessionStatus = { ok: boolean, active: boolean, phase: string, session_id?: string, peer_id?: string, screen_width?: number, screen_height?: number, viewer_pid?: number, preset?: string, codec?: string, keymap?: string, rtt_ms?: number, rx_frames: number, rx_bytes: number, stream_error?: string, direction?: string, allow_control?: boolean, peer_platform?: string, message: string, timestamp_ms: number, };
 
+export type RemoteSessionAudioStatus = { enabled: boolean, muted: boolean, available: boolean, backend: string, frames_tx: number, frames_rx: number, };
+
+export type RemoteSessionAudioPatch = { enabled?: boolean, muted?: boolean, };
+
 export type RelayStatus = { enabled: boolean, connected: boolean, addr?: string, has_token: boolean, last_error?: string, };
 
 export type RelayConfigPatch = { enabled?: boolean, addr?: string, token?: string, };

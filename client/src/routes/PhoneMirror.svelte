@@ -65,6 +65,8 @@
   let alwaysOnTop = $state(true);
   let scrcpyShortcuts = $state(true);
   let touchMode = $state(false);
+  let audioMuted = $state(false);
+  let audioBusy = $state(false);
   let canvasFocused = $state(false);
   let dragOver = $state(false);
   let sendingDropFiles = $state(false);
@@ -556,6 +558,20 @@
     await setPhoneMirrorAlwaysOnTop(next);
   }
 
+  async function toggleAudioMute() {
+    if (audioBusy) return;
+    audioBusy = true;
+    const nextMuted = !audioMuted;
+    try {
+      const res = await api.patchRemoteSessionAudio({ muted: nextMuted });
+      audioMuted = typeof res?.muted === "boolean" ? res.muted : nextMuted;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error", 4000);
+    } finally {
+      audioBusy = false;
+    }
+  }
+
   async function captureSnapshot() {
     if (!active) return;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
@@ -686,6 +702,24 @@
     untrack(() => {
       void connectToTarget(peerId, autoAttach);
     });
+  });
+
+  // Sync screen audio mute state when session becomes active.
+  $effect(() => {
+    const isActive = active;
+    if (!isActive) return;
+    let alive = true;
+    void api
+      .getRemoteSessionAudio()
+      .then((st) => {
+        if (alive && typeof st?.muted === "boolean") {
+          audioMuted = st.muted;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
   });
 
   // Dual-path frame pump: WebCodecs H.264 with automatic RGBA fallback.
@@ -1113,6 +1147,39 @@
         onclick={() => (touchMode = !touchMode)}
       >
         <Icon name={touchMode ? "smartphone" : "mouse"} size={14} />
+      </button>
+
+      <button
+        type="button"
+        class="icon {audioMuted ? 'text-[var(--warn)]' : ''}"
+        data-testid="mirror-audio-mute"
+        title={audioMuted ? "取消静音" : "静音"}
+        aria-label={audioMuted ? "取消静音" : "静音"}
+        aria-pressed={audioMuted}
+        disabled={!active || audioBusy}
+        onclick={() => void toggleAudioMute()}
+      >
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          {#if audioMuted}
+            <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+            <path d="m22 9-6 6" />
+            <path d="m16 9 6 6" />
+          {:else}
+            <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+          {/if}
+        </svg>
       </button>
 
       <button

@@ -1285,6 +1285,84 @@ describe("app flows over MockTransport", () => {
     }
   });
 
+  it("PhoneMirror: syncs audio status and toggles mute via /api/v1/remote/session/audio", async () => {
+    const prevHash = location.hash;
+    location.hash = "#phone-mirror&peer=android-1&name=Pixel&attach=1";
+    try {
+      let muted = false;
+      const t = new MockTransport((method, path, body) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_android_1",
+            peer_id: "android-1",
+            allow_control: true,
+            codec: "zstd",
+            rx_frames: 1,
+            rx_bytes: 100,
+            message: "streaming",
+            timestamp_ms: 1,
+          };
+        }
+        if (method === "GET" && path === "/api/v1/remote/session/audio") {
+          return {
+            enabled: true,
+            muted,
+            available: true,
+            backend: "wasapi",
+            frames_tx: 10,
+            frames_rx: 20,
+          };
+        }
+        if (method === "PATCH" && path === "/api/v1/remote/session/audio") {
+          const patch = body as { muted?: boolean } | undefined;
+          if (typeof patch?.muted === "boolean") muted = patch.muted;
+          return {
+            enabled: true,
+            muted,
+            available: true,
+            backend: "wasapi",
+            frames_tx: 10,
+            frames_rx: 20,
+          };
+        }
+        return {};
+      });
+
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      const muteBtn = await screen.findByTestId("mirror-audio-mute");
+      await waitFor(() =>
+        expect(t.calls.some((c) => c.method === "GET" && c.path === "/api/v1/remote/session/audio")).toBe(true),
+      );
+      expect(muteBtn.getAttribute("aria-pressed")).toBe("false");
+
+      await fireEvent.click(muteBtn);
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "PATCH",
+          path: "/api/v1/remote/session/audio",
+          body: { muted: true },
+        }),
+      );
+      expect(muteBtn.getAttribute("aria-pressed")).toBe("true");
+
+      await fireEvent.click(muteBtn);
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "PATCH",
+          path: "/api/v1/remote/session/audio",
+          body: { muted: false },
+        }),
+      );
+      expect(muteBtn.getAttribute("aria-pressed")).toBe("false");
+      view.unmount();
+    } finally {
+      location.hash = prevHash;
+    }
+  });
+
   it("PhoneMirror: shows ReplayKit read-only banner for non-AirPlay read-only mirror", async () => {
     const prevHash = location.hash;
     location.hash = "#phone-mirror&peer=ios-1&name=iPhone&attach=1";

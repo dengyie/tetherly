@@ -96,6 +96,7 @@ windows = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_System_Com",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_System_Variant",
     # Tray dropzone (src/platform/tray.rs): the OLE `IDropTarget` implementation

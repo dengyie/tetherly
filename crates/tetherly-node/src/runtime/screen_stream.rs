@@ -53,6 +53,71 @@ fn caps_advertise_h264(caps: &[String]) -> bool {
 }
 
 impl Node {
+    pub fn remote_session_audio_status(&self) -> tetherly_api::RemoteSessionAudioStatus {
+        let st = self.shared.screen_audio();
+        let backend = st.backend.lock().expect("screen_audio_backend").clone();
+        tetherly_api::RemoteSessionAudioStatus {
+            enabled: st.enabled.load(Ordering::Relaxed),
+            muted: st.muted.load(Ordering::Relaxed),
+            available: crate::screen::audio::WasapiLoopbackCapture::is_supported(),
+            backend,
+            frames_tx: st.frames_tx.load(Ordering::Relaxed),
+            frames_rx: st.frames_rx.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn patch_remote_session_audio(
+        &self,
+        patch: tetherly_api::RemoteSessionAudioPatch,
+    ) -> tetherly_api::RemoteSessionAudioStatus {
+        let st = self.shared.screen_audio();
+        if let Some(enabled) = patch.enabled {
+            st.enabled.store(enabled, Ordering::Relaxed);
+        }
+        if let Some(muted) = patch.muted {
+            st.muted.store(muted, Ordering::Relaxed);
+        }
+        self.remote_session_audio_status()
+    }
+
+    pub async fn send_screen_audio_frame(
+        &self,
+        frame: tetherly_core::ScreenAudioFrame,
+    ) -> Result<bool, CoreError> {
+        let st = self.shared.screen_audio();
+        if !st.enabled.load(Ordering::Relaxed) || st.muted.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let inner = frame.to_frame()?;
+        let out_tx = self.shared.screen_out.lock().await.clone();
+        if let Some(tx) = out_tx {
+            return match tx.try_send(inner) {
+                Ok(()) => {
+                    st.frames_tx.fetch_add(1, Ordering::Relaxed);
+                    Ok(true)
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(false),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    Err(CoreError::ScreenRefused("screen channel closed".into()))
+                }
+            };
+        }
+        let client_tx = self.shared.screen_client_out.lock().await.clone();
+        if let Some(tx) = client_tx {
+            return match tx.try_send(inner) {
+                Ok(()) => {
+                    st.frames_tx.fetch_add(1, Ordering::Relaxed);
+                    Ok(true)
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(false),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    Err(CoreError::ScreenRefused("screen channel closed".into()))
+                }
+            };
+        }
+        Err(CoreError::ScreenRefused("no screen channel open".into()))
+    }
+
     /// ADR-079: the outbound encoder uses H.264 only when the peer actually
     /// viewing this screen advertised it. Re-run on screen attach and on
     /// every caps merge; another peer's caps never decide it.
@@ -118,6 +183,10 @@ impl Node {
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.screen_only = true;
+        cfg.caps = Some(vec![
+            "screen".to_string(),
+            tetherly_core::SCREEN_AUDIO_CAP.to_string(),
+        ]);
         let sess = match dial_session(stream, addr, &cfg).await {
             Ok(s) => s,
             Err(e) => {
@@ -145,6 +214,10 @@ impl Node {
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.screen_only = true;
+        cfg.caps = Some(vec![
+            "screen".to_string(),
+            tetherly_core::SCREEN_AUDIO_CAP.to_string(),
+        ]);
         let sess = match accept_session(stream, addr, &cfg).await {
             Ok(s) => s,
             Err(e) => {
@@ -194,6 +267,12 @@ impl Node {
     /// at its own cadence (CLI loop on real hardware).
     pub(super) async fn attach_screen_server(&self, mut sess: ActiveSession) {
         let peer_id = sess.peer_id.clone();
+        let peer_supports_audio = sess
+            .peer_hello
+            .caps
+            .iter()
+            .any(|c| c == tetherly_core::SCREEN_AUDIO_CAP)
+            || self.peer_has_cap(&peer_id, tetherly_core::SCREEN_AUDIO_CAP);
         self.clear_screen_last_error();
         // Capacity >= 384 covers a full 16 MiB `SCREEN_PAYLOAD_MAX` frame
         // (up to 257 TMF1 fragments) plus RS FEC parity shards.
@@ -220,6 +299,9 @@ impl Node {
                 engine.reset_in_flight();
                 engine.on_peer_connected();
             }
+            let audio_st = self.shared.screen_audio();
+            audio_st.frames_tx.store(0, Ordering::Relaxed);
+            audio_st.frames_rx.store(0, Ordering::Relaxed);
             *self.shared.screen_out.lock().await = Some(tx.clone());
             *self.shared.screen_peer.lock().expect("screen_peer") = Some(peer_id.clone());
             gen
@@ -278,10 +360,21 @@ impl Node {
         ));
         let mut stop = self.shared.shutdown.subscribe();
         let node = self.clone_handle();
+        let audio_tx_slot = tx.clone();
         // Pipe outbound frames to the session and inbound controls into the
         // engine. The session's send/recv is the wire; the pump task below
         // produces frames on the timer.
         tokio::spawn(async move {
+            let (audio_tx, mut audio_rx) = mpsc::channel::<tetherly_core::ScreenAudioFrame>(32);
+            let mut audio_capture_open =
+                peer_supports_audio && crate::screen::audio::WasapiLoopbackCapture::is_supported();
+            let _audio_capture = if audio_capture_open {
+                Some(crate::screen::audio::WasapiLoopbackCapture::start(audio_tx))
+            } else {
+                drop(audio_tx);
+                None
+            };
+            let mut audio_player: Option<crate::screen::audio::WasapiAudioPlayer> = None;
             let close_reason: &'static str;
             loop {
                 tokio::select! {
@@ -289,6 +382,32 @@ impl Node {
                         if *stop.borrow() {
                             close_reason = "shutdown";
                             break;
+                        }
+                    }
+                    audio_chunk = audio_rx.recv(), if audio_capture_open => {
+                        match audio_chunk {
+                            Some(chunk) => {
+                                let streaming = node
+                                    .shared
+                                    .screen_engine
+                                    .lock()
+                                    .expect("screen")
+                                    .state()
+                                    .is_streaming();
+                                let audio_st = node.shared.screen_audio();
+                                let active = audio_st.enabled.load(Ordering::Relaxed)
+                                    && !audio_st.muted.load(Ordering::Relaxed);
+                                if streaming && active {
+                                    if let Ok(inner) = chunk.to_frame() {
+                                        if audio_tx_slot.try_send(inner).is_ok() {
+                                            audio_st.frames_tx.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                audio_capture_open = false;
+                            }
                         }
                     }
                     outbound = rx.recv() => {
@@ -312,6 +431,23 @@ impl Node {
                             Ok(frame) => {
                                 let f_len = (frame.payload.len() + 12) as u64;
                                 node.shared.telemetry.record_screen_rx(f_len);
+                                if frame.ty == tetherly_core::TYPE_SCREEN_AUDIO {
+                                    if let Ok(audio) =
+                                        tetherly_core::ScreenAudioFrame::from_frame(&frame)
+                                    {
+                                        let audio_st = node.shared.screen_audio();
+                                        audio_st.frames_rx.fetch_add(1, Ordering::Relaxed);
+                                        if audio_st.enabled.load(Ordering::Relaxed)
+                                            && !audio_st.muted.load(Ordering::Relaxed)
+                                        {
+                                            let player = audio_player.get_or_insert_with(
+                                                crate::screen::audio::WasapiAudioPlayer::start,
+                                            );
+                                            player.push(audio);
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if frame.ty == TYPE_SCREEN_NACK {
                                     if let Ok(nack) = ScreenNack::decode(&frame.payload) {
                                         let now_us = node.shared.clock.unix_us();
@@ -1255,6 +1391,9 @@ impl Node {
             let (ctl_tx, ctl_rx) = mpsc::channel::<ControlMsg>(SCREEN_QUEUE_DEPTH);
             let (client_frame_tx, client_frame_rx) =
                 mpsc::channel::<InnerFrame>(SCREEN_QUEUE_DEPTH);
+            let audio_st = self.shared.screen_audio();
+            audio_st.frames_tx.store(0, Ordering::Relaxed);
+            audio_st.frames_rx.store(0, Ordering::Relaxed);
             *self.shared.screen_ctl.lock().await = Some(ctl_tx);
             *self.shared.screen_client_out.lock().await = Some(client_frame_tx);
             *self.shared.screen_peer.lock().expect("screen_peer") = Some(peer_id.clone());
@@ -1312,6 +1451,7 @@ impl Node {
             let mut first_frame_logged = false;
             let mut was_h264_fast_path = false;
             let mut awaiting_h264_idr = false;
+            let mut audio_player: Option<crate::screen::audio::WasapiAudioPlayer> = None;
             let close_reason: &'static str;
             loop {
                 tokio::select! {
@@ -2112,6 +2252,23 @@ impl Node {
                                         *node.shared.screen_latency_stats.lock().expect("latency stats") = receiver.latency_report();
                                         *node.shared.screen_tuning_stats.lock().expect("tuning stats") = receiver.tuning_report();
                                         *node.shared.screen_rx_stats.lock().expect("screen rx") = receiver.stats();
+                                    }
+                                    continue;
+                                }
+                                if frame.ty == tetherly_core::TYPE_SCREEN_AUDIO {
+                                    if let Ok(audio) =
+                                        tetherly_core::ScreenAudioFrame::from_frame(&frame)
+                                    {
+                                        let audio_st = node.shared.screen_audio();
+                                        audio_st.frames_rx.fetch_add(1, Ordering::Relaxed);
+                                        if audio_st.enabled.load(Ordering::Relaxed)
+                                            && !audio_st.muted.load(Ordering::Relaxed)
+                                        {
+                                            let player = audio_player.get_or_insert_with(
+                                                crate::screen::audio::WasapiAudioPlayer::start,
+                                            );
+                                            player.push(audio);
+                                        }
                                     }
                                     continue;
                                 }

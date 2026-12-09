@@ -72,6 +72,7 @@ pub(super) use tetherly_api::{
     PinGrant,
     RelayConfigPatch,
     RemoteActionRefreshRequest,
+    RemoteSessionAudioPatch,
     RemoteSessionInputReport,
     RemoteSessionInputRequest,
     RemoteSessionPresetRequest,
@@ -377,6 +378,7 @@ pub(super) fn allowed(path: &str) -> Option<&'static [&'static str]> {
         | "/api/v1/remote/session/stop"
         | "/api/v1/remote/session/input" => Some(&["POST"]),
         "/api/v1/remote/session/preset" => Some(&["PATCH"]),
+        "/api/v1/remote/session/audio" => Some(&["GET", "PATCH"]),
         "/api/v1/screen/frame" | "/api/v1/screen/frame/h264" => Some(&["GET"]),
         // §165: handoff (URL/resource inbox) domain.
         "/api/v1/handoff" | "/api/v1/handoff/inbox" => Some(&["GET", "DELETE"]),
@@ -990,6 +992,8 @@ pub(super) async fn route(
         ("POST", "/api/v1/remote/session/stop") => post_remote_session_stop(node, body).await,
         ("POST", "/api/v1/remote/session/input") => post_remote_session_input(node, body).await,
         ("PATCH", "/api/v1/remote/session/preset") => patch_remote_session_preset(node, body).await,
+        ("GET", "/api/v1/remote/session/audio") => get_remote_session_audio(node).await,
+        ("PATCH", "/api/v1/remote/session/audio") => patch_remote_session_audio(node, body).await,
         // §165: handoff (URL/resource inbox) domain.
         ("POST", "/api/v1/handoff/send") => post_handoff_send(node, query, body).await,
         ("POST", "/api/v1/handoff/send/multi") => post_handoff_send_multi(node, query, body).await,

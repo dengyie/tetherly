@@ -1355,7 +1355,57 @@ pub(crate) struct PendingDragDrop {
     pub(crate) remaining: u32,
 }
 
+/// Per-node bidirectional screen audio state (keyed by `Shared` heap address
+/// and cleaned on `Drop` so `lifecycle.rs` needs no edits).
+pub(crate) struct ScreenAudioState {
+    pub(crate) enabled: AtomicBool,
+    pub(crate) muted: AtomicBool,
+    pub(crate) frames_tx: AtomicU64,
+    pub(crate) frames_rx: AtomicU64,
+    pub(crate) backend: Mutex<String>,
+}
+
+impl Default for ScreenAudioState {
+    fn default() -> Self {
+        let backend = if crate::screen::audio::WasapiLoopbackCapture::is_supported() {
+            "wasapi"
+        } else {
+            "unavailable"
+        };
+        Self {
+            enabled: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
+            frames_tx: AtomicU64::new(0),
+            frames_rx: AtomicU64::new(0),
+            backend: Mutex::new(backend.to_string()),
+        }
+    }
+}
+
+fn screen_audio_registry() -> &'static Mutex<HashMap<usize, Arc<ScreenAudioState>>> {
+    static REG: std::sync::OnceLock<Mutex<HashMap<usize, Arc<ScreenAudioState>>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = screen_audio_registry().lock() {
+            reg.remove(&(self as *const Shared as usize));
+        }
+    }
+}
+
 impl Shared {
+    pub(crate) fn screen_audio(&self) -> Arc<ScreenAudioState> {
+        let key = self as *const Shared as usize;
+        let mut reg = screen_audio_registry()
+            .lock()
+            .expect("screen_audio_registry");
+        reg.entry(key)
+            .or_insert_with(|| Arc::new(ScreenAudioState::default()))
+            .clone()
+    }
     /// Lock the screen engine for a QoE adjustment, tolerating poisoning: an
     /// unrelated panic while holding the engine lock must cost us the quality
     /// adaptation, not the whole frame-pump task (`expect` here turned a

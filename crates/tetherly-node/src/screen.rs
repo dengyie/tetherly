@@ -25,6 +25,7 @@ use tetherly_core::{
 // The per-platform capture/present bodies live in their own files, the same
 // shape `cred` uses: each imports only absolute paths so it compiles for its
 // target standalone. `screen.rs` stays the OS-agnostic assembly point.
+pub mod audio;
 #[cfg(target_os = "macos")]
 #[path = "screen/h264_hw_macos.rs"]
 mod h264_hw_macos;

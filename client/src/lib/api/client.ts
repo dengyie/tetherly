@@ -88,6 +88,8 @@ import type {
   PinGrant,
   RelayConfigPatch,
   RelayStatus,
+  RemoteSessionAudioPatch,
+  RemoteSessionAudioStatus,
   RemoteSessionInputReport,
   RemoteSessionInputRequest,
   RemoteSessionPresetRequest,
@@ -315,6 +317,12 @@ export class Api {
   }
   sendRemoteInput(req: RemoteSessionInputRequest): Promise<RemoteSessionInputReport> {
     return this.t.request("POST", "/api/v1/remote/session/input", req);
+  }
+  getRemoteSessionAudio(): Promise<RemoteSessionAudioStatus> {
+    return this.t.request("GET", "/api/v1/remote/session/audio");
+  }
+  patchRemoteSessionAudio(patch: RemoteSessionAudioPatch): Promise<RemoteSessionAudioStatus> {
+    return this.t.request("PATCH", "/api/v1/remote/session/audio", patch);
   }
   fetchScreenFrame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<Uint8Array | null> {
     return this.t.fetchFrame ? this.t.fetchFrame(afterSeq, timeoutMs, signal) : Promise.resolve(null);
