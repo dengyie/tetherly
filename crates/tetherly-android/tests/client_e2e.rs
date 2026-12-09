@@ -1153,3 +1153,189 @@ async fn android_client_and_mirror_work_over_blind_relay() {
     let _ = relay_task.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn android_receives_file_and_apk_from_desktop_over_45718() {
+    use tetherly_core::frame::{
+        FileDecision, FileDone, FileMeta, FileOffer, TYPE_FILE_ACCEPT, TYPE_FILE_DONE,
+    };
+    use tetherly_core::hex_sha256;
+    use tetherly_crypto::file_token;
+    use tetherly_net::filechan::send_chunks_from;
+    use tokio::net::TcpStream;
+
+    let shared_cfg = server_cfg();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let apk_bytes = b"PK\x03\x04fake-android-apk-payload-0123456789".to_vec();
+    let txt_bytes = b"hello from desktop over 45718\n".to_vec();
+    let apk_sha = hex_sha256(&apk_bytes);
+    let txt_sha = hex_sha256(&txt_bytes);
+    let apk_bytes_srv = apk_bytes.clone();
+    let txt_bytes_srv = txt_bytes.clone();
+
+    let server = tokio::spawn(async move {
+        let (stream, addr) = listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
+        assert!(
+            sess.peer_hello.caps.iter().any(|c| c == "file"),
+            "phone must advertise 'file' cap"
+        );
+        let file_port: u16 = sess
+            .peer_hello
+            .caps
+            .iter()
+            .find_map(|c| c.strip_prefix("fileport=").and_then(|s| s.parse().ok()))
+            .expect("phone must advertise bound fileport=<port> in Hello.caps");
+        assert_ne!(file_port, 0);
+
+        let hh = *sess.handshake_hash();
+
+        // 1) Send a regular file with path traversal in offer name -> sanitized to "notes.txt".
+        let tid_txt = "tr_txt_1".to_string();
+        let offer_txt = FileOffer {
+            transfer_id: tid_txt.clone(),
+            files: vec![FileMeta {
+                name: "../../evil/notes.txt".into(),
+                size: txt_bytes_srv.len() as u64,
+                sha256: txt_sha.clone(),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+        };
+        sess.send_inner(offer_txt.to_frame().unwrap())
+            .await
+            .unwrap();
+
+        let accept_txt = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT {
+                break FileDecision::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(accept_txt.transfer_id, tid_txt);
+        assert_eq!(accept_txt.resume_from, None);
+
+        let mut data_conn = TcpStream::connect(format!("127.0.0.1:{file_port}"))
+            .await
+            .unwrap();
+        let tok_txt = file_token(&hh, tid_txt.as_bytes());
+        send_chunks_from(
+            &mut data_conn,
+            &tok_txt,
+            &tid_txt,
+            txt_bytes_srv.len() as u64,
+            0,
+            &txt_bytes_srv,
+        )
+        .await
+        .unwrap();
+        drop(data_conn);
+
+        let done_txt = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_DONE {
+                break FileDone::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(done_txt.transfer_id, tid_txt);
+        assert_eq!(done_txt.sha256, txt_sha);
+
+        // 2) Send an APK file -> is_apk=true.
+        let tid_apk = "tr_apk_2".to_string();
+        let offer_apk = FileOffer {
+            transfer_id: tid_apk.clone(),
+            files: vec![FileMeta {
+                name: "Tetherly-update.apk".into(),
+                size: apk_bytes_srv.len() as u64,
+                sha256: apk_sha.clone(),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+        };
+        sess.send_inner(offer_apk.to_frame().unwrap())
+            .await
+            .unwrap();
+
+        let accept_apk = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT {
+                break FileDecision::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(accept_apk.transfer_id, tid_apk);
+
+        let mut data_conn2 = TcpStream::connect(format!("127.0.0.1:{file_port}"))
+            .await
+            .unwrap();
+        let tok_apk = file_token(&hh, tid_apk.as_bytes());
+        send_chunks_from(
+            &mut data_conn2,
+            &tok_apk,
+            &tid_apk,
+            apk_bytes_srv.len() as u64,
+            0,
+            &apk_bytes_srv,
+        )
+        .await
+        .unwrap();
+        drop(data_conn2);
+
+        let done_apk = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_DONE {
+                break FileDone::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(done_apk.transfer_id, tid_apk);
+        assert_eq!(done_apk.sha256, apk_sha);
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "tetherly-android-file-rx-{}-{port}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let client = AndroidClient::load_or_create(dir.clone(), "android-file-test").unwrap();
+    let handle = client.start(
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        Some(pin()),
+        false,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut received: Vec<serde_json::Value> = Vec::new();
+    while received.len() < 2 && Instant::now() < deadline {
+        let json = handle.take_received_files_json();
+        if !json.is_empty() {
+            let arr: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+            received.extend(arr);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(received.len(), 2, "expected 2 received files: {received:?}");
+
+    assert_eq!(received[0]["id"], "tr_txt_1");
+    assert_eq!(received[0]["name"], "notes.txt");
+    assert_eq!(received[0]["size"], txt_bytes.len() as u64);
+    assert_eq!(received[0]["is_apk"], false);
+    let txt_path = std::path::PathBuf::from(received[0]["path"].as_str().unwrap());
+    assert!(txt_path.starts_with(dir.join("inbox")));
+    assert_eq!(std::fs::read(&txt_path).unwrap(), txt_bytes);
+
+    assert_eq!(received[1]["id"], "tr_apk_2");
+    assert_eq!(received[1]["name"], "Tetherly-update.apk");
+    assert_eq!(received[1]["size"], apk_bytes.len() as u64);
+    assert_eq!(received[1]["is_apk"], true);
+    let apk_path = std::path::PathBuf::from(received[1]["path"].as_str().unwrap());
+    assert!(apk_path.starts_with(dir.join("inbox")));
+    assert_eq!(std::fs::read(&apk_path).unwrap(), apk_bytes);
+
+    // Queue is drained once.
+    assert_eq!(handle.take_received_files_json(), "");
+
+    server.await.unwrap();
+    handle.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

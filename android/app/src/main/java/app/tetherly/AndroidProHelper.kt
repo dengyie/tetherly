@@ -94,7 +94,10 @@ object AndroidProHelper {
     }
 
     fun adbProjectMediaCommand(ctx: Context): String =
-        "adb shell appops set ${ctx.packageName} PROJECT_MEDIA allow"
+        adbProjectMediaCommand(ctx.packageName)
+
+    fun adbProjectMediaCommand(packageName: String): String =
+        "adb shell appops set $packageName PROJECT_MEDIA allow"
 
     fun openShizukuApp(ctx: Context): Boolean {
         val launch = ctx.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE) ?: return false

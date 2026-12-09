@@ -188,7 +188,30 @@ class ScreenEncoder(
             }
         }
         if (dir.fps != null) {
-            fps = dir.fps.coerceIn(5, 60)
+            val nextFps = dir.fps.coerceIn(5, 60)
+            if (nextFps != fps) {
+                fps = nextFps
+                if (dir.bitrateKbps == null && activeCodec != null) {
+                    val scaledBps = (bitrateKbps.coerceIn(200, 30_000)) * 1000
+                    try {
+                        activeCodec.setParameters(
+                            Bundle().apply {
+                                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, scaledBps)
+                            },
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+                val handler = encoderHandler
+                if (handler != null && running) {
+                    handler.post {
+                        synchronized(encoderLock) {
+                            if (!running || encodedWidth <= 0 || encodedHeight <= 0) return@post
+                            reconfigureEncoderLocked(encodedWidth, encodedHeight, currentDpi, handler)
+                        }
+                    }
+                }
+            }
         }
         if (dir.scalePct != null) {
             val nextScale = dir.scalePct.coerceIn(25, 100)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Canonical C-ABI (`tetherly_mobile.h`) for iOS / Swift and other native hosts.
-//! Matches all 40 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
+//! Matches all 42 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -446,6 +446,32 @@ pub extern "C" fn tetherly_take_pull_mirror_requests_json() -> *mut c_char {
     })
 }
 
+/// Drain completed inbound files/APKs as JSON, or `""` when empty.
+#[no_mangle]
+pub extern "C" fn tetherly_take_received_files_json() -> *mut c_char {
+    ffi_guard(string_to_c(""), || {
+        let json = clone_session()
+            .map(|h| h.take_received_files_json())
+            .unwrap_or_default();
+        string_to_c(&json)
+    })
+}
+
+/// Reject a desktop-initiated `PullMirror` request (`accepted = false`).
+#[no_mangle]
+pub extern "C" fn tetherly_reject_pull_mirror(
+    session_id: *const c_char,
+    reason: *const c_char,
+) -> bool {
+    ffi_guard(false, || {
+        let Ok(sid) = read_cstr_required(session_id, "session_id") else {
+            return false;
+        };
+        let reason_str = read_cstr_opt(reason);
+        clone_session().is_some_and(|h| h.reject_pull_mirror(&sid, &reason_str))
+    })
+}
+
 /// Start the Phone -> Desktop remote desktop viewer using the given preset.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_start(preset: *const c_char) -> *mut c_char {
@@ -778,7 +804,9 @@ mod tests {
         assert_eq!(take_c_str(tetherly_route_kind()), "");
         assert_eq!(take_c_str(tetherly_peer_platform()), "");
         assert_eq!(take_c_str(tetherly_list_hosts()), "[]");
+        assert_eq!(take_c_str(tetherly_take_received_files_json()), "");
         assert!(!tetherly_send_clip(ptr::null()));
+        assert!(!tetherly_reject_pull_mirror(ptr::null(), ptr::null()));
 
         let polled = tetherly_rd_poll_h264(0, 1);
         assert!(polled.ptr.is_null());

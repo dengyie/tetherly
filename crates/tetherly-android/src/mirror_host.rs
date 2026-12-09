@@ -555,6 +555,10 @@ async fn run_mirror_host(
         None
     };
 
+    {
+        let mut dir = shared.directive.lock().unwrap_or_else(|e| e.into_inner());
+        dir.request_idr = true;
+    }
     shared.state.store(MIRROR_STREAMING, Ordering::Release);
 
     let close_notify = session.remote_close_notify();

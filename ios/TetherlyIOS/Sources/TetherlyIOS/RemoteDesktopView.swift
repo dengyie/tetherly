@@ -3,6 +3,7 @@
 import CTetherlyMobile
 import Foundation
 import SwiftUI
+import UIKit
 
 private enum RemoteQualityPreset: String, CaseIterable, Identifiable {
     case auto = "auto"
@@ -135,11 +136,13 @@ public struct RemoteDesktopView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
             if bridge.rdState == .idle {
                 _ = bridge.startRemoteDesktop(preset: selectedPreset.rawValue)
             }
         }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             releaseStickyModifiers()
             bridge.stopRemoteDesktop()
         }

@@ -474,6 +474,40 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeTakePullMirrorReques
     })
 }
 
+/// Drain completed inbound files/APKs as JSON, or `""` when empty.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeTakeReceivedFiles<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    jni_guard(JString::default(), || {
+        let json = clone_session()
+            .map(|h| h.take_received_files_json())
+            .unwrap_or_default();
+        new_jstring(&mut env, &json)
+    })
+}
+
+/// Reject a desktop-initiated `PullMirror` request. Returns true if queued.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRejectPullMirror<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    session_id: JString<'local>,
+    reason: JString<'local>,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let sid = read(&mut env, &session_id);
+        let reason = read(&mut env, &reason);
+        let ok = clone_session().is_some_and(|h| h.reject_pull_mirror(&sid, &reason));
+        if ok {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
 /// Local device_id, or empty before `nativeAttach`.
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeDeviceId<'local>(

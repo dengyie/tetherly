@@ -276,7 +276,7 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
         private var lastPanTime: CFTimeInterval = 0
         private var lastScrollPoint: CGPoint = .zero
 
-        init(
+        nonisolated init(
             controller: TrackpadController,
             videoWidth: UInt32,
             videoHeight: UInt32,
@@ -286,6 +286,7 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
             self.videoWidth = videoWidth
             self.videoHeight = videoHeight
             self.onThreeFingerTap = onThreeFingerTap
+            super.init()
         }
 
         func installGestures(on view: UIView) {

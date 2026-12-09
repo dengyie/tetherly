@@ -715,9 +715,9 @@ async fn handle_screen_frame(
                 if sf.codec_tag == SCREEN_COMPRESS_H264 {
                     let w = sf.rect.w as u32;
                     let h = sf.rect.h as u32;
-                    {
+                    if w > 0 && h > 0 {
                         let mut sz = shared.screen_size.lock().unwrap_or_else(|e| e.into_inner());
-                        if sz.0 == 0 || sz.1 == 0 {
+                        if *sz != (w, h) {
                             *sz = (w, h);
                         }
                     }

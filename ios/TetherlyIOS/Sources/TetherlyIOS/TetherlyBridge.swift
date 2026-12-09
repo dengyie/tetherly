@@ -90,6 +90,7 @@ public struct PairUri: Codable, Sendable {
     public let name: String
     public let relayServer: String?
     public let relayToken: String?
+    public let deviceId: String?
     public let error: String
 
     enum CodingKeys: String, CodingKey {
@@ -100,7 +101,24 @@ public struct PairUri: Codable, Sendable {
         case name
         case relayServer = "relay_server"
         case relayToken = "relay_token"
+        case deviceId = "device_id"
         case error
+    }
+}
+
+public struct ReceivedFile: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let path: String
+    public let size: UInt64
+    public let isApk: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case path
+        case size
+        case isApk = "is_apk"
     }
 }
 
@@ -204,18 +222,109 @@ public final class TetherlyBridge: ObservableObject {
     @Published public private(set) var mirrorLastError: String = ""
     @Published public private(set) var mirrorFrameCount: UInt64 = 0
     @Published public private(set) var pendingPullMirrorRequests: [PullMirrorRequest] = []
+    @Published public private(set) var receivedFiles: [ReceivedFile] = []
 
     @Published public var clipboardSyncEnabled = true
 
-    private var pollTimer: Timer?
     private var lastSyncedClipboard: String = ""
-    private var mirrorServer: MirrorSocketServer?
+    private let cleanup = BridgeCleanup()
+
+    private final class BridgeCleanup: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pollTimer: Timer?
+        private var mirrorServer: MirrorSocketServer?
+        private var pasteboardObserver: NSObjectProtocol?
+        private var pendingPullSessionId: String?
+
+        func setPollTimer(_ timer: Timer?) {
+            lock.lock()
+            let old = pollTimer
+            pollTimer = timer
+            lock.unlock()
+            if let old {
+                if Thread.isMainThread {
+                    old.invalidate()
+                } else {
+                    DispatchQueue.main.async { old.invalidate() }
+                }
+            }
+        }
+
+        func getMirrorServer() -> MirrorSocketServer? {
+            lock.lock()
+            defer { lock.unlock() }
+            return mirrorServer
+        }
+
+        func setMirrorServer(_ server: MirrorSocketServer?) {
+            lock.lock()
+            let old = mirrorServer
+            mirrorServer = server
+            lock.unlock()
+            old?.stop()
+        }
+
+        func setPasteboardObserver(_ obs: NSObjectProtocol?) {
+            lock.lock()
+            let old = pasteboardObserver
+            pasteboardObserver = obs
+            lock.unlock()
+            if let old {
+                NotificationCenter.default.removeObserver(old)
+            }
+        }
+
+        func setPendingPullSessionId(_ sid: String?) {
+            lock.lock()
+            pendingPullSessionId = sid
+            lock.unlock()
+        }
+
+        func takePendingPullSessionId() -> String? {
+            lock.lock()
+            let sid = pendingPullSessionId
+            pendingPullSessionId = nil
+            lock.unlock()
+            return sid
+        }
+
+        func clearPendingPullSessionIdIfMatches(_ sid: String) {
+            lock.lock()
+            if pendingPullSessionId == sid {
+                pendingPullSessionId = nil
+            }
+            lock.unlock()
+        }
+
+        func teardown() {
+            lock.lock()
+            let timer = pollTimer
+            pollTimer = nil
+            let server = mirrorServer
+            mirrorServer = nil
+            let obs = pasteboardObserver
+            pasteboardObserver = nil
+            pendingPullSessionId = nil
+            lock.unlock()
+
+            if let timer {
+                if Thread.isMainThread {
+                    timer.invalidate()
+                } else {
+                    DispatchQueue.main.async { timer.invalidate() }
+                }
+            }
+            server?.stop()
+            if let obs {
+                NotificationCenter.default.removeObserver(obs)
+            }
+        }
+    }
 
     public init() {}
 
     deinit {
-        pollTimer?.invalidate()
-        mirrorServer?.stop()
+        cleanup.teardown()
     }
 
     // MARK: - Lifecycle & Persistence
@@ -241,6 +350,7 @@ public final class TetherlyBridge: ObservableObject {
             initialized = true
             initError = nil
             reloadHosts()
+            startClipboardObserver()
             startPolling()
             startMirrorSocketServer()
         } else {
@@ -329,8 +439,23 @@ public final class TetherlyBridge: ObservableObject {
         }
     }
 
-    public func dismissPullMirrorRequest(id: String) {
+    public func acceptPullMirrorRequest(id: String) {
+        cleanup.setPendingPullSessionId(id)
         pendingPullMirrorRequests.removeAll { $0.sessionId == id }
+    }
+
+    public func dismissPullMirrorRequest(id: String, reason: String = "rejected") {
+        cleanup.clearPendingPullSessionIdIfMatches(id)
+        _ = id.withCString { sidPtr in
+            reason.withCString { reasonPtr in
+                tetherly_reject_pull_mirror(sidPtr, reasonPtr)
+            }
+        }
+        pendingPullMirrorRequests.removeAll { $0.sessionId == id }
+    }
+
+    public func dismissReceivedFile(id: String) {
+        receivedFiles.removeAll { $0.id == id }
     }
 
     // MARK: - Remote Desktop (Phone -> Desktop)
@@ -426,7 +551,7 @@ public final class TetherlyBridge: ObservableObject {
     // MARK: - App Group Unix Domain Socket Server
 
     public func startMirrorSocketServer() {
-        guard mirrorServer == nil else { return }
+        guard cleanup.getMirrorServer() == nil else { return }
         guard let containerURL = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: Self.appGroupID
         ) else {
@@ -435,31 +560,61 @@ public final class TetherlyBridge: ObservableObject {
         }
 
         let sockPath = containerURL.appendingPathComponent(Self.mirrorSocketFileName).path
-        let server = MirrorSocketServer(socketPath: sockPath) { [weak self] frameCount in
-            Task { @MainActor [weak self] in
-                self?.mirrorFrameCount = frameCount
-            }
-        } onStateChange: { [weak self] errMsg in
-            Task { @MainActor [weak self] in
-                if let errMsg, !errMsg.isEmpty {
-                    self?.mirrorLastError = errMsg
+        let server = MirrorSocketServer(
+            socketPath: sockPath,
+            takePullSessionId: { [cleanup] in
+                cleanup.takePendingPullSessionId()
+            },
+            onFrameCount: { [weak self] frameCount in
+                Task { @MainActor [weak self] in
+                    self?.mirrorFrameCount = frameCount
                 }
-                self?.refreshStatus()
+            },
+            onStateChange: { [weak self] errMsg in
+                Task { @MainActor [weak self] in
+                    if let errMsg, !errMsg.isEmpty {
+                        self?.mirrorLastError = errMsg
+                    }
+                    self?.refreshStatus()
+                }
             }
-        }
+        )
         server.start()
-        mirrorServer = server
+        cleanup.setMirrorServer(server)
     }
 
     // MARK: - Polling & Helpers
 
+    private func startClipboardObserver() {
+        let obs = NotificationCenter.default.addObserver(
+            forName: UIPasteboard.changedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleLocalPasteboardChanged()
+            }
+        }
+        cleanup.setPasteboardObserver(obs)
+    }
+
+    private func handleLocalPasteboardChanged() {
+        guard clipboardSyncEnabled, connectionState == .connected else { return }
+        guard let text = UIPasteboard.general.string,
+              !text.isEmpty,
+              text != lastSyncedClipboard else {
+            return
+        }
+        _ = sendClipboardText(text)
+    }
+
     private func startPolling() {
-        pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshStatus()
             }
         }
+        cleanup.setPollTimer(timer)
     }
 
     public func refreshStatus() {
@@ -494,6 +649,7 @@ public final class TetherlyBridge: ObservableObject {
         if connectionState == .connected {
             pollInboundClipboard()
             pollPullMirrorRequests()
+            pollReceivedFiles()
         }
     }
 
@@ -521,6 +677,21 @@ public final class TetherlyBridge: ObservableObject {
         }
         for req in reqs where !pendingPullMirrorRequests.contains(where: { $0.sessionId == req.sessionId }) {
             pendingPullMirrorRequests.append(req)
+        }
+        if let latest = pendingPullMirrorRequests.last {
+            cleanup.setPendingPullSessionId(latest.sessionId)
+        }
+    }
+
+    private func pollReceivedFiles() {
+        let filesJson = Self.consumeCString(tetherly_take_received_files_json())
+        guard !filesJson.isEmpty,
+              let data = filesJson.data(using: .utf8),
+              let files = try? JSONDecoder().decode([ReceivedFile].self, from: data) else {
+            return
+        }
+        for file in files where !receivedFiles.contains(where: { $0.id == file.id }) {
+            receivedFiles.append(file)
         }
     }
 
@@ -553,18 +724,21 @@ private final class MirrorSocketServer {
 
     private let socketPath: String
     private let queue = DispatchQueue(label: "app.tetherly.ios.mirror-sock", qos: .userInteractive)
-    private let onFrameCount: (UInt64) -> Void
-    private let onStateChange: (String?) -> Void
+    private let takePullSessionId: @Sendable () -> String?
+    private let onFrameCount: @Sendable (UInt64) -> Void
+    private let onStateChange: @Sendable (String?) -> Void
 
     private var serverFd: Int32 = -1
     private var running = false
 
     init(
         socketPath: String,
-        onFrameCount: @escaping (UInt64) -> Void,
-        onStateChange: @escaping (String?) -> Void
+        takePullSessionId: @escaping @Sendable () -> String?,
+        onFrameCount: @escaping @Sendable (UInt64) -> Void,
+        onStateChange: @escaping @Sendable (String?) -> Void
     ) {
         self.socketPath = socketPath
+        self.takePullSessionId = takePullSessionId
         self.onFrameCount = onFrameCount
         self.onStateChange = onStateChange
     }
@@ -608,7 +782,7 @@ private final class MirrorSocketServer {
         }
 
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            _ = raw.initializeMemory(as: UInt8.self, repeating: 0)
             for (idx, b) in pathBytes.enumerated() {
                 raw[idx] = b
             }
@@ -659,8 +833,6 @@ private final class MirrorSocketServer {
         var header = [UInt8](repeating: 0, count: 9)
         var payload = [UInt8]()
         var mirrorStarted = false
-        var activeW: UInt32 = 0
-        var activeH: UInt32 = 0
         var frames: UInt64 = 0
 
         defer {
@@ -694,20 +866,21 @@ private final class MirrorSocketServer {
                 break
             }
 
-            if !mirrorStarted || w != activeW || h != activeH {
-                if mirrorStarted {
-                    tetherly_mirror_stop()
+            if !mirrorStarted {
+                let pullSid = takePullSessionId()?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let startErr: String
+                if let pullSid, !pullSid.isEmpty {
+                    startErr = pullSid.withCString { sidPtr in
+                        TetherlyBridge.consumeCString(tetherly_mirror_start(w, h, false, sidPtr))
+                    }
+                } else {
+                    startErr = TetherlyBridge.consumeCString(tetherly_mirror_start(w, h, false, nil))
                 }
-                let startErr = TetherlyBridge.consumeCString(
-                    tetherly_mirror_start(w, h, false, nil)
-                )
                 if !startErr.isEmpty {
                     onStateChange(startErr)
                     break
                 }
                 mirrorStarted = true
-                activeW = w
-                activeH = h
                 onStateChange(nil)
             }
 

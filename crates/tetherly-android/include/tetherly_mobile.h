@@ -72,7 +72,7 @@ char *tetherly_init(const char *data_dir, const char *device_name, const char *p
 
 /**
  * Parse a pairing URI (`tetherly://pair?...`) into JSON:
- * {"ok":bool,"addrs":[...],"port":u16,"pin":"...","name":"...","relay_server":"...","relay_token":"...","error":"..."}.
+ * {"ok":bool,"addrs":[...],"port":u16,"pin":"...","name":"...","relay_server":"...","relay_token":"...","device_id":"...","error":"..."}.
  * Caller must free with tetherly_string_free().
  */
 char *tetherly_parse_pair_uri(const char *uri);
@@ -136,6 +136,19 @@ char *tetherly_take_clips_json(void);
  * Caller must free with tetherly_string_free().
  */
 char *tetherly_take_pull_mirror_requests_json(void);
+
+/**
+ * Reject a desktop-initiated PullMirror request (accepted = false).
+ * Returns true if queued onto the active control session.
+ */
+bool tetherly_reject_pull_mirror(const char *session_id, const char *reason);
+
+/**
+ * Drain completed inbound files/APKs as a JSON array:
+ * [{"id":String,"name":String,"path":String,"size":u64,"is_apk":bool}]
+ * or "" when empty. Caller must free with tetherly_string_free().
+ */
+char *tetherly_take_received_files_json(void);
 
 /**
  * Start the Phone -> Desktop remote desktop viewer using the given preset

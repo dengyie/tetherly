@@ -11,11 +11,13 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.InputType
 import android.util.DisplayMetrics
 import android.view.Surface
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -395,11 +397,95 @@ class TetherlyInputService : AccessibilityService() {
     private fun handleKey(cmd: RemoteInputCmd.Key) {
         if (!cmd.down) return
         when (cmd.code) {
-            VK_BACK -> performGlobalAction(GLOBAL_ACTION_BACK)
-            VK_RETURN -> handleUnicode('\n'.code)
+            VK_BACK -> deleteAroundCursor(before = 1, after = 0)
+            VK_DELETE -> deleteAroundCursor(before = 0, after = 1)
+            VK_RETURN -> handleReturnKey()
             VK_ESCAPE -> performGlobalAction(GLOBAL_ACTION_BACK)
             VK_HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
+            VK_TAB -> handleUnicode('\t'.code)
+            else -> {
+                if ((cmd.mods and (MOD_CTRL or MOD_ALT or MOD_WIN)) == 0) {
+                    vkToPrintableChar(cmd.code, (cmd.mods and MOD_SHIFT) != 0)?.let { ch ->
+                        handleUnicode(ch.code)
+                    }
+                }
+            }
         }
+    }
+
+    private fun deleteAroundCursor(before: Int, after: Int) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                val ic = inputMethod?.currentInputConnection
+                if (ic != null) {
+                    ic.deleteSurroundingText(before, after)
+                    return
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        if (before > 0) {
+            val root = rootInActiveWindow ?: return
+            val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+            if (!focus.isEditable || focus.isShowingHintText) return
+            val existing = focus.text?.toString() ?: return
+            if (existing.isEmpty()) return
+            val updated = existing.dropLast(before)
+            val args = Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    updated,
+                )
+            }
+            focus.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }
+    }
+
+    private fun handleReturnKey() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                val im = inputMethod
+                val ic = im?.currentInputConnection
+                if (ic != null) {
+                    val info = im.currentInputEditorInfo
+                    val inputType = info?.inputType ?: 0
+                    val isMultiLine = (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+                    val imeAction = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+                    if (!isMultiLine &&
+                        imeAction != EditorInfo.IME_ACTION_NONE &&
+                        imeAction != EditorInfo.IME_ACTION_UNSPECIFIED
+                    ) {
+                        ic.performEditorAction(imeAction)
+                    } else {
+                        ic.commitText("\n", 1, null)
+                    }
+                    return
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        handleUnicode('\n'.code)
+    }
+
+    private fun vkToPrintableChar(code: Int, shift: Boolean): Char? = when (code) {
+        VK_SPACE -> ' '
+        in 0x30..0x39 -> if (shift) ")!@#$%^&*("[code - 0x30] else ('0'.code + (code - 0x30)).toChar()
+        in 0x41..0x5A -> {
+            val base = if (shift) 'A'.code else 'a'.code
+            (base + (code - 0x41)).toChar()
+        }
+        0xBA -> if (shift) ':' else ';'
+        0xBB -> if (shift) '+' else '='
+        0xBC -> if (shift) '<' else ','
+        0xBD -> if (shift) '_' else '-'
+        0xBE -> if (shift) '>' else '.'
+        0xBF -> if (shift) '?' else '/'
+        0xC0 -> if (shift) '~' else '`'
+        0xDB -> if (shift) '{' else '['
+        0xDC -> if (shift) '|' else '\\'
+        0xDD -> if (shift) '}' else ']'
+        0xDE -> if (shift) '"' else '\''
+        else -> null
     }
 
     private fun handleDeviceAction(action: Int) {
@@ -501,9 +587,17 @@ class TetherlyInputService : AccessibilityService() {
         private const val DEVICE_ACTION_APP_SWITCH = 11
 
         private const val VK_BACK = 0x08
+        private const val VK_TAB = 0x09
         private const val VK_RETURN = 0x0D
         private const val VK_ESCAPE = 0x1B
+        private const val VK_SPACE = 0x20
         private const val VK_HOME = 0x24
+        private const val VK_DELETE = 0x2E
+
+        private const val MOD_SHIFT = 1
+        private const val MOD_CTRL = 2
+        private const val MOD_ALT = 4
+        private const val MOD_WIN = 8
 
         private const val DRAG_STEP_MS = 16L
         private const val TAP_DURATION_MS = 40L

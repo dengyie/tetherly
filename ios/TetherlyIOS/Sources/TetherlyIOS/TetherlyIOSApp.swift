@@ -2,33 +2,43 @@
 
 import SwiftUI
 
+#if TETHERLY_IOS_APP_MAIN
 @main
+#endif
 public struct TetherlyIOSApp: App {
+    public init() {}
+
+    public var body: some Scene {
+        WindowGroup {
+            TetherlyRootView()
+        }
+    }
+}
+
+public struct TetherlyRootView: View {
     @StateObject private var bridge = TetherlyBridge()
     @StateObject private var lanBrowser = LanBrowser()
     @State private var incomingPairUri: String?
 
     public init() {}
 
-    public var body: some Scene {
-        WindowGroup {
-            MainHubView(
-                bridge: bridge,
-                lanBrowser: lanBrowser,
-                incomingPairUri: $incomingPairUri
-            )
-            .onAppear {
-                bridge.initialize()
-                lanBrowser.start()
-                // Note: On iOS 16–26, system-wide capture uses ReplayKit Broadcast Upload
-                // Extension (`SampleHandler`) over App Group `mirror.sock`.
-                // If targeting `#available(iOS 27.0, *)` in the future with in-app ScreenCaptureKit
-                // (`SCStream`), frames can feed `tetherly_mirror_push_h264` directly without IPC.
-            }
-            .onOpenURL { url in
-                if url.scheme?.lowercased() == "tetherly" {
-                    incomingPairUri = url.absoluteString
-                }
+    public var body: some View {
+        MainHubView(
+            bridge: bridge,
+            lanBrowser: lanBrowser,
+            incomingPairUri: $incomingPairUri
+        )
+        .onAppear {
+            bridge.initialize()
+            lanBrowser.start()
+            // Note: On iOS 16–26, system-wide capture uses ReplayKit Broadcast Upload
+            // Extension (`SampleHandler`) over App Group `mirror.sock`.
+            // If targeting `#available(iOS 27.0, *)` in the future with in-app ScreenCaptureKit
+            // (`SCStream`), frames can feed `tetherly_mirror_push_h264` directly without IPC.
+        }
+        .onOpenURL { url in
+            if url.scheme?.lowercased() == "tetherly" {
+                incomingPairUri = url.absoluteString
             }
         }
     }

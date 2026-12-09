@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.WindowManager
@@ -41,6 +42,7 @@ class ProjectionService : Service() {
     private var projectionCallback: MediaProjection.Callback? = null
     private var encoder: ScreenEncoder? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -150,9 +152,34 @@ class ProjectionService : Service() {
         }
 
         registerDisplayOrientationListener()
+        acquireWakeLock()
         _isRunning.value = true
         _statusText.value = "投屏中 (${enc.encodedWidth}x${enc.encodedHeight})"
         return START_NOT_STICKY
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Tetherly:ProjectionWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+            wakeLock = wl
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        val wl = wakeLock
+        wakeLock = null
+        if (wl != null) {
+            try {
+                if (wl.isHeld) wl.release()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -184,6 +211,7 @@ class ProjectionService : Service() {
     }
 
     private fun teardownCapture(status: String) {
+        releaseWakeLock()
         val dm = getSystemService(DisplayManager::class.java)
         displayListener?.let { l ->
             try {
@@ -288,6 +316,7 @@ class ProjectionService : Service() {
         private const val CHANNEL_ID = "tetherly_projection"
         private const val NOTIF_ID = 2
         private const val ACTION_STOP = "app.tetherly.ACTION_STOP_PROJECTION"
+        private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
 
         private const val EXTRA_RESULT_CODE = "result_code"
         private const val EXTRA_DATA = "result_data"

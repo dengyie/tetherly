@@ -38,7 +38,7 @@ Native iOS SwiftUI + VideoToolbox + ReplayKit client powered by the Rust C-ABI (
 
 1. **主 App Target (`TetherlyIOS`)**
    - Bundle Identifier: `app.tetherly.ios`
-   - 添加本地 Swift Package：`ios/TetherlyIOS`（勾选 `TetherlyIOS` 库）。
+   - 添加本地 Swift Package：`ios/TetherlyIOS`（勾选 `TetherlyIOS` 库），并在 App 入口中直接渲染 `TetherlyRootView()`（或在 Swift Active Compilation Conditions 中定义 `TETHERLY_IOS_APP_MAIN` 使用内置 `TetherlyIOSApp`）。
    - 在 **Frameworks, Libraries, and Embedded Content** 中链接 `ios/TetherlyIOS/Frameworks/TetherlyMobile.xcframework`（Do Not Embed，静态库直接链接）。
    - 启用 **Signing & Capabilities -> App Groups**：勾选 `group.app.tetherly.shared`。
    - 在 `Info.plist` 中配置权限与 URL Scheme：

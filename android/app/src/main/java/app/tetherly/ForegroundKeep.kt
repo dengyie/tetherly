@@ -4,6 +4,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -12,6 +14,8 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class ForegroundKeepState {
@@ -76,6 +80,19 @@ internal class ForegroundKeepStateMachine {
 
 /** Documented foreground service. No black keep-alive. */
 class ForegroundKeep : Service() {
+    private val bgHandler = Handler(Looper.getMainLooper())
+    private var clipboardManager: ClipboardManager? = null
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    private var pollScheduled = false
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (!pollScheduled) return
+            pollBackgroundSessionEvents()
+            bgHandler.postDelayed(this, BG_POLL_MS)
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -86,6 +103,9 @@ class ForegroundKeep : Service() {
             if (Build.VERSION.SDK_INT >= 26) {
                 nm.createNotificationChannel(
                     NotificationChannel(CH, "Tetherly", NotificationManager.IMPORTANCE_LOW),
+                )
+                nm.createNotificationChannel(
+                    NotificationChannel(CH_ALERTS, "Tetherly 传输与投屏请求", NotificationManager.IMPORTANCE_HIGH),
                 )
             }
             val open = PendingIntent.getActivity(
@@ -109,6 +129,8 @@ class ForegroundKeep : Service() {
                 stopSelf()
                 return
             }
+            registerClipboardWatcher()
+            startBackgroundPolling()
         } catch (_: Throwable) {
             lifecycle.markFailed()
             stopSelf()
@@ -156,6 +178,8 @@ class ForegroundKeep : Service() {
     }
 
     override fun onDestroy() {
+        stopBackgroundPolling()
+        unregisterClipboardWatcher()
         // The service being destroyed (timeout restart, explicit stop, or
         // system reclaim) does not itself mean the native session should die:
         // a paired install's session must survive transient service churn so
@@ -167,9 +191,149 @@ class ForegroundKeep : Service() {
         super.onDestroy()
     }
 
+    private fun registerClipboardWatcher() {
+        if (clipListener != null) return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            val session = TetherlyApp.instance.session
+            if (session.state() != 2) return@OnPrimaryClipChangedListener
+            val text = cm.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(this)
+                ?.toString()
+                .orEmpty()
+            if (text.isEmpty() || text == session.lastRemoteClipText || text == session.lastSentClipText) {
+                return@OnPrimaryClipChangedListener
+            }
+            session.sendClip(text)
+        }
+        clipboardManager = cm
+        clipListener = listener
+        cm.addPrimaryClipChangedListener(listener)
+    }
+
+    private fun unregisterClipboardWatcher() {
+        val cm = clipboardManager
+        val listener = clipListener
+        if (cm != null && listener != null) {
+            try {
+                cm.removePrimaryClipChangedListener(listener)
+            } catch (_: Throwable) {
+            }
+        }
+        clipListener = null
+        clipboardManager = null
+    }
+
+    private fun startBackgroundPolling() {
+        if (pollScheduled) return
+        pollScheduled = true
+        bgHandler.postDelayed(pollRunnable, BG_POLL_MS)
+    }
+
+    private fun stopBackgroundPolling() {
+        pollScheduled = false
+        bgHandler.removeCallbacks(pollRunnable)
+    }
+
+    private fun pollBackgroundSessionEvents() {
+        val session = TetherlyApp.instance.session
+        if (session.state() != 2) return
+
+        val clips = session.takeClips()
+        val latestClip = clips.lastOrNull { it.isNotEmpty() }
+        if (latestClip != null && latestClip != session.lastRemoteClipText) {
+            session.lastRemoteClipText = latestClip
+            clipboardManager?.setPrimaryClip(ClipData.newPlainText("Tetherly", latestClip))
+        }
+
+        val pullReqs = NativeBridge.takePullMirrorRequests()
+        if (pullReqs.isNotEmpty()) {
+            session.enqueuePullMirrorRequests(pullReqs)
+            notifyPullMirrorRequest(pullReqs.last())
+        }
+
+        val rxFiles = NativeBridge.takeReceivedFiles()
+        if (rxFiles.isNotEmpty()) {
+            session.enqueueReceivedFiles(rxFiles)
+            for (file in rxFiles) {
+                notifyReceivedFile(file)
+            }
+        }
+    }
+
+    private fun notifyPullMirrorRequest(req: PullMirrorRequest) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            PULL_NOTIF_ID,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val n = NotificationCompat.Builder(this, CH_ALERTS)
+            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setContentTitle("电脑请求查看手机屏幕")
+            .setContentText("来自 ${req.clientDeviceId.ifBlank { "已配对桌面端" }}，点击确认")
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        nm.notify(PULL_NOTIF_ID, n)
+    }
+
+    private fun notifyReceivedFile(file: ReceivedFile) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val tapIntent = if (file.isApk) {
+            try {
+                val uri = FileProvider.getUriForFile(
+                    this,
+                    "${packageName}.fileprovider",
+                    File(file.path),
+                )
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } catch (_: Throwable) {
+                Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                }
+            }
+        } else {
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            file.id.hashCode(),
+            tapIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val title = if (file.isApk) "收到安装包 ${file.name}" else "已接收文件 ${file.name}"
+        val body = if (file.isApk) "点击安装 APK（${file.size} 字节）" else "已保存至收件箱（${file.size} 字节）"
+        val n = NotificationCompat.Builder(this, CH_ALERTS)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        nm.notify(FILE_NOTIF_BASE_ID + (file.id.hashCode() and 0x0FFF), n)
+    }
+
     companion object {
         private const val CH = "tetherly"
+        private const val CH_ALERTS = "tetherly_alerts"
         private const val NOTIFICATION_ID = 1
+        private const val PULL_NOTIF_ID = 10
+        private const val FILE_NOTIF_BASE_ID = 100
+        private const val BG_POLL_MS = 1_500L
         private const val RESTART_DELAY_MS = 1_000L
         private val lifecycle = ForegroundKeepStateMachine()
         private val stopRequested = AtomicBoolean(false)

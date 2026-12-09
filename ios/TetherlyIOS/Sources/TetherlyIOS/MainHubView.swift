@@ -20,6 +20,7 @@ public struct MainHubView: View {
     @State private var prefillPort = "45717"
     @State private var prefillRelayServer = ""
     @State private var prefillRelayToken = ""
+    @State private var prefillDeviceId = ""
     @State private var prefillPin = ""
     @State private var pinPromptHost: SavedHost?
     @State private var pinPromptInput = ""
@@ -47,7 +48,7 @@ public struct MainHubView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("Tetherly")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         resetPairDraft()
                         showPairSheet = true
@@ -72,6 +73,7 @@ public struct MainHubView: View {
                     portText: $prefillPort,
                     relayServer: $prefillRelayServer,
                     relayToken: $prefillRelayToken,
+                    deviceId: $prefillDeviceId,
                     pinText: $prefillPin
                 ) { feedback in
                     actionFeedback = feedback
@@ -106,6 +108,7 @@ public struct MainHubView: View {
                     prefillPort = String(parsed.port)
                     prefillRelayServer = parsed.relayServer ?? ""
                     prefillRelayToken = parsed.relayToken ?? ""
+                    prefillDeviceId = parsed.deviceId ?? ""
                     prefillPin = parsed.pin
                 }
                 showPairSheet = true
@@ -245,6 +248,25 @@ public struct MainHubView: View {
                 Label("发送当前剪贴板到桌面", systemImage: "doc.on.clipboard")
             }
             .disabled(bridge.connectionState != .connected)
+
+            if !bridge.receivedFiles.isEmpty {
+                ForEach(bridge.receivedFiles) { file in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("已接收: \(file.name)")
+                                .font(.caption.weight(.semibold))
+                            Text("\(file.size) 字节")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("清除") {
+                            bridge.dismissReceivedFile(id: file.id)
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
         } header: {
             Text("远程控制与协同")
         }
@@ -297,7 +319,12 @@ public struct MainHubView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("忽略") {
+                        Button("同意") {
+                            bridge.acceptPullMirrorRequest(id: req.id)
+                            actionFeedback = "已就绪，请点击左侧屏幕广播按钮开始投屏"
+                        }
+                        .font(.caption.weight(.semibold))
+                        Button("拒绝", role: .destructive) {
                             bridge.dismissPullMirrorRequest(id: req.id)
                         }
                         .font(.caption)
@@ -462,6 +489,7 @@ public struct MainHubView: View {
         prefillPort = "45717"
         prefillRelayServer = ""
         prefillRelayToken = ""
+        prefillDeviceId = ""
         prefillPin = ""
     }
 
@@ -505,6 +533,7 @@ private struct PairImportSheet: View {
     @Binding var portText: String
     @Binding var relayServer: String
     @Binding var relayToken: String
+    @Binding var deviceId: String
     @Binding var pinText: String
     let onDone: (String?) -> Void
 
@@ -554,10 +583,13 @@ private struct PairImportSheet: View {
                 }
 
                 Section {
-                    TextField("Relay 服务器（可选，如 relay.example.com:45718）", text: $relayServer)
+                    TextField("Relay 服务器（可选，如 relay.example.com:45721）", text: $relayServer)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     TextField("Relay Token（可选）", text: $relayToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("电脑设备 ID（Relay 必填）", text: $deviceId)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
@@ -601,6 +633,7 @@ private struct PairImportSheet: View {
             portText = String(parsed.port)
             if let rs = parsed.relayServer, !rs.isEmpty { relayServer = rs }
             if let rt = parsed.relayToken, !rt.isEmpty { relayToken = rt }
+            if let did = parsed.deviceId, !did.isEmpty { deviceId = did }
             if !parsed.pin.isEmpty { pinText = parsed.pin }
             parseMessage = "解析成功，请确认后点击「保存并连接」"
         } else {
@@ -617,12 +650,14 @@ private struct PairImportSheet: View {
         let cleanName = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRelay = relayServer.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = relayToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let host = SavedHost(
             id: cleanName.isEmpty ? (addrs.first ?? UUID().uuidString) : cleanName,
             name: cleanName.isEmpty ? (addrs.first ?? "Desktop") : cleanName,
             addrs: addrs,
             port: port == 0 ? 45717 : port,
+            deviceId: cleanDeviceId.isEmpty ? nil : cleanDeviceId,
             autoConnect: true,
             relayServer: cleanRelay.isEmpty ? nil : cleanRelay,
             relayToken: cleanToken.isEmpty ? nil : cleanToken

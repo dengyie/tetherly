@@ -248,6 +248,38 @@ object NativeBridge {
         }
     }
 
+    fun takeReceivedFiles(): List<ReceivedFile> {
+        if (!isLoaded) return emptyList()
+        val json = safeString { nativeTakeReceivedFiles() }
+        if (json.isEmpty()) return emptyList()
+        return try {
+            val arr = JSONArray(json)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val path = o.optString("path")
+                if (path.isEmpty()) return@mapNotNull null
+                ReceivedFile(
+                    id = o.optString("id"),
+                    name = o.optString("name"),
+                    path = path,
+                    size = o.optLong("size", 0L),
+                    isApk = o.optBoolean("is_apk", false),
+                )
+            }
+        } catch (_: JSONException) {
+            emptyList()
+        }
+    }
+
+    fun rejectPullMirror(sessionId: String, reason: String = "rejected"): Boolean {
+        if (!isLoaded) return false
+        return try {
+            nativeRejectPullMirror(sessionId, reason)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun peerPlatform(): String = if (isLoaded) safeString { nativePeerPlatform() } else ""
     fun activeAddr(): String = if (isLoaded) safeString { nativeActiveAddr() } else ""
     fun routeKind(): String = if (isLoaded) safeString { nativeRouteKind() } else ""
@@ -579,6 +611,8 @@ object NativeBridge {
     private external fun nativeSendClip(text: String): Boolean
     private external fun nativeTakeClips(): String
     private external fun nativeTakePullMirrorRequests(): String
+    private external fun nativeTakeReceivedFiles(): String
+    private external fun nativeRejectPullMirror(sessionId: String, reason: String): Boolean
     private external fun nativePeerPlatform(): String
     private external fun nativeActiveAddr(): String
     private external fun nativeRouteKind(): String
@@ -668,6 +702,14 @@ data class PullMirrorRequest(
     val clientDeviceId: String,
     val allowControl: Boolean,
     val timestampMs: Long,
+)
+
+data class ReceivedFile(
+    val id: String,
+    val name: String,
+    val path: String,
+    val size: Long,
+    val isApk: Boolean,
 )
 
 data class DisplayInfo(

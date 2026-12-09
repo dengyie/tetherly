@@ -29,6 +29,8 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         label: "app.tetherly.ios.broadcast-encode",
         qos: .userInteractive
     )
+    private let busyLock = NSLock()
+    private var isEncodingFrame = false
 
     private var compressionSession: VTCompressionSession?
     private var pixelBufferPool: CVPixelBufferPool?
@@ -58,6 +60,9 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     public override func broadcastFinished() {
+        busyLock.lock()
+        isEncodingFrame = false
+        busyLock.unlock()
         encodeQueue.sync {
             tearDownEncoder()
             closeSocket()
@@ -70,12 +75,27 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     ) {
         guard sampleBufferType == .video else { return }
         guard let srcPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        busyLock.lock()
+        if isEncodingFrame {
+            busyLock.unlock()
+            return
+        }
+        isEncodingFrame = true
+        busyLock.unlock()
+
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
         // Retain the pixel buffer across async dispatch; `autoreleasepool` releases CI/VT temporaries immediately.
         encodeQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.busyLock.lock()
+                self.isEncodingFrame = false
+                self.busyLock.unlock()
+            }
             autoreleasepool {
-                self?.encodeAndStreamFrame(srcPixelBuffer, pts: pts)
+                self.encodeAndStreamFrame(srcPixelBuffer, pts: pts)
             }
         }
     }
@@ -263,7 +283,11 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
         let handler = Unmanaged<SampleHandler>.fromOpaque(refcon).takeUnretainedValue()
-        handler.handleEncodedSampleBuffer(sampleBuffer)
+        handler.encodeQueue.async {
+            autoreleasepool {
+                handler.handleEncodedSampleBuffer(sampleBuffer)
+            }
+        }
     }
 
     private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
@@ -429,7 +453,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         }
 
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            _ = raw.initializeMemory(as: UInt8.self, repeating: 0)
             for (idx, b) in pathBytes.enumerated() {
                 raw[idx] = b
             }

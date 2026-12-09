@@ -45,21 +45,12 @@ build_staticlib() {
     local lib_path="$REPO_ROOT/target/$target/release/libtetherly_android.a"
 
     echo "==> Building tetherly-android staticlib for $target..."
-    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" \
+    cargo rustc --manifest-path "$REPO_ROOT/Cargo.toml" \
         --release \
         --target "$target" \
         -p tetherly-android \
-        --lib
-
-    if [[ ! -f "$lib_path" ]]; then
-        echo "Staticlib not emitted by cargo build; invoking cargo rustc --crate-type staticlib..."
-        cargo rustc --manifest-path "$REPO_ROOT/Cargo.toml" \
-            --release \
-            --target "$target" \
-            -p tetherly-android \
-            --lib \
-            -- --crate-type=staticlib
-    fi
+        --lib \
+        -- --crate-type=staticlib
 
     if [[ ! -f "$lib_path" ]]; then
         echo "Error: expected staticlib at $lib_path" >&2

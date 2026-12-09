@@ -2,6 +2,7 @@ package app.tetherly
 
 import android.content.Context
 import java.io.File
+import java.util.ArrayDeque
 
 /**
  * Android session controller: hands the persisted identity + target addresses
@@ -23,6 +24,16 @@ class NodeSession(ctx: Context) {
 
     @Volatile
     private var started: Boolean = false
+
+    @Volatile
+    var lastRemoteClipText: String = ""
+
+    @Volatile
+    var lastSentClipText: String = ""
+
+    private val queueLock = Any()
+    private val bufferedPullRequests = ArrayDeque<PullMirrorRequest>()
+    private val bufferedReceivedFiles = ArrayDeque<ReceivedFile>()
 
     /** Local device_id, or "unavailable" before the first successful attach. */
     val identity: String
@@ -89,11 +100,76 @@ class NodeSession(ctx: Context) {
 
     fun parsePairUri(uri: String): PairUriResult = NativeBridge.parsePairUri(uri)
 
-    fun sendClip(text: String): Boolean = NativeBridge.sendClip(text)
+    fun sendClip(text: String): Boolean {
+        if (text.isEmpty()) return false
+        lastSentClipText = text
+        return NativeBridge.sendClip(text)
+    }
 
     fun takeClips(): List<String> = NativeBridge.takeClips()
 
-    fun takePullMirrorRequests(): List<PullMirrorRequest> = NativeBridge.takePullMirrorRequests()
+    fun takePullMirrorRequests(): List<PullMirrorRequest> {
+        val native = NativeBridge.takePullMirrorRequests()
+        synchronized(queueLock) {
+            if (native.isNotEmpty()) {
+                for (req in native) {
+                    if (bufferedPullRequests.none { it.sessionId == req.sessionId }) {
+                        bufferedPullRequests.addLast(req)
+                    }
+                }
+            }
+            val out = ArrayList<PullMirrorRequest>(bufferedPullRequests.size)
+            while (true) {
+                val item = bufferedPullRequests.pollFirst() ?: break
+                out.add(item)
+            }
+            return out
+        }
+    }
+
+    fun enqueuePullMirrorRequests(reqs: List<PullMirrorRequest>) {
+        if (reqs.isEmpty()) return
+        synchronized(queueLock) {
+            for (req in reqs) {
+                if (bufferedPullRequests.none { it.sessionId == req.sessionId }) {
+                    bufferedPullRequests.addLast(req)
+                }
+            }
+        }
+    }
+
+    fun rejectPullMirror(sessionId: String, reason: String = "rejected"): Boolean =
+        NativeBridge.rejectPullMirror(sessionId, reason)
+
+    fun takeReceivedFiles(): List<ReceivedFile> {
+        val native = NativeBridge.takeReceivedFiles()
+        synchronized(queueLock) {
+            if (native.isNotEmpty()) {
+                for (file in native) {
+                    if (bufferedReceivedFiles.none { it.id == file.id }) {
+                        bufferedReceivedFiles.addLast(file)
+                    }
+                }
+            }
+            val out = ArrayList<ReceivedFile>(bufferedReceivedFiles.size)
+            while (true) {
+                val item = bufferedReceivedFiles.pollFirst() ?: break
+                out.add(item)
+            }
+            return out
+        }
+    }
+
+    fun enqueueReceivedFiles(files: List<ReceivedFile>) {
+        if (files.isEmpty()) return
+        synchronized(queueLock) {
+            for (file in files) {
+                if (bufferedReceivedFiles.none { it.id == file.id }) {
+                    bufferedReceivedFiles.addLast(file)
+                }
+            }
+        }
+    }
 
     fun peerPlatform(): String = NativeBridge.peerPlatform()
 

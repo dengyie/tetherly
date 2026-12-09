@@ -25,17 +25,74 @@ public final class LanBrowser: ObservableObject {
     @Published public private(set) var lastError: String?
 
     private let queue = DispatchQueue(label: "app.tetherly.ios.lan-browser", qos: .utility)
-    private var browser: NWBrowser?
-    private var pendingResolvers: [String: NWConnection] = [:]
+    private let cleanup = CleanupBox()
     private var resolvedByEndpointKey: [String: DiscoveredHost] = [:]
+
+    private final class CleanupBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var browser: NWBrowser?
+        private var pendingResolvers: [String: NWConnection] = [:]
+
+        func setBrowser(_ b: NWBrowser?) {
+            lock.lock()
+            let old = browser
+            browser = b
+            lock.unlock()
+            old?.cancel()
+        }
+
+        func hasResolver(for key: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return pendingResolvers[key] != nil
+        }
+
+        func setResolver(_ conn: NWConnection, for key: String) {
+            lock.lock()
+            let old = pendingResolvers.updateValue(conn, forKey: key)
+            lock.unlock()
+            old?.cancel()
+        }
+
+        @discardableResult
+        func removeResolver(for key: String) -> NWConnection? {
+            lock.lock()
+            defer { lock.unlock() }
+            return pendingResolvers.removeValue(forKey: key)
+        }
+
+        func pruneResolvers(keeping activeKeys: Set<String>) {
+            lock.lock()
+            var removed: [NWConnection] = []
+            for staleKey in pendingResolvers.keys where !activeKeys.contains(staleKey) {
+                if let conn = pendingResolvers.removeValue(forKey: staleKey) {
+                    removed.append(conn)
+                }
+            }
+            lock.unlock()
+            for conn in removed {
+                conn.cancel()
+            }
+        }
+
+        func cancelAll() {
+            lock.lock()
+            let b = browser
+            browser = nil
+            let conns = Array(pendingResolvers.values)
+            pendingResolvers.removeAll()
+            lock.unlock()
+            b?.cancel()
+            for conn in conns {
+                conn.cancel()
+            }
+        }
+    }
 
     public init() {}
 
     deinit {
-        browser?.cancel()
-        for conn in pendingResolvers.values {
-            conn.cancel()
-        }
+        cleanup.cancelAll()
     }
 
     public func start() {
@@ -71,19 +128,14 @@ public final class LanBrowser: ObservableObject {
             }
         }
 
-        browser = newBrowser
+        cleanup.setBrowser(newBrowser)
         isScanning = true
         lastError = nil
         newBrowser.start(queue: queue)
     }
 
     public func stop() {
-        browser?.cancel()
-        browser = nil
-        for conn in pendingResolvers.values {
-            conn.cancel()
-        }
-        pendingResolvers.removeAll()
+        cleanup.cancelAll()
         isScanning = false
     }
 
@@ -107,7 +159,7 @@ public final class LanBrowser: ObservableObject {
                 }
 
             case .service(let name, _, _, _):
-                if resolvedByEndpointKey[key] == nil && pendingResolvers[key] == nil {
+                if resolvedByEndpointKey[key] == nil && !cleanup.hasResolver(for: key) {
                     resolveServiceEndpoint(result.endpoint, serviceName: name, key: key)
                 }
 
@@ -120,10 +172,7 @@ public final class LanBrowser: ObservableObject {
         for staleKey in resolvedByEndpointKey.keys where !activeKeys.contains(staleKey) {
             resolvedByEndpointKey.removeValue(forKey: staleKey)
         }
-        for staleKey in pendingResolvers.keys where !activeKeys.contains(staleKey) {
-            pendingResolvers[staleKey]?.cancel()
-            pendingResolvers.removeValue(forKey: staleKey)
-        }
+        cleanup.pruneResolvers(keeping: activeKeys)
 
         rebuildPublishedList()
     }
@@ -132,7 +181,7 @@ public final class LanBrowser: ObservableObject {
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         let conn = NWConnection(to: endpoint, using: params)
-        pendingResolvers[key] = conn
+        cleanup.setResolver(conn, for: key)
 
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             switch state {
@@ -141,7 +190,7 @@ public final class LanBrowser: ObservableObject {
                 conn?.cancel()
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.pendingResolvers.removeValue(forKey: key)
+                    self.cleanup.removeResolver(for: key)
                     if case .hostPort(let host, let port) = resolvedEndpoint {
                         let hostStr = self.extractHostString(host)
                         let portNum = port.rawValue
@@ -158,7 +207,7 @@ public final class LanBrowser: ObservableObject {
             case .failed, .cancelled:
                 conn?.cancel()
                 Task { @MainActor [weak self] in
-                    self?.pendingResolvers.removeValue(forKey: key)
+                    self?.cleanup.removeResolver(for: key)
                 }
             default:
                 break

@@ -368,7 +368,37 @@ private fun RemoteDesktopScreen(
                     displaysSnapshot = snap
                 }
             }
+            val clips = session.takeClips()
+            val latestClip = clips.lastOrNull { it.isNotEmpty() }
+            if (latestClip != null && latestClip != session.lastRemoteClipText) {
+                session.lastRemoteClipText = latestClip
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Tetherly", latestClip))
+            }
             delay(500)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            if (session.state() != 2) return@OnPrimaryClipChangedListener
+            val text = cm?.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(context)
+                ?.toString()
+                .orEmpty()
+            if (text.isNotEmpty() &&
+                text != session.lastRemoteClipText &&
+                text != session.lastSentClipText
+            ) {
+                session.sendClip(text)
+            }
+        }
+        cm?.addPrimaryClipChangedListener(listener)
+        onDispose {
+            cm?.removePrimaryClipChangedListener(listener)
         }
     }
 
@@ -789,7 +819,8 @@ private fun RemoteDesktopScreen(
                 0 -> "连接桌面中..."
                 1 -> "连接中 · $hostName"
                 2 -> null
-                3 -> "错误: $rdError"
+                3 -> "控制中"
+                4 -> "错误: $rdError"
                 else -> if (rdError.isNotEmpty()) rdError else "准备中..."
             }
             if (topStatusText != null) {
@@ -857,7 +888,11 @@ private fun RemoteDesktopScreen(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .background(
-                                        if (rdState == 2) Color(0xFF4CAF50) else Color(0xFFFFB74D),
+                                        when (rdState) {
+                                            2, 3 -> Color(0xFF4CAF50)
+                                            4 -> Color(0xFFE53935)
+                                            else -> Color(0xFFFFB74D)
+                                        },
                                         CircleShape,
                                     ),
                             )
@@ -1039,6 +1074,7 @@ private fun RemoteDesktopScreen(
                                         if (incoming.isNotEmpty()) {
                                             val latest = incoming.last()
                                             if (latest.isNotEmpty()) {
+                                                session.lastRemoteClipText = latest
                                                 cm.setPrimaryClip(ClipData.newPlainText("Tetherly", latest))
                                             }
                                         }
