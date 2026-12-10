@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-11；本轮代码基线是 PR #38 合入后的 `main` `f97124d2587840c87343b3041e475758d84f9145`，正式发布仍为 tag `v0.6.11`（版本提交 `881c1bc31639a03aea22a50c6c6b1a6577d5b9d3`）。PR #38 合入后 CI `48615613152` 与 v0.6.11 CI/release `48589148982` / `48589181312` 均成功。实现、契约、测试、workflow、tag、health/readiness 和 smoke 证据优先于本页摘要；未确认的现场版本来源不会被写成已验证部署。
+> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`main` 代码基线是 PR #38 合入后的 `f97124d2587840c87343b3041e475758d84f9145`，正式发布仍为 tag `v0.6.11`（版本提交 `881c1bc31639a03aea22a50c6c6b1a6577d5b9d3`）。当前分支包含 PR #39 的 v0.6.12 候选版本与配对提示修复，尚未合入或发布。PR #38 合入后 CI `48615613152` 与 v0.6.11 CI/release `48589148982` / `48589181312` 均成功。实现、契约、测试、workflow、tag、health/readiness 和 smoke 证据优先于本页摘要；未确认的现场版本来源不会被写成已验证部署。
 
 ## 项目目标与边界
 
@@ -11,6 +11,7 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | 项目 | 当前事实 |
 |---|---|
 | `main` workspace 版本 | `0.6.11`；`Cargo.toml`、`client/package.json`、`client/src-tauri/tauri.conf.json` 与 Android 版本注入一致 |
+| 当前分支候选版本 | `0.6.12`；三个版本入口与 Cargo workspace lock 一致，待 PR #39 CI、合入和 release workflow 证明 |
 | 本轮代码基线 | PR #38 合入后的 `main` `f97124d2587840c87343b3041e475758d84f9145`；合入后 CI `48615613152` 成功；v0.6.11 发布版本仍来自 `881c1bc31639a03aea22a50c6c6b1a6577d5b9d3` |
 | 最新正式 release | `v0.6.11`；release workflow `48589181312` 成功；发布说明见 [`releases/v0.6.11.md`](releases/v0.6.11.md) |
 | 本轮配对功能 | PR #35 / `2a1e85c` 已合入：桌面二维码/PIN 配对、Tauri 深链接与托盘入口、Android CameraX + ZXing 离线扫码和一步自动配对 |
@@ -69,12 +70,12 @@ for f in scripts/*.sh; do bash -n "$f"; done
 git diff --check
 ```
 
-Android Gradle tests are run by GitHub CI on JDK 17. The current local machine has JDK 25 and this checkout does not include `gradlew`, so local Android Gradle tests are unavailable here. On a configured Android development machine, run:
+Android Gradle tests are run by GitHub CI on JDK 17. The current local machine has JDK 25 and this checkout does not include an executable `gradlew` wrapper, so local Android Gradle tests are unavailable here. On a configured Android development machine with Gradle 8.9, run:
 
 ```bash
 cd android
-./gradlew :app:testDebugUnitTest
-./gradlew :app:assembleRelease
+gradle :app:testDebugUnitTest
+gradle :app:assembleRelease
 ```
 
 Windows、Android/iOS 真机、macOS 音频权限和现场部署必须保留对应 CI/设备 health/readiness 证据。部署使用 `scripts/deploy.sh`，只允许从带 `SHA256SUMS` 的 GitHub Release 或已验证 staging 目录取产物；每台 Windows 主机需显式传 `--remote-host` 单独部署。部署前要求 `easytier-core` 与 `komari-agent`，其它受保护进程按主机配置记录；任何部署前已运行实例都必须在部署后保持相同 PID 与启动时间。完整规则见 [`DEVELOPMENT.md`](DEVELOPMENT.md#当前-windows-部署保护契约)。
@@ -83,5 +84,6 @@ Windows、Android/iOS 真机、macOS 音频权限和现场部署必须保留对�
 
 - [`INDEX.md`](INDEX.md) 文档地图
 - [`DEVELOPMENT.md`](DEVELOPMENT.md) 开发与架构规则
+- [`releases/v0.6.12.md`](releases/v0.6.12.md) v0.6.12 候选 release 记录（未发布前不代表正式最新版本）
 - [`releases/v0.6.11.md`](releases/v0.6.11.md) v0.6.11 release 记录
 - [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) 本轮 review、smoke 和待验收边界

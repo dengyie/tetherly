@@ -1,6 +1,6 @@
 # Tetherly 2026-12-11 review、文档与跨平台验收迭代
 
-> 本记录以 PR #38 合入后的 `main` `f97124d` / workspace `v0.6.11` 为代码基准，正式 release tag 仍为 `v0.6.11`（`881c1bc`）。它记录本轮文档校准、配对/中继边界复核、二维码凭据提示和 smoke 脚本兼容性修复；旧轮次的实现细节保留在对应历史计划中。
+> 本记录以 PR #38 合入后的 `main` `f97124d` / workspace `v0.6.11` 为代码基准；当前分支已准备 workspace `v0.6.12` 候选，正式 release tag 仍为 `v0.6.11`（`881c1bc`）。它记录本轮文档校准、配对/中继边界复核、二维码凭据提示和 smoke 脚本兼容性修复；旧轮次的实现细节保留在对应历史计划中。
 
 ## Review 结论
 
@@ -21,7 +21,7 @@
 - `laptop-win`：`19/19`。
 - `home-win`：`19/19`。
 - Mac health smoke：通过；生产 smoke 按串行规则运行。
-- PR #38 CI `48615613152` 的 Linux/macOS/Windows/frontend/Android/iOS/deny 七项均成功；PR #39 在本轮变更提交后需重新执行同一门禁。
+- PR #38 CI `48615613152` 的 Linux/macOS/Windows/frontend/Android/iOS/deny 七项均成功；PR #39 新 HEAD `560f704` 的两套 CI 已启动，前端、Android、iOS、deny 和 GitGuardian 已成功，三个原生 check 仍以 GitHub 状态为准。
 - 现场版本快照：Mac `0.6.10` / PID `16886`；home-win `0.6.11` / PID `2956` / SYSTEM；laptop-win `0.6.10` / PID `28844` / SYSTEM；cucloud-win `0.6.10` / PID `11236` / SYSTEM。home-win 的 `0.6.11` 来源未确认，不能将其归因到本轮部署。
 
 ## 合入与部署门禁

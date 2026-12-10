@@ -23,7 +23,7 @@ cd android
 
 `jniLibs/` 是 cargo-ndk 的产物，不入库（见 `.gitignore`）；CI 的 `android` job 会先跑上面的 `cargo ndk` 再跑 Gradle。
 
-Windows 无 wrapper jar 时用本机 Gradle 8.9+。CI 使用 `gradle/actions/setup-gradle`。
+仓库没有提交可执行的 wrapper jar；本机请安装 Gradle 8.9+ 后使用 `gradle` 命令。CI 使用 `gradle/actions/setup-gradle` 安装同一版本。
 
 真机自检（无需 APK，直接验证配对 + notify 通路）：
 

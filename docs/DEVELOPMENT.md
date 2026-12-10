@@ -1,6 +1,6 @@
 # Tetherly 开发文档
 
-> **当前状态入口：[`STATUS.md`](STATUS.md)。** 本轮代码基线为 PR #38 合入后的 `main` `f97124d2587840c87343b3041e475758d84f9145`；正式版本仍为 `v0.6.11`（release workflow `48589181312` 成功）。当前配对功能来自 PR #35；本轮已校准 relay/QR 安全边界、修复跨平台 smoke 的 PowerShell 兼容性，并补充共享 token 提示与轮换说明。版本、现场部署和验证证据见 [`STATUS.md`](STATUS.md) 与 [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md)。文档地图见 [`INDEX.md`](INDEX.md)。本文件承担产品目标、架构约束、威胁模型和开发规则；下方旧版本流水是历史证据，不能覆盖当前事实。
+> **当前状态入口：[`STATUS.md`](STATUS.md)。** 本轮代码基线为 PR #38 合入后的 `main` `f97124d2587840c87343b3041e475758d84f9145`；正式版本仍为 `v0.6.11`（release workflow `48589181312` 成功），当前分支的 v0.6.12 候选待 PR #39 CI、合入和发布 workflow 证明。当前配对功能来自 PR #35；本轮已校准 relay/QR 安全边界、修复跨平台 smoke 的 PowerShell 兼容性，并补充共享 token 提示与轮换说明。版本、现场部署和验证证据见 [`STATUS.md`](STATUS.md) 与 [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md)。文档地图见 [`INDEX.md`](INDEX.md)。本文件承担产品目标、架构约束、威胁模型和开发规则；下方旧版本流水是历史证据，不能覆盖当前事实。
 
 ## 当前配对与中继契约
 
