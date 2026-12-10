@@ -9,9 +9,10 @@ use crate::sidecar::{OverlaySource, OverlayStatus};
 use crate::store::{
     load_action_policy, load_audio_routing_policy, load_bandwidth_profiles, load_battery_policy,
     load_bench_policy, load_camera_policy, load_clipboard_policy, load_focus_policy,
-    load_gesture_map, load_handoff_inbox, load_handoff_policy, load_input_policy,
-    load_local_actions, load_locator_policy, load_media_policy, load_microphone_policy,
-    load_topology_layout, load_topology_policy, load_trust, load_virtual_display_policy,
+    load_gesture_map, load_handoff_inbox, load_handoff_policy, load_hotkeys_config,
+    load_input_policy, load_local_actions, load_locator_policy, load_media_policy,
+    load_microphone_policy, load_topology_layout, load_topology_policy, load_trust,
+    load_virtual_display_policy,
 };
 use crate::telemetry::TrafficTelemetry;
 use std::collections::{HashMap, VecDeque};
@@ -259,6 +260,7 @@ impl Node {
         }
         let initial_topology_policy = load_topology_policy(&cfg.data_dir);
         let initial_input_policy = load_input_policy(&cfg.data_dir);
+        let initial_hotkeys_config = load_hotkeys_config(&cfg.data_dir);
         let initial_shelf = super::shelf::ShelfState::load(&cfg.data_dir);
         let initial_virtual_display_policy = load_virtual_display_policy(&cfg.data_dir);
         let initial_audio_routing_policy = load_audio_routing_policy(&cfg.data_dir);
@@ -737,6 +739,7 @@ impl Node {
             }),
             peer_focus_states: Mutex::new(HashMap::new()),
             topology_layout: Mutex::new(initial_topology_layout),
+            topology_policy_enabled: AtomicBool::new(initial_topology_policy.enabled),
             topology_policy: Mutex::new(initial_topology_policy),
             peer_topologies: Mutex::new(HashMap::new()),
             topology_last_seen_rev: Mutex::new(HashMap::new()),
@@ -744,9 +747,21 @@ impl Node {
             topology_broadcast_lock: Arc::new(AsyncMutex::new(())),
             peer_names: Mutex::new(initial_peer_names),
             cursor_last_pos: Mutex::new((0, 0)),
+            input_policy_enabled: AtomicBool::new(initial_input_policy.enabled),
+            input_allow_inbound: AtomicBool::new(initial_input_policy.allow_inbound_control),
+            input_lock_mode_both: AtomicBool::new(
+                initial_input_policy.lock_mode == crate::store::InputLockMode::Both,
+            ),
+            input_crossing_modifier: AtomicU8::new(initial_input_policy.crossing_modifier.as_u8()),
             input_policy: Mutex::new(initial_input_policy),
             input_policy_version: AtomicU64::new(0),
             active_input_tunnel: Mutex::new(None),
+            input_manual_locked: AtomicBool::new(false),
+            input_fullscreen_locked: AtomicBool::new(false),
+            input_lock_expires_ms: AtomicU64::new(0),
+            last_fullscreen_toast_ms: AtomicU64::new(0),
+            hotkeys_config: Mutex::new(initial_hotkeys_config),
+            hotkey_peer_slots: Mutex::new(Vec::new()),
             remote_session: Mutex::new(None),
             remote_session_keymap: Mutex::new(None),
             remote_session_auto_allowed: std::sync::atomic::AtomicBool::new(false),

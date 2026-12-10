@@ -202,6 +202,9 @@ describe("layout editor", () => {
           allowed_types: [],
           keymap: "auto",
           wheel_speed: 1.0,
+          lock_mode: "outbound_only",
+          crossing_modifier: "none",
+          auto_lock_fullscreen: false,
         };
       }
       if (method === "PATCH" && path === "/api/v1/input/policy") {
@@ -217,6 +220,9 @@ describe("layout editor", () => {
           allowed_types: [],
           keymap: "auto",
           wheel_speed: 1.0,
+          lock_mode: "outbound_only",
+          crossing_modifier: "none",
+          auto_lock_fullscreen: false,
           ...(body as Record<string, unknown>),
         };
       }

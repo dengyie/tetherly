@@ -55,9 +55,10 @@
   import { applyEvent as settingsEvent, initialSettings, type SettingsState } from "./lib/stores/settings";
   import { applyEvent as activityEvent, initialActivity, type ActivityState } from "./lib/stores/activity";
   import { HYDRATED_SECTIONS, hydrateCoreSnapshot, hydrateSections, sectionOf, type HydratedSection } from "./lib/stores/hydrate";
-  import type { Snapshot, UpdateStatus } from "./lib/api/gen/api";
+  import type { HotkeysConfigDto, Snapshot, UpdateStatus } from "./lib/api/gen/api";
   import { Api } from "./lib/api/client";
   import type { Transport } from "./lib/transport/transport";
+  import { formatChordForDisplay } from "./lib/ui/hotkeys";
   import { brandLogo, brandName } from "./lib/brand";
   import AlertBanner from "./lib/ui/AlertBanner.svelte";
   import Icon from "./lib/ui/Icon.svelte";
@@ -145,35 +146,83 @@
   let pendingDeviceId: string | null = $state(null);
   let paletteOpen = $state(false);
   let shortcutsOpen = $state(false);
+  let hotkeysData = $state<HotkeysConfigDto | null>(null);
 
   const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
   const cmdShortcut = isMac ? "⌘K" : "Ctrl+K";
 
-  const shortcutGroups: ShortcutGroup[] = [
-    {
-      label: "全局控制",
-      items: [
-        { label: "打开命令面板", keys: isMac ? ["⌘", "K"] : ["Ctrl", "K"] },
-        { label: "显示快捷键指南", keys: ["?"] },
-        { label: "紧急收回键鼠", keys: ["Ctrl", "Alt", "Esc"] },
-      ],
-    },
-    {
-      label: "远程桌面",
-      items: [
-        { label: "退出全屏", keys: ["Shift", "Esc"] },
-        { label: "释放全部按键（防粘滞）", keys: ["画布失焦"] },
-        { label: "键盘直通远端", keys: ["点击画布聚焦"] },
-      ],
-    },
-    {
-      label: "窗口切换与手势",
-      items: [
-        { label: "连续切换模式（按住 Alt）", keys: ["四指左/右滑"] },
-        { label: "单页/全局弹窗关闭", keys: ["Esc"] },
-      ],
-    },
-  ];
+  $effect(() => {
+    if (shortcutsOpen && api) {
+      void api
+        .hotkeys()
+        .then((h) => {
+          hotkeysData = h;
+        })
+        .catch(() => {});
+    }
+  });
+
+  const shortcutGroups: ShortcutGroup[] = $derived.by(() => {
+    const plat = system.system?.platform ?? (isMac ? "macos" : "windows");
+    const hk = hotkeysData;
+    const toggleKeys = formatChordForDisplay(hk?.toggle_lock ?? "ctrl+alt+l", plat);
+    const reclaimKeys = formatChordForDisplay(hk?.emergency_reclaim ?? "ctrl+alt+escape", plat);
+    const globalItems: ShortcutGroup["items"] = [
+      {
+        label: "锁定 / 解锁键鼠在本机",
+        keys: toggleKeys.length ? toggleKeys : ["未设置"],
+      },
+      {
+        label: "紧急收回键鼠（三连按 Esc 始终兜底）",
+        keys: reclaimKeys.length ? reclaimKeys : ["Esc×3"],
+      },
+    ];
+    if (hk?.switch_next_peer) {
+      globalItems.push({
+        label: "轮切下一台设备",
+        keys: formatChordForDisplay(hk.switch_next_peer, plat),
+      });
+    }
+    if (hk?.sync_clipboard) {
+      globalItems.push({
+        label: "立即同步剪贴板",
+        keys: formatChordForDisplay(hk.sync_clipboard, plat),
+      });
+    }
+    for (const j of hk?.peer_jumps ?? []) {
+      const dev = devices.byId.get(j.peer_id);
+      const label = dev ? `直达设备：${dev.alias?.trim() || dev.name}` : `直达设备：${j.peer_id}`;
+      globalItems.push({
+        label,
+        keys: formatChordForDisplay(j.chord, plat),
+      });
+    }
+    return [
+      { label: "全局跨屏快捷键", items: globalItems },
+      {
+        label: "应用快捷键",
+        items: [
+          { label: "打开命令面板", keys: isMac ? ["⌘", "K"] : ["Ctrl", "K"] },
+          { label: "显示快捷键指南", keys: ["?"] },
+        ],
+      },
+      {
+        label: "远程桌面",
+        items: [
+          { label: "退出全屏", keys: ["Shift", "Esc"] },
+          { label: "释放全部按键（防粘滞）", keys: ["画布失焦"] },
+          { label: "键盘直通远端", keys: ["点击画布聚焦"] },
+        ],
+      },
+      {
+        label: "窗口切换与手势",
+        items: [
+          { label: "连续切换模式（按住 Alt）", keys: ["四指左/右滑"] },
+          { label: "单页/全局弹窗关闭", keys: ["Esc"] },
+        ],
+      },
+    ];
+  });
 
   type NavItem = { id: Page; label: string; icon: string; hint: string; group: string };
   const groups: { label: string; items: NavItem[] }[] = [
@@ -209,6 +258,14 @@
   const paletteItems: PaletteItem[] = $derived([
     ...nav.map((n) => ({ id: `go:${n.id}`, label: n.label, hint: n.hint, group: "页面", icon: n.icon })),
     { id: "act:reclaim", label: "收回键鼠", hint: "强制结束远端会话并归还输入焦点", group: "快捷操作", icon: "arrow-left" },
+    {
+      id: "act:toggle-lock",
+      label: input.input?.locked ? "解除键鼠锁定" : "锁定键鼠在本机",
+      hint: input.input?.locked ? "恢复边缘跨屏与快捷键跳转" : "防止光标误触边缘离开当前屏幕",
+      group: "快捷操作",
+      icon: input.input?.locked ? "unlock" : "lock",
+    },
+    { id: "act:switch-next-peer", label: "轮切下一台设备", hint: "按拓扑顺序切换键鼠焦点或回到本机", group: "快捷操作", icon: "monitor" },
     { id: "act:sync-topology", label: "同步拓扑布局", hint: "向所有在线对端广播当前布局", group: "快捷操作", icon: "refresh" },
     { id: "act:sync-clip", label: "立即同步剪贴板", hint: "将本机剪贴板推送至对端", group: "快捷操作", icon: "clipboard" },
     { id: "act:rotate-pin", label: "生成 / 轮换配对 PIN", hint: "开启新的配对接受窗口", group: "快捷操作", icon: "key" },
@@ -227,6 +284,13 @@
       shortcutsOpen = true;
     } else if (api) {
       if (item.id === "act:reclaim") void withToast(() => api!.releaseInput(), "已收回键鼠");
+      else if (item.id === "act:toggle-lock")
+        void withToast(
+          () => api!.setInputLock({ toggle: true }),
+          input.input?.locked ? "已解除键鼠锁定" : "已锁定键鼠在本机",
+        );
+      else if (item.id === "act:switch-next-peer")
+        void withToast(() => api!.jumpInput({ next: true }), "已切换控制设备");
       else if (item.id === "act:sync-topology") void withToast(() => api!.syncTopology(), "已向对端同步布局");
       else if (item.id === "act:sync-clip") void withToast(() => api!.syncClip({}), "剪贴板同步请求已发送");
       else if (item.id === "act:rotate-pin") {
@@ -281,7 +345,10 @@
     const target = e.target as HTMLElement | null;
     if (
       target?.closest?.('[data-remote-canvas="1"]') ||
-      (typeof document !== "undefined" && document.activeElement?.closest?.('[data-remote-canvas="1"]'))
+      target?.closest?.('[data-key-capture="1"]') ||
+      (typeof document !== "undefined" &&
+        (document.activeElement?.closest?.('[data-remote-canvas="1"]') ||
+          document.activeElement?.closest?.('[data-key-capture="1"]')))
     ) {
       return;
     }
@@ -1014,6 +1081,8 @@
               data={settings.settings}
               {api}
               transport={activeTransport}
+              devices={[...devices.byId.values()]}
+              platform={system.system?.platform ?? null}
               {relayTick}
               {updateTick}
               initialTab={settingsInitialTab}

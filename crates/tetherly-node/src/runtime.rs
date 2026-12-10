@@ -1122,7 +1122,18 @@ struct Shared {
     cursor_last_pos: Mutex<(i32, i32)>,
     input_policy: Mutex<InputTunnelPolicy>,
     input_policy_version: AtomicU64,
+    input_policy_enabled: AtomicBool,
+    input_allow_inbound: AtomicBool,
+    input_lock_mode_both: AtomicBool,
+    input_crossing_modifier: AtomicU8,
+    topology_policy_enabled: AtomicBool,
     active_input_tunnel: Mutex<Option<ActiveInputTunnelSession>>,
+    input_manual_locked: AtomicBool,
+    input_fullscreen_locked: AtomicBool,
+    input_lock_expires_ms: AtomicU64,
+    last_fullscreen_toast_ms: AtomicU64,
+    hotkeys_config: Mutex<crate::store::HotkeysConfig>,
+    hotkey_peer_slots: Mutex<Vec<String>>,
     /// ADR-138 remote desktop session — single slot. In-memory only: a crash
     /// resets to no session by construction (sessions are transient).
     pub(crate) remote_session: Mutex<Option<crate::runtime::input::RemoteSessionState>>,

@@ -15,6 +15,8 @@ export { default as AlertBanner } from "./AlertBanner.svelte";
 export { default as AgentErrorRecovery } from "./AgentErrorRecovery.svelte";
 export { default as CodeBlock } from "./CodeBlock.svelte";
 export { default as FileDropzone } from "./FileDropzone.svelte";
+export { default as HotkeyRecorder } from "./HotkeyRecorder.svelte";
+export { formatChordForDisplay, chordFromKeyboardEvent } from "./hotkeys";
 export { default as LiveTailLogConsole } from "./LiveTailLogConsole.svelte";
 export { default as EditableHeading } from "./EditableHeading.svelte";
 export { default as PageHeader } from "./PageHeader.svelte";

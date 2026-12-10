@@ -228,6 +228,14 @@ impl Node {
         save_topology_policy(&self.shared.cfg.data_dir, &policy)
             .map_err(|e| CoreError::File(format!("failed to save topology_policy.json: {e}")))?;
         *self.shared.topology_policy.lock().expect("topology_policy") = policy.clone();
+        self.shared
+            .topology_policy_enabled
+            .store(policy.enabled, std::sync::atomic::Ordering::Release);
+
+        if !policy.enabled && self.input_engine_seat() == tetherly_core::CursorSeat::Remote {
+            let (cx, cy) = self.rescue_seat_to_local(false);
+            crate::platform::warp_mouse_position(cx, cy);
+        }
 
         self.emit(UiEvent::topology_policy_changed(
             policy.enabled,

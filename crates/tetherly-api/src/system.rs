@@ -73,6 +73,23 @@ pub struct Input {
     /// the daemon folds `role` + `seat` so every node labels the same
     /// physical fact the same way.
     pub cursor_here: bool,
+    /// True while input is locked to the local screen (manual toggle or
+    /// foreground fullscreen auto-lock).
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub locked: bool,
+    /// Active lock policy mode: `outbound_only` | `both`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub lock_mode: Option<String>,
+    /// Cause of the active lock when `locked == true`: `manual` | `fullscreen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub lock_reason: Option<String>,
+    /// Unix ms timestamp when a timed manual lock automatically expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub lock_expires_at_ms: Option<u64>,
 }
 
 /// Full client-visible state; the first frame of every event stream.

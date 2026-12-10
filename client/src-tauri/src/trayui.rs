@@ -34,6 +34,7 @@ use crate::traystate::{
 
 pub const MENU_PANEL: &str = "open-panel";
 pub const MENU_RECLAIM: &str = "reclaim-input";
+pub const MENU_LOCK_INPUT: &str = "lock-input";
 pub const MENU_SYNC_CLIP: &str = "sync-clip";
 pub const MENU_TOGGLE: &str = "toggle-share";
 pub const MENU_OPEN: &str = "open-main";
@@ -46,6 +47,8 @@ pub const MENU_QUIT: &str = "quit";
 pub const TOGGLE_REQUEST: &str = "tetherly://toggle-share";
 /// Payload channel the tray uses to tell the app "user clicked reclaim keyboard/mouse".
 pub const RECLAIM_REQUEST: &str = "tetherly://reclaim-input";
+/// Payload channel the tray uses to tell the app "user clicked lock/unlock local input".
+pub const LOCK_INPUT_REQUEST: &str = "tetherly://lock-input";
 /// Payload channel the tray uses to tell the app "user clicked sync clipboard".
 pub const SYNC_CLIP_REQUEST: &str = "tetherly://sync-clip";
 /// Payload channel the tray uses to tell the app "user clicked reconnect daemon".
@@ -175,6 +178,7 @@ pub fn tray_render_diff(prev: Option<&RenderedTray>, next: &RenderedTray) -> Tra
             tooltip: p.tooltip != next.tooltip,
             status_text: p.status_text != next.status_text,
             toggle_state: (p.state == TrayState::Paused) != (next.state == TrayState::Paused)
+                || (p.state == TrayState::Locked) != (next.state == TrayState::Locked)
                 || (p.state == TrayState::Offline) != (next.state == TrayState::Offline),
             reclaim_enabled: p.reclaim_enabled != next.reclaim_enabled,
         },
@@ -190,6 +194,7 @@ struct TrayInner {
 /// Everything the tray needs to re-render on a state change or menu toggle.
 pub struct TrayUi<R: Runtime> {
     icon_local: tauri::image::Image<'static>,
+    icon_locked: tauri::image::Image<'static>,
     icon_remote: tauri::image::Image<'static>,
     icon_paused: tauri::image::Image<'static>,
     icon_offline: tauri::image::Image<'static>,
@@ -197,6 +202,7 @@ pub struct TrayUi<R: Runtime> {
     #[cfg_attr(not(windows), allow(dead_code))]
     menu: Menu<R>,
     status_item: MenuItem<R>,
+    lock_item: MenuItem<R>,
     reclaim_item: MenuItem<R>,
     sync_clip_item: MenuItem<R>,
     toggle_item: MenuItem<R>,
@@ -216,6 +222,13 @@ impl<R: Runtime> TrayUi<R> {
         let status = MenuItem::with_id(app, "status", "daemon 未连接", false, None::<&str>)?;
         let panel = MenuItem::with_id(app, MENU_PANEL, "打开快捷面板", true, None::<&str>)?;
         let open = MenuItem::with_id(app, MENU_OPEN, "打开主窗口", true, None::<&str>)?;
+        let lock_item = MenuItem::with_id(
+            app,
+            MENU_LOCK_INPUT,
+            init_menu.lock_label,
+            init_menu.lock_enabled,
+            None::<&str>,
+        )?;
         let reclaim = MenuItem::with_id(
             app,
             MENU_RECLAIM,
@@ -267,6 +280,7 @@ impl<R: Runtime> TrayUi<R> {
                 &PredefinedMenuItem::separator(app)?,
                 &panel,
                 &open,
+                &lock_item,
                 &reclaim,
                 &sync_clip,
                 &toggle,
@@ -288,6 +302,8 @@ impl<R: Runtime> TrayUi<R> {
                 let id = event.id();
                 if id == MENU_PANEL {
                     show_panel_on_primary(app);
+                } else if id == MENU_LOCK_INPUT {
+                    let _ = app.emit(LOCK_INPUT_REQUEST, ());
                 } else if id == MENU_RECLAIM {
                     let _ = app.emit(RECLAIM_REQUEST, ());
                 } else if id == MENU_SYNC_CLIP {
@@ -398,12 +414,14 @@ impl<R: Runtime> TrayUi<R> {
 
         Ok(Self {
             icon_local: icon_for(app, TrayState::Local)?,
+            icon_locked: icon_for(app, TrayState::Locked)?,
             icon_remote: icon_for(app, TrayState::Remote)?,
             icon_paused: icon_for(app, TrayState::Paused)?,
             icon_offline: icon_for(app, TrayState::Offline)?,
             icon,
             menu,
             status_item: status,
+            lock_item,
             reclaim_item: reclaim,
             sync_clip_item: sync_clip,
             toggle_item: toggle,
@@ -493,6 +511,7 @@ impl<R: Runtime> TrayUi<R> {
         if diff.icon {
             let icon = match next.state {
                 TrayState::Local => &self.icon_local,
+                TrayState::Locked => &self.icon_locked,
                 TrayState::Remote => &self.icon_remote,
                 TrayState::Paused => &self.icon_paused,
                 TrayState::Offline => &self.icon_offline,
@@ -508,6 +527,8 @@ impl<R: Runtime> TrayUi<R> {
         }
         if diff.toggle_state {
             let menu_state = TrayMenuState::for_state(next.state, next.reclaim_enabled);
+            let _ = self.lock_item.set_text(menu_state.lock_label);
+            let _ = self.lock_item.set_enabled(menu_state.lock_enabled);
             let _ = self.toggle_item.set_text(menu_state.toggle_label);
             let _ = self.toggle_item.set_enabled(menu_state.toggle_enabled);
             let _ = self

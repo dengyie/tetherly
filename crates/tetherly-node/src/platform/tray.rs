@@ -1212,7 +1212,7 @@ mod windows_tray {
                         let status_str = to_wide("Tetherly · 运行中");
                         let panel_str = to_wide("打开面板");
                         let dash_str = to_wide(&format!("打开控制台 (127.0.0.1:{port})"));
-                        let roam_str = to_wide("键鼠漫游：活跃");
+                        let roam_str = to_wide("左键打开快捷面板 · 支持锁定与热键");
                         let exit_str = to_wide("退出 Tetherly");
 
                         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, status_str.as_ptr());

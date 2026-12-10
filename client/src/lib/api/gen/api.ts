@@ -70,7 +70,24 @@ role: string | null,
  * the daemon folds `role` + `seat` so every node labels the same
  * physical fact the same way.
  */
-cursor_here: boolean, };
+cursor_here: boolean,
+/**
+ * True while input is locked to the local screen (manual toggle or
+ * foreground fullscreen auto-lock).
+ */
+locked?: boolean,
+/**
+ * Active lock policy mode: `outbound_only` | `both`.
+ */
+lock_mode?: string,
+/**
+ * Cause of the active lock when `locked == true`: `manual` | `fullscreen`.
+ */
+lock_reason?: string,
+/**
+ * Unix ms timestamp when a timed manual lock automatically expires.
+ */
+lock_expires_at_ms?: number, };
 
 export type Snapshot = { system: System, devices: Array<Device>, pairing: Pairing, input: Input, };
 
@@ -863,9 +880,29 @@ export type InputPolicyDto = { enabled: boolean, allow_inbound_control: boolean,
 /**
  * `DeviceType` snake_case strings.
  */
-allowed_types: Array<string>, keymap?: string, edge?: string, wheel_speed: number, };
+allowed_types: Array<string>, keymap?: string, edge?: string, wheel_speed: number, lock_mode: string, crossing_modifier: string, auto_lock_fullscreen: boolean, };
 
-export type InputPolicyPatch = { enabled?: boolean, allow_inbound_control?: boolean, allow_keyboard?: boolean, allow_mouse?: boolean, hotkey_release_enabled?: boolean, idle_timeout_secs?: number, allowed_groups?: Array<string>, allowed_tags?: Array<string>, allowed_types?: Array<string>, keymap?: string, edge?: string, wheel_speed?: number, clear_filters?: boolean, };
+export type InputPolicyPatch = { enabled?: boolean, allow_inbound_control?: boolean, allow_keyboard?: boolean, allow_mouse?: boolean, hotkey_release_enabled?: boolean, idle_timeout_secs?: number, allowed_groups?: Array<string>, allowed_tags?: Array<string>, allowed_types?: Array<string>, keymap?: string, edge?: string, wheel_speed?: number, clear_filters?: boolean, lock_mode?: string, crossing_modifier?: string, auto_lock_fullscreen?: boolean, };
+
+export type InputLockRequest = { locked?: boolean, toggle?: boolean, mode?: string, duration_secs?: number, };
+
+export type InputLockStatus = { locked: boolean, manual_locked: boolean, fullscreen_locked: boolean, lock_mode: string, lock_reason?: string, expires_at_ms?: number, remaining_secs?: number, timestamp_ms: number, };
+
+export type InputJumpRequest = { peer?: string, next?: boolean, };
+
+export type InputJumpReport = { ok: boolean, action: string, seat: string, peer?: string, message: string, timestamp_ms: number, };
+
+export type PeerHotkeyBindingDto = { peer_id: string, chord: string, };
+
+export type HotkeyConflictDto = { action: string, chord: string, reason: string, };
+
+export type HotkeysConfigDto = { toggle_lock?: string, emergency_reclaim?: string, switch_next_peer?: string, sync_clipboard?: string, peer_jumps: Array<PeerHotkeyBindingDto>, conflicts: Array<HotkeyConflictDto>, secure_input_holder?: string, hooks_active: boolean, };
+
+export type HotkeysConfigPatch = { toggle_lock?: string, emergency_reclaim?: string, switch_next_peer?: string, sync_clipboard?: string, peer_jumps?: Array<PeerHotkeyBindingDto>, reset_defaults?: boolean, };
+
+export type HotkeysSuspendRequest = { suspend_ms: number, };
+
+export type HotkeysSuspendReport = { suspended: boolean, until_ms?: number, };
 
 export type GestureMapDto = {
 /**

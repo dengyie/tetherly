@@ -142,6 +142,224 @@ pub async fn input(action: InputCmd) -> Result<()> {
         } => {
             do_input_trace(ui_port, limit, json).await?;
         }
+        InputCmd::Lock {
+            on,
+            off,
+            toggle,
+            mode,
+            duration,
+            json,
+            ui_port,
+        } => {
+            do_input_lock(ui_port, on, off, toggle, mode, duration, json).await?;
+        }
+        InputCmd::Jump {
+            peer,
+            next,
+            json,
+            ui_port,
+        } => {
+            do_input_jump(ui_port, peer, next, json).await?;
+        }
+        InputCmd::Hotkeys {
+            toggle_lock,
+            emergency_reclaim,
+            next_peer,
+            sync_clip,
+            reset,
+            json,
+            ui_port,
+        } => {
+            do_input_hotkeys(
+                ui_port,
+                toggle_lock,
+                emergency_reclaim,
+                next_peer,
+                sync_clip,
+                reset,
+                json,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn do_input_lock(
+    ui_port: u16,
+    on: bool,
+    off: bool,
+    toggle: bool,
+    mode: Option<String>,
+    duration: Option<u64>,
+    json: bool,
+) -> Result<()> {
+    let token = crate::api_token_for(ui_port);
+    let (code, body) = if !on && !off && !toggle && mode.is_none() && duration.is_none() {
+        crate::loopback_request(ui_port, "GET", "/api/v1/input/lock", None, token.as_deref())
+            .await?
+    } else {
+        let mut req = serde_json::json!({});
+        if toggle {
+            req["toggle"] = serde_json::json!(true);
+        } else if on {
+            req["locked"] = serde_json::json!(true);
+        } else if off {
+            req["locked"] = serde_json::json!(false);
+        }
+        if let Some(m) = mode {
+            req["mode"] = serde_json::json!(m);
+        }
+        if let Some(d) = duration {
+            req["duration_secs"] = serde_json::json!(d);
+        }
+        let bytes = serde_json::to_vec(&req)?;
+        crate::loopback_request(
+            ui_port,
+            "POST",
+            "/api/v1/input/lock",
+            Some(&bytes),
+            token.as_deref(),
+        )
+        .await?
+    };
+    if code != 200 {
+        anyhow::bail!(
+            "input lock command failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&body).trim());
+    } else {
+        let st: tetherly_api::InputLockStatus =
+            serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        println!(
+            "Locked: {} (reason: {}, mode: {}, remaining_secs: {:?})",
+            st.locked,
+            st.lock_reason.as_deref().unwrap_or("none"),
+            st.lock_mode,
+            st.remaining_secs
+        );
+    }
+    Ok(())
+}
+
+pub async fn do_input_jump(
+    ui_port: u16,
+    peer: Option<String>,
+    next: bool,
+    json: bool,
+) -> Result<()> {
+    let mut req = serde_json::json!({});
+    if let Some(p) = peer {
+        req["peer"] = serde_json::json!(p);
+    }
+    if next {
+        req["next"] = serde_json::json!(true);
+    }
+    let bytes = serde_json::to_vec(&req)?;
+    let (code, body) = crate::loopback_request(
+        ui_port,
+        "POST",
+        "/api/v1/input/jump",
+        Some(&bytes),
+        crate::api_token_for(ui_port).as_deref(),
+    )
+    .await?;
+    if code != 200 {
+        anyhow::bail!(
+            "input jump failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&body).trim());
+    } else {
+        let rep: tetherly_api::InputJumpReport =
+            serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        println!(
+            "{} -> seat={} peer={}",
+            rep.message,
+            rep.seat,
+            rep.peer.as_deref().unwrap_or("local")
+        );
+    }
+    Ok(())
+}
+
+pub async fn do_input_hotkeys(
+    ui_port: u16,
+    toggle_lock: Option<String>,
+    emergency_reclaim: Option<String>,
+    next_peer: Option<String>,
+    sync_clip: Option<String>,
+    reset: bool,
+    json: bool,
+) -> Result<()> {
+    let token = crate::api_token_for(ui_port);
+    let any_write = toggle_lock.is_some()
+        || emergency_reclaim.is_some()
+        || next_peer.is_some()
+        || sync_clip.is_some()
+        || reset;
+    let (code, body) = if !any_write {
+        crate::loopback_request(
+            ui_port,
+            "GET",
+            "/api/v1/input/hotkeys",
+            None,
+            token.as_deref(),
+        )
+        .await?
+    } else {
+        let mut req = serde_json::json!({});
+        if reset {
+            req["reset_defaults"] = serde_json::json!(true);
+        }
+        if let Some(v) = toggle_lock {
+            req["toggle_lock"] = serde_json::json!(v);
+        }
+        if let Some(v) = emergency_reclaim {
+            req["emergency_reclaim"] = serde_json::json!(v);
+        }
+        if let Some(v) = next_peer {
+            req["switch_next_peer"] = serde_json::json!(v);
+        }
+        if let Some(v) = sync_clip {
+            req["sync_clipboard"] = serde_json::json!(v);
+        }
+        let bytes = serde_json::to_vec(&req)?;
+        crate::loopback_request(
+            ui_port,
+            "PATCH",
+            "/api/v1/input/hotkeys",
+            Some(&bytes),
+            token.as_deref(),
+        )
+        .await?
+    };
+    if code != 200 {
+        anyhow::bail!(
+            "input hotkeys failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&body).trim());
+    } else {
+        let dto: tetherly_api::HotkeysConfigDto =
+            serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("bad response: {e}"))?;
+        println!(
+            "Global Hotkeys (hooks_active={}):\n  toggle_lock:       {}\n  emergency_reclaim: {}\n  switch_next_peer:  {}\n  sync_clipboard:    {}\n  peer_jumps:        {}\n  conflicts:         {}",
+            dto.hooks_active,
+            dto.toggle_lock.as_deref().unwrap_or("(unset)"),
+            dto.emergency_reclaim.as_deref().unwrap_or("(unset)"),
+            dto.switch_next_peer.as_deref().unwrap_or("(unset)"),
+            dto.sync_clipboard.as_deref().unwrap_or("(unset)"),
+            dto.peer_jumps.len(),
+            dto.conflicts.len()
+        );
     }
     Ok(())
 }
