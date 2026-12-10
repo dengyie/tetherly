@@ -446,9 +446,7 @@ pub fn configure_macos_tray_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>) {
 
 /// Current logical height of the macOS `NSPanel` host, if already created.
 pub fn current_macos_panel_height() -> Option<f64> {
-    if MainThreadMarker::new().is_none() {
-        return None;
-    }
+    MainThreadMarker::new()?;
     TRAY_PANEL.with(|slot| {
         slot.borrow()
             .as_ref()
