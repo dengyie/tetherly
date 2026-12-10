@@ -37,7 +37,9 @@ impl Node {
                 .compare_exchange(true, false, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
             {
-                self.shared.input_lock_expires_ms.store(0, Ordering::Release);
+                self.shared
+                    .input_lock_expires_ms
+                    .store(0, Ordering::Release);
             }
             manual = false;
             expires = 0;
@@ -146,8 +148,12 @@ impl Node {
             0
         };
 
-        self.shared.input_lock_expires_ms.store(expires_ms, Ordering::Release);
-        self.shared.input_manual_locked.store(locked, Ordering::Release);
+        self.shared
+            .input_lock_expires_ms
+            .store(expires_ms, Ordering::Release);
+        self.shared
+            .input_manual_locked
+            .store(locked, Ordering::Release);
         if !locked {
             // Also clear an active fullscreen latch if the operator explicitly unlocked,
             // preventing confusing re-locks on the same transition.
@@ -217,7 +223,9 @@ impl Node {
                 .compare_exchange(true, false, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
         {
-            self.shared.input_lock_expires_ms.store(0, Ordering::Release);
+            self.shared
+                .input_lock_expires_ms
+                .store(0, Ordering::Release);
             let channel_open = self.input_channel_open_sync();
             let seat = self.input_seat_str().to_string();
             let peer = self
@@ -274,10 +282,14 @@ impl Node {
                     "foreground fullscreen exited"
                 },
             );
-            if self.notify_config().banners_enabled && !self.shared.input_manual_locked.load(Ordering::Acquire) {
+            if self.notify_config().banners_enabled
+                && !self.shared.input_manual_locked.load(Ordering::Acquire)
+            {
                 let last_toast = self.shared.last_fullscreen_toast_ms.load(Ordering::Acquire);
                 if now.saturating_sub(last_toast) >= 5_000 {
-                    self.shared.last_fullscreen_toast_ms.store(now, Ordering::Release);
+                    self.shared
+                        .last_fullscreen_toast_ms
+                        .store(now, Ordering::Release);
                     let msg = if next_fs {
                         "检测到全屏应用，已自动锁定键鼠在本机"
                     } else {
@@ -345,7 +357,11 @@ impl Node {
             "switch_next_peer",
             &cfg.switch_next_peer,
         );
-        push_opt(HOTKEY_ID_SYNC_CLIPBOARD, "sync_clipboard", &cfg.sync_clipboard);
+        push_opt(
+            HOTKEY_ID_SYNC_CLIPBOARD,
+            "sync_clipboard",
+            &cfg.sync_clipboard,
+        );
 
         let mut peer_slots: Vec<String> = Vec::new();
         for binding in &cfg.peer_jumps {
@@ -553,7 +569,11 @@ impl Node {
             })
             .collect();
 
-        peers.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.as_str().cmp(b.1.as_str())));
+        peers.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.2.cmp(&b.2))
+                .then(a.1.as_str().cmp(b.1.as_str()))
+        });
         peers.into_iter().map(|(_, id, name)| (id, name)).collect()
     }
 
@@ -586,7 +606,8 @@ impl Node {
         }
 
         let current_peer = self.shared.input_peer.lock().expect("input_peer").clone();
-        if self.input_engine_seat() == CursorSeat::Remote && current_peer.as_ref() == Some(&target_id)
+        if self.input_engine_seat() == CursorSeat::Remote
+            && current_peer.as_ref() == Some(&target_id)
         {
             let (cx, cy) = self.rescue_seat_to_local(false);
             crate::platform::warp_mouse_position(cx, cy);
@@ -614,9 +635,9 @@ impl Node {
                 .active_input_tunnel
                 .lock()
                 .expect("active_input_tunnel");
-            guard.as_ref().is_some_and(|s| {
-                s.role == InputTunnelRole::Controller && s.peer_id == target_str
-            })
+            guard
+                .as_ref()
+                .is_some_and(|s| s.role == InputTunnelRole::Controller && s.peer_id == target_str)
         };
         if !already_controller_for_target {
             self.input_tunnel_attach(&target_str, None, None, None)
@@ -710,7 +731,9 @@ impl Node {
                     timestamp_ms: now,
                 });
             }
-            return Err(CoreError::PeerNotFound("no eligible online peer".to_string()));
+            return Err(CoreError::PeerNotFound(
+                "no eligible online peer".to_string(),
+            ));
         }
 
         if self.input_engine_seat() == CursorSeat::Remote {

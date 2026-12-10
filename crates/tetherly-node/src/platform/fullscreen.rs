@@ -114,12 +114,7 @@ fn windows_is_foreground_fullscreen() -> bool {
         }
 
         rect_covers_monitor(
-            [
-                win_rect.left,
-                win_rect.top,
-                win_rect.right,
-                win_rect.bottom,
-            ],
+            [win_rect.left, win_rect.top, win_rect.right, win_rect.bottom],
             [
                 mi.rcMonitor.left,
                 mi.rcMonitor.top,
@@ -144,10 +139,7 @@ fn macos_is_foreground_fullscreen() -> bool {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
-        fn CGRectMakeWithDictionaryRepresentation(
-            dict: *const c_void,
-            rect: *mut CGRect,
-        ) -> u8;
+        fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> u8;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -321,7 +313,10 @@ mod tests {
     fn rect_covers_monitor_tolerance() {
         assert!(rect_covers_monitor([0, 0, 1920, 1080], [0, 0, 1920, 1080]));
         assert!(rect_covers_monitor([1, 1, 1919, 1079], [0, 0, 1920, 1080]));
-        assert!(!rect_covers_monitor([0, 40, 1920, 1080], [0, 0, 1920, 1080]));
+        assert!(!rect_covers_monitor(
+            [0, 40, 1920, 1080],
+            [0, 0, 1920, 1080]
+        ));
         assert!(!rect_covers_monitor([0, 0, 1920, 1040], [0, 0, 1920, 1080]));
         assert!(!rect_covers_monitor([0, 0, 0, 0], [0, 0, 0, 0]));
     }

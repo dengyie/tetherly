@@ -2454,9 +2454,7 @@ impl HotkeysConfig {
                 .map_err(|e| format!("{name}: {e}"))?;
             if !seen.insert((parsed.mods, parsed.vk)) {
                 let canonical = crate::platform::hotkeys::format_hotkey_chord(parsed);
-                return Err(format!(
-                    "duplicate hotkey '{canonical}' assigned to {name}"
-                ));
+                return Err(format!("duplicate hotkey '{canonical}' assigned to {name}"));
             }
             *field = Some(crate::platform::hotkeys::format_hotkey_chord(parsed));
             Ok(())

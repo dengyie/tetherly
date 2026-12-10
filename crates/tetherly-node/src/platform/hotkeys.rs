@@ -79,6 +79,14 @@ pub fn is_hotkey_release_enabled() -> bool {
     HOTKEY_RELEASE_ENABLED.load(Ordering::Acquire)
 }
 
+fn hotkey_mono_ms() -> u64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ORIGIN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 /// Temporarily suspend all global hotkey firing (for UI key recording) for up
 /// to [`MAX_HOTKEY_SUSPEND_MS`]. `0` resumes immediately. Returns the monotonic
 /// expiry timestamp when suspended, or `None` when resumed.
@@ -88,7 +96,7 @@ pub fn set_hotkeys_suspended_for(duration_ms: u64) -> Option<u64> {
         return None;
     }
     let clamped = duration_ms.min(MAX_HOTKEY_SUSPEND_MS);
-    let until = super::now_mono_ms().saturating_add(clamped).max(1);
+    let until = hotkey_mono_ms().saturating_add(clamped).max(1);
     HOTKEYS_SUSPENDED_UNTIL_MS.store(until, Ordering::Release);
     Some(until)
 }
@@ -99,11 +107,15 @@ pub fn is_hotkeys_suspended() -> bool {
     if until == 0 {
         return false;
     }
-    if super::now_mono_ms() < until {
+    if hotkey_mono_ms() < until {
         true
     } else {
-        let _ =
-            HOTKEYS_SUSPENDED_UNTIL_MS.compare_exchange(until, 0, Ordering::SeqCst, Ordering::Relaxed);
+        let _ = HOTKEYS_SUSPENDED_UNTIL_MS.compare_exchange(
+            until,
+            0,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        );
         false
     }
 }
@@ -178,10 +190,7 @@ fn is_standalone_allowed_vk(vk: u16) -> bool {
 }
 
 fn is_modifier_vk(vk: u16) -> bool {
-    matches!(
-        vk,
-        0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5
-    )
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
 }
 
 /// Map a key token (case-insensitive) to a Win32 Virtual-Key code and canonical name.
@@ -511,14 +520,20 @@ mod tests {
         );
 
         set_hotkey_release_enabled(false);
-        assert_eq!(match_hotkey_lockfree(MOD_BIT_CTRL | MOD_BIT_ALT, 0x1B), None);
+        assert_eq!(
+            match_hotkey_lockfree(MOD_BIT_CTRL | MOD_BIT_ALT, 0x1B),
+            None
+        );
         assert_eq!(
             match_hotkey_lockfree(MOD_BIT_CTRL | MOD_BIT_ALT, 0x4C),
             Some(HOTKEY_ID_TOGGLE_LOCK)
         );
 
         set_hotkeys_suspended_for(5_000);
-        assert_eq!(match_hotkey_lockfree(MOD_BIT_CTRL | MOD_BIT_ALT, 0x4C), None);
+        assert_eq!(
+            match_hotkey_lockfree(MOD_BIT_CTRL | MOD_BIT_ALT, 0x4C),
+            None
+        );
 
         set_hotkeys_suspended_for(0);
         set_hotkey_release_enabled(true);

@@ -10,9 +10,9 @@ use crate::store::{
     load_action_policy, load_audio_routing_policy, load_bandwidth_profiles, load_battery_policy,
     load_bench_policy, load_camera_policy, load_clipboard_policy, load_focus_policy,
     load_gesture_map, load_handoff_inbox, load_handoff_policy, load_hotkeys_config,
-    load_input_policy,
-    load_local_actions, load_locator_policy, load_media_policy, load_microphone_policy,
-    load_topology_layout, load_topology_policy, load_trust, load_virtual_display_policy,
+    load_input_policy, load_local_actions, load_locator_policy, load_media_policy,
+    load_microphone_policy, load_topology_layout, load_topology_policy, load_trust,
+    load_virtual_display_policy,
 };
 use crate::telemetry::TrafficTelemetry;
 use std::collections::{HashMap, VecDeque};

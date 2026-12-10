@@ -327,8 +327,8 @@ pub(super) async fn patch_input_policy(node: &Node, query: Option<&str>, body: &
         policy.allowed_types.clear();
     }
     if let Some(lm) = &patch.lock_mode {
-        policy.lock_mode = crate::store::InputLockMode::parse(lm)
-            .map_err(|e| error(ErrorCode::BadRequest, e))?;
+        policy.lock_mode =
+            crate::store::InputLockMode::parse(lm).map_err(|e| error(ErrorCode::BadRequest, e))?;
     }
     if let Some(cm) = &patch.crossing_modifier {
         policy.crossing_modifier = crate::store::CrossingModifier::parse(cm)

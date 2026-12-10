@@ -856,8 +856,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                 // 1) Customizable global hotkeys matched in BOTH Local and Remote seats.
                 if !is_repeat {
                     if let Some(vk) = mac_keycode_to_win_vk(keycode) {
-                        if let Some(action_id) =
-                            super::hotkeys::match_hotkey_lockfree(mod_bits, vk)
+                        if let Some(action_id) = super::hotkeys::match_hotkey_lockfree(mod_bits, vk)
                         {
                             if action_id == super::hotkeys::HOTKEY_ID_EMERGENCY_RECLAIM {
                                 if armed {
@@ -966,7 +965,8 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                 if let ArmedKeyDecision::Forward { vk } = armed_key_decision(keycode) {
                     if !armed
                         && (vk as usize) < SWALLOWED_LOCAL_HOTKEY_MAC_KEYS.len()
-                        && SWALLOWED_LOCAL_HOTKEY_MAC_KEYS[vk as usize].swap(false, Ordering::SeqCst)
+                        && SWALLOWED_LOCAL_HOTKEY_MAC_KEYS[vk as usize]
+                            .swap(false, Ordering::SeqCst)
                     {
                         return std::ptr::null_mut();
                     }
