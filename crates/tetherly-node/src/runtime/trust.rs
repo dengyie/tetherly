@@ -13,7 +13,7 @@ use tetherly_core::{CoreError, CursorSeat, DeviceId, PathKind};
 use tetherly_crypto::Identity;
 use tetherly_net::session::{SessionConfig, HANDSHAKE_TIMEOUT};
 use tokio::sync::broadcast;
-use tracing::warn;
+use tracing::{info, warn};
 
 #[derive(Clone)]
 pub struct LivePeer {
@@ -241,6 +241,76 @@ impl Node {
                 .send(UiEvent::PinStateChanged { active: false });
         }
         was_active
+    }
+
+    /// Consume the armed pairing PIN only if it still matches `(used_pin, used_created_ms)`
+    /// from the completed pairing handshake so a concurrently rotated PIN stays intact.
+    pub(super) fn consume_pin_matching(&self, used_pin: [u8; 8], used_created_ms: u64) -> bool {
+        let mut guard = self.shared.pin.lock().expect("pin");
+        let Some((current_pin, current_created_ms)) = *guard else {
+            return false;
+        };
+        if current_pin != used_pin || current_created_ms != used_created_ms {
+            return false;
+        }
+        let was_active = self
+            .shared
+            .clock
+            .unix_ms()
+            .saturating_sub(current_created_ms)
+            <= PIN_TTL.as_millis() as u64;
+        *guard = None;
+        drop(guard);
+        if was_active {
+            let _ = self
+                .shared
+                .events
+                .send(UiEvent::PinStateChanged { active: false });
+        }
+        was_active
+    }
+
+    /// Consume the one-time pairing PIN (if still matching) and emit `peer_paired`
+    /// log + security audit records after a fresh PIN pairing handshake commits.
+    pub(super) fn record_peer_paired(
+        &self,
+        sess: &tetherly_net::session::ActiveSession,
+        direction: super::SessionDirection,
+        addr: SocketAddr,
+        used_pin: Option<([u8; 8], u64)>,
+    ) {
+        let pin_consumed =
+            used_pin.is_some_and(|(pin, created_ms)| self.consume_pin_matching(pin, created_ms));
+        let dir_str = match direction {
+            super::SessionDirection::Inbound => "inbound",
+            super::SessionDirection::Outbound => "outbound",
+        };
+        info!(
+            peer = %sess.peer_id,
+            name = %sess.peer_hello.name,
+            platform = %sess.peer_hello.platform,
+            %addr,
+            direction = dir_str,
+            pin_consumed,
+            "peer paired successfully"
+        );
+        let suffix = if pin_consumed {
+            "; one-time PIN revoked"
+        } else {
+            ""
+        };
+        let summary = format!(
+            "{dir_str} peer '{}' ({}) paired from {addr}{suffix}",
+            sess.peer_hello.name, sess.peer_hello.platform
+        );
+        self.record_audit(
+            AuditCategory::Security,
+            AuditSeverity::Notice,
+            "peer_paired",
+            Some(sess.peer_id.to_string()),
+            summary,
+            true,
+        );
     }
 
     pub fn is_advertise_enabled(&self) -> bool {

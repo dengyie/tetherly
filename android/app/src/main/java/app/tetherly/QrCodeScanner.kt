@@ -1,5 +1,6 @@
 package app.tetherly
 
+import android.util.Log
 import android.util.Size
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -173,6 +174,8 @@ object QrPayloadDecoder {
     }
 }
 
+private const val TAG = "TetherlyQr"
+
 @Suppress("DEPRECATION")
 @Composable
 fun QrScannerOverlay(
@@ -236,12 +239,14 @@ fun QrScannerOverlay(
                             when (val action = QrPayloadDecoder.classify(decoded)) {
                                 is ScannedQrAction.PairUri -> {
                                     if (settled.compareAndSet(false, true)) {
+                                        Log.i(TAG, "QR scanner decoded tetherly pair URI (len=${action.uri.length})")
                                         mainExecutor.execute {
                                             latestOnScanned(action.uri)
                                         }
                                     }
                                 }
                                 is ScannedQrAction.Unsupported -> {
+                                    Log.d(TAG, "QR scanner ignored non-tetherly QR payload (len=${action.raw.length})")
                                     mainExecutor.execute {
                                         unsupportedHint = "识别到非 Tetherly 二维码，请扫描电脑端「配对设备」中的二维码"
                                     }
@@ -262,7 +267,9 @@ fun QrScannerOverlay(
                     boundCamera = cam
                     hasFlash = cam.cameraInfo.hasFlashUnit()
                     cameraError = null
+                    Log.i(TAG, "QR scanner camera bound (hasFlash=$hasFlash)")
                 } catch (t: Throwable) {
+                    Log.w(TAG, "QR scanner camera bind failed: ${t.message}")
                     cameraError = t.message?.takeIf { it.isNotBlank() } ?: "无法打开设备相机（可能缺少物理摄像头）"
                 }
             },

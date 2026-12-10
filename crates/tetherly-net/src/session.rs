@@ -86,6 +86,7 @@ pub struct ActiveSession {
     pub peer_id: DeviceId,
     pub peer_hello: Hello,
     pub peer_addr: SocketAddr,
+    pub freshly_paired: bool,
     reader: BufferedTcpReader,
     writer: Box<dyn AsyncWrite + Send + Unpin>,
     tagged_reader: TaggedReader,
@@ -725,7 +726,7 @@ async fn pair_then_noise(
     )
     .await;
     match session {
-        Ok(s) => {
+        Ok(mut s) => {
             {
                 let mut store = cfg.trust.lock().expect("trust");
                 commit_trust(&mut *store, &remote_hello, cfg.now_ms(), alias)?;
@@ -734,6 +735,7 @@ async fn pair_then_noise(
                 let mut table = cfg.lockout.lock().expect("lock");
                 table.success(Some(&remote_hello.device_id), Some(peer_addr.ip()));
             }
+            s.freshly_paired = true;
             debug!(peer = %remote_hello.device_id, "paired");
             Ok(s)
         }
@@ -805,6 +807,7 @@ async fn finish_noise(
         peer_id: remote_hello.device_id.clone(),
         peer_hello: remote_hello.clone(),
         peer_addr,
+        freshly_paired: false,
         reader,
         writer,
         tagged_reader: TaggedReader::new(),
