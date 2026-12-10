@@ -1770,6 +1770,21 @@ async fn install_desktop_shell_bundle(
     }
 }
 
+/// Strip Windows `\\?\` / `\\?\UNC\` extended-length path prefixes so Win32 tools such as `msiexec.exe`
+/// can open staged installers and write verbose logs when `updates_dir` was canonicalized.
+fn strip_win_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc_rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+#[cfg(windows)]
+const WINDOWS_SHELL_IMAGE_NAMES: [&str; 2] = ["tetherly-shell.exe", "TETHER~1.EXE"];
+
 #[cfg(windows)]
 async fn install_windows_shell_msi(
     msi_src: &Path,
@@ -1777,18 +1792,23 @@ async fn install_windows_shell_msi(
     updates_dir: &Path,
 ) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let was_shell_running = is_windows_process_running("tetherly-shell.exe").await;
+    let mut running_images = Vec::new();
+    for image_name in WINDOWS_SHELL_IMAGE_NAMES {
+        if is_windows_process_running(image_name).await {
+            running_images.push(image_name);
+        }
+    }
+    let was_shell_running = !running_images.is_empty();
     if was_shell_running {
-        let mut kill_cmd = Command::new(
+        let taskkill =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
                 .join("System32")
-                .join("taskkill.exe"),
-        );
-        kill_cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = kill_cmd
-            .args(["/IM", "tetherly-shell.exe", "/F"])
-            .output()
-            .await;
+                .join("taskkill.exe");
+        for image_name in running_images {
+            let mut kill_cmd = Command::new(&taskkill);
+            kill_cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = kill_cmd.args(["/IM", image_name, "/F"]).output().await;
+        }
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
@@ -1796,6 +1816,8 @@ async fn install_windows_shell_msi(
     let log_path = updates_dir.join(format!("tetherly-shell-{tag}.msi.log"));
     std::fs::copy(msi_src, &staged_msi).map_err(|e| format!("copy staged msi failed: {e}"))?;
 
+    let staged_msi_arg = strip_win_verbatim_prefix(&staged_msi.to_string_lossy());
+    let log_path_arg = strip_win_verbatim_prefix(&log_path.to_string_lossy());
     let msiexec =
         PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
             .join("System32")
@@ -1803,11 +1825,11 @@ async fn install_windows_shell_msi(
     let mut cmd = Command::new(msiexec);
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("/i")
-        .arg(&staged_msi)
+        .arg(&staged_msi_arg)
         .arg("/qn")
         .arg("/norestart")
         .arg("/l*v")
-        .arg(&log_path);
+        .arg(&log_path_arg);
 
     let res = tokio::time::timeout(Duration::from_secs(180), cmd.output()).await;
     let _ = std::fs::remove_file(&staged_msi);
@@ -2420,5 +2442,23 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ../escape.exe\
         );
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn strip_win_verbatim_prefix_normalizes_local_and_unc_paths() {
+        assert_eq!(
+            strip_win_verbatim_prefix(
+                r"\\?\C:\Users\mango\AppData\Local\tetherly\updates\tetherly-shell-v0.6.7.msi"
+            ),
+            r"C:\Users\mango\AppData\Local\tetherly\updates\tetherly-shell-v0.6.7.msi"
+        );
+        assert_eq!(
+            strip_win_verbatim_prefix(r"\\?\UNC\fileserver\share\tetherly-shell.msi"),
+            r"\\fileserver\share\tetherly-shell.msi"
+        );
+        assert_eq!(
+            strip_win_verbatim_prefix(r"C:\Program Files\Tetherly\tetherly-shell.exe"),
+            r"C:\Program Files\Tetherly\tetherly-shell.exe"
+        );
     }
 }
