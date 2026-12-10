@@ -180,6 +180,26 @@ impl Node {
                                         .as_ref()
                                         .is_some_and(|p| p != &peer_id)
                             };
+                            if !is_session_target && node.is_input_inbound_blocked() {
+                                if client.focused() {
+                                    let _ = client.apply(InputEvent::leave(ev.seq));
+                                    node.release_input_tunnel_local("inbound blocked");
+                                    node.note_controller_left();
+                                    if last_seat_synced != Some(CursorSeat::Local) {
+                                        *node.shared.input_seat.lock().expect("seat") =
+                                            Some(CursorSeat::Local);
+                                        last_seat_synced = Some(CursorSeat::Local);
+                                        node.emit(UiEvent::input_seat_changed(
+                                            "local",
+                                            true,
+                                            Some(peer_id.to_string()),
+                                        ));
+                                    }
+                                } else {
+                                    client.advance_seq_only(ev.seq);
+                                }
+                                continue;
+                            }
                             if matches!(ev.kind, InputKind::Enter) {
                                 // Guard against two physical mice fighting
                                 // simultaneously: ignore a competing Enter if

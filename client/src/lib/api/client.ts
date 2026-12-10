@@ -45,12 +45,19 @@ import type {
   HandoffSendReport,
   HandoffSendRequest,
   Health,
+  HotkeysConfigDto,
+  HotkeysConfigPatch,
+  HotkeysSuspendReport,
   Inbox,
   InboxOpenReport,
   InboxOpenRequest,
   Input,
   InputAttachRequest,
   InputControl,
+  InputJumpReport,
+  InputJumpRequest,
+  InputLockRequest,
+  InputLockStatus,
   InputPolicyDto,
   InputPolicyPatch,
   InputStartRequest,
@@ -272,6 +279,24 @@ export class Api {
   }
   patchInputPolicy(patch: InputPolicyPatch): Promise<InputPolicyDto> {
     return this.t.request("PATCH", "/api/v1/input/policy", patch);
+  }
+  inputLockStatus(): Promise<InputLockStatus> {
+    return this.t.request("GET", "/api/v1/input/lock");
+  }
+  setInputLock(req: InputLockRequest): Promise<InputLockStatus> {
+    return this.t.request("POST", "/api/v1/input/lock", req);
+  }
+  jumpInput(req: InputJumpRequest): Promise<InputJumpReport> {
+    return this.t.request("POST", "/api/v1/input/jump", req);
+  }
+  hotkeys(): Promise<HotkeysConfigDto> {
+    return this.t.request("GET", "/api/v1/input/hotkeys");
+  }
+  patchHotkeys(patch: HotkeysConfigPatch): Promise<HotkeysConfigDto> {
+    return this.t.request("PATCH", "/api/v1/input/hotkeys", patch);
+  }
+  suspendHotkeys(suspend_ms: number): Promise<HotkeysSuspendReport> {
+    return this.t.request("POST", "/api/v1/input/hotkeys/suspend", { suspend_ms });
   }
   gestureMap(): Promise<GestureMapDto> {
     return this.t.request("GET", "/api/v1/input/gesture");

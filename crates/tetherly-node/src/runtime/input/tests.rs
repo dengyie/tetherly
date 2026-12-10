@@ -5043,4 +5043,221 @@ mod multi_peer_coexistence_tests {
         let rem = rx.try_recv().expect("tail move 5 must still sit in rx");
         assert_eq!(tetherly_core::InputEvent::from_frame(&rem).unwrap().seq, 5);
     }
+
+    #[tokio::test]
+    async fn input_lock_blocks_crossing_rescues_remote_and_enforces_inbound_mode() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("lock-gate");
+        let peer = DeviceId::from_id_pk(&[91u8; 32]);
+        node.shared
+            .live
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), dummy_live_peer(&peer));
+        node.set_input_policy(crate::store::InputTunnelPolicy {
+            edge: Some("right".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        *node.shared.input_out.lock().unwrap() = Some((1, tx));
+        *node.shared.input_out_peer.lock().unwrap() = Some(peer.clone());
+        *node.shared.input_peer.lock().unwrap() = Some(peer.clone());
+        *node.shared.active_input_tunnel.lock().unwrap() = Some(ActiveInputTunnelSession {
+            session_id: "tun_lock_gate".to_string(),
+            peer_id: peer.to_string(),
+            role: InputTunnelRole::Controller,
+            requested_edge: Some(tetherly_core::DisplayEdge::Right),
+            entry_x: None,
+            entry_y: None,
+            capture_width: Some(1920),
+            capture_height: Some(1080),
+            started_at_ms: 1,
+            last_activity_ms: 1,
+            pre_arm_epoch: next_pre_arm_epoch(),
+        });
+
+        // Cross into Remote first.
+        let crossed = node
+            .drive_input_delta(1920, 540, 12, 0, 1920, 1080)
+            .unwrap();
+        assert_eq!(crossed, Some(ScreenEdge::Right));
+        assert_eq!(node.input_engine_seat(), CursorSeat::Remote);
+
+        // Lock with OutboundOnly -> rescues Remote back to Local, allows inbound.
+        let st = node
+            .set_input_lock(
+                true,
+                Some(crate::store::InputLockMode::OutboundOnly),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(st.locked);
+        assert_eq!(st.lock_reason.as_deref(), Some("manual"));
+        assert_eq!(st.lock_mode, "outbound_only");
+        assert_eq!(node.input_engine_seat(), CursorSeat::Local);
+        assert!(!node.is_input_inbound_blocked());
+        assert!(node.is_input_outbound_blocked());
+
+        // Attempting edge push while locked stays Local.
+        let while_locked = node
+            .drive_input_delta(1920, 540, 20, 0, 1920, 1080)
+            .unwrap();
+        assert_eq!(while_locked, None);
+        assert_eq!(node.input_engine_seat(), CursorSeat::Local);
+
+        // Switching to Both blocks inbound as well.
+        let st2 = node
+            .set_input_lock(true, Some(crate::store::InputLockMode::Both), None, false)
+            .unwrap();
+        assert_eq!(st2.lock_mode, "both");
+        assert!(node.is_input_inbound_blocked());
+
+        // Unlock -> instant restoration without losing channel.
+        let st3 = node.set_input_lock(false, None, None, false).unwrap();
+        assert!(!st3.locked);
+        assert!(!node.is_input_inbound_blocked());
+        assert!(!node.is_input_outbound_blocked());
+        assert!(node.input_channel_open_sync());
+        let crossed_again = node
+            .drive_input_delta(1920, 540, 20, 0, 1920, 1080)
+            .unwrap();
+        assert_eq!(crossed_again, Some(ScreenEdge::Right));
+        while rx.try_recv().is_ok() {}
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn topology_policy_disabled_blocks_crossing_and_rescues_remote() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("topo-pol-gate");
+        let peer = DeviceId::from_id_pk(&[92u8; 32]);
+        node.shared
+            .live
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), dummy_live_peer(&peer));
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        *node.shared.input_out.lock().unwrap() = Some((1, tx));
+        *node.shared.input_out_peer.lock().unwrap() = Some(peer.clone());
+        *node.shared.input_peer.lock().unwrap() = Some(peer.clone());
+        *node.shared.active_input_tunnel.lock().unwrap() = Some(ActiveInputTunnelSession {
+            session_id: "tun_topo_gate".to_string(),
+            peer_id: peer.to_string(),
+            role: InputTunnelRole::Controller,
+            requested_edge: Some(tetherly_core::DisplayEdge::Right),
+            entry_x: None,
+            entry_y: None,
+            capture_width: Some(1920),
+            capture_height: Some(1080),
+            started_at_ms: 1,
+            last_activity_ms: 1,
+            pre_arm_epoch: next_pre_arm_epoch(),
+        });
+
+        assert_eq!(
+            node.drive_input_delta(1920, 540, 12, 0, 1920, 1080)
+                .unwrap(),
+            Some(ScreenEdge::Right)
+        );
+        assert_eq!(node.input_engine_seat(), CursorSeat::Remote);
+
+        let mut topo_pol = node.topology_policy();
+        topo_pol.enabled = false;
+        node.set_topology_policy(topo_pol).unwrap();
+
+        assert_eq!(node.input_engine_seat(), CursorSeat::Local);
+        assert!(node.is_input_outbound_blocked());
+        assert_eq!(
+            node.drive_input_delta(1920, 540, 20, 0, 1920, 1080)
+                .unwrap(),
+            None
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn corner_lock_zone_blocks_corner_crossing_and_allows_mid_edge() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("corner-lock");
+        let peer = DeviceId::from_id_pk(&[93u8; 32]);
+        node.shared
+            .live
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), dummy_live_peer(&peer));
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        *node.shared.input_out.lock().unwrap() = Some((1, tx));
+        *node.shared.input_out_peer.lock().unwrap() = Some(peer.clone());
+        *node.shared.input_peer.lock().unwrap() = Some(peer.clone());
+        *node.shared.active_input_tunnel.lock().unwrap() = Some(ActiveInputTunnelSession {
+            session_id: "tun_corner_gate".to_string(),
+            peer_id: peer.to_string(),
+            role: InputTunnelRole::Controller,
+            requested_edge: Some(tetherly_core::DisplayEdge::Right),
+            entry_x: None,
+            entry_y: None,
+            capture_width: Some(1920),
+            capture_height: Some(1080),
+            started_at_ms: 1,
+            last_activity_ms: 1,
+            pre_arm_epoch: next_pre_arm_epoch(),
+        });
+        node.set_input_policy(crate::store::InputTunnelPolicy {
+            edge: Some("right".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Top-right corner (1920, 5) within default 30px corner lock -> blocked.
+        assert_eq!(
+            node.drive_input_delta(1920, 5, 10, 0, 1920, 1080).unwrap(),
+            None
+        );
+        assert_eq!(node.input_engine_seat(), CursorSeat::Local);
+
+        // Mid-right edge (1920, 540) -> crosses cleanly.
+        assert_eq!(
+            node.drive_input_delta(1920, 540, 10, 0, 1920, 1080)
+                .unwrap(),
+            Some(ScreenEdge::Right)
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn patch_hotkeys_and_suspend_report_roundtrip() {
+        let _guard = crate::platform::hotkeys::HOTKEY_TEST_LOCK.lock().unwrap();
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("hotkey-patch");
+        let dto = node
+            .patch_hotkeys_config(tetherly_api::HotkeysConfigPatch {
+                toggle_lock: Some("Ctrl+Alt+K".into()),
+                switch_next_peer: Some("Ctrl+Alt+N".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(dto.toggle_lock.as_deref(), Some("ctrl+alt+k"));
+        assert_eq!(dto.switch_next_peer.as_deref(), Some("ctrl+alt+n"));
+
+        let err = node
+            .patch_hotkeys_config(tetherly_api::HotkeysConfigPatch {
+                sync_clipboard: Some("ctrl+alt+k".into()),
+                ..Default::default()
+            })
+            .expect_err("duplicate chord must be rejected");
+        assert!(err.to_string().contains("duplicate"));
+
+        let susp = node.suspend_hotkeys(25_000);
+        assert!(susp.suspended);
+        let resumed = node.suspend_hotkeys(0);
+        assert!(!resumed.suspended);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

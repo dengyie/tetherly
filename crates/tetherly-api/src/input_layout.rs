@@ -490,6 +490,20 @@ pub struct InputPolicyDto {
     pub edge: Option<String>,
     #[cfg_attr(test, ts(type = "number"))]
     pub wheel_speed: f64,
+    #[serde(default = "default_lock_mode_str")]
+    pub lock_mode: String,
+    #[serde(default = "default_crossing_modifier_str")]
+    pub crossing_modifier: String,
+    #[serde(default)]
+    pub auto_lock_fullscreen: bool,
+}
+
+fn default_lock_mode_str() -> String {
+    "outbound_only".to_string()
+}
+
+fn default_crossing_modifier_str() -> String {
+    "none".to_string()
 }
 
 /// `PATCH /input/policy` body: sparse policy fields (absent stays; the
@@ -524,6 +538,144 @@ pub struct InputPolicyPatch {
     pub wheel_speed: Option<f64>,
     #[cfg_attr(test, ts(optional))]
     pub clear_filters: Option<bool>,
+    #[cfg_attr(test, ts(optional))]
+    pub lock_mode: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub crossing_modifier: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub auto_lock_fullscreen: Option<bool>,
+}
+
+/// `POST /input/lock` request body: lock, unlock, or toggle local input lock.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct InputLockRequest {
+    #[cfg_attr(test, ts(optional))]
+    pub locked: Option<bool>,
+    #[cfg_attr(test, ts(optional))]
+    pub toggle: Option<bool>,
+    #[cfg_attr(test, ts(optional))]
+    pub mode: Option<String>,
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub duration_secs: Option<u64>,
+}
+
+/// `GET` / `POST /input/lock` status report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct InputLockStatus {
+    pub locked: bool,
+    pub manual_locked: bool,
+    pub fullscreen_locked: bool,
+    pub lock_mode: String,
+    #[cfg_attr(test, ts(optional))]
+    pub lock_reason: Option<String>,
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub expires_at_ms: Option<u64>,
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub remaining_secs: Option<u64>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub timestamp_ms: u64,
+}
+
+/// `POST /input/jump` request body: jump directly to a peer or cycle next peer.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct InputJumpRequest {
+    #[cfg_attr(test, ts(optional))]
+    pub peer: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub next: Option<bool>,
+}
+
+/// `POST /input/jump` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct InputJumpReport {
+    pub ok: bool,
+    pub action: String,
+    pub seat: String,
+    #[cfg_attr(test, ts(optional))]
+    pub peer: Option<String>,
+    pub message: String,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub timestamp_ms: u64,
+}
+
+/// Per-device direct jump hotkey binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PeerHotkeyBindingDto {
+    pub peer_id: String,
+    pub chord: String,
+}
+
+/// OS registration conflict reported when binding a global hotkey.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HotkeyConflictDto {
+    pub action: String,
+    pub chord: String,
+    pub reason: String,
+}
+
+/// `GET` / `PATCH /input/hotkeys` global hotkeys configuration and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HotkeysConfigDto {
+    #[cfg_attr(test, ts(optional))]
+    pub toggle_lock: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub emergency_reclaim: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub switch_next_peer: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub sync_clipboard: Option<String>,
+    pub peer_jumps: Vec<PeerHotkeyBindingDto>,
+    pub conflicts: Vec<HotkeyConflictDto>,
+    #[cfg_attr(test, ts(optional))]
+    pub secure_input_holder: Option<String>,
+    pub hooks_active: bool,
+}
+
+/// `PATCH /input/hotkeys` sparse update (`""` clears a binding).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct HotkeysConfigPatch {
+    #[cfg_attr(test, ts(optional))]
+    pub toggle_lock: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub emergency_reclaim: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub switch_next_peer: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub sync_clipboard: Option<String>,
+    #[cfg_attr(test, ts(optional))]
+    pub peer_jumps: Option<Vec<PeerHotkeyBindingDto>>,
+    #[cfg_attr(test, ts(optional))]
+    pub reset_defaults: Option<bool>,
+}
+
+/// `POST /input/hotkeys/suspend` body (`0` resumes immediately).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct HotkeysSuspendRequest {
+    #[cfg_attr(test, ts(type = "number"))]
+    pub suspend_ms: u64,
+}
+
+/// `POST /input/hotkeys/suspend` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HotkeysSuspendReport {
+    pub suspended: bool,
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub until_ms: Option<u64>,
 }
 
 /// `POST /input/tunnel/attach` body.

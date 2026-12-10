@@ -316,6 +316,24 @@ pub(crate) async fn run(
     // Background watcher: hot-arms input capture and auto-reconnects input data channel
     // for seamless, zero-disruption Deskflow-style cross-screen roaming.
     let link_watcher = node.clone_handle();
+    let lock_watcher = node.clone_handle();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut stop = lock_watcher.shutdown_signal();
+        loop {
+            tokio::select! {
+                _ = stop.changed() => {
+                    if *stop.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    lock_watcher.check_lock_expiry_and_fullscreen();
+                }
+            }
+        }
+    });
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -330,7 +348,11 @@ pub(crate) async fn run(
             {
                 let status = link_watcher.input_tunnel_status();
                 let policy = link_watcher.input_policy();
-                if status.active || policy.edge.is_some() || has_topology_neighbors {
+                if status.active
+                    || policy.edge.is_some()
+                    || has_topology_neighbors
+                    || link_watcher.has_configured_hotkeys()
+                {
                     let _ = link_watcher.ensure_input_capture();
                 }
             }

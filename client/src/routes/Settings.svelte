@@ -3,9 +3,12 @@
   import type {
     AutoAcceptPolicyDto,
     ClipPolicyDto,
+    Device,
     GestureMapDto,
+    HotkeysConfigDto,
     NotifyConfigReportDto,
     NotifyDndMode,
+    PeerHotkeyBindingDto,
     Settings,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
@@ -18,9 +21,11 @@
     type ShellPrefs,
     type TrayClickAction,
   } from "../lib/transport/tauri";
-  import { validateDisplayName } from "../lib/stores/devices";
+  import { deviceDisplayName, validateDisplayName } from "../lib/stores/devices";
   import { pushToast, withToast } from "../lib/ui/toast";
+  import AlertBanner from "../lib/ui/AlertBanner.svelte";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
+  import HotkeyRecorder from "../lib/ui/HotkeyRecorder.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
   import Switch from "../lib/ui/Switch.svelte";
   import Tabs from "../lib/ui/Tabs.svelte";
@@ -30,14 +35,20 @@
     data,
     api,
     transport = null,
+    devices = [],
+    platform = null,
   }: {
     data: Settings | null;
     api: Api;
     transport?: Transport | null;
+    devices?: Device[];
+    platform?: string | null;
   } = $props();
 
   let tab = $state("general");
   let gestureMap = $state<GestureMapDto | null>(null);
+  let hotkeysCfg = $state<HotkeysConfigDto | null>(null);
+  let hotkeysBusy = $state(false);
   let clipPolicy = $state<ClipPolicyDto | null>(null);
   let autoAccept = $state<AutoAcceptPolicyDto | null>(null);
   let notifyCfg = $state<NotifyConfigReportDto | null>(null);
@@ -137,6 +148,59 @@
   $effect(() => {
     void tab;
     void loadPolicies();
+    if (tab === "hotkeys") {
+      void loadHotkeys();
+    }
+  });
+
+  async function loadHotkeys() {
+    if (tab !== "hotkeys") return;
+    const h = await api.hotkeys().catch(() => null);
+    if (h) hotkeysCfg = h;
+  }
+
+  async function updateHotkeys(
+    patchPayload: Parameters<Api["patchHotkeys"]>[0],
+    okMsg = "快捷键已更新",
+  ) {
+    hotkeysBusy = true;
+    try {
+      await withToast(
+        () => api.patchHotkeys(patchPayload).then((h) => (hotkeysCfg = h)),
+        okMsg,
+      );
+    } finally {
+      hotkeysBusy = false;
+    }
+  }
+
+  async function setPeerJumpChord(peerId: string, chord: string) {
+    const existing = hotkeysCfg?.peer_jumps ?? [];
+    const next: PeerHotkeyBindingDto[] = existing.filter((b) => b.peer_id !== peerId);
+    if (chord.trim()) {
+      next.push({ peer_id: peerId, chord: chord.trim() });
+    }
+    await updateHotkeys({ peer_jumps: next });
+  }
+
+  const jumpPeerRows = $derived.by(() => {
+    const trusted = devices.filter((d) => d.trusted && !d.blocked);
+    const byId = new Map(trusted.map((d) => [d.id, d]));
+    const jumpMap = new Map((hotkeysCfg?.peer_jumps ?? []).map((b) => [b.peer_id, b.chord]));
+    const rows: Array<{ peer_id: string; label: string; online: boolean; chord: string | null }> = trusted.map(
+      (d) => ({
+        peer_id: d.id,
+        label: deviceDisplayName(d),
+        online: d.online,
+        chord: jumpMap.get(d.id) ?? null,
+      }),
+    );
+    for (const [peer_id, chord] of jumpMap.entries()) {
+      if (!byId.has(peer_id)) {
+        rows.push({ peer_id, label: peer_id, online: false, chord });
+      }
+    }
+    return rows;
   });
 
   async function patchGestureMode(sticky: boolean) {
@@ -211,6 +275,7 @@
   bind:activeId={tab}
   tabs={[
     { id: "general", label: "常规与手势", icon: "settings" },
+    { id: "hotkeys", label: "快捷键", icon: "keyboard" },
     { id: "policies", label: "同步与通知策略", icon: "shield" },
     { id: "maintenance", label: "维护与生命周期", icon: "power" },
   ]}
@@ -333,6 +398,138 @@
           {#each GESTURE_ACTIONS as a}<option value={a.value} selected={gestureMap.swipe4_down === a.value}>{a.label}</option>{/each}
         </select>
       </div>
+    {/if}
+  </div>
+{:else if tab === "hotkeys"}
+  {#if hotkeysCfg?.secure_input_holder}
+    <AlertBanner
+      tone="warning"
+      title="检测到系统安全输入模式（Secure Input）"
+      description={`当前由「${hotkeysCfg.secure_input_holder}」启用安全输入，全局快捷键在密码框聚焦期间可能被系统接管。`}
+    />
+  {/if}
+  {#if hotkeysCfg?.conflicts.length}
+    <AlertBanner
+      tone="warning"
+      title="部分全局快捷键注册冲突"
+      description={hotkeysCfg.conflicts.map((c) => `${c.action} (${c.chord})：${c.reason}`).join("；")}
+    />
+  {/if}
+
+  <div class="list-title">全局快捷键</div>
+  <div class="list">
+    {#if !hotkeysCfg}
+      <div class="empty">加载快捷键配置…</div>
+    {:else}
+      <div class="row">
+        <div class="main">
+          <div class="name">锁定 / 解锁键鼠在本机</div>
+          <div class="sub">随时禁止或恢复边缘跨屏与快捷键直达跳转。</div>
+        </div>
+        <HotkeyRecorder
+          value={hotkeysCfg.toggle_lock ?? null}
+          {api}
+          {platform}
+          busy={hotkeysBusy}
+          ariaLabel="锁定/解锁键鼠快捷键"
+          onchange={(chord) => void updateHotkeys({ toggle_lock: chord })}
+        />
+      </div>
+      <div class="row">
+        <div class="main">
+          <div class="name">紧急收回键鼠</div>
+          <div class="sub">无论自定义与否，三连按 Esc 始终作为应急收回兜底。</div>
+        </div>
+        <HotkeyRecorder
+          value={hotkeysCfg.emergency_reclaim ?? null}
+          {api}
+          {platform}
+          busy={hotkeysBusy}
+          ariaLabel="紧急收回键鼠快捷键"
+          onchange={(chord) => void updateHotkeys({ emergency_reclaim: chord })}
+        />
+      </div>
+      <div class="row">
+        <div class="main">
+          <div class="name">轮切下一台设备</div>
+          <div class="sub">按本机 -> 在线对端 -> 下一台 -> 本机顺序直接跳转。</div>
+        </div>
+        <HotkeyRecorder
+          value={hotkeysCfg.switch_next_peer ?? null}
+          {api}
+          {platform}
+          busy={hotkeysBusy}
+          ariaLabel="轮切下一台设备快捷键"
+          onchange={(chord) => void updateHotkeys({ switch_next_peer: chord })}
+        />
+      </div>
+      <div class="row">
+        <div class="main">
+          <div class="name">立即同步剪贴板</div>
+          <div class="sub">主动将本机剪贴板推送至已连接的在线设备。</div>
+        </div>
+        <HotkeyRecorder
+          value={hotkeysCfg.sync_clipboard ?? null}
+          {api}
+          {platform}
+          busy={hotkeysBusy}
+          ariaLabel="同步剪贴板快捷键"
+          onchange={(chord) => void updateHotkeys({ sync_clipboard: chord })}
+        />
+      </div>
+      <div class="row">
+        <div class="main">
+          <div class="name">恢复默认快捷键</div>
+          <div class="sub">重置为推荐组合并清空各设备直达热键。</div>
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={hotkeysBusy}
+          aria-busy={hotkeysBusy}
+          data-testid="hotkeys-reset-btn"
+          onclick={() => void updateHotkeys({ reset_defaults: true }, "已恢复默认快捷键")}
+        >恢复默认快捷键</button>
+      </div>
+    {/if}
+  </div>
+
+  <div class="list-title">设备直达热键</div>
+  <div class="list">
+    {#if !hotkeysCfg}
+      <div class="empty">加载设备列表…</div>
+    {:else if jumpPeerRows.length === 0}
+      <div class="empty">暂无已配对可信任设备</div>
+    {:else}
+      {#each jumpPeerRows as row, idx (row.peer_id)}
+        <div class="row">
+          <div class="main">
+            <div class="name">
+              {row.label}
+              {#if !row.online}<span class="badge ml-1">离线</span>{/if}
+            </div>
+            <div class="sub mono">{row.peer_id}</div>
+          </div>
+          <div class="flex items-center gap-2">
+            {#if !row.chord && idx < 4}
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={hotkeysBusy}
+                onclick={() => void setPeerJumpChord(row.peer_id, `ctrl+alt+${idx + 1}`)}
+              >设为 Ctrl+Alt+{idx + 1}</button>
+            {/if}
+            <HotkeyRecorder
+              value={row.chord}
+              {api}
+              {platform}
+              busy={hotkeysBusy}
+              ariaLabel={`${row.label} 直达快捷键`}
+              onchange={(chord) => void setPeerJumpChord(row.peer_id, chord)}
+            />
+          </div>
+        </div>
+      {/each}
     {/if}
   </div>
 {:else if tab === "policies"}

@@ -368,12 +368,15 @@ impl InputSink for DualInputSink {
 mod capture;
 mod client_pump;
 mod crossing;
+mod lock_hotkeys;
 mod reverse;
 mod server_pump;
 mod session;
 #[cfg(test)]
 mod tests;
 mod tunnel;
+
+pub use lock_hotkeys::InputLockSnapshot;
 
 impl Node {
     pub(super) fn policy_keymap_name(&self) -> Option<String> {

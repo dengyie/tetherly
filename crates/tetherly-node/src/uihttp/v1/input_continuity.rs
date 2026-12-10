@@ -326,10 +326,87 @@ pub(super) async fn patch_input_policy(node: &Node, query: Option<&str>, body: &
         policy.allowed_tags.clear();
         policy.allowed_types.clear();
     }
+    if let Some(lm) = &patch.lock_mode {
+        policy.lock_mode = crate::store::InputLockMode::parse(lm)
+            .map_err(|e| error(ErrorCode::BadRequest, e))?;
+    }
+    if let Some(cm) = &patch.crossing_modifier {
+        policy.crossing_modifier = crate::store::CrossingModifier::parse(cm)
+            .map_err(|e| error(ErrorCode::BadRequest, e))?;
+    }
+    if let Some(fs) = patch.auto_lock_fullscreen {
+        policy.auto_lock_fullscreen = fs;
+    }
     match crate::apiv1::model::set_input_policy(node, policy) {
         Ok(rep) => Ok(json(200, &rep)),
         Err(e) => Err(core_error(e)),
     }
+}
+
+/// `GET /input/lock`: current local screen cursor/keyboard lock status.
+pub(super) async fn get_input_lock(node: &Node) -> Handled {
+    Ok(json(200, &node.input_lock_status()))
+}
+
+/// `POST /input/lock`: lock, unlock, toggle, or set timed auto-unlock.
+pub(super) async fn post_input_lock(node: &Node, body: &[u8]) -> Handled {
+    let req = parse_body::<InputLockRequest>(body)?;
+    let mode = match req.mode.as_deref() {
+        Some(m) => Some(
+            crate::store::InputLockMode::parse(m).map_err(|e| error(ErrorCode::BadRequest, e))?,
+        ),
+        None => None,
+    };
+    let cur = node.input_lock_snapshot();
+    let target_locked = if req.toggle == Some(true) {
+        !cur.locked
+    } else if let Some(v) = req.locked {
+        v
+    } else if mode.is_some() {
+        cur.locked
+    } else {
+        true
+    };
+    match node.set_input_lock(target_locked, mode, req.duration_secs, false) {
+        Ok(st) => Ok(json(200, &st)),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+/// `POST /input/jump`: teleport cursor directly to a peer or cycle next peer.
+pub(super) async fn post_input_jump(node: &Node, body: &[u8]) -> Handled {
+    let req = parse_body_strict::<InputJumpRequest>(body)?;
+    let res = if req.next == Some(true) && req.peer.as_deref().is_none_or(|p| p.trim().is_empty()) {
+        node.cycle_next_peer().await
+    } else if let Some(peer) = req.peer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        node.jump_to_peer(peer).await
+    } else {
+        node.cycle_next_peer().await
+    };
+    match res {
+        Ok(rep) => Ok(json(200, &rep)),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+/// `GET /input/hotkeys`: current global hotkey bindings & registration diagnostics.
+pub(super) async fn get_input_hotkeys(node: &Node) -> Handled {
+    Ok(json(200, &node.hotkeys_config_dto()))
+}
+
+/// `PATCH /input/hotkeys`: update global hotkey bindings (`""` clears a binding).
+pub(super) async fn patch_input_hotkeys(node: &Node, body: &[u8]) -> Handled {
+    let patch = parse_body_strict::<HotkeysConfigPatch>(body)?;
+    match node.patch_hotkeys_config(patch) {
+        Ok(dto) => Ok(json(200, &dto)),
+        Err(e) => Err(core_error(e)),
+    }
+}
+
+/// `POST /input/hotkeys/suspend`: temporarily pause global hotkey firing while recording.
+pub(super) async fn post_input_hotkeys_suspend(node: &Node, body: &[u8]) -> Handled {
+    let req = parse_body::<HotkeysSuspendRequest>(body)?;
+    Ok(json(200, &node.suspend_hotkeys(req.suspend_ms)))
 }
 
 /// `PATCH /input/gesture`: sparse update of the four-finger gesture map

@@ -227,6 +227,9 @@ impl Node {
         if self.active_tunnel_role() != Some(tetherly_core::InputTunnelRole::Target) {
             return;
         }
+        if self.is_input_outbound_blocked() {
+            return;
+        }
         // Distance gate input: the accumulator was just updated by the caller
         // (idle-reset + coordinate deltas; see drive_input_delta).
         let distance_armed =

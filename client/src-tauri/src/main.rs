@@ -1147,6 +1147,35 @@ fn run() {
                     }
                 });
             });
+            let lock_act = handle.clone();
+            handle.listen(trayui::LOCK_INPUT_REQUEST, move |_| {
+                let app = lock_act.clone();
+                tauri::async_runtime::spawn(async move {
+                    let d = app.state::<Daemon>();
+                    match d
+                        .request(
+                            "POST",
+                            "/api/v1/input/lock",
+                            Some(&serde_json::json!({ "toggle": true })),
+                        )
+                        .await
+                    {
+                        Ok(r) if r.status < 300 => tracing::info!("tray lock-input toggled"),
+                        Ok(r) => trayui::report_tray_action_failure(
+                            &app,
+                            "切换键鼠锁定",
+                            &format!("HTTP {}", r.status),
+                        ),
+                        Err(e) => {
+                            trayui::report_tray_action_failure(
+                                &app,
+                                "切换键鼠锁定",
+                                &e.to_string(),
+                            );
+                        }
+                    }
+                });
+            });
             let reclaim_act = handle.clone();
             handle.listen(trayui::RECLAIM_REQUEST, move |_| {
                 let app = reclaim_act.clone();

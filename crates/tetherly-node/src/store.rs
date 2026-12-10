@@ -42,6 +42,7 @@ pub const FOCUS_POLICY_FILE: &str = "focus_policy.json";
 pub const TOPOLOGY_LAYOUT_FILE: &str = "topology_layout.json";
 pub const TOPOLOGY_POLICY_FILE: &str = "topology_policy.json";
 pub const INPUT_POLICY_FILE: &str = "input_policy.json";
+pub const HOTKEYS_FILE: &str = "hotkeys.json";
 pub const VIRTUAL_DISPLAY_POLICY_FILE: &str = "virtual_display_policy.json";
 pub const AUDIO_ROUTING_POLICY_FILE: &str = "audio_routing_policy.json";
 pub const CAMERA_POLICY_FILE: &str = "camera_policy.json";
@@ -2067,6 +2068,88 @@ pub fn save_topology_policy(dir: &Path, policy: &TopologyPolicy) -> Result<(), N
     Ok(())
 }
 
+/// How locking input to the local screen treats incoming remote peers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InputLockMode {
+    /// Block outgoing roaming to remote peers while still allowing incoming peers.
+    #[default]
+    OutboundOnly,
+    /// Block both outgoing roaming and incoming remote control.
+    Both,
+}
+
+impl InputLockMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InputLockMode::OutboundOnly => "outbound_only",
+            InputLockMode::Both => "both",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "outbound_only" | "outbound" => Ok(InputLockMode::OutboundOnly),
+            "both" | "bidirectional" => Ok(InputLockMode::Both),
+            other => Err(format!(
+                "invalid lock_mode '{other}': expected outbound_only or both"
+            )),
+        }
+    }
+}
+
+/// Optional modifier key that must be held while pushing a screen edge to cross.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossingModifier {
+    #[default]
+    None,
+    Ctrl,
+    Alt,
+    Shift,
+}
+
+impl CrossingModifier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CrossingModifier::None => "none",
+            CrossingModifier::Ctrl => "ctrl",
+            CrossingModifier::Alt => "alt",
+            CrossingModifier::Shift => "shift",
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            CrossingModifier::None => 0,
+            CrossingModifier::Ctrl => 1,
+            CrossingModifier::Alt => 2,
+            CrossingModifier::Shift => 3,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => CrossingModifier::Ctrl,
+            2 => CrossingModifier::Alt,
+            3 => CrossingModifier::Shift,
+            _ => CrossingModifier::None,
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "off" => Ok(CrossingModifier::None),
+            "ctrl" | "control" => Ok(CrossingModifier::Ctrl),
+            "alt" | "option" | "opt" => Ok(CrossingModifier::Alt),
+            "shift" => Ok(CrossingModifier::Shift),
+            other => Err(format!(
+                "invalid crossing_modifier '{other}': expected none, ctrl, alt, or shift"
+            )),
+        }
+    }
+}
+
 /// Security and admission governance policy for cross-device virtual peripheral / input tunneling.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InputTunnelPolicy {
@@ -2094,6 +2177,12 @@ pub struct InputTunnelPolicy {
     pub edge: Option<String>,
     #[serde(default = "default_wheel_speed")]
     pub wheel_speed: f64,
+    #[serde(default)]
+    pub lock_mode: InputLockMode,
+    #[serde(default)]
+    pub crossing_modifier: CrossingModifier,
+    #[serde(default)]
+    pub auto_lock_fullscreen: bool,
 }
 
 pub fn default_wheel_speed() -> f64 {
@@ -2119,16 +2208,15 @@ impl Default for InputTunnelPolicy {
             keymap: None,
             edge: None,
             wheel_speed: default_wheel_speed(),
+            lock_mode: InputLockMode::OutboundOnly,
+            crossing_modifier: CrossingModifier::None,
+            auto_lock_fullscreen: false,
         }
     }
 }
 
 impl InputTunnelPolicy {
-    pub fn is_peer_eligible(&self, profile: &PeerProfile) -> bool {
-        if !self.enabled || !self.allow_inbound_control {
-            return false;
-        }
-
+    fn is_peer_in_allowlist(&self, profile: &PeerProfile) -> bool {
         if self.allowed_groups.is_empty()
             && self.allowed_tags.is_empty()
             && self.allowed_types.is_empty()
@@ -2151,6 +2239,20 @@ impl InputTunnelPolicy {
         }
 
         false
+    }
+
+    pub fn is_peer_eligible(&self, profile: &PeerProfile) -> bool {
+        if !self.enabled || !self.allow_inbound_control {
+            return false;
+        }
+        self.is_peer_in_allowlist(profile)
+    }
+
+    pub fn is_outbound_peer_eligible(&self, profile: &PeerProfile) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.is_peer_in_allowlist(profile)
     }
 
     pub fn sanitize(&mut self) {
@@ -2275,6 +2377,130 @@ pub fn save_input_policy(dir: &Path, policy: &InputTunnelPolicy) -> Result<(), N
         &dir.join(INPUT_POLICY_FILE),
         &serde_json::to_vec_pretty(policy)?,
     )?;
+    Ok(())
+}
+
+/// Direct hotkey binding jumping the local cursor directly to a paired peer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerHotkeyBinding {
+    pub peer_id: String,
+    pub chord: String,
+}
+
+fn default_hotkey_toggle_lock() -> Option<String> {
+    Some("ctrl+alt+l".to_string())
+}
+
+fn default_hotkey_emergency_reclaim() -> Option<String> {
+    Some("ctrl+alt+escape".to_string())
+}
+
+/// Persisted global hotkey bindings (`hotkeys.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HotkeysConfig {
+    #[serde(default = "default_hotkey_toggle_lock")]
+    pub toggle_lock: Option<String>,
+    #[serde(default = "default_hotkey_emergency_reclaim")]
+    pub emergency_reclaim: Option<String>,
+    #[serde(default)]
+    pub switch_next_peer: Option<String>,
+    #[serde(default)]
+    pub sync_clipboard: Option<String>,
+    #[serde(default)]
+    pub peer_jumps: Vec<PeerHotkeyBinding>,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            toggle_lock: default_hotkey_toggle_lock(),
+            emergency_reclaim: default_hotkey_emergency_reclaim(),
+            switch_next_peer: None,
+            sync_clipboard: None,
+            peer_jumps: Vec::new(),
+        }
+    }
+}
+
+impl HotkeysConfig {
+    /// Normalize all non-empty chords using the canonical hotkey parser and
+    /// reject invalid or duplicate bindings.
+    pub fn sanitize_and_validate(&mut self) -> Result<(), String> {
+        use std::collections::HashSet;
+
+        let mut seen: HashSet<(u8, u16)> = HashSet::new();
+        let mut normalize_opt = |field: &mut Option<String>, name: &str| -> Result<(), String> {
+            let Some(raw) = field.take() else {
+                return Ok(());
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            let parsed = crate::platform::hotkeys::parse_hotkey_chord(trimmed)
+                .map_err(|e| format!("{name}: {e}"))?;
+            if !seen.insert((parsed.mods, parsed.vk)) {
+                let canonical = crate::platform::hotkeys::format_hotkey_chord(parsed);
+                return Err(format!(
+                    "duplicate hotkey '{canonical}' assigned to {name}"
+                ));
+            }
+            *field = Some(crate::platform::hotkeys::format_hotkey_chord(parsed));
+            Ok(())
+        };
+
+        normalize_opt(&mut self.toggle_lock, "toggle_lock")?;
+        normalize_opt(&mut self.emergency_reclaim, "emergency_reclaim")?;
+        normalize_opt(&mut self.switch_next_peer, "switch_next_peer")?;
+        normalize_opt(&mut self.sync_clipboard, "sync_clipboard")?;
+
+        let mut cleaned_jumps: Vec<PeerHotkeyBinding> = Vec::new();
+        let mut seen_peers: HashSet<String> = HashSet::new();
+        for binding in self.peer_jumps.drain(..) {
+            let peer_id = binding.peer_id.trim().to_string();
+            let chord_raw = binding.chord.trim();
+            if peer_id.is_empty() || chord_raw.is_empty() {
+                continue;
+            }
+            if !seen_peers.insert(peer_id.clone()) {
+                return Err(format!("duplicate peer jump entry for '{peer_id}'"));
+            }
+            let parsed = crate::platform::hotkeys::parse_hotkey_chord(chord_raw)
+                .map_err(|e| format!("peer_jump({peer_id}): {e}"))?;
+            if !seen.insert((parsed.mods, parsed.vk)) {
+                let canonical = crate::platform::hotkeys::format_hotkey_chord(parsed);
+                return Err(format!(
+                    "duplicate hotkey '{canonical}' assigned to peer '{peer_id}'"
+                ));
+            }
+            cleaned_jumps.push(PeerHotkeyBinding {
+                peer_id,
+                chord: crate::platform::hotkeys::format_hotkey_chord(parsed),
+            });
+            if cleaned_jumps.len() >= 24 {
+                break;
+            }
+        }
+        self.peer_jumps = cleaned_jumps;
+        Ok(())
+    }
+}
+
+pub fn load_hotkeys_config(dir: &Path) -> HotkeysConfig {
+    let path = dir.join(HOTKEYS_FILE);
+    let mut cfg: HotkeysConfig = fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if cfg.sanitize_and_validate().is_err() {
+        cfg = HotkeysConfig::default();
+    }
+    cfg
+}
+
+pub fn save_hotkeys_config(dir: &Path, cfg: &HotkeysConfig) -> Result<(), NodeStoreError> {
+    ensure_dir(dir)?;
+    atomic_write(&dir.join(HOTKEYS_FILE), &serde_json::to_vec_pretty(cfg)?)?;
     Ok(())
 }
 
@@ -4115,6 +4341,9 @@ mod tests {
             keymap: Some("mac_to_windows".into()),
             edge: Some("top".into()),
             wheel_speed: 1.0,
+            lock_mode: InputLockMode::Both,
+            crossing_modifier: CrossingModifier::Ctrl,
+            auto_lock_fullscreen: true,
         };
         custom.sanitize();
         save_input_policy(&dir, &custom).unwrap();
@@ -4198,12 +4427,51 @@ mod tests {
         };
         assert!(!loaded.is_peer_eligible(&prof_unmatched));
 
-        // 4. Inbound disabled blocks all
+        // 4. Inbound disabled blocks inbound peer, but outbound stays allowed
         let disabled_inbound = InputTunnelPolicy {
             allow_inbound_control: false,
             ..Default::default()
         };
         assert!(!disabled_inbound.is_peer_eligible(&prof_ok));
+        assert!(disabled_inbound.is_outbound_peer_eligible(&prof_ok));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkeys_config_roundtrip_and_duplicate_validation() {
+        let dir = std::env::temp_dir().join(format!("tetherly-hk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_dir(&dir).unwrap();
+
+        let def = load_hotkeys_config(&dir);
+        assert_eq!(def.toggle_lock.as_deref(), Some("ctrl+alt+l"));
+        assert_eq!(def.emergency_reclaim.as_deref(), Some("ctrl+alt+escape"));
+
+        let mut custom = HotkeysConfig {
+            toggle_lock: Some("Ctrl+Option+K".into()),
+            emergency_reclaim: Some("ctrl+alt+esc".into()),
+            switch_next_peer: Some("ctrl+alt+n".into()),
+            sync_clipboard: Some("ctrl+shift+v".into()),
+            peer_jumps: vec![PeerHotkeyBinding {
+                peer_id: "tdev_peer1".into(),
+                chord: "Ctrl+Alt+1".into(),
+            }],
+        };
+        custom.sanitize_and_validate().unwrap();
+        assert_eq!(custom.toggle_lock.as_deref(), Some("ctrl+alt+k"));
+        assert_eq!(custom.emergency_reclaim.as_deref(), Some("ctrl+alt+escape"));
+        assert_eq!(custom.peer_jumps[0].chord, "ctrl+alt+1");
+
+        save_hotkeys_config(&dir, &custom).unwrap();
+        assert_eq!(load_hotkeys_config(&dir), custom);
+
+        let mut dup = HotkeysConfig {
+            toggle_lock: Some("ctrl+alt+l".into()),
+            switch_next_peer: Some("Ctrl+Option+L".into()),
+            ..Default::default()
+        };
+        assert!(dup.sanitize_and_validate().is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

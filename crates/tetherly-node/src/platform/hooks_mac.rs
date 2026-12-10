@@ -539,6 +539,26 @@ pub fn start_dock_swipe_tap(
 }
 
 #[cfg(target_os = "macos")]
+static MAC_MOD_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_os = "macos")]
+static SWALLOWED_LOCAL_HOTKEY_MAC_KEYS: [std::sync::atomic::AtomicBool; 256] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 256];
+
+#[cfg(target_os = "macos")]
+pub fn is_crossing_modifier_held(modifier: crate::store::CrossingModifier) -> bool {
+    use crate::store::CrossingModifier;
+    use std::sync::atomic::Ordering;
+    let bits = MAC_MOD_BITS.load(Ordering::Acquire);
+    match modifier {
+        CrossingModifier::None => true,
+        CrossingModifier::Ctrl => (bits & super::hotkeys::MOD_BIT_CTRL) != 0,
+        CrossingModifier::Alt => (bits & super::hotkeys::MOD_BIT_ALT) != 0,
+        CrossingModifier::Shift => (bits & super::hotkeys::MOD_BIT_SHIFT) != 0,
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> {
     use objc2_core_foundation::{kCFRunLoopCommonModes, CFMachPort, CFRunLoop};
     use objc2_core_graphics::{
@@ -812,26 +832,85 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                     Some(cg_event),
                     CGEventField::KeyboardEventKeycode,
                 ) as u16;
+                let flags = CGEvent::flags(Some(cg_event));
+                let is_repeat = CGEvent::integer_value_field(
+                    Some(cg_event),
+                    CGEventField::KeyboardEventAutorepeat,
+                ) != 0;
 
-                // Emergency disarm valve:
-                // 1) Escape keycode on macOS is 0x35. If triple-tapped within 400ms per interval,
-                //    immediately force-disarm the event tap and return control locally.
-                //    (Vim double-tap Esc will NOT falsely trigger disarm).
-                // 2) Any Ctrl+Alt+Esc or Ctrl+Cmd+Esc combo triggers immediate disarm.
-                //    (Single-modifier Ctrl+Esc / Alt+Esc are preserved for Windows Start Menu / Task Switch).
-                if keycode == 0x35 {
+                let mut mod_bits = 0u8;
+                if flags.contains(CGEventFlags::MaskControl) {
+                    mod_bits |= super::hotkeys::MOD_BIT_CTRL;
+                }
+                if flags.contains(CGEventFlags::MaskAlternate) {
+                    mod_bits |= super::hotkeys::MOD_BIT_ALT;
+                }
+                if flags.contains(CGEventFlags::MaskShift) {
+                    mod_bits |= super::hotkeys::MOD_BIT_SHIFT;
+                }
+                if flags.contains(CGEventFlags::MaskCommand) {
+                    mod_bits |= super::hotkeys::MOD_BIT_META;
+                }
+                MAC_MOD_BITS.store(mod_bits, Ordering::Release);
+
+                // 1) Customizable global hotkeys matched in BOTH Local and Remote seats.
+                if !is_repeat {
+                    if let Some(vk) = mac_keycode_to_win_vk(keycode) {
+                        if let Some(action_id) =
+                            super::hotkeys::match_hotkey_lockfree(mod_bits, vk)
+                        {
+                            if action_id == super::hotkeys::HOTKEY_ID_EMERGENCY_RECLAIM {
+                                if armed {
+                                    if (vk as usize) < SWALLOWED_MAC_KEYS.len() {
+                                        SWALLOWED_MAC_KEYS[vk as usize]
+                                            .store(true, Ordering::SeqCst);
+                                    }
+                                    ctx.keyboard_armed.store(false, Ordering::SeqCst);
+                                    if let Ok(mut pressed) = ctx.pressed_modifiers.lock() {
+                                        for mac_key in pressed.drain() {
+                                            if let Some(m_vk) = mac_keycode_to_win_vk(mac_key) {
+                                                let _ = ctx.tx.send(RawInput::Key {
+                                                    code: m_vk,
+                                                    down: false,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    drain_swallowed_mac_keys(&ctx.tx);
+                                    set_mouse_cursor_associated(true);
+                                    let _ = ctx.tx.send(RawInput::EmergencyEscape);
+                                    return std::ptr::null_mut();
+                                }
+                            } else {
+                                if armed {
+                                    if (vk as usize) < SWALLOWED_MAC_KEYS.len() {
+                                        SWALLOWED_MAC_KEYS[vk as usize]
+                                            .store(true, Ordering::SeqCst);
+                                    }
+                                } else if (vk as usize) < SWALLOWED_LOCAL_HOTKEY_MAC_KEYS.len() {
+                                    SWALLOWED_LOCAL_HOTKEY_MAC_KEYS[vk as usize]
+                                        .store(true, Ordering::SeqCst);
+                                }
+                                let _ = ctx.tx.send(RawInput::Hotkey { action_id });
+                                return std::ptr::null_mut();
+                            }
+                        }
+                    }
+                }
+
+                // 2) Unconditional failsafe when armed: triple-tap Esc (<400ms) or Ctrl+Cmd+Esc.
+                if armed && keycode == 0x35 && !is_repeat {
                     static LAST_ESC_MS: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(0);
                     static ESC_TAP_COUNT: std::sync::atomic::AtomicU32 =
                         std::sync::atomic::AtomicU32::new(0);
                     let now_ms = now_mono_ms();
                     let prev_esc = LAST_ESC_MS.swap(now_ms, Ordering::SeqCst);
-                    let flags = CGEvent::flags(Some(cg_event));
                     let has_ctrl = flags.contains(CGEventFlags::MaskControl);
                     let has_alt = flags.contains(CGEventFlags::MaskAlternate);
                     let has_cmd = flags.contains(CGEventFlags::MaskCommand);
 
-                    let is_combo = (has_ctrl && has_alt) || (has_ctrl && has_cmd);
+                    let is_cmd_esc = has_ctrl && has_cmd && !has_alt;
                     let tap_interval = now_ms.saturating_sub(prev_esc);
                     let is_triple_tap = if tap_interval < 400 {
                         ESC_TAP_COUNT.fetch_add(1, Ordering::SeqCst) + 1 >= 3
@@ -840,7 +919,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                         false
                     };
 
-                    if armed && (is_combo || is_triple_tap) {
+                    if is_cmd_esc || is_triple_tap {
                         ESC_TAP_COUNT.store(0, Ordering::SeqCst);
                         ctx.keyboard_armed.store(false, Ordering::SeqCst);
                         if let Ok(mut pressed) = ctx.pressed_modifiers.lock() {
@@ -885,6 +964,12 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                     CGEventField::KeyboardEventKeycode,
                 ) as u16;
                 if let ArmedKeyDecision::Forward { vk } = armed_key_decision(keycode) {
+                    if !armed
+                        && (vk as usize) < SWALLOWED_LOCAL_HOTKEY_MAC_KEYS.len()
+                        && SWALLOWED_LOCAL_HOTKEY_MAC_KEYS[vk as usize].swap(false, Ordering::SeqCst)
+                    {
+                        return std::ptr::null_mut();
+                    }
                     let was_swallowed = (vk as usize) < SWALLOWED_MAC_KEYS.len()
                         && SWALLOWED_MAC_KEYS[vk as usize].swap(false, Ordering::SeqCst);
                     if armed || was_swallowed {
@@ -925,6 +1010,20 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                 }
 
                 let flags = CGEvent::flags(Some(cg_event));
+                let mut mod_bits = 0u8;
+                if flags.contains(CGEventFlags::MaskControl) {
+                    mod_bits |= super::hotkeys::MOD_BIT_CTRL;
+                }
+                if flags.contains(CGEventFlags::MaskAlternate) {
+                    mod_bits |= super::hotkeys::MOD_BIT_ALT;
+                }
+                if flags.contains(CGEventFlags::MaskShift) {
+                    mod_bits |= super::hotkeys::MOD_BIT_SHIFT;
+                }
+                if flags.contains(CGEventFlags::MaskCommand) {
+                    mod_bits |= super::hotkeys::MOD_BIT_META;
+                }
+                MAC_MOD_BITS.store(mod_bits, Ordering::Release);
 
                 let mask = match keycode {
                     0x37 | 0x36 => CGEventFlags::MaskCommand,

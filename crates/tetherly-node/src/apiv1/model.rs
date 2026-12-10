@@ -358,12 +358,17 @@ pub fn pairing(node: &Node) -> Pairing {
 pub async fn input(node: &Node) -> Input {
     let r = node.input_status_report().await;
     let role = node.active_tunnel_role();
+    let lock = node.input_lock_snapshot();
     Input {
         cursor_here: input_cursor_here(role, &r.seat),
         role: role.map(|x| x.as_str().to_string()),
         seat: r.seat,
         channel_open: r.channel_open,
         peer: r.active_peer,
+        locked: lock.locked,
+        lock_mode: Some(lock.lock_mode.as_str().to_string()),
+        lock_reason: lock.lock_reason.map(str::to_string),
+        lock_expires_at_ms: lock.expires_at_ms,
     }
 }
 
@@ -2477,6 +2482,9 @@ fn input_policy_dto(p: crate::store::InputTunnelPolicy) -> InputPolicyDto {
         keymap: p.keymap,
         edge: p.edge,
         wheel_speed: p.wheel_speed,
+        lock_mode: p.lock_mode.as_str().to_string(),
+        crossing_modifier: p.crossing_modifier.as_str().to_string(),
+        auto_lock_fullscreen: p.auto_lock_fullscreen,
     }
 }
 

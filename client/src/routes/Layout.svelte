@@ -599,6 +599,11 @@
   }
   const sync = () => run(() => api.syncTopology(), "已向对端同步布局");
   const release = () => run(() => api.releaseInput(), "已收回键鼠");
+  const toggleLocalLock = () =>
+    run(
+      () => api.setInputLock({ toggle: true }),
+      input?.input?.locked ? "已解除键鼠锁定" : "已锁定键鼠在本机",
+    );
 
   function saveSelectedEdgeTuning() {
     const meta = neighborMeta.get(selectedEdge);
@@ -1054,6 +1059,62 @@
       {#if inputPol}
         <div class="list-title">键鼠通道控制策略</div>
         <div class="list">
+          <div class="row">
+            <div class="main">
+              <div class="name">锁定键鼠在本机</div>
+              <div class="sub">
+                {#if input?.input?.locked}
+                  {input.input.lock_reason === "fullscreen"
+                    ? "当前因前景全屏应用自动锁定中"
+                    : "已手动锁定，按键或切换跨屏暂不离屏"}
+                {:else}
+                  游戏、全屏演示或专注输入时一键防误触跨屏
+                {/if}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm {input?.input?.locked ? 'btn-primary' : ''}"
+              aria-busy={busy}
+              onclick={() => void toggleLocalLock()}
+              data-testid="layout-lock-toggle"
+            >
+              <Icon name={input?.input?.locked ? "unlock" : "lock"} size={12} />
+              <span>{input?.input?.locked ? "解锁跨屏" : "锁定在本机"}</span>
+            </button>
+          </div>
+          <div class="row flex-wrap gap-2">
+            <div class="main"><div class="name">锁定范围</div><div class="sub">选择仅阻止本机跨出，或同时拒绝对端跨入控制。</div></div>
+            <SegmentedControl
+              ariaLabel="锁定范围"
+              size="sm"
+              value={inputPol.lock_mode || "outbound_only"}
+              options={[
+                { value: "outbound_only", label: "仅锁本机不跨出" },
+                { value: "both", label: "双向全锁" },
+              ]}
+              onchange={(v) => void ipol({ lock_mode: v })}
+            />
+          </div>
+          <div class="row flex-wrap gap-2">
+            <div class="main"><div class="name">跨屏修饰键门控</div><div class="sub">非“无”时，只有按住对应修饰键推到边缘才允许跨屏。</div></div>
+            <SegmentedControl
+              ariaLabel="跨屏修饰键门控"
+              size="sm"
+              value={inputPol.crossing_modifier || "none"}
+              options={[
+                { value: "none", label: "无" },
+                { value: "ctrl", label: "Ctrl" },
+                { value: "alt", label: "Alt" },
+                { value: "shift", label: "Shift" },
+              ]}
+              onchange={(v) => void ipol({ crossing_modifier: v })}
+            />
+          </div>
+          <div class="row">
+            <div class="main"><div class="name">全屏应用自动锁定</div><div class="sub">前台处于全屏视频或游戏窗口时，自动锁定在本机防误触。</div></div>
+            <Switch checked={Boolean(inputPol.auto_lock_fullscreen)} aria-busy={busy} label="全屏应用自动锁定" onchange={(v) => ipol({ auto_lock_fullscreen: v })} />
+          </div>
           <div class="row">
             <div class="main"><div class="name">允许键盘事件穿透</div><div class="sub">关闭后仅传输鼠标，丢弃远程键盘输入。</div></div>
             <Switch checked={inputPol.allow_keyboard} aria-busy={busy} label="允许键盘事件穿透" onchange={(v) => ipol({ allow_keyboard: v })} />

@@ -68,6 +68,14 @@ impl HookControl {
         MOUSE_RELAY.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub fn reload_hotkeys(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+        const WM_HOOK_HOTKEYS_RELOAD: u32 = 0x8000 + 3; // WM_APP + 3
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_HOOK_HOTKEYS_RELOAD, 0, 0);
+        }
+    }
+
     /// v0.2.33: hide the system cursors ahead of the center park warp so
     /// the arrow never paints at screen center (production 13:05:10.998
     /// warp vs 13:05:11.004 hidden — a visible flash on every entry). The
@@ -126,6 +134,8 @@ impl HookControl {
     /// macOS hides through `set_keyboard` (dissociate + CGDisplayHideCursor
     /// path); the pre-warp hide step is Windows-only.
     pub fn hide_cursor(&self) {}
+
+    pub fn reload_hotkeys(&self) {}
 
     pub fn set_keyboard(&self, on: bool) -> Result<(), CoreError> {
         let prev = self
@@ -189,9 +199,29 @@ impl HookControl {
 
     pub fn hide_cursor(&self) {}
 
+    pub fn reload_hotkeys(&self) {}
+
     pub fn set_keyboard(&self, _on: bool) -> Result<(), CoreError> {
         Ok(())
     }
+}
+
+#[cfg(windows)]
+pub fn is_crossing_modifier_held(modifier: crate::store::CrossingModifier) -> bool {
+    use crate::store::CrossingModifier;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    let vk = match modifier {
+        CrossingModifier::None => return true,
+        CrossingModifier::Ctrl => 0x11,  // VK_CONTROL
+        CrossingModifier::Alt => 0x12,   // VK_MENU
+        CrossingModifier::Shift => 0x10, // VK_SHIFT
+    };
+    unsafe { GetAsyncKeyState(vk) < 0 }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn is_crossing_modifier_held(modifier: crate::store::CrossingModifier) -> bool {
+    matches!(modifier, crate::store::CrossingModifier::None)
 }
 
 /// Install the low-level mouse hook (always) on a dedicated pumped thread and
@@ -202,20 +232,24 @@ impl HookControl {
 /// remote.
 #[cfg(windows)]
 pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> {
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+        MOD_SHIFT, MOD_WIN,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, SetWindowsHookExW,
         TranslateMessage, UnhookWindowsHookEx, HHOOK, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
         LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
-        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     const WM_HOOK_KB_ON: u32 = 0x8000 + 1; // WM_APP + 1
     const WM_HOOK_KB_OFF: u32 = 0x8000 + 2; // WM_APP + 2
+    const WM_HOOK_HOTKEYS_RELOAD: u32 = 0x8000 + 3; // WM_APP + 3
 
     use std::sync::atomic::Ordering;
 
@@ -475,9 +509,58 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                     if matches!(ev, WM_KEYDOWN | WM_SYSKEYDOWN) {
                         let already_down = (vk as usize) < 256
                             && SWALLOWED_KEYS[vk as usize].load(Ordering::SeqCst);
-                        // Emergency disarm valve (parity with macOS tap_callback):
+                        if armed && !already_down {
+                            let has_ctrl = SWALLOWED_KEYS[0x11].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA2].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA3].load(Ordering::SeqCst)
+                                || GetAsyncKeyState(0x11) < 0;
+                            let has_alt = SWALLOWED_KEYS[0x12].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA4].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA5].load(Ordering::SeqCst)
+                                || (ki.flags & LLKHF_ALTDOWN != 0);
+                            let has_shift = SWALLOWED_KEYS[0x10].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA0].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0xA1].load(Ordering::SeqCst)
+                                || GetAsyncKeyState(0x10) < 0;
+                            let has_win = SWALLOWED_KEYS[0x5B].load(Ordering::SeqCst)
+                                || SWALLOWED_KEYS[0x5C].load(Ordering::SeqCst)
+                                || GetAsyncKeyState(0x5B) < 0
+                                || GetAsyncKeyState(0x5C) < 0;
+
+                            let mut mod_bits = 0u8;
+                            if has_ctrl {
+                                mod_bits |= super::hotkeys::MOD_BIT_CTRL;
+                            }
+                            if has_alt {
+                                mod_bits |= super::hotkeys::MOD_BIT_ALT;
+                            }
+                            if has_shift {
+                                mod_bits |= super::hotkeys::MOD_BIT_SHIFT;
+                            }
+                            if has_win {
+                                mod_bits |= super::hotkeys::MOD_BIT_META;
+                            }
+                            if let Some(action_id) =
+                                super::hotkeys::match_hotkey_lockfree(mod_bits, vk)
+                            {
+                                if (vk as usize) < 256 {
+                                    SWALLOWED_KEYS[vk as usize].store(true, Ordering::SeqCst);
+                                }
+                                if action_id == super::hotkeys::HOTKEY_ID_EMERGENCY_RECLAIM {
+                                    MOUSE_RELAY.store(false, Ordering::SeqCst);
+                                    hook_move_state::clear_baseline();
+                                    system_cursor::restore_async();
+                                    flush_swallowed_keys();
+                                    push(RawInput::EmergencyEscape);
+                                } else {
+                                    push(RawInput::Hotkey { action_id });
+                                }
+                                return 1;
+                            }
+                        }
+                        // Emergency disarm failsafe:
                         // 1) Triple-tap Esc (<400ms interval, non-autorepeat)
-                        // 2) Ctrl+Alt+Esc or Ctrl+Win+Esc immediate disarm
+                        // 2) Ctrl+Win+Esc immediate disarm
                         if armed && vk == 0x1B && !already_down {
                             static LAST_ESC_MS: std::sync::atomic::AtomicU64 =
                                 std::sync::atomic::AtomicU64::new(0);
@@ -497,7 +580,7 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                                 || SWALLOWED_KEYS[0x5C].load(Ordering::SeqCst)
                                 || GetAsyncKeyState(0x5B) < 0
                                 || GetAsyncKeyState(0x5C) < 0;
-                            let is_combo = (has_ctrl && has_alt) || (has_ctrl && has_win);
+                            let is_combo = has_ctrl && has_win && !has_alt;
                             let is_triple_tap = if now.saturating_sub(prev) < 400 {
                                 ESC_TAP_COUNT.fetch_add(1, Ordering::SeqCst) + 1 >= 3
                             } else {
@@ -568,6 +651,59 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                 return;
             }
             let _ = system_cursor::create_shield_window();
+            let mut registered_hotkey_ids: Vec<i32> = Vec::new();
+            let reload_win32_hotkeys = |registered_ids: &mut Vec<i32>| {
+                for id in registered_ids.drain(..) {
+                    UnregisterHotKey(std::ptr::null_mut(), id);
+                }
+                if super::hotkeys::is_hotkeys_suspended() {
+                    super::hotkeys::set_hotkey_registration_conflicts(Vec::new());
+                    return;
+                }
+                let mut conflicts = Vec::new();
+                for entry in super::hotkeys::active_compiled_hotkeys() {
+                    if entry.action_id == super::hotkeys::HOTKEY_ID_EMERGENCY_RECLAIM {
+                        continue;
+                    }
+                    let mut fs_mods = MOD_NOREPEAT;
+                    if entry.parsed.mods & super::hotkeys::MOD_BIT_CTRL != 0 {
+                        fs_mods |= MOD_CONTROL;
+                    }
+                    if entry.parsed.mods & super::hotkeys::MOD_BIT_ALT != 0 {
+                        fs_mods |= MOD_ALT;
+                    }
+                    if entry.parsed.mods & super::hotkeys::MOD_BIT_SHIFT != 0 {
+                        fs_mods |= MOD_SHIFT;
+                    }
+                    if entry.parsed.mods & super::hotkeys::MOD_BIT_META != 0 {
+                        fs_mods |= MOD_WIN;
+                    }
+                    let ok = RegisterHotKey(
+                        std::ptr::null_mut(),
+                        entry.action_id as i32,
+                        fs_mods,
+                        entry.parsed.vk as u32,
+                    );
+                    if ok != 0 {
+                        registered_ids.push(entry.action_id as i32);
+                    } else {
+                        let err = GetLastError();
+                        let reason = if err == 1409 {
+                            "已被其他应用占用".to_string()
+                        } else {
+                            format!("Win32 RegisterHotKey 失败 (err={err})")
+                        };
+                        conflicts.push(super::hotkeys::HotkeyRegConflict {
+                            action_id: entry.action_id,
+                            action: entry.action_name,
+                            chord: entry.chord_str,
+                            reason,
+                        });
+                    }
+                }
+                super::hotkeys::set_hotkey_registration_conflicts(conflicts);
+            };
+            reload_win32_hotkeys(&mut registered_hotkey_ids);
             let _ = ready_tx.send(Ok(GetCurrentThreadId()));
 
             let mut msg = MSG {
@@ -589,6 +725,19 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                     continue;
                 }
                 match msg.message {
+                    WM_HOTKEY => {
+                        if !MOUSE_RELAY.load(Ordering::Acquire)
+                            && !super::hotkeys::is_hotkeys_suspended()
+                        {
+                            let action_id = msg.wParam as u16;
+                            if action_id != 0 {
+                                push(RawInput::Hotkey { action_id });
+                            }
+                        }
+                    }
+                    WM_HOOK_HOTKEYS_RELOAD => {
+                        reload_win32_hotkeys(&mut registered_hotkey_ids);
+                    }
                     WM_HOOK_KB_ON => {
                         refresh_win_hook_screen_size();
                         // Remote seat: arm the keyboard hook AND switch the
@@ -617,6 +766,9 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                     }
                     _ => {}
                 }
+            }
+            for id in registered_hotkey_ids.drain(..) {
+                UnregisterHotKey(std::ptr::null_mut(), id);
             }
             flush_swallowed_keys();
             system_cursor::destroy_shield_window();

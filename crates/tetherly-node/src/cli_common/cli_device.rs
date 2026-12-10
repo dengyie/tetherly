@@ -141,6 +141,63 @@ pub enum InputCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
+    /// Lock or unlock keyboard & mouse to the local screen.
+    Lock {
+        /// Explicitly lock keyboard & mouse to local screen.
+        #[arg(long, conflicts_with_all = ["off", "toggle"])]
+        on: bool,
+        /// Explicitly unlock and resume screen crossing.
+        #[arg(long, conflicts_with_all = ["on", "toggle"])]
+        off: bool,
+        /// Toggle current lock state.
+        #[arg(long, conflicts_with_all = ["on", "off"])]
+        toggle: bool,
+        /// Lock mode: `outbound_only` (default) or `both`.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Optional auto-unlock timer in seconds (e.g. 900 for 15 minutes).
+        #[arg(long)]
+        duration: Option<u64>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
+    /// Teleport cursor directly to a target peer or cycle next online peer.
+    Jump {
+        /// Target peer device_id or alias.
+        #[arg(long)]
+        peer: Option<String>,
+        /// Cycle to the next online peer (or return local after the last).
+        #[arg(long)]
+        next: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
+    /// Inspect or customize global KVM hotkeys.
+    Hotkeys {
+        /// Hotkey for toggling local screen lock (pass "" to clear).
+        #[arg(long)]
+        toggle_lock: Option<String>,
+        /// Hotkey for emergency reclaim (pass "" to clear; triple-tap Esc stays active).
+        #[arg(long)]
+        emergency_reclaim: Option<String>,
+        /// Hotkey for cycling to next peer (pass "" to clear).
+        #[arg(long)]
+        next_peer: Option<String>,
+        /// Hotkey for manual clipboard sync (pass "" to clear).
+        #[arg(long)]
+        sync_clip: Option<String>,
+        /// Reset all global hotkeys to cross-platform defaults.
+        #[arg(long)]
+        reset: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
 }
 
 #[derive(Subcommand, Debug)]

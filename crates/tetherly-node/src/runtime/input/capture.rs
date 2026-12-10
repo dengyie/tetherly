@@ -338,6 +338,7 @@ impl Node {
     /// production share one path.
     #[cfg(any(windows, target_os = "macos"))]
     pub fn spawn_input_capture(&self) -> Result<(), CoreError> {
+        self.sync_hotkeys_to_platform();
         let (tx, rx) = crate::platform::input_hook_channel();
         let control = crate::platform::start_input_hooks(tx)?;
         // Move, never clone: HookControl is Copy on Windows (clippy
@@ -547,6 +548,10 @@ impl Node {
                                     "已安全返回本地控制 (三击 Esc / Ctrl+Alt+Esc)",
                                 );
                             }
+                            break;
+                        }
+                        crate::platform::RawInput::Hotkey { action_id } => {
+                            node.handle_raw_hotkey(action_id);
                             break;
                         }
                     }
