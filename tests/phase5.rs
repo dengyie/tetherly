@@ -4341,6 +4341,22 @@ async fn m8_1_relay_full_duplex_mobile_mirror_and_remote_control() {
     let chunk = h264_wait.await.unwrap().expect("relayed h264 chunk");
     assert_eq!(&chunk[36..], annex_b.as_slice());
 
+    // Screen and input are separate relay streams. Receiving H.264 only proves
+    // the screen attach; wait until the input attach has completed its initial
+    // Enter before sending a controller action.
+    let attach_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = desktop.remote_session_status_v1();
+        if status.session_id.as_deref() == Some(sid) && status.phase == "controlling" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < attach_deadline,
+            "relay input attach did not reach controlling: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     desktop
         .remote_session_send_device_action(tetherly_core::DEVICE_ACTION_HOME)
         .unwrap();

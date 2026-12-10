@@ -1,6 +1,6 @@
 # Tetherly 开发文档
 
-> **当前状态入口：[`STATUS.md`](STATUS.md)。** 本轮代码基线为 PR #38 合入后的 `main` `f97124d2587840c87343b3041e475758d84f9145`；正式版本仍为 `v0.6.11`（release workflow `48589181312` 成功），当前分支的 v0.6.12 候选待 PR #39 CI、合入和发布 workflow 证明。当前配对功能来自 PR #35；本轮已校准 relay/QR 安全边界、修复跨平台 smoke 的 PowerShell 兼容性，并补充共享 token 提示与轮换说明。版本、现场部署和验证证据见 [`STATUS.md`](STATUS.md) 与 [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md)。文档地图见 [`INDEX.md`](INDEX.md)。本文件承担产品目标、架构约束、威胁模型和开发规则；下方旧版本流水是历史证据，不能覆盖当前事实。
+> **当前状态入口：[`STATUS.md`](STATUS.md)。** 当前 `main` 基线是 PR #41 merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab`，workspace/tag 为 `v0.6.12`；PR CI、main CI 和 Release workflow `48646378509` 均已成功。v0.6.12 已发布 15 件资产，`SHA256SUMS` 已校验；部署二进制尚未下载和核验。tag CI `48646378523` 的 Linux `phase5` 暴露一项 relay 输入 attach 测试时序问题，修复见 [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md)。版本、发布资产、现场部署和验证证据以 [`STATUS.md`](STATUS.md) 为准。本文件承担产品目标、架构约束、威胁模型和开发规则；下方版本流水是历史证据，不能覆盖当前事实。文档地图见 [`INDEX.md`](INDEX.md)。
 
 ## 当前配对与中继契约
 
@@ -29,6 +29,7 @@
 ## 当前 HTTP deadline policy
 
 - Loopback HTTP 普通路由的 handler budget 为 25 秒；超时返回 v1 `gateway_timeout` / HTTP 504 并关闭 keep-alive。SSE 使用独立的握手、空闲和写入 deadline，不受该路由预算影响。
+- 测试构建的普通 UI handler budget 单独设为 1 秒，以容纳本地双层 loopback HTTP 测试的调度开销；生产构建仍为 25 秒。此设置不改变 production deadline，也不替代 504 超时语义测试。
 - `POST /api/v1/transfers`、`/transfers/multi`、`/transfers/batch` 与 `/transfers/client` 在创建 offer 前可能需要完整读取并计算源文件 SHA-256。它们使用 300 秒服务端 handler budget；浏览器、Tauri 与共享 loopback 客户端使用 360 秒请求预算，保留响应余量。其他 API 仍使用普通 25 秒服务端 / 30 秒客户端预算。`FILE_MAX`（64 GiB）是大小上限，不是完成时间保证；极慢的本地/网络存储可能导致 handler 返回 504。
 - 文件 SHA-256 在最多 4 个并发 `spawn_blocking` job 中运行。并发 permit 由阻塞闭包持有到实际结束；取消等待它的 HTTP future 不会把仍运行的工作错误地计为空闲。
 
