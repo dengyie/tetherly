@@ -7,7 +7,7 @@
 - 桌面端的 `PairingModal` 通过活节点 v1 pairing API 轮换 180 秒 PIN，并把 LAN 地址、控制端口、设备名和可选 relay 信息编码为 `tetherly://pair?...`。PIN 不经 SSE 广播，二维码和 PIN 都必须按短期凭据处理。
 - `crates/tetherly-android/src/qr.rs` 是 Android 解析的严格契约：scheme 必须为 `tetherly://`、authority 必须为 `pair`，至少存在一个 direct address 或 relay，端口必须为 `1..=65535`，PIN 必须是 8 位数字。Kotlin `QrPayloadDecoder` 只负责相机解码和轻量分类，不能代替 Rust parser 的最终校验。
 - self-hosted relay 的 `TRLY1` 服务只处理有界控制行 `REGISTER`、`DIAL`、`ACCEPT`、`PING`/`PONG`，之后桥接原始 Noise 密文。`RelayServerConfig.token` 是服务级共享 token；它授权 REGISTER、DIAL 和 ACCEPT，并非设备级、会话级或一次性 token。
-- relay 启用时，桌面会把 `relay_token` 放进 pairing URI；Android 会将它保存到 `SavedHost.relayToken`，后续用于 relay 注册和拨号。任何可读取二维码、深链接或复制链接的人都能获得该 token，因此产品界面和操作手册必须把 QR 当作敏感凭据传输：只在受信任渠道展示，泄露后先轮换 relay token，再撤销旧 PIN、重新生成二维码并重新连接。
+- relay 启用时，桌面会把 `relay_token` 放进 pairing URI；Android 会将它保存到 `SavedHost.relayToken`，后续用于 relay 注册和拨号。任何可读取二维码、深链接或复制链接的人都能获得该 token。持 token 者可登记任意 device ID；若 ID 已存在，会替换 relay 的当前路由，并可向已登记 ID 拨号或接受 rendezvous。Noise 身份验证仍要求设备私钥，因此 relay token 本身不能伪造受信任身份，但可造成路由劫持/拒绝服务和资源消耗。产品界面与操作手册必须把 QR 当作敏感凭据传输：只在受信任渠道展示，泄露后轮换 relay token、撤销旧 PIN、重生成 QR 并重新连接。
 - relay token 不得出现在日志、SSE、普通 relay status 响应或错误文本中。`GET /api/v1/relay` 只返回 `has_token`；若要支持设备级/一次性 token，必须先定义兼容字段、服务端并行验签、撤销和迁移回滚，再改 URI。
 - 验收分层：Rust parser/unit 和 client E2E 证明语法与 UI 状态；Android CI 证明 JVM/构建路径；实体 Android 相机、无相机 fallback、relay-only 网络、权限拒绝和重启恢复仍需要设备证据，不能由模拟扫码测试替代。
 

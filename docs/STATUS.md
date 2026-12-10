@@ -23,8 +23,8 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 ## 配对、PIN 与中继安全边界
 
 - 初次配对使用活节点的短期 8 位 PIN；PIN 只在 SPAKE2/Argon2id 流程中使用，不进入 SSE 事件。PIN 有效期为 180 秒，可通过 v1 pairing API 轮换或撤销。
-- 桌面生成的 `tetherly://pair?...` URI 包含地址、控制端口、PIN、设备名和可选 `device_id`。启用 self-hosted blind relay 且没有可用 LAN 地址时，URI 还会包含 `relay` 和 `relay_token`；Android 解析后把 token 保存到该主机配置。
-- Relay 是盲转发：服务端只解析有界的 `TRLY1 REGISTER` / `DIAL` / `ACCEPT` / `PING` 控制行，Control、File、Input、Screen 数据仍在 Noise 会话内端到端加密。当前 relay token 是服务级共享凭据，不是每台设备或每次配对的独立凭据；任何获得带 token 的 QR/链接的人都可以尝试占用该 relay 的注册、拨号或接收入口。QR 应只在受信任的近距离场景展示或传递，泄露后应在 relay 服务端轮换 token，并重新生成配对 URI。
+- 桌面生成的 `tetherly://pair?...` URI 包含地址、控制端口、PIN、设备名和可选 `device_id`。启用 self-hosted blind relay 时，URI 也会包含 `relay` 和 `relay_token`；即使同时有 LAN 地址也会附带中继信息。Android 解析后把 token 保存到该主机配置。
+- Relay 是盲转发：服务端只解析有界的 `TRLY1 REGISTER` / `DIAL` / `ACCEPT` / `PING` 控制行，Control、File、Input、Screen 数据仍在 Noise 会话内端到端加密。当前 relay token 是服务级共享凭据，不是每台设备或每次配对的独立凭据；持有 token 的人可注册任意 device ID；重复 ID 会替换 relay 当前路由，令后续拨号指向新连接，也可请求拨号或接受 rendezvous。Noise 身份验证仍阻止其伪装成没有私钥的受信任设备，但共享 token 泄露会扩大拒绝服务与资源消耗面。QR 应只在受信任渠道展示，泄露后应轮换 relay token、撤销旧 PIN 并重新生成配对 URI。
 - `relay_token` 目前不会从 `GET /api/v1/relay` 返回，UI 只显示是否已配置；日志、SSE 和错误响应不得包含 token 或 PIN。Relay metrics 也只报告计数，不报告凭据或载荷。
 - Android 扫码器先做轻量前缀分类，最终由 Rust `parse_pair_uri` 严格校验 authority、端口、PIN、地址和 relay 字段；不支持的二维码会回退到手动输入。当前没有实体相机/真实配对设备证据，发布验收不能把 JVM parser/前端 E2E 当作实机证明。
 
