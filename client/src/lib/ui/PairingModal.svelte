@@ -1,0 +1,527 @@
+<script lang="ts">
+  // In-client pairing modal combining awesome-ui Modal (backdrop/Esc/ARIA),
+  // SegmentedControl (#265), StatusIndicator, ProgressBar, AlertBanner, and EmptyState.
+  import { untrack } from "svelte";
+  import type { Api } from "../api/client";
+  import type { Device, PinGrant } from "../api/gen/api";
+  import { copyToClipboard, normalizeDialRequest } from "../pairing";
+  import { encodeQrMatrix, qrMatrixToSvgPath } from "../qr";
+  import { supportsPhoneMirror } from "../remote/phoneMirror";
+  import { deviceDisplayName, type DevicesState } from "../stores/devices";
+  import type { PairingState } from "../stores/pairing";
+  import type { LinkState } from "../transport/transport";
+  import AlertBanner from "./AlertBanner.svelte";
+  import EmptyState from "./EmptyState.svelte";
+  import Icon from "./Icon.svelte";
+  import ProgressBar from "./ProgressBar.svelte";
+  import SegmentedControl from "./SegmentedControl.svelte";
+  import StatusIndicator from "./StatusIndicator.svelte";
+  import { pushToast, withToast } from "./toast";
+
+  let {
+    open = $bindable(false),
+    initialTab = "scan" as "scan" | "dial",
+    devices,
+    pairing,
+    link = "live" as LinkState,
+    api,
+    onclose,
+    onOpenDevice,
+    onOpenPhoneMirror,
+  }: {
+    open?: boolean;
+    initialTab?: "scan" | "dial";
+    devices: DevicesState;
+    pairing: PairingState;
+    link?: LinkState;
+    api: Api;
+    onclose?: () => void;
+    onOpenDevice?: (peerId: string) => void;
+    onOpenPhoneMirror?: (d: Device) => void;
+  } = $props();
+
+  let tab = $state<"scan" | "dial">("scan");
+  let pin = $state("");
+  let pinGrant = $state<PinGrant | null>(null);
+  let pinBusy = $state(false);
+  let totalWindowSecs = $state(180);
+  let remainingSecs = $state(0);
+  let pinInputEl: HTMLInputElement | undefined = $state();
+
+  let dialTarget = $state("");
+  let dialPin = $state("");
+  let dialPinEl: HTMLInputElement | undefined = $state();
+  let dialBusy = $state(false);
+
+  let baselineOnlineIds = $state(new Set<string>());
+  let pairedDevice = $state<Device | null>(null);
+
+  const untrusted = $derived(
+    [...devices.byId.values()].filter((d) => !d.trusted && !d.blocked),
+  );
+  const pinActive = $derived(pairing.pairing?.pin_active === true);
+  const effectivePinActive = $derived(pinActive || Boolean(pin));
+  const pinPct = $derived(
+    effectivePinActive && totalWindowSecs > 0
+      ? Math.min(100, Math.round((remainingSecs / totalWindowSecs) * 100))
+      : 0,
+  );
+  const qrSvg = $derived.by(() => {
+    if (!pin || !pinGrant?.pair_uri) return null;
+    const matrix = encodeQrMatrix(pinGrant.pair_uri);
+    return matrix ? qrMatrixToSvgPath(matrix) : null;
+  });
+
+  async function runPin(op: () => Promise<PinGrant | null>) {
+    pinBusy = true;
+    try {
+      let rep: PinGrant | null = null;
+      const ok = await withToast(async () => {
+        rep = await op();
+      });
+      if (ok) {
+        if (rep) {
+          const granted: PinGrant = rep;
+          pin = granted.pin;
+          pinGrant = granted;
+          if (typeof granted.expires_in_secs === "number" && granted.expires_in_secs > 0) {
+            remainingSecs = granted.expires_in_secs;
+            totalWindowSecs = Math.max(granted.expires_in_secs, 60);
+          }
+        } else {
+          pin = "";
+          pinGrant = null;
+          remainingSecs = 0;
+        }
+      }
+    } finally {
+      pinBusy = false;
+    }
+  }
+
+  async function ensurePinArmed() {
+    if (pinBusy || link !== "live") return;
+    await runPin(async () => {
+      if (untrack(() => pairing.pairing?.pin_active === true)) {
+        try {
+          return await api.pin();
+        } catch {
+          return await api.rotatePin();
+        }
+      }
+      return await api.rotatePin();
+    });
+  }
+
+  const rotatePin = () => runPin(() => api.rotatePin());
+  const revokePin = () =>
+    runPin(async () => {
+      await api.revokePin();
+      return null;
+    });
+
+  let wasOpen = false;
+  $effect(() => {
+    const isOpen = open;
+    if (isOpen && !wasOpen) {
+      wasOpen = true;
+      const targetTab = initialTab === "dial" ? "dial" : "scan";
+      tab = targetTab;
+      pairedDevice = null;
+      dialTarget = "";
+      dialPin = "";
+      baselineOnlineIds = untrack(
+        () =>
+          new Set(
+            [...devices.byId.values()]
+              .filter((d) => d.online && d.trusted && !d.blocked)
+              .map((d) => d.id),
+          ),
+      );
+      if (targetTab === "scan" && link === "live") {
+        void ensurePinArmed();
+      }
+    } else if (!isOpen && wasOpen) {
+      wasOpen = false;
+      pin = "";
+      pinGrant = null;
+      pairedDevice = null;
+    }
+  });
+
+  $effect(() => {
+    if (!open) return;
+    const exp = pairing.pairing?.pin_expires_in_secs ?? 0;
+    if (pinActive && exp > 0) {
+      remainingSecs = exp;
+      if (exp > totalWindowSecs) totalWindowSecs = exp;
+    } else if (!pinActive && !pin) {
+      remainingSecs = 0;
+    }
+  });
+
+  const countingDown = $derived(open && effectivePinActive && remainingSecs > 0);
+  $effect(() => {
+    if (!countingDown) return;
+    const id = setInterval(() => {
+      remainingSecs = Math.max(0, remainingSecs - 1);
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
+  let wasPinActive = false;
+  $effect(() => {
+    if (!open) {
+      wasPinActive = false;
+      return;
+    }
+    if (wasPinActive && !pinActive) {
+      pin = "";
+      pinGrant = null;
+    }
+    wasPinActive = pinActive;
+  });
+
+  $effect(() => {
+    if (!open || pairedDevice) return;
+    for (const d of devices.byId.values()) {
+      if (d.trusted && !d.blocked && d.online && !baselineOnlineIds.has(d.id)) {
+        pairedDevice = d;
+        pushToast(`已成功配对并连接：${deviceDisplayName(d)}`, "success");
+        break;
+      }
+    }
+  });
+
+  function close() {
+    open = false;
+    onclose?.();
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (open && e.key === "Escape") {
+      e.preventDefault();
+      close();
+    }
+  }
+
+  function handleTabChange(next: string) {
+    const t = next === "dial" ? "dial" : "scan";
+    tab = t;
+    if (t === "scan" && !pin && !pinBusy && link === "live") {
+      void ensurePinArmed();
+    }
+  }
+
+  async function copyPin() {
+    if (!pin) return;
+    if (await copyToClipboard(pin)) {
+      pushToast("PIN 已复制到剪贴板", "success");
+      return;
+    }
+    pinInputEl?.focus();
+    pinInputEl?.select();
+    pushToast("自动复制失败，已选中 PIN 请按 Ctrl/Cmd+C 手动复制", "warning", 5000);
+  }
+
+  async function copyPairUri() {
+    const uri = pinGrant?.pair_uri;
+    if (!uri) return;
+    if (await copyToClipboard(uri)) {
+      pushToast("配对链接已复制到剪贴板", "success");
+      return;
+    }
+    pushToast("复制配对链接失败，请手动复制", "warning", 5000);
+  }
+
+  function fillDiscovered(d: Device) {
+    dialTarget = d.addr ?? d.id;
+    queueMicrotask(() => dialPinEl?.focus());
+  }
+
+  async function submitDial() {
+    const t = dialTarget.trim();
+    if (!t || dialBusy) return;
+    dialBusy = true;
+    const req = normalizeDialRequest(t, dialPin);
+    try {
+      await withToast(async () => {
+        const rep = await api.dial(req);
+        dialPin = "";
+        return rep;
+      }, `已向 ${req.addr ?? req.peer} 发起配对连接`);
+    } finally {
+      dialBusy = false;
+    }
+  }
+</script>
+
+<svelte:document onkeydown={onKey} />
+
+{#if open}
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+    role="dialog"
+    aria-modal="true"
+    aria-label="客户端内配对新设备"
+    data-testid="pairing-modal"
+    tabindex="-1"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) close();
+    }}
+    onkeydown={(e) => {
+      if (e.key === "Escape") close();
+    }}
+  >
+    <div class="w-full max-w-lg rounded-2xl border border-[var(--line)] bg-[var(--card)] shadow-2xl text-[var(--fg)] overflow-hidden">
+      <header class="flex items-center justify-between gap-3 border-b border-[var(--line-2)] px-5 py-3.5">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+            <Icon name="qr-code" size={16} />
+          </span>
+          <div class="min-w-0">
+            <h2 class="m-0 text-sm font-semibold text-[var(--fg)] truncate">配对新设备</h2>
+            <p class="m-0 text-[11px] text-[var(--muted)] truncate">直接在客户端内完成二维码 / PIN 配对</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <SegmentedControl
+            size="sm"
+            value={tab}
+            ariaLabel="配对方式"
+            onchange={handleTabChange}
+            options={[
+              { value: "scan", label: "手机扫码", icon: "qr-code" },
+              { value: "dial", label: "主动连接", icon: "link" },
+            ]}
+          />
+          <button
+            type="button"
+            class="icon"
+            aria-label="关闭配对窗口"
+            onclick={close}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+      </header>
+
+      <div class="max-h-[78vh] overflow-y-auto p-5 flex flex-col gap-3.5">
+        {#if pairedDevice}
+          <div
+            class="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 flex flex-col gap-2.5"
+            role="status"
+            data-testid="pairing-modal-success"
+          >
+            <div class="flex items-start gap-2.5">
+              <span class="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400">
+                <Icon name="check-circle" size={17} />
+              </span>
+              <div class="min-w-0 flex-1">
+                <div class="text-[13px] font-semibold text-[var(--fg)]">
+                  已成功配对并连接：{deviceDisplayName(pairedDevice)}
+                </div>
+                <div class="mt-0.5 text-[11.5px] text-[var(--fg-2)]">
+                  {pairedDevice.platform ?? "device"}{pairedDevice.addr ? ` · ${pairedDevice.addr}` : ""}
+                </div>
+              </div>
+            </div>
+            <div class="flex flex-wrap justify-end gap-2">
+              {#if supportsPhoneMirror(pairedDevice) && onOpenPhoneMirror}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  onclick={() => {
+                    const target = pairedDevice!;
+                    close();
+                    onOpenPhoneMirror(target);
+                  }}
+                >
+                  <Icon name="smartphone" size={13} />打开手机小窗
+                </button>
+              {/if}
+              {#if onOpenDevice}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onclick={() => {
+                    const pid = pairedDevice!.id;
+                    close();
+                    onOpenDevice(pid);
+                  }}
+                >
+                  <Icon name="monitor" size={13} />查看设备
+                </button>
+              {/if}
+              <button type="button" class="btn btn-sm" onclick={close}>完成</button>
+            </div>
+          </div>
+        {/if}
+
+        {#if link !== "live"}
+          <AlertBanner
+            tone="warning"
+            title="本机后台服务未就绪"
+            description="待后台服务连接恢复后即可自动生成配对二维码与 PIN。"
+          />
+        {:else if tab === "scan"}
+          <div class="flex items-center justify-between gap-2">
+            {#if effectivePinActive}
+              <StatusIndicator status="online" label="配对窗口已开启" />
+              <span class="mono text-[11.5px] text-[var(--muted)]">剩余 {remainingSecs}s</span>
+            {:else if pinBusy}
+              <StatusIndicator status="connecting" label="正在生成配对码…" />
+            {:else}
+              <StatusIndicator status="offline" label="配对窗口未开启" />
+            {/if}
+          </div>
+
+          {#if effectivePinActive}
+            <ProgressBar value={pinPct} label="配对窗口剩余时间" status="streaming" />
+          {/if}
+
+          <div class="rounded-xl border border-[var(--line)] bg-[var(--card-2)] p-4 flex flex-col items-center gap-3 text-center">
+            {#if pinBusy && !pin}
+              <div class="py-8 text-xs text-[var(--muted)]">正在生成配对二维码与 PIN…</div>
+            {:else if pin}
+              {#if qrSvg && pinGrant?.pair_uri}
+                <div class="bg-white p-3 rounded-xl inline-flex shadow-sm" data-testid="pairing-modal-qr">
+                  <svg
+                    width="188"
+                    height="188"
+                    viewBox="0 0 {qrSvg.viewBoxSize} {qrSvg.viewBoxSize}"
+                    shape-rendering="crispEdges"
+                    role="img"
+                    aria-label="客户端内扫码配对二维码"
+                    class="text-black"
+                  >
+                    <path d={qrSvg.path} fill="currentColor" />
+                  </svg>
+                </div>
+              {/if}
+
+              <div class="flex items-center justify-center gap-2">
+                <div class="pin select-all" data-testid="pairing-modal-pin">{pin}</div>
+                <input
+                  bind:this={pinInputEl}
+                  type="text"
+                  readonly
+                  value={pin}
+                  aria-label="配对弹窗当前 PIN"
+                  class="sr-only"
+                  tabindex="-1"
+                />
+                <button type="button" class="icon" aria-label="复制 PIN" title="复制 PIN" onclick={() => void copyPin()}>
+                  <Icon name="copy" size={14} />
+                </button>
+              </div>
+
+              <div class="text-xs text-[var(--fg-2)]">
+                打开手机端 Tetherly → 点击「扫码配对」对准上方二维码即可一键配对连接。
+              </div>
+
+              {#if pinGrant?.addrs && pinGrant.addrs.length > 0}
+                <div class="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[var(--muted)]">
+                  <span>候选地址：</span>
+                  {#each pinGrant.addrs as addr (addr)}
+                    <span class="badge mono">{addr}{pinGrant.port ? `:${pinGrant.port}` : ""}</span>
+                  {/each}
+                </div>
+              {/if}
+              {#if pinGrant?.relay_addr}
+                <div class="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[var(--muted)]">
+                  <span class="badge badge-accent"><Icon name="globe" size={11} />含盲中继兜底</span>
+                  <span class="badge mono">{pinGrant.relay_addr}</span>
+                </div>
+              {/if}
+            {:else}
+              <EmptyState compact icon="key" title="配对窗口已关闭" description="点击下方按钮重新生成二维码与 8 位 PIN。" />
+            {/if}
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={pinBusy}
+                onclick={() => void rotatePin()}
+              >
+                <Icon name="refresh" size={13} />{pin ? "轮换 PIN" : "重新生成"}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={pinBusy || !pinGrant?.pair_uri}
+                onclick={() => void copyPairUri()}
+              >
+                <Icon name="copy" size={13} />复制配对链接
+              </button>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm btn-text btn-danger"
+              disabled={pinBusy || !effectivePinActive}
+              onclick={() => void revokePin()}
+            >
+              撤销窗口
+            </button>
+          </div>
+        {:else}
+          {#if untrusted.length > 0}
+            <div>
+              <div class="mb-1.5 text-[11.5px] font-medium text-[var(--fg-2)]">附近待配对设备（{untrusted.length}）</div>
+              <div class="list">
+                {#each untrusted as d (d.id)}
+                  <div class="row compact hov">
+                    <span class="ic"><Icon name="monitor" size={14} /></span>
+                    <div class="main min-w-0">
+                      <div class="name truncate">{d.name}</div>
+                      <div class="sub truncate">{d.platform ?? "?"}{d.addr ? ` · ${d.addr}` : ` · ${d.id}`}</div>
+                    </div>
+                    <button type="button" class="btn btn-sm" onclick={() => fillDiscovered(d)}>填入地址</button>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+
+          <form
+            class="list pad flex flex-col gap-3"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void submitDial();
+            }}
+          >
+            <div class="text-xs text-[var(--muted)]">
+              输入对端局域网 / EasyTier 地址（如 10.126.126.13）及对方屏幕上显示的 8 位 PIN。
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <input
+                aria-label="弹窗对端地址或设备 ID"
+                class="input flex-1 min-w-[180px] mono"
+                bind:value={dialTarget}
+                disabled={dialBusy}
+                placeholder="IP:45717 或设备名"
+              />
+              <input
+                bind:this={dialPinEl}
+                aria-label="弹窗配对 PIN 码"
+                class="input w-32 mono"
+                bind:value={dialPin}
+                maxlength={16}
+                disabled={dialBusy}
+                placeholder="8 位 PIN"
+              />
+            </div>
+            <div class="flex justify-end">
+              <button type="submit" class="btn btn-sm btn-primary" disabled={dialBusy || !dialTarget.trim()}>
+                <Icon name="link" size={13} />发起配对连接
+              </button>
+            </div>
+          </form>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}

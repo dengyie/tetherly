@@ -12,6 +12,7 @@
   import { formatOfflineReason } from "../lib/stores/link";
   import { bytes, uptime } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
+  import { copyToClipboard } from "../lib/pairing";
   import AgentErrorRecovery from "../lib/ui/AgentErrorRecovery.svelte";
   import EditableHeading from "../lib/ui/EditableHeading.svelte";
   import Icon from "../lib/ui/Icon.svelte";
@@ -33,6 +34,7 @@
     api,
     onRemote,
     onDevices,
+    onOpenPairing,
     onLayout,
     onOpenDiagnostics,
     onReconnect,
@@ -50,6 +52,7 @@
     api: Api;
     onRemote?: (peerId?: string) => void;
     onDevices?: (peerId: string) => void;
+    onOpenPairing?: (tab?: "scan" | "dial") => void;
     onLayout?: () => void;
     onOpenDiagnostics?: () => void;
     onReconnect?: () => void | Promise<void>;
@@ -156,75 +159,21 @@
 
   async function copyPin() {
     if (!pin) return;
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(pin);
-        pushToast("PIN 已复制到剪贴板", "success");
-        return;
-      } catch {
-        // Fall through to execCommand / manual selection fallback.
-      }
+    if (await copyToClipboard(pin)) {
+      pushToast("PIN 已复制到剪贴板", "success");
+      return;
     }
-    if (typeof document !== "undefined") {
-      let ok = false;
-      const ta = document.createElement("textarea");
-      ta.value = pin;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      try {
-        ta.select();
-        ta.setSelectionRange(0, pin.length);
-        ok = typeof document.execCommand === "function" && document.execCommand("copy");
-      } catch {
-        ok = false;
-      } finally {
-        ta.remove();
-      }
-      if (ok) {
-        pushToast("PIN 已复制到剪贴板", "success");
-        return;
-      }
-      pinInputEl?.focus();
-      pinInputEl?.select();
-    }
+    pinInputEl?.focus();
+    pinInputEl?.select();
     pushToast("自动复制失败，已选中 PIN 请按 Ctrl/Cmd+C 手动复制", "warning", 5000);
   }
 
   async function copyPairUri() {
     const uri = pinGrantMeta?.pair_uri;
     if (!uri) return;
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(uri);
-        pushToast("配对链接已复制到剪贴板", "success");
-        return;
-      } catch {
-        // Fall through to execCommand fallback.
-      }
-    }
-    if (typeof document !== "undefined") {
-      let ok = false;
-      const ta = document.createElement("textarea");
-      ta.value = uri;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      try {
-        ta.select();
-        ta.setSelectionRange(0, uri.length);
-        ok = typeof document.execCommand === "function" && document.execCommand("copy");
-      } catch {
-        ok = false;
-      } finally {
-        ta.remove();
-      }
-      if (ok) {
-        pushToast("配对链接已复制到剪贴板", "success");
-        return;
-      }
+    if (await copyToClipboard(uri)) {
+      pushToast("配对链接已复制到剪贴板", "success");
+      return;
     }
     pushToast("复制配对链接失败，请手动复制", "warning", 5000);
   }
@@ -348,6 +297,9 @@
     <div class="acts flex-wrap">
       <button type="button" class="btn btn-sm btn-primary" onclick={() => onRemote?.()}>
         <Icon name="desktop" size={13} />远程桌面
+      </button>
+      <button type="button" class="btn btn-sm" data-testid="overview-pair-btn" onclick={() => onOpenPairing?.("scan")}>
+        <Icon name="qr-code" size={13} />扫码配对
       </button>
       <button type="button" class="btn btn-sm" disabled={clipBusy} onclick={() => void syncClipboard()}>
         <Icon name="clipboard" size={13} />同步剪贴板

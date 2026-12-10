@@ -965,6 +965,19 @@ fn forget_mirror_sessions_on_idle(
     }
 }
 
+fn nav_for_deep_link_url(url: &str) -> Option<trayui::PendingNav> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("tetherly://pair") {
+        Some(trayui::PendingNav {
+            route: "pair".to_string(),
+            peer: None,
+        })
+    } else {
+        None
+    }
+}
+
 fn run() {
     let shell_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1436,15 +1449,20 @@ fn run() {
                     }
                 }
             });
-            // 深链接 (§6.3): tetherly://open opens the main window.
+            // 深链接 (§6.3): tetherly://open opens the main window; tetherly://pair opens pairing modal.
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 let dl = handle.clone();
-                handle.deep_link().on_open_url(move |_| {
-                    trayui::show_main_window(&dl, None);
+                handle.deep_link().on_open_url(move |event| {
+                    let nav = event
+                        .urls()
+                        .iter()
+                        .find_map(|u| nav_for_deep_link_url(u.as_str()));
+                    trayui::show_main_window(&dl, nav);
                 });
-                if handle.deep_link().get_current().is_ok_and(|c| c.is_some()) {
-                    trayui::show_main_window(&handle, None);
+                if let Ok(Some(urls)) = handle.deep_link().get_current() {
+                    let nav = urls.iter().find_map(|u| nav_for_deep_link_url(u.as_str()));
+                    trayui::show_main_window(&handle, nav);
                 }
             }
             Ok(())
@@ -1748,5 +1766,24 @@ mod tests {
         });
         forget_mirror_sessions_on_idle(&seen, "diagnostic", &idle);
         assert!(remember_mirror_launch(&seen, "rs_airplay_7"));
+    }
+
+    #[test]
+    fn deep_link_pair_url_maps_to_pair_navigation() {
+        assert_eq!(
+            nav_for_deep_link_url("tetherly://pair?addrs=192.168.1.10&port=45717&pin=12345678"),
+            Some(trayui::PendingNav {
+                route: "pair".to_string(),
+                peer: None,
+            })
+        );
+        assert_eq!(
+            nav_for_deep_link_url("TETHERLY://PAIR?addrs=10.0.0.2"),
+            Some(trayui::PendingNav {
+                route: "pair".to_string(),
+                peer: None,
+            })
+        );
+        assert_eq!(nav_for_deep_link_url("tetherly://open"), None);
     }
 }

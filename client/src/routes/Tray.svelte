@@ -68,7 +68,7 @@
 
 <script lang="ts">
   // Menubar panel (§6.3 / §225): frameless 380-wide popover in Tauri / daemon NSPanel.
-  import type { Device, RemoteSessionStatus, System } from "../lib/api/gen/api";
+  import type { Device, PinGrant, RemoteSessionStatus, System } from "../lib/api/gen/api";
   import {
     deviceDisplayName,
     effectiveAlias,
@@ -77,11 +77,14 @@
   } from "../lib/stores/devices";
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
+  import { initialPairing, type PairingState } from "../lib/stores/pairing";
   import type { TransfersState } from "../lib/stores/transfers";
   import type { LinkState } from "../lib/transport/transport";
   import type { SettingsState } from "../lib/stores/settings";
   import type { Api } from "../lib/api/client";
-  import { onMount } from "svelte";
+  import { copyToClipboard } from "../lib/pairing";
+  import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qr";
+  import { onMount, untrack } from "svelte";
   import { emitter } from "../lib/transport/traybridge";
   import { isTauri, listenTrayShown } from "../lib/transport/tauri";
   import { reconnectDaemon, restartDaemonService, type LinkDetail } from "../lib/shell/bridge";
@@ -93,6 +96,7 @@
   let {
     devices,
     input,
+    pairing = initialPairing(),
     transfers,
     settings,
     system = null,
@@ -107,6 +111,7 @@
   }: {
     devices: DevicesState;
     input: InputState;
+    pairing?: PairingState;
     transfers: TransfersState;
     settings: SettingsState;
     system?: System | null;
@@ -181,6 +186,134 @@
   let lastInputRole: string | null | undefined = undefined;
   const REMOTE_SESSION_STALE_MS = 15_000;
   const localMachineName = $derived(system?.name || settings.settings?.general.name || "");
+
+  let trayPairOpen = $state(false);
+  let trayPin = $state("");
+  let trayPinGrant = $state<PinGrant | null>(null);
+  let trayPinBusy = $state(false);
+  let trayPinRemaining = $state(0);
+  let trayPairBaselineIds = $state(new Set<string>());
+
+  const trayPinActive = $derived(pairing.pairing?.pin_active === true);
+  const effectiveTrayPinActive = $derived(trayPinActive || Boolean(trayPin));
+  const trayQrSvg = $derived.by(() => {
+    if (!trayPin || !trayPinGrant?.pair_uri) return null;
+    const matrix = encodeQrMatrix(trayPinGrant.pair_uri);
+    return matrix ? qrMatrixToSvgPath(matrix) : null;
+  });
+
+  async function runTrayPin(op: () => Promise<PinGrant | null>) {
+    trayPinBusy = true;
+    actionError = null;
+    try {
+      const rep = await op();
+      if (rep) {
+        trayPin = rep.pin;
+        trayPinGrant = rep;
+        if (typeof rep.expires_in_secs === "number" && rep.expires_in_secs > 0) {
+          trayPinRemaining = rep.expires_in_secs;
+        }
+      } else {
+        trayPin = "";
+        trayPinGrant = null;
+      }
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
+    } finally {
+      trayPinBusy = false;
+      reportHeight();
+    }
+  }
+
+  async function openTrayPairCard() {
+    trayPairBaselineIds = new Set(online.map((d) => d.id));
+    trayPairOpen = true;
+    reportHeight();
+    if (!api || link !== "live" || trayPinBusy) return;
+    await runTrayPin(async () => {
+      if (untrack(() => pairing.pairing?.pin_active === true)) {
+        try {
+          return await api.pin();
+        } catch {
+          return await api.rotatePin();
+        }
+      }
+      return await api.rotatePin();
+    });
+  }
+
+  function closeTrayPairCard() {
+    trayPairOpen = false;
+    reportHeight();
+  }
+
+  function toggleTrayPairCard() {
+    if (trayPairOpen) closeTrayPairCard();
+    else void openTrayPairCard();
+  }
+
+  const rotateTrayPin = () => {
+    if (!api || link !== "live" || trayPinBusy) return;
+    void runTrayPin(() => api.rotatePin());
+  };
+
+  async function copyTrayPin() {
+    if (!trayPin) return;
+    if (await copyToClipboard(trayPin)) {
+      showStatus("PIN 已复制到剪贴板");
+    } else {
+      actionError = "复制 PIN 失败，请手动选中复制";
+    }
+  }
+
+  $effect(() => {
+    if (!trayPairOpen) return;
+    const exp = pairing.pairing?.pin_expires_in_secs ?? 0;
+    if (trayPinActive && exp > 0) {
+      trayPinRemaining = exp;
+    } else if (!trayPinActive && !trayPin) {
+      trayPinRemaining = 0;
+    }
+  });
+
+  const trayCountingDown = $derived(trayPairOpen && effectiveTrayPinActive && trayPinRemaining > 0);
+  $effect(() => {
+    if (!trayCountingDown) return;
+    const id = setInterval(() => {
+      trayPinRemaining = Math.max(0, trayPinRemaining - 1);
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
+  let wasTrayPinActive = false;
+  $effect(() => {
+    if (!trayPairOpen) {
+      wasTrayPinActive = false;
+      return;
+    }
+    if (wasTrayPinActive && !trayPinActive) {
+      trayPin = "";
+      trayPinGrant = null;
+    }
+    wasTrayPinActive = trayPinActive;
+  });
+
+  $effect(() => {
+    if (!trayPairOpen) return;
+    for (const d of online) {
+      if (!trayPairBaselineIds.has(d.id)) {
+        showStatus(`已成功配对：${deviceDisplayName(d)}`);
+        closeTrayPairCard();
+        break;
+      }
+    }
+  });
+
+  $effect(() => {
+    void trayPairOpen;
+    void trayPin;
+    reportHeight();
+  });
 
   function showStatus(msg: string) {
     actionStatus = msg;
@@ -460,6 +593,10 @@
     scheduleResize = coalescer.schedule;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (trayPairOpen) {
+          closeTrayPairCard();
+          return;
+        }
         if (editingDeviceId !== null || editingLocalName) {
           editingDeviceId = null;
           editingLocalName = false;
@@ -515,6 +652,16 @@
       <span>{brandName}</span>
     </div>
     <div class="tp-actions">
+      <button
+        type="button"
+        class="tp-ic {trayPairOpen ? 'text-[var(--accent)]' : ''}"
+        title="客户端内扫码配对（二维码 / PIN）"
+        aria-label="配对新设备"
+        aria-pressed={trayPairOpen}
+        disabled={!api || link !== "live"}
+        data-testid="tray-pair-toggle"
+        onclick={toggleTrayPairCard}
+      ><Icon name="qr-code" size={14} /></button>
       <button type="button" class="tp-ic" title="同步剪贴板" aria-label="同步剪贴板" disabled={!api || syncing || link !== "live"} onclick={syncClipboard}><Icon name="clipboard" size={14} /></button>
       <button type="button" class="tp-ic" title="刷新" aria-label="刷新" onclick={refresh}><Icon name="refresh" size={14} /></button>
       <button type="button" class="tp-ic" title="打开主窗口" aria-label="打开主窗口" onclick={openMain}><Icon name="external-link" size={14} /></button>
@@ -680,10 +827,81 @@
         </div>
       </section>
 
+      {#if trayPairOpen}
+        <section class="list" data-testid="tray-pair-card">
+          <div class="row compact">
+            <span class="ic text-[var(--accent)]"><Icon name="qr-code" size={14} /></span>
+            <span class="name text-[12px]">扫码配对</span>
+            {#if effectiveTrayPinActive}
+              <span class="badge badge-ok mono text-[10px]">{trayPinRemaining}s</span>
+            {/if}
+            <div class="acts ml-auto">
+              <button
+                type="button"
+                class="btn btn-sm"
+                onclick={() => emitter.send("tray-action", { action: "open-main", route: "pair" })}
+              >大窗口</button>
+              <button
+                type="button"
+                class="icon"
+                aria-label="收起扫码配对"
+                onclick={closeTrayPairCard}
+              ><Icon name="x" size={13} /></button>
+            </div>
+          </div>
+          <div class="px-3 pb-3 pt-1 flex flex-col items-center gap-2 text-center">
+            {#if trayPinBusy && !trayPin}
+              <div class="py-4 text-[11.5px] text-[var(--muted)]">正在生成配对二维码…</div>
+            {:else if trayPin}
+              {#if trayQrSvg && trayPinGrant?.pair_uri}
+                <div class="bg-white p-2 rounded-lg inline-flex shadow-xs" data-testid="tray-pair-qr">
+                  <svg
+                    width="132"
+                    height="132"
+                    viewBox="0 0 {trayQrSvg.viewBoxSize} {trayQrSvg.viewBoxSize}"
+                    shape-rendering="crispEdges"
+                    role="img"
+                    aria-label="托盘扫码配对二维码"
+                    class="text-black"
+                  >
+                    <path d={trayQrSvg.path} fill="currentColor" />
+                  </svg>
+                </div>
+              {/if}
+              <div class="mono text-[18px] font-semibold tracking-[0.22em] select-all" data-testid="tray-pair-pin">{trayPin}</div>
+              <div class="flex items-center justify-center gap-1.5">
+                <button type="button" class="btn btn-sm" onclick={() => void copyTrayPin()}>
+                  <Icon name="copy" size={12} />复制 PIN
+                </button>
+                <button type="button" class="btn btn-sm btn-primary" disabled={trayPinBusy} onclick={rotateTrayPin}>
+                  <Icon name="refresh" size={12} />轮换
+                </button>
+              </div>
+            {:else}
+              <div class="py-2 text-[11.5px] text-[var(--muted)]">PIN 窗口已关闭</div>
+              <button type="button" class="btn btn-sm btn-primary" disabled={trayPinBusy} onclick={rotateTrayPin}>生成 PIN</button>
+            {/if}
+          </div>
+        </section>
+      {/if}
+
       <section class="list">
         <div class="list-title">设备</div>
         {#if online.length === 0}
-          <div class="empty">没有在线设备</div>
+          <div class="empty flex flex-col items-center gap-2">
+            <span>没有在线设备</span>
+            {#if !trayPairOpen}
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={!api || link !== "live"}
+                data-testid="tray-empty-pair"
+                onclick={() => void openTrayPairCard()}
+              >
+                <Icon name="qr-code" size={12} />配对新设备
+              </button>
+            {/if}
+          </div>
         {:else}
           {#each online as d (d.id)}
             <div class="row compact hov {link !== 'live' ? 'opacity-50' : ''}" data-testid="tray-device">

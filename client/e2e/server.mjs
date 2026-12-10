@@ -5,8 +5,9 @@
 import http from "node:http";
 import { readFileSync, existsSync } from "node:fs";
 import { join, extname } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const DIST = new URL("../dist", import.meta.url).pathname;
+const DIST = fileURLToPath(new URL("../dist", import.meta.url));
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -189,6 +190,37 @@ const server = http.createServer((req, res) => {
         ],
       }),
     );
+    return;
+  }
+  if (p === "/api/v1/pairing/pin/rotate" && req.method === "POST") {
+    res.writeHead(201, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        pin: "84920193",
+        expires_in_secs: 180,
+        pair_uri: "tetherly://pair?addrs=192.168.1.9&port=45717&pin=84920193&name=e2e-mac",
+        addrs: ["192.168.1.9"],
+        port: 45717,
+      }),
+    );
+    return;
+  }
+  if (p === "/api/v1/pairing/pin" && req.method === "GET") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        pin: "84920193",
+        expires_in_secs: 175,
+        pair_uri: "tetherly://pair?addrs=192.168.1.9&port=45717&pin=84920193&name=e2e-mac",
+        addrs: ["192.168.1.9"],
+        port: 45717,
+      }),
+    );
+    return;
+  }
+  if (p === "/api/v1/pairing/pin" && req.method === "DELETE") {
+    res.writeHead(204);
+    res.end();
     return;
   }
   if (p.startsWith("/api/")) {
