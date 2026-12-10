@@ -311,6 +311,71 @@ pub(crate) async fn run(
         "daemon responsiveness"
     );
     let node = Node::start(cfg)?;
+    struct WatchdogStopGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for WatchdogStopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let watchdog_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _watchdog_guard = WatchdogStopGuard(std::sync::Arc::clone(&watchdog_stop));
+    {
+        let rt = tokio::runtime::Handle::current();
+        let stop = std::sync::Arc::clone(&watchdog_stop);
+        let _ = std::thread::Builder::new()
+            .name("tetherly-rt-watchdog".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                use std::sync::mpsc::RecvTimeoutError;
+                use std::time::{Duration, Instant};
+
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..5 {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    let sent_at = Instant::now();
+                    rt.spawn(async move {
+                        let _ = tx.send(());
+                    });
+                    match rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(()) => {}
+                        Err(RecvTimeoutError::Timeout) => {
+                            tracing::warn!(
+                                stall_ms = sent_at.elapsed().as_millis() as u64,
+                                "tokio runtime stall detected: worker threads unresponsive"
+                            );
+                            let mut last_warn = Instant::now();
+                            while !stop.load(Ordering::Relaxed) {
+                                match rx.recv_timeout(Duration::from_secs(2)) {
+                                    Ok(()) => {
+                                        tracing::warn!(
+                                            total_stall_ms = sent_at.elapsed().as_millis() as u64,
+                                            "tokio runtime stall recovered"
+                                        );
+                                        break;
+                                    }
+                                    Err(RecvTimeoutError::Timeout) => {
+                                        if last_warn.elapsed() >= Duration::from_secs(10) {
+                                            tracing::warn!(
+                                                stall_ms = sent_at.elapsed().as_millis() as u64,
+                                                "tokio runtime still stalled"
+                                            );
+                                            last_warn = Instant::now();
+                                        }
+                                    }
+                                    Err(RecvTimeoutError::Disconnected) => return,
+                                }
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            });
+    }
     let device_name = node.name();
     info!(device_id = %node.identity().device_id(), "run");
     // The REAL bound port (the old hardcode lied whenever --ui-port moved
@@ -466,8 +531,10 @@ pub(crate) async fn run(
                             }
                         } else if let Err(e) = link_watcher.open_input(&peer_id).await {
                             tracing::debug!(%peer_id, %e, "input channel auto-reconnect retry");
-                        } else {
+                        } else if link_watcher.input_channel_open_sync() {
                             tracing::info!(%peer_id, "input channel auto-reconnected successfully");
+                        } else {
+                            tracing::debug!(%peer_id, "input channel auto-reconnect skipped (dial already in flight)");
                         }
                     }
                 }

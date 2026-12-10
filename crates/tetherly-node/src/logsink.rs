@@ -12,7 +12,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 
 /// Size at which `tetherly.log` rolls over to `tetherly.log.1`.
 pub const LOG_FILE_CAP: u64 = 16 * 1024 * 1024;
@@ -92,20 +93,73 @@ pub fn mirror_stdout(file_ok: bool, stdout_is_terminal: bool) -> bool {
     !file_ok || stdout_is_terminal
 }
 
-/// `MakeWriter` target for tracing-subscriber: cheap to clone, one shared
-/// rotating file behind a mutex.
+/// Bounded queue capacity for the asynchronous log writer thread.
+pub const LOG_QUEUE_CAPACITY: usize = 2048;
+
+enum LogMsg {
+    Record(Vec<u8>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+fn flush_dropped_notice(file: &mut RotatingFile, dropped: &AtomicU64) {
+    if dropped.load(Ordering::Relaxed) > 0 {
+        let count = dropped.swap(0, Ordering::Relaxed);
+        if count > 0 {
+            let notice = format!(
+                "[tetherly-logsink] dropped {count} log records while disk I/O was saturated\n"
+            );
+            let _ = file.write_record(notice.as_bytes());
+        }
+    }
+}
+
+/// `MakeWriter` target for tracing-subscriber: cheap to clone, dispatching
+/// rotating file writes to a dedicated background OS thread so slow disk I/O
+/// never stalls Tokio worker threads or OS input callbacks.
 #[derive(Clone)]
 pub struct LogSink {
-    file: Option<Arc<Mutex<RotatingFile>>>,
+    tx: Option<mpsc::SyncSender<LogMsg>>,
+    dropped: Arc<AtomicU64>,
     stdout: bool,
 }
 
 impl LogSink {
     pub fn new(file: Option<RotatingFile>, stdout: bool) -> Self {
+        let dropped = Arc::new(AtomicU64::new(0));
+        let tx = file.and_then(|mut f| {
+            let (tx, rx) = mpsc::sync_channel::<LogMsg>(LOG_QUEUE_CAPACITY);
+            let dropped_worker = Arc::clone(&dropped);
+            match std::thread::Builder::new()
+                .name("tetherly-logsink".into())
+                .spawn(move || {
+                    while let Ok(msg) = rx.recv() {
+                        flush_dropped_notice(&mut f, &dropped_worker);
+                        match msg {
+                            LogMsg::Record(buf) => {
+                                let _ = f.write_record(&buf);
+                            }
+                            LogMsg::Flush(ack) => {
+                                let _ = f.flush();
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                    flush_dropped_notice(&mut f, &dropped_worker);
+                    let _ = f.flush();
+                }) {
+                Ok(_) => Some(tx),
+                Err(_) => None,
+            }
+        });
         Self {
-            file: file.map(|f| Arc::new(Mutex::new(f))),
+            tx,
+            dropped,
             stdout,
         }
+    }
+
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -114,9 +168,9 @@ impl Write for LogSink {
         if self.stdout {
             let _ = io::stdout().write_all(buf);
         }
-        if let Some(file) = &self.file {
-            if let Ok(mut f) = file.lock() {
-                let _ = f.write_record(buf);
+        if let Some(tx) = &self.tx {
+            if !buf.is_empty() && tx.try_send(LogMsg::Record(buf.to_vec())).is_err() {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
         Ok(buf.len())
@@ -126,9 +180,10 @@ impl Write for LogSink {
         if self.stdout {
             let _ = io::stdout().flush();
         }
-        if let Some(file) = &self.file {
-            if let Ok(mut f) = file.lock() {
-                let _ = f.flush();
+        if let Some(tx) = &self.tx {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.try_send(LogMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
             }
         }
         Ok(())
@@ -257,5 +312,26 @@ mod tests {
         clone.write_all(b"two\n").unwrap();
         sink.flush().unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"one\ntwo\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn log_sink_burst_write_stays_non_blocking() {
+        let d = tmpdir("burst");
+        let p = d.join("t.log");
+        let mut sink = LogSink::new(Some(RotatingFile::open(&p, 64 * 1024).unwrap()), false);
+        let started = std::time::Instant::now();
+        for i in 0..(LOG_QUEUE_CAPACITY + 500) {
+            sink.write_all(format!("line {i}\n").as_bytes()).unwrap();
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "non-blocking write took too long: {:?}",
+            started.elapsed()
+        );
+        sink.flush().unwrap();
+        let meta = std::fs::metadata(&p).unwrap();
+        assert!(meta.len() > 0 || sink.dropped_records() > 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -233,6 +233,53 @@ pub(super) mod hook_move_state {
         }
     }
 
+    /// Recovery for macOS where `CGWarpMouseCursorPosition` often warps silently
+    /// without injecting a synthetic `MouseMoved` echo into `HIDEventTap`.
+    /// When the user moves during/right after a large warp (`|wx - lx| > 32` or
+    /// `|wy - ly| > 32`), the next real event lands near `(wx, wy)` rather than
+    /// on it; this consumes the pending warp, re-anchors `LAST_MOVE_POS` at
+    /// `(x, y)`, and returns the hand displacement from the warp target
+    /// `(x - wx, y - wy)` instead of a spurious teleport delta from `(lx, ly)`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(in crate::platform) fn consume_silent_warp_delta(x: i32, y: i32) -> Option<(i32, i32)> {
+        use std::sync::atomic::Ordering;
+        if !super::PENDING_WARP_VALID.load(Ordering::SeqCst) {
+            return None;
+        }
+        if !super::warp_marker_fresh() {
+            super::PENDING_WARP_VALID.store(false, Ordering::SeqCst);
+            return None;
+        }
+        let wx = super::PENDING_WARP_X.load(Ordering::SeqCst);
+        let wy = super::PENDING_WARP_Y.load(Ordering::SeqCst);
+        LAST_MOVE_POS.with(|p| {
+            let mut p = p.borrow_mut();
+            let (lx, ly) = (*p)?;
+            let warp_jump_x = (wx - lx).abs();
+            let warp_jump_y = (wy - ly).abs();
+            if warp_jump_x <= 32 && warp_jump_y <= 32 {
+                return None;
+            }
+            let dx_warp = x - wx;
+            let dy_warp = y - wy;
+            let dx_last = x - lx;
+            let dy_last = y - ly;
+            let dist_warp = dx_warp.abs().saturating_add(dy_warp.abs());
+            let dist_last = dx_last.abs().saturating_add(dy_last.abs());
+            if dx_warp.abs() <= 160
+                && dy_warp.abs() <= 160
+                && dist_warp < dist_last
+                && (dx_last.abs() >= warp_jump_x / 2 || dy_last.abs() >= warp_jump_y / 2)
+            {
+                super::PENDING_WARP_VALID.store(false, Ordering::SeqCst);
+                *p = Some((x, y));
+                Some((dx_warp, dy_warp))
+            } else {
+                None
+            }
+        })
+    }
+
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(in crate::platform) fn has_baseline() -> bool {
         LAST_MOVE_POS.with(|p| p.borrow().is_some())
@@ -274,7 +321,7 @@ pub(super) mod hook_move_state {
 /// single-thread ordering. Compiled only where its callers exist (the
 /// macOS-test warp replays); on other targets the caller-less helper would
 /// be dead code under `-D warnings`.
-#[cfg(all(target_os = "macos", test))]
+#[cfg(all(any(windows, target_os = "macos"), test))]
 pub(super) fn warp_state_test_gate() -> std::sync::MutexGuard<'static, ()> {
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -301,10 +348,11 @@ pub(super) fn clamped_axis_delta(pos: i32, pos_delta: i32, hid_delta: i32, exten
     }
 }
 
-/// Rate limiter shared by the rehide guard and the tap re-enable warning:
+/// Rate limiter shared by the rehide guard, tap re-enable log, and slow SendInput warning:
 /// due when `interval_ms` elapsed since `last_ms`, when it never fired
 /// (`last_ms == 0`), or when the clock went backwards.
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(super) fn due_after(now_ms: u64, last_ms: u64, interval_ms: u64) -> bool {
     last_ms == 0 || now_ms < last_ms || now_ms - last_ms >= interval_ms
 }
@@ -510,7 +558,7 @@ pub fn set_mouse_cursor_associated(associated: bool) {
             //    after a Space switch); the tap now measures position deltas
             //    and the capture worker recenters per batch, Windows-style,
             //    which requires the cursor to follow the hand.
-            let _ = CGSetLocalEventsSuppressionInterval(0.0001);
+            let _ = CGSetLocalEventsSuppressionInterval(0.0);
             let _ = CGAssociateMouseAndMouseCursorPosition(true);
 
             // 4. Rehide guard: if WindowServer still draws the pointer,
