@@ -764,6 +764,7 @@ impl Node {
     }
 
     /// Handle a `RawInput::Hotkey { action_id }` inside the input capture worker.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(super) fn handle_raw_hotkey(&self, action_id: u16) {
         use crate::platform::hotkeys::*;
 

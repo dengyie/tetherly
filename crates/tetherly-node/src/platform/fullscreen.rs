@@ -4,6 +4,7 @@
 
 /// Shared pure geometry predicate: returns true if a window rect covers the entire
 /// monitor within a 2 px tolerance (excluding zero-sized rects).
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn rect_covers_monitor(win: [i32; 4], mon: [i32; 4]) -> bool {
     let [win_left, win_top, win_right, win_bottom] = win;
     let [mon_left, mon_top, mon_right, mon_bottom] = mon;
