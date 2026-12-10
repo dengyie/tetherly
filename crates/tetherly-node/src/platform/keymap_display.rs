@@ -122,6 +122,9 @@ pub enum RawInput {
         direction: i8,
     },
     EmergencyEscape,
+    Hotkey {
+        action_id: u16,
+    },
 }
 
 /// Bidirectional macOS CGKeyCode ↔ Win32 Virtual-Key mapping table.

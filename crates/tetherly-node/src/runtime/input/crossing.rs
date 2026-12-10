@@ -182,7 +182,7 @@ impl Node {
             }
             for slot in &mut live_ids[..live_len] {
                 if let Some((se, nid)) = slot.take() {
-                    if self.input_policy_allows_peer(&nid) {
+                    if self.input_policy_allows_outbound_peer(&nid) {
                         hop_mask |= se.bit();
                     }
                 }
@@ -558,6 +558,9 @@ impl Node {
             dl.map(|d| std::time::Instant::now() < d).unwrap_or(false)
         };
         let engine_seat_before = self.input_engine_seat();
+        if engine_seat_before == CursorSeat::Local && self.is_input_outbound_blocked() {
+            return Ok((None, CursorSeat::Local));
+        }
         let policy_edge = self.policy_edge_str();
         // Multi-neighbor topology hub: while in the Local seat with no legacy
         // single-edge override, switch the pre-armed outbound channel/grant to
@@ -758,6 +761,11 @@ impl Node {
             None
         };
 
+        let crossing_modifier = crate::store::CrossingModifier::from_u8(
+            self.shared
+                .input_crossing_modifier
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
         let (edge, remote_hop, mut events, current_seat, local_pos, lmb_down, _active_edge) = {
             let mut server = self.shared.input_engine.lock().expect("engine");
             server.resize(width, height);
@@ -843,7 +851,35 @@ impl Node {
                 tetherly_core::ScreenEdge::Left if x <= 2 || (x <= 8 && dx < 0) => (0, y),
                 _ => (x, y),
             };
-            let edge = server.local_move_delta(target_x, target_y, dx, dy);
+            let near_active_edge = match active_edge {
+                tetherly_core::ScreenEdge::Right => {
+                    target_x >= width || x >= width.saturating_sub(8)
+                }
+                tetherly_core::ScreenEdge::Left => target_x <= 0 || x <= 8,
+                tetherly_core::ScreenEdge::Top => target_y <= 0 || y <= 8,
+                tetherly_core::ScreenEdge::Bottom => {
+                    target_y >= height || y >= height.saturating_sub(8)
+                }
+            };
+            let corner_lock_active = cfg.corner_lock_size_px > 0
+                && width.min(height) >= (cfg.corner_lock_size_px as i32).saturating_mul(3);
+            let block_local_cross = server.seat() == CursorSeat::Local
+                && near_active_edge
+                && ((corner_lock_active
+                    && tetherly_core::TopologyValidator::is_in_corner_zone(
+                        x,
+                        y,
+                        width as u32,
+                        height as u32,
+                        cfg.corner_lock_size_px,
+                    ))
+                    || (crossing_modifier != crate::store::CrossingModifier::None
+                        && !crate::platform::is_crossing_modifier_held(crossing_modifier)));
+            let edge = if block_local_cross {
+                None
+            } else {
+                server.local_move_delta(target_x, target_y, dx, dy)
+            };
             let remote_hop = server.take_remote_hop();
             if let Some(e) = edge {
                 tracing::info!(

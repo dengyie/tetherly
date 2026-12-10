@@ -18,6 +18,8 @@ use serde::Deserialize;
 pub enum TrayState {
     /// Seat is local: input stays on this machine.
     Local,
+    /// Input is explicitly or automatically locked to the local screen.
+    Locked,
     /// A remote peer holds the input (`seat == "remote"`).
     Remote,
     /// Sharing paused (input disabled via the pause switch).
@@ -30,6 +32,7 @@ impl TrayState {
     pub fn as_str(&self) -> &'static str {
         match self {
             TrayState::Local => "local",
+            TrayState::Locked => "locked",
             TrayState::Remote => "remote",
             TrayState::Paused => "paused",
             TrayState::Offline => "offline",
@@ -40,6 +43,7 @@ impl TrayState {
     pub fn tooltip(&self, peer: Option<&str>) -> String {
         match self {
             TrayState::Local => "Tetherly · 键鼠在本机".into(),
+            TrayState::Locked => "Tetherly · 键鼠已锁定在本机".into(),
             TrayState::Remote => match peer {
                 Some(p) => format!("Tetherly · 键鼠在 {p}"),
                 None => "Tetherly · 键鼠被远端接管".into(),
@@ -73,6 +77,8 @@ pub fn offline_reason_tooltip(reason: crate::events::OfflineReason) -> &'static 
 /// Pure enablement and label state for native tray menu items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrayMenuState {
+    pub lock_enabled: bool,
+    pub lock_label: &'static str,
     pub toggle_enabled: bool,
     pub toggle_label: &'static str,
     pub sync_clip_enabled: bool,
@@ -85,6 +91,11 @@ impl TrayMenuState {
     pub fn for_state(state: TrayState, reclaim_allowed: bool) -> Self {
         let online = state != TrayState::Offline;
         Self {
+            lock_enabled: online,
+            lock_label: match state {
+                TrayState::Locked => "解除键鼠锁定",
+                _ => "锁定键鼠在本机",
+            },
             toggle_enabled: online,
             toggle_label: match state {
                 TrayState::Paused => "恢复共享",
@@ -117,6 +128,12 @@ pub struct TrayFold {
     /// `input.cursor_here` (`true` on target while driven by controller).
     #[serde(default)]
     cursor_here: Option<bool>,
+    /// `input.locked` (`true` when locked manually or by foreground fullscreen app).
+    #[serde(default)]
+    locked: Option<bool>,
+    /// `input.lock_reason` (`"manual"` | `"fullscreen"`).
+    #[serde(default)]
+    lock_reason: Option<String>,
     /// Device ID -> friendly name map folded from `snapshot` / `device.updated`.
     #[serde(skip)]
     device_names: std::collections::HashMap<String, String>,
@@ -148,6 +165,8 @@ impl TrayFold {
                     self.peer = v.input.peer;
                     self.role = v.input.role;
                     self.cursor_here = v.input.cursor_here;
+                    self.locked = v.input.locked;
+                    self.lock_reason = v.input.lock_reason;
                     self.device_online.clear();
                     self.device_names.clear();
                     for d in v.devices {
@@ -166,6 +185,8 @@ impl TrayFold {
                     self.peer = v.peer;
                     self.role = v.role;
                     self.cursor_here = v.cursor_here;
+                    self.locked = v.locked;
+                    self.lock_reason = v.lock_reason;
                     return true;
                 }
                 false
@@ -221,6 +242,9 @@ impl TrayFold {
         if self.advertise == Some(false) {
             return TrayState::Paused;
         }
+        if self.locked == Some(true) {
+            return TrayState::Locked;
+        }
         TrayState::Local
     }
 
@@ -246,6 +270,10 @@ impl TrayFold {
         let peer_name = self.peer_display();
         match (state, peer_name) {
             (TrayState::Local, _) => "键鼠在本机".to_string(),
+            (TrayState::Locked, _) if self.lock_reason.as_deref() == Some("fullscreen") => {
+                "全屏自动锁定在本机".to_string()
+            }
+            (TrayState::Locked, _) => "键鼠已锁定在本机".to_string(),
             (TrayState::Remote, Some(p)) if self.is_target_driven() => format!("由 {p} 控制本机"),
             (TrayState::Remote, Some(p)) => format!("键鼠在 {p}"),
             (TrayState::Remote, None) => "键鼠被远端接管".to_string(),
@@ -257,6 +285,9 @@ impl TrayFold {
     /// Role-aware tray hover tooltip.
     pub fn tooltip_line(&self, link_up: bool) -> String {
         let state = self.state(link_up);
+        if state == TrayState::Locked && self.lock_reason.as_deref() == Some("fullscreen") {
+            return "Tetherly · 全屏应用自动锁定在本机".into();
+        }
         if state == TrayState::Remote && self.is_target_driven() {
             if let Some(p) = self.peer_display() {
                 return format!("Tetherly · 由 {p} 控制本机");
@@ -326,14 +357,19 @@ struct InputSlice {
     role: Option<String>,
     #[serde(default)]
     cursor_here: Option<bool>,
+    #[serde(default)]
+    locked: Option<bool>,
+    #[serde(default)]
+    lock_reason: Option<String>,
 }
 
 /// The status-tint colors per tray state, as (r, g, b): green = all good on
-/// this machine, amber = a peer holds the wheel, gray = paused, red = the
-/// daemon link is down.
+/// this machine, blue = locked to local screen, amber = a peer holds the wheel,
+/// gray = paused, red = the daemon link is down.
 pub fn tint(state: TrayState) -> (u8, u8, u8) {
     match state {
         TrayState::Local => (94, 214, 178),
+        TrayState::Locked => (59, 130, 246),
         TrayState::Remote => (255, 176, 59),
         TrayState::Paused => (120, 130, 145),
         TrayState::Offline => (170, 60, 60),
@@ -723,9 +759,39 @@ mod tests {
     #[test]
     fn state_names_are_stable() {
         assert_eq!(TrayState::Local.as_str(), "local");
+        assert_eq!(TrayState::Locked.as_str(), "locked");
         assert_eq!(TrayState::Remote.as_str(), "remote");
         assert_eq!(TrayState::Paused.as_str(), "paused");
         assert_eq!(TrayState::Offline.as_str(), "offline");
+    }
+
+    #[test]
+    fn locked_fold_and_menu_state() {
+        let mut f = TrayFold::default();
+        f.apply(
+            "input.changed",
+            &json!({
+                "seat": "local",
+                "locked": true,
+                "lock_reason": "manual"
+            }),
+        );
+        assert_eq!(f.state(true), TrayState::Locked);
+        assert_eq!(f.status_line(true), "键鼠已锁定在本机");
+        let menu = TrayMenuState::for_state(TrayState::Locked, false);
+        assert!(menu.lock_enabled);
+        assert_eq!(menu.lock_label, "解除键鼠锁定");
+
+        f.apply(
+            "input.changed",
+            &json!({
+                "seat": "local",
+                "locked": true,
+                "lock_reason": "fullscreen"
+            }),
+        );
+        assert_eq!(f.status_line(true), "全屏自动锁定在本机");
+        assert_eq!(f.tooltip_line(true), "Tetherly · 全屏应用自动锁定在本机");
     }
 
     #[test]
@@ -742,6 +808,7 @@ mod tests {
     fn tint_colors_are_distinct_per_state() {
         let ts = [
             tint(TrayState::Local),
+            tint(TrayState::Locked),
             tint(TrayState::Remote),
             tint(TrayState::Paused),
             tint(TrayState::Offline),

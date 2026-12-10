@@ -34,6 +34,8 @@ impl Node {
             Some("virtual peripheral sharing disabled".to_string())
         } else if !policy.allow_inbound_control {
             Some("inbound input control rejected by target policy".to_string())
+        } else if self.is_input_inbound_blocked() {
+            Some("peer locked to local screen".to_string())
         } else if !policy.is_peer_eligible(&profile) {
             Some("peer ineligible under input policy filters".to_string())
         } else if self.remote_session_locks_local_roaming() {
@@ -824,7 +826,7 @@ impl Node {
             ));
         }
         let profile = self.peer_profile(&peer_id);
-        if !policy.is_peer_eligible(&profile) {
+        if !policy.is_outbound_peer_eligible(&profile) {
             return Err(CoreError::InvalidPayload(
                 "peer not eligible under input policy".to_string(),
             ));
@@ -1168,13 +1170,13 @@ impl Node {
         (p.enabled, p.allow_keyboard, p.allow_mouse)
     }
 
-    pub(super) fn input_policy_allows_peer(&self, peer_id: &DeviceId) -> bool {
+    pub(super) fn input_policy_allows_outbound_peer(&self, peer_id: &DeviceId) -> bool {
         let profile = self.peer_profile(peer_id);
         self.shared
             .input_policy
             .lock()
             .expect("input_policy")
-            .is_peer_eligible(&profile)
+            .is_outbound_peer_eligible(&profile)
     }
 
     /// Status and configuration report for input policy.
@@ -1198,18 +1200,54 @@ impl Node {
         // would be remapped differently and the remote key stays stuck
         // until the next seat change; a Leave+Enter cycle flushes all held
         // inputs on the client and re-enters at the same position.
-        let keymap_changed = self.input_policy().keymap != policy.keymap;
+        let prev_policy = self.input_policy();
+        let keymap_changed = prev_policy.keymap != policy.keymap;
+        let lock_mode_changed = prev_policy.lock_mode != policy.lock_mode;
         save_input_policy(&self.shared.cfg.data_dir, &policy)
             .map_err(|e| CoreError::File(format!("failed to save input_policy.json: {e}")))?;
         *self.shared.input_policy.lock().expect("input_policy") = policy.clone();
         self.shared
+            .input_policy_enabled
+            .store(policy.enabled, Ordering::Release);
+        self.shared
+            .input_allow_inbound
+            .store(policy.allow_inbound_control, Ordering::Release);
+        self.shared.input_lock_mode_both.store(
+            policy.lock_mode == crate::store::InputLockMode::Both,
+            Ordering::Release,
+        );
+        self.shared
+            .input_crossing_modifier
+            .store(policy.crossing_modifier.as_u8(), Ordering::Release);
+        self.shared
             .input_policy_version
             .fetch_add(1, Ordering::Release);
+        if self.is_input_capture_active() {
+            crate::platform::hotkeys::set_hotkey_release_enabled(policy.hotkey_release_enabled);
+        }
         self.shared
             .input_engine
             .lock()
             .expect("engine")
             .set_edge(policy.resolved_edge());
+
+        if !policy.enabled && self.input_engine_seat() == CursorSeat::Remote {
+            let (cx, cy) = self.rescue_seat_to_local(false);
+            crate::platform::warp_mouse_position(cx, cy);
+        } else if lock_mode_changed && self.input_lock_snapshot().locked {
+            let peer = self
+                .shared
+                .input_peer
+                .lock()
+                .expect("input_peer")
+                .as_ref()
+                .map(|p| p.to_string());
+            self.emit(UiEvent::input_seat_changed(
+                self.input_seat_str(),
+                self.input_channel_open_sync(),
+                peer,
+            ));
+        }
 
         if keymap_changed && self.input_channel_open_sync() {
             let events = {

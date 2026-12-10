@@ -129,24 +129,39 @@
   const away = $derived(cursorAway(input.input));
   const driving = $derived(isDriving(input.input));
   const driven = $derived(isDriven(input.input));
+  const locked = $derived(Boolean(input.input?.locked));
+  const lockReason = $derived(input.input?.lock_reason ?? null);
+  const lockMode = $derived(input.input?.lock_mode ?? "outbound_only");
+  const lockExpiresAtMs = $derived(input.input?.lock_expires_at_ms ?? null);
+  const lockRemainingMin = $derived(
+    lockExpiresAtMs != null && lockExpiresAtMs > Date.now()
+      ? Math.max(1, Math.ceil((lockExpiresAtMs - Date.now()) / 60_000))
+      : null,
+  );
   const peer = $derived(peerName(input.input, devices.byId));
   const stateLine = $derived.by(() => {
     if (link !== "live") return link === "offline" ? "daemon 未连接" : "重新同步…";
     if (!input.input) return "…";
     if (away) return peer ? `键鼠在 ${peer}` : "键鼠在对端";
+    if (locked) return lockReason === "fullscreen" ? "全屏自动锁定" : "键鼠已锁定本机";
     if (paused) return "共享已暂停";
     return "键鼠在本机";
   });
   const stateSub = $derived.by(() => {
     if (link !== "live") return "等待本机 daemon";
+    if (locked && !away) {
+      if (lockRemainingMin != null) return `定时锁定剩余约 ${lockRemainingMin} 分钟`;
+      return lockMode === "both" ? "双向禁止跨入与跨出" : "仅禁止本机跨出";
+    }
     if (paused) return "设备对局域网不可见";
     if (away) return driving ? "点击「收回键鼠」或 Ctrl+Alt+Esc 收回" : "对端推到屏幕边缘即可跨到本机";
     if (driven) return `${peer ?? "对端"} 正在控制本机`;
     return online.length === 0 ? "共享中 · 等待设备" : `共享中 · ${online.length} 台在线`;
   });
-  const tone = $derived(link !== "live" ? "err" : paused ? "warn" : away || driven ? "info" : "ok");
+  const tone = $derived(link !== "live" ? "err" : paused ? "warn" : away || driven || locked ? "info" : "ok");
 
   let toggling = $state(false);
+  let locking = $state(false);
   let reclaiming = $state(false);
   let syncing = $state(false);
   let stoppingRemote = $state(false);
@@ -245,6 +260,22 @@
       actionError = e instanceof Error ? e.message : String(e);
     } finally {
       reclaiming = false;
+    }
+  }
+
+  async function toggleLock(durationSecs?: number) {
+    if (!api || locking || link !== "live") return;
+    locking = true;
+    actionError = null;
+    try {
+      const rep = await api.setInputLock(
+        durationSecs === undefined ? { toggle: true } : { locked: true, duration_secs: durationSecs },
+      );
+      showStatus(rep.locked ? "已锁定键鼠在本机" : "已解锁，恢复跨屏");
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
+    } finally {
+      locking = false;
     }
   }
 
@@ -603,6 +634,48 @@
               onclick={toggleShare}
               data-testid="tray-toggle"
             >{paused ? "恢复发现" : "暂停发现"}</button>
+          </div>
+        </div>
+        <div class="row compact">
+          <button
+            type="button"
+            class="btn btn-sm {locked ? 'btn-primary' : ''}"
+            disabled={!api || locking || link !== "live"}
+            aria-busy={locking}
+            onclick={() => void toggleLock()}
+            data-testid="tray-lock-toggle"
+          >
+            <Icon name={locked ? "unlock" : "lock"} size={12} />
+            <span>{locked ? "解锁跨屏" : "锁在本机"}</span>
+          </button>
+          <div class="ml-auto flex items-center gap-1">
+            {#if !locked}
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={!api || locking || link !== "live"}
+                onclick={() => void toggleLock(900)}
+                data-testid="tray-lock-15m"
+              >15分</button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={!api || locking || link !== "live"}
+                onclick={() => void toggleLock(3600)}
+                data-testid="tray-lock-1h"
+              >1小时</button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={!api || locking || link !== "live"}
+                onclick={() => void toggleLock(0)}
+                data-testid="tray-lock-forever"
+              >一直</button>
+            {:else if lockRemainingMin != null}
+              <span class="badge mono">{lockRemainingMin} 分钟后解锁</span>
+            {:else}
+              <span class="badge">{lockReason === "fullscreen" ? "全屏锁定中" : lockMode === "both" ? "双向全锁" : "仅锁跨出"}</span>
+            {/if}
           </div>
         </div>
       </section>

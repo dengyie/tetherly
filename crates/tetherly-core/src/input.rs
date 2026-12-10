@@ -1266,6 +1266,7 @@ impl InputServer {
         local_return_edges: [Option<ScreenEdge>; 4],
     ) {
         self.seat = CursorSeat::Remote;
+        self.session_mode = false;
         self.remote_entered_at = Some(std::time::Instant::now());
         self.remote_peak_depth = 0;
         self.reset_stint_balance();
@@ -1286,6 +1287,29 @@ impl InputServer {
             x: self.rem_x,
             y: self.rem_y,
         });
+    }
+
+    /// Direct hotkey jump to the center of a target peer screen while preserving
+    /// full edge roaming (unlike `force_remote_center` which locks `session_mode`).
+    pub fn enter_remote_center_roaming(
+        &mut self,
+        entry_edge: ScreenEdge,
+        remote_screen: Option<(i32, i32)>,
+        return_mask: u8,
+        hop_mask: u8,
+        local_return_edges: [Option<ScreenEdge>; 4],
+    ) {
+        self.enter_remote_hop(
+            entry_edge,
+            SCREEN_UNITS / 2,
+            SCREEN_UNITS / 2,
+            remote_screen,
+            return_mask,
+            hop_mask,
+            local_return_edges,
+        );
+        // Center placement is already deep in the interior away from any edge.
+        self.remote_interior = true;
     }
 
     /// Measure raw push delta, boundary contact, and pre/post interior depth
@@ -3649,6 +3673,38 @@ mod tests {
         cli.set_allow_keyboard(true);
         cli.apply(InputEvent::unicode(3, '字' as u32)).unwrap();
         assert_eq!(cli.sink().unicode_chars, vec!['字' as u32]);
+    }
+
+    #[test]
+    fn enter_remote_center_roaming_allows_edge_return() {
+        let mut srv = InputServer::new(1920, 1080);
+        srv.set_entry_return_grace(std::time::Duration::ZERO);
+        srv.enter_remote_center_roaming(
+            ScreenEdge::Left,
+            Some((1920, 1080)),
+            ScreenEdge::Left.bit(),
+            0,
+            [Some(ScreenEdge::Right), None, None, None],
+        );
+        assert_eq!(srv.seat(), CursorSeat::Remote);
+        assert_eq!(srv.remote_pos(), (SCREEN_UNITS / 2, SCREEN_UNITS / 2));
+        let drained: Vec<InputKind> = srv.drain().into_iter().map(|e| e.kind).collect();
+        assert_eq!(
+            drained,
+            vec![
+                InputKind::Enter,
+                InputKind::Move {
+                    x: SCREEN_UNITS / 2,
+                    y: SCREEN_UNITS / 2,
+                },
+            ]
+        );
+        // Move to left boundary (from center 5000 in 10000 scale = 960px), staying in Remote, then push past FAR_PUSH_RETURN_PX (12px).
+        assert_eq!(srv.local_move_delta(960, 540, -960, 0), None);
+        assert_eq!(srv.seat(), CursorSeat::Remote);
+        let crossed = srv.local_move_delta(960, 540, -30, 0);
+        assert_eq!(crossed, Some(ScreenEdge::Right));
+        assert_eq!(srv.seat(), CursorSeat::Local);
     }
 
     #[test]
