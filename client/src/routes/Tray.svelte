@@ -82,7 +82,7 @@
   import type { LinkState } from "../lib/transport/transport";
   import type { SettingsState } from "../lib/stores/settings";
   import type { Api } from "../lib/api/client";
-  import { copyToClipboard } from "../lib/pairing";
+  import { copyToClipboard, pairUriContainsRelayToken } from "../lib/pairing";
   import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qr";
   import { onMount, untrack } from "svelte";
   import { emitter } from "../lib/transport/traybridge";
@@ -92,6 +92,7 @@
   import { brandLogo, brandName } from "../lib/brand";
   import EditableHeading from "../lib/ui/EditableHeading.svelte";
   import Icon from "../lib/ui/Icon.svelte";
+  import AlertBanner from "../lib/ui/AlertBanner.svelte";
 
   let {
     devices,
@@ -196,6 +197,8 @@
 
   const trayPinActive = $derived(pairing.pairing?.pin_active === true);
   const effectiveTrayPinActive = $derived(trayPinActive || Boolean(trayPin));
+  const trayQrContainsRelayToken = $derived(pairUriContainsRelayToken(trayPinGrant?.pair_uri));
+
   const trayQrSvg = $derived.by(() => {
     if (!trayPin || !trayPinGrant?.pair_uri) return null;
     const matrix = encodeQrMatrix(trayPinGrant.pair_uri);
@@ -866,6 +869,15 @@
                   >
                     <path d={trayQrSvg.path} fill="currentColor" />
                   </svg>
+                </div>
+              {/if}
+              {#if trayQrContainsRelayToken}
+                <div class="w-full text-left" data-testid="tray-pair-relay-token-warning">
+                  <AlertBanner
+                    tone="warning"
+                    title="二维码含共享 relay token"
+                    description="仅通过受信任渠道分享；若泄露，请轮换 relay token 并重新配对。"
+                  />
                 </div>
               {/if}
               <div class="mono text-[18px] font-semibold tracking-[0.22em] select-all" data-testid="tray-pair-pin">{trayPin}</div>

@@ -373,7 +373,7 @@ describe("app flows over MockTransport", () => {
     pair.pairing = { pin_active: true, pin_expires_in_secs: 120 };
 
     const tWithPin = new MockTransport((method, path) => {
-      if (method === "GET" && path === "/api/v1/pairing/pin") return { pin: "87654321", expires_in_secs: 120 };
+      if (method === "GET" && path === "/api/v1/pairing/pin") return { pin: "87654321", expires_in_secs: 120, pair_uri: "tetherly://pair?addrs=10.0.0.5&port=45717&pin=87654321&relay_addr=relay.example&relay_token=overview-test-token", addrs: ["10.0.0.5"], port: 45717, relay_addr: "relay.example" };
       return t.request(method, path);
     });
 
@@ -404,6 +404,8 @@ describe("app flows over MockTransport", () => {
     // copyPin fallback via execCommand when clipboard.writeText rejects.
     await fireEvent.click(screen.getByRole("button", { name: "显示 PIN" }));
     await waitFor(() => expect(screen.getByLabelText("复制 PIN")).toBeTruthy());
+    expect(screen.getByTestId("pair-qr-relay-token-warning").textContent).toContain("包含共享 relay token");
+    expect(screen.queryByText("overview-test-token")).toBeNull();
     await fireEvent.click(screen.getByLabelText("复制 PIN"));
     await waitFor(() => expect(execMock).toHaveBeenCalledWith("copy"));
   });
@@ -1528,6 +1530,8 @@ describe("app flows over MockTransport", () => {
 
   it("flow: topbar 配对设备 opens PairingModal, auto-generates QR/PIN, rotates/revokes, and shows completion banner on new peer", async () => {
     let rotateSeq = 0;
+    const relayPairUri = (pin: string) =>
+      `tetherly://pair?addrs=192.168.1.50&port=45717&pin=${pin}&name=mac&relay=relay.example.com%3A45721&device_id=tdev_mac&relay_token=shared-test-token`;
     const t = new MockTransport((method, path) => {
       if (method === "POST" && path === "/api/v1/pairing/pin/rotate") {
         rotateSeq += 1;
@@ -1535,9 +1539,11 @@ describe("app flows over MockTransport", () => {
         return {
           pin,
           expires_in_secs: 180,
-          pair_uri: `tetherly://pair?addrs=192.168.1.50&port=45717&pin=${pin}&name=mac`,
+          pair_uri: relayPairUri(pin),
           addrs: ["192.168.1.50"],
           port: 45717,
+          relay_addr: "relay.example.com:45721",
+          device_id: "tdev_mac",
         };
       }
       if (method === "DELETE" && path === "/api/v1/pairing/pin") return undefined;
@@ -1556,6 +1562,10 @@ describe("app flows over MockTransport", () => {
     await waitFor(() => expect(screen.getByTestId("pairing-modal")).toBeTruthy());
     await waitFor(() => expect(screen.getByTestId("pairing-modal-qr")).toBeTruthy());
     expect(screen.getByTestId("pairing-modal-pin").textContent).toBe("84920193");
+    expect(screen.getByTestId("pairing-modal-relay-token-warning").textContent).toContain(
+      "二维码和配对链接包含共享 relay token",
+    );
+    expect(screen.queryByText("shared-test-token")).toBeNull();
 
     t.emit({ id: 2, type: "pairing.changed", data: { pin_active: true, pin_expires_in_secs: 180 } });
 
@@ -1628,6 +1638,7 @@ describe("app flows over MockTransport", () => {
       await fireEvent.click(await screen.findByTestId("devices-open-pair-qr"));
       await waitFor(() => expect(screen.getByTestId("pairing-modal")).toBeTruthy());
       await waitFor(() => expect(screen.getByTestId("pairing-modal-pin").textContent).toBe("13572468"));
+      expect(screen.queryByTestId("pairing-modal-relay-token-warning")).toBeNull();
       await fireEvent.click(screen.getByRole("button", { name: "关闭配对窗口" }));
       await waitFor(() => expect(screen.queryByTestId("pairing-modal")).toBeNull());
 

@@ -4,6 +4,8 @@
 
 All Control, Screen, Input, and File channels remain end-to-end encrypted with Noise inside the relayed TCP stream; the relay only reads bounded ASCII `TRLY1` control lines (`REGISTER`, `DIAL`, `ACCEPT`, `PING`/`PONG`) and forwards raw ciphertext bytes.
 
+The shared access token is optional for compatibility. When it is unset, relay control commands are unauthenticated; always configure a strong token before exposing the listener publicly. A configured token is included in pairing QR codes and links, so treat them as credentials.
+
 ## 1. Quick Start (Binary)
 
 Download `tetherly-relay-<platform>` from GitHub Releases (or build with `cargo build --release --locked -p tetherly-node --bin tetherly-relay`):
@@ -17,7 +19,7 @@ tetherly-relay \
 
 CLI options:
 - `--listen <addr>` (default `0.0.0.0:45721`): TCP rendezvous/data port.
-- `--token <secret>` (or `TETHERLY_RELAY_TOKEN` env): optional shared access token.
+- `--token <secret>` (or `TETHERLY_RELAY_TOKEN` env): optional shared access token; required in practice for a public listener.
 - `--max-pending <n>` (default `32`): max pending rendezvous requests per host.
 - `--max-connections <n>` (default `4096`): max concurrent TCP sockets.
 - `--max-hosts <n>` (default `1024`): max simultaneously registered host devices.
@@ -60,5 +62,16 @@ sudo systemctl status tetherly-relay
 ## 4. Firewall & Client Setup
 
 1. Allow inbound TCP on port `45721` (`ufw allow 45721/tcp`). Keep `--metrics-listen` bound to `127.0.0.1:9090` unless scraped inside a private VPC.
-2. On Tetherly Desktop (`Settings -> Network -> Self-hosted Blind Relay`), enter `<relay-host>:45721` and your optional token, then enable it.
-3. Pair or reconnect from Tetherly Android; the pairing QR code embeds your configured relay address automatically.
+2. On Tetherly Desktop (`Settings -> Network -> Self-hosted Blind Relay`), enter `<relay-host>:45721` and the same shared token configured on the relay server, then enable it.
+3. Pair or reconnect from Tetherly Android. The pairing QR/link includes the configured relay address and, when set on Desktop, the shared token. Android saves the token with the matching host; rescanning a QR with the same `device_id` updates that saved host.
+
+## 5. Token Rotation & Exposure Response
+
+The relay accepts one configured token at a time; it does not support an overlap period for old and new tokens. Coordinate rotation as a maintenance change because clients using the old token cannot register or reconnect after the server switches.
+
+1. Generate a new high-entropy token and update `TETHERLY_RELAY_TOKEN` (or `--token`) in the relay service configuration.
+2. Restart the relay service so it loads the new token. Active relay tunnels will close during the restart.
+3. Update the token in every connected Tetherly Desktop node under `Settings -> Network -> Self-hosted Blind Relay`. The node persists the configuration and retries registration with the new token.
+4. Rotate the pairing PIN on each Desktop node and issue a fresh QR/link. On Android, scan the new QR to replace the saved host credentials and reconnect; matching `device_id` updates the existing entry rather than creating a duplicate.
+
+If a QR or link may have leaked, rotate the relay token even if its PIN has expired or been revoked: PIN revocation does not invalidate the shared relay token. Do not put the token in logs, screenshots, tickets, or chat messages.

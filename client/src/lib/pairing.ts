@@ -13,6 +13,16 @@ export function normalizeDialRequest(rawTarget: string, rawPin: string): DialReq
   return { addr: null, peer: t, pin };
 }
 
+/** Return whether a pairing URI embeds the shared relay credential. */
+export function pairUriContainsRelayToken(uri: string | null | undefined): boolean {
+  if (!uri) return false;
+  try {
+    return new URL(uri).searchParams.has("relay_token");
+  } catch {
+    return false;
+  }
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {

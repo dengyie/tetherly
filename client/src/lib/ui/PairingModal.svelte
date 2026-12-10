@@ -4,7 +4,7 @@
   import { untrack } from "svelte";
   import type { Api } from "../api/client";
   import type { Device, PinGrant } from "../api/gen/api";
-  import { copyToClipboard, normalizeDialRequest } from "../pairing";
+  import { copyToClipboard, normalizeDialRequest, pairUriContainsRelayToken } from "../pairing";
   import { encodeQrMatrix, qrMatrixToSvgPath } from "../qr";
   import { supportsPhoneMirror } from "../remote/phoneMirror";
   import { deviceDisplayName, type DevicesState } from "../stores/devices";
@@ -71,6 +71,7 @@
     const matrix = encodeQrMatrix(pinGrant.pair_uri);
     return matrix ? qrMatrixToSvgPath(matrix) : null;
   });
+  const qrContainsRelayToken = $derived(pairUriContainsRelayToken(pinGrant?.pair_uri));
 
   async function runPin(op: () => Promise<PinGrant | null>) {
     pinBusy = true;
@@ -419,6 +420,16 @@
               <div class="text-xs text-[var(--fg-2)]">
                 打开手机端 Tetherly → 点击「扫码配对」对准上方二维码即可一键配对连接。
               </div>
+
+              {#if qrContainsRelayToken}
+                <div class="w-full text-left" data-testid="pairing-modal-relay-token-warning">
+                  <AlertBanner
+                    tone="warning"
+                    title="二维码和配对链接包含共享 relay token"
+                    description="仅通过受信任渠道分享。若泄露，请轮换 relay 服务端 token、撤销 PIN 并重新配对；仅撤销 PIN 不会使共享 token 失效。"
+                  />
+                </div>
+              {/if}
 
               {#if pinGrant?.addrs && pinGrant.addrs.length > 0}
                 <div class="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[var(--muted)]">

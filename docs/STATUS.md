@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-11，基于远端 `main` `881c1bc31639a03aea22a50c6c6b1a6577d5b9d3`、tag `v0.6.11`、CI `48589148982` 和 release workflow `48589181312`。实现、契约、测试、workflow、tag、health/readiness 和 smoke 证据优先于本页摘要；未确认的现场版本来源不会被写成已验证部署。
+> 这是仓库唯一的当前事实入口。维护于 2026-12-11；本轮代码基线是 PR #38 合入后的 `main` `f97124d2587840c87343b3041e475758d84f9145`，正式发布仍为 tag `v0.6.11`（版本提交 `881c1bc31639a03aea22a50c6c6b1a6577d5b9d3`）。PR #38 合入后 CI `48615613152` 与 v0.6.11 CI/release `48589148982` / `48589181312` 均成功。实现、契约、测试、workflow、tag、health/readiness 和 smoke 证据优先于本页摘要；未确认的现场版本来源不会被写成已验证部署。
 
 ## 项目目标与边界
 
@@ -11,10 +11,10 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | 项目 | 当前事实 |
 |---|---|
 | `main` workspace 版本 | `0.6.11`；`Cargo.toml`、`client/package.json`、`client/src-tauri/tauri.conf.json` 与 Android 版本注入一致 |
-| `main` 起始基线 | `881c1bc31639a03aea22a50c6c6b1a6577d5b9d3`；PR #36 已合入；main CI `48589148982` 成功；本轮文档与 smoke 修复在此基线上迭代 |
+| 本轮代码基线 | PR #38 合入后的 `main` `f97124d2587840c87343b3041e475758d84f9145`；合入后 CI `48615613152` 成功；v0.6.11 发布版本仍来自 `881c1bc31639a03aea22a50c6c6b1a6577d5b9d3` |
 | 最新正式 release | `v0.6.11`；release workflow `48589181312` 成功；发布说明见 [`releases/v0.6.11.md`](releases/v0.6.11.md) |
 | 本轮配对功能 | PR #35 / `2a1e85c` 已合入：桌面二维码/PIN 配对、Tauri 深链接与托盘入口、Android CameraX + ZXing 离线扫码和一步自动配对 |
-| 本轮脚本改动 | `scripts/verify_cross_platform_smoke.sh` 的 PowerShell `EncodedCommand` 兼容性修复；已在四个 Windows 节点 smoke 验证 |
+| 本轮脚本改动 | `scripts/verify_cross_platform_smoke.sh` 的 PowerShell `EncodedCommand` 兼容性修复；已在三个 Windows 节点 smoke 验证 |
 
 ## 运行面与接口
 
@@ -23,8 +23,8 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 ## 配对、PIN 与中继安全边界
 
 - 初次配对使用活节点的短期 8 位 PIN；PIN 只在 SPAKE2/Argon2id 流程中使用，不进入 SSE 事件。PIN 有效期为 180 秒，可通过 v1 pairing API 轮换或撤销。
-- 桌面生成的 `tetherly://pair?...` URI 包含地址、控制端口、PIN、设备名和可选 `device_id`。启用 self-hosted blind relay 时，URI 也会包含 `relay` 和 `relay_token`；即使同时有 LAN 地址也会附带中继信息。Android 解析后把 token 保存到该主机配置。
-- Relay 是盲转发：服务端只解析有界的 `TRLY1 REGISTER` / `DIAL` / `ACCEPT` / `PING` 控制行，Control、File、Input、Screen 数据仍在 Noise 会话内端到端加密。当前 relay token 是服务级共享凭据，不是每台设备或每次配对的独立凭据；持有 token 的人可注册任意 device ID；重复 ID 会替换 relay 当前路由，令后续拨号指向新连接，也可请求拨号或接受 rendezvous。Noise 身份验证仍阻止其伪装成没有私钥的受信任设备，但共享 token 泄露会扩大拒绝服务与资源消耗面。QR 应只在受信任渠道展示，泄露后应轮换 relay token、撤销旧 PIN 并重新生成配对 URI。
+- 桌面生成的 `tetherly://pair?...` URI 包含地址、控制端口、PIN、设备名和可选 `device_id`。启用 self-hosted blind relay 时，URI 会附带 `relay` 与 `device_id`；只有桌面配置了非空 token 时才会附带 `relay_token`，即使同时有 LAN 地址也一样。Android 解析后把 token 保存到匹配的主机配置，重新扫码会按 `device_id` 更新已有主机。
+- Relay 是盲转发：服务端只解析有界的 `TRLY1 REGISTER` / `DIAL` / `ACCEPT` / `PING` 控制行，Control、File、Input、Screen 数据仍在 Noise 会话内端到端加密。当前 relay token 是服务级共享凭据，不是每台设备或每次配对的独立凭据；持 token 者可注册任意 device ID，重复 ID 会替换 relay 当前路由，使后续拨号指向新连接，并可请求拨号或接受其已知 rendezvous ID。Noise 身份验证仍要求设备私钥，因此 token 本身不能伪造受信任身份，但可造成路由劫持、拒绝服务和资源消耗。token 配置是可选的；服务端未配置 token 时，relay 控制命令不做身份校验，公网监听必须配置强 token。含 token 的二维码/链接按敏感凭据传递；泄露后协调轮换服务端与所有客户端 token、撤销 PIN、重生成 QR 并重新配对。
 - `relay_token` 目前不会从 `GET /api/v1/relay` 返回，UI 只显示是否已配置；日志、SSE 和错误响应不得包含 token 或 PIN。Relay metrics 也只报告计数，不报告凭据或载荷。
 - Android 扫码器先做轻量前缀分类，最终由 Rust `parse_pair_uri` 严格校验 authority、端口、PIN、地址和 relay 字段；不支持的二维码会回退到手动输入。当前没有实体相机/真实配对设备证据，发布验收不能把 JVM parser/前端 E2E 当作实机证明。
 
@@ -43,7 +43,7 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 ## 当前队列
 
-1. **P1：配对协议的凭据暴露治理。** 保持当前协议兼容，优先补 UI 明示“二维码包含 relay token”的提示、relay token 轮换 SOP 和一次性/设备级 token 设计评估；在有完整迁移方案前不把共享 token 静默改成另一种格式。
+1. **P1：配对协议共享 token 的影响范围。** 配对 UI 已在 QR/链接确实携带 token 时显示提醒；`deploy/relay/README.md` 已补公网 relay 鉴权说明和轮换步骤。当前 token 仍是服务级共享凭据；后续评估设备级/一次性 token 时，必须覆盖设备绑定、过期与撤销、Android 已保存主机更新、旧客户端兼容及迁移回滚，在方案和互通测试完成前保持现有协议。
 2. **P2：Android 实机配对验收。** 在实体相机、无相机设备和 relay-only 网络各跑一次扫码→保存→连接→重启恢复，记录解析失败、相机权限和 token 持久化结果。
 3. **P2：Android Pro 输入释放回归。** Android unit CI 已覆盖 dispatcher/livedrag 逻辑；仍需 Shizuku 设备断连、held key/touch 和离场回归证据。
 4. **P3：Android updater 取消/断网并发语义。** 增加可控 transport 或真机断网测试，确认取消不会留下可被误识别的 `.part`。
