@@ -21,6 +21,47 @@ $ProgressPreference = 'SilentlyContinue'
 
 $ProtectedNames = @('easytier-core', 'komari-agent', 'sshd', 'verge-mihomo', 'SRBMiner-MULTI')
 
+function Resolve-RegisteredShellPath {
+    param([string]$CommandLine)
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+        return $null
+    }
+    $exePath = if ($CommandLine -match '^\s*"([^"]+)"') {
+        $Matches[1]
+    } else {
+        ($CommandLine.Trim() -split '\s+')[0]
+    }
+    if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        return $null
+    }
+    $item = Get-Item -LiteralPath $exePath -ErrorAction SilentlyContinue
+    if (-not $item) {
+        return $null
+    }
+    $longPath = $item.FullName
+    try {
+        $fso = New-Object -ComObject Scripting.FileSystemObject
+        $longPath = $fso.GetFile($item.FullName).Path
+    } catch {
+        # Keep FullName when Scripting.FileSystemObject is unavailable.
+    }
+    $leaf = [System.IO.Path]::GetFileName($longPath)
+    if ($leaf -ieq 'tetherly-shell.exe') {
+        return $longPath
+    }
+    $vi = $item.VersionInfo
+    $origName = if ($vi -and $vi.OriginalFilename) { [string]$vi.OriginalFilename } else { '' }
+    $prodName = if ($vi -and $vi.ProductName) { [string]$vi.ProductName } else { '' }
+    if (($leaf -match '^TETHER~[0-9]+\.EXE$') -and (($origName -match 'tetherly-shell') -or ($prodName -match 'Tetherly'))) {
+        $canonicalSibling = Join-Path ([System.IO.Path]::GetDirectoryName($item.FullName)) 'tetherly-shell.exe'
+        if (Test-Path -LiteralPath $canonicalSibling -PathType Leaf) {
+            return $canonicalSibling
+        }
+        return $longPath
+    }
+    return $null
+}
+
 function Resolve-ReleaseTag {
     param(
         [string]$RequestedTag,
@@ -265,10 +306,11 @@ if (-not $SkipShellMsi -and $msiDownload) {
         Remove-Item -LiteralPath $tempMsi -Force -ErrorAction SilentlyContinue
     }
     $schemeCmd = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
-    if (-not $schemeCmd -or $schemeCmd -notmatch 'tetherly-shell\.exe') {
+    $resolvedShell = Resolve-RegisteredShellPath -CommandLine $schemeCmd
+    if (-not $resolvedShell) {
         throw "Unexpected tetherly:// URL handler after MSI install: '$schemeCmd'"
     }
-    Write-Host "    MSI exit=$($msiProc.ExitCode), tetherly:// -> $schemeCmd"
+    Write-Host "    MSI exit=$($msiProc.ExitCode), tetherly:// -> $schemeCmd (resolved: $resolvedShell)"
 }
 
 Write-Host '==> Deploying tetherly-cli.exe...'
@@ -375,10 +417,14 @@ if (-not (Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyCo
     Write-Host '==> Relaunching desktop tray shell as interactive user...'
     try {
         $schemeCmd = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
-        $shellExe = if ($schemeCmd -match '^"([^"]+)"' -and (Test-Path -LiteralPath $Matches[1])) {
-            $Matches[1]
+        $resolvedShell = Resolve-RegisteredShellPath -CommandLine $schemeCmd
+        $pfShell = Join-Path $pfDir 'tetherly-shell.exe'
+        $shellExe = if (Test-Path -LiteralPath $pfShell -PathType Leaf) {
+            $pfShell
+        } elseif ($resolvedShell) {
+            $resolvedShell
         } else {
-            Join-Path $pfDir 'tetherly-shell.exe'
+            $pfShell
         }
         $consoleUser = (Get-CimInstance Win32_ComputerSystem).UserName
         if ($consoleUser -and (Test-Path -LiteralPath $shellExe)) {
