@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`main` 当前 HEAD 为 PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`，workspace 版本 `0.6.12`。PR #42 的两项 phase5 测试时序修复已通过 PR push/PR CI 与 main CI `48665221310`。`v0.6.12` GitHub Release 于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 成功，15 件资产。Mac daemon、viewer、DMG 与 Windows daemon/CLI 已按 `SHA256SUMS` 及 GitHub asset digest 校验并部署；四端 health 均为 `0.6.12`，三台 Windows smoke 均 `19/19`。tag 仍指向发布时的 `206f1ac`；PR #42 只改测试与文档，没有改运行时二进制。实现、契约、测试、workflow、tag、release、health/readiness 和 smoke 证据优先于本页摘要；现场版本只按实际 health/readiness 和进程快照记录。
+> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`main` 最近一次代码基线为 PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`，workspace 版本 `0.6.12`。PR #42 的两项 phase5 测试时序修复已通过 PR push/PR CI 与 main CI `48665221310`。`v0.6.12` GitHub Release 于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 成功，15 件资产。Mac daemon、viewer、DMG 与 Windows daemon/CLI 已按 `SHA256SUMS` 及 GitHub asset digest 校验并部署；四端 health 均为 `0.6.12`，三台 Windows smoke 均 `19/19`。tag 仍指向发布时的 `206f1ac`；PR #42 只改测试与文档，没有改运行时二进制。实现、契约、测试、workflow、tag、release、health/readiness 和 smoke 证据优先于本页摘要；现场版本只按实际 health/readiness 和进程快照记录。
 
 ## 项目目标与边界
 
@@ -11,7 +11,7 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | 项目 | 当前事实 |
 |---|---|
 | `main` workspace 版本 | `0.6.12`；`Cargo.toml`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致；Android `versionName` 从 workspace 版本注入 |
-| `main` 基线 | PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`；PR #39 relay QR 凭据提示、PR #41 测试 deadline 修复和 PR #42 测试时序修复均已合入 |
+| `main` 最近代码基线 | PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`；PR #39 relay QR 凭据提示、PR #41 测试 deadline 修复和 PR #42 测试时序修复均已合入 |
 | 最新 tag | `v0.6.12`，tag object `dcd37909ad79ff8f1807fd60bad14b71e1085f31`，指向 `206f1ac23ea283f6542512f624842ff6d4f32fab` |
 | 最新 GitHub Release | `v0.6.12`；于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 全部成功；共 15 件资产，含 `SHA256SUMS`。上一版 `v0.6.11` 的 workflow `48589181312` 成功 |
 | main CI | PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f` 的 workflow `48665221310` 成功；PR #42 的 push/PR CI `48662872252` / `48662882479` 均成功；先前 PR #41/main CI `48639571620`、`48639699158`、`48642591491` 成功 |

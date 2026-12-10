@@ -29,7 +29,7 @@
 
 1. **完成**：文档、二维码凭据提示、smoke 脚本兼容性修复与 UTF-8 无 BOM 检查已完成。
 2. **完成**：本地前端、Playwright、Rust workspace、fmt、clippy、shell syntax 和 diff 检查通过；跨平台远端结果见 PR 与 main CI 记录。
-3. **完成**：PR #39、PR #41 与 PR #42 已合入 main；当前 main HEAD 为 merge commit `f708079`，`v0.6.12` tag 仍指向发布 commit `206f1ac`。
+3. **完成**：PR #39、PR #41 与 PR #42 已合入 main；最近一次代码基线为 merge commit `f708079`，`v0.6.12` tag 仍指向发布 commit `206f1ac`。
 4. **完成**：GitHub Release `v0.6.12` 已发布，共 15 件资产并含 `SHA256SUMS`。部署所用 Mac daemon/viewer/DMG 与 Windows daemon/CLI 均已匹配 manifest 和 GitHub asset digest；逐台 health、daemon PID/start time、保护进程与 smoke 结果见下方收口记录。
 5. **仍未验证**：Android 实体配对、relay-only 网络、Shizuku 断连释放及 macOS 音频实时性等设备验收；发布报告需保留未验证边界。
 
