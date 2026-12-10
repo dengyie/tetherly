@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-10，基于远端 `main` `65f572ab25ffcd92a7723da787c779a0cf259663`（workspace `0.6.9`）及 `v0.6.9` release。当前修复候选为 `0.6.10`，未通过 CI 与现场部署前不代表已发布或已上线。代码、契约、CI/release workflow、tag 和现场 health/readiness 证据优先于本页摘要。
+> 这是仓库唯一的当前事实入口。维护于 2026-12-11，基于远端 `main` `881c1bc31639a03aea22a50c6c6b1a6577d5b9d3`、tag `v0.6.11`、CI `48589148982` 和 release workflow `48589181312`。实现、契约、测试、workflow、tag、health/readiness 和 smoke 证据优先于本页摘要；未确认的现场版本来源不会被写成已验证部署。
 
 ## 项目目标与边界
 
@@ -10,41 +10,45 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 | 项目 | 当前事实 |
 |---|---|
-| `main` workspace 版本 | `0.6.9`；`Cargo.toml`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致 |
-| `main` HEAD | `65f572ab25ffcd92a7723da787c779a0cf259663`；CI run `48542504207` 的 Ubuntu Rust workspace test 因 `m8_3_relay_blackhole_reconnect` 失败，其余平台与组件 job 通过 |
-| 最新正式 release | `v0.6.9`，tag `65f572ab25ffcd92a7723da787c779a0cf259663`，release workflow `48542528372` 成功，含 13 个产物及 `SHA256SUMS` |
-| 已知 main CI 回归 | Relay 配置 setter 在写入 disconnected 后又重读并发运行状态，快速重连可令响应违反“更新后立即断开”的契约；在本轮修复并复测 |
-| 当前候选版本 | `0.6.10`；未占用 tag 为 `v0.6.10`。版本、CI 与发布证据通过前不得宣称已发布 |
-| Android 版本 | 从 workspace 版本注入 `versionName` / `versionCode`；release 构建要求专用签名，不能回退 debug key |
+| `main` workspace 版本 | `0.6.11`；`Cargo.toml`、`client/package.json`、`client/src-tauri/tauri.conf.json` 与 Android 版本注入一致 |
+| `main` 起始基线 | `881c1bc31639a03aea22a50c6c6b1a6577d5b9d3`；PR #36 已合入；main CI `48589148982` 成功；本轮文档与 smoke 修复在此基线上迭代 |
+| 最新正式 release | `v0.6.11`；release workflow `48589181312` 成功；发布说明见 [`releases/v0.6.11.md`](releases/v0.6.11.md) |
+| 本轮配对功能 | PR #35 / `2a1e85c` 已合入：桌面二维码/PIN 配对、Tauri 深链接与托盘入口、Android CameraX + ZXing 离线扫码和一步自动配对 |
+| 本轮脚本改动 | `scripts/verify_cross_platform_smoke.sh` 的 PowerShell `EncodedCommand` 兼容性修复；已在四个 Windows 节点 smoke 验证 |
 
 ## 运行面与接口
 
-默认端口：Loopback UI/API `45716`、Control `45717`、File `45718`、Input `45719`、Screen `45720`。健康探针是无需 token 的 `GET /api/v1/health`；其余 `/api/v1/*` 按 Read / Write / Admin token tier 鉴权，事件流是 `GET /api/v1/events` SSE。旧 `/api/*` 路由是迁移历史，不能作为新开发入口。
+默认端口：Loopback UI/API `45716`、Control `45717`、File `45718`、Input `45719`、Screen `45720`，自建 blind relay `45721`。健康探针是无需 token 的 `GET /api/v1/health`；其余 `/api/v1/*` 按 Read / Write / Admin token tier 鉴权，事件流是 `GET /api/v1/events` SSE。旧 `/api/*` 路由是迁移历史，不能作为新开发入口。
+
+## 配对、PIN 与中继安全边界
+
+- 初次配对使用活节点的短期 8 位 PIN；PIN 只在 SPAKE2/Argon2id 流程中使用，不进入 SSE 事件。PIN 有效期为 180 秒，可通过 v1 pairing API 轮换或撤销。
+- 桌面生成的 `tetherly://pair?...` URI 包含地址、控制端口、PIN、设备名和可选 `device_id`。启用 self-hosted blind relay 且没有可用 LAN 地址时，URI 还会包含 `relay` 和 `relay_token`；Android 解析后把 token 保存到该主机配置。
+- Relay 是盲转发：服务端只解析有界的 `TRLY1 REGISTER` / `DIAL` / `ACCEPT` / `PING` 控制行，Control、File、Input、Screen 数据仍在 Noise 会话内端到端加密。当前 relay token 是服务级共享凭据，不是每台设备或每次配对的独立凭据；任何获得带 token 的 QR/链接的人都可以尝试占用该 relay 的注册、拨号或接收入口。QR 应只在受信任的近距离场景展示或传递，泄露后应在 relay 服务端轮换 token，并重新生成配对 URI。
+- `relay_token` 目前不会从 `GET /api/v1/relay` 返回，UI 只显示是否已配置；日志、SSE 和错误响应不得包含 token 或 PIN。Relay metrics 也只报告计数，不报告凭据或载荷。
+- Android 扫码器先做轻量前缀分类，最终由 Rust `parse_pair_uri` 严格校验 authority、端口、PIN、地址和 relay 字段；不支持的二维码会回退到手动输入。当前没有实体相机/真实配对设备证据，发布验收不能把 JVM parser/前端 E2E 当作实机证明。
 
 ## 代码与平台边界
 
-- Android Standard 依赖 `MediaProjection` / `AccessibilityService`；Android Pro 通过 Shizuku UserService 使用系统输入注入、熄屏和虚拟显示。远端 `Leave` 与 Binder 断开释放 Pro 鼠标、键盘和多点触控状态；输入派发与断连释放串行化，避免共享按键/触控状态并发修改；取消注入失败时也必须消费离场批次，避免把部分执行的整批输入再交给 Accessibility 重放。Accessibility live-drag 离场时丢弃未执行手势，并在当前 continued stroke 完成后发送关闭段，避免指针滞留。本轮为 dispatcher 释放和 live-drag 离场决策增加单测。
-- macOS CoreAudio Process Tap / AudioQueue 是实时回调路径；当前实现会在 tap 回调中构造临时 buffer、扩展 pending PCM 并切出音频块。它有实时线程分配风险，后续若出现丢帧或调度抖动，应优先做预分配/环形缓冲的窄改动并用设备证据验证，不在本轮引入大规模音频架构。
-- Android updater 通过 GitHub Releases、HTTPS host allowlist、重定向限制和 `SHA256SUMS` 校验下载 APK；检查/下载 job 取消时仍需避免并发写同一 `.part` 文件。当前 UI 只允许单个下载状态，平台测试和断网/取消场景需在 Android CI/真机补证据。
+- Android Standard 依赖 `MediaProjection` / `AccessibilityService`；Android Pro 通过 Shizuku UserService 使用系统输入注入、熄屏和虚拟显示。远端 `Leave` 与 Binder 断开释放 Pro 鼠标、键盘和多点触控状态；输入派发与断连释放串行化，避免共享按键/触控状态并发修改。Accessibility live-drag 离场时丢弃未执行手势，并在当前 continued stroke 完成后发送关闭段，避免指针滞留。
+- macOS CoreAudio Process Tap / AudioQueue 是实时回调路径；当前实现会在 tap 回调中构造临时 buffer、扩展 pending PCM 并切出音频块。它有实时线程分配风险，当前没有设备丢帧证据，仍是 P3 取证队列。
+- Android updater 通过 GitHub Releases、HTTPS host allowlist、重定向限制和 `SHA256SUMS` 校验下载 APK；检查/下载取消和断网语义仍需 Android CI/真机证据。
 - `screen_stream.rs`、`store.rs`、`RemoteDesktop.svelte` 仍是大模块；没有清晰 ownership 边界时不做机械拆分。
 
-## 本轮深度 review 结论
+## 本轮验证与现场证据
 
-| 范围 | 结论 | 后续动作 |
-|---|---|---|
-| Relay 配置更新 | `main` CI 的 `m8_3_relay_blackhole_reconnect` 暴露配置更新响应的并发状态重读竞态；setter 返回提交时快照，过期的注册成功/失败结果不再覆盖新配置状态。 | 多次重跑定向测试及完整 workspace CI |
-| Android Pro `Leave` / Binder 断开 | 释放鼠标、held key 和 active touch；触控注入返回值计入释放结果；离场释放失败仍消费当前 batch，避免 Accessibility 整批重放。Accessibility live-drag 的 continued stroke 在 Leave 后明确关闭，不生成未完成点击。 | Android unit test 和 release CI；真机 Shizuku 断连/离场验收 |
-| PR #31 macOS 音频、Android updater | macOS tap 回调实时分配是性能风险，目前没有设备丢帧证据；updater 取消/断网并发语义仍缺设备证据。 | 只有设备或可控 transport 证据支持时再改，维持 P3 队列 |
-| `v0.6.9` 发布基线 | release workflow 成功；main CI 同时出现 Relay 状态竞态测试失败，说明 release 成功不替代 CI 通过证据。 | 保留不可变发布历史，本轮修复后发新 patch |
-| 大模块治理 | 当前没有足够低风险的拆分接缝。 | 绑定具体功能变更逐块提取，并保持协议/UI 生命周期等价 |
+- 修复后的 `scripts/verify_cross_platform_smoke.sh` 已在 `cucloud-win`（自动探测数据目录并保护 `easytier-core,komari-agent` 时 `19/19`）、`laptop-win`（`19/19`）和 `home-win`（`19/19`）通过；脚本的 macOS health smoke 也通过，生产 smoke 会触碰剪贴板和输入策略，已按要求串行运行。
+- 现场版本快照：Mac `0.6.10`（daemon PID `16886`）；home-win `0.6.11`（PID `2956`，SYSTEM）；laptop-win `0.6.10`（PID `28844`，SYSTEM）；cucloud-win `0.6.10`（PID `11236`，SYSTEM）。home-win 变为 `0.6.11` 的时间和来源未确认，不能将其写成由本轮部署升级。
+- 当前生产 smoke 已证明 health、受保护进程和跨端剪贴板/输入/屏幕端口边界；它没有证明 Android 实体相机扫码、Shizuku 断连释放、macOS 音频实时性或 updater 取消语义。
 
 ## 当前队列
 
-1. **P2：Relay setter 返回状态竞态。** 本轮修复后须确认 `m8_3_relay_blackhole_reconnect` 多次稳定通过和全量 CI 通过。
-2. **P2：Android Pro 输入释放回归。** `Leave` 与 Binder 断开测试需 Android unit CI 通过；Shizuku 设备验收仍单独记录。
-3. **P3：Android updater 取消/断网并发语义。** 增加可控 transport 或真机断网测试，确认取消不会留下可被误识别的 `.part`。
-4. **P3：macOS CoreAudio 回调实时性。** 采样回调减少分配和 `drain().collect()`；只有在测得丢帧/调度抖动后实施。
-5. **维护项：大模块渐进拆分。** 仅在明确 ownership、可独立测试且路径稳定时处理。
+1. **P1：配对协议的凭据暴露治理。** 保持当前协议兼容，优先补 UI 明示“二维码包含 relay token”的提示、relay token 轮换 SOP 和一次性/设备级 token 设计评估；在有完整迁移方案前不把共享 token 静默改成另一种格式。
+2. **P2：Android 实机配对验收。** 在实体相机、无相机设备和 relay-only 网络各跑一次扫码→保存→连接→重启恢复，记录解析失败、相机权限和 token 持久化结果。
+3. **P2：Android Pro 输入释放回归。** Android unit CI 已覆盖 dispatcher/livedrag 逻辑；仍需 Shizuku 设备断连、held key/touch 和离场回归证据。
+4. **P3：Android updater 取消/断网并发语义。** 增加可控 transport 或真机断网测试，确认取消不会留下可被误识别的 `.part`。
+5. **P3：macOS CoreAudio 回调实时性。** 只有测得丢帧或调度抖动后，才做预分配/环形缓冲的窄改动。
+6. **维护项：大模块渐进拆分。** 仅在明确 ownership、可独立测试且路径稳定时处理。
 
 ## 文档权威层级
 
@@ -73,13 +77,11 @@ cd android
 ./gradlew :app:assembleRelease
 ```
 
-Windows、Android/iOS 真机、macOS 音频权限和现场部署必须保留对应 CI/设备 health/readiness 证据。部署使用 `scripts/deploy.sh`，只允许从带 `SHA256SUMS` 的 GitHub Release 或已验证 staging 目录取产物；每台 Windows 主机需显式传 `--remote-host` 单独部署。部署前要求 `easytier-core` 与 `komari-agent`，其它受保护进程（SRBMiner、mihomo、运行中的 sshd 服务）允许按主机配置缺省；任何部署前已运行实例都必须在部署后保持相同 PID 与启动时间。完整规则见 [`DEVELOPMENT.md`](DEVELOPMENT.md#当前-windows-部署保护契约)。
+Windows、Android/iOS 真机、macOS 音频权限和现场部署必须保留对应 CI/设备 health/readiness 证据。部署使用 `scripts/deploy.sh`，只允许从带 `SHA256SUMS` 的 GitHub Release 或已验证 staging 目录取产物；每台 Windows 主机需显式传 `--remote-host` 单独部署。部署前要求 `easytier-core` 与 `komari-agent`，其它受保护进程按主机配置记录；任何部署前已运行实例都必须在部署后保持相同 PID 与启动时间。完整规则见 [`DEVELOPMENT.md`](DEVELOPMENT.md#当前-windows-部署保护契约)。
 
 ## 相关入口
 
 - [`INDEX.md`](INDEX.md) 文档地图
 - [`DEVELOPMENT.md`](DEVELOPMENT.md) 开发与架构规则
-- [`adr/140-mobile-projection-and-remote-control.md`](adr/140-mobile-projection-and-remote-control.md) 移动端设计与交付边界
-- [`releases/v0.6.9.md`](releases/v0.6.9.md) v0.6.9 release 记录
-- [`releases/v0.6.10.md`](releases/v0.6.10.md) 本轮候选 release 说明；仅在 tag 发布后成为正式版本记录
-- [`superpowers/plans/2026-12-10-code-review-iteration.md`](superpowers/plans/2026-12-10-code-review-iteration.md) 历史 review 证据
+- [`releases/v0.6.11.md`](releases/v0.6.11.md) v0.6.11 release 记录
+- [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) 本轮 review、smoke 和待验收边界
