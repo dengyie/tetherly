@@ -1,12 +1,20 @@
 # Tetherly 开发文档
 
-> **当前状态入口：[`STATUS.md`](STATUS.md)。** 当前 `main` 源码版本为 workspace `v0.6.6`，本轮审查基线为 commit `27bd59df8ad30f2337bc00680033a279525cbcd3`（包含 v0.6.6 之后的 Windows MSI 路径修复）；远端另有不在 main 历史上的 `v0.6.7` 发布 tag。本轮 review 修复以该 main 基线为准，合入 main 后仍需新版本 tag 才构成新发布。文档地图见 [`INDEX.md`](INDEX.md)。本文件承担产品目标、架构约束、威胁模型、开发规则和历史演进记录。下方原有的 v0.4.x、v0.2.x 和 v2.x 版本流水是历史证据，不能覆盖当前版本，也不构成当前发布冻结或部署禁令。
+> **当前状态入口：[`STATUS.md`](STATUS.md)。** 最新 `main` 基线为 workspace `v0.6.9`、commit `65f572ab25ffcd92a7723da787c779a0cf259663`；GitHub Release `v0.6.9` 已从 main 发布。本轮 review 正在修复 Relay 配置更新状态快照竞态及 Android Pro 离场释放边界，验证与部署证据见 [`STATUS.md`](STATUS.md) 和 [`superpowers/plans/2026-12-10-main-review-iteration.md`](superpowers/plans/2026-12-10-main-review-iteration.md)。文档地图见 [`INDEX.md`](INDEX.md)。本文件承担产品目标、架构约束、威胁模型和开发规则；下方旧版本流水是历史证据，不能覆盖当前版本。
 
 ## 当前工具链契约
 
 - Rust toolchain 固定为 `1.100.0`，由根目录 `rust-toolchain.toml` 声明；CI 与 release workflow 使用同一版本，所有 `dtolnay/rust-toolchain` action 固定到不可变 commit，并为 Rust formatter、Clippy 及平台 target 显式安装所需组件。
 - Release 的 Tauri v2 bundle 固定使用 `tauri-cli 2.13.0`；Android native build 固定使用 `cargo-ndk 4.1.2`。CI 安装命令用 Cargo 的精确 SemVer 约束（`=x.y.z`），不可省略等号，否则 Cargo 会按兼容版本范围解析。更新这些版本时，先核对 Tauri workspace lockfile、工具自身 MSRV 与对应平台 CI。
 - Rust、Tauri CLI、cargo-ndk 版本及 Rust 安装 action revision 的唯一当前事实来自 `rust-toolchain.toml` 与 `.github/workflows/`；下方旧流水中的 `stable` 或未固定安装命令是历史记录。
+
+## 当前 Windows 部署保护契约
+
+- `scripts/deploy.sh` 的共同前置条件只有 `easytier-core` 与 `komari-agent`。部署前发现它们任一缺失时立即停止；`SRBMiner-MULTI`、`verge-mihomo` 与 OpenSSH `sshd` 服务按可选保护对象处理，因为它们不是每台目标机都安装或运行。
+- 对部署前实际运行的 `SRBMiner-MULTI`、`verge-mihomo`、`komari-agent`、`easytier-core` 和正在运行的 `sshd` 服务主进程，脚本记录 PID 与启动时间。部署后必须仍是同一进程实例；只看进程名不足以证明未中断。
+- `sshd` 只记录 Windows 服务管理器报告的服务 PID，不包含每次 SSH 会话派生的临时 `sshd` 子进程。部署命令自身成功返回仍是到达目标的连通性门禁。
+- 每台 Windows 主机都必须显式传入 `--remote-host` 单独部署和验收。Smoke 检查只要求两项共同守护；可选进程是否存在以及既有 PID 是否连续由部署脚本的前后快照负责。
+- 以上进程约束来自 [`scripts/deploy.sh`](../scripts/deploy.sh) 与 [`scripts/win_memory_cleanup.ps1`](../scripts/win_memory_cleanup.ps1)；历史部署流水里“受保护进程 3/3”仅描述当时主机状态，不是所有目标机的固定进程清单。
 
 ## 当前 HTTP deadline policy
 
@@ -35,7 +43,7 @@
   2. **Windows↔Windows 输入、Per-Monitor V2 DPI 与对等拓扑（`v0.4.3`）**：补齐 Windows 控制端漫游键盘吞事件、按键释放表与 `Ctrl+Alt+Esc` / `Ctrl+Win+Esc` / 三击 `Esc` 紧急脱困阀；修复滚轮高 16 位有符号转换并补齐 `XButton1/2` 侧键；启用 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 与 `GetDpiForMonitor` 真实缩放探测（`laptop-win` 实测 `2560×1600@1.5`）；接收对端 `TopologyState` 自动补齐空闲对偶边；Windows 受控端在控制端 Leave 时内缩 16px 解钉。
   3. **动态网络监听、自包含 `SYSTEM` 启动器与 CLI/UI 闭环（`v0.4.3`–`v0.4.4`）**：DHCP / EasyTier 新地址动态补绑 `45717..45720` 并过滤代理虚拟网卡，确定性仲裁双向同时重连；内置 Windows `SYSTEM` Session-0 → 活动控制台会话自举与笔记本电池安全计划任务参数；`tetherly-cli` 全量对齐 `/api/v1/*`，`send` 支持外部路径自动硬链接暂存，桌面壳「设备」页支持主动拨号配对。
 - **历史接手基线：v0.2.60（tag 发版中，M4 已上线生产 + M5 进行中：`/legacy/` 退役横幅、CLI 六命令迁 `/api/v1`（pin/health/peers/status/sys/config）、契约扩展（Device.group / System.lan_only / Transfers.stats / diagnostics/sys）、spawn_ui per-port token、壳接管链三修复（Live 事件/监听器竞态/ping 喂窗）），最高 ADR-139。** 上一发布基线 v0.2.59（§140，已部署生产，M4 验收窗口 2026-11-17 起算）。 上一发布基线 v0.2.58（§129，未部署）。`Cargo.toml` 与已发布 tag 为版本依据；下文 v1.x / v2.x 是历史设计文档版本，不能作为当前二进制版本。本块下方 2026-11-10 起的逐版本条目保留为历史演进记录，其中"未发布/未提交"措辞均为当时状态，v0.2.8–v0.2.57 已全部经 CI tag 发布并经 `scripts/deploy.sh --target all --tag vX.Y.Z` 部署。
-- **历史记录：2026-11-19 深度 review freeze（已关闭）：** 当时 workspace/tag 口径为 v0.2.65；详见已归档的 [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md)。当时的 P1/P2 发布冻结不适用于当前 v0.6.6。
+- **历史记录：2026-11-19 深度 review freeze（已关闭）：** 当时 workspace/tag 口径为 v0.2.65；详见已归档的 [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md)。当时的发布冻结不适用于当前迭代。
 - **ADR-139 控制客户端主线（§126–§142，历史交付记录）：** M0 契约 v0.2.56 ✅ → M1 事件流 v0.2.57 ✅ → M2a v1 门面 v0.2.58 ✅ → **M2 门面+Web SPA ✅**（§130–§133，Svelte 5 `/next/` 托管）→ **M3 Tauri 桌面壳 ✅**（§134–§138：托盘真实状态/通知/自启/深链接/tray_owner 接管 + client.token 双 token）→ **M4 切换 ✅**（§139：`/` = 新 SPA、`/legacy/` 旧控制台、托盘优先客户端、popover 退役；验收 = 生产一周无回退）→ **M5 预收敛 ✅**（§141 退役横幅）→ **M5 收敛阶段已完成**（§142 起 CLI 逐波迁 v1；后续版本完成 `/legacy/`、旧 `/api/*` 和 `ui/index.html` 的删除，Android Compose §171 落地）。旧 `/api/*` 自 M1 起冻结。
 - **🟢 Windows→Mac 鼠标方向已解决（v0.2.29，2026-11-13 真机验收）：** 2026-11-13 早间移交时的"Windows 物理鼠标不能驱动 Mac 光标"根因是 §101 的 7 秒弹回（entry placement 落在反向触发区 + pinned heartbeat 自动完成驻留）；`7b71531` zone-entered gate 修复后双端 `/api/health` version=v0.2.29，Mac 日志 `apply: enter` → 稳定 Remote 会话 → 用户正常推回，无弹回。生产机验收由用户实测确认（"Windows 鼠标已经可以接入 mac 了"）。
 - **v0.2.30（§102）：** (A) core Remote 座位冗余 Move 帧抑制（归一化远端坐标不变就不发帧，消灭 `lone edge-clamp move` 四连与零位移抖动帧）；(C) 输入引擎决策环 `GET /api/input/trace` + 双 CLI `tetherly input trace`（64 条内存环，覆盖 crossing / seat / attach_kick / park_warp / release / rescue / reconcile / apply_enter / push_*），SYSTEM 守护进程排障不再依赖 RUST_LOG 与 ssh 翻日志；(B) 回归后 attach-kick 冷却**明确不做**（理由见 §102）。
@@ -8575,7 +8583,7 @@ PR 守门：loopback + clippy + deny。BLE 与 DeskFlow 不挡 PR。
 1. 结束卡死的 sshd 远程命令会话。判定条件：形如 `"c:\windows\system32\cmd.exe" /c ...` 的 cmd.exe，父进程是 sshd 或已退出，存活超过 `-MinAgeHours`（默认 6 h）；连同它的子孙进程一起结束。
 2. 对普通进程执行 `EmptyWorkingSet`。这一步不会结束任何进程，页面只是被移到 standby/modified 链表，下次访问时缺页读回。
 
-以下进程永不触碰：SRBMiner-MULTI / verge-mihomo / komari-agent 及其子孙、tetherly、系统关键进程、脚本自身的祖先链。入站 sshd 会话本身也不杀（端口转发会话本来就没有子进程）。退出码 2 表示受保护进程缺失，deploy.sh 随即 FATAL 中止；其它非零退出码只打印 WARN、继续部署。支持 `-DryRun`。
+以下进程永不触碰：SRBMiner-MULTI / verge-mihomo / komari-agent / easytier-core / sshd 及其子孙、tetherly、系统关键进程、脚本自身的祖先链。入站 sshd 会话本身也不杀（端口转发会话本来就没有子进程）。当前部署脚本要求 easytier-core 和 komari-agent；内存清理以 `-Require` 检查部署前已存在进程名，退出码 2 表示该检查失败并立即中止。后续完整部署还会按 PID 与启动时间逐一复核所有部署前实例，详见本文件顶部“当前 Windows 部署保护契约”。其它非零退出码只打印 WARN、继续部署。支持 `-DryRun`。
 
 首次执行（2026-11-14）：结束 3 个卡死的部署/探测会话，分别来自 10-19、11-10、11-11，共 9 个进程；另手动结束一个从 11-13 卡住的 pytest（pid 281544，ZCode agent 遗留）。trim 了 69 个进程，可用内存 1.1 GB → 3.5 GB；提交量 31.2 → 31.0 GB，几乎不变。受保护进程 3/3 存活。
 

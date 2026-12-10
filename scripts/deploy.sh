@@ -9,8 +9,8 @@
 #
 # INVARIANTS:
 #   1. NEVER compiles locally — all binaries are fetched from GitHub CI.
-#   2. Windows deployment STRICTLY protects mission-critical production processes:
-#      SRBMiner-MULTI.exe, verge-mihomo.exe, komari-agent.exe.
+#   2. Windows deployment STRICTLY protects every production process that is
+#      already running, while requiring only the daemons common to all targets.
 # ==============================================================================
 
 set -euo pipefail
@@ -27,12 +27,8 @@ DATA_DIR="${TETHERLY_DATA_DIR:-$HOME/.local/share/tetherly}"
 LOCAL_PORT=45716
 RUN_SMOKE=false
 STAGING_DIR=""
-PROTECT_PROCS="SRBMiner-MULTI,verge-mihomo,komari-agent"
-# Protected names that may already be stopped before the deploy (comma list,
-# e.g. TETHERLY_ALLOW_STOPPED=SRBMiner-MULTI when it was stopped on purpose).
-# They stay protected (never touched); the deploy just does not refuse to run,
-# and the post-check requires every process that was alive beforehand.
-ALLOW_STOPPED="${TETHERLY_ALLOW_STOPPED:-}"
+PROTECT_PROCS="easytier-core,komari-agent,sshd,verge-mihomo,SRBMiner-MULTI"
+REQUIRED_PROCS="easytier-core,komari-agent"
 
 usage() {
     echo "Usage: $0 [options]"
@@ -172,6 +168,61 @@ win_ps() {
     local ps="$1" b64
     b64=$(printf '%s' "$ps" | LC_ALL=C iconv -f UTF-8 -t UTF-16LE | base64 | LC_ALL=C tr -d '\r\n')
     ssh -n "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" 2>/dev/null | LC_ALL=C tr -d '\r'
+}
+
+snapshot_protected_processes() {
+    local ps
+    ps=$(cat <<'PS1'
+$ErrorActionPreference='Stop'
+$protectedNames = @('easytier-core', 'komari-agent', 'verge-mihomo', 'SRBMiner-MULTI')
+$rows = @(Get-CimInstance Win32_Process |
+    Where-Object { $protectedNames -contains [IO.Path]::GetFileNameWithoutExtension($_.Name) } |
+    ForEach-Object {
+        [pscustomobject]@{
+            process_name = [IO.Path]::GetFileNameWithoutExtension($_.Name)
+            pid = [string]$_.ProcessId
+            start_ticks = [string]$_.CreationDate.ToUniversalTime().Ticks
+        }
+    })
+$sshdService = Get-CimInstance Win32_Service -Filter "Name='sshd'"
+if ($sshdService -and $sshdService.State -eq 'Running' -and [int]$sshdService.ProcessId -gt 0) {
+    $sshd = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$sshdService.ProcessId)"
+    if ($sshd) {
+        $rows += [pscustomobject]@{
+            process_name = 'sshd'
+            pid = [string]$sshd.ProcessId
+            start_ticks = [string]$sshd.CreationDate.ToUniversalTime().Ticks
+        }
+    }
+}
+ConvertTo-Json -InputObject @($rows) -Compress
+PS1
+)
+    win_ps "$ps"
+}
+
+verify_protected_processes() {
+    local phase="$1" missing
+    local after
+    after=$(snapshot_protected_processes) || {
+        echo "FATAL: failed to query protected processes ${phase}." >&2
+        exit 2
+    }
+    if ! printf '%s' "$after" | jq -e 'type == "array"' >/dev/null; then
+        echo "FATAL: invalid protected process snapshot ${phase}." >&2
+        exit 2
+    fi
+    missing=$(jq -n -r \
+        --argjson before "$WIN_AUDIT" \
+        --argjson after "$after" \
+        '[ $before[] as $b | select([ $after[] | select(.process_name == $b.process_name and .pid == $b.pid and .start_ticks == $b.start_ticks) ] | length == 0) | "\($b.process_name) PID \($b.pid)" ] | join(", ")')
+    if [ -n "$missing" ]; then
+        echo "FATAL: protected process instances changed ${phase}: ${missing}" >&2
+        echo "Before: $WIN_AUDIT" >&2
+        echo "After:  $after" >&2
+        exit 2
+    fi
+    echo "Protected process instances intact ${phase} (PID + start time): $after"
 }
 
 resolve_windows_paths() {
@@ -358,20 +409,30 @@ deploy_windows() {
     echo " Deploying to Windows Host (${REMOTE_HOST})"
     echo "========================================================================"
 
-    # Invariant: Preflight protected processes check
+    # Require only the two production daemons present on every deployment
+    # target. Other protected services are optional and, when present, must
+    # remain the exact same process instance throughout this deployment.
     echo "==> Pre-checking protected production processes on ${REMOTE_HOST}..."
-    WIN_AUDIT=$(win_ps "Get-Process ${PROTECT_PROCS} -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, SessionId | ConvertTo-Json -Compress" || true)
-    echo "Protected processes live status: $WIN_AUDIT"
-    ALIVE_BEFORE=""
-    for p in $(echo "$PROTECT_PROCS" | tr ',' ' '); do
-        if echo "$WIN_AUDIT" | grep -qi "\"${p}\""; then
-            ALIVE_BEFORE="${ALIVE_BEFORE:+${ALIVE_BEFORE},}${p}"
-        elif echo ",${ALLOW_STOPPED}," | grep -qi ",${p},"; then
-            echo "WARN: protected process ${p} was already stopped before deploy (allowed by TETHERLY_ALLOW_STOPPED); it will not be touched or started." >&2
-        else
-            echo "Error: protected process ${p} is not running! Aborting deployment to prevent interference." >&2
-            echo "       (if it was stopped on purpose: TETHERLY_ALLOW_STOPPED=${p} $0 ...)" >&2
+    WIN_AUDIT=$(snapshot_protected_processes) || {
+        echo "Error: failed to query protected processes on ${REMOTE_HOST}." >&2
+        exit 1
+    }
+    if ! printf '%s' "$WIN_AUDIT" | jq -e 'type == "array"' >/dev/null; then
+        echo "Error: failed to capture protected process snapshot on ${REMOTE_HOST}." >&2
+        exit 1
+    fi
+    echo "Protected process snapshot before deploy: $WIN_AUDIT"
+    IFS=',' read -r -a REQUIRED_PROCESS_NAMES <<< "$REQUIRED_PROCS"
+    for p in "${REQUIRED_PROCESS_NAMES[@]}"; do
+        if ! printf '%s' "$WIN_AUDIT" | jq -e --arg name "$p" 'any(.[]; .process_name == $name)' >/dev/null; then
+            echo "Error: required protected process ${p} is not running on ${REMOTE_HOST}; refusing deployment." >&2
             exit 1
+        fi
+    done
+    ALIVE_BEFORE=$(printf '%s' "$WIN_AUDIT" | jq -r '[.[].process_name] | unique | join(",")')
+    for p in $(echo "$PROTECT_PROCS" | tr ',' ' '); do
+        if ! printf '%s' "$WIN_AUDIT" | jq -e --arg name "$p" 'any(.[]; .process_name == $name)' >/dev/null; then
+            echo "INFO: optional protected process ${p} is not running; it will remain untouched." >&2
         fi
     done
 
@@ -504,6 +565,7 @@ deploy_windows() {
                 echo "FATAL: rollback binary restored and task started, but daemon health did not recover within 10s." >&2
                 exit 4
             fi
+            verify_protected_processes "after rollback"
             echo "Rollback verified: previous daemon binary restored and healthy." >&2
             exit 3
         fi
@@ -530,14 +592,7 @@ deploy_windows() {
     echo "$HEALTH_JSON"
 
     echo "==> Post-checking protected production processes on ${REMOTE_HOST}..."
-    WIN_POST_AUDIT=$(win_ps "Get-Process ${PROTECT_PROCS} -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, SessionId | ConvertTo-Json -Compress" || true)
-    for p in $(echo "$ALIVE_BEFORE" | tr ',' ' '); do
-        if ! echo "$WIN_POST_AUDIT" | grep -qi "\"${p}\""; then
-            echo "FATAL: protected process ${p} was interrupted during deployment!" >&2
-            exit 2
-        fi
-    done
-    echo "Protected processes 100% intact: $WIN_POST_AUDIT"
+    verify_protected_processes "after deployment"
     WIN_OWNER=$(win_ps "\$p = Get-CimInstance Win32_Process -Filter \"Name='tetherly.exe'\" | Where-Object { \$_.SessionId -ne 0 } | Select-Object -First 1; if (\$p) { (Invoke-CimMethod -InputObject \$p -MethodName GetOwner).User }" || true)
     WIN_OWNER=$(printf '%s' "${WIN_OWNER}" | tr -d '\r\n')
     if [ "${WIN_OWNER}" = "SYSTEM" ]; then
@@ -574,5 +629,7 @@ if [ "$RUN_SMOKE" = true ]; then
     echo "========================================================================"
     echo " Running Cross-Platform Smoke Tests..."
     echo "========================================================================"
-    SMOKE_PROTECT_PROCS="$PROTECT_PROCS" "$SCRIPT_DIR/verify_cross_platform_smoke.sh"
+    REMOTE_HOST="$REMOTE_HOST" \
+        SMOKE_PROTECT_PROCS="$REQUIRED_PROCS" \
+        "$SCRIPT_DIR/verify_cross_platform_smoke.sh"
 fi

@@ -27,6 +27,19 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.ArrayDeque
 import kotlin.math.hypot
 
+internal enum class LiveDragLeavePlan {
+    NONE,
+    CLOSE_NOW,
+    CLOSE_AFTER_CURRENT_GESTURE,
+}
+
+internal fun planLiveDragLeave(hasLiveStroke: Boolean, gestureInFlight: Boolean): LiveDragLeavePlan =
+    when {
+        !hasLiveStroke -> LiveDragLeavePlan.NONE
+        gestureInFlight -> LiveDragLeavePlan.CLOSE_AFTER_CURRENT_GESTURE
+        else -> LiveDragLeavePlan.CLOSE_NOW
+    }
+
 /**
  * AccessibilityService providing reverse remote-control injection for
  * standard (non-ADB) phone mirroring:
@@ -213,14 +226,53 @@ class TetherlyInputService : AccessibilityService() {
                 }
                 RemoteInputCmd.Enter -> {}
                 RemoteInputCmd.Leave -> {
-                    if (leftDown) {
-                        handleButton(BTN_LEFT, down = false)
-                    }
+                    handleLeave(closedTouchBatch)
                 }
             }
         }
         flushWheelBatch()
         flushTouchBatchIfReady()
+    }
+
+    private fun handleLeave(closedTouchBatch: MutableList<TouchTrack>) {
+        mainHandler.removeCallbacks(holdPromoteRunnable)
+        pendingWheelDx = 0
+        pendingWheelDy = 0
+        pendingWheelScreenW = 0
+        pendingWheelScreenH = 0
+        closedTouchBatch.clear()
+
+        // A disconnected peer must not turn an unfinished press into a tap or
+        // swipe. A live drag is different: its continued stroke must receive a
+        // final non-continuing segment so Android releases the touch pointer.
+        leftDown = false
+        leftPoints.clear()
+
+        // A queued accessibility gesture represents a remote hold that has
+        // already ended. Drop it instead of replaying stale touch paths after
+        // the peer leaves.
+        gestureQueue.clear()
+        when (planLiveDragLeave(liveDragStroke != null, gestureInFlight)) {
+            LiveDragLeavePlan.NONE -> {
+                pendingDragPoint = null
+                pendingDragClose = false
+            }
+            LiveDragLeavePlan.CLOSE_NOW -> {
+                pendingDragPoint = null
+                pendingDragClose = false
+                finishLiveDrag(cursorPxX, cursorPxY)
+            }
+            LiveDragLeavePlan.CLOSE_AFTER_CURRENT_GESTURE -> {
+                pendingDragPoint = pendingDragPoint ?: if (touchLivePointerId != null) {
+                    dragLastX to dragLastY
+                } else {
+                    cursorPxX to cursorPxY
+                }
+                pendingDragClose = true
+            }
+        }
+        touchTracks.clear()
+        touchLivePointerId = null
     }
 
     private fun handleButton(mask: Int, down: Boolean) {

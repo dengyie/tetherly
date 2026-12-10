@@ -13,7 +13,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [Core Features](#core-features) · [Architecture](#system-architecture) · [Crate Ecosystem](#workspace-crate-topology) · [Quick Start](#quick-start) · [Screen Streaming](#adaptive-screen-streaming-pipeline) · [Security Model](#cryptographic-security-architecture)
 
-**Project documentation:** [current status and repair queue](docs/STATUS.md) · [documentation map](docs/INDEX.md) · [development handbook](docs/DEVELOPMENT.md) · [latest release notes](docs/releases/v0.6.7.md)
+**Project documentation:** [current status and repair queue](docs/STATUS.md) · [documentation map](docs/INDEX.md) · [development handbook](docs/DEVELOPMENT.md) · [latest release notes](docs/releases/v0.6.9.md)
 
 <br>
 

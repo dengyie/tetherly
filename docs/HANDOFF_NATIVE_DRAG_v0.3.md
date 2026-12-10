@@ -128,18 +128,9 @@ drag_handoff::hand_off_drag_files_with
 
 ## 7. 发布 / 部署 SOP
 
-1. 门禁（全部必须过）：
-   - `cargo fmt --all -- --check`
-   - `cargo clippy --workspace --all-targets -- -D warnings`
-   - `cargo test --workspace`
-   - 动了 client：`client/src-tauri` 下 fmt/clippy/test；`client` 下 `npm run build` 后 `git status --porcelain -- client/dist` 必须为空
-   - 动了 Win 平台代码：scratch crate 里 `cargo clippy --target x86_64-pc-windows-msvc --offline -- -D warnings`
-2. 提交 → `git fetch -q && git rebase -q origin/main && git push -q origin HEAD:main`（共享 main：禁止 amend + force push，CI 红用 fixup 提交）。
-3. `gh run list --limit 5 --json databaseId,headSha,name,status` 找 run（`--commit` 推送后可能暂时为空）→ `gh run watch <id> --exit-status`。
-4. 版本号：`Cargo.toml`、`client/package.json`、`client/src-tauri/tauri.conf.json` 三处 → `cargo update -w` → 提交 → tag `vX` 推送 → release workflow（14 资产）。
-5. 部署（只用 CI 产物，生产禁止本地构建）：`TETHERLY_ALLOW_STOPPED=SRBMiner-MULTI scripts/deploy.sh --target all --tag vX`，后台运行输出到日志（Win 资产下载很慢，超过 600s 前台超时）。
-6. 复核：双端 health 版本、Win daemon 新 PID、客户端 relaunch=ok、受保护进程完好。
-7. 更新 `.codex-memory/todo.md` 与 `session-log.md`。
+本节的逐步操作已由当前仓库文档接管：开发/发布门禁见 [`DEVELOPMENT.md`](DEVELOPMENT.md)，当前版本、CI、release 与现场部署状态见 [`STATUS.md`](STATUS.md)，发布资产和 tag 约束见 [`INDEX.md`](INDEX.md) 指向的对应版本记录。这里仅保留本阶段历史风险，不作为可执行发布 SOP。
+
+当前发布顺序为：修复分支 rebase 到最新 `origin/main`，通过 PR 合入并确认 main CI；从已合入的 main commit 创建未占用的版本 tag，等待 immutable release workflow 完成并校验 `SHA256SUMS`；最后从该 GitHub Release 资产逐台部署并记录 health、版本、进程和回滚证据。Windows 部署保护契约见 [`DEVELOPMENT.md`](DEVELOPMENT.md#当前-windows-部署保护契约)。
 
 ### home-win 红线
 
