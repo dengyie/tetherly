@@ -1155,7 +1155,9 @@ async fn m6_4_remote_session_idle_timeout_flushes_inputs() {
 /// its session accept (auto-allow) and the viewer's screen Start, so the
 /// host's Start-refusal `Stop` reply reaches the viewer and `screen_start`
 /// errors — the viewer tears down (slot cleared + Close sent) and the host's
-/// session slot is freed by the received Close.
+/// session slot is freed by the received Close. The controller may already
+/// have sent Enter before the screen Start fails, so wait for input-pump
+/// cleanup to restore the host seat after the session slot has cleared.
 #[tokio::test(flavor = "multi_thread")]
 async fn m6_5_remote_session_screen_failure_returns_to_idle() {
     let (host, viewer, _ga, _gb) = pair_view().await;
@@ -1196,11 +1198,18 @@ async fn m6_5_remote_session_screen_failure_returns_to_idle() {
 
     wait_session_gone(&viewer, Duration::from_secs(3)).await;
     wait_session_gone(&host, Duration::from_secs(3)).await;
-    assert_eq!(
-        host.input_seat(),
-        Some(tetherly_core::CursorSeat::Local),
-        "host seat must stay local — no session Enter ever landed"
-    );
+    let seat_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let seat = host.input_seat();
+        if seat == Some(tetherly_core::CursorSeat::Local) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < seat_deadline,
+            "host input seat did not return to local after session close: {seat:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     host.shutdown();
     viewer.shutdown();
@@ -4340,6 +4349,22 @@ async fn m8_1_relay_full_duplex_mobile_mirror_and_remote_control() {
     }
     let chunk = h264_wait.await.unwrap().expect("relayed h264 chunk");
     assert_eq!(&chunk[36..], annex_b.as_slice());
+
+    // Screen and input are separate relay streams. Receiving H.264 only proves
+    // the screen attach; wait until the input attach has completed its initial
+    // Enter before sending a controller action.
+    let attach_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = desktop.remote_session_status_v1();
+        if status.session_id.as_deref() == Some(sid) && status.phase == "controlling" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < attach_deadline,
+            "relay input attach did not reach controlling: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     desktop
         .remote_session_send_device_action(tetherly_core::DEVICE_ACTION_HOME)

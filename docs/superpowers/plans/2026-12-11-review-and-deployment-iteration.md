@@ -1,6 +1,6 @@
 # Tetherly 2026-12-11 review、文档与跨平台验收迭代
 
-> 本记录以 PR #38 合入后的 `main` `f97124d` / workspace `v0.6.11` 为代码基准；当前分支已准备 workspace `v0.6.12` 候选，正式 release tag 仍为 `v0.6.11`（`881c1bc`）。它记录本轮文档校准、配对/中继边界复核、二维码凭据提示和 smoke 脚本兼容性修复；旧轮次的实现细节保留在对应历史计划中。
+> 本记录最初以 PR #38 合入后的 `main` `f97124d` / workspace `v0.6.11` 为代码基准，后续闭环已将 PR #39、PR #41 合入 main 并创建 `v0.6.12` tag。当前状态、Release 与部署证据见 [`STATUS.md`](../../STATUS.md)；本计划记录 review 过程与本轮剩余验收，不覆盖当前事实入口。
 
 ## Review 结论
 
@@ -21,14 +21,24 @@
 - `laptop-win`：`19/19`。
 - `home-win`：`19/19`。
 - Mac health smoke：通过；生产 smoke 按串行规则运行。
-- PR #38 CI `48615613152` 的 Linux/macOS/Windows/frontend/Android/iOS/deny 七项均成功；PR #39 新 HEAD `560f704` 的两套 CI 已启动，前端、Android、iOS、deny 和 GitGuardian 已成功，三个原生 check 仍以 GitHub 状态为准。
-- 现场版本快照：Mac `0.6.10` / PID `16886`；home-win `0.6.11` / PID `2956` / SYSTEM；laptop-win `0.6.10` / PID `28844` / SYSTEM；cucloud-win `0.6.10` / PID `11236` / SYSTEM。home-win 的 `0.6.11` 来源未确认，不能将其归因到本轮部署。
-- v0.6.12 候选版本 `38d95b7`：`pnpm build:ci` 通过（19 个测试文件、190 项测试、构建后 `client/dist` 无漂移），Playwright E2E 6/6 通过；`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 均通过；所有 shell 脚本 `bash -n` 和 `git diff --check` 通过。GitHub 候选 HEAD CI 尚未启动，候选仍需推送后以远端矩阵作最终门禁。
+- PR #38 的 CI `48615613152` 七项均成功。**候选阶段快照**：PR #39 HEAD `560f704` 的两套 CI 当时已启动，前端、Android、iOS、deny 和 GitGuardian 已成功，三个原生 check 尚未终结；后续 PR #39/#41 与 main 的完整 CI 结果见下方“后续闭环”。
+- **候选阶段现场快照**：Mac `0.6.10` / PID `16886`；home-win `0.6.11` / PID `2956` / SYSTEM；laptop-win `0.6.10` / PID `28844` / SYSTEM；cucloud-win `0.6.10` / PID `11236` / SYSTEM。home-win 的 `0.6.11` 来源未确认，不能归因于本轮部署。部署前更新后的快照见下方“后续闭环”。
+- **候选阶段本地验证记录**：`38d95b7` 的 `pnpm build:ci` 通过（19 个测试文件、190 项测试、构建后 `client/dist` 无漂移），Playwright E2E 6/6 通过；`cargo test --workspace --locked`、fmt、clippy、shell syntax 与 `git diff --check` 通过。当时 GitHub 候选 HEAD CI 尚未启动；该门禁随后已由 PR #39/#41 与 main CI 结果闭合。
 
 ## 合入与部署门禁
 
-1. 在本分支完成文档、前端提示、脚本 diff 和 UTF-8 无 BOM 检查。
-2. 本地候选已通过前端、Playwright、Rust workspace、fmt、clippy、shell syntax 和 diff 检查；完整跨平台 Android/iOS/Windows/macOS CI 仍以 GitHub 候选 HEAD 结果为准。
-3. 基于最新 `origin/main` rebase 后提交并创建 PR；CI 全绿后合入 main。
-4. 只有带 `SHA256SUMS` 的 release 资产通过校验后，才可逐台部署；每台记录 tag、health version、daemon PID/start time、保护进程和 smoke 输出。
-5. Android 实体配对与 macOS/Android 剩余手工验收完成前，发布报告必须保留“未验证”字样。
+1. **完成**：文档、二维码凭据提示、smoke 脚本兼容性修复与 UTF-8 无 BOM 检查已完成。
+2. **完成**：本地前端、Playwright、Rust workspace、fmt、clippy、shell syntax 和 diff 检查通过；跨平台远端结果见 PR 与 main CI 记录。
+3. **完成**：PR #39 与 PR #41 已合入 main；当前基线已更新为 merge commit `206f1ac`。
+4. **发布已完成；部署待验**：GitHub Release `v0.6.12` 已发布，共 15 件资产并含 `SHA256SUMS`。在逐台部署前仍须下载并核验资产摘要；每台记录 tag、health version、daemon PID/start time、保护进程和 smoke 输出。
+5. **仍未验证**：Android 实体配对、relay-only 网络、Shizuku 断连释放及 macOS 音频实时性等设备验收；发布报告需保留未验证边界。
+
+## 后续闭环（PR #41 与 v0.6.12）
+
+- PR #41 将普通 UI handler timeout 的测试构建值从 100 ms 提至 1 s；生产仍为 25 s，504 timeout 单测仍保留。`cargo test -p tetherly-node --lib --locked` 582 项通过，fmt 与 `git diff --check` 通过。
+- PR #41 merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab` 已进入 main；PR CI `48639571620` / `48639699158` 与 main CI `48642591491` 均成功。
+- `v0.6.12` tag object `dcd37909ad79ff8f1807fd60bad14b71e1085f31` 指向该 merge commit。GitHub Release 于 `2026-12-10T21:26:14Z` 发布；workflow `48646378509` 的 build、bundle、publish jobs 全部成功，共发布 15 件资产（含 `SHA256SUMS`，见 [`releases/v0.6.12.md`](../../releases/v0.6.12.md)）。
+- 2026-12-11 部署前只读快照显示 Mac `0.6.10`、home-win `0.6.11`、laptop-win 与 cucloud-win `0.6.10`，Windows health 均 healthy。尚无 v0.6.12 线上部署证据；部署后需按主机逐个记录版本、PID/start time、保护进程、health/readiness 与 smoke。
+- tag push CI `48646378523` 的 Linux 失败是 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 `tests/phase5.rs` 将 action 发到尚未 attached 的 input channel。Release workflow `48646378509` 已成功；两条 workflow 的结论彼此独立。
+- 该测试通过屏幕流收到 H.264 后就发送 DeviceAction；屏幕与输入是不同 relay stream，屏幕帧不能证明 input 已 attach。接收端 `accept_input` 在创建 input channel、发送初始 Enter 后才进入 `controlling`。测试等待匹配 session 到达 `controlling`，5 秒内未到时输出状态快照；没有改生产代码。
+- PR #42 旧 HEAD 的 push CI `48656855577` 又暴露 `m6_5_remote_session_screen_failure_returns_to_idle` 的清理时序：Linux 在 session slot 已清空后立即读取输入座位，观测到 `Remote` 并失败；同一 SHA 的 PR 事件 CI `48656927983` 成功。`receive_remote_session_close` 先清 slot，再由 `exit_session_for_peer` 恢复座位；与此同时 controller 可能已经通过 45719 发送 Enter，屏幕 Start 随后才被拒绝。测试对 session slot 与座位恢复分别等待，并修正了“没有 Enter 落地”的旧注释。当前本地 `cargo test -p tetherly --test phase5 --locked`：41 passed / 0 failed；这版修复尚待 PR 更新后的跨平台 CI。
