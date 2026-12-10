@@ -12,7 +12,7 @@
   import { formatOfflineReason } from "../lib/stores/link";
   import { bytes, uptime } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
-  import { copyToClipboard } from "../lib/pairing";
+  import { copyToClipboard, pairUriContainsRelayToken } from "../lib/pairing";
   import AgentErrorRecovery from "../lib/ui/AgentErrorRecovery.svelte";
   import EditableHeading from "../lib/ui/EditableHeading.svelte";
   import Icon from "../lib/ui/Icon.svelte";
@@ -21,6 +21,7 @@
   import AnimatedCounter from "../lib/ui/AnimatedCounter.svelte";
   import ProgressBar from "../lib/ui/ProgressBar.svelte";
   import StatusIndicator from "../lib/ui/StatusIndicator.svelte";
+  import AlertBanner from "../lib/ui/AlertBanner.svelte";
 
   let {
     devices,
@@ -123,6 +124,8 @@
     }, 1000);
     return () => clearInterval(id);
   });
+
+  const qrContainsRelayToken = $derived(pairUriContainsRelayToken(pinGrantMeta?.pair_uri));
 
   const qrSvg = $derived.by(() => {
     if (!pin || !pinGrantMeta?.pair_uri) return null;
@@ -435,6 +438,15 @@
                   <div class="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[var(--muted)]" data-testid="pair-qr-relay">
                     <span class="badge badge-accent"><Icon name="globe" size={11} />二维码含盲中继兜底</span>
                     <span class="badge mono">{pinGrantMeta.relay_addr}</span>
+                  </div>
+                {/if}
+                {#if qrContainsRelayToken}
+                  <div class="w-full text-left" data-testid="pair-qr-relay-token-warning">
+                    <AlertBanner
+                      tone="warning"
+                      title="二维码和配对链接包含共享 relay token"
+                      description="仅通过受信任渠道分享。若泄露，请轮换 relay 服务端 token、撤销 PIN 并重新配对。"
+                    />
                   </div>
                 {/if}
                 <button type="button" class="btn btn-sm" onclick={() => void copyPairUri()}>

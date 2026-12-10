@@ -829,7 +829,7 @@ describe("tray panel compact route", () => {
         return {
           pin: "91827364",
           expires_in_secs: 180,
-          pair_uri: "tetherly://pair?addrs=192.168.1.50&port=45717&pin=91827364&name=mac",
+          pair_uri: "tetherly://pair?addrs=192.168.1.50&port=45717&pin=91827364&name=mac&relay_token=tray-test-token",
           addrs: ["192.168.1.50"],
           port: 45717,
         };
@@ -848,6 +848,8 @@ describe("tray panel compact route", () => {
     await waitFor(() => expect(screen.getByTestId("tray-pair-card")).toBeTruthy());
     await waitFor(() => expect(screen.getByTestId("tray-pair-qr")).toBeTruthy());
     expect(screen.getByTestId("tray-pair-pin").textContent).toBe("91827364");
+    expect(screen.getByTestId("tray-pair-relay-token-warning").textContent).toContain("共享 relay token");
+    expect(screen.queryByText("tray-test-token")).toBeNull();
 
     // First Escape collapses inline pair card without emitting close action.
     await fireEvent.keyDown(window, { key: "Escape" });
