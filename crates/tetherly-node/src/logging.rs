@@ -152,6 +152,7 @@ pub fn baseline_filter_spec(rust_log: Option<&str>) -> String {
 
 static CONTROL: OnceLock<LogControl> = OnceLock::new();
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static LOG_SINK: OnceLock<LogSink> = OnceLock::new();
 
 /// Global control, present once [`init`] ran (absent in tests and in
 /// library embeddings such as Android).
@@ -173,6 +174,7 @@ pub fn init(data_dir: &Path, stdout_tty: bool) {
     }
     let mirror = crate::logsink::mirror_stdout(log_file.is_some(), stdout_tty);
     let sink = LogSink::new(log_file, mirror);
+    let _ = LOG_SINK.set(sink.clone());
 
     let baseline = baseline_filter_spec(std::env::var("RUST_LOG").ok().as_deref());
     let filter = parse_filter(&baseline).unwrap_or_else(|_| EnvFilter::new("info"));
@@ -209,6 +211,10 @@ pub fn install_panic_hook() {
             payload = %panic_payload_text(info.payload()),
             "panic\n{backtrace}"
         );
+        if let Some(sink) = LOG_SINK.get() {
+            let mut s = sink.clone();
+            let _ = io::Write::flush(&mut s);
+        }
         previous(info);
     }));
 }

@@ -101,6 +101,7 @@ impl Node {
             let mut last_blocked_ver: u64 = u64::MAX;
             let mut last_policy_ver: u64 = u64::MAX;
             let mut cached_policy = (false, false, false);
+            let mut last_slow_apply_warn: Option<std::time::Instant> = None;
             loop {
                 if *stop.borrow() {
                     break;
@@ -301,8 +302,12 @@ impl Node {
                                     entry_moves_logged.store(0, Ordering::SeqCst);
                                 }
                                 InputKind::Button { mask, down } => {
+                                    #[cfg(target_os = "macos")]
                                     if *down && mask & tetherly_core::BTN_LEFT != 0 {
-                                        node.record_drag_baseline();
+                                        let baseline_node = node.clone_handle();
+                                        tokio::task::spawn_blocking(move || {
+                                            baseline_node.record_drag_baseline();
+                                        });
                                     }
                                     node.shared.input_rx_buttons.fetch_add(1, Ordering::SeqCst);
                                     node.trace_input(
@@ -393,10 +398,35 @@ impl Node {
                             let probe_lmb = is_leave
                                 && !is_session_target
                                 && client.take_left_button_for_drag_probe();
+                            let ev_kind_name = match &ev.kind {
+                                InputKind::Enter => "enter",
+                                InputKind::Leave => "leave",
+                                InputKind::Move { .. } => "move",
+                                InputKind::Button { .. } => "button",
+                                InputKind::Wheel { .. } => "wheel",
+                                InputKind::Key { .. } => "key",
+                                InputKind::ClipHint => "clip_hint",
+                                InputKind::Unicode { .. } => "unicode",
+                                InputKind::Touch { .. } => "touch",
+                                InputKind::DeviceAction { .. } => "device_action",
+                            };
                             let ev_seq = ev.seq;
                             let apply_started = std::time::Instant::now();
                             let apply_res = client.apply(ev);
                             let apply_us = apply_started.elapsed().as_micros() as u64;
+                            if apply_us >= 100_000
+                                && last_slow_apply_warn.is_none_or(|prev| {
+                                    prev.elapsed() >= std::time::Duration::from_secs(2)
+                                })
+                            {
+                                last_slow_apply_warn = Some(std::time::Instant::now());
+                                tracing::warn!(
+                                    elapsed_ms = apply_us / 1000,
+                                    kind = ev_kind_name,
+                                    peer = %peer_id,
+                                    "slow input client.apply detected"
+                                );
+                            }
                             node.shared
                                 .input_apply_last_us
                                 .store(apply_us, std::sync::atomic::Ordering::Relaxed);
