@@ -23,11 +23,12 @@
 - Mac health smoke：通过；生产 smoke 按串行规则运行。
 - PR #38 CI `48615613152` 的 Linux/macOS/Windows/frontend/Android/iOS/deny 七项均成功；PR #39 新 HEAD `560f704` 的两套 CI 已启动，前端、Android、iOS、deny 和 GitGuardian 已成功，三个原生 check 仍以 GitHub 状态为准。
 - 现场版本快照：Mac `0.6.10` / PID `16886`；home-win `0.6.11` / PID `2956` / SYSTEM；laptop-win `0.6.10` / PID `28844` / SYSTEM；cucloud-win `0.6.10` / PID `11236` / SYSTEM。home-win 的 `0.6.11` 来源未确认，不能将其归因到本轮部署。
+- v0.6.12 候选版本 `38d95b7`：`pnpm build:ci` 通过（19 个测试文件、190 项测试、构建后 `client/dist` 无漂移），Playwright E2E 6/6 通过；`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 均通过；所有 shell 脚本 `bash -n` 和 `git diff --check` 通过。GitHub 候选 HEAD CI 尚未启动，候选仍需推送后以远端矩阵作最终门禁。
 
 ## 合入与部署门禁
 
 1. 在本分支完成文档、前端提示、脚本 diff 和 UTF-8 无 BOM 检查。
-2. 运行 `bash -n scripts/*.sh`、`git diff --check`，并至少执行与脚本相关的 smoke/定向测试；完整 workspace/前端/Android CI 以 GitHub 结果为准。
+2. 本地候选已通过前端、Playwright、Rust workspace、fmt、clippy、shell syntax 和 diff 检查；完整跨平台 Android/iOS/Windows/macOS CI 仍以 GitHub 候选 HEAD 结果为准。
 3. 基于最新 `origin/main` rebase 后提交并创建 PR；CI 全绿后合入 main。
 4. 只有带 `SHA256SUMS` 的 release 资产通过校验后，才可逐台部署；每台记录 tag、health version、daemon PID/start time、保护进程和 smoke 输出。
 5. Android 实体配对与 macOS/Android 剩余手工验收完成前，发布报告必须保留“未验证”字样。
