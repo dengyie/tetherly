@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`main` 基线为 PR #41 merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab`，workspace 版本 `0.6.12`。`v0.6.12` GitHub Release 已于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 成功；资产共 15 件，含 `SHA256SUMS`。PR #41 main CI `48642591491` 成功。tag push 触发的 CI `48646378523` 有一项 Linux `phase5` 测试失败，发现测试没有等待 relay input attach 完成；后续测试修复与验证见本轮迭代记录。实现、契约、测试、workflow、tag、release、health/readiness 和 smoke 证据优先于本页摘要；现场版本只按实际 health/readiness 和进程快照记录。
+> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`main` 基线为 PR #41 merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab`，workspace 版本 `0.6.12`。`v0.6.12` GitHub Release 已于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 成功；资产共 15 件，含 `SHA256SUMS`。PR #41 main CI `48642591491` 成功。tag CI `48646378523` 暴露 relay input attach 测试缺少状态等待；PR #42 的修复又由后续 Linux CI 揭露 `m6_5` 在 session slot 清空后立即读取输入座位的竞态。输入座位恢复等待已在当前候选中补上，本地 phase5 复跑 41/41；PR 远端 CI 仍需以更新后的 HEAD 验收。实现、契约、测试、workflow、tag、release、health/readiness 和 smoke 证据优先于本页摘要；现场版本只按实际 health/readiness 和进程快照记录。
 
 ## 项目目标与边界
 
@@ -15,7 +15,7 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | 最新 tag | `v0.6.12`，tag object `dcd37909ad79ff8f1807fd60bad14b71e1085f31`，指向 `206f1ac23ea283f6542512f624842ff6d4f32fab` |
 | 最新 GitHub Release | `v0.6.12`；于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 全部成功；共 15 件资产，含 `SHA256SUMS`。上一版 `v0.6.11` 的 workflow `48589181312` 成功 |
 | main CI | merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab` 的 workflow `48642591491` 成功；PR #41 两套 CI `48639571620` / `48639699158` 成功 |
-| tag CI | `v0.6.12` tag push run `48646378523` 的 Linux `phase5` 有 1/41 测试失败（`m8_1_relay_full_duplex_mobile_mirror_and_remote_control`，`input channel closed`）；其余 job 成功。原因与测试缺少 input attach 状态等待有关，修复与新验证见本轮迭代记录 |
+| CI 时序修复 | tag run `48646378523` 的 Linux `phase5` 中 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 input attach 前发送 action；PR #42 已加上匹配 session 到达 `controlling` 的等待。本地全套 phase5 为 41/41。PR #42 旧 HEAD 的 push run `48656855577` 又在 `m6_5_remote_session_screen_failure_returns_to_idle` 观察到 `Remote` 座位；同 SHA 的 PR 事件 run `48656927983` 成功。根因是会话槽与输入泵清理先后完成，测试在 slot 清空后过早断言座位；当前候选改为等待 `Local`，完整远端验收待更新 HEAD CI |
 | 本轮配对功能 | PR #35 / `2a1e85c` 已合入：桌面二维码/PIN 配对、Tauri 深链接与托盘入口、Android CameraX + ZXing 离线扫码和一步自动配对 |
 | 本轮修复 | PR #41 将测试构建的普通 UI handler timeout 从 `100 ms` 提高到 `1 s`，避免双层 loopback HTTP 测试被本机调度抖动击穿；生产 timeout 仍为 `25 s`，既有 HTTP 504 超时测试保留 |
 | 本轮脚本改动 | `scripts/verify_cross_platform_smoke.sh` 的 PowerShell `EncodedCommand` 兼容性修复；已在三个 Windows 节点 smoke 验证 |
