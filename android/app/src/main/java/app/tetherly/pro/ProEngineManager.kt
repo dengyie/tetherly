@@ -1,0 +1,644 @@
+package app.tetherly.pro
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.Display
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
+import app.tetherly.RemoteInputCmd
+import app.tetherly.TetherlyInputService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import rikka.shizuku.Shizuku
+
+data class ProEngineState(
+    val shizukuRunning: Boolean = false,
+    val shizukuGranted: Boolean = false,
+    val serviceBound: Boolean = false,
+    val screenPowerOff: Boolean = false,
+    val virtualDisplayId: Int = Display.INVALID_DISPLAY,
+    val lastMessage: String = "",
+)
+
+/**
+ * Manages the lifecycle of Shizuku permission + privileged `TetherlyProService`
+ * UserService binding, and dispatches `RemoteInputCmd` events to `InputManager`
+ * (or Accessibility IME for non-ASCII CJK text).
+ */
+object ProEngineManager {
+    private const val TAG = "ProEngineManager"
+    private const val REQ_CODE_SHIZUKU = 9104
+
+    private val _state = MutableStateFlow(ProEngineState())
+    val state: StateFlow<ProEngineState> = _state.asStateFlow()
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var service: ITetherlyProService? = null
+
+    @Volatile
+    private var initialized: Boolean = false
+
+    @Volatile
+    private var bindingInProgress: Boolean = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val dispatcher = ProInputDispatcher()
+
+    private var activeUserServiceArgs: Shizuku.UserServiceArgs? = null
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        refreshStatus()
+        if (hasShizukuPermission()) {
+            ensureServiceBound()
+        }
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        clearBoundState("Shizuku 服务已断开")
+    }
+
+    private val permissionResultListener =
+        Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode == REQ_CODE_SHIZUKU) {
+                val granted = grantResult == PackageManager.PERMISSION_GRANTED
+                refreshStatus(if (granted) "已授予 Shizuku 权限" else "用户拒绝了 Shizuku 权限")
+                if (granted) {
+                    ensureServiceBound()
+                }
+            }
+        }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            bindingInProgress = false
+            val iface = ITetherlyProService.Stub.asInterface(binder)
+            service = iface
+            if (iface == null) {
+                clearBoundState("Pro 服务接口绑定为空")
+                return
+            }
+            val ctx = appContext
+            val pingRes = try {
+                iface.ping()
+            } catch (t: Throwable) {
+                "err:${t.message}"
+            }
+            if (ctx != null) {
+                try {
+                    iface.grantProjectMedia(ctx.packageName)
+                } catch (_: Throwable) {
+                }
+            }
+            _state.value = _state.value.copy(
+                shizukuRunning = true,
+                shizukuGranted = true,
+                serviceBound = true,
+                lastMessage = "Pro 引擎已连接 ($pingRes)",
+            )
+            Log.i(TAG, "Connected TetherlyProService: $pingRes")
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            clearBoundState("Pro 服务已断开")
+        }
+    }
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        if (initialized) {
+            refreshStatus()
+            return
+        }
+        initialized = true
+        try {
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addBinderDeadListener(binderDeadListener)
+            Shizuku.addRequestPermissionResultListener(permissionResultListener)
+        } catch (t: Throwable) {
+            Log.w(TAG, "init Shizuku listeners failed: ${t.message}")
+        }
+        refreshStatus()
+    }
+
+    fun refreshStatus(note: String? = null) {
+        val running = isBinderAlive()
+        val granted = running && hasShizukuPermission()
+        val bound = running && service?.asBinder()?.isBinderAlive == true
+        if (!bound && service != null) {
+            service = null
+        }
+        _state.value = _state.value.copy(
+            shizukuRunning = running,
+            shizukuGranted = granted,
+            serviceBound = bound,
+            screenPowerOff = if (bound) _state.value.screenPowerOff else false,
+            virtualDisplayId = if (bound) _state.value.virtualDisplayId else Display.INVALID_DISPLAY,
+            lastMessage = note ?: _state.value.lastMessage,
+        )
+    }
+
+    fun isReady(): Boolean = service?.asBinder()?.isBinderAlive == true
+
+    fun requestPermissionAndBind(): Boolean {
+        val running = isBinderAlive()
+        if (!running) {
+            refreshStatus("Shizuku 未运行，请先启动 Shizuku")
+            return false
+        }
+        return if (hasShizukuPermission()) {
+            ensureServiceBound()
+            true
+        } else {
+            try {
+                Shizuku.requestPermission(REQ_CODE_SHIZUKU)
+                true
+            } catch (t: Throwable) {
+                refreshStatus("请求 Shizuku 权限失败: ${t.message ?: "unknown"}")
+                false
+            }
+        }
+    }
+
+    fun ensureServiceBound() {
+        val ctx = appContext ?: return
+        if (isReady() || bindingInProgress) return
+        if (!isBinderAlive() || !hasShizukuPermission()) return
+        val version = try {
+            Shizuku.getVersion()
+        } catch (_: Throwable) {
+            -1
+        }
+        if (version < 10) {
+            refreshStatus("需要 Shizuku v10+（当前版本: $version）")
+            return
+        }
+        val args = Shizuku.UserServiceArgs(
+            ComponentName(ctx.packageName, TetherlyProService::class.java.name),
+        )
+            .daemon(false)
+            .processNameSuffix("tetherly_pro")
+            .debuggable(false)
+            .version(1)
+        activeUserServiceArgs = args
+        bindingInProgress = true
+        try {
+            Shizuku.bindUserService(args, serviceConnection)
+        } catch (t: Throwable) {
+            bindingInProgress = false
+            refreshStatus("绑定 Pro 服务失败: ${t.message ?: "unknown"}")
+        }
+    }
+
+    fun unbindService() {
+        val args = activeUserServiceArgs ?: return
+        try {
+            Shizuku.unbindUserService(args, serviceConnection, true)
+        } catch (_: Throwable) {
+        }
+        clearBoundState("Pro 引擎已停止")
+    }
+
+    fun grantProjectMedia(): Boolean {
+        val ctx = appContext ?: return false
+        val svc = service ?: return false
+        return try {
+            val ok = svc.grantProjectMedia(ctx.packageName)
+            refreshStatus(if (ok) "已通过 Shizuku 授予 PROJECT_MEDIA" else "授予 PROJECT_MEDIA 失败")
+            ok
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun setScreenPowerOff(off: Boolean): Boolean {
+        val svc = service ?: return false
+        return try {
+            val ok = svc.setScreenPowerOff(off)
+            if (ok) {
+                _state.value = _state.value.copy(
+                    screenPowerOff = off,
+                    lastMessage = if (off) "已开启熄屏挂机" else "已恢复屏幕点亮",
+                )
+            }
+            ok
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun createVirtualDisplay(
+        name: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        surface: Surface,
+        launchPackage: String = "",
+    ): Int {
+        val svc = service ?: return Display.INVALID_DISPLAY
+        return try {
+            val id = svc.createVirtualDisplay(name, width, height, dpi, surface)
+            if (id > 0) {
+                _state.value = _state.value.copy(virtualDisplayId = id)
+                svc.launchAppOnDisplay(id, launchPackage)
+            }
+            id
+        } catch (t: Throwable) {
+            Log.w(TAG, "createVirtualDisplay failed: ${t.message}")
+            Display.INVALID_DISPLAY
+        }
+    }
+
+    fun resizeVirtualDisplay(width: Int, height: Int, dpi: Int): Boolean {
+        val svc = service ?: return false
+        return try {
+            svc.resizeVirtualDisplay(width, height, dpi)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun setVirtualDisplaySurface(surface: Surface?): Boolean {
+        val svc = service ?: return false
+        return try {
+            svc.setVirtualDisplaySurface(surface)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun releaseVirtualDisplay() {
+        val svc = service
+        _state.value = _state.value.copy(virtualDisplayId = Display.INVALID_DISPLAY)
+        try {
+            svc?.releaseVirtualDisplay()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Dispatches incoming `RemoteInputCmd` events via `ITetherlyProService` when bound.
+     * Returns `true` if handled via Pro engine, or `false` if Pro service is unavailable.
+     */
+    fun dispatchInputs(
+        events: List<RemoteInputCmd>,
+        displayId: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+    ): Boolean {
+        val svc = service ?: return false
+        if (!svc.asBinder().isBinderAlive) return false
+        if (events.isEmpty()) return true
+        return dispatcher.dispatch(
+            ctx = appContext,
+            svc = svc,
+            events = events,
+            displayId = displayId,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            onScreenOffChanged = { off ->
+                _state.value = _state.value.copy(screenPowerOff = off)
+            },
+        )
+    }
+
+    private fun isBinderAlive(): Boolean = try {
+        Shizuku.pingBinder()
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun hasShizukuPermission(): Boolean = try {
+        !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun clearBoundState(message: String) {
+        bindingInProgress = false
+        service = null
+        dispatcher.reset()
+        _state.value = _state.value.copy(
+            shizukuRunning = isBinderAlive(),
+            shizukuGranted = isBinderAlive() && hasShizukuPermission(),
+            serviceBound = false,
+            screenPowerOff = false,
+            virtualDisplayId = Display.INVALID_DISPLAY,
+            lastMessage = message,
+        )
+    }
+
+    fun postMain(runnable: Runnable) {
+        mainHandler.post(runnable)
+    }
+}
+
+internal class ProInputDispatcher {
+    private var cursorX: Float = 0f
+    private var cursorY: Float = 0f
+    private var leftDown: Boolean = false
+    private var leftDownTimeMs: Long = 0L
+    private var activeMods: Int = 0
+    private val keyDownTimes = HashMap<Int, Long>()
+    private val touchDownTimes = HashMap<Int, Long>()
+    private val activeTouches = LinkedHashMap<Int, Pair<Float, Float>>()
+
+    fun reset() {
+        leftDown = false
+        activeMods = 0
+        keyDownTimes.clear()
+        touchDownTimes.clear()
+        activeTouches.clear()
+    }
+
+    fun dispatch(
+        ctx: Context?,
+        svc: ITetherlyProService,
+        events: List<RemoteInputCmd>,
+        displayId: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        onScreenOffChanged: (Boolean) -> Unit,
+    ): Boolean {
+        val w = screenWidth.coerceAtLeast(1)
+        val h = screenHeight.coerceAtLeast(1)
+        val unicodeBatch = StringBuilder()
+
+        fun flushUnicodeBatch() {
+            if (unicodeBatch.isEmpty()) return
+            val text = unicodeBatch.toString()
+            unicodeBatch.setLength(0)
+            injectUnicodeOrText(ctx, svc, displayId, text)
+        }
+
+        for (cmd in events) {
+            if (cmd !is RemoteInputCmd.Unicode) {
+                flushUnicodeBatch()
+            }
+            val now = SystemClock.uptimeMillis()
+            try {
+                when (cmd) {
+                    is RemoteInputCmd.Move -> {
+                        cursorX = ProInputKeyMapper.normalizedToPx(cmd.x, w)
+                        cursorY = ProInputKeyMapper.normalizedToPx(cmd.y, h)
+                        val action = if (leftDown) MotionEvent.ACTION_MOVE else MotionEvent.ACTION_HOVER_MOVE
+                        val btnState = if (leftDown) MotionEvent.BUTTON_PRIMARY else 0
+                        svc.injectMotion(
+                            displayId,
+                            action,
+                            1,
+                            intArrayOf(0),
+                            floatArrayOf(cursorX),
+                            floatArrayOf(cursorY),
+                            InputDevice.SOURCE_MOUSE,
+                            btnState,
+                            if (leftDown) leftDownTimeMs else now,
+                            now,
+                        )
+                    }
+                    is RemoteInputCmd.Button -> {
+                        when (cmd.mask) {
+                            1 -> {
+                                if (cmd.down && !leftDown) {
+                                    leftDown = true
+                                    leftDownTimeMs = now
+                                    svc.injectMotion(
+                                        displayId,
+                                        MotionEvent.ACTION_DOWN,
+                                        1,
+                                        intArrayOf(0),
+                                        floatArrayOf(cursorX),
+                                        floatArrayOf(cursorY),
+                                        InputDevice.SOURCE_MOUSE,
+                                        MotionEvent.BUTTON_PRIMARY,
+                                        leftDownTimeMs,
+                                        now,
+                                    )
+                                } else if (!cmd.down && leftDown) {
+                                    leftDown = false
+                                    svc.injectMotion(
+                                        displayId,
+                                        MotionEvent.ACTION_UP,
+                                        1,
+                                        intArrayOf(0),
+                                        floatArrayOf(cursorX),
+                                        floatArrayOf(cursorY),
+                                        InputDevice.SOURCE_MOUSE,
+                                        0,
+                                        leftDownTimeMs,
+                                        now,
+                                    )
+                                }
+                            }
+                            2 -> if (cmd.down) svc.performDeviceAction(displayId, 1) // Right click = Back
+                            4 -> if (cmd.down) svc.performDeviceAction(displayId, 2) // Middle click = Home
+                            8 -> if (cmd.down) svc.performDeviceAction(displayId, 1) // X1 = Back
+                            16 -> if (cmd.down) svc.performDeviceAction(displayId, 3) // X2 = Recents
+                        }
+                    }
+                    is RemoteInputCmd.Wheel -> {
+                        val hScroll = (cmd.dx.toFloat() / 120f).coerceIn(-10f, 10f)
+                        val vScroll = (cmd.dy.toFloat() / 120f).coerceIn(-10f, 10f)
+                        svc.injectScroll(displayId, cursorX, cursorY, hScroll, vScroll, now)
+                    }
+                    is RemoteInputCmd.Key -> {
+                        activeMods = cmd.mods
+                        val keyCode = ProInputKeyMapper.vkToKeyCode(cmd.code)
+                        if (keyCode != KeyEvent.KEYCODE_UNKNOWN) {
+                            val action = if (cmd.down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+                            val downAt = if (cmd.down) {
+                                keyDownTimes.getOrPut(keyCode) { now }
+                            } else {
+                                keyDownTimes.remove(keyCode) ?: now
+                            }
+                            svc.injectKey(
+                                displayId,
+                                action,
+                                keyCode,
+                                ProInputKeyMapper.mapModifiers(cmd.mods),
+                                0,
+                                downAt,
+                                now,
+                            )
+                        }
+                    }
+                    is RemoteInputCmd.Unicode -> {
+                        val cp = cmd.codepoint
+                        if (ProInputKeyMapper.isAsciiDirectInjectable(cp)) {
+                            flushUnicodeBatch()
+                            svc.injectText(displayId, String(Character.toChars(cp)))
+                        } else if (cp in 0..Character.MAX_CODE_POINT) {
+                            unicodeBatch.append(String(Character.toChars(cp)))
+                        }
+                    }
+                    is RemoteInputCmd.Touch -> {
+                        dispatchTouch(svc, cmd, displayId, w, h, now)
+                    }
+                    is RemoteInputCmd.DeviceAction -> {
+                        val ok = svc.performDeviceAction(displayId, cmd.action)
+                        if (cmd.action == 6 && ok) {
+                            onScreenOffChanged(svc.isScreenPowerOff)
+                        }
+                    }
+                    RemoteInputCmd.Enter -> Unit
+                    RemoteInputCmd.Leave -> {
+                        if (leftDown) {
+                            leftDown = false
+                            svc.injectMotion(
+                                displayId,
+                                MotionEvent.ACTION_CANCEL,
+                                1,
+                                intArrayOf(0),
+                                floatArrayOf(cursorX),
+                                floatArrayOf(cursorY),
+                                InputDevice.SOURCE_MOUSE,
+                                0,
+                                leftDownTimeMs,
+                                now,
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                return false
+            }
+        }
+        flushUnicodeBatch()
+        return true
+    }
+
+    private fun dispatchTouch(
+        svc: ITetherlyProService,
+        cmd: RemoteInputCmd.Touch,
+        displayId: Int,
+        w: Int,
+        h: Int,
+        now: Long,
+    ) {
+        val px = ProInputKeyMapper.normalizedToPx(cmd.x, w)
+        val py = ProInputKeyMapper.normalizedToPx(cmd.y, h)
+        when (cmd.action) {
+            0 -> {
+                val isFirst = activeTouches.isEmpty()
+                if (isFirst) {
+                    touchDownTimes[0] = now
+                }
+                activeTouches[cmd.pointerId] = px to py
+                val downTime = touchDownTimes[0] ?: now
+                val idx = activeTouches.keys.indexOf(cmd.pointerId).coerceAtLeast(0)
+                val motionAction = if (isFirst) {
+                    MotionEvent.ACTION_DOWN
+                } else {
+                    MotionEvent.ACTION_POINTER_DOWN or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                }
+                sendTouchSnapshot(svc, displayId, motionAction, downTime, now)
+            }
+            1 -> {
+                if (activeTouches.containsKey(cmd.pointerId)) {
+                    activeTouches[cmd.pointerId] = px to py
+                    val downTime = touchDownTimes[0] ?: now
+                    sendTouchSnapshot(svc, displayId, MotionEvent.ACTION_MOVE, downTime, now)
+                }
+            }
+            2, 3 -> {
+                if (activeTouches.isEmpty()) return
+                activeTouches[cmd.pointerId] = px to py
+                val idx = activeTouches.keys.indexOf(cmd.pointerId).coerceAtLeast(0)
+                val downTime = touchDownTimes[0] ?: now
+                val motionAction = when {
+                    cmd.action == 3 -> MotionEvent.ACTION_CANCEL
+                    activeTouches.size <= 1 -> MotionEvent.ACTION_UP
+                    else -> MotionEvent.ACTION_POINTER_UP or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                }
+                sendTouchSnapshot(svc, displayId, motionAction, downTime, now)
+                if (cmd.action == 3) {
+                    activeTouches.clear()
+                    touchDownTimes.clear()
+                } else {
+                    activeTouches.remove(cmd.pointerId)
+                    if (activeTouches.isEmpty()) {
+                        touchDownTimes.clear()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sendTouchSnapshot(
+        svc: ITetherlyProService,
+        displayId: Int,
+        action: Int,
+        downTime: Long,
+        eventTime: Long,
+    ) {
+        val count = activeTouches.size.coerceAtLeast(1)
+        val ids = IntArray(count)
+        val xs = FloatArray(count)
+        val ys = FloatArray(count)
+        var i = 0
+        for ((pid, pt) in activeTouches) {
+            ids[i] = pid
+            xs[i] = pt.first
+            ys[i] = pt.second
+            i++
+        }
+        svc.injectMotion(
+            displayId,
+            action,
+            count,
+            ids,
+            xs,
+            ys,
+            InputDevice.SOURCE_TOUCHSCREEN,
+            0,
+            downTime,
+            eventTime,
+        )
+    }
+
+    private fun injectUnicodeOrText(
+        ctx: Context?,
+        svc: ITetherlyProService,
+        displayId: Int,
+        text: String,
+    ) {
+        // 1. Direct Accessibility IME on main display preserves clipboard when enabled.
+        if (displayId <= 0 && TetherlyInputService.isRunning.value) {
+            val cmds = text.codePoints().toArray().map { RemoteInputCmd.Unicode(it) }
+            TetherlyInputService.dispatch(cmds)
+            return
+        }
+        // 2. Fallback for virtual displays or disabled Accessibility: clipboard + KEYCODE_PASTE.
+        val appCtx = ctx ?: return
+        ProEngineManager.postMain {
+            try {
+                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Tetherly", text))
+            } catch (_: Throwable) {
+            }
+        }
+        Thread {
+            try {
+                Thread.sleep(25)
+                val now = SystemClock.uptimeMillis()
+                svc.injectKey(displayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0, 0, now, now)
+                svc.injectKey(displayId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, 0, 0, now, now)
+            } catch (_: Throwable) {
+            }
+        }.start()
+    }
+}

@@ -27,6 +27,7 @@ import android.view.Surface
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import app.tetherly.pro.ProEngineManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,6 +54,8 @@ class ProjectionService : Service() {
     private var savedMusicVolume: Int = -1
     private var currentAllowControl: Boolean = true
     private var currentHasRecordAudio: Boolean = false
+    private var currentVirtualDisplay: Boolean = false
+    private var currentScreenOffOnMirror: Boolean = false
     private var displayListener: DisplayManager.DisplayListener? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastDispatchedRawSize: Pair<Int, Int>? = null
@@ -75,13 +78,30 @@ class ProjectionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent.action == ACTION_TOGGLE_SCREEN_OFF) {
+            if (_isRunning.value && !currentVirtualDisplay && ProEngineManager.isReady()) {
+                val nextOff = !ProEngineManager.state.value.screenPowerOff
+                ProEngineManager.setScreenPowerOff(nextOff)
+                val encW = encoder?.encodedWidth ?: 0
+                val encH = encoder?.encodedHeight ?: 0
+                if (encW > 0 && encH > 0) {
+                    _statusText.value = buildRunningStatusText(encW, encH)
+                }
+            }
+            return START_NOT_STICKY
+        }
 
+        val virtualDisplayMode = intent.getBooleanExtra(EXTRA_VIRTUAL_DISPLAY, false)
+        val virtualDisplayPkg = intent.getStringExtra(EXTRA_VIRTUAL_PACKAGE) ?: ""
+        val screenOffOnMirror = intent.getBooleanExtra(EXTRA_SCREEN_OFF, false)
         val hasRecordAudio = Build.VERSION.SDK_INT < 29 ||
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val notif = buildNotification()
+        val notif = buildNotification(isVirtualDisplay = virtualDisplayMode)
         try {
             if (Build.VERSION.SDK_INT >= 34) {
-                val fgsTypes = if (hasRecordAudio) {
+                val fgsTypes = if (virtualDisplayMode) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else if (hasRecordAudio) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 } else {
@@ -89,25 +109,18 @@ class ProjectionService : Service() {
                 }
                 startForeground(NOTIF_ID, notif, fgsTypes)
             } else if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(
-                    NOTIF_ID,
-                    notif,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-                )
+                val fgsType = if (virtualDisplayMode) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+                startForeground(NOTIF_ID, notif, fgsType)
             } else {
                 startForeground(NOTIF_ID, notif)
             }
         } catch (t: Throwable) {
             _statusText.value = "前台服务启动失败: ${t.message ?: "unknown"}"
             _isRunning.value = false
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-        val data = extractResultData(intent)
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            stopCaptureAndForeground("缺少投屏授权")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -120,37 +133,54 @@ class ProjectionService : Service() {
         val mutePhoneSpeaker = intent.getBooleanExtra(EXTRA_MUTE_PHONE_SPEAKER, true)
         currentAllowControl = allowControl
         currentHasRecordAudio = hasRecordAudio
+        currentVirtualDisplay = virtualDisplayMode
+        currentScreenOffOnMirror = screenOffOnMirror && !virtualDisplayMode
 
         // Tear down any previous capture WITHOUT dropping foreground state before getMediaProjection.
         teardownCapture("正在启动投屏...")
 
-        val mgr = getSystemService(MediaProjectionManager::class.java)
-        val proj = try {
-            mgr?.getMediaProjection(resultCode, data)
-        } catch (t: Throwable) {
-            stopCaptureAndForeground("获取 MediaProjection 失败: ${t.message ?: "unknown"}")
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        var proj: MediaProjection? = null
+        if (!virtualDisplayMode) {
+            val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            val data = extractResultData(intent)
+            if (resultCode != Activity.RESULT_OK || data == null) {
+                stopCaptureAndForeground("缺少投屏授权")
+                stopSelf()
+                return START_NOT_STICKY
+            }
 
-        if (proj == null) {
-            stopCaptureAndForeground("MediaProjection 不可用")
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        projection = proj
+            val mgr = getSystemService(MediaProjectionManager::class.java)
+            proj = try {
+                mgr?.getMediaProjection(resultCode, data)
+            } catch (t: Throwable) {
+                stopCaptureAndForeground("获取 MediaProjection 失败: ${t.message ?: "unknown"}")
+                stopSelf()
+                return START_NOT_STICKY
+            }
 
-        // Must register MediaProjection.Callback BEFORE createVirtualDisplay() (Android 14+ requirement).
-        val cb = object : MediaProjection.Callback() {
-            override fun onStop() {
-                mainHandler.post {
-                    stopCaptureAndForeground("系统已停止投屏")
-                    stopSelf()
+            if (proj == null) {
+                stopCaptureAndForeground("MediaProjection 不可用")
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            projection = proj
+
+            // Must register MediaProjection.Callback BEFORE createVirtualDisplay() (Android 14+ requirement).
+            val cb = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    mainHandler.post {
+                        stopCaptureAndForeground("系统已停止投屏")
+                        stopSelf()
+                    }
                 }
             }
+            projectionCallback = cb
+            proj.registerCallback(cb, mainHandler)
+        } else if (!ProEngineManager.isReady()) {
+            stopCaptureAndForeground("Pro 引擎未连接，无法创建虚拟副屏")
+            stopSelf()
+            return START_NOT_STICKY
         }
-        projectionCallback = cb
-        proj.registerCallback(cb, mainHandler)
 
         val (rawW, rawH, dpi) = currentDisplayMetrics()
         lastDispatchedRawSize = rawW to rawH
@@ -173,28 +203,30 @@ class ProjectionService : Service() {
             fps = fps,
             bitrateKbps = bitrateKbps,
             allowControl = allowControl,
+            virtualDisplayMode = virtualDisplayMode,
+            virtualDisplayPackage = virtualDisplayPkg,
             onStopped = {
                 mainHandler.post {
                     stopCaptureAndForeground("投屏已停止")
                     stopSelf()
                 }
             },
-            onResolutionUpdated = { encW, encH ->
+            onResolutionUpdated = { newW, newH ->
                 mainHandler.post {
                     if (_isRunning.value) {
-                        _statusText.value = buildRunningStatusText(encW, encH)
+                        _statusText.value = buildRunningStatusText(newW, newH)
                     }
                 }
             },
             onAccessibilityRequired = {
                 val now = android.os.SystemClock.uptimeMillis()
-                if (now - lastA11yWarnAtMs >= 8_000L) {
+                if (now - lastA11yWarnAtMs >= 8_000L && !ProEngineManager.isReady()) {
                     lastA11yWarnAtMs = now
                     mainHandler.post {
                         _statusText.value = "投屏中 · ⚠️ 未开启无障碍，电脑点击/按键无法生效"
                         Toast.makeText(
                             applicationContext,
-                            "请先在 Tetherly 中开启「无障碍服务」，电脑才能控制手机",
+                            "请先在 Tetherly 中开启「无障碍服务」或启动 Shizuku Pro 引擎",
                             Toast.LENGTH_SHORT,
                         ).show()
                     }
@@ -211,7 +243,7 @@ class ProjectionService : Service() {
         }
 
         audioForwardingActive = false
-        if (Build.VERSION.SDK_INT >= 29 && hasRecordAudio) {
+        if (!virtualDisplayMode && proj != null && Build.VERSION.SDK_INT >= 29 && hasRecordAudio) {
             val cap = MirrorAudioCapture(proj, hasRecordAudioPermission = true)
             if (cap.start()) {
                 audioCapture = cap
@@ -222,7 +254,13 @@ class ProjectionService : Service() {
             }
         }
 
-        registerDisplayOrientationListener()
+        if (currentScreenOffOnMirror && ProEngineManager.isReady()) {
+            ProEngineManager.setScreenPowerOff(true)
+        }
+
+        if (!virtualDisplayMode) {
+            registerDisplayOrientationListener()
+        }
         acquireWakeLock()
         _isRunning.value = true
         _statusText.value = buildRunningStatusText(enc.encodedWidth, enc.encodedHeight)
@@ -230,15 +268,23 @@ class ProjectionService : Service() {
     }
 
     private fun buildRunningStatusText(encW: Int, encH: Int): String {
-        val parts = ArrayList<String>(3)
-        parts.add("投屏中 (${encW}x${encH})")
+        val parts = ArrayList<String>(4)
+        val prefix = when {
+            currentVirtualDisplay -> "独立虚拟副屏 (${encW}x${encH})"
+            ProEngineManager.state.value.screenPowerOff -> "熄屏投屏中 (${encW}x${encH})"
+            else -> "投屏中 (${encW}x${encH})"
+        }
+        parts.add(prefix)
         when {
             audioForwardingActive && mutedPhoneSpeakerByUs -> parts.add("电脑播放音频")
             audioForwardingActive -> parts.add("同步音频")
-            Build.VERSION.SDK_INT >= 29 && !currentHasRecordAudio -> parts.add("⚠️ 未授权音频权限")
+            !currentVirtualDisplay && Build.VERSION.SDK_INT >= 29 && !currentHasRecordAudio ->
+                parts.add("⚠️ 未授权音频权限")
         }
-        if (currentAllowControl && !TetherlyInputService.isRunning.value) {
-            parts.add("⚠️ 需开启无障碍才能反控")
+        if (currentAllowControl && !ProEngineManager.isReady() && !TetherlyInputService.isRunning.value) {
+            parts.add("⚠️ 需开启无障碍或 Pro 引擎")
+        } else if (currentAllowControl && ProEngineManager.isReady()) {
+            parts.add("Pro 输入引擎")
         }
         return parts.joinToString(" · ")
     }
@@ -351,6 +397,10 @@ class ProjectionService : Service() {
     }
 
     private fun teardownCapture(status: String) {
+        if (ProEngineManager.state.value.screenPowerOff) {
+            ProEngineManager.setScreenPowerOff(false)
+        }
+        currentScreenOffOnMirror = false
         restorePhoneSpeakerIfMuted()
         mainHandler.removeCallbacks(debouncedRotateRunnable)
         lastDispatchedRawSize = null
@@ -399,7 +449,7 @@ class ProjectionService : Service() {
         _statusText.value = status
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(isVirtualDisplay: Boolean = false): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             nm?.createNotificationChannel(
@@ -422,14 +472,23 @@ class ProjectionService : Service() {
             Intent(this, ProjectionService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("Tetherly 投屏进行中")
-            .setContentText("正在向桌面实时投影屏幕")
+            .setContentTitle(if (isVirtualDisplay) "Tetherly 独立虚拟副屏" else "Tetherly 投屏进行中")
+            .setContentText(if (isVirtualDisplay) "独立副屏正在运行中" else "正在向桌面实时投影屏幕")
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_media_pause, "停止投屏", stopIntent)
             .setOngoing(true)
-            .build()
+        if (ProEngineManager.isReady() && !isVirtualDisplay) {
+            val toggleScreenIntent = PendingIntent.getService(
+                this,
+                2,
+                Intent(this, ProjectionService::class.java).setAction(ACTION_TOGGLE_SCREEN_OFF),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder.addAction(android.R.drawable.ic_lock_idle_lock, "熄屏/亮屏", toggleScreenIntent)
+        }
+        return builder.build()
     }
 
     private fun extractResultData(intent: Intent): Intent? {
@@ -484,6 +543,7 @@ class ProjectionService : Service() {
         private const val CHANNEL_ID = "tetherly_projection"
         private const val NOTIF_ID = 2
         private const val ACTION_STOP = "app.tetherly.ACTION_STOP_PROJECTION"
+        private const val ACTION_TOGGLE_SCREEN_OFF = "app.tetherly.ACTION_TOGGLE_SCREEN_OFF"
         private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
 
         private const val EXTRA_RESULT_CODE = "result_code"
@@ -494,6 +554,9 @@ class ProjectionService : Service() {
         private const val EXTRA_ALLOW_CONTROL = "allow_control"
         private const val EXTRA_PULL_SESSION_ID = "pull_session_id"
         private const val EXTRA_MUTE_PHONE_SPEAKER = "mute_phone_speaker"
+        private const val EXTRA_VIRTUAL_DISPLAY = "pro_virtual_display"
+        private const val EXTRA_VIRTUAL_PACKAGE = "pro_virtual_package"
+        private const val EXTRA_SCREEN_OFF = "pro_screen_off"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -511,6 +574,7 @@ class ProjectionService : Service() {
             allowControl: Boolean = true,
             pullSessionId: String = "",
             mutePhoneSpeaker: Boolean = true,
+            screenOffOnMirror: Boolean = false,
         ) {
             val intent = Intent(ctx, ProjectionService::class.java).apply {
                 putExtra(EXTRA_RESULT_CODE, resultCode)
@@ -521,7 +585,43 @@ class ProjectionService : Service() {
                 putExtra(EXTRA_ALLOW_CONTROL, allowControl)
                 putExtra(EXTRA_PULL_SESSION_ID, pullSessionId)
                 putExtra(EXTRA_MUTE_PHONE_SPEAKER, mutePhoneSpeaker)
+                putExtra(EXTRA_VIRTUAL_DISPLAY, false)
+                putExtra(EXTRA_SCREEN_OFF, screenOffOnMirror)
             }
+            if (Build.VERSION.SDK_INT >= 26) {
+                ctx.startForegroundService(intent)
+            } else {
+                ctx.startService(intent)
+            }
+        }
+
+        fun startVirtualDisplay(
+            ctx: Context,
+            maxLongSide: Int = 1600,
+            fps: Int = 30,
+            bitrateKbps: Int = 3000,
+            allowControl: Boolean = true,
+            pullSessionId: String = "",
+            launchPackage: String = "",
+        ) {
+            val intent = Intent(ctx, ProjectionService::class.java).apply {
+                putExtra(EXTRA_MAX_LONG_SIDE, maxLongSide)
+                putExtra(EXTRA_FPS, fps)
+                putExtra(EXTRA_BITRATE_KBPS, bitrateKbps)
+                putExtra(EXTRA_ALLOW_CONTROL, allowControl)
+                putExtra(EXTRA_PULL_SESSION_ID, pullSessionId)
+                putExtra(EXTRA_VIRTUAL_DISPLAY, true)
+                putExtra(EXTRA_VIRTUAL_PACKAGE, launchPackage)
+            }
+            if (Build.VERSION.SDK_INT >= 26) {
+                ctx.startForegroundService(intent)
+            } else {
+                ctx.startService(intent)
+            }
+        }
+
+        fun toggleScreenOff(ctx: Context) {
+            val intent = Intent(ctx, ProjectionService::class.java).setAction(ACTION_TOGGLE_SCREEN_OFF)
             if (Build.VERSION.SDK_INT >= 26) {
                 ctx.startForegroundService(intent)
             } else {

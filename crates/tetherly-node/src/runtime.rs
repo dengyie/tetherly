@@ -1385,11 +1385,7 @@ pub(crate) struct ScreenAudioState {
 
 impl Default for ScreenAudioState {
     fn default() -> Self {
-        let backend = if crate::screen::audio::WasapiLoopbackCapture::is_supported() {
-            "wasapi"
-        } else {
-            "unavailable"
-        };
+        let backend = crate::screen::audio::backend_name();
         Self {
             enabled: AtomicBool::new(true),
             muted: AtomicBool::new(false),

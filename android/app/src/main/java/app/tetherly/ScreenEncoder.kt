@@ -11,7 +11,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.view.Display
 import android.view.Surface
+import app.tetherly.pro.ProEngineManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +34,7 @@ import kotlinx.coroutines.launch
  */
 class ScreenEncoder(
     private val appContext: Context,
-    private val projection: MediaProjection,
+    private val projection: MediaProjection?,
     initialWidth: Int,
     initialHeight: Int,
     private val initialDpi: Int,
@@ -40,6 +42,8 @@ class ScreenEncoder(
     private var fps: Int = 30,
     private var bitrateKbps: Int = 3000,
     private val allowControl: Boolean = true,
+    private val virtualDisplayMode: Boolean = false,
+    private val virtualDisplayPackage: String = "",
     private val onStopped: () -> Unit = {},
     private val onResolutionUpdated: (Int, Int) -> Unit = { _, _ -> },
     private val onAccessibilityRequired: () -> Unit = {},
@@ -52,6 +56,9 @@ class ScreenEncoder(
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var virtualDisplay: VirtualDisplay? = null
+
+    @Volatile
+    private var proDisplayId: Int = Display.INVALID_DISPLAY
 
     @Volatile
     private var running = false
@@ -91,16 +98,38 @@ class ScreenEncoder(
             encodedHeight = encH
 
             val surface = configureCodecLocked(encW, encH, handler)
-            virtualDisplay = projection.createVirtualDisplay(
-                "TetherlyMirror",
-                encW,
-                encH,
-                currentDpi.coerceAtLeast(120),
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surface,
-                null,
-                handler,
-            )
+            if (virtualDisplayMode) {
+                val vdId = ProEngineManager.createVirtualDisplay(
+                    name = "TetherlyVirtualDisplay",
+                    width = encW,
+                    height = encH,
+                    dpi = currentDpi.coerceAtLeast(120),
+                    surface = surface,
+                    launchPackage = virtualDisplayPackage,
+                )
+                if (vdId <= 0) {
+                    releaseCodecLocked()
+                    running = false
+                    thread.quitSafely()
+                    encoderThread = null
+                    encoderHandler = null
+                    throw IllegalStateException("Pro 独立虚拟副屏创建失败（请先授权并启动 Shizuku Pro 引擎）")
+                }
+                proDisplayId = vdId
+            } else {
+                val proj = projection
+                    ?: throw IllegalStateException("缺少 MediaProjection 实例")
+                virtualDisplay = proj.createVirtualDisplay(
+                    "TetherlyMirror",
+                    encW,
+                    encH,
+                    currentDpi.coerceAtLeast(120),
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    surface,
+                    null,
+                    handler,
+                )
+            }
         }
 
         directiveJob = scope.launch {
@@ -118,15 +147,27 @@ class ScreenEncoder(
                 while (isActive && running) {
                     val cmds = NativeBridge.mirrorTakeInputs()
                     if (cmds.isNotEmpty()) {
-                        if (TetherlyInputService.isRunning.value) {
-                            TetherlyInputService.dispatch(cmds)
-                        } else {
-                            val neededA11y = TetherlyInputService.handleFallbackWithoutAccessibility(
-                                appContext,
-                                cmds,
+                        val activeDisplayId = if (virtualDisplayMode && proDisplayId > 0) proDisplayId else 0
+                        val targetW = if (virtualDisplayMode && encodedWidth > 0) encodedWidth else rawWidth
+                        val targetH = if (virtualDisplayMode && encodedHeight > 0) encodedHeight else rawHeight
+                        val handledByPro = ProEngineManager.isReady() &&
+                            ProEngineManager.dispatchInputs(
+                                events = cmds,
+                                displayId = activeDisplayId,
+                                screenWidth = targetW,
+                                screenHeight = targetH,
                             )
-                            if (neededA11y) {
-                                onAccessibilityRequired()
+                        if (!handledByPro) {
+                            if (TetherlyInputService.isRunning.value) {
+                                TetherlyInputService.dispatch(cmds)
+                            } else {
+                                val neededA11y = TetherlyInputService.handleFallbackWithoutAccessibility(
+                                    appContext,
+                                    cmds,
+                                )
+                                if (neededA11y) {
+                                    onAccessibilityRequired()
+                                }
                             }
                         }
                     }
@@ -163,11 +204,16 @@ class ScreenEncoder(
             inputJob = null
 
             releaseCodecLocked()
-            try {
-                virtualDisplay?.release()
-            } catch (_: Throwable) {
+            if (virtualDisplayMode) {
+                proDisplayId = Display.INVALID_DISPLAY
+                ProEngineManager.releaseVirtualDisplay()
+            } else {
+                try {
+                    virtualDisplay?.release()
+                } catch (_: Throwable) {
+                }
+                virtualDisplay = null
             }
-            virtualDisplay = null
             spsPps = null
 
             encoderThread?.quitSafely()
@@ -255,6 +301,21 @@ class ScreenEncoder(
         dpi: Int,
         handler: Handler,
     ) {
+        if (virtualDisplayMode) {
+            if (proDisplayId <= 0) return
+            ProEngineManager.setVirtualDisplaySurface(null)
+            codecGen++
+            releaseCodecLocked()
+            spsPps = null
+            encodedWidth = targetW
+            encodedHeight = targetH
+            ProEngineManager.resizeVirtualDisplay(targetW, targetH, dpi)
+            val newSurface = configureCodecLocked(targetW, targetH, handler)
+            ProEngineManager.setVirtualDisplaySurface(newSurface)
+            onResolutionUpdated(targetW, targetH)
+            return
+        }
+
         val vd = virtualDisplay ?: return
         if (!vd.display.isValid) return
 

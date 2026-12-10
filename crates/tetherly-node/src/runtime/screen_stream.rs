@@ -59,7 +59,8 @@ impl Node {
         tetherly_api::RemoteSessionAudioStatus {
             enabled: st.enabled.load(Ordering::Relaxed),
             muted: st.muted.load(Ordering::Relaxed),
-            available: crate::screen::audio::WasapiLoopbackCapture::is_supported(),
+            available: crate::screen::audio::DesktopAudioCapture::is_supported()
+                || crate::screen::audio::DesktopAudioPlayer::is_supported(),
             backend,
             frames_tx: st.frames_tx.load(Ordering::Relaxed),
             frames_rx: st.frames_rx.load(Ordering::Relaxed),
@@ -367,14 +368,14 @@ impl Node {
         tokio::spawn(async move {
             let (audio_tx, mut audio_rx) = mpsc::channel::<tetherly_core::ScreenAudioFrame>(32);
             let mut audio_capture_open =
-                peer_supports_audio && crate::screen::audio::WasapiLoopbackCapture::is_supported();
+                peer_supports_audio && crate::screen::audio::DesktopAudioCapture::is_supported();
             let _audio_capture = if audio_capture_open {
-                Some(crate::screen::audio::WasapiLoopbackCapture::start(audio_tx))
+                Some(crate::screen::audio::DesktopAudioCapture::start(audio_tx))
             } else {
                 drop(audio_tx);
                 None
             };
-            let mut audio_player: Option<crate::screen::audio::WasapiAudioPlayer> = None;
+            let mut audio_player: Option<crate::screen::audio::DesktopAudioPlayer> = None;
             let close_reason: &'static str;
             loop {
                 tokio::select! {
@@ -441,7 +442,7 @@ impl Node {
                                             && !audio_st.muted.load(Ordering::Relaxed)
                                         {
                                             let player = audio_player.get_or_insert_with(
-                                                crate::screen::audio::WasapiAudioPlayer::start,
+                                                crate::screen::audio::DesktopAudioPlayer::start,
                                             );
                                             player.push(audio);
                                         }
@@ -1451,7 +1452,7 @@ impl Node {
             let mut first_frame_logged = false;
             let mut was_h264_fast_path = false;
             let mut awaiting_h264_idr = false;
-            let mut audio_player: Option<crate::screen::audio::WasapiAudioPlayer> = None;
+            let mut audio_player: Option<crate::screen::audio::DesktopAudioPlayer> = None;
             let close_reason: &'static str;
             loop {
                 tokio::select! {
@@ -2265,7 +2266,7 @@ impl Node {
                                             && !audio_st.muted.load(Ordering::Relaxed)
                                         {
                                             let player = audio_player.get_or_insert_with(
-                                                crate::screen::audio::WasapiAudioPlayer::start,
+                                                crate::screen::audio::DesktopAudioPlayer::start,
                                             );
                                             player.push(audio);
                                         }
