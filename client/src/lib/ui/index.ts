@@ -23,5 +23,6 @@ export { default as PageHeader } from "./PageHeader.svelte";
 export { default as SegmentedControl } from "./SegmentedControl.svelte";
 export { default as ShortcutsOverlay } from "./ShortcutsOverlay.svelte";
 export { default as ZoomControlBar } from "./ZoomControlBar.svelte";
+export { default as PairingModal } from "./PairingModal.svelte";
 export * from "./theme";
 export * from "./toast";

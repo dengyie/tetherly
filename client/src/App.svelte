@@ -64,6 +64,7 @@
   import Icon from "./lib/ui/Icon.svelte";
   import ToastStack from "./lib/ui/ToastStack.svelte";
   import CommandPalette, { type PaletteItem } from "./lib/ui/CommandPalette.svelte";
+  import PairingModal from "./lib/ui/PairingModal.svelte";
   import ShortcutsOverlay, { type ShortcutGroup } from "./lib/ui/ShortcutsOverlay.svelte";
   import { pushToast, withToast } from "./lib/ui/toast";
   import { applyTheme, type ThemeMode } from "./lib/ui/theme";
@@ -146,7 +147,15 @@
   let pendingDeviceId: string | null = $state(null);
   let paletteOpen = $state(false);
   let shortcutsOpen = $state(false);
+  let pairModalOpen = $state(false);
+  let pairModalTab = $state<"scan" | "dial">("scan");
   let hotkeysData = $state<HotkeysConfigDto | null>(null);
+
+  function openPairing(tab: "scan" | "dial" = "scan") {
+    pairModalTab = tab;
+    pairModalOpen = true;
+    mobileNavOpen = false;
+  }
 
   const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
   const cmdShortcut = isMac ? "⌘K" : "Ctrl+K";
@@ -268,6 +277,7 @@
     { id: "act:switch-next-peer", label: "轮切下一台设备", hint: "按拓扑顺序切换键鼠焦点或回到本机", group: "快捷操作", icon: "monitor" },
     { id: "act:sync-topology", label: "同步拓扑布局", hint: "向所有在线对端广播当前布局", group: "快捷操作", icon: "refresh" },
     { id: "act:sync-clip", label: "立即同步剪贴板", hint: "将本机剪贴板推送至对端", group: "快捷操作", icon: "clipboard" },
+    { id: "act:pair", label: "配对新设备（二维码 / PIN）", hint: "在客户端内展示本机配对二维码或主动拨号配对", group: "快捷操作", icon: "qr-code" },
     { id: "act:rotate-pin", label: "生成 / 轮换配对 PIN", hint: "开启新的配对接受窗口", group: "快捷操作", icon: "key" },
     { id: "help:shortcuts", label: "查看快捷键指南", hint: "全局热键与四指手势参考", group: "帮助", icon: "keyboard", shortcut: "?" },
     { id: "theme:auto", label: "主题：跟随系统", group: "外观", icon: "monitor" },
@@ -293,7 +303,9 @@
         void withToast(() => api!.jumpInput({ next: true }), "已切换控制设备");
       else if (item.id === "act:sync-topology") void withToast(() => api!.syncTopology(), "已向对端同步布局");
       else if (item.id === "act:sync-clip") void withToast(() => api!.syncClip({}), "剪贴板同步请求已发送");
-      else if (item.id === "act:rotate-pin") {
+      else if (item.id === "act:pair") {
+        openPairing("scan");
+      } else if (item.id === "act:rotate-pin") {
         page = "overview";
         void withToast(() => api!.rotatePin(), "已轮换配对 PIN");
       }
@@ -787,6 +799,10 @@
       ? listenNavigate((navPayload) => {
           if (navPayload.route === "remote" && navPayload.peer) {
             openRemote(navPayload.peer);
+          } else if (navPayload.route === "pair") {
+            openPairing("scan");
+          } else if (navPayload.route === "pair-dial") {
+            openPairing("dial");
           } else if (nav.some((n) => n.id === navPayload.route)) {
             page = navPayload.route as Page;
             mobileNavOpen = false;
@@ -880,6 +896,7 @@
     <Tray
       {devices}
       {input}
+      {pairing}
       {transfers}
       {settings}
       system={system.system}
@@ -971,6 +988,17 @@
         </div>
         <span class="link" data-state={$linkState}>{stateLabel[$linkState]}</span>
         <div class="ml-auto flex items-center gap-2">
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            data-testid="topbar-pair-btn"
+            aria-label="配对新设备"
+            title="客户端内扫码或 PIN 配对新设备"
+            onclick={() => openPairing("scan")}
+          >
+            <Icon name="qr-code" size={13} />
+            <span>配对设备</span>
+          </button>
           <button type="button" class="icon" aria-label="快捷键指南" title="快捷键指南 (?)" onclick={() => (shortcutsOpen = true)}>
             <Icon name="keyboard" size={14} />
           </button>
@@ -1035,6 +1063,7 @@
               {api}
               onRemote={openRemote}
               onDevices={openDeviceDetail}
+              onOpenPairing={openPairing}
               onLayout={() => {
                 page = "layout";
                 mobileNavOpen = false;
@@ -1054,6 +1083,7 @@
               list={[...devices.byId.values()]}
               {api}
               onRemote={openRemote}
+              onOpenPairing={openPairing}
               initialDeviceId={pendingDeviceId}
               onDeviceConsumed={() => (pendingDeviceId = null)}
             />
@@ -1098,6 +1128,23 @@
     </main>
     <CommandPalette bind:open={paletteOpen} items={paletteItems} onselect={onPalette} />
     <ShortcutsOverlay bind:open={shortcutsOpen} groups={shortcutGroups} />
+    {#if api}
+      <PairingModal
+        bind:open={pairModalOpen}
+        initialTab={pairModalTab}
+        {devices}
+        {pairing}
+        link={$linkState}
+        {api}
+        onOpenDevice={openDeviceDetail}
+        onOpenPhoneMirror={(d) =>
+          void openPhoneMirrorWindow({
+            peerId: d.id,
+            peerName: deviceDisplayName(d),
+            autoAttach: false,
+          })}
+      />
+    {/if}
   </div>
 {/if}
 <ToastStack />

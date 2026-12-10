@@ -1525,4 +1525,120 @@ describe("app flows over MockTransport", () => {
       (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
     }
   });
+
+  it("flow: topbar 配对设备 opens PairingModal, auto-generates QR/PIN, rotates/revokes, and shows completion banner on new peer", async () => {
+    let rotateSeq = 0;
+    const t = new MockTransport((method, path) => {
+      if (method === "POST" && path === "/api/v1/pairing/pin/rotate") {
+        rotateSeq += 1;
+        const pin = rotateSeq === 1 ? "84920193" : "55667788";
+        return {
+          pin,
+          expires_in_secs: 180,
+          pair_uri: `tetherly://pair?addrs=192.168.1.50&port=45717&pin=${pin}&name=mac`,
+          addrs: ["192.168.1.50"],
+          port: 45717,
+        };
+      }
+      if (method === "DELETE" && path === "/api/v1/pairing/pin") return undefined;
+      return {};
+    });
+
+    const view = render(App, { transport: t });
+    t.setLinkState("live");
+    t.emit({ id: 1, type: "snapshot", data: snapshot([device("d0", "EXISTING")]) });
+
+    // No /api/v1/pairing calls until the modal is opened.
+    await waitFor(() => expect(screen.getByText("EXISTING")).toBeTruthy());
+    expect(t.calls.some((c) => c.path.startsWith("/api/v1/pairing"))).toBe(false);
+
+    await fireEvent.click(screen.getByTestId("topbar-pair-btn"));
+    await waitFor(() => expect(screen.getByTestId("pairing-modal")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("pairing-modal-qr")).toBeTruthy());
+    expect(screen.getByTestId("pairing-modal-pin").textContent).toBe("84920193");
+
+    t.emit({ id: 2, type: "pairing.changed", data: { pin_active: true, pin_expires_in_secs: 180 } });
+
+    // Rotate PIN inside modal
+    await fireEvent.click(screen.getByRole("button", { name: "轮换 PIN" }));
+    await waitFor(() => expect(screen.getByTestId("pairing-modal-pin").textContent).toBe("55667788"));
+
+    // New trusted online peer arrives over SSE -> live completion banner renders inside modal
+    t.emit({
+      id: 3,
+      type: "device.updated",
+      data: device("p_oneplus", "OnePlus 7T", { platform: "android", addr: "192.168.1.88:45717" }),
+    });
+    const success = await screen.findByTestId("pairing-modal-success");
+    expect(success.textContent).toContain("OnePlus 7T");
+    expect(screen.getByRole("button", { name: "打开手机小窗" })).toBeTruthy();
+
+    // Revoke PIN closes window inside modal
+    await fireEvent.click(screen.getByRole("button", { name: "撤销窗口" }));
+    await waitFor(() => expect(t.calls).toContainEqual({ method: "DELETE", path: "/api/v1/pairing/pin", body: undefined }));
+    view.unmount();
+  });
+
+  it("flow: Devices 展示配对二维码 and tetherly://navigate pair open PairingModal", async () => {
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "api") {
+            const path = args?.path as string;
+            const method = args?.method as string;
+            if (method === "POST" && path === "/api/v1/pairing/pin/rotate") {
+              return {
+                status: 201,
+                body: {
+                  pin: "13572468",
+                  expires_in_secs: 180,
+                  pair_uri: "tetherly://pair?addrs=192.168.1.50&port=45717&pin=13572468&name=mac",
+                  addrs: ["192.168.1.50"],
+                  port: 45717,
+                },
+              } as T;
+            }
+            if (path === "/api/v1/remote/session") return { status: 200, body: { active: false } } as T;
+            if (path === "/api/v1/system/update") return { status: 200, body: { update_available: false } } as T;
+            return { status: 200, body: {} } as T;
+          }
+          if (cmd === "link_state") return "live" as T;
+          return {} as T;
+        },
+      },
+      event: {
+        listen(event, handler) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    try {
+      const view = render(App);
+      await waitFor(() => expect(listeners.has("tetherly://navigate")).toBe(true));
+      for (const h of listeners.get("tetherly://event") ?? []) {
+        h({ payload: { seq: 1, type: "snapshot", data: { snapshot: snapshot([]) } } });
+      }
+      await waitFor(() => expect(screen.getByRole("button", { name: "设备" })).toBeTruthy());
+      await fireEvent.click(screen.getByRole("button", { name: "设备" }));
+      await fireEvent.click(await screen.findByTestId("devices-open-pair-qr"));
+      await waitFor(() => expect(screen.getByTestId("pairing-modal")).toBeTruthy());
+      await waitFor(() => expect(screen.getByTestId("pairing-modal-pin").textContent).toBe("13572468"));
+      await fireEvent.click(screen.getByRole("button", { name: "关闭配对窗口" }));
+      await waitFor(() => expect(screen.queryByTestId("pairing-modal")).toBeNull());
+
+      // Navigate event route="pair" opens PairingModal automatically
+      for (const h of listeners.get("tetherly://navigate") ?? []) {
+        h({ payload: { route: "pair" } });
+      }
+      await waitFor(() => expect(screen.getByTestId("pairing-modal")).toBeTruthy());
+      view.unmount();
+    } finally {
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
 });

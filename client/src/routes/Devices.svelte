@@ -3,6 +3,7 @@
   import type { AirPlayStatus, Device, LinkPath, PeerProfilePatch } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { deviceDisplayName, effectiveAlias, validateDisplayName } from "../lib/stores/devices";
+  import { normalizeDialRequest } from "../lib/pairing";
   import { supportsPhoneMirror } from "../lib/remote/phoneMirror";
   import { openPhoneMirrorWindow } from "../lib/shell/bridge";
   import { pushToast, withToast } from "../lib/ui/toast";
@@ -19,12 +20,14 @@
     list,
     api,
     onRemote,
+    onOpenPairing,
     initialDeviceId = null,
     onDeviceConsumed,
   }: {
     list: Device[];
     api: Api;
     onRemote?: (peerId: string) => void;
+    onOpenPairing?: (tab?: "scan" | "dial") => void;
     initialDeviceId?: string | null;
     onDeviceConsumed?: () => void;
   } = $props();
@@ -153,19 +156,6 @@
       deviceTypeDraft = dev?.device_type ?? "other";
     }
   });
-
-  function normalizeDialRequest(rawTarget: string, rawPin: string) {
-    const t = rawTarget.trim();
-    const cleanedPin = rawPin.replace(/\s+/g, "");
-    const pin = cleanedPin.length > 0 ? cleanedPin : null;
-    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(t)) {
-      return { addr: `${t}:45717`, peer: null, pin };
-    }
-    if (t.includes(":")) {
-      return { addr: t, peer: null, pin };
-    }
-    return { addr: null, peer: t, pin };
-  }
 
   async function submitDial() {
     const t = dialTarget.trim();
@@ -334,6 +324,23 @@
 
 <div class="list-title">配对新设备</div>
 <div class="list">
+  <div class="row flex-wrap gap-2.5">
+    <span class="ic lg"><Icon name="qr-code" size={16} /></span>
+    <div class="main min-w-[180px]">
+      <div class="name">手机扫码 / 被动配对</div>
+      <div class="sub">展示本机配对二维码与 8 位 PIN，供手机或另一台电脑直接配对。</div>
+    </div>
+    <div class="acts flex-wrap">
+      <button
+        type="button"
+        class="btn btn-sm btn-primary"
+        data-testid="devices-open-pair-qr"
+        onclick={() => onOpenPairing?.("scan")}
+      >
+        <Icon name="qr-code" size={13} />展示配对二维码
+      </button>
+    </div>
+  </div>
   <form
     class="row flex-wrap gap-2.5"
     onsubmit={(e) => {
@@ -508,7 +515,7 @@
 </div>
 <div class="list">
   {#if trusted.length === 0}
-    <EmptyState icon="link" title="还没有已配对设备" description="在另一台设备上拨号即可配对。" />
+    <EmptyState icon="link" title="还没有已配对设备" description="点击上方「展示配对二维码」用手机扫码，或输入对端 IP 与 PIN 完成配对。" />
   {:else if visibleTrusted.length === 0}
     <EmptyState compact icon="search" title="没有匹配的设备" description="请调整筛选条件。" />
   {:else}

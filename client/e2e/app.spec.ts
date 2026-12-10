@@ -26,22 +26,23 @@ test("flow: activity page renders the four feeds from the event stream", async (
 
 test("flow: navigation reaches every page without errors", async ({ page }) => {
   for (const name of ["设备", "传输", "收件箱", "布局", "设置", "诊断"]) {
-    await page.getByRole("button", { name }).click();
+    await page.locator("aside").getByRole("button", { name, exact: true }).click();
     // Each page shows its <h1>; no crash, no blank main.
     await expect(page.locator("main h1")).toBeVisible();
   }
 });
 
 test("flow: pages render the event-fed sections", async ({ page }) => {
-  await page.getByRole("button", { name: "布局" }).click();
+  const nav = page.locator("aside");
+  await nav.getByRole("button", { name: "布局", exact: true }).click();
   await expect(page.getByRole("group", { name: "右侧" })).toContainText("E2E-WIN");
   await expect(page.getByRole("switch", { name: "启用跨屏" })).toHaveAttribute("aria-checked", "true");
-  await page.getByRole("button", { name: "传输" }).click();
-  await expect(page.getByText("report.pdf")).toBeVisible();
+  await nav.getByRole("button", { name: "传输", exact: true }).click();
+  await expect(page.getByText("report.pdf", { exact: true })).toBeVisible();
   await expect(page.getByRole("progressbar").first()).toHaveAttribute("aria-valuenow", "62");
-  await page.getByRole("button", { name: "收件箱" }).click();
+  await nav.getByRole("button", { name: "收件箱", exact: true }).click();
   await expect(page.getByText("photo.jpg")).toBeVisible();
-  await page.getByRole("button", { name: "设置" }).click();
+  await nav.getByRole("button", { name: "设置", exact: true }).click();
   await expect(page.getByRole("switch", { name: "mDNS 广播" })).toHaveAttribute("aria-checked", "true");
   // ⌘K palette jumps between pages
   await page.keyboard.press("ControlOrMeta+k");
@@ -61,4 +62,24 @@ test("flow: token fragment is stripped and stored, not kept in the URL", async (
     .toBe("");
   const token = await page.evaluate(() => sessionStorage.getItem("tetherly_token"));
   expect(token).toBe("e2e-secret");
+});
+
+test("flow: in-client pairing modal renders QR/PIN and tray quick-pair works", async ({ page }) => {
+  await page.getByTestId("topbar-pair-btn").click();
+  await expect(page.getByTestId("pairing-modal")).toBeVisible();
+  await expect(page.getByTestId("pairing-modal-qr")).toBeVisible();
+  await expect(page.getByTestId("pairing-modal-pin")).toHaveText("84920193");
+
+  await page.getByRole("radio", { name: "主动连接" }).click();
+  await expect(page.getByLabel("弹窗对端地址或设备 ID")).toBeVisible();
+  await page.getByRole("button", { name: "关闭配对窗口" }).click();
+  await expect(page.getByTestId("pairing-modal")).toBeHidden();
+
+  await page.goto("/next/#tray");
+  await page.reload();
+  await expect(page.getByTestId("tray-panel")).toBeVisible();
+  await page.getByTestId("tray-pair-toggle").click();
+  await expect(page.getByTestId("tray-pair-card")).toBeVisible();
+  await expect(page.getByTestId("tray-pair-qr")).toBeVisible();
+  await expect(page.getByTestId("tray-pair-pin")).toHaveText("84920193");
 });

@@ -818,4 +818,48 @@ describe("tray panel compact route", () => {
     expect((screen.getByTestId("tray-remote") as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: "切入" }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("inline quick-pair card opens QR/PIN, handles Escape without closing tray, and closes on new peer arrival", async () => {
+    const posted: string[] = [];
+    (globalThis as { tetherlyTray?: unknown }).tetherlyTray = {
+      postMessage: (m: string) => posted.push(m),
+    };
+    const t = new MockTransport((method, path) => {
+      if (method === "POST" && path === "/api/v1/pairing/pin/rotate") {
+        return {
+          pin: "91827364",
+          expires_in_secs: 180,
+          pair_uri: "tetherly://pair?addrs=192.168.1.50&port=45717&pin=91827364&name=mac",
+          addrs: ["192.168.1.50"],
+          port: 45717,
+        };
+      }
+      return {};
+    });
+    location.hash = "#tray";
+    render(App, { transport: t });
+
+    t.setLinkState("live");
+    t.emit({ id: 1, type: "snapshot", data: snapshot([]) });
+
+    const emptyPairBtn = await screen.findByTestId("tray-empty-pair");
+    await fireEvent.click(emptyPairBtn);
+
+    await waitFor(() => expect(screen.getByTestId("tray-pair-card")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("tray-pair-qr")).toBeTruthy());
+    expect(screen.getByTestId("tray-pair-pin").textContent).toBe("91827364");
+
+    // First Escape collapses inline pair card without emitting close action.
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("tray-pair-card")).toBeNull());
+    expect(posted.filter((m) => JSON.parse(m).action === "close")).toHaveLength(0);
+
+    // Reopen via topbar QR toggle and simulate paired peer arriving online.
+    await fireEvent.click(screen.getByTestId("tray-pair-toggle"));
+    await waitFor(() => expect(screen.getByTestId("tray-pair-card")).toBeTruthy());
+    t.emit({ id: 2, type: "device.updated", data: device("d_new", "Pixel", { platform: "android" }) });
+
+    await waitFor(() => expect(screen.queryByTestId("tray-pair-card")).toBeNull());
+    expect(screen.getByTestId("tray-status").textContent).toContain("已成功配对：Pixel");
+  });
 });

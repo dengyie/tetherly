@@ -33,6 +33,7 @@ use crate::traystate::{
 };
 
 pub const MENU_PANEL: &str = "open-panel";
+pub const MENU_PAIR: &str = "pair-device";
 pub const MENU_RECLAIM: &str = "reclaim-input";
 pub const MENU_LOCK_INPUT: &str = "lock-input";
 pub const MENU_SYNC_CLIP: &str = "sync-clip";
@@ -222,6 +223,13 @@ impl<R: Runtime> TrayUi<R> {
         let status = MenuItem::with_id(app, "status", "daemon 未连接", false, None::<&str>)?;
         let panel = MenuItem::with_id(app, MENU_PANEL, "打开快捷面板", true, None::<&str>)?;
         let open = MenuItem::with_id(app, MENU_OPEN, "打开主窗口", true, None::<&str>)?;
+        let pair = MenuItem::with_id(
+            app,
+            MENU_PAIR,
+            "配对新设备（二维码 / PIN）",
+            true,
+            None::<&str>,
+        )?;
         let lock_item = MenuItem::with_id(
             app,
             MENU_LOCK_INPUT,
@@ -280,6 +288,7 @@ impl<R: Runtime> TrayUi<R> {
                 &PredefinedMenuItem::separator(app)?,
                 &panel,
                 &open,
+                &pair,
                 &lock_item,
                 &reclaim,
                 &sync_clip,
@@ -317,6 +326,15 @@ impl<R: Runtime> TrayUi<R> {
                 } else if id == MENU_OPEN {
                     hide_tray_panel(app);
                     show_main_window(app, None);
+                } else if id == MENU_PAIR {
+                    hide_tray_panel(app);
+                    show_main_window(
+                        app,
+                        Some(PendingNav {
+                            route: "pair".to_string(),
+                            peer: None,
+                        }),
+                    );
                 } else if id == MENU_AUTOSTART {
                     toggle_autostart(app);
                 } else if id == MENU_QUIT {

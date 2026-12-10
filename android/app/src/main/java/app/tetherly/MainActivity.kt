@@ -265,17 +265,92 @@ private fun TetherlyMainScreen(
     var pendingProjectionAfterAudioPerm by remember { mutableStateOf(false) }
 
     var showAddHostDialog by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
     var prefillPairUri by remember { mutableStateOf("") }
     var pendingPullRequest by remember { mutableStateOf<PullMirrorRequest?>(null) }
     var pendingApkFile by remember { mutableStateOf<ReceivedFile?>(null) }
     var showAccessibilityGuideDialog by remember { mutableStateOf(false) }
 
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            showQrScanner = true
+        } else {
+            scope.launch { snackbarHostState.showSnackbar("需要相机权限以扫描电脑端配对二维码") }
+            showAddHostDialog = true
+        }
+    }
+
+    fun openQrScanner() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            showQrScanner = true
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    fun autoPairFromUri(uri: String) {
+        val parsed = session.parsePairUri(uri)
+        if (!parsed.ok || parsed.pin.isBlank() || (parsed.addrs.isEmpty() && parsed.relayServer.isNullOrBlank())) {
+            prefillPairUri = uri
+            showAddHostDialog = true
+            return
+        }
+        val cleanRelay = parsed.relayServer?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanToken = parsed.relayToken?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanDevId = parsed.deviceId?.trim()?.takeIf { it.isNotEmpty() }
+        val existingHosts = session.listHosts()
+        val existingId = QrPayloadDecoder.pickExistingHostId(
+            existing = existingHosts,
+            deviceId = cleanDevId,
+            addrs = parsed.addrs,
+            port = parsed.port,
+        )
+        val hostName = parsed.name.trim().ifEmpty {
+            parsed.addrs.firstOrNull() ?: cleanRelay ?: "桌面主机"
+        }
+        val host = SavedHost(
+            id = existingId ?: UUID.randomUUID().toString(),
+            name = hostName,
+            addrs = parsed.addrs,
+            port = parsed.port,
+            deviceId = cleanDevId,
+            autoConnect = true,
+            relayServer = cleanRelay,
+            relayToken = cleanToken,
+        )
+        val saveErr = session.saveHost(host)
+        if (saveErr.isNotEmpty()) {
+            prefillPairUri = uri
+            showAddHostDialog = true
+            scope.launch { snackbarHostState.showSnackbar("保存主机失败: $saveErr") }
+            return
+        }
+        if (parsed.addrs.isNotEmpty()) {
+            prefs.desktopAddr = "${parsed.addrs.first()}:${parsed.port}"
+        }
+        prefs.pin = parsed.pin
+        val connErr = session.attachHost(host, parsed.pin)
+        savedHosts = session.listHosts()
+        if (connErr.isNotEmpty()) {
+            prefillPairUri = uri
+            showAddHostDialog = true
+            scope.launch { snackbarHostState.showSnackbar("连接失败: $connErr") }
+            return
+        }
+        scope.launch { snackbarHostState.showSnackbar("已扫码并正在连接 $hostName…") }
+    }
+
     LaunchedEffect(incomingPairUri) {
         val uri = incomingPairUri
         if (!uri.isNullOrBlank()) {
-            prefillPairUri = uri
-            showAddHostDialog = true
             onConsumeIncomingPairUri()
+            autoPairFromUri(uri)
         }
     }
 
@@ -458,7 +533,7 @@ private fun TetherlyMainScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Tetherly",
                         style = MaterialTheme.typography.headlineSmall,
@@ -470,8 +545,19 @@ private fun TetherlyMainScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                FilledTonalButton(onClick = { showAddHostDialog = true }) {
-                    Text("添加电脑")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { openQrScanner() },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("扫码配对", fontSize = 13.sp)
+                    }
+                    FilledTonalButton(
+                        onClick = { showAddHostDialog = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("手动添加", fontSize = 13.sp)
+                    }
                 }
             }
 
@@ -695,12 +781,17 @@ private fun TetherlyMainScreen(
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
-                            text = "点击「添加 / 配对电脑」，可自动发现局域网主机或粘贴桌面端的 tetherly://pair 配对链接。",
+                            text = "在电脑端打开 Tetherly 客户端点击「配对设备」，用手机直接扫码即可完成配对。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Button(onClick = { showAddHostDialog = true }) {
-                            Text("添加 / 配对电脑")
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { openQrScanner() }) {
+                                Text("扫码配对")
+                            }
+                            OutlinedButton(onClick = { showAddHostDialog = true }) {
+                                Text("局域网 / 手动配对")
+                            }
                         }
                     }
                 }
@@ -1041,12 +1132,34 @@ private fun TetherlyMainScreen(
         }
     }
 
+    // In-app CameraX + ZXing QR Scanner
+    if (showQrScanner) {
+        QrScannerOverlay(
+            onScannedPairUri = { scannedUri ->
+                showQrScanner = false
+                autoPairFromUri(scannedUri)
+            },
+            onFallbackManual = {
+                showQrScanner = false
+                showAddHostDialog = true
+            },
+            onDismiss = {
+                showQrScanner = false
+            },
+        )
+    }
+
     // Add / Pair Host Dialog
     if (showAddHostDialog) {
         AddPairHostDialog(
             prefs = prefs,
             session = session,
             initialPairUri = prefillPairUri,
+            onOpenScanner = {
+                showAddHostDialog = false
+                prefillPairUri = ""
+                openQrScanner()
+            },
             onDismiss = {
                 showAddHostDialog = false
                 prefillPairUri = ""
@@ -1319,6 +1432,7 @@ private fun AddPairHostDialog(
     prefs: Prefs,
     session: NodeSession,
     initialPairUri: String = "",
+    onOpenScanner: () -> Unit,
     onDismiss: () -> Unit,
     onSaved: (String) -> Unit,
 ) {
@@ -1375,6 +1489,13 @@ private fun AddPairHostDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                Button(
+                    onClick = onOpenScanner,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("打开相机扫码配对")
+                }
+
                 // Quick paste tetherly://pair?... URI
                 OutlinedButton(
                     onClick = {
