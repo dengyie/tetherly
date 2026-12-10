@@ -13,7 +13,7 @@
 | [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md) | 旧审计轮次的 finding、修复批次和证据 | **已归档**；当前 finding 只登记在 `STATUS.md` 和新的 review 记录 |
 | [`superpowers/plans/2026-12-10-code-review-iteration.md`](superpowers/plans/2026-12-10-code-review-iteration.md) | 第一轮 v0.6.4→main 可靠性、隐私和发布复核证据 | 历史迭代记录；项目状态摘要以 `STATUS.md` 为准 |
 | [`superpowers/plans/2026-12-10-main-review-iteration.md`](superpowers/plans/2026-12-10-main-review-iteration.md) | 基于 main `65f572a` / workspace `0.6.9` 的文档复核、Relay 状态竞态修复、Android 输入释放修复和发布部署记录 | 历史迭代记录；当前事实以 `STATUS.md` 为准 |
-| [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) | `v0.6.12` 配对/中继边界、跨平台 smoke、PR #41 测试 timeout 修复、发布与部署闭环 | 当前迭代记录；证据和队列回写 `STATUS.md` |
+| [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) | `v0.6.12` 配对/中继边界、PR #41 timeout 与 PR #42 测试时序修复、发布资产校验和四端部署验收 | 当前迭代记录；证据和队列回写 `STATUS.md` |
 | [`HANDOFF_NATIVE_DRAG_v0.3.md`](HANDOFF_NATIVE_DRAG_v0.3.md) | v0.3–v0.4 原生拖拽阶段交接 | 历史交接记录 |
 | [`MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md`](MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md) | 文件传输/拖拽的早期模块设计 | 历史设计；实现以当前代码和 ADR 为准 |
 
