@@ -1772,6 +1772,7 @@ async fn install_desktop_shell_bundle(
 
 /// Strip Windows `\\?\` / `\\?\UNC\` extended-length path prefixes so Win32 tools such as `msiexec.exe`
 /// can open staged installers and write verbose logs when `updates_dir` was canonicalized.
+#[cfg(any(windows, test))]
 fn strip_win_verbatim_prefix(raw: &str) -> String {
     if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc_rest}")
