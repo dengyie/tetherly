@@ -44,7 +44,7 @@ impl std::fmt::Display for ProxyError {
     }
 }
 
-/// One proxied request with `tetherly_loopback::{CONNECT_TIMEOUT, REQUEST_TIMEOUT}`.
+/// One proxied request with the shared route-specific deadline policy.
 /// `path` starts with `/api/v1`; body is the already serialized JSON (or absent).
 pub async fn request(
     port: u16,

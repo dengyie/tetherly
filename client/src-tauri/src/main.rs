@@ -89,11 +89,30 @@ impl Daemon {
         body: Option<&serde_json::Value>,
     ) -> Result<proxy::ProxyReply, proxy::ProxyError> {
         let tok = self.token();
-        let reply = proxy::request(self.port, &tok, method, path, body).await?;
+        let request_timeout = tetherly_loopback::request_timeout_for(method, path);
+        let reply = proxy::request_with_timeouts(
+            self.port,
+            &tok,
+            method,
+            path,
+            body,
+            tetherly_loopback::CONNECT_TIMEOUT,
+            request_timeout,
+        )
+        .await?;
         if reply.status == 401 {
             let refreshed = self.refresh_token();
             if refreshed != tok && !refreshed.is_empty() {
-                return proxy::request(self.port, &refreshed, method, path, body).await;
+                return proxy::request_with_timeouts(
+                    self.port,
+                    &refreshed,
+                    method,
+                    path,
+                    body,
+                    tetherly_loopback::CONNECT_TIMEOUT,
+                    request_timeout,
+                )
+                .await;
             }
         }
         Ok(reply)

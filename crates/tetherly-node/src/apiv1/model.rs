@@ -3785,10 +3785,13 @@ pub fn screen_privacy_of(rep: tetherly_core::screen::ScreenPrivacyReport) -> Scr
     }
 }
 
-pub fn screen_recording_of(rep: crate::runtime::ScreenRecordingReport) -> ScreenRecording {
+pub fn screen_recording_of(
+    rep: crate::runtime::ScreenRecordingReport,
+    include_path: bool,
+) -> ScreenRecording {
     ScreenRecording {
         active: rep.active,
-        path: rep.path,
+        path: screen_media_path(rep.path, include_path),
         frames_recorded: rep.frames_recorded,
         bytes_recorded: rep.bytes_recorded,
         started_at_us: rep.started_at_us,
@@ -3802,9 +3805,10 @@ pub fn screen_recording_of(rep: crate::runtime::ScreenRecordingReport) -> Screen
 
 pub fn screen_recording_replay_of(
     rep: crate::runtime::ScreenRecordingReplayReport,
+    include_path: bool,
 ) -> ScreenRecordingReplay {
     ScreenRecordingReplay {
-        path: rep.path,
+        path: screen_media_path(rep.path, include_path),
         width: rep.width,
         height: rep.height,
         format_tag: rep.format_tag,
@@ -3830,10 +3834,13 @@ pub fn screen_replay_record_dto_of(
     }
 }
 
-pub fn screen_playback_of(rep: tetherly_core::screen::ScreenPlaybackReport) -> ScreenPlayback {
+pub fn screen_playback_of(
+    rep: tetherly_core::screen::ScreenPlaybackReport,
+    include_path: bool,
+) -> ScreenPlayback {
     ScreenPlayback {
         state: rep.state,
-        path: rep.path,
+        path: screen_media_path(rep.path, include_path),
         speed: rep.speed,
         loop_enabled: rep.loop_enabled,
         current_frame: rep.current_frame,
@@ -3847,7 +3854,18 @@ pub fn screen_playback_of(rep: tetherly_core::screen::ScreenPlaybackReport) -> S
     }
 }
 
-pub fn screen_snapshot_of(rep: tetherly_core::screen::ScreenSnapshotReport) -> ScreenSnapshot {
+fn screen_media_path(path: String, include_path: bool) -> String {
+    if include_path || path.is_empty() {
+        path
+    } else {
+        "[redacted]".to_string()
+    }
+}
+
+pub fn screen_snapshot_of(
+    rep: tetherly_core::screen::ScreenSnapshotReport,
+    include_path: bool,
+) -> ScreenSnapshot {
     ScreenSnapshot {
         source: rep.source,
         frame_seq: rep.frame_seq,
@@ -3858,7 +3876,7 @@ pub fn screen_snapshot_of(rep: tetherly_core::screen::ScreenSnapshotReport) -> S
         bytes_len: rep.bytes_len,
         privacy_blanked: rep.privacy_blanked,
         watermarked: rep.watermarked,
-        path: rep.path,
+        path: rep.path.map(|path| screen_media_path(path, include_path)),
         data_base64: rep.data_base64,
     }
 }
@@ -4564,6 +4582,31 @@ mod tests {
 
     fn id(n: u8) -> DeviceId {
         DeviceId::from_id_pk(&[n; 32])
+    }
+
+    #[test]
+    fn screen_snapshot_path_is_redacted_below_admin() {
+        let report = tetherly_core::screen::ScreenSnapshotReport {
+            path: Some("/private/session/frame.bmp".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            screen_snapshot_of(report.clone(), false).path.as_deref(),
+            Some("[redacted]")
+        );
+        assert_eq!(
+            screen_snapshot_of(report, true).path.as_deref(),
+            Some("/private/session/frame.bmp")
+        );
+        assert_eq!(
+            screen_snapshot_of(
+                tetherly_core::screen::ScreenSnapshotReport::default(),
+                false
+            )
+            .path,
+            None
+        );
     }
 
     fn live(n: u8) -> LivePeer {

@@ -32,6 +32,7 @@ fn every_error_code_maps_to_a_client_or_server_status() {
         (PayloadTooLarge, 413),
         (Internal, 500),
         (Unavailable, 503),
+        (GatewayTimeout, 504),
     ];
     assert_eq!(cases.len(), ErrorCode::ALL.len(), "table covers every code");
     for (code, status) in cases {

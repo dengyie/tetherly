@@ -1,0 +1,31 @@
+# Tetherly 文档地图
+
+当前事实统一从 [`STATUS.md`](STATUS.md) 开始。下面按用途说明每份文档的生命周期，避免把历史设计或旧审计当成当前执行指令。
+
+| 入口 | 用途 | 生命周期 |
+|---|---|---|
+| [`STATUS.md`](STATUS.md) | 当前版本、接口、端口、验证入口、限制和未完成修复队列 | **唯一当前状态入口** |
+| [`DEVELOPMENT.md`](DEVELOPMENT.md) | 产品目标、架构约束、威胁模型、开发规则和历史演进 | 活跃规范 + 历史流水；顶部状态以 `STATUS.md` 为准 |
+| [`adr/`](adr/) | 具体设计决策、协议和边界 | 决策记录；是否仍生效需与代码核对 |
+| [`releases/`](releases/) | 发布 tag、版本变更和发布边界（已发布 v0.6.5–v0.6.9；v0.6.10 候选） | 不可回写的历史发布记录；候选状态以 `STATUS.md` 为准 |
+| [`CONTROL_CLIENT_DEVELOPMENT.md`](CONTROL_CLIENT_DEVELOPMENT.md) | ADR-139 控制客户端的设计与 M0–M5 交付记录 | 历史设计/实现记录；当前行为以代码和 `STATUS.md` 为准 |
+| [`LEGACY_API_MAP.md`](LEGACY_API_MAP.md) | 旧 `/api/*` 到 v1 的迁移对照 | 历史迁移档案；不能用于设计新 API |
+| [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md) | 旧审计轮次的 finding、修复批次和证据 | **已归档**；当前 finding 只登记在 `STATUS.md` 和新的 review 记录 |
+| [`superpowers/plans/2026-12-10-code-review-iteration.md`](superpowers/plans/2026-12-10-code-review-iteration.md) | 第一轮 v0.6.4→main 可靠性、隐私和发布复核证据 | 历史迭代记录；项目状态摘要以 `STATUS.md` 为准 |
+| [`superpowers/plans/2026-12-10-main-review-iteration.md`](superpowers/plans/2026-12-10-main-review-iteration.md) | 基于 main `65f572a` / workspace `0.6.9` 的文档复核、Relay 状态竞态修复、Android 输入释放修复和发布部署记录 | 当前迭代记录；完成状态以 `STATUS.md` 和 CI/现场证据为准 |
+| [`HANDOFF_NATIVE_DRAG_v0.3.md`](HANDOFF_NATIVE_DRAG_v0.3.md) | v0.3–v0.4 原生拖拽阶段交接 | 历史交接记录 |
+| [`MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md`](MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md) | 文件传输/拖拽的早期模块设计 | 历史设计；实现以当前代码和 ADR 为准 |
+
+## 阅读顺序
+
+1. 先读 [`STATUS.md`](STATUS.md)，确认版本、接口和当前队列。
+2. 要改架构或行为时，读 [`DEVELOPMENT.md`](DEVELOPMENT.md) 和相关 ADR。
+3. 要确认发布内容时，只读对应 `releases/vX.Y.Z.md` 和 CI/release 证据。
+4. 需要理解迁移原因或旧 finding 时，再读标为 historical/archive 的材料。
+
+## 维护规则
+
+- 新增当前事实先更新 `STATUS.md`，再在详细文档中补证据；不要在多个长文档顶部复制版本号。
+- 新 ADR 必须说明状态、实现入口和验证方式；历史设计不能只靠标题猜测生命周期。
+- 旧审计中的“冻结”“禁止发布”“待迁移”只在其对应历史轮次内成立。
+- 文档改动完成后运行 `git diff --check`，并检查当前版本、链接和 authority banner 没有漂移。

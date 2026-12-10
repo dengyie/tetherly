@@ -29,24 +29,17 @@ impl Node {
     }
 
     pub fn relay_status_v1(&self) -> tetherly_api::RelayStatus {
-        let cfg = self
-            .shared
-            .relay_config
-            .lock()
-            .expect("relay_config")
-            .clone();
-        let st = self
-            .shared
-            .relay_status
-            .lock()
-            .expect("relay_status")
-            .clone();
+        let cfg = self.shared.relay_config.lock().expect("relay_config");
+        let st = self.shared.relay_status.lock().expect("relay_status");
         tetherly_api::RelayStatus {
             enabled: cfg.enabled,
             connected: st.connected,
-            addr: cfg.addr,
-            has_token: cfg.token.as_deref().is_some_and(|t| !t.trim().is_empty()),
-            last_error: st.last_error,
+            addr: cfg.addr.clone(),
+            has_token: cfg
+                .token
+                .as_deref()
+                .is_some_and(|token| !token.trim().is_empty()),
+            last_error: st.last_error.clone(),
         }
     }
 
@@ -57,12 +50,8 @@ impl Node {
         if patch.is_empty() {
             return Err(CoreError::InvalidConfig("patch sets no field".into()));
         }
-        let mut next = self
-            .shared
-            .relay_config
-            .lock()
-            .expect("relay_config")
-            .clone();
+        let mut config = self.shared.relay_config.lock().expect("relay_config");
+        let mut next = config.clone();
 
         if let Some(enabled) = patch.enabled {
             next.enabled = enabled;
@@ -103,9 +92,8 @@ impl Node {
         save_relay_config(&self.shared.cfg.data_dir, &next)
             .map_err(|e| CoreError::File(e.to_string()))?;
 
-        {
-            *self.shared.relay_config.lock().expect("relay_config") = next;
-        }
+        let status_config = next.clone();
+        *config = next;
         let was_connected = {
             let mut st = self.shared.relay_status.lock().expect("relay_status");
             let prev = st.connected;
@@ -113,13 +101,23 @@ impl Node {
             st.last_error = None;
             prev
         };
+        drop(config);
         if was_connected {
             self.emit(UiEvent::Status {
                 message: "relay_status: reconnecting".to_string(),
             });
         }
         self.shared.relay_notify.notify_one();
-        Ok(self.relay_status_v1())
+        Ok(tetherly_api::RelayStatus {
+            enabled: status_config.enabled,
+            connected: false,
+            addr: status_config.addr,
+            has_token: status_config
+                .token
+                .as_deref()
+                .is_some_and(|token| !token.trim().is_empty()),
+            last_error: None,
+        })
     }
 
     pub(super) fn next_relay_synth_addr(&self) -> SocketAddr {
@@ -202,12 +200,23 @@ impl Node {
 
                 match reg_res {
                     Ok(mut ctrl) => {
-                        info!(%relay_addr, %device_id, "relay registered");
-                        {
-                            let mut st = node.shared.relay_status.lock().expect("relay_status");
-                            st.connected = true;
-                            st.last_error = None;
+                        let config_is_current = {
+                            let current = node.shared.relay_config.lock().expect("relay_config");
+                            if *current != cfg {
+                                false
+                            } else {
+                                let mut st = node.shared.relay_status.lock().expect("relay_status");
+                                st.connected = true;
+                                st.last_error = None;
+                                true
+                            }
+                        };
+                        if !config_is_current {
+                            debug!(%relay_addr, "discarding relay registration for stale config");
+                            backoff = RELAY_BACKOFF_MIN;
+                            continue;
                         }
+                        info!(%relay_addr, %device_id, "relay registered");
                         node.emit(UiEvent::Status {
                             message: format!("relay_status: connected addr={relay_addr}"),
                         });
@@ -270,14 +279,25 @@ impl Node {
                     }
                     Err(e) => {
                         debug!(%relay_addr, %e, "relay registration failed");
-                        {
-                            let mut st = node.shared.relay_status.lock().expect("relay_status");
-                            st.connected = false;
-                            st.last_error = Some(e.to_string());
+                        let config_is_current = {
+                            let current = node.shared.relay_config.lock().expect("relay_config");
+                            if *current != cfg {
+                                false
+                            } else {
+                                let mut st = node.shared.relay_status.lock().expect("relay_status");
+                                st.connected = false;
+                                st.last_error = Some(e.to_string());
+                                true
+                            }
+                        };
+                        if config_is_current {
+                            node.emit(UiEvent::Status {
+                                message: format!("relay_status: error addr={relay_addr} error={e}"),
+                            });
+                        } else {
+                            backoff = RELAY_BACKOFF_MIN;
+                            continue;
                         }
-                        node.emit(UiEvent::Status {
-                            message: format!("relay_status: error addr={relay_addr} error={e}"),
-                        });
                     }
                 }
 

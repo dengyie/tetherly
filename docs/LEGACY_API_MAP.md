@@ -1,5 +1,7 @@
 # 旧 `/api/*` 路由映射表（ADR-139 §9-2 附录）
 
+> **历史迁移档案（非当前 API 设计入口）。** 当前唯一 HTTP contract 是 `/api/v1/*`，旧 `/api/*` 与旧 `/api/events` 路由已删除。本文保留 v0.2.60–M5 收敛阶段的迁移批次、语义差异和删除证据；新接口、客户端调用和部署操作必须以代码、`tetherly-api`/`uihttp/v1` 与 [`STATUS.md`](STATUS.md) 为准。
+
 > 生成于 2026-11-17（v0.2.60 发版轮）。来源：`grep '/api/'` 于 `bin/tetherly` 与 `platform/tray.rs` 的静态调用点计数。
 > 运行时命中按调用方分类见 `GET /api/v1/diagnostics` 的 `legacy_routes`（§129）。
 > Android 无 HTTP 层（JNI 直连），不受本表约束；旧控制台 `/legacy/` 整体随 M5 收敛删除。

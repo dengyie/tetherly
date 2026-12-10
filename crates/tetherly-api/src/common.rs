@@ -32,10 +32,11 @@ pub enum ErrorCode {
     PayloadTooLarge,
     Internal,
     Unavailable,
+    GatewayTimeout,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 10] = [
+    pub const ALL: [ErrorCode; 11] = [
         ErrorCode::BadRequest,
         ErrorCode::Unauthorized,
         ErrorCode::Forbidden,
@@ -46,6 +47,7 @@ impl ErrorCode {
         ErrorCode::PayloadTooLarge,
         ErrorCode::Internal,
         ErrorCode::Unavailable,
+        ErrorCode::GatewayTimeout,
     ];
 
     /// HTTP status the daemon answers with for this code.
@@ -60,6 +62,7 @@ impl ErrorCode {
             ErrorCode::PayloadTooLarge => 413,
             ErrorCode::Internal => 500,
             ErrorCode::Unavailable => 503,
+            ErrorCode::GatewayTimeout => 504,
         }
     }
 }

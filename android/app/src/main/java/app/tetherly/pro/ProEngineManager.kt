@@ -85,32 +85,34 @@ object ProEngineManager {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            bindingInProgress = false
-            val iface = ITetherlyProService.Stub.asInterface(binder)
-            service = iface
-            if (iface == null) {
-                clearBoundState("Pro 服务接口绑定为空")
-                return
-            }
-            val ctx = appContext
-            val pingRes = try {
-                iface.ping()
-            } catch (t: Throwable) {
-                "err:${t.message}"
-            }
-            if (ctx != null) {
-                try {
-                    iface.grantProjectMedia(ctx.packageName)
-                } catch (_: Throwable) {
+            synchronized(this@ProEngineManager) {
+                bindingInProgress = false
+                val iface = ITetherlyProService.Stub.asInterface(binder)
+                service = iface
+                if (iface == null) {
+                    clearBoundState("Pro 服务接口绑定为空")
+                    return
                 }
+                val ctx = appContext
+                val pingRes = try {
+                    iface.ping()
+                } catch (t: Throwable) {
+                    "err:${t.message}"
+                }
+                if (ctx != null) {
+                    try {
+                        iface.grantProjectMedia(ctx.packageName)
+                    } catch (_: Throwable) {
+                    }
+                }
+                _state.value = _state.value.copy(
+                    shizukuRunning = true,
+                    shizukuGranted = true,
+                    serviceBound = true,
+                    lastMessage = "Pro 引擎已连接 ($pingRes)",
+                )
+                Log.i(TAG, "Connected TetherlyProService: $pingRes")
             }
-            _state.value = _state.value.copy(
-                shizukuRunning = true,
-                shizukuGranted = true,
-                serviceBound = true,
-                lastMessage = "Pro 引擎已连接 ($pingRes)",
-            )
-            Log.i(TAG, "Connected TetherlyProService: $pingRes")
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -135,12 +137,14 @@ object ProEngineManager {
         refreshStatus()
     }
 
+    @Synchronized
     fun refreshStatus(note: String? = null) {
         val running = isBinderAlive()
         val granted = running && hasShizukuPermission()
         val bound = running && service?.asBinder()?.isBinderAlive == true
         if (!bound && service != null) {
-            service = null
+            clearBoundState(note ?: "Pro 服务已断开")
+            return
         }
         _state.value = _state.value.copy(
             shizukuRunning = running,
@@ -174,6 +178,7 @@ object ProEngineManager {
         }
     }
 
+    @Synchronized
     fun ensureServiceBound() {
         val ctx = appContext ?: return
         if (isReady() || bindingInProgress) return
@@ -204,6 +209,7 @@ object ProEngineManager {
         }
     }
 
+    @Synchronized
     fun unbindService() {
         val args = activeUserServiceArgs ?: return
         try {
@@ -294,6 +300,7 @@ object ProEngineManager {
      * Dispatches incoming `RemoteInputCmd` events via `ITetherlyProService` when bound.
      * Returns `true` if handled via Pro engine, or `false` if Pro service is unavailable.
      */
+    @Synchronized
     fun dispatchInputs(
         events: List<RemoteInputCmd>,
         displayId: Int,
@@ -328,8 +335,17 @@ object ProEngineManager {
         false
     }
 
+    @Synchronized
     private fun clearBoundState(message: String) {
         bindingInProgress = false
+        val oldService = service
+        if (oldService != null) {
+            dispatcher.releaseHeldInputs(
+                svc = oldService,
+                displayId = _state.value.virtualDisplayId.takeIf { it > 0 } ?: 0,
+                now = SystemClock.uptimeMillis(),
+            )
+        }
         service = null
         dispatcher.reset()
         _state.value = _state.value.copy(
@@ -357,6 +373,7 @@ internal class ProInputDispatcher {
     private val touchDownTimes = HashMap<Int, Long>()
     private val activeTouches = LinkedHashMap<Int, Pair<Float, Float>>()
 
+    @Synchronized
     fun reset() {
         leftDown = false
         activeMods = 0
@@ -365,6 +382,7 @@ internal class ProInputDispatcher {
         activeTouches.clear()
     }
 
+    @Synchronized
     fun dispatch(
         ctx: Context?,
         svc: ITetherlyProService,
@@ -496,21 +514,7 @@ internal class ProInputDispatcher {
                     }
                     RemoteInputCmd.Enter -> Unit
                     RemoteInputCmd.Leave -> {
-                        if (leftDown) {
-                            leftDown = false
-                            svc.injectMotion(
-                                displayId,
-                                MotionEvent.ACTION_CANCEL,
-                                1,
-                                intArrayOf(0),
-                                floatArrayOf(cursorX),
-                                floatArrayOf(cursorY),
-                                InputDevice.SOURCE_MOUSE,
-                                0,
-                                leftDownTimeMs,
-                                now,
-                            )
-                        }
+                        releaseHeldInputs(svc, displayId, now)
                     }
                 }
             } catch (_: Throwable) {
@@ -519,6 +523,68 @@ internal class ProInputDispatcher {
         }
         flushUnicodeBatch()
         return true
+    }
+
+    @Synchronized
+    internal fun releaseHeldInputs(svc: ITetherlyProService, displayId: Int, now: Long): Boolean {
+        var released = true
+        if (leftDown) {
+            leftDown = false
+            released = try {
+                svc.injectMotion(
+                    displayId,
+                    MotionEvent.ACTION_CANCEL,
+                    1,
+                    intArrayOf(0),
+                    floatArrayOf(cursorX),
+                    floatArrayOf(cursorY),
+                    InputDevice.SOURCE_MOUSE,
+                    0,
+                    leftDownTimeMs,
+                    now,
+                )
+            } catch (_: Throwable) {
+                false
+            } && released
+        }
+
+        val heldKeys = keyDownTimes.toMap()
+        keyDownTimes.clear()
+        activeMods = 0
+        for ((keyCode, downTimeMs) in heldKeys) {
+            val keyReleased = try {
+                svc.injectKey(
+                    displayId,
+                    KeyEvent.ACTION_UP,
+                    keyCode,
+                    0,
+                    0,
+                    downTimeMs,
+                    now,
+                )
+            } catch (_: Throwable) {
+                false
+            }
+            released = keyReleased && released
+        }
+
+        if (activeTouches.isNotEmpty()) {
+            val touchesReleased = try {
+                sendTouchSnapshot(
+                    svc,
+                    displayId,
+                    MotionEvent.ACTION_CANCEL,
+                    touchDownTimes[0] ?: now,
+                    now,
+                )
+            } catch (_: Throwable) {
+                false
+            }
+            released = touchesReleased && released
+        }
+        activeTouches.clear()
+        touchDownTimes.clear()
+        return released
     }
 
     private fun dispatchTouch(
@@ -584,7 +650,7 @@ internal class ProInputDispatcher {
         action: Int,
         downTime: Long,
         eventTime: Long,
-    ) {
+    ): Boolean {
         val count = activeTouches.size.coerceAtLeast(1)
         val ids = IntArray(count)
         val xs = FloatArray(count)
@@ -596,7 +662,7 @@ internal class ProInputDispatcher {
             ys[i] = pt.second
             i++
         }
-        svc.injectMotion(
+        return svc.injectMotion(
             displayId,
             action,
             count,

@@ -1,8 +1,40 @@
 # Tetherly 开发文档
 
-## 当前接手基线（维护于 2026-12-03）
+> **当前状态入口：[`STATUS.md`](STATUS.md)。** 最新 `main` 基线为 workspace `v0.6.9`、commit `65f572ab25ffcd92a7723da787c779a0cf259663`；GitHub Release `v0.6.9` 已从 main 发布。本轮 review 正在修复 Relay 配置更新状态快照竞态及 Android Pro 离场释放边界，验证与部署证据见 [`STATUS.md`](STATUS.md) 和 [`superpowers/plans/2026-12-10-main-review-iteration.md`](superpowers/plans/2026-12-10-main-review-iteration.md)。文档地图见 [`INDEX.md`](INDEX.md)。本文件承担产品目标、架构约束、威胁模型和开发规则；下方旧版本流水是历史证据，不能覆盖当前版本。
 
-- **最新深度迭代基线：v0.4.8（2026-12-03，架构模块化、安全加固、`doctor` 自检与 `awesome-ui` 桌面客户端全面升级）**：
+## 当前工具链契约
+
+- Rust toolchain 固定为 `1.100.0`，由根目录 `rust-toolchain.toml` 声明；CI 与 release workflow 使用同一版本，所有 `dtolnay/rust-toolchain` action 固定到不可变 commit，并为 Rust formatter、Clippy 及平台 target 显式安装所需组件。
+- Release 的 Tauri v2 bundle 固定使用 `tauri-cli 2.13.0`；Android native build 固定使用 `cargo-ndk 4.1.2`。CI 安装命令用 Cargo 的精确 SemVer 约束（`=x.y.z`），不可省略等号，否则 Cargo 会按兼容版本范围解析。更新这些版本时，先核对 Tauri workspace lockfile、工具自身 MSRV 与对应平台 CI。
+- Rust、Tauri CLI、cargo-ndk 版本及 Rust 安装 action revision 的唯一当前事实来自 `rust-toolchain.toml` 与 `.github/workflows/`；下方旧流水中的 `stable` 或未固定安装命令是历史记录。
+
+## 当前 Windows 部署保护契约
+
+- `scripts/deploy.sh` 的共同前置条件只有 `easytier-core` 与 `komari-agent`。部署前发现它们任一缺失时立即停止；`SRBMiner-MULTI`、`verge-mihomo` 与 OpenSSH `sshd` 服务按可选保护对象处理，因为它们不是每台目标机都安装或运行。
+- 对部署前实际运行的 `SRBMiner-MULTI`、`verge-mihomo`、`komari-agent`、`easytier-core` 和正在运行的 `sshd` 服务主进程，脚本记录 PID 与启动时间。部署后必须仍是同一进程实例；只看进程名不足以证明未中断。
+- `sshd` 只记录 Windows 服务管理器报告的服务 PID，不包含每次 SSH 会话派生的临时 `sshd` 子进程。部署命令自身成功返回仍是到达目标的连通性门禁。
+- 每台 Windows 主机都必须显式传入 `--remote-host` 单独部署和验收。Smoke 检查只要求两项共同守护；可选进程是否存在以及既有 PID 是否连续由部署脚本的前后快照负责。
+- 以上进程约束来自 [`scripts/deploy.sh`](../scripts/deploy.sh) 与 [`scripts/win_memory_cleanup.ps1`](../scripts/win_memory_cleanup.ps1)；历史部署流水里“受保护进程 3/3”仅描述当时主机状态，不是所有目标机的固定进程清单。
+
+## 当前 HTTP deadline policy
+
+- Loopback HTTP 普通路由的 handler budget 为 25 秒；超时返回 v1 `gateway_timeout` / HTTP 504 并关闭 keep-alive。SSE 使用独立的握手、空闲和写入 deadline，不受该路由预算影响。
+- `POST /api/v1/transfers`、`/transfers/multi`、`/transfers/batch` 与 `/transfers/client` 在创建 offer 前可能需要完整读取并计算源文件 SHA-256。它们使用 300 秒服务端 handler budget；浏览器、Tauri 与共享 loopback 客户端使用 360 秒请求预算，保留响应余量。其他 API 仍使用普通 25 秒服务端 / 30 秒客户端预算。`FILE_MAX`（64 GiB）是大小上限，不是完成时间保证；极慢的本地/网络存储可能导致 handler 返回 504。
+- 文件 SHA-256 在最多 4 个并发 `spawn_blocking` job 中运行。并发 permit 由阻塞闭包持有到实际结束；取消等待它的 HTTP future 不会把仍运行的工作错误地计为空闲。
+
+## 当前 TREC 容器边界
+
+- TREC 头固定为 27 字节，单条 record payload 复用 `SCREEN_PAYLOAD_MAX` 上限；顺序读取、summary 扫描和按 PTS/序号提取都必须把超限、短前缀和短 payload 归为 `TruncatedFrame` / `PayloadTooLarge`，不能按空容器继续。
+- `ScreenRecordingReader` 打开后，底层 seekable 文件仍可能被外部截短。`scan_summary` 和 `extract_frame_with_pts` 在读取文件尾长度后先显式拒绝短于 27 字节的容器，再计算剩余长度；这条边界由可控 `Read + Seek` 回归测试覆盖。
+
+## 当前屏幕媒体路径披露边界
+
+- recording/replay/playback 报告和 `ScreenSnapshot.path` 都在 API DTO 映射处按 token tier 处理：Admin 可见非空路径，Read/Write 得到 `[redacted]`；空路径维持空值，快照的 `None` 维持 `None`。
+- 当前屏幕快照与 TREC 帧提取器不设置 `ScreenSnapshot.path`。此字段策略是防止未来导出/提取实现把本机路径带进低权限 JSON 响应；实际文件导出仍是 Admin 路由。
+
+## 历史接手记录（原始记录保留；非当前状态）
+
+- **历史深度迭代基线：v0.4.8（2026-12-03；已被后续 v0.6.4 发布取代）**：
   1. **API 契约领域拆分与权限安全边界加固（`F-01` / `F-03`）**：`crates/tetherly-api` 拆分为 `common`/`events`/`system`/`devices`/`files`/`input_layout`/`continuity`/`peripherals`/`screen`/`codegen` 10 个领域模块；`action/local*`、`action/policy`、`screen/{recording,playback}/start` 及绝对路径 `screen/recording/replay` 收敛为 `Tier::Admin`，Windows Session-0 本地 Action 通过 `run_command_as_console_user` 降权至交互式控制台会话执行；新增 `POST /api/v1/transfers/client`（`Tier::Write` + `<data_dir>/send/ui/` 重解析点/硬链接隔离）与 `GET /api/v1/doctor` / `tetherly doctor` 本机体检接口。
   2. **跨端键鼠、拖拽与网络自愈深修**：落实 `allow_keyboard`/`allow_mouse` 客户端开关（保持 `last_seq` 单调）；修复 macOS 紧急脱困按键排空、左右修饰键位图追踪、高刷新率死区回中与触控板亚像素滚轮累加；Windows `TetherlyCursorShield` 响应 `WM_DISPLAYCHANGE`/`WM_DPICHANGED`；原生拖拽落盘加入重试与 Windows 0 字节占位符安全覆写、`native_drag_cancelled` 主动取消 45718 传输、`UiEvent::FileProgress` 节流进度推送；修复 mDNS 发现直连入重连候选、`lanips=` 全量通告、`bound.retain` 与系统睡眠唤醒跳变重连、屏幕帧缓存停流回收及 `NotifyHub` 过期清理。
   3. **运维脚本防错与 Tauri 2 + Svelte 5 + `awesome-ui` 客户端升级**：`package-macos-app.sh` 打包签名 `tetherly-viewer` 并支持 `/api/v1/health` 失败自动回滚 `$OLD_APP`；`token.rs` 优先 `api.token`、新增 `stage_send_files` IPC 与 `--minimized` 启动；前端接入 `FileDropzone`、`ZoomControlBar`、`SegmentedControl`、`ShortcutsOverlay`、`CodeBlock` 及交互式 2D 拓扑磁吸画布、输入策略面板、`Settings` 免打扰枚举修复（`off`/`silent`/`all`）与 `Diagnostics` `系统自检` 面板。
@@ -11,8 +43,8 @@
   2. **Windows↔Windows 输入、Per-Monitor V2 DPI 与对等拓扑（`v0.4.3`）**：补齐 Windows 控制端漫游键盘吞事件、按键释放表与 `Ctrl+Alt+Esc` / `Ctrl+Win+Esc` / 三击 `Esc` 紧急脱困阀；修复滚轮高 16 位有符号转换并补齐 `XButton1/2` 侧键；启用 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` 与 `GetDpiForMonitor` 真实缩放探测（`laptop-win` 实测 `2560×1600@1.5`）；接收对端 `TopologyState` 自动补齐空闲对偶边；Windows 受控端在控制端 Leave 时内缩 16px 解钉。
   3. **动态网络监听、自包含 `SYSTEM` 启动器与 CLI/UI 闭环（`v0.4.3`–`v0.4.4`）**：DHCP / EasyTier 新地址动态补绑 `45717..45720` 并过滤代理虚拟网卡，确定性仲裁双向同时重连；内置 Windows `SYSTEM` Session-0 → 活动控制台会话自举与笔记本电池安全计划任务参数；`tetherly-cli` 全量对齐 `/api/v1/*`，`send` 支持外部路径自动硬链接暂存，桌面壳「设备」页支持主动拨号配对。
 - **历史接手基线：v0.2.60（tag 发版中，M4 已上线生产 + M5 进行中：`/legacy/` 退役横幅、CLI 六命令迁 `/api/v1`（pin/health/peers/status/sys/config）、契约扩展（Device.group / System.lan_only / Transfers.stats / diagnostics/sys）、spawn_ui per-port token、壳接管链三修复（Live 事件/监听器竞态/ping 喂窗）），最高 ADR-139。** 上一发布基线 v0.2.59（§140，已部署生产，M4 验收窗口 2026-11-17 起算）。 上一发布基线 v0.2.58（§129，未部署）。`Cargo.toml` 与已发布 tag 为版本依据；下文 v1.x / v2.x 是历史设计文档版本，不能作为当前二进制版本。本块下方 2026-11-10 起的逐版本条目保留为历史演进记录，其中"未发布/未提交"措辞均为当时状态，v0.2.8–v0.2.57 已全部经 CI tag 发布并经 `scripts/deploy.sh --target all --tag vX.Y.Z` 部署。
-- **2026-11-19 深度 review freeze：** 当前 workspace/tag 口径为 v0.2.65；详见 [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md)。P1/P2 修复与定向回归未完成前禁止新 tag、release、deploy。本轮只形成文档，未改业务代码、未运行新的代码构建或测试。
-- **ADR-139 控制客户端主线（§126–§142）：** M0 契约 v0.2.56 ✅ → M1 事件流 v0.2.57 ✅ → M2a v1 门面 v0.2.58 ✅ → **M2 门面+Web SPA ✅**（§130–§133，Svelte 5 `/next/` 托管）→ **M3 Tauri 桌面壳 ✅**（§134–§138：托盘真实状态/通知/自启/深链接/tray_owner 接管 + client.token 双 token）→ **M4 切换 ✅**（§139：`/` = 新 SPA、`/legacy/` 旧控制台、托盘优先客户端、popover 退役；验收 = 生产一周无回退）→ **M5 预收敛 ✅**（§141 退役横幅）→ **M5 收敛进行中**（§142 起 CLI 逐波迁 v1；删 `/legacy/` 与 `ui/index.html`、旧 `/api/*` 下线、Android Compose §171 落地）。旧 `/api/*` 自 M1 起冻结。
+- **历史记录：2026-11-19 深度 review freeze（已关闭）：** 当时 workspace/tag 口径为 v0.2.65；详见已归档的 [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md)。当时的发布冻结不适用于当前迭代。
+- **ADR-139 控制客户端主线（§126–§142，历史交付记录）：** M0 契约 v0.2.56 ✅ → M1 事件流 v0.2.57 ✅ → M2a v1 门面 v0.2.58 ✅ → **M2 门面+Web SPA ✅**（§130–§133，Svelte 5 `/next/` 托管）→ **M3 Tauri 桌面壳 ✅**（§134–§138：托盘真实状态/通知/自启/深链接/tray_owner 接管 + client.token 双 token）→ **M4 切换 ✅**（§139：`/` = 新 SPA、`/legacy/` 旧控制台、托盘优先客户端、popover 退役；验收 = 生产一周无回退）→ **M5 预收敛 ✅**（§141 退役横幅）→ **M5 收敛阶段已完成**（§142 起 CLI 逐波迁 v1；后续版本完成 `/legacy/`、旧 `/api/*` 和 `ui/index.html` 的删除，Android Compose §171 落地）。旧 `/api/*` 自 M1 起冻结。
 - **🟢 Windows→Mac 鼠标方向已解决（v0.2.29，2026-11-13 真机验收）：** 2026-11-13 早间移交时的"Windows 物理鼠标不能驱动 Mac 光标"根因是 §101 的 7 秒弹回（entry placement 落在反向触发区 + pinned heartbeat 自动完成驻留）；`7b71531` zone-entered gate 修复后双端 `/api/health` version=v0.2.29，Mac 日志 `apply: enter` → 稳定 Remote 会话 → 用户正常推回，无弹回。生产机验收由用户实测确认（"Windows 鼠标已经可以接入 mac 了"）。
 - **v0.2.30（§102）：** (A) core Remote 座位冗余 Move 帧抑制（归一化远端坐标不变就不发帧，消灭 `lone edge-clamp move` 四连与零位移抖动帧）；(C) 输入引擎决策环 `GET /api/input/trace` + 双 CLI `tetherly input trace`（64 条内存环，覆盖 crossing / seat / attach_kick / park_warp / release / rescue / reconcile / apply_enter / push_*），SYSTEM 守护进程排障不再依赖 RUST_LOG 与 ssh 翻日志；(B) 回归后 attach-kick 冷却**明确不做**（理由见 §102）。
 - **v0.2.31（§103）：** 针对用户真机两症状——(1) Windows 鼠标首次进入 Mac 要很久（22:28 日志 8 s `dwell gated` + 进入后 0.9–3.3 s 弹回）：反向触发区闸门改锚定在控制器**已应用的 Enter**（预臂 accept 无 entry 坐标时闸门保持开启，Enter 关闸、Leave 重开），core 新增进入回归宽限 `entry_return_grace`（node 由 `EdgeCrossingConfig.entry_return_grace_ms` 配置，默认 1000 ms，`/api/topology/config` 可调，0 为旧即时回归）；(2) Windows 鼠标在 Mac 里左键点不动：macOS 注入 `move_abs` 在按键按住期间改发 `*MouseDragged`（选字/拖窗/拖放此前对 AppKit 不可见），并补 Button 链路埋点 `push_button` / `apply_button` / `apply_reject` 与 `/api/input` 新字段 `applied / dropped / rx_buttons / rx_wheel / rx_keys / tx_buttons`，外加 `channel_open` / `pump_exit` / `zone_gate` 决策环条目（§102.7 `m3_12` 取证前置）。Mac 再预臂冷却（选项 iii）按 §102.4 继续不做。
@@ -24,8 +56,8 @@
 - **v0.2.34（§106）：** 针对用户 v0.2.33 真机反馈——(1) Windows 鼠标第一次进 Mac 仍卡很久；(2) Windows 鼠标进 Mac 再回 Windows，Mac 遗留一个光标。同一根因：控制器 Leave 后 Mac 光标停在共享顶边（可见遗留），且处在钳位带上、`reverse_local_owner`=true，一次零位移触碰即被钉边心跳在 ~100 ms 内完成短驻留，**Mac 抢走控制器角色**（16:01:51.142 `pinned heartbeat completed the dwell`，其后 60 s 无越边），Windows 降为 Target，下一次进入只能走慢的 Windows 侧反向接管（16:03:07 → 16:03:14）。修复：macOS Target 在控制器 Leave 时把光标 warp 到屏幕中心、清空钉边锚点、隐藏光标直到下一次物理鼠标事件或控制器 Enter；心跳触发补 trace `reverse_heartbeat`。
 - **v0.2.33（§105）：** 针对用户 v0.2.32 真机反馈——(a) Windows 中央光标"闪一下然后消失"：Windows 改为**先隐藏系统光标再做中心 park warp**、回归时**先 warp 回本地位置再恢复光标**（13:05:10.998 warp → 13:05:11.004 hidden，每次进入约 6 ms 可见闪烁）；(c) 底边第一次进入仍很卡：Target 会话在**本地用户持有光标**（预臂 accept 无 entry，或控制器 Leave 之后）时走控制器同口径推边门——快推（≥`fast_push_delta_px`）立即接管、慢推/钉边推走短驻留（`delay_ms`），冷却 1 s；控制器光标在屏时 §101/§103 的全部防误触闸门不变（13:05:07 → 13:05:10.70 实测 3.6 s 卡顿）；(d) review 结论：每次 attach 一条 `channel_open` 正确，`pump_exit: controller pump outbound slot dropped` 是上一会话通道的正常拆除，§104.7 口径 (d) 写错已更正。
 - **v0.2.32（§104）：** 针对用户 v0.2.31 真机 3 分钟测试的三症状——(1) Windows 鼠标漫游 Mac 时 Windows 屏幕中央仍停着一个光标：Windows 控制器加 Deskflow 式系统光标隐藏（`SetSystemCursor(CopyIcon(blank), OCR_*)` 全部 14 个系统光标，座位离开隐藏、回归 `SPI_SETCURSORS` 恢复，hook 启动无条件恢复一次）；(2) Mac 里不灵敏/有延迟与丢数据：Remote 分支位移归一化改按**对端屏幕尺寸**（`InputTunnelRespFrame.capture_width/height` 在 accept 时喂入 `InputServer::set_remote_screen`，release 清空）消灭 1920×1080→1470×956 的各向异性 0.77/0.89 缩放，新增 `EdgeCrossingConfig.remote_speed_percent`（默认 100，25–400，`POST /api/topology/config`）；relay 分支补 `hook_delta_is_bogus` 过滤 warp 回声；(3) 第一次从底边进 Mac 有点卡：进入回归阈值改为宽限内 48 px 线性衰减到 12 px 的斜坡（`required_return_push_px`），`entry_return_grace_ms` 默认 1000 → 3000（刻意甩回仍可即时回归，残余推力不再弹回）；另修 attach 双拨号（`input_out` 清空提前到 `send_to` 之前）。
-- **现有能力：** Rust workspace 分层、Noise/SPAKE2、活节点 loopback、双向键鼠接管与跨平台手势映射；Web 控制台、macOS/Windows 原生托盘与文件传输 Popover/面板已存在，macOS 有 AppKit viewer。Tauri/React 外壳尚未落地，不再把已实现的原生能力列为新开发。
-- **实现与验收分开：** ADR-137 文件拖拽控制面与托盘 UI 部分实施，ADR-138 remote session 协议/runtime/API/测试代码已实现；Windows session viewer、H.264 viewer 解码、clip session 联动、lock-to-screen 等按对应 ADR 的当前状态核对，不能直接沿用历史“未实施”列表。物理双桌面、GUI/TCC、ANCS/Android 长稳仍为 **Manual-required**。
+- **现有能力：** Rust workspace 分层、Noise/SPAKE2、活节点 loopback、双向键鼠接管与跨平台手势映射；Web 控制台、Tauri 2 + Svelte 5 客户端、macOS/Windows 原生托盘、文件传输 Popover/面板和远程桌面链路均已进入当前实现。具体可用边界、平台差异和未完成项以 [`STATUS.md`](STATUS.md)、代码和最新 release notes 为准。
+- **实现与验收分开：** ADR-137、ADR-138、ADR-139 的设计与历史交付记录不能替代当前代码验证；当前 remote desktop、H.264 viewer、clip/session 联动和 lock-to-screen 必须按 v1 contract、平台 CI 与现场证据核对。物理双桌面、GUI/TCC、ANCS/Android 长稳等仍需对应平台的 **Manual-required** 证据。
 - **handoff CI 根因与本地修复（未发布）：** main CI [42666608674](https://github.com/dengyie/tetherly/actions/runs/42666608674) 在 clear 后残留最后 multicast 的 `Tetherly Repo`（`ho_1794246105545_3`）；同提交 tag CI 与 release 成功不代表 main 全绿。`send_to()` 成功仅是入发送队列；`handoff_inbox_clear()` 同步清当前条目、不取消在途消息。测试未等待 multicast 接收入箱，晚到消息会重新填充 inbox。`tests/phase1.rs` 现按 dispatch 的 peer/handoff ID 等接收后再 clear，并恢复即时空断言；新增 current-thread 受控回归先证明“clear 早于接收”会失败，再验证接收屏障。
 - **Windows→Mac 鼠标链路三根因本地修复（未发布，2026-11-10 第二轮）：** 用户报告"部分屏幕到不了、乱跳或被拉回"。(1) **core 位移分包敏感**：`InputServer::local_move_delta` 逐事件整除+非零强制 ±1、无小数余量，同 192px 总位移 192×1px 事件走 192 单位而 1×192px 只走 100 单位；修复为 `rem_frac_x/y` i64 余量累加器（TIN1 `0..=1000` 不变，五处状态转换重置），red 证据 192 vs 100 → green 一致。(2) **Mac `input_stop` 立即 `disarm_input_capture()`**：接管降级后 macOS 去关联/遮罩/隐藏光标不再残留到下一次本地物理事件。(3) **Windows Remote 安全回中**：控制器漫游时物理光标被 OS 夹在共享边缘，hook 位置差链持续零位移（饱和链）搁浅远端光标；新增纯几何 `remote_roam_recenter_target` + `Node::maybe_recenter_roaming_cursor`（Remote-seat 限定、保留自由轴），capture worker 经 `warp_mouse_position` 回中，echo 吞噬+baseline 重置在单一 hook 线程串行（回放契约 `edge_park_recenter_keeps_delta_chain_alive`）。附带：warp 全局静态态的测试期互斥 gate（并行测试偶发互偷 echo 槽）。验证边界：`clippy -p tetherly-core -p tetherly-node --all-targets` 0 警告、core 310+28 全通过、node lib 184/184；**Windows 条件编译代码未经真实 Windows 编译运行**，物理长距离/四角/共享边返回/双向接管 Manual-required；部分 node/phase/cursor-shield 测试会触发真实平台效果，本轮未跑全量 workspace。已登记未修项见 todo（auto-reverse last_tick、双 crossing 路径、滚轮 120x、多显示器缺口等）。
 - **验证范围（2026-11-10，本机 macOS）：** handoff 原用例与新增回归连续 5 轮通过（10/10）；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked` 全部通过。Workspace 共 **776 passed / 0 failed / 0 ignored**，其中 phase1 68/68、phase5 65/65。Android crate 的本机测试不等于 Android NDK / 设备验收。未提交推送，因此新改动尚未经 Linux/Windows/Android CI 验证，不触发发布/部署。
@@ -33,8 +65,8 @@
 - **Windows 控制端吞掉物理鼠标事件（v0.2.10，kHOOK_RELAY_EVENTS 对齐）：** v0.2.9 真机反馈"Windows 鼠标同时控制了两个设备"——LL hook 只采集不吞事件，物理 Move/按钮继续抵达本机 UI，本机光标跟手动。对齐 Deskflow `kHOOK_RELAY_EVENTS`：新增 `MOUSE_RELAY` 原子态，`mouse_proc` 在 relay 开启时对物理鼠标事件（Move/三键/双滚轮）`return 1` 吞掉（本机光标冻结在回中中心，delta 照常转发）；`WM_HOOK_KB_ON/OFF` 现同步翻转 relay（键盘武装与鼠标吞事件同状态机）；`HookControl::is_armed`（Windows）从恒 true 改为读 relay 真实态，runtime 对齐循环获得真实反馈。注入事件过滤序不变。Windows 吞事件行为（冻结、拖拽/滚轮拦截、边界时序）需真机验收。
 - **共享边返回改持续推挤累积（v0.2.11，ADR-133 增补四）：** v0.2.10 真机反馈"Mac 控制 Windows 后推回，两端卡死 Remote 席（Windows 光标消失、物理鼠标失效）"。根因：控制端远边返回门槛为 `单 hook 事件 |dy| > 4`，在 125-1000Hz 报告率（实测 ~2ms/事件）下每事件仅 1-3px，等价要求 >2000px/s 猛甩——正常推回永不触发；且 v0.2.10 MOUSE_RELAY 吞掉目标端物理鼠标事件，旧 fallback（目标侧 `maybe_auto_reverse` 物理反推）同死，Leave 帧不出、目标 relay 不解除。修复（core `input.rs`）：Deskflow 式累积器——共享边饱和期间向边原始位移累加 ≥12px（`FAR_PUSH_RETURN_PX`）且距上次贡献 ≤600ms（`FAR_PUSH_WINDOW`）即返回；方向反转/离开共享边/窗口过期/按住按键（拖拽保护）四路清零；`remote_interior` 20 单位迟滞保留防入口弹回；返回、`force_local`、`clear_stale_remote` 重置累积态。单事件猛甩仍瞬时返回。红绿回归 5 例（`sustained_slow_push`/`single_flick`/`reverse_reset`/`window_expires`/`button_held`）。本机 core 349（310+39）、node 184/184、clippy 0 警告、CI 5/5 绿。真机验收：Windows 共享边正常速度推回 ≤200ms 返回、返回后 Windows 光标/物理鼠标立即恢复、拖拽中推边不返回。部署事故记录：Windows identity 重建需重配对+双端拓扑重指向；Mac 换二进制致 TCC 辅助功能授权失效（`tccutil reset Accessibility dev.tetherly.tetherly` + 系统设置重授权 + `POST /api/input/ensure` 运行时重挂，无需重启）；卡死 remote 席用 `POST /api/input/stop` 双端解卡。
 - **控制会话结束同步释放 input tunnel（v0.2.12，ADR-136 增补）：** v0.2.11 真机反馈"Mac 控制 Windows 正常但 Windows 鼠标到不了 Mac"。根因：目标端 `active_input_tunnel`（role=Target）在控制会话结束后残留，`drive_input_delta` 把所有本地鼠标事件劫进反接管 arming 分支（300px 距离门 + 2s 空闲重置），正常越边路径永不执行。修复（4 轮 CI 诊断收敛）：(1) 同步 `release_input_tunnel_local` 接线全部真会话结束点（引擎返回/收端 Leave/`input_stop`/peer-gone/紧急救援）；grace 过期与断连守卫为**瞬态不释放**（待定接管授权须存活到迟到 ACCEPT）；(2) `roaming_own_crossing` 判别器——仅驱动路径自身 Local→Remote 越边开始的漫游 stint，其引擎返回才释放授权（被控端引擎经 resume_remote 常驻 Remote，振荡曾两次误杀预武装授权，`[takeover]` eprintln 诊断实锤）；(3) `input_tunnel_attach` 真·预武装（武装移到 send_to 前 + 失败回滚）——负载下 resp 可先于武装被当 stale 丢弃。回归 `session_end_releases_stale_input_tunnel_grant`；m3_10/m3_11 全绿。本机 node lib 185/185、phase3 12/12、core 349、clippy 0 警告、CI 5/5。真机验收：控制往返后 Windows 立即可推边进入 Mac。
-- **开发约束：** core 无平台 I/O，平台适配层承接 OS API；控制命令作用于活节点，生产二进制仅来自 CI release；不以固定 sleep、延长超时或重复 clear 掩盖竞态。
-- **执行入口：** 当前待办见 [`.codex-memory/todo.md`](../.codex-memory/todo.md)；后续方向待排期，历史 Done/测试数量不是本次复验。对应状态见 [ADR-137](adr/137-cross-platform-file-transfer-ui-popover-and-roaming-drag-drop.md)、[ADR-138](adr/138-remote-desktop-control.md)。
+- **开发约束：** core 无平台 I/O，平台适配层承接 OS API；控制命令作用于活节点，生产二进制仅来自 CI release；不以固定 sleep、延长超时或重复 clear 掩盖竞态。新增 finding 必须先建立可稳定失败的证据，再做最小修复和平台验证。
+- **执行入口：** 当前版本、限制、修复顺序和验证入口见 [`STATUS.md`](STATUS.md)，文档生命周期见 [`INDEX.md`](INDEX.md)。`.codex-memory/todo.md` 和本文件后部的旧 Done/测试数量只作历史上下文，不能替代当前队列。相关设计决策见 [ADR-137](adr/137-cross-platform-file-transfer-ui-popover-and-roaming-drag-drop.md)、[ADR-138](adr/138-remote-desktop-control.md) 和 [ADR-139](adr/139-control-client-architecture.md)。
 
 ## 历史设计与演进（保留原记录）
 
@@ -8551,7 +8583,7 @@ PR 守门：loopback + clippy + deny。BLE 与 DeskFlow 不挡 PR。
 1. 结束卡死的 sshd 远程命令会话。判定条件：形如 `"c:\windows\system32\cmd.exe" /c ...` 的 cmd.exe，父进程是 sshd 或已退出，存活超过 `-MinAgeHours`（默认 6 h）；连同它的子孙进程一起结束。
 2. 对普通进程执行 `EmptyWorkingSet`。这一步不会结束任何进程，页面只是被移到 standby/modified 链表，下次访问时缺页读回。
 
-以下进程永不触碰：SRBMiner-MULTI / verge-mihomo / komari-agent 及其子孙、tetherly、系统关键进程、脚本自身的祖先链。入站 sshd 会话本身也不杀（端口转发会话本来就没有子进程）。退出码 2 表示受保护进程缺失，deploy.sh 随即 FATAL 中止；其它非零退出码只打印 WARN、继续部署。支持 `-DryRun`。
+以下进程永不触碰：SRBMiner-MULTI / verge-mihomo / komari-agent / easytier-core / sshd 及其子孙、tetherly、系统关键进程、脚本自身的祖先链。入站 sshd 会话本身也不杀（端口转发会话本来就没有子进程）。当前部署脚本要求 easytier-core 和 komari-agent；内存清理以 `-Require` 检查部署前已存在进程名，退出码 2 表示该检查失败并立即中止。后续完整部署还会按 PID 与启动时间逐一复核所有部署前实例，详见本文件顶部“当前 Windows 部署保护契约”。其它非零退出码只打印 WARN、继续部署。支持 `-DryRun`。
 
 首次执行（2026-11-14）：结束 3 个卡死的部署/探测会话，分别来自 10-19、11-10、11-11，共 9 个进程；另手动结束一个从 11-13 卡住的 pytest（pid 281544，ZCode agent 遗留）。trim 了 69 个进程，可用内存 1.1 GB → 3.5 GB；提交量 31.2 → 31.0 GB，几乎不变。受保护进程 3/3 存活。
 

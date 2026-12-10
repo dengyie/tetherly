@@ -24,12 +24,38 @@ pub const MAX_LOOPBACK_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Deadline for establishing the loopback TCP connection itself.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Deadline for a complete request/response exchange on a connected socket.
-///
-/// Every CLI route answers from in-memory state; the slowest (`/api/screen/*`
-/// snapshots) still finishes in well under a second. A minute of silence means
-/// the daemon is wedged, not busy.
+/// Default deadline for a complete request/response exchange on a connected
+/// socket. File-send POSTs use [`FILE_SEND_REQUEST_TIMEOUT`] because the daemon
+/// hashes their source files before returning an offer.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Client budget for routes that hash a source file before creating an offer.
+/// The daemon route budget is 300 seconds, leaving one minute for the response
+/// to reach the caller before its request deadline.
+pub const FILE_SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
+
+/// Whether a request uses the large-file send budget. Keep this list aligned
+/// with the daemon's file-send routes.
+pub fn is_file_send_request(method: &str, path: &str) -> bool {
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    method.eq_ignore_ascii_case("POST")
+        && matches!(
+            path,
+            "/api/v1/transfers"
+                | "/api/v1/transfers/multi"
+                | "/api/v1/transfers/batch"
+                | "/api/v1/transfers/client"
+        )
+}
+
+/// Per-request budget for shared loopback clients.
+pub fn request_timeout_for(method: &str, path: &str) -> Duration {
+    if is_file_send_request(method, path) {
+        FILE_SEND_REQUEST_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    }
+}
 
 /// Deadline for the SSE handshake (status line plus response headers).
 pub const SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -199,7 +225,14 @@ pub async fn loopback_request(
         Some(b) => body_head(method, path, b, token)?,
         None => headless_head(method, path, token)?,
     };
-    exchange(port, head, body, CONNECT_TIMEOUT, REQUEST_TIMEOUT).await
+    exchange(
+        port,
+        head,
+        body,
+        CONNECT_TIMEOUT,
+        request_timeout_for(method, path),
+    )
+    .await
 }
 
 /// `GET` a path and return `(status, body)`.
@@ -236,7 +269,7 @@ pub async fn loopback_post(port: u16, path: &str, body: &[u8]) -> io::Result<(u1
         body_head("POST", path, body, api_token_for(port).as_deref())?,
         Some(body),
         CONNECT_TIMEOUT,
-        REQUEST_TIMEOUT,
+        request_timeout_for("POST", path),
     )
     .await
 }
@@ -443,6 +476,24 @@ mod tests {
         let mut raw = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         raw.extend_from_slice(&[0x00, 0xff, 0x80]);
         assert_eq!(parse_http_response(&raw), (200, vec![0x00, 0xff, 0x80]));
+    }
+
+    #[test]
+    fn file_send_routes_use_the_extended_request_budget() {
+        for path in [
+            "/api/v1/transfers",
+            "/api/v1/transfers/multi?peer=device",
+            "/api/v1/transfers/batch",
+            "/api/v1/transfers/client",
+        ] {
+            assert!(is_file_send_request("POST", path));
+            assert_eq!(request_timeout_for("POST", path), FILE_SEND_REQUEST_TIMEOUT);
+        }
+        assert!(!is_file_send_request("POST", "/api/v1/transfers/id/cancel"));
+        assert_eq!(
+            request_timeout_for("GET", "/api/v1/transfers"),
+            REQUEST_TIMEOUT
+        );
     }
 
     /// A peer that accepts the connection and then says nothing must surface as
