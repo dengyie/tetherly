@@ -13,7 +13,7 @@
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [核心特性](#核心特性) · [系统架构](#系统架构全景) · [Crate 拓扑](#工作区-crate-生态拓扑) · [快速上手](#快速上手) · [屏幕串流](#自适应屏幕串流流水线) · [安全模型](#密码学与安全架构)
 
-**项目文档：** [当前状态与修复队列](docs/STATUS.md) · [文档地图](docs/INDEX.md) · [开发手册](docs/DEVELOPMENT.md) · [最新发布说明](docs/releases/v0.6.9.md)
+**项目文档：** [当前状态与修复队列](docs/STATUS.md) · [文档地图](docs/INDEX.md) · [开发手册](docs/DEVELOPMENT.md) · [最新发布说明](docs/releases/v0.6.11.md)
 
 <br>
 

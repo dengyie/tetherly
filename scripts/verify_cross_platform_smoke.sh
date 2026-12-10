@@ -30,9 +30,35 @@ fi
 API_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 AUTH_HEADER="X-Tetherly-Token: ${API_TOKEN}"
 
+# Windows SSH aliases can use different default shells. Send PowerShell as an
+# encoded UTF-16LE command so the remote shell cannot expand `$variables` or
+# reinterpret nested quotes before PowerShell receives the script.
+remote_ps() {
+    local script="$1" encoded
+    encoded=$(printf '%s' "$script" | LC_ALL=C iconv -f UTF-8 -t UTF-16LE | base64 | LC_ALL=C tr -d '\r\n')
+    ssh -o ConnectTimeout=5 "${REMOTE_HOST}" \
+        "powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}" 2>/dev/null | LC_ALL=C tr -d '\r'
+}
+
 WIN_DATA_DIR="${WIN_DATA_DIR:-${TETHERLY_WIN_DATA_DIR:-}}"
 if [ -z "$WIN_DATA_DIR" ]; then
-    WIN_DATA_DIR=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.SessionId -ne 0 -and \$_.CommandLine -match '(^|\\s)run(\\s|\$)' } | Select-Object -First 1; if (-not \$d) { \$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.CommandLine -match '(^|\\s)run(\\s|\$)' } | Select-Object -First 1 }; \$dir=\$null; if (\$d -and \$d.CommandLine -match '--data-dir\\s+(?:\"([^\"]+)\"|(\\S+))') { \$dir=if (\$Matches[1]) { \$Matches[1] } else { \$Matches[2] } }; if (-not \$dir) { \$dir=Join-Path \$env:LOCALAPPDATA 'tetherly' }; Write-Output \$dir\"" 2>/dev/null | tr -d '\r\n' || true)
+    WIN_DATA_DIR=$(remote_ps "$(cat <<'PS1'
+$daemon = Get-CimInstance Win32_Process |
+    Where-Object { $_.Name -eq 'tetherly.exe' -and $_.SessionId -ne 0 -and $_.CommandLine -match '(^|\s)run(\s|$)' } |
+    Select-Object -First 1
+if (-not $daemon) {
+    $daemon = Get-CimInstance Win32_Process |
+        Where-Object { $_.Name -eq 'tetherly.exe' -and $_.CommandLine -match '(^|\s)run(\s|$)' } |
+        Select-Object -First 1
+}
+$dataDir = $null
+if ($daemon -and $daemon.CommandLine -match '--data-dir\s+(?:"([^"]+)"|(\S+))') {
+    $dataDir = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+}
+if (-not $dataDir) { $dataDir = Join-Path $env:LOCALAPPDATA 'tetherly' }
+Write-Output $dataDir
+PS1
+)" | tr -d '\r\n' || true)
 fi
 if [ -z "$WIN_DATA_DIR" ]; then
     echo "[FAIL] Could not resolve remote Windows data dir on ${REMOTE_HOST} (set WIN_DATA_DIR)" >&2
@@ -57,7 +83,13 @@ cleanup() {
             python3 -c 'import base64,json,sys,urllib.request; payload=json.dumps({"text":base64.b64decode(sys.argv[1]).decode("utf-8")}).encode(); req=urllib.request.Request(sys.argv[2], data=payload, headers={"X-Tetherly-Token":sys.argv[3],"Content-Type":"application/json"}, method="POST"); urllib.request.urlopen(req, timeout=3)' "$MAC_RESTORE_B64" "http://127.0.0.1:${LOCAL_PORT}/api/v1/clip/sync" "$API_TOKEN" >/dev/null 2>&1 || true
         elif [ -n "$ORIG_WIN_CLIP" ]; then
             WIN_RESTORE_B64=$(printf '%s' "$ORIG_WIN_CLIP" | base64 | tr -d '\r\n')
-            ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$txt=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${WIN_RESTORE_B64}')); \$token=(Get-Content -Raw '${WIN_TOKEN_PATH}').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync -Method Post -Headers \$h -Body (ConvertTo-Json @{text=\$txt}) -ContentType 'application/json' | Out-Null\"" >/dev/null 2>&1 || true
+            remote_ps "$(cat <<PS1
+\$text = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${WIN_RESTORE_B64}'))
+\$token = (Get-Content -Raw '${WIN_TOKEN_PATH}').Trim()
+\$headers = @{ 'X-Tetherly-Token' = \$token }
+Invoke-RestMethod -Uri 'http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync' -Method Post -Headers \$headers -Body (ConvertTo-Json @{ text = \$text }) -ContentType 'application/json' | Out-Null
+PS1
+)" >/dev/null 2>&1 || true
         fi
     fi
 }
@@ -65,8 +97,13 @@ trap cleanup EXIT
 
 remote_v1() {
     local path="$1"
-    ssh -o ConnectTimeout=5 "${REMOTE_HOST}" \
-        "powershell -NoProfile -Command \"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \$token=(Get-Content -Raw '${WIN_TOKEN_PATH}').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}${path} -Headers \$h | ConvertTo-Json -Compress\""
+    remote_ps "$(cat <<PS1
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+\$token = (Get-Content -Raw '${WIN_TOKEN_PATH}').Trim()
+\$headers = @{ 'X-Tetherly-Token' = \$token }
+Invoke-RestMethod -Uri 'http://127.0.0.1:${REMOTE_PORT}${path}' -Headers \$headers | ConvertTo-Json -Compress
+PS1
+)"
 }
 
 GREEN='\033[0;32m'
@@ -134,7 +171,7 @@ else
 fi
 
 # 1.3 Remote Windows Health
-REMOTE_HEALTH=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop | ConvertTo-Json -Compress\"")
+REMOTE_HEALTH=$(remote_ps "Invoke-RestMethod -Uri 'http://127.0.0.1:${REMOTE_PORT}/api/v1/health' -ErrorAction Stop | ConvertTo-Json -Compress")
 if echo "$REMOTE_HEALTH" | jq -e '.ok == true and .version' >/dev/null 2>&1; then
     REMOTE_DEVICE_ID=$(echo "$REMOTE_HEALTH" | jq -r '.device_id // .id // "unknown"')
     log_pass "Remote Windows node healthy (device_id=${REMOTE_DEVICE_ID})"
@@ -145,7 +182,16 @@ fi
 # 1.4 Remote Windows daemon integrity: alive and owned by SYSTEM. The console
 # session id is not a stable contract (a hot restart may land in any session),
 # so the invariant we pin is the SYSTEM ownership that carries UIPI injection.
-REMOTE_PROC=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$p=Get-Process tetherly -ErrorAction Stop | Where-Object { \$_.SessionId -ne 0 } | Select-Object -First 1; if (-not \$p) { \$p=Get-Process tetherly -ErrorAction Stop | Select-Object -First 1 }; \$o=Get-CimInstance Win32_Process -Filter \\\"ProcessId=\$(\$p.Id)\\\" | Select-Object -First 1; \$owner=if (\$o) { (Invoke-CimMethod -InputObject \$o -MethodName GetOwner).User } else { '' }; [pscustomobject]@{Id=\$p.Id; SessionId=\$p.SessionId; Owner=\$owner} | ConvertTo-Json -Compress\"")
+REMOTE_PROC=$(remote_ps '
+$ErrorActionPreference = "Stop"
+$process = Get-Process tetherly -ErrorAction Stop | Where-Object { $_.SessionId -ne 0 } | Select-Object -First 1
+if (-not $process) {
+    $process = Get-Process tetherly -ErrorAction Stop | Select-Object -First 1
+}
+$instance = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $process.Id) | Select-Object -First 1
+$owner = if ($instance) { (Invoke-CimMethod -InputObject $instance -MethodName GetOwner).User } else { "" }
+[pscustomobject]@{ Id = $process.Id; SessionId = $process.SessionId; Owner = $owner } | ConvertTo-Json -Compress
+')
 SESSION_OK=0
 WIN_PID="unknown"
 WIN_SESSION="unknown"
@@ -257,7 +303,14 @@ fi
 
 # 4.2 Windows -> Mac Sync (base64 transport to prevent Windows console CP936 transcoding)
 W2M_B64=$(echo -n "${TEST_TOKEN_W2M}" | base64)
-SYNC_W2M=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$bytes = [System.Convert]::FromBase64String('${W2M_B64}'); \$txt = [System.Text.Encoding]::UTF8.GetString(\$bytes); \$token=(Get-Content -Raw '${WIN_TOKEN_PATH}').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; (Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync -Method Post -Headers \$h -Body (ConvertTo-Json @{text=\$txt}) -ContentType 'application/json') | ConvertTo-Json -Compress\"")
+SYNC_W2M=$(remote_ps "$(cat <<PS1
+\$bytes = [System.Convert]::FromBase64String('${W2M_B64}')
+\$text = [System.Text.Encoding]::UTF8.GetString(\$bytes)
+\$token = (Get-Content -Raw '${WIN_TOKEN_PATH}').Trim()
+\$headers = @{ 'X-Tetherly-Token' = \$token }
+Invoke-RestMethod -Uri 'http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync' -Method Post -Headers \$headers -Body (ConvertTo-Json @{ text = \$text }) -ContentType 'application/json' | ConvertTo-Json -Compress
+PS1
+)")
 WIN_SENT_HASH=$(echo "$SYNC_W2M" | jq -r '.hash // empty')
 
 sleep 0.2
@@ -277,7 +330,13 @@ if [ -n "$ORIG_MAC_CLIP" ]; then
     python3 -c 'import base64,json,sys,urllib.request; payload=json.dumps({"text":base64.b64decode(sys.argv[1]).decode("utf-8")}).encode(); req=urllib.request.Request(sys.argv[2], data=payload, headers={"X-Tetherly-Token":sys.argv[3],"Content-Type":"application/json"}, method="POST"); urllib.request.urlopen(req, timeout=3)' "$MAC_RESTORE_B64" "http://127.0.0.1:${LOCAL_PORT}/api/v1/clip/sync" "$API_TOKEN" >/dev/null 2>&1 || true
 elif [ -n "$ORIG_WIN_CLIP" ]; then
     WIN_RESTORE_B64=$(printf '%s' "$ORIG_WIN_CLIP" | base64 | tr -d '\r\n')
-    ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$txt=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${WIN_RESTORE_B64}')); \$token=(Get-Content -Raw '${WIN_TOKEN_PATH}').Trim(); \$h=@{'X-Tetherly-Token'=\$token}; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync -Method Post -Headers \$h -Body (ConvertTo-Json @{text=\$txt}) -ContentType 'application/json' | Out-Null\"" >/dev/null 2>&1 || true
+    remote_ps "$(cat <<PS1
+\$text = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${WIN_RESTORE_B64}'))
+\$token = (Get-Content -Raw '${WIN_TOKEN_PATH}').Trim()
+\$headers = @{ 'X-Tetherly-Token' = \$token }
+Invoke-RestMethod -Uri 'http://127.0.0.1:${REMOTE_PORT}/api/v1/clip/sync' -Method Post -Headers \$headers -Body (ConvertTo-Json @{ text = \$text }) -ContentType 'application/json' | Out-Null
+PS1
+)" >/dev/null 2>&1 || true
 fi
 CLIP_RESTORE_NEEDED=0
 
@@ -342,7 +401,10 @@ else
 fi
 
 # Verify Screen Port (45720) listening on Windows
-WIN_SCREEN_PORT=$(ssh -o ConnectTimeout=5 "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$c=Get-NetTCPConnection -State Listen -LocalPort 45720 -ErrorAction SilentlyContinue; if (\$c) { \$c | Select-Object -First 1 -ExpandProperty LocalPort }\"")
+WIN_SCREEN_PORT=$(remote_ps '
+$connection = Get-NetTCPConnection -State Listen -LocalPort 45720 -ErrorAction SilentlyContinue
+if ($connection) { $connection | Select-Object -First 1 -ExpandProperty LocalPort }
+')
 if [ -n "$WIN_SCREEN_PORT" ]; then
     log_pass "Windows screen streaming & virtual display port 45720 is LISTENING"
 else
@@ -406,7 +468,13 @@ if [ -n "${SMOKE_PROTECT_PROCS:-}" ]; then
         PROCS_JS+="\$ok${IDX} = if (Get-Process -Name '${pn}' -ErrorAction SilentlyContinue) { 'true' } else { 'false' }; "
         IDX=$((IDX + 1))
     done
-    WIN_AUDIT=$(ssh "${REMOTE_HOST}" "powershell -NoProfile -Command \"\$t = Get-Process tetherly -ErrorAction SilentlyContinue | Where-Object { \$_.SessionId -ne 0 } | Select-Object -First 1 Id, WorkingSet64; if (-not \$t) { \$t = Get-Process tetherly -ErrorAction SilentlyContinue | Select-Object -First 1 Id, WorkingSet64 }; \$ws = if (\$t) { [math]::Round(\$t.WorkingSet64 / 1MB, 1) } else { 0 }; ${PROCS_JS}Write-Output ('ws:' + \$ws + '|' + (${KEYS_JS}))\"")
+    WIN_AUDIT=$(remote_ps "$(cat <<PS1
+\$process = Get-Process tetherly -ErrorAction SilentlyContinue | Where-Object { \$_.SessionId -ne 0 } | Select-Object -First 1 Id, WorkingSet64
+if (-not \$process) { \$process = Get-Process tetherly -ErrorAction SilentlyContinue | Select-Object -First 1 Id, WorkingSet64 }
+\$workingSet = if (\$process) { [math]::Round(\$process.WorkingSet64 / 1MB, 1) } else { 0 }
+${PROCS_JS}Write-Output ('ws:' + \$workingSet + '|' + (${KEYS_JS}))
+PS1
+)")
 
     WIN_WS=$(echo "$WIN_AUDIT" | sed -n 's/.*ws:\([^|]*\).*/\1/p')
     ALL_OK=1
