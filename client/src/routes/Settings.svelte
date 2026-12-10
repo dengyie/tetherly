@@ -9,6 +9,7 @@
     RelayConfigPatch,
     RelayStatus,
     Settings,
+    UpdateStatus,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import type { Transport } from "../lib/transport/transport";
@@ -25,6 +26,8 @@
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import PageHeader from "../lib/ui/PageHeader.svelte";
+  import ProgressBar from "../lib/ui/ProgressBar.svelte";
+  import StatusIndicator, { type Status as IndicatorStatus } from "../lib/ui/StatusIndicator.svelte";
   import Switch from "../lib/ui/Switch.svelte";
   import Tabs from "../lib/ui/Tabs.svelte";
   import ThemeToggle from "../lib/ui/ThemeToggle.svelte";
@@ -34,14 +37,26 @@
     api,
     transport = null,
     relayTick,
+    updateTick,
+    initialTab,
+    onInitialTabConsumed,
   }: {
     data: Settings | null;
     api: Api;
     transport?: Transport | null;
     relayTick?: number;
+    updateTick?: number;
+    initialTab?: string;
+    onInitialTabConsumed?: () => void;
   } = $props();
 
   let tab = $state("general");
+  $effect(() => {
+    if (initialTab) {
+      tab = initialTab;
+      onInitialTabConsumed?.();
+    }
+  });
   let gestureMap = $state<GestureMapDto | null>(null);
   let clipPolicy = $state<ClipPolicyDto | null>(null);
   let autoAccept = $state<AutoAcceptPolicyDto | null>(null);
@@ -52,7 +67,7 @@
   let autostartBridge: Pick<Transport, "autostartGet" | "autostartSet"> | null = null;
   let clipAutoClearDraft = $state<string | number>("0");
   let maxFileMbDraft = $state<string | number>("");
-  let confirmAction: "restart" | "shutdown" | null = $state(null);
+  let confirmAction: "restart" | "shutdown" | "apply_update" | null = $state(null);
 
   let relay = $state<RelayStatus | null>(null);
   let relayLoading = $state(false);
@@ -62,6 +77,13 @@
   let relayTokenDraft = $state("");
   let relayAddrSynced = $state(false);
   let relayReqSeq = 0;
+
+  let updateStatus = $state<UpdateStatus | null>(null);
+  let updateLoading = $state(false);
+  let updateBusy = $state(false);
+  let updateLoadError = $state<string | null>(null);
+  let updateTagDraft = $state("");
+  let updateReqSeq = 0;
 
   // Preserve exact mount contract tested in `settings.test.ts`: only `gestureMap` fetches eagerly on mount.
   onMount(() => {
@@ -234,6 +256,121 @@
     void loadRelay();
   });
 
+  async function loadUpdateStatus() {
+    if (tab !== "maintenance") return;
+    const reqId = ++updateReqSeq;
+    updateLoading = true;
+    updateLoadError = null;
+    try {
+      const st = await api.updateStatus();
+      if (reqId !== updateReqSeq || tab !== "maintenance") return;
+      updateStatus = st;
+    } catch (e) {
+      if (reqId !== updateReqSeq || tab !== "maintenance") return;
+      updateLoadError = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (reqId === updateReqSeq) {
+        updateLoading = false;
+      }
+    }
+  }
+
+  function isActiveUpdatePhase(phase: UpdateStatus["phase"] | undefined): boolean {
+    return phase === "checking" || phase === "downloading" || phase === "verifying" || phase === "installing" || phase === "restarting";
+  }
+
+  function updatePhaseIndicator(phase: UpdateStatus["phase"] | undefined): { status: IndicatorStatus; label: string } {
+    switch (phase) {
+      case "checking":
+        return { status: "connecting", label: "正在检查更新…" };
+      case "available":
+        return { status: "busy", label: "发现新版本" };
+      case "downloading":
+        return { status: "connecting", label: "正在下载…" };
+      case "verifying":
+        return { status: "connecting", label: "正在校验 SHA-256…" };
+      case "installing":
+        return { status: "connecting", label: "正在安装组件…" };
+      case "restarting":
+        return { status: "connecting", label: "正在热重启…" };
+      case "deferred":
+        return { status: "busy", label: "等待会话空闲后自动更新" };
+      case "error":
+        return { status: "error", label: "更新出错" };
+      case "up_to_date":
+        return { status: "online", label: "已是最新版本" };
+      default:
+        return { status: "online", label: "就绪" };
+    }
+  }
+
+  function formatMb(bytes: number): string {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function checkUpdatesNow() {
+    if (updateBusy) return;
+    updateBusy = true;
+    try {
+      const tag = updateTagDraft.trim();
+      await withToast(async () => {
+        const res = await api.checkUpdate(tag ? { tag } : {});
+        updateStatus = res;
+      }, "已检查 GitHub Releases");
+    } finally {
+      updateBusy = false;
+    }
+  }
+
+  async function patchUpdateCfg(patch: Parameters<Api["patchUpdateConfig"]>[0], okMsg: string) {
+    if (updateBusy) return;
+    updateBusy = true;
+    try {
+      await withToast(async () => {
+        const res = await api.patchUpdateConfig(patch);
+        updateStatus = res;
+      }, okMsg);
+    } finally {
+      updateBusy = false;
+    }
+  }
+
+  $effect(() => {
+    void tab;
+    void updateTick;
+    void loadUpdateStatus();
+  });
+
+  $effect(() => {
+    if (tab !== "maintenance" || !isActiveUpdatePhase(updateStatus?.phase)) return;
+    const timer = setInterval(() => {
+      void loadUpdateStatus();
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    if (tab !== "maintenance" || updateTick !== undefined || !transport) return;
+    let disposed = false;
+    const unsubscribe = transport.subscribe(
+      null,
+      (ev) => {
+        if (disposed || tab !== "maintenance") return;
+        if (ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
+          const diag = ev.data as { kind?: unknown };
+          if (diag.kind === "update_status_changed") {
+            void loadUpdateStatus();
+          }
+        }
+      },
+      () => {},
+    );
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  });
+
   $effect(() => {
     if (relayTick !== undefined || tab !== "network" || !transport) return;
     let disposed = false;
@@ -318,6 +455,17 @@
       await withToast(() => api.restartSystem(), "Daemon 重启指令已下发");
     } else if (act === "shutdown") {
       await withToast(() => api.shutdownSystem(), "Daemon 正在关闭");
+    } else if (act === "apply_update") {
+      const tag = updateTagDraft.trim() || updateStatus?.latest_tag || undefined;
+      updateBusy = true;
+      try {
+        await withToast(async () => {
+          const res = await api.applyUpdate(tag ? { tag } : {});
+          updateStatus = res;
+        }, "已启动 GitHub Releases 自动更新");
+      } finally {
+        updateBusy = false;
+      }
     }
   }
 </script>
@@ -330,7 +478,7 @@
     { id: "general", label: "常规与手势", icon: "settings" },
     { id: "policies", label: "同步与通知策略", icon: "shield" },
     { id: "network", label: "网络与中继", icon: "globe" },
-    { id: "maintenance", label: "维护与生命周期", icon: "power" },
+    { id: "maintenance", label: "维护与更新", icon: "power" },
   ]}
   ariaLabel="设置分组"
 />
@@ -666,6 +814,184 @@
     {/if}
   </div>
 {:else if tab === "maintenance"}
+  <div class="list-title">
+    自动更新（GitHub Releases）
+    <span class="acts">
+      <button
+        type="button"
+        class="btn btn-sm"
+        disabled={updateLoading || updateBusy || isActiveUpdatePhase(updateStatus?.phase)}
+        onclick={() => void checkUpdatesNow()}
+      >
+        <Icon name="refresh" size={12} />检查更新
+      </button>
+    </span>
+  </div>
+  <div class="list" data-testid="auto-update-card">
+    {#if updateLoading && !updateStatus}
+      <div class="empty">加载更新状态…</div>
+    {:else if updateLoadError && !updateStatus}
+      <div class="row flex-wrap">
+        <div class="main">
+          <div class="name text-[var(--err)]">获取更新状态失败</div>
+          <div class="sub">{updateLoadError}</div>
+        </div>
+        <button type="button" class="btn btn-sm" onclick={() => void loadUpdateStatus()}>重试</button>
+      </div>
+    {:else if updateStatus}
+      {@const ind = updatePhaseIndicator(updateStatus.phase)}
+      <div class="row flex-wrap gap-2">
+        <div class="main">
+          <div class="name flex flex-wrap items-center gap-2">
+            <span>当前版本 <span class="mono">v{updateStatus.current_version}</span></span>
+            {#if updateStatus.latest_tag}
+              <span class="badge {updateStatus.update_available ? 'badge-accent' : ''}">
+                最新 {updateStatus.latest_tag}
+              </span>
+            {/if}
+            <StatusIndicator status={ind.status} label={ind.label} />
+          </div>
+          <div class="sub">
+            官方发布源 <span class="mono">{updateStatus.repo}</span>
+            {#if updateStatus.last_checked_ms}
+              · 上次检查 {new Date(updateStatus.last_checked_ms).toLocaleTimeString()}
+            {/if}
+          </div>
+        </div>
+        {#if updateStatus.can_self_update && (updateStatus.update_available || updateTagDraft.trim())}
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={updateBusy || isActiveUpdatePhase(updateStatus.phase)}
+            onclick={() => (confirmAction = "apply_update")}
+          >
+            <Icon name="download" size={13} />
+            立即更新{updateTagDraft.trim() ? `到 ${updateTagDraft.trim()}` : updateStatus.latest_tag ? `到 ${updateStatus.latest_tag}` : ""}
+          </button>
+        {/if}
+      </div>
+
+      {#if !updateStatus.can_self_update && updateStatus.unsupported_reason}
+        <div class="row" role="status">
+          <span class="ic text-amber-500"><Icon name="alert-triangle" size={15} /></span>
+          <div class="main">
+            <div class="name">当前架构不支持内置自动升级</div>
+            <div class="sub">{updateStatus.unsupported_reason}</div>
+          </div>
+        </div>
+      {/if}
+
+      {#if isActiveUpdatePhase(updateStatus.phase)}
+        {@const pct = updateStatus.bytes_total > 0 ? Math.min(100, Math.round((updateStatus.bytes_downloaded / updateStatus.bytes_total) * 100)) : null}
+        <div class="row flex-col items-stretch gap-1.5">
+          <ProgressBar
+            value={updateStatus.phase === "downloading" ? pct : 100}
+            status={updateStatus.phase === "error" ? "error" : "streaming"}
+            label={
+              updateStatus.phase === "downloading"
+                ? `下载 ${updateStatus.active_asset ?? "release"} (${formatMb(updateStatus.bytes_downloaded)} / ${updateStatus.bytes_total > 0 ? formatMb(updateStatus.bytes_total) : "?"})`
+                : ind.label
+            }
+          />
+        </div>
+      {/if}
+
+      {#if updateStatus.last_error}
+        <div class="row" role="alert">
+          <span class="ic text-[var(--err)]"><Icon name="alert-triangle" size={15} /></span>
+          <div class="main">
+            <div class="name text-[var(--err)]">最近更新错误</div>
+            <div class="sub break-all text-[var(--err)]">{updateStatus.last_error}</div>
+          </div>
+        </div>
+      {/if}
+
+      {#if updateStatus.release_notes || updateStatus.release_url}
+        <div class="row flex-col items-start gap-1">
+          <div class="flex w-full items-center justify-between gap-2">
+            <span class="name">版本说明</span>
+            {#if updateStatus.release_url}
+              <a class="link text-[11.5px]" href={updateStatus.release_url} target="_blank" rel="noreferrer">
+                GitHub Release <Icon name="external-link" size={11} />
+              </a>
+            {/if}
+          </div>
+          {#if updateStatus.release_notes}
+            <pre class="mono max-h-32 w-full overflow-y-auto whitespace-pre-wrap rounded-lg bg-[var(--seg-track)] p-2 text-[11px] text-[var(--fg-2)]">{updateStatus.release_notes}</pre>
+          {/if}
+        </div>
+      {/if}
+
+      <div class="row">
+        <div class="main">
+          <div class="name">自动检查更新</div>
+          <div class="sub">定时访问 GitHub Releases 检查官方新版本。</div>
+        </div>
+        <Switch
+          checked={updateStatus.auto_check}
+          aria-busy={updateBusy}
+          label="自动检查更新"
+          onchange={(v) => void patchUpdateCfg({ auto_check: v }, v ? "已开启自动检查更新" : "已关闭自动检查更新")}
+        />
+      </div>
+
+      <div class="row">
+        <div class="main">
+          <div class="name">空闲时自动下载并安装</div>
+          <div class="sub">检测到新版本且无远程投屏/文件传输时自动校验并热更新重启。</div>
+        </div>
+        <Switch
+          checked={updateStatus.auto_install}
+          aria-busy={updateBusy}
+          label="空闲时自动下载并安装"
+          onchange={(v) => void patchUpdateCfg({ auto_install: v }, v ? "已开启自动安装更新" : "已关闭自动安装更新")}
+        />
+      </div>
+
+      <div class="row">
+        <div class="main">
+          <div class="name">检查频率</div>
+          <div class="sub">后台轮询 GitHub Releases 的周期（使用 ETag 缓存省流）。</div>
+        </div>
+        <select
+          class="field"
+          aria-label="更新检查频率"
+          value={String(updateStatus.check_interval_secs)}
+          onchange={(e) => {
+            const secs = Number(e.currentTarget.value);
+            if (Number.isFinite(secs) && secs > 0) {
+              void patchUpdateCfg({ check_interval_secs: secs }, "检查频率已更新");
+            }
+          }}
+        >
+          <option value="3600">每小时</option>
+          <option value="21600">每 6 小时</option>
+          <option value="86400">每天</option>
+          {#if ![3600, 21600, 86400].includes(updateStatus.check_interval_secs)}
+            <option value={String(updateStatus.check_interval_secs)}>
+              自定义 ({updateStatus.check_interval_secs}s)
+            </option>
+          {/if}
+        </select>
+      </div>
+
+      <div class="row flex-wrap gap-2">
+        <div class="main min-w-[180px]">
+          <label class="name" for="update-tag-override">指定 Release Tag（可选）</label>
+          <div class="sub">留空则跟踪 Latest Release；如需安装指定正式 Tag 可填如 <span class="mono">v0.6.6</span>。</div>
+        </div>
+        <input
+          id="update-tag-override"
+          class="input w-40 mono"
+          bind:value={updateTagDraft}
+          disabled={updateBusy}
+          placeholder="例如 v0.6.6"
+          aria-label="指定 Release Tag"
+        />
+      </div>
+    {/if}
+  </div>
+
   <div class="list-title">Daemon 生命周期控制</div>
   <div class="list">
     <div class="row">
@@ -681,10 +1007,28 @@
 
 <ConfirmDialog
   open={!!confirmAction}
-  title={confirmAction === "shutdown" ? "确认关闭 Daemon？" : "确认重启 Daemon？"}
-  description={confirmAction === "shutdown" ? "关闭后控制端连接将断开，需要手动或由开机服务重新拉起。" : "当前跨屏会话与传输将暂时中断几秒钟。"}
-  confirmText={confirmAction === "shutdown" ? "关闭" : "立即重启"}
-  tone={confirmAction === "shutdown" ? "danger" : "warning"}
+  title={
+    confirmAction === "shutdown"
+      ? "确认关闭 Daemon？"
+      : confirmAction === "apply_update"
+        ? `确认更新到 ${updateTagDraft.trim() || updateStatus?.latest_tag || "最新版本"}？`
+        : "确认重启 Daemon？"
+  }
+  description={
+    confirmAction === "shutdown"
+      ? "关闭后控制端连接将断开，需要手动或由开机服务重新拉起。"
+      : confirmAction === "apply_update"
+        ? "Daemon 将从 GitHub Releases 下载官方构建、校验 SHA256SUMS 并在安装后自动热重启（耗时数十秒）。"
+        : "当前跨屏会话与传输将暂时中断几秒钟。"
+  }
+  confirmText={
+    confirmAction === "shutdown"
+      ? "关闭"
+      : confirmAction === "apply_update"
+        ? "立即更新"
+        : "立即重启"
+  }
+  tone={confirmAction === "shutdown" ? "danger" : confirmAction === "apply_update" ? "default" : "warning"}
   onconfirm={() => void runSystemAction()}
   oncancel={() => (confirmAction = null)}
 />

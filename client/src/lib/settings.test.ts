@@ -220,4 +220,116 @@ describe("settings page", () => {
     await waitFor(() => expect(screen.getByText("已连接")).toBeTruthy());
     expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/relay")).toHaveLength(2);
   });
+
+  it("defers /api/v1/system/update until maintenance tab and handles check/config/apply + ProgressBar", async () => {
+    let phase = "available";
+    let autoCheck = true;
+    let autoInstall = true;
+    const t = new MockTransport((method, path, body) => {
+      if (method === "GET" && path === "/api/v1/system/update") {
+        return {
+          repo: "dengyie/tetherly",
+          current_version: "0.6.5",
+          phase,
+          auto_check: autoCheck,
+          auto_install: autoInstall,
+          check_interval_secs: 21600,
+          can_self_update: true,
+          update_available: phase !== "up_to_date",
+          latest_tag: "v0.6.6",
+          latest_version: "0.6.6",
+          release_url: "https://github.com/dengyie/tetherly/releases/tag/v0.6.6",
+          active_asset: phase === "downloading" ? "tetherly-windows-x86_64.exe" : undefined,
+          bytes_downloaded: phase === "downloading" ? 10 * 1024 * 1024 : 0,
+          bytes_total: phase === "downloading" ? 20 * 1024 * 1024 : 0,
+        };
+      }
+      if (method === "PATCH" && path === "/api/v1/system/update") {
+        const p = body as { auto_check?: boolean; auto_install?: boolean };
+        if (typeof p.auto_check === "boolean") autoCheck = p.auto_check;
+        if (typeof p.auto_install === "boolean") autoInstall = p.auto_install;
+        return {
+          repo: "dengyie/tetherly",
+          current_version: "0.6.5",
+          phase,
+          auto_check: autoCheck,
+          auto_install: autoInstall,
+          check_interval_secs: 21600,
+          can_self_update: true,
+          update_available: true,
+          latest_tag: "v0.6.6",
+          latest_version: "0.6.6",
+          bytes_downloaded: 0,
+          bytes_total: 0,
+        };
+      }
+      if (method === "POST" && path === "/api/v1/system/update/check") {
+        return {
+          repo: "dengyie/tetherly",
+          current_version: "0.6.5",
+          phase: "available",
+          auto_check: autoCheck,
+          auto_install: autoInstall,
+          check_interval_secs: 21600,
+          can_self_update: true,
+          update_available: true,
+          latest_tag: "v0.6.6",
+          latest_version: "0.6.6",
+          bytes_downloaded: 0,
+          bytes_total: 0,
+        };
+      }
+      if (method === "POST" && path === "/api/v1/system/update/apply") {
+        phase = "downloading";
+        return {
+          repo: "dengyie/tetherly",
+          current_version: "0.6.5",
+          phase: "downloading",
+          auto_check: autoCheck,
+          auto_install: autoInstall,
+          check_interval_secs: 21600,
+          can_self_update: true,
+          update_available: true,
+          latest_tag: "v0.6.6",
+          latest_version: "0.6.6",
+          active_asset: "tetherly-windows-x86_64.exe",
+          bytes_downloaded: 10 * 1024 * 1024,
+          bytes_total: 20 * 1024 * 1024,
+        };
+      }
+      return {};
+    });
+
+    render(Settings, { data: settings(), api: new Api(t), transport: t });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.calls.some((c) => c.path === "/api/v1/system/update")).toBe(false);
+
+    await fireEvent.click(screen.getByRole("tab", { name: /维护与更新/ }));
+    expect(await screen.findByText(/v0\.6\.5/)).toBeTruthy();
+    expect(screen.getByText(/最新 v0\.6\.6/)).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("switch", { name: "自动检查更新" }));
+    expect(t.calls).toContainEqual({
+      method: "PATCH",
+      path: "/api/v1/system/update",
+      body: { auto_check: false },
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(t.calls).toContainEqual({
+      method: "POST",
+      path: "/api/v1/system/update/check",
+      body: {},
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: /立即更新/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "立即更新" }));
+    expect(t.calls).toContainEqual({
+      method: "POST",
+      path: "/api/v1/system/update/apply",
+      body: { tag: "v0.6.6" },
+    });
+
+    await waitFor(() => expect(screen.getByRole("progressbar")).toBeTruthy());
+  });
 });

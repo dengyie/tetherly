@@ -574,6 +574,10 @@ mod tests {
         use super::{v1_required_tier as t, Tier};
         // Write-tier routes accept a Write grant; admin routes need Admin.
         assert!(t("PATCH", "/api/v1/settings").unwrap() <= Tier::Write);
+        assert!(t("GET", "/api/v1/system/update").unwrap() == Tier::Read);
+        assert!(t("PATCH", "/api/v1/system/update").unwrap() == Tier::Write);
+        assert!(t("POST", "/api/v1/system/update/check").unwrap() == Tier::Write);
+        assert!(t("POST", "/api/v1/system/update/apply").unwrap() == Tier::Write);
         assert!(t("POST", "/api/v1/system/restart").unwrap() > Tier::Write);
     }
 

@@ -699,6 +699,34 @@ pub(super) async fn post_system_restart(node: &Node, body: &[u8]) -> Handled {
     }
 }
 
+pub(super) fn patch_system_update(node: &Node, body: &[u8]) -> Handled {
+    let patch: tetherly_api::UpdateConfigPatch = parse_body(body)?;
+    node.set_update_config(patch)
+        .map(|s| json(200, &s))
+        .map_err(core_error)
+}
+
+pub(super) async fn post_system_update_check(node: &Node, body: &[u8]) -> Handled {
+    let req: tetherly_api::UpdateCheckRequest = parse_body(body)?;
+    match node.check_for_update(req.tag.as_deref()).await {
+        Ok(st) => Ok(json(200, &st)),
+        Err(e) if e.contains("invalid release tag") => Err(error(ErrorCode::BadRequest, e)),
+        Err(e) if e.contains("not found") => Err(error(ErrorCode::NotFound, e)),
+        Err(e) => Err(error(ErrorCode::Unavailable, e)),
+    }
+}
+
+pub(super) fn post_system_update_apply(node: &Node, body: &[u8]) -> Handled {
+    let req: tetherly_api::UpdateApplyRequest = parse_body(body)?;
+    match node.start_update_apply(req) {
+        Ok(st) => Ok(json(200, &st)),
+        Err(CoreError::InvalidConfig(msg)) if msg.contains("already in progress") => {
+            Err(error(ErrorCode::Conflict, msg))
+        }
+        Err(e) => Err(core_error(e)),
+    }
+}
+
 // ---- §156b: routes / network handlers ----
 
 /// `POST /routes` — pin a peer to a physical socket address.

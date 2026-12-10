@@ -591,3 +591,118 @@ pub struct AirPlayStartRequest {
     #[cfg_attr(test, ts(optional))]
     pub binary_path: Option<String>,
 }
+
+/// Phase of the built-in GitHub Releases auto-updater state machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    Available,
+    Downloading,
+    Verifying,
+    Installing,
+    Restarting,
+    Deferred,
+    UpToDate,
+    Error,
+}
+
+/// `GET /api/v1/system/update` & `PATCH /api/v1/system/update` — GitHub Releases self-update status and config.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UpdateStatus {
+    pub repo: String,
+    pub current_version: String,
+    pub phase: UpdatePhase,
+    pub auto_check: bool,
+    pub auto_install: bool,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub check_interval_secs: u64,
+    pub can_self_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub unsupported_reason: Option<String>,
+    pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub latest_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub release_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub active_asset: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub bytes_downloaded: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub bytes_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub last_checked_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_error: Option<String>,
+}
+
+/// `PATCH /api/v1/system/update` — configure background auto-check / auto-install.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub auto_check: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub auto_install: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub check_interval_secs: Option<u64>,
+}
+
+impl UpdateConfigPatch {
+    /// `true` when the patch sets no field.
+    pub fn is_empty(&self) -> bool {
+        self.auto_check.is_none()
+            && self.auto_install.is_none()
+            && self.check_interval_secs.is_none()
+    }
+}
+
+/// `POST /api/v1/system/update/check` — check GitHub Releases for updates (latest or explicit tag).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCheckRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub tag: Option<String>,
+}
+
+/// `POST /api/v1/system/update/apply` — download, verify SHA256SUMS, install, and hot-restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateApplyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub include_shell: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub force: Option<bool>,
+}

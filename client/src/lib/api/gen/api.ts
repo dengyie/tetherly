@@ -1427,3 +1427,13 @@ export type AirPlayStatus = { available: boolean, binary_path?: string, running:
 
 export type AirPlayStartRequest = { service_name?: string, binary_path?: string, };
 
+export type UpdatePhase = "idle" | "checking" | "available" | "downloading" | "verifying" | "installing" | "restarting" | "deferred" | "up_to_date" | "error";
+
+export type UpdateStatus = { repo: string, current_version: string, phase: UpdatePhase, auto_check: boolean, auto_install: boolean, check_interval_secs: number, can_self_update: boolean, unsupported_reason?: string, update_available: boolean, latest_tag?: string, latest_version?: string, release_url?: string, published_at?: string, release_notes?: string, active_asset?: string, bytes_downloaded: number, bytes_total: number, last_checked_ms?: number, last_error?: string, };
+
+export type UpdateConfigPatch = { auto_check?: boolean, auto_install?: boolean, check_interval_secs?: number, };
+
+export type UpdateCheckRequest = { tag?: string, };
+
+export type UpdateApplyRequest = { tag?: string, include_shell?: boolean, force?: boolean, };
+

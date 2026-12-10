@@ -51,7 +51,11 @@ pub const BANDWIDTH_PROFILES_FILE: &str = "bandwidth_profiles.json";
 pub const GESTURE_MAP_FILE: &str = "gesture_map.json";
 pub const PEER_NAMES_FILE: &str = "peer_names.json";
 pub const RELAY_CONFIG_FILE: &str = "relay_config.json";
+pub const UPDATE_CONFIG_FILE: &str = "update_config.json";
 pub const SEND_STAGING_DIR: &str = "send";
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_SECS: u64 = 21_600;
+pub const MIN_UPDATE_CHECK_INTERVAL_SECS: u64 = 300;
+pub const MAX_UPDATE_CHECK_INTERVAL_SECS: u64 = 604_800;
 pub const DEFAULT_MAX_HANDOFF_INBOX_ENTRIES: usize = 100;
 
 pub fn send_staging_dir(data_dir: &Path) -> PathBuf {
@@ -3013,6 +3017,74 @@ pub fn save_relay_config(dir: &Path, cfg: &RelayConfig) -> Result<(), NodeStoreE
     ensure_dir(dir)?;
     let bytes = serde_json::to_vec_pretty(cfg)?;
     atomic_write(&dir.join(RELAY_CONFIG_FILE), &bytes)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default = "default_update_auto_check")]
+    pub auto_check: bool,
+    #[serde(default = "default_update_auto_install")]
+    pub auto_install: bool,
+    #[serde(default = "default_update_check_interval_secs")]
+    pub check_interval_secs: u64,
+}
+
+fn default_update_auto_check() -> bool {
+    !cfg!(debug_assertions)
+}
+
+fn default_update_auto_install() -> bool {
+    !cfg!(debug_assertions)
+}
+
+fn default_update_check_interval_secs() -> u64 {
+    DEFAULT_UPDATE_CHECK_INTERVAL_SECS
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: default_update_auto_check(),
+            auto_install: default_update_auto_install(),
+            check_interval_secs: DEFAULT_UPDATE_CHECK_INTERVAL_SECS,
+        }
+    }
+}
+
+pub fn clamp_update_check_interval_secs(secs: u64) -> u64 {
+    secs.clamp(
+        MIN_UPDATE_CHECK_INTERVAL_SECS,
+        MAX_UPDATE_CHECK_INTERVAL_SECS,
+    )
+}
+
+pub fn load_update_config(dir: &Path) -> UpdateConfig {
+    let path = dir.join(UPDATE_CONFIG_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return UpdateConfig::default();
+    };
+    match serde_json::from_slice::<UpdateConfig>(&bytes) {
+        Ok(mut cfg) => {
+            cfg.check_interval_secs = clamp_update_check_interval_secs(cfg.check_interval_secs);
+            cfg
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load update_config.json; using defaults");
+            UpdateConfig::default()
+        }
+    }
+}
+
+pub fn save_update_config(dir: &Path, cfg: &UpdateConfig) -> Result<(), NodeStoreError> {
+    ensure_dir(dir)?;
+    let normalized = UpdateConfig {
+        auto_check: cfg.auto_check,
+        auto_install: cfg.auto_install,
+        check_interval_secs: clamp_update_check_interval_secs(cfg.check_interval_secs),
+    };
+    let bytes = serde_json::to_vec_pretty(&normalized)?;
+    atomic_write(&dir.join(UPDATE_CONFIG_FILE), &bytes)?;
     Ok(())
 }
 

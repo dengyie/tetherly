@@ -1717,3 +1717,245 @@ pub async fn doctor(json: bool, ui_port: u16) -> Result<()> {
     }
     Ok(())
 }
+
+fn format_update_status(st: &tetherly_api::UpdateStatus) {
+    println!("Tetherly Self-Update ({})", st.repo);
+    println!("  Current Version:  v{}", st.current_version);
+    println!("  Phase:            {:?}", st.phase);
+    println!(
+        "  Auto Check:       {}",
+        if st.auto_check { "on" } else { "off" }
+    );
+    println!(
+        "  Auto Install:     {}",
+        if st.auto_install { "on" } else { "off" }
+    );
+    println!("  Check Interval:   {}s", st.check_interval_secs);
+    println!(
+        "  Can Self-Update:  {}",
+        if st.can_self_update { "yes" } else { "no" }
+    );
+    if let Some(reason) = &st.unsupported_reason {
+        println!("  Unsupported:      {reason}");
+    }
+    if let Some(tag) = &st.latest_tag {
+        println!(
+            "  Latest Release:   {tag} (available={})",
+            st.update_available
+        );
+    }
+    if let Some(url) = &st.release_url {
+        println!("  Release URL:      {url}");
+    }
+    if st.bytes_total > 0 {
+        println!(
+            "  Progress:         {} / {} bytes",
+            st.bytes_downloaded, st.bytes_total
+        );
+    }
+    if let Some(err) = &st.last_error {
+        println!("  Last Error:       {err}");
+    }
+}
+
+/// `tetherly update status` — show cached update state and config.
+pub async fn update_status(json: bool, ui_port: u16) -> Result<()> {
+    let (code, resp) = crate::loopback_get(ui_port, "/api/v1/system/update")
+        .await
+        .map_err(|e| anyhow::anyhow!("no running node reachable on 127.0.0.1:{ui_port} ({e})"))?;
+    if code != 200 {
+        anyhow::bail!(
+            "update status failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&resp));
+    } else {
+        let st: tetherly_api::UpdateStatus = serde_json::from_slice(&resp)?;
+        format_update_status(&st);
+    }
+    Ok(())
+}
+
+/// `tetherly update check` — query GitHub Releases for latest or specified tag.
+pub async fn update_check(tag: Option<String>, json: bool, ui_port: u16) -> Result<()> {
+    let body = serde_json::to_vec(&tetherly_api::UpdateCheckRequest { tag })?;
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/system/update/check", &body)
+        .await
+        .map_err(|e| anyhow::anyhow!("no running node reachable on 127.0.0.1:{ui_port} ({e})"))?;
+    if code != 200 {
+        anyhow::bail!(
+            "update check failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&resp));
+    } else {
+        let st: tetherly_api::UpdateStatus = serde_json::from_slice(&resp)?;
+        format_update_status(&st);
+    }
+    Ok(())
+}
+
+/// `tetherly update config` — update background check/install schedule.
+pub async fn update_config(
+    auto_check: Option<bool>,
+    auto_install: Option<bool>,
+    interval_secs: Option<u64>,
+    json: bool,
+    ui_port: u16,
+) -> Result<()> {
+    let patch = tetherly_api::UpdateConfigPatch {
+        auto_check,
+        auto_install,
+        check_interval_secs: interval_secs,
+    };
+    if patch.is_empty() {
+        anyhow::bail!("specify at least one of --auto-check, --auto-install, or --interval-secs");
+    }
+    let body = serde_json::to_vec(&patch)?;
+    let (code, resp) = crate::loopback_request(
+        ui_port,
+        "PATCH",
+        "/api/v1/system/update",
+        Some(&body),
+        crate::api_token_for(ui_port).as_deref(),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("no running node reachable on 127.0.0.1:{ui_port} ({e})"))?;
+    if code != 200 {
+        anyhow::bail!(
+            "update config failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&resp));
+    } else {
+        let st: tetherly_api::UpdateStatus = serde_json::from_slice(&resp)?;
+        format_update_status(&st);
+    }
+    Ok(())
+}
+
+/// `tetherly update apply` — trigger download + SHA-256 verification + hot-swap upgrade.
+pub async fn update_apply(
+    tag: Option<String>,
+    no_shell: bool,
+    force: bool,
+    wait: bool,
+    json: bool,
+    ui_port: u16,
+) -> Result<()> {
+    let req = tetherly_api::UpdateApplyRequest {
+        tag: tag.clone(),
+        include_shell: Some(!no_shell),
+        force: Some(force),
+    };
+    let body = serde_json::to_vec(&req)?;
+    let (code, resp) = crate::loopback_post(ui_port, "/api/v1/system/update/apply", &body)
+        .await
+        .map_err(|e| anyhow::anyhow!("no running node reachable on 127.0.0.1:{ui_port} ({e})"))?;
+    if code != 200 {
+        anyhow::bail!(
+            "update apply failed (HTTP {code}): {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    let initial: tetherly_api::UpdateStatus = serde_json::from_slice(&resp)?;
+    if !wait {
+        if json {
+            println!("{}", String::from_utf8_lossy(&resp));
+        } else {
+            println!("Update task triggered.");
+            format_update_status(&initial);
+        }
+        return Ok(());
+    }
+
+    let start_version = initial.current_version.clone();
+    let expected_version = tag
+        .as_deref()
+        .map(|t| t.trim().trim_start_matches('v').to_string());
+    let mut saw_restart = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("timed out waiting for self-update to complete");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+
+        if saw_restart {
+            if let Ok((hcode, hbody)) = crate::loopback_get(ui_port, "/api/v1/health").await {
+                if hcode == 200 {
+                    if let Ok(h) = serde_json::from_slice::<tetherly_api::Health>(&hbody) {
+                        let matched = expected_version.as_ref().is_some_and(|ev| ev == &h.version)
+                            || h.version != start_version;
+                        if matched {
+                            if let Ok((scode, sbody)) =
+                                crate::loopback_get(ui_port, "/api/v1/system/update").await
+                            {
+                                if scode == 200 {
+                                    if json {
+                                        println!("{}", String::from_utf8_lossy(&sbody));
+                                    } else {
+                                        println!(
+                                            "Upgrade complete: daemon now running v{}.",
+                                            h.version
+                                        );
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                            if !json {
+                                println!("Upgrade complete: daemon now running v{}.", h.version);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Ok((scode, sbody)) = crate::loopback_get(ui_port, "/api/v1/system/update").await {
+            if scode == 200 {
+                if let Ok(st) = serde_json::from_slice::<tetherly_api::UpdateStatus>(&sbody) {
+                    match st.phase {
+                        tetherly_api::UpdatePhase::UpToDate if !force => {
+                            if json {
+                                println!("{}", String::from_utf8_lossy(&sbody));
+                            } else {
+                                println!("Already up to date (v{}).", st.current_version);
+                            }
+                            return Ok(());
+                        }
+                        tetherly_api::UpdatePhase::Error => {
+                            anyhow::bail!(
+                                "self-update failed: {}",
+                                st.last_error.as_deref().unwrap_or("unknown error")
+                            );
+                        }
+                        tetherly_api::UpdatePhase::Restarting => {
+                            saw_restart = true;
+                            if !json {
+                                println!("Restarting into upgraded daemon...");
+                            }
+                        }
+                        other => {
+                            if !json {
+                                println!(
+                                    "  phase={:?} downloaded={} / {}",
+                                    other, st.bytes_downloaded, st.bytes_total
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

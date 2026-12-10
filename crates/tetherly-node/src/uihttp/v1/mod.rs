@@ -309,6 +309,8 @@ pub(super) fn allowed(path: &str) -> Option<&'static [&'static str]> {
         // pre-classified Admin routes the tier table reserved).
         "/api/v1/discovery" => Some(&["GET", "POST"]),
         "/api/v1/system/restart" | "/api/v1/system/shutdown" => Some(&["POST"]),
+        "/api/v1/system/update" => Some(&["GET", "PATCH"]),
+        "/api/v1/system/update/check" | "/api/v1/system/update/apply" => Some(&["POST"]),
         // §161: notify / reply / OTP + peer message domains.
         "/api/v1/notify" => Some(&["POST"]),
         "/api/v1/notify/candidates" | "/api/v1/notify/replies" => Some(&["GET"]),
@@ -1454,6 +1456,10 @@ pub(super) async fn route(
         }
         ("POST", "/api/v1/system/shutdown") => Ok(post_system_shutdown(node)),
         ("POST", "/api/v1/system/restart") => post_system_restart(node, body).await,
+        ("GET", "/api/v1/system/update") => Ok(json(200, &node.update_status_v1())),
+        ("PATCH", "/api/v1/system/update") => patch_system_update(node, body),
+        ("POST", "/api/v1/system/update/check") => post_system_update_check(node, body).await,
+        ("POST", "/api/v1/system/update/apply") => post_system_update_apply(node, body),
         // §161: notify domain.
         ("POST", "/api/v1/notify") => post_notify_send(node, body).await,
         ("GET", "/api/v1/notify/candidates") => get_notify_candidates(node, query).await,
