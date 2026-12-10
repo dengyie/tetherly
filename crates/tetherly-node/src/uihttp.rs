@@ -42,7 +42,8 @@ const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_mill
 #[cfg(not(test))]
 const HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 #[cfg(test)]
-const HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+// Leave room for real loopback I/O in async route tests on slower CI runners.
+const HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// File-send handlers hash the full source before they can respond. Keep them
 /// bounded while allowing the documented large-file path to complete.
 #[cfg(not(test))]
