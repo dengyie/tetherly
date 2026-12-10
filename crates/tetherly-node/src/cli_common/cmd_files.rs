@@ -145,7 +145,7 @@ pub async fn send(
         // fails large sends on loaded machines while the transfer actually
         // completes: a false failure. Give the hash a wide deadline.
         const FILE_SEND_CONNECT: std::time::Duration = std::time::Duration::from_secs(5);
-        const FILE_SEND_REQUEST: std::time::Duration = std::time::Duration::from_secs(300);
+        const FILE_SEND_REQUEST: std::time::Duration = tetherly_loopback::FILE_SEND_REQUEST_TIMEOUT;
         // §162b: v1 transfers resource — the single-peer send.
         let (code, resp) = crate::loopback_post_with_deadlines(
             ui_port,

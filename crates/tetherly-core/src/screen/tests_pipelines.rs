@@ -4,6 +4,8 @@
 use super::*;
 use crate::error::CoreError;
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn screen_harq_selective_nack_retransmission_pipeline() {
@@ -1627,6 +1629,160 @@ fn screen_recording_container_roundtrip_and_recording_disclosure() {
     bad_proto[4] = 0x7F;
     let mut cursor = std::io::Cursor::new(bad_proto);
     assert!(ScreenRecordingReader::new(&mut cursor).is_err());
+}
+
+#[test]
+fn screen_recording_rejects_oversized_and_truncated_records() {
+    fn recording_with_record_len(len: usize, payload: &[u8]) -> Vec<u8> {
+        let frame = ScreenFrame::raw(
+            1,
+            ScreenRect::new(0, 0, 1, 1).unwrap(),
+            PixelFormat::Bgra8,
+            vec![0; 4],
+        )
+        .unwrap();
+        let mut bytes = ScreenRecordingMeta::from_frame(&frame, 0).encode();
+        bytes.extend_from_slice(&1u64.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&(len as u32).to_be_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    let oversized = recording_with_record_len(SCREEN_PAYLOAD_MAX + 1, &[]);
+    let mut reader = ScreenRecordingReader::new(std::io::Cursor::new(oversized.clone())).unwrap();
+    assert_eq!(
+        reader.next_record().unwrap_err(),
+        CoreError::PayloadTooLarge
+    );
+
+    let mut reader = ScreenRecordingReader::new(std::io::Cursor::new(oversized.clone())).unwrap();
+    assert_eq!(
+        reader.scan_summary().unwrap_err(),
+        CoreError::PayloadTooLarge
+    );
+
+    let mut reader = ScreenRecordingReader::new(std::io::Cursor::new(oversized)).unwrap();
+    assert_eq!(
+        reader.extract_frame_with_pts(None, None).unwrap_err(),
+        CoreError::PayloadTooLarge
+    );
+
+    let truncated = recording_with_record_len(4, &[1, 2]);
+    let mut reader = ScreenRecordingReader::new(std::io::Cursor::new(truncated.clone())).unwrap();
+    assert_eq!(reader.next_record().unwrap_err(), CoreError::TruncatedFrame);
+
+    let mut reader = ScreenRecordingReader::new(std::io::Cursor::new(truncated.clone())).unwrap();
+    assert_eq!(
+        reader.scan_summary().unwrap_err(),
+        CoreError::TruncatedFrame
+    );
+
+    let mut reader = ScreenRecordingReader::new(std::io::Cursor::new(truncated)).unwrap();
+    assert_eq!(
+        reader.extract_frame_with_pts(None, None).unwrap_err(),
+        CoreError::TruncatedFrame
+    );
+}
+
+#[test]
+fn screen_recording_accepts_record_payload_at_limit() {
+    let frame = ScreenFrame::raw(
+        1,
+        ScreenRect::new(0, 0, 1, 1).unwrap(),
+        PixelFormat::Bgra8,
+        vec![0; 4],
+    )
+    .unwrap();
+    let mut bytes = ScreenRecordingMeta::from_frame(&frame, 0).encode();
+    bytes.extend_from_slice(&1u64.to_be_bytes());
+    bytes.extend_from_slice(&0u64.to_be_bytes());
+    bytes.extend_from_slice(&(SCREEN_PAYLOAD_MAX as u32).to_be_bytes());
+    bytes.resize(bytes.len() + SCREEN_PAYLOAD_MAX, 0);
+
+    let mut reader = ScreenRecordingReader::new(std::io::Cursor::new(bytes)).unwrap();
+    let record = reader.next_record().unwrap().unwrap();
+    assert_eq!(record.payload.len(), SCREEN_PAYLOAD_MAX);
+}
+
+#[test]
+fn screen_recording_rejects_container_shorter_than_header_after_open() {
+    #[derive(Clone)]
+    struct ShrinkableSeek {
+        data: Arc<Mutex<Vec<u8>>>,
+        position: usize,
+    }
+
+    impl Read for ShrinkableSeek {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let data = self.data.lock().expect("backing storage lock");
+            if self.position >= data.len() {
+                return Ok(0);
+            }
+            let count = (data.len() - self.position).min(buf.len());
+            buf[..count].copy_from_slice(&data[self.position..self.position + count]);
+            self.position += count;
+            Ok(count)
+        }
+    }
+
+    impl Seek for ShrinkableSeek {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            let len = self.data.lock().expect("backing storage lock").len() as i128;
+            let next = match position {
+                SeekFrom::Start(offset) => i128::from(offset),
+                SeekFrom::End(offset) => len + i128::from(offset),
+                SeekFrom::Current(offset) => self.position as i128 + i128::from(offset),
+            };
+            if next < 0 || next > usize::MAX as i128 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid seek",
+                ));
+            }
+            self.position = next as usize;
+            Ok(self.position as u64)
+        }
+    }
+
+    let frame = ScreenFrame::raw(
+        1,
+        ScreenRect::new(0, 0, 1, 1).unwrap(),
+        PixelFormat::Bgra8,
+        vec![0; 4],
+    )
+    .unwrap();
+    let mut bytes = ScreenRecordingMeta::from_frame(&frame, 0).encode();
+    bytes.extend_from_slice(&1u64.to_be_bytes());
+    bytes.extend_from_slice(&0u64.to_be_bytes());
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    let backing = Arc::new(Mutex::new(bytes));
+    let mut scan_reader = ScreenRecordingReader::new(ShrinkableSeek {
+        data: backing.clone(),
+        position: 0,
+    })
+    .unwrap();
+    let mut extract_reader = ScreenRecordingReader::new(ShrinkableSeek {
+        data: backing.clone(),
+        position: 0,
+    })
+    .unwrap();
+
+    backing
+        .lock()
+        .expect("backing storage lock")
+        .truncate(SCREEN_RECORDING_HEADER_LEN - 1);
+
+    assert_eq!(
+        scan_reader.scan_summary().unwrap_err(),
+        CoreError::TruncatedFrame
+    );
+    assert_eq!(
+        extract_reader
+            .extract_frame_with_pts(None, None)
+            .unwrap_err(),
+        CoreError::TruncatedFrame
+    );
 }
 
 // ADR-102 Screen Session In-Container Playback Engine & Virtual Screen Source Feeder

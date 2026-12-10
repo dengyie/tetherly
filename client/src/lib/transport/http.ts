@@ -6,8 +6,26 @@ import { API_PREFIX } from "../api/gen/api";
 import { ApiError, type LinkState, type Method, type ServerEvent, type Transport, unwrapEventData } from "./transport";
 
 const BACKOFF_MS = [1000, 2000, 5000, 10000];
+export const HTTP_REQUEST_TIMEOUT_MS = 30_000;
+export const FILE_SEND_REQUEST_TIMEOUT_MS = 360_000;
 export const SSE_HANDSHAKE_TIMEOUT_MS = 10_000;
 export const SSE_IDLE_TIMEOUT_MS = 45_000; // §4.3 rule 5: 15s ping, 45s = dead
+
+function requestTimeoutMs(method: Method, path: string): number {
+  const pathOnly = path.split("?", 1)[0];
+  if (
+    method === "POST" &&
+    [
+      "/api/v1/transfers",
+      "/api/v1/transfers/multi",
+      "/api/v1/transfers/batch",
+      "/api/v1/transfers/client",
+    ].includes(pathOnly ?? "")
+  ) {
+    return FILE_SEND_REQUEST_TIMEOUT_MS;
+  }
+  return HTTP_REQUEST_TIMEOUT_MS;
+}
 
 let token: string | null = null;
 export function setApiToken(t: string | null) {
@@ -21,18 +39,33 @@ export class HttpTransport implements Transport {
     if (body !== undefined) headers["Content-Type"] = "application/json";
     // `path` is already the full `/api/v1/...` route (ApiClient speaks the same
     // paths to the Tauri proxy, which requires that prefix) — do not prepend.
-    const resp = await fetch(path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    if (resp.status === 204) return undefined as T;
-    const json = await resp.json();
-    if (!resp.ok) {
-      const err = (json as { error?: { code: string; message: string } }).error;
-      throw new ApiError(resp.status, err?.code ?? "internal", err?.message ?? resp.statusText);
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutMs = requestTimeoutMs(method, path);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    try {
+      const resp = await fetch(path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (resp.status === 204) return undefined as T;
+      const json = await resp.json();
+      if (!resp.ok) {
+        const err = (json as { error?: { code: string; message: string } }).error;
+        throw new ApiError(resp.status, err?.code ?? "internal", err?.message ?? resp.statusText);
+      }
+      return json as T;
+    } catch (error) {
+      if (timedOut) throw new ApiError(408, "timeout", "request timed out");
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
-    return json as T;
   }
 
   async fetchFrame(afterSeq: number, timeoutMs = 200, signal?: AbortSignal): Promise<Uint8Array | null> {

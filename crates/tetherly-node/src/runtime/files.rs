@@ -42,6 +42,46 @@ const PENDING_OUT_TTL_MS: u64 = 600 * 1000;
 const PENDING_OUT_MAX_ENTRIES: usize = 64;
 /// Maximum total in-memory byte buffers held across `pending_out` (256 MiB).
 const PENDING_OUT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Bound concurrent whole-file hash reads; the permit follows the blocking job
+/// because dropping its awaiting HTTP handler cannot stop `spawn_blocking`.
+const MAX_CONCURRENT_FILE_HASH_JOBS: usize = 4;
+
+fn file_hash_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_HASH_JOBS))
+    })
+}
+
+async fn run_blocking_file_hash_with_semaphore<F, T>(
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    f: F,
+) -> Result<T, CoreError>
+where
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| CoreError::File("file hash semaphore closed".into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| CoreError::File(format!("hash task panicked: {e}")))?
+    .map_err(CoreError::from)
+}
+
+async fn run_blocking_file_hash<F, T>(f: F) -> Result<T, CoreError>
+where
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    run_blocking_file_hash_with_semaphore(file_hash_semaphore().clone(), f).await
+}
 
 fn outbound_mem_bytes(entry: &OutboundFile) -> u64 {
     match &entry.source {
@@ -1728,25 +1768,26 @@ impl Node {
         // Stream file in 64 KiB chunks to compute SHA-256 with O(1) memory.
         // Off-thread: a whole-file read can stall a tokio worker for seconds
         // on large payloads (up to FILE_MAX), starving every other task on it.
-        let hash_path = path.to_path_buf();
         let digest = match sha256 {
             Some(d) => d,
-            None => tokio::task::spawn_blocking(move || -> Result<String, std::io::Error> {
-                let mut hasher = tetherly_core::IncrementalSha256::new();
-                use std::io::Read;
-                let mut f = std::fs::File::open(&hash_path)?;
-                let mut buf = [0u8; tetherly_core::FILE_CHUNK];
-                loop {
-                    let n = f.read(&mut buf)?;
-                    if n == 0 {
-                        break;
+            None => {
+                let hash_path = path.to_path_buf();
+                run_blocking_file_hash(move || -> Result<String, std::io::Error> {
+                    let mut hasher = tetherly_core::IncrementalSha256::new();
+                    use std::io::Read;
+                    let mut f = std::fs::File::open(&hash_path)?;
+                    let mut buf = [0u8; tetherly_core::FILE_CHUNK];
+                    loop {
+                        let n = f.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
                     }
-                    hasher.update(&buf[..n]);
-                }
-                Ok(hasher.finalize_hex())
-            })
-            .await
-            .map_err(|e| CoreError::File(format!("hash task panicked: {e}")))??,
+                    Ok(hasher.finalize_hex())
+                })
+                .await?
+            }
         };
         let transfer_id = format!("tr_{}", &digest[..16]);
         let meta = tetherly_core::FileMeta {
@@ -1913,7 +1954,7 @@ impl Node {
         // Single-pass stream in 64 KiB chunks to compute SHA-256 with O(1) memory
         // bound. Off-thread so a large read cannot stall the async runtime.
         let hash_path = path.to_path_buf();
-        let digest = tokio::task::spawn_blocking(move || -> Result<String, std::io::Error> {
+        let digest = run_blocking_file_hash(move || -> Result<String, std::io::Error> {
             let mut hasher = tetherly_core::IncrementalSha256::new();
             use std::io::Read;
             let mut f = std::fs::File::open(&hash_path)?;
@@ -1927,8 +1968,7 @@ impl Node {
             }
             Ok(hasher.finalize_hex())
         })
-        .await
-        .map_err(|e| CoreError::File(format!("hash task panicked: {e}")))??;
+        .await?;
 
         let targets = self.resolve_dispatch_targets(selector)?;
         let live = self.live_peers();
@@ -4390,5 +4430,46 @@ mod dedupe_tests {
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod file_hash_job_tests {
+    use super::run_blocking_file_hash_with_semaphore;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    #[tokio::test]
+    async fn hash_permit_lives_until_blocking_job_finishes_after_cancellation() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_blocking_file_hash_with_semaphore(
+            semaphore.clone(),
+            move || {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .blocking_recv()
+                    .map_err(|_| std::io::Error::other("release sender dropped"))?;
+                Ok(())
+            },
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), started_rx)
+            .await
+            .expect("file hash job should start")
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let available_permits = semaphore.available_permits();
+        release_tx.send(()).unwrap();
+        let permit =
+            tokio::time::timeout(std::time::Duration::from_secs(1), semaphore.acquire_owned())
+                .await
+                .expect("permit should return after the file hash job finishes")
+                .unwrap();
+        drop(permit);
+
+        assert_eq!(available_permits, 0);
     }
 }

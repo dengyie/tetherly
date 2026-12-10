@@ -4,7 +4,7 @@
 export const API_VERSION = 1;
 export const API_PREFIX = "/api/v1";
 
-export type ErrorCode = "bad_request" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "conflict" | "needs_interactive_session" | "payload_too_large" | "internal" | "unavailable";
+export type ErrorCode = "bad_request" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "conflict" | "needs_interactive_session" | "payload_too_large" | "internal" | "unavailable" | "gateway_timeout";
 
 export type ApiError = { code: ErrorCode, message: string, };
 

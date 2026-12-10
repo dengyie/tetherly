@@ -2,6 +2,28 @@
 
 > **当前状态入口：[`STATUS.md`](STATUS.md)。** 当前代码基线是 workspace `v0.6.4`、commit `99713634a60ea78da21e2088f988d7867ef9a044`；当前文档地图见 [`INDEX.md`](INDEX.md)。本文件承担产品目标、架构约束、威胁模型、开发规则和历史演进记录。下方原有的 v0.4.x、v0.2.x 和 v2.x 版本流水是历史证据，不能覆盖当前版本，也不构成当前发布冻结或部署禁令。
 
+## 当前工具链契约
+
+- Rust toolchain 固定为 `1.100.0`，由根目录 `rust-toolchain.toml` 声明；CI 与 release workflow 使用同一版本，`dtolnay/rust-toolchain` action 固定到不可变 commit，并为 Rust formatter、Clippy 和 Android target 显式安装所需组件。
+- Release 的 Tauri v2 bundle 固定使用 `tauri-cli 2.13.0`；Android native build 固定使用 `cargo-ndk 4.1.2`。CI 安装命令用 Cargo 的精确 SemVer 约束（`=x.y.z`），不可省略等号，否则 Cargo 会按兼容版本范围解析。更新这些版本时，先核对 Tauri workspace lockfile、工具自身 MSRV 与对应平台 CI。
+- Rust、Tauri CLI、cargo-ndk 版本及 Rust 安装 action revision 的唯一当前事实来自 `rust-toolchain.toml` 与 `.github/workflows/`；下方旧流水中的 `stable` 或未固定安装命令是历史记录。
+
+## 当前 HTTP deadline policy
+
+- Loopback HTTP 普通路由的 handler budget 为 25 秒；超时返回 v1 `gateway_timeout` / HTTP 504 并关闭 keep-alive。SSE 使用独立的握手、空闲和写入 deadline，不受该路由预算影响。
+- `POST /api/v1/transfers`、`/transfers/multi`、`/transfers/batch` 与 `/transfers/client` 在创建 offer 前可能需要完整读取并计算源文件 SHA-256。它们使用 300 秒服务端 handler budget；浏览器、Tauri 与共享 loopback 客户端使用 360 秒请求预算，保留响应余量。其他 API 仍使用普通 25 秒服务端 / 30 秒客户端预算。`FILE_MAX`（64 GiB）是大小上限，不是完成时间保证；极慢的本地/网络存储可能导致 handler 返回 504。
+- 文件 SHA-256 在最多 4 个并发 `spawn_blocking` job 中运行。并发 permit 由阻塞闭包持有到实际结束；取消等待它的 HTTP future 不会把仍运行的工作错误地计为空闲。
+
+## 当前 TREC 容器边界
+
+- TREC 头固定为 27 字节，单条 record payload 复用 `SCREEN_PAYLOAD_MAX` 上限；顺序读取、summary 扫描和按 PTS/序号提取都必须把超限、短前缀和短 payload 归为 `TruncatedFrame` / `PayloadTooLarge`，不能按空容器继续。
+- `ScreenRecordingReader` 打开后，底层 seekable 文件仍可能被外部截短。`scan_summary` 和 `extract_frame_with_pts` 在读取文件尾长度后先显式拒绝短于 27 字节的容器，再计算剩余长度；这条边界由可控 `Read + Seek` 回归测试覆盖。
+
+## 当前屏幕媒体路径披露边界
+
+- recording/replay/playback 报告和 `ScreenSnapshot.path` 都在 API DTO 映射处按 token tier 处理：Admin 可见非空路径，Read/Write 得到 `[redacted]`；空路径维持空值，快照的 `None` 维持 `None`。
+- 当前屏幕快照与 TREC 帧提取器不设置 `ScreenSnapshot.path`。此字段策略是防止未来导出/提取实现把本机路径带进低权限 JSON 响应；实际文件导出仍是 Admin 路由。
+
 ## 历史接手记录（原始记录保留；非当前状态）
 
 - **历史深度迭代基线：v0.4.8（2026-12-03；已被后续 v0.6.4 发布取代）**：

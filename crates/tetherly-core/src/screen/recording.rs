@@ -5,6 +5,7 @@ use super::*;
 use crate::error::CoreError;
 use serde::Deserialize;
 use serde::Serialize;
+use std::io::Read;
 
 /// Screen session recording container magic & layout (v2.15 / ADR-101).
 pub const SCREEN_RECORDING_MAGIC: [u8; 4] = *b"TREC";
@@ -181,8 +182,15 @@ impl<R: std::io::Read> ScreenRecordingReader<R> {
         let seq = u64::from_be_bytes(prefix[0..8].try_into().unwrap());
         let pts_us = u64::from_be_bytes(prefix[8..16].try_into().unwrap());
         let len = u32::from_be_bytes(prefix[16..20].try_into().unwrap()) as usize;
-        let mut payload = vec![0u8; len];
-        self.inner.read_exact(&mut payload)?;
+        validate_record_payload_len(len)?;
+        let mut payload = Vec::new();
+        self.inner
+            .by_ref()
+            .take(len as u64)
+            .read_to_end(&mut payload)?;
+        if payload.len() != len {
+            return Err(CoreError::TruncatedFrame);
+        }
         self.records_read = self.records_read.saturating_add(1);
         Ok(Some(ScreenRecordingFrameRecord {
             seq,
@@ -212,23 +220,38 @@ impl<R: std::io::Read + std::io::Seek> ScreenRecordingReader<R> {
     /// and elapsed recording duration in microseconds, then rewinds to start.
     pub fn scan_summary(&mut self) -> Result<(u64, u64), CoreError> {
         self.rewind_to_start()?;
+        let file_len = self.inner.seek(std::io::SeekFrom::End(0))?;
+        if file_len < SCREEN_RECORDING_HEADER_LEN as u64 {
+            return Err(CoreError::TruncatedFrame);
+        }
+        self.rewind_to_start()?;
+        let mut remaining = file_len - SCREEN_RECORDING_HEADER_LEN as u64;
         let mut count = 0u64;
         let mut first_pts: Option<u64> = None;
         let mut last_pts: Option<u64> = None;
         let mut prefix = [0u8; SCREEN_RECORDING_RECORD_PREFIX_LEN];
         loop {
-            if self.inner.read(&mut prefix[..1])? == 0 {
+            if remaining == 0 {
                 break;
             }
-            self.inner.read_exact(&mut prefix[1..])?;
+            if remaining < SCREEN_RECORDING_RECORD_PREFIX_LEN as u64 {
+                return Err(CoreError::TruncatedFrame);
+            }
+            self.inner.read_exact(&mut prefix)?;
+            remaining -= SCREEN_RECORDING_RECORD_PREFIX_LEN as u64;
             let pts_us = u64::from_be_bytes(prefix[8..16].try_into().unwrap());
-            let len = u32::from_be_bytes(prefix[16..20].try_into().unwrap()) as i64;
+            let len = u32::from_be_bytes(prefix[16..20].try_into().unwrap()) as usize;
+            validate_record_payload_len(len)?;
+            if len as u64 > remaining {
+                return Err(CoreError::TruncatedFrame);
+            }
             if first_pts.is_none() {
                 first_pts = Some(pts_us);
             }
             last_pts = Some(pts_us);
             count = count.saturating_add(1);
-            self.inner.seek(std::io::SeekFrom::Current(len))?;
+            self.inner.seek(std::io::SeekFrom::Current(len as i64))?;
+            remaining -= len as u64;
         }
         self.rewind_to_start()?;
         let duration = match (first_pts, last_pts) {
@@ -263,15 +286,29 @@ impl<R: std::io::Read + std::io::Seek> ScreenRecordingReader<R> {
         target_pts_us: Option<u64>,
     ) -> Result<Option<(ScreenFrame, u64)>, CoreError> {
         self.rewind_to_start()?;
+        let file_len = self.inner.seek(std::io::SeekFrom::End(0))?;
+        if file_len < SCREEN_RECORDING_HEADER_LEN as u64 {
+            return Err(CoreError::TruncatedFrame);
+        }
+        self.rewind_to_start()?;
+        let mut remaining = file_len - SCREEN_RECORDING_HEADER_LEN as u64;
         let mut prefix = [0u8; SCREEN_RECORDING_RECORD_PREFIX_LEN];
         loop {
-            if self.inner.read(&mut prefix[..1])? == 0 {
+            if remaining == 0 {
                 break;
             }
-            self.inner.read_exact(&mut prefix[1..])?;
+            if remaining < SCREEN_RECORDING_RECORD_PREFIX_LEN as u64 {
+                return Err(CoreError::TruncatedFrame);
+            }
+            self.inner.read_exact(&mut prefix)?;
+            remaining -= SCREEN_RECORDING_RECORD_PREFIX_LEN as u64;
             let seq = u64::from_be_bytes(prefix[0..8].try_into().unwrap());
             let pts_us = u64::from_be_bytes(prefix[8..16].try_into().unwrap());
             let len = u32::from_be_bytes(prefix[16..20].try_into().unwrap()) as usize;
+            validate_record_payload_len(len)?;
+            if len as u64 > remaining {
+                return Err(CoreError::TruncatedFrame);
+            }
 
             let matches = match (target_seq, target_pts_us) {
                 (Some(s), Some(p)) => seq == s && pts_us >= p,
@@ -293,11 +330,19 @@ impl<R: std::io::Read + std::io::Seek> ScreenRecordingReader<R> {
                 return Ok(Some((frame, pts_us)));
             } else {
                 self.inner.seek(std::io::SeekFrom::Current(len as i64))?;
+                remaining -= len as u64;
                 self.records_read = self.records_read.saturating_add(1);
             }
         }
         Ok(None)
     }
+}
+
+fn validate_record_payload_len(len: usize) -> Result<(), CoreError> {
+    if len > SCREEN_PAYLOAD_MAX {
+        return Err(CoreError::PayloadTooLarge);
+    }
+    Ok(())
 }
 
 /// Trait alias for seekable and readable stream over threads (v2.16 / ADR-102).

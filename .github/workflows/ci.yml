@@ -7,6 +7,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_NDK_VERSION: "4.1.2"
 
 jobs:
   frontend:
@@ -39,8 +41,9 @@ jobs:
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       # tetherly-shell (M3, Tauri) needs the WebKit/GTK system libs on Linux;
@@ -69,12 +72,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: |
+          cargo install cargo-ndk --locked --version "=${CARGO_NDK_VERSION}"
+          cargo ndk --version
       - name: build native .so (arm64-v8a)
         run: cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p tetherly-android --release
       - uses: actions/setup-java@v6
@@ -130,7 +136,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       # cargo-deny via taiki-e/install-action: the docker-based
       # EmbarkStudios action builds its container by curl|tar-ing a release
       # tarball inside the build, which has failed repeatedly on runner

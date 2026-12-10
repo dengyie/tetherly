@@ -3,9 +3,12 @@ use super::*;
 
 const MAX_CONCURRENT_SNAPSHOT_JOBS: usize = 2;
 
-fn snapshot_semaphore() -> &'static tokio::sync::Semaphore {
-    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_SNAPSHOT_JOBS))
+fn snapshot_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SNAPSHOT_JOBS))
+    })
 }
 
 async fn run_blocking_snapshot<F, T>(f: F) -> Result<T, UiResponse>
@@ -13,14 +16,28 @@ where
     F: FnOnce() -> Result<T, CoreError> + Send + 'static,
     T: Send + 'static,
 {
-    let _permit = snapshot_semaphore()
-        .acquire()
+    run_blocking_snapshot_with_semaphore(snapshot_semaphore().clone(), f).await
+}
+
+async fn run_blocking_snapshot_with_semaphore<F, T>(
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    f: F,
+) -> Result<T, UiResponse>
+where
+    F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = semaphore
+        .acquire_owned()
         .await
         .map_err(|_| error(ErrorCode::Internal, "snapshot semaphore closed"))?;
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| error(ErrorCode::Internal, format!("snapshot task panicked: {e}")))?
-        .map_err(core_error)
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| error(ErrorCode::Internal, format!("snapshot task panicked: {e}")))?
+    .map_err(core_error)
 }
 
 /// `GET /screen` (§167): full aggregate streaming status.
@@ -155,16 +172,27 @@ pub(super) async fn patch_screen_privacy(node: &Node, body: &[u8]) -> Handled {
 }
 
 /// `POST /screen/recording/start` (§167): body `{path}` optional.
-pub(super) async fn post_screen_recording_start(node: &Node, body: &[u8]) -> Handled {
+pub(super) async fn post_screen_recording_start(
+    node: &Node,
+    body: &[u8],
+    include_path: bool,
+) -> Handled {
     let req = parse_body::<ScreenRecordingStartRequest>(body)?;
     match node.screen_start_recording(req.path).await {
-        Ok(rep) => Ok(json(200, &crate::apiv1::model::screen_recording_of(rep))),
+        Ok(rep) => Ok(json(
+            200,
+            &crate::apiv1::model::screen_recording_of(rep, include_path),
+        )),
         Err(e) => Err(core_error(e)),
     }
 }
 
 /// `GET /screen/recording/replay` (§167): `?path=` required, `limit` default 32.
-pub(super) async fn get_screen_recording_replay(node: &Node, query: Option<&str>) -> Handled {
+pub(super) async fn get_screen_recording_replay(
+    node: &Node,
+    query: Option<&str>,
+    include_path: bool,
+) -> Handled {
     if query.is_some_and(|q| crate::uihttp::query_has_duplicate_key(q, "path")) {
         return Err(error(
             ErrorCode::BadRequest,
@@ -188,7 +216,7 @@ pub(super) async fn get_screen_recording_replay(node: &Node, query: Option<&str>
     let rep = run_blocking_snapshot(move || node_bg.screen_recording_replay(path, limit)).await?;
     Ok(json(
         200,
-        &crate::apiv1::model::screen_recording_replay_of(rep),
+        &crate::apiv1::model::screen_recording_replay_of(rep, include_path),
     ))
 }
 
@@ -199,6 +227,7 @@ pub(super) async fn screen_recording_snapshot(
     query: Option<&str>,
     body: &[u8],
     allow_output: bool,
+    include_path: bool,
 ) -> Handled {
     if query.is_some_and(|q| crate::uihttp::query_has_duplicate_key(q, "path")) {
         return Err(error(
@@ -263,12 +292,19 @@ pub(super) async fn screen_recording_snapshot(
         let rep =
             run_blocking_snapshot(move || node_bg.screen_recording_snapshot(&path_bg, frame, pts))
                 .await?;
-        Ok(json(200, &crate::apiv1::model::screen_snapshot_of(rep)))
+        Ok(json(
+            200,
+            &crate::apiv1::model::screen_snapshot_of(rep, include_path),
+        ))
     }
 }
 
 /// `POST /screen/playback/start` (§167): body `{path, speed, loop}`; path required.
-pub(super) async fn post_screen_playback_start(node: &Node, body: &[u8]) -> Handled {
+pub(super) async fn post_screen_playback_start(
+    node: &Node,
+    body: &[u8],
+    include_path: bool,
+) -> Handled {
     let req = parse_body::<ScreenPlaybackStartRequest>(body)?;
     let Some(path) = req.path.clone().filter(|p| !p.trim().is_empty()) else {
         return Err(error(
@@ -280,7 +316,10 @@ pub(super) async fn post_screen_playback_start(node: &Node, body: &[u8]) -> Hand
         .screen_playback_start(path, req.speed, req.loop_enabled)
         .await
     {
-        Ok(rep) => Ok(json(200, &crate::apiv1::model::screen_playback_of(rep))),
+        Ok(rep) => Ok(json(
+            200,
+            &crate::apiv1::model::screen_playback_of(rep, include_path),
+        )),
         Err(e) => Err(core_error(e)),
     }
 }
@@ -386,7 +425,11 @@ pub(super) fn create_screen_export(
 }
 
 /// `GET /screen/snapshot` (§167): `?format=` only; no frame → 503.
-pub(super) async fn get_screen_snapshot(node: &Node, query: Option<&str>) -> Handled {
+pub(super) async fn get_screen_snapshot(
+    node: &Node,
+    query: Option<&str>,
+    include_path: bool,
+) -> Handled {
     let qmap = query
         .map(crate::uihttp::parse_query_map)
         .unwrap_or_default();
@@ -407,13 +450,16 @@ pub(super) async fn get_screen_snapshot(node: &Node, query: Option<&str>) -> Han
     } else {
         let node_bg = node.clone_handle();
         let rep = run_blocking_snapshot(move || node_bg.screen_snapshot(format)).await?;
-        Ok(json(200, &crate::apiv1::model::screen_snapshot_of(rep)))
+        Ok(json(
+            200,
+            &crate::apiv1::model::screen_snapshot_of(rep, include_path),
+        ))
     }
 }
 
 /// `POST /screen/snapshot`: body `{format, out}`. The output path is passed to
 /// the runtime export guard; GET remains side-effect free.
-pub(super) async fn post_screen_snapshot(node: &Node, body: &[u8]) -> Handled {
+pub(super) async fn post_screen_snapshot(node: &Node, body: &[u8], include_path: bool) -> Handled {
     let req = parse_body::<ScreenSnapshotRequest>(body)?;
     let Some(out) = req.out.filter(|path| !path.trim().is_empty()) else {
         return Err(error(
@@ -436,7 +482,7 @@ pub(super) async fn post_screen_snapshot(node: &Node, body: &[u8]) -> Handled {
     let export_file = create_screen_export(node, Some(&out))?
         .ok_or_else(|| error(ErrorCode::BadRequest, "screen snapshot export requires out"))?;
     export_file.write_and_commit(&bytes, "cannot write screen snapshot export")?;
-    let mut report = crate::apiv1::model::screen_snapshot_of(report);
+    let mut report = crate::apiv1::model::screen_snapshot_of(report, include_path);
     report.path = Some(out);
     report.data_base64 = None;
     Ok(json(200, &report))
@@ -1668,4 +1714,42 @@ pub(super) async fn patch_screen_profile(node: &Node, body: &[u8]) -> Handled {
     }
     let rep = node.screen_profile_report();
     Ok(json(200, &crate::apiv1::model::screen_profile_of(rep)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    #[tokio::test]
+    async fn snapshot_permit_lives_until_blocking_job_finishes_after_cancellation() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_blocking_snapshot_with_semaphore(
+            semaphore.clone(),
+            move || {
+                started_tx.send(()).unwrap();
+                release_rx.blocking_recv().unwrap();
+                Ok::<(), CoreError>(())
+            },
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), started_rx)
+            .await
+            .expect("blocking snapshot should start")
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let available_permits = semaphore.available_permits();
+        release_tx.send(()).unwrap();
+        let permit =
+            tokio::time::timeout(std::time::Duration::from_secs(1), semaphore.acquire_owned())
+                .await
+                .expect("permit should return after the blocking job finishes")
+                .unwrap();
+        drop(permit);
+        assert_eq!(available_permits, 0);
+    }
 }

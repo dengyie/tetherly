@@ -38,6 +38,17 @@ const RESPONSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]
 const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+/// Bound route execution so a stalled handler cannot retain a connection task indefinitely.
+#[cfg(not(test))]
+const HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+#[cfg(test)]
+const HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+/// File-send handlers hash the full source before they can respond. Keep them
+/// bounded while allowing the documented large-file path to complete.
+#[cfg(not(test))]
+const FILE_SEND_HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+#[cfg(test)]
+const FILE_SEND_HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 /// Idle read timeout between reused HTTP/1.1 Keep-Alive requests on loopback.
 #[cfg(not(test))]
 const KEEP_ALIVE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -563,10 +574,15 @@ async fn handle(
         }
         let allow_keep_alive =
             http_version == "HTTP/1.1" && conn_keep_alive && !conn_close && !has_transfer_encoding;
-        let resp = route(&method, &path, &body, &node, hub, granted).await;
+        let resp = route_with_deadline(
+            &method,
+            &path,
+            route(&method, &path, &body, &node, hub, granted),
+        )
+        .await;
         let keep_alive = allow_keep_alive
             && resp.file.is_none()
-            && !matches!(resp.code, 400 | 401 | 403 | 408 | 413);
+            && !matches!(resp.code, 400 | 401 | 403 | 408 | 413 | 504);
         write_http_response_with_connection(&mut stream, &resp, keep_alive).await?;
         if !keep_alive {
             return Ok(());
@@ -865,6 +881,21 @@ async fn route(
     }
 }
 
+async fn route_with_deadline<F>(method: &str, path: &str, handler: F) -> UiResponse
+where
+    F: std::future::Future<Output = UiResponse>,
+{
+    let timeout = if tetherly_loopback::is_file_send_request(method, path) {
+        FILE_SEND_HANDLER_TIMEOUT
+    } else {
+        HANDLER_TIMEOUT
+    };
+    match tokio::time::timeout(timeout, handler).await {
+        Ok(response) => response,
+        Err(_) => v1::error(tetherly_api::ErrorCode::GatewayTimeout, "handler timeout"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,6 +1089,32 @@ mod tests {
             assert_eq!(code, 408, "partial: {partial:?}");
         }
         node.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stalled_ui_handler_is_cancelled_and_answered_504() {
+        let response = route_with_deadline("GET", "/api/v1/status", std::future::pending()).await;
+        assert_eq!(response.code, 504);
+        assert_eq!(response.ctype, "application/json; charset=utf-8");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+            serde_json::json!({
+                "error": {
+                    "code": "gateway_timeout",
+                    "message": "handler timeout"
+                }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn large_file_send_uses_a_longer_route_deadline() {
+        let response = route_with_deadline("POST", "/api/v1/transfers", async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            UiResponse::new(200, "application/json", b"{}".to_vec())
+        })
+        .await;
+        assert_eq!(response.code, 200);
     }
 
     /// A refused request whose body trails the headers must still get a clean
@@ -1364,6 +1421,98 @@ mod tests {
             e.error.message
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v1_screen_media_reports_redact_absolute_paths_for_client_tier() {
+        let (node, dir) = temp_test_node("screen_media_path_redaction");
+        let port = bind_and_spawn(node.clone_handle(), 0).await.unwrap();
+        let admin = crate::apitoken::read(&dir).expect("admin token minted");
+        let admin_auth = format!("Authorization: Bearer {admin}");
+        let client = crate::apitoken::read_client(&dir).expect("client token minted");
+        let client_auth = format!("Authorization: Bearer {client}");
+
+        let recording_path = dir.join("recordings/private-session.trec");
+        std::fs::create_dir_all(recording_path.parent().unwrap()).unwrap();
+        let canonical_recording_path =
+            std::fs::canonicalize(&recording_path).unwrap_or_else(|_| {
+                let parent = std::fs::canonicalize(recording_path.parent().unwrap()).unwrap();
+                parent.join(recording_path.file_name().unwrap())
+            });
+        let frame = tetherly_core::ScreenFrame::raw(
+            1,
+            tetherly_core::ScreenRect::new(0, 0, 1, 1).unwrap(),
+            tetherly_core::PixelFormat::Bgra8,
+            vec![0; 4],
+        )
+        .unwrap();
+        std::fs::write(
+            &recording_path,
+            tetherly_core::ScreenRecordingMeta::from_frame(&frame, 0).encode(),
+        )
+        .unwrap();
+
+        let start_body = serde_json::json!({"path": "recordings/private-session.trec"});
+        let (code, _) = raw_request(
+            port,
+            "POST",
+            "/api/v1/screen/recording/start",
+            Some(&admin_auth),
+            &serde_json::to_vec(&start_body).unwrap(),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let (_, code, client_recording) =
+            raw_with_head(port, "GET", "/api/v1/screen/recording", Some(&client_auth)).await;
+        assert_eq!(code, 200);
+        assert_eq!(client_recording["path"], "[redacted]");
+        let (_, code, admin_recording) =
+            raw_with_head(port, "GET", "/api/v1/screen/recording", Some(&admin_auth)).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            admin_recording["path"],
+            recording_path.to_string_lossy().as_ref()
+        );
+
+        let replay_path = "/api/v1/screen/recording/replay?path=recordings/private-session.trec";
+        let (_, code, client_replay) =
+            raw_with_head(port, "GET", replay_path, Some(&client_auth)).await;
+        assert_eq!(code, 200, "{client_replay}");
+        assert_eq!(client_replay["path"], "[redacted]");
+        let (_, code, admin_replay) =
+            raw_with_head(port, "GET", replay_path, Some(&admin_auth)).await;
+        assert_eq!(code, 200, "{admin_replay}");
+        assert_eq!(
+            admin_replay["path"],
+            canonical_recording_path.to_string_lossy().as_ref()
+        );
+
+        let playback_body =
+            serde_json::json!({"path": "recordings/private-session.trec", "speed": 0.0});
+        let (code, _) = raw_request(
+            port,
+            "POST",
+            "/api/v1/screen/playback/start",
+            Some(&admin_auth),
+            &serde_json::to_vec(&playback_body).unwrap(),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (_, code, client_playback) =
+            raw_with_head(port, "GET", "/api/v1/screen/playback", Some(&client_auth)).await;
+        assert_eq!(code, 200);
+        assert_eq!(client_playback["path"], "[redacted]");
+        let (_, code, admin_playback) =
+            raw_with_head(port, "GET", "/api/v1/screen/playback", Some(&admin_auth)).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            admin_playback["path"],
+            recording_path.to_string_lossy().as_ref()
+        );
+
+        node.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

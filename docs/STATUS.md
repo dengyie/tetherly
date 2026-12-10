@@ -45,35 +45,42 @@ Tetherly 是一个局域网优先的个人多设备互联运行时：以 Rust da
 ## 当前已知限制
 
 - Rust workspace、前端单测和 shell 语法检查可以在本地验证；Windows/macOS/Android 的平台行为仍需对应 CI、真机或现场证据，不能仅由本机测试推断。
-- `client/src/routes/RemoteDesktop.svelte`、`crates/tetherly-node/src/runtime/screen_stream.rs`、`runtime/store.rs` 和 `crates/tetherly-core/src/screen.rs` 仍然较大。拆分应按 ownership boundary 渐进完成，不能为了“变小”进行高风险大重写。
-- 当前 docs 中的历史审计记录十分详尽，但它们不是持续的发布门禁；新的 finding 必须在新的 review 记录和本页队列中登记。
+- 文件发送有 300 秒服务端总预算，浏览器/Tauri/loopback 客户端预算为 360 秒；`FILE_MAX` 的 64 GiB 是输入大小上限，不代表所有存储设备都能在 deadline 内完成哈希。特别慢的本地卷或网络盘可能收到 HTTP 504。
+- `crates/tetherly-node/src/runtime/screen_stream.rs`（7,130 行）、`crates/tetherly-node/src/store.rs`（3,000 行级）和 `client/src/routes/RemoteDesktop.svelte`（2,496 行）仍然较大。前者围绕一个屏幕会话生命周期，后两者分别聚合策略持久化与远程桌面会话 UI；当前没有足够低风险的单一边界支持机械拆分。后续应随具体功能修改提取单一 ownership 域，并沿用 ADR-127/128/130 的路径稳定和等价性验证原则。
+- 当前 ADR 中有大量随版本演进的屏幕能力描述。它们是设计/历史依据，不代表每条能力都在所有平台上等价交付；状态以当前代码、契约、测试及平台 CI 为准。
+- 本轮 review 记录和修复验证见 [`2026-12-10-code-review-iteration.md`](superpowers/plans/2026-12-10-code-review-iteration.md)。历史审计记录不是持续发布门禁；后续 finding 应追加到新的 review 记录和本页队列。
 
-## 当前未完成修复队列
+## 本轮 Review 与迭代结果
 
-以下项目来自对当前 `v0.6.4` 代码的深度 review，按风险和依赖排序。每项完成时都要补 RED → GREEN 证据和对应平台验证。
+针对 `v0.6.4` 基线完成了七项高信号修复，均先建立失败证据，再做最小边界修复：
 
-| 顺序 | finding / 证据 | 最小修复与验收 |
-|---:|---|---|
-| 1 | TREC 录制解析在 `crates/tetherly-core/src/screen/recording.rs:172-185` 读取文件声明的 `u32 len` 后直接分配；`SCREEN_PAYLOAD_MAX` 未约束 record，`extract_frame_with_pts()` 也按文件长度分配 | 增加 record 长度上限、剩余文件长度检查和损坏容器测试；拒绝超限/截断输入且不产生无界分配 |
-| 2 | 浏览器普通 HTTP `fetch` 在 `client/src/lib/transport/http.ts:17-36` 没有总 deadline；二进制帧已有显式 AbortSignal | 为普通 request 增加可取消的默认 deadline，区分调用方 signal 与内部 timer；补挂起请求、取消和错误归一测试 |
-| 3 | `crates/tetherly-node/src/uihttp.rs:566` 调用 `route(...).await` 没有统一 handler 总预算；请求读取有 deadline 但 handler/semaphore 等待可能无界 | 给 handler/资源等待加统一预算，超时返回明确的 408/504 语义并回收任务；补慢 handler 和取消测试 |
-| 4 | `crates/tetherly-node/src/runtime/screen_media.rs:32,186,258` 及对应 DTO 原样返回 canonical absolute path | 对低权限 tier 返回稳定的相对/占位路径，Admin 仅在确有运维需要时保留真实路径；补各 tier 回归断言 |
-| 5 | `.github/workflows/release.yml:133,194,321,324,421,426` 使用 `rust-toolchain@stable`、`tauri-cli ^2` 和未固定版本的 `cargo-ndk` | 固定 Rust、Tauri CLI、cargo-ndk 版本并在 release 中打印/校验工具链；补可复现构建门禁 |
-| 6 | 大模块维护性风险：screen stream、store、core screen、RemoteDesktop 页面仍跨越数千行 | 只在相关功能修改时按 ownership boundary 渐进拆分；每次拆分保持公共路径、行为和测试证据不变 |
+| finding | 修复与证据 |
+|---|---|
+| TREC record 长度不受帧上限约束，seek 扫描也没有核对文件剩余长度 | 复用 `SCREEN_PAYLOAD_MAX`，顺序读取只增长到实际收到的有界字节；summary/extract 使用文件长度快照校验前缀和 payload。新增超限、截断及上限边界测试。 |
+| 已打开的 seekable TREC 在底层文件被截短到容器头以内时，`saturating_sub` 会把损坏容器误判为空容器 | `scan_summary` 与 `extract_frame_with_pts` 在 seek 到文件尾后显式拒绝短于 27 字节的容器，再做普通减法；新增可控 `Read + Seek` reader 回归测试，证明两条路径都返回 `TruncatedFrame`。 |
+| 浏览器普通 HTTP 请求可能无限等待 | 加入 30 秒总 deadline，超时归一为 HTTP 408 `ApiError`，覆盖 fetch 与 JSON body 读取并清理 timer；二进制帧及 SSE 生命周期保持现有策略。 |
+| Loopback HTTP handler 可能无限占用连接任务；旧的 timeout body 不符合 v1 错误 envelope | 普通 route 执行增加 25 秒预算；超时丢弃 handler future、以标准 JSON `gateway_timeout` 返回 504、关闭 keep-alive，让任务结束后释放连接 permit。新增 504 contract 映射与 handler 回归测试。连接饱和原本就是立即 503，无等待队列。 |
+| 文件发送必须先完整哈希，和 25 秒统一 handler deadline / 客户端 30 秒默认值冲突；取消 future 不会停止 `spawn_blocking` 哈希 | 四个文件发送 POST 路由使用 300 秒服务端预算、客户端统一 360 秒；普通 API 预算不变。单发和多发共用最多 4 个哈希 job 的 semaphore，permit 移入阻塞闭包，HTTP 超时不能释放仍在工作的槽位。route budget、并发 permit 生命周期及各 client 预算均有回归测试。 |
+| Screen recording/replay/playback 报告把本机绝对路径暴露给 client token；`ScreenSnapshot.path` 也需要遵循相同字段边界 | 在 API DTO 边界按 token tier 脱敏：Admin 保留路径，低权限 token 对非空值收到 `[redacted]`。HTTP 集成测试覆盖 recording/replay/playback；快照映射单测覆盖 `Some(path)` 的 Read/Admin 结果及 `None` 保持不变。当前快照提取器不设置路径，防护覆盖 DTO 将来出现路径值的情况。 |
+| Rust action 与 release 安装器版本可漂移 | Rust 固定 `1.100.0`，`dtolnay/rust-toolchain` 固定 commit `df2a88e9fe4098bad09cb42c3dec7187f15861fc`，Tauri CLI 固定 `2.13.0`、cargo-ndk 固定 `4.1.2`；Cargo 安装使用精确 `=x.y.z` 约束，release job 输出已安装工具版本。 |
 
-修复顺序保持为：**TREC 解析上界 → browser request timeout → UI handler deadline → path redaction → release toolchain pinning → 渐进拆分大模块**。代码修复开始前，先为每项建立可稳定失败的证据；不要把旧 [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md) 的历史 finding 整批搬回当前队列。
+本轮完整验证通过：`RUSTUP_TOOLCHAIN=stable cargo test --workspace --locked`、`RUSTUP_TOOLCHAIN=stable cargo fmt --all -- --check`、`RUSTUP_TOOLCHAIN=stable cargo clippy --workspace --all-targets --locked -- -D warnings`、`RUSTUP_TOOLCHAIN=stable cargo deny check advisories licenses bans sources`、`pnpm check` 和 `pnpm test`（162 tests）；另有 TREC focused tests（4 项，含打开后容器截短回归）、Tauri shell 92 项、共享 loopback 15 项及文件发送 deadline / hash permit 生命周期回归测试通过。CI/release workflow YAML、shell 脚本语法、工具链固定版本断言和 `git diff --check` 均通过。Clippy 构建时 `ts-rs` 会提示忽略其不支持解析的 serde `deny_unknown_fields` 属性；`cargo deny` 会报告已有的重复依赖版本及未命中的 license allow-list 项。两项工具均以退出码 0 结束，这些提示不构成阻断。Windows、Android 真机、跨平台 release bundle 与现场行为没有在本机验证，仍以相应 CI 和设备证据为准。
+
+## 当前未完成队列
+
+目前没有本轮 review 遗留的 P1/P2 修复项。大模块治理属于维护项而非已确认缺陷：后续在 `screen_stream.rs`、`store.rs` 或 `RemoteDesktop.svelte` 的功能变更中，先抽出可独立测试且 ownership 清楚的一块；保持协议/API/UI 生命周期行为与路径稳定，不为降低行数单独启动大规模重写。
 
 ## 验证入口
 
 仓库级验证命令：
 
 ```bash
-cargo test --workspace --locked
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+RUSTUP_TOOLCHAIN=stable cargo test --workspace --locked
+RUSTUP_TOOLCHAIN=stable cargo fmt --all -- --check
+RUSTUP_TOOLCHAIN=stable cargo clippy --workspace --all-targets --locked -- -D warnings
 cd client && pnpm check && pnpm test
 for f in scripts/*.sh; do bash -n "$f"; done
-cargo deny check advisories licenses bans sources
+RUSTUP_TOOLCHAIN=stable cargo deny check advisories licenses bans sources
 ```
 
 文档治理至少运行：
@@ -83,7 +90,7 @@ git diff --check
 rg -n "v0\\.6\\.4|99713634a60ea78da21e2088f988d7867ef9a044" docs README.md README.zh-CN.md
 ```
 
-完整代码基线在本次文档治理前已验证：workspace Rust 测试、fmt、clippy、client `pnpm check`、client 159 项测试、全部 `scripts/*.sh` 的 `bash -n` 均通过；`cargo deny` 退出码为 0。文档改动后仍需重新运行文档相关检查，不能用旧结果替代当前 diff 检查。
+本页中版本和 commit 指的是 review 的 `v0.6.4` 代码基线，不是当前 feature branch HEAD。完整复核结果及逐 finding RED → GREEN 证据见本轮 review 记录；平台特定行为仍以各平台 CI 和真机验证为准。
 
 ## 相关入口
 

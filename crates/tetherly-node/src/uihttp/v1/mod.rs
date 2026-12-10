@@ -613,6 +613,7 @@ pub(super) async fn route(
     hub: &Arc<EventHub>,
     granted: Option<crate::apitoken::Tier>,
 ) -> UiResponse {
+    let include_screen_paths = granted >= Some(crate::apitoken::Tier::Admin);
     let result = match (method, path) {
         ("GET", "/api/v1/health") => Ok(json(200, &Health::new(env!("CARGO_PKG_VERSION")))),
         ("GET", "/api/v1/system") => Ok(json(200, &system(node))),
@@ -1107,41 +1108,67 @@ pub(super) async fn route(
         ("PATCH", "/api/v1/screen/privacy") => patch_screen_privacy(node, body).await,
         ("GET", "/api/v1/screen/recording") => Ok(json(
             200,
-            &crate::apiv1::model::screen_recording_of(node.screen_recording_report()),
+            &crate::apiv1::model::screen_recording_of(
+                node.screen_recording_report(),
+                include_screen_paths,
+            ),
         )),
-        ("POST", "/api/v1/screen/recording/start") => post_screen_recording_start(node, body).await,
+        ("POST", "/api/v1/screen/recording/start") => {
+            post_screen_recording_start(node, body, include_screen_paths).await
+        }
         ("POST", "/api/v1/screen/recording/stop") => match node.screen_stop_recording().await {
-            Ok(rep) => Ok(json(200, &crate::apiv1::model::screen_recording_of(rep))),
+            Ok(rep) => Ok(json(
+                200,
+                &crate::apiv1::model::screen_recording_of(rep, include_screen_paths),
+            )),
             Err(e) => Err(core_error(e)),
         },
         ("GET", "/api/v1/screen/recording/replay") => {
-            get_screen_recording_replay(node, query).await
+            get_screen_recording_replay(node, query, include_screen_paths).await
         }
         ("GET", "/api/v1/screen/recording/snapshot") => {
-            screen_recording_snapshot(node, query, &[], false).await
+            screen_recording_snapshot(node, query, &[], false, include_screen_paths).await
         }
         ("POST", "/api/v1/screen/recording/snapshot") => {
-            screen_recording_snapshot(node, query, body, true).await
+            screen_recording_snapshot(node, query, body, true, include_screen_paths).await
         }
         ("GET", "/api/v1/screen/playback") => Ok(json(
             200,
-            &crate::apiv1::model::screen_playback_of(node.screen_playback_report()),
+            &crate::apiv1::model::screen_playback_of(
+                node.screen_playback_report(),
+                include_screen_paths,
+            ),
         )),
-        ("POST", "/api/v1/screen/playback/start") => post_screen_playback_start(node, body).await,
+        ("POST", "/api/v1/screen/playback/start") => {
+            post_screen_playback_start(node, body, include_screen_paths).await
+        }
         ("POST", "/api/v1/screen/playback/pause") => match node.screen_playback_pause() {
-            Ok(rep) => Ok(json(200, &crate::apiv1::model::screen_playback_of(rep))),
+            Ok(rep) => Ok(json(
+                200,
+                &crate::apiv1::model::screen_playback_of(rep, include_screen_paths),
+            )),
             Err(e) => Err(core_error(e)),
         },
         ("POST", "/api/v1/screen/playback/resume") => match node.screen_playback_resume() {
-            Ok(rep) => Ok(json(200, &crate::apiv1::model::screen_playback_of(rep))),
+            Ok(rep) => Ok(json(
+                200,
+                &crate::apiv1::model::screen_playback_of(rep, include_screen_paths),
+            )),
             Err(e) => Err(core_error(e)),
         },
         ("POST", "/api/v1/screen/playback/stop") => match node.screen_playback_stop() {
-            Ok(rep) => Ok(json(200, &crate::apiv1::model::screen_playback_of(rep))),
+            Ok(rep) => Ok(json(
+                200,
+                &crate::apiv1::model::screen_playback_of(rep, include_screen_paths),
+            )),
             Err(e) => Err(core_error(e)),
         },
-        ("GET", "/api/v1/screen/snapshot") => get_screen_snapshot(node, query).await,
-        ("POST", "/api/v1/screen/snapshot") => post_screen_snapshot(node, body).await,
+        ("GET", "/api/v1/screen/snapshot") => {
+            get_screen_snapshot(node, query, include_screen_paths).await
+        }
+        ("POST", "/api/v1/screen/snapshot") => {
+            post_screen_snapshot(node, body, include_screen_paths).await
+        }
         ("GET", "/api/v1/screen/laser") => Ok(json(200, &screen_laser_report_of(node))),
         ("POST", "/api/v1/screen/laser") => post_screen_laser(node, body).await,
         ("GET", "/api/v1/screen/annotation") => Ok(json(

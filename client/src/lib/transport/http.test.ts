@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HttpTransport,
+  FILE_SEND_REQUEST_TIMEOUT_MS,
   parseFrame,
   setApiToken,
   SSE_IDLE_TIMEOUT_MS,
@@ -112,7 +113,10 @@ describe("parseFrame", () => {
 });
 
 describe("HttpTransport request", () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
   it("fetches the given /api/v1 path verbatim (no doubled prefix)", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }),
@@ -121,6 +125,68 @@ describe("HttpTransport request", () => {
     await t.request("GET", "/api/v1/diagnostics/logs?tail=200");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe("/api/v1/diagnostics/logs?tail=200");
+  });
+
+  it("aborts a request that exceeds the ordinary HTTP deadline", async () => {
+    vi.useFakeTimers();
+    let requestSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      requestSignal = init?.signal as AbortSignal | undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        requestSignal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("The operation was aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+
+    const pending = new HttpTransport().request("GET", "/api/v1/health").then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    const outcome = await Promise.race([pending, Promise.resolve(null)]);
+
+    expect(requestSignal?.aborted).toBe(true);
+    expect(outcome).toMatchObject({ status: 408, code: "timeout", message: "request timed out" });
+  });
+
+  it("keeps large file-send requests alive beyond the ordinary deadline", async () => {
+    vi.useFakeTimers();
+    let requestSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+      requestSignal = init?.signal as AbortSignal | undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        requestSignal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("The operation was aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+
+    const pending = new HttpTransport()
+      .request("POST", "/api/v1/transfers/client", { staged_rel: "large.iso" })
+      .then(
+        () => null,
+        (error: unknown) => error,
+      );
+    await vi.advanceTimersByTimeAsync(FILE_SEND_REQUEST_TIMEOUT_MS - 1);
+    expect(requestSignal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const outcome = await Promise.race([pending, Promise.resolve(null)]);
+
+    expect(requestSignal?.aborted).toBe(true);
+    expect(outcome).toMatchObject({ status: 408, code: "timeout", message: "request timed out" });
+  });
+
+  it("clears the deadline after a no-content response", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
+
+    await expect(new HttpTransport().request("POST", "/api/v1/system/shutdown")).resolves.toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

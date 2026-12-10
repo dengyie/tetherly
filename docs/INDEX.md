@@ -11,6 +11,7 @@
 | [`CONTROL_CLIENT_DEVELOPMENT.md`](CONTROL_CLIENT_DEVELOPMENT.md) | ADR-139 控制客户端的设计与 M0–M5 交付记录 | 历史设计/实现记录；当前行为以代码和 `STATUS.md` 为准 |
 | [`LEGACY_API_MAP.md`](LEGACY_API_MAP.md) | 旧 `/api/*` 到 v1 的迁移对照 | 历史迁移档案；不能用于设计新 API |
 | [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md) | 旧审计轮次的 finding、修复批次和证据 | **已归档**；当前 finding 只登记在 `STATUS.md` 和新的 review 记录 |
+| [`superpowers/plans/2026-12-10-code-review-iteration.md`](superpowers/plans/2026-12-10-code-review-iteration.md) | v0.6.4 基线的本轮 review finding、最小修复和验证证据 | 当前迭代记录；项目状态摘要以 `STATUS.md` 为准 |
 | [`HANDOFF_NATIVE_DRAG_v0.3.md`](HANDOFF_NATIVE_DRAG_v0.3.md) | v0.3–v0.4 原生拖拽阶段交接 | 历史交接记录 |
 | [`MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md`](MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md) | 文件传输/拖拽的早期模块设计 | 历史设计；实现以当前代码和 ADR 为准 |
 
