@@ -68,7 +68,7 @@ Tetherly 是一个局域网优先的个人多设备互联运行时：以 Rust da
 
 文档审计发现 `docs/releases/` 原先停在 `v0.6.4`，而 `v0.6.5` / `v0.6.6` tag 已存在；现已按 tag 对应 ADR、实现、workflow 和提交记录补齐两份说明，并明确平台验收仍需对应构建/设备证据。
 
-rebase 到 `27bd59d` 后完整验证通过：`cargo test --workspace --locked`（1364 项）、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo deny check advisories licenses bans sources`、`pnpm check` 和 `pnpm test`（18 个文件、183 项）。新增 iOS CI job 后，workflow YAML 解析和全 workflow Rust action 固定版本断言也通过；shell 脚本语法及 `git diff --check` 通过。Clippy 仍输出现有 `ts-rs` serde 属性提示，命令退出码为 0；cargo-deny 四类检查均通过。Windows、Android/iOS 真机、跨平台 release bundle 与现场行为没有在本机验证，仍以对应 CI 和设备证据为准。
+rebase 到 `27bd59d` 后完整验证通过：`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo deny check advisories licenses bans sources`、`pnpm check` 和 `pnpm test`（18 个文件、183 项）。新增 iOS CI job 后，workflow YAML 解析和全 workflow Rust action 固定版本断言也通过；shell 脚本语法及 `git diff --check` 通过。Clippy 仍输出现有 `ts-rs` serde 属性提示，命令退出码为 0；cargo-deny 四类检查均通过。Windows、Android/iOS 真机、跨平台 release bundle 与现场行为没有在本机验证，仍以对应 CI 和设备证据为准。
 
 ## 当前未完成队列
 
