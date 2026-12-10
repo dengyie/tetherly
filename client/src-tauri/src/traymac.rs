@@ -12,12 +12,14 @@ use std::time::Duration;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{msg_send, ClassType, MainThreadMarker};
+use objc2::{define_class, msg_send, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDidChangeScreenParametersNotification,
-    NSApplicationDidResignActiveNotification, NSColor, NSEvent, NSEventMask, NSRunningApplication,
-    NSScreen, NSStatusItem, NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWorkspace,
-    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
+    NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDidChangeScreenParametersNotification, NSApplicationDidResignActiveNotification,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSPanel,
+    NSPopUpMenuWindowLevel, NSResponder, NSRunningApplication, NSScreen, NSStatusItem, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowDidResignKeyNotification, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSOperationQueue, NSPoint, NSRect, NSSize,
@@ -25,8 +27,9 @@ use objc2_foundation::{
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::traystate::{
-    appkit_panel_frame, appkit_panel_refit_in_place, appkit_screen_for_point, AppKitRect,
-    AppKitScreen, PANEL_GAP, PANEL_W,
+    appkit_effective_visible_frame, appkit_panel_frame, appkit_panel_refit_in_place,
+    appkit_screen_for_point, sanitize_macos_anchor_rect, AppKitRect, AppKitScreen, PANEL_GAP,
+    PANEL_H, PANEL_MIN_H, PANEL_W,
 };
 
 const POLICY_UNSET: u8 = 0;
@@ -35,9 +38,38 @@ const POLICY_REGULAR: u8 = 2;
 
 static ACTIVATION_POLICY: AtomicU8 = AtomicU8::new(POLICY_UNSET);
 
+define_class!(
+    #[unsafe(super(NSPanel))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TetherlyShellTrayPanel"]
+    struct TetherlyShellTrayPanel;
+
+    impl TetherlyShellTrayPanel {
+        /// Borderless panels refuse key status by default; the hosted
+        /// WKWebView needs key focus for interaction and resign-key dismissal.
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        /// Non-activating tray panel must never become the app's main window,
+        /// avoiding Space switches back to Desktop when invoked over Fullscreen.
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+    }
+);
+
+struct MacPanelHost {
+    panel: Retained<TetherlyShellTrayPanel>,
+    webview: Retained<NSView>,
+}
+
 struct DismissWatchers {
     mouse_monitor: Option<Retained<AnyObject>>,
     resign_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    resign_key_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     workspace_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     screen_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
@@ -55,6 +87,7 @@ impl Drop for DismissWatchers {
         unsafe {
             let center = NSNotificationCenter::defaultCenter();
             center.removeObserver(self.resign_observer.as_ref());
+            center.removeObserver(self.resign_key_observer.as_ref());
             center.removeObserver(self.screen_observer.as_ref());
             NSWorkspace::sharedWorkspace()
                 .notificationCenter()
@@ -66,6 +99,7 @@ impl Drop for DismissWatchers {
 thread_local! {
     static STATUS_ITEM: RefCell<Option<Retained<NSStatusItem>>> = const { RefCell::new(None) };
     static OPEN_ANCHOR: RefCell<Option<NSRect>> = const { RefCell::new(None) };
+    static TRAY_PANEL: RefCell<Option<MacPanelHost>> = const { RefCell::new(None) };
     static WATCHERS: RefCell<Option<DismissWatchers>> = const { RefCell::new(None) };
 }
 
@@ -148,23 +182,23 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let Some(panel) = app_mouse.get_webview_window(crate::trayui::TRAY_PANEL_LABEL) else {
+        let panel_frame = TRAY_PANEL.with(|slot| {
+            let borrow = slot.borrow();
+            let host = borrow.as_ref()?;
+            if !host.panel.isVisible() || host.panel.isMiniaturized() {
+                return None;
+            }
+            Some(host.panel.frame())
+        });
+        let Some(panel_frame) = panel_frame else {
             return;
         };
-        let Ok(raw) = panel.ns_window() else {
-            return;
-        };
-        let Some(ns_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
-            return;
-        };
-        if !ns_win.isVisible() || ns_win.isMiniaturized() {
-            return;
-        }
         let loc = NSEvent::mouseLocation();
+        let on_panel = point_in_rect(loc, panel_frame);
         let on_status = status_item_screen_rect(mtm).is_some_and(|r| point_in_rect(loc, r));
         let on_open_anchor =
             OPEN_ANCHOR.with(|a| a.borrow().is_some_and(|r| point_in_rect(loc, r)));
-        if on_status || on_open_anchor {
+        if on_panel || on_status || on_open_anchor {
             return;
         }
         crate::trayui::hide_tray_panel_from_blur(&app_mouse);
@@ -185,6 +219,33 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
             None,
             Some(&main_queue),
             &resign_block,
+        )
+    };
+
+    let app_resign_key = app.clone();
+    let resign_key_block = RcBlock::new(move |notif: NonNull<NSNotification>| {
+        let notif_ref = unsafe { notif.as_ref() };
+        let Some(obj) = notif_ref.object() else {
+            return;
+        };
+        let is_tray_panel = TRAY_PANEL.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|host| {
+                std::ptr::eq(
+                    Retained::as_ptr(&obj).cast::<()>(),
+                    Retained::as_ptr(&host.panel).cast::<()>(),
+                )
+            })
+        });
+        if is_tray_panel {
+            crate::trayui::handle_panel_focus_loss(&app_resign_key);
+        }
+    });
+    let resign_key_observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSWindowDidResignKeyNotification),
+            None,
+            Some(&main_queue),
+            &resign_key_block,
         )
     };
 
@@ -233,22 +294,26 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
         *w.borrow_mut() = Some(DismissWatchers {
             mouse_monitor,
             resign_observer,
+            resign_key_observer,
             workspace_observer,
             screen_observer,
         });
     });
 }
 
-/// Record the startup activation policy once in `setup`.
-pub fn record_initial_policy(is_accessory: bool) {
-    ACTIVATION_POLICY.store(
-        if is_accessory {
+/// Sync the cached activation policy from the live `NSApplication` state once
+/// during `setup` so `LSUIElement = true` in `Info.plist` is respected from
+/// frame 0 without drift.
+pub fn sync_initial_policy() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        let policy = NSApplication::sharedApplication(mtm).activationPolicy();
+        let val = if policy == NSApplicationActivationPolicy::Accessory {
             POLICY_ACCESSORY
         } else {
             POLICY_REGULAR
-        },
-        Ordering::SeqCst,
-    );
+        };
+        ACTIVATION_POLICY.store(val, Ordering::SeqCst);
+    }
 }
 
 /// Only invoke `set_activation_policy` on genuine Accessory <-> Regular
@@ -261,6 +326,19 @@ pub fn set_policy_if_needed<R: Runtime>(app: &AppHandle<R>, target_accessory: bo
     } else {
         POLICY_REGULAR
     };
+    if let Some(mtm) = MainThreadMarker::new() {
+        let current = NSApplication::sharedApplication(mtm).activationPolicy();
+        let current_val = if current == NSApplicationActivationPolicy::Accessory {
+            POLICY_ACCESSORY
+        } else if current == NSApplicationActivationPolicy::Regular {
+            POLICY_REGULAR
+        } else {
+            POLICY_UNSET
+        };
+        if current_val != POLICY_UNSET {
+            ACTIVATION_POLICY.store(current_val, Ordering::SeqCst);
+        }
+    }
     if ACTIVATION_POLICY.swap(want, Ordering::SeqCst) == want {
         return;
     }
@@ -272,38 +350,111 @@ pub fn set_policy_if_needed<R: Runtime>(app: &AppHandle<R>, target_accessory: bo
     let _ = app.set_activation_policy(policy);
 }
 
-/// Configure panel NSWindow once (on the main thread).
-pub fn configure_macos_tray_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>) {
-    let Ok(raw) = panel.ns_window() else {
-        return;
-    };
-    let Some(ns_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
-        return;
-    };
-    // Magpie `setPanelLevel`: NSStatusWindowLevel (25) keeps the panel over
-    // normal/fullscreen Spaces without fighting native menus/screenshot UI.
-    ns_win.setLevel(NSStatusWindowLevel);
-    ns_win.setCollectionBehavior(
+fn apply_tray_panel_attributes(ns_panel: &TetherlyShellTrayPanel) {
+    // NSPanel::setFloatingPanel(true) resets window level back to
+    // NSFloatingWindowLevel (3), so always apply it BEFORE NSPopUpMenuWindowLevel (101).
+    ns_panel.setFloatingPanel(true);
+    ns_panel.setBecomesKeyOnlyIfNeeded(false);
+    ns_panel.setLevel(NSPopUpMenuWindowLevel);
+    ns_panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::Transient
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
-    ns_win.setMovable(false);
-    ns_win.setHidesOnDeactivate(false);
-    ns_win.setOpaque(false);
-    ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
-    ns_win.setHasShadow(true);
-    if let Some(content) = ns_win.contentView() {
-        content.setWantsLayer(true);
-        unsafe {
-            let layer: Option<Retained<objc2::runtime::AnyObject>> = msg_send![&*content, layer];
-            if let Some(layer) = layer {
-                let _: () = msg_send![&*layer, setCornerRadius: 12.0f64];
-                let _: () = msg_send![&*layer, setMasksToBounds: true];
-            }
+}
+
+fn ensure_macos_panel_host<R: Runtime>(
+    webview_win: &tauri::WebviewWindow<R>,
+    mtm: MainThreadMarker,
+) -> Option<(Retained<TetherlyShellTrayPanel>, Retained<NSView>)> {
+    if let Some(existing) = TRAY_PANEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|host| (host.panel.clone(), host.webview.clone()))
+    }) {
+        return Some(existing);
+    }
+
+    let raw = webview_win.ns_window().ok()?;
+    let tao_win = unsafe { Retained::retain(raw as *mut NSWindow) }?;
+    let tao_content = tao_win.contentView()?;
+    let subviews = tao_content.subviews();
+    if subviews.count() == 0 {
+        return None;
+    }
+    let webview = subviews.objectAtIndex(0);
+
+    let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_W, PANEL_H));
+    let mask = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+    let panel: Retained<TetherlyShellTrayPanel> = unsafe {
+        msg_send![
+            TetherlyShellTrayPanel::alloc(mtm),
+            initWithContentRect: rect,
+            styleMask: mask,
+            backing: NSBackingStoreType::Buffered,
+            defer: false,
+        ]
+    };
+    unsafe {
+        panel.setReleasedWhenClosed(false);
+    }
+    apply_tray_panel_attributes(&panel);
+    panel.setMovable(false);
+    panel.setHidesOnDeactivate(false);
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(true);
+
+    let content = NSView::initWithFrame(NSView::alloc(mtm), rect);
+    content.setWantsLayer(true);
+    unsafe {
+        let layer: Option<Retained<AnyObject>> = msg_send![&*content, layer];
+        if let Some(layer) = layer {
+            let _: () = msg_send![&*layer, setCornerRadius: 12.0f64];
+            let _: () = msg_send![&*layer, setMasksToBounds: true];
         }
     }
+    panel.setContentView(Some(&content));
+
+    webview.removeFromSuperview();
+    webview.setFrame(content.bounds());
+    webview.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    content.addSubview(&webview);
+
+    // Keep Tauri's carrier TaoWindow untouched and permanently ordered out.
+    tao_win.orderOut(None);
+
+    TRAY_PANEL.with(|slot| {
+        *slot.borrow_mut() = Some(MacPanelHost {
+            panel: panel.clone(),
+            webview: webview.clone(),
+        });
+    });
+    Some((panel, webview))
+}
+
+/// Configure the genuine macOS non-activating `NSPanel` host once (on the main thread).
+pub fn configure_macos_tray_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let _ = ensure_macos_panel_host(panel, mtm);
+}
+
+/// Current logical height of the macOS `NSPanel` host, if already created.
+pub fn current_macos_panel_height() -> Option<f64> {
+    if MainThreadMarker::new().is_none() {
+        return None;
+    }
+    TRAY_PANEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|host| host.panel.frame().size.height)
+            .filter(|h| *h >= PANEL_MIN_H)
+    })
 }
 
 /// Refit the macOS tray panel in place directly in AppKit's unified logical
@@ -312,20 +463,23 @@ pub fn resize_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let Ok(raw) = panel.ns_window() else {
+    let Some((ns_panel, _)) = ensure_macos_panel_host(panel, mtm) else {
         return;
     };
-    let Some(ns_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
-        return;
-    };
-    let current = ns_rect_to_appkit(ns_win.frame());
-    let visible_frame = ns_win
-        .screen()
-        .map(|s| ns_rect_to_appkit(s.visibleFrame()))
-        .or_else(|| {
-            let screens = all_appkit_screens(mtm);
-            let center = (current.x + current.w / 2.0, current.y + current.h / 2.0);
-            appkit_screen_for_point(&screens, center).map(|s| s.visible_frame)
+    let screens = all_appkit_screens(mtm);
+    let current = ns_rect_to_appkit(ns_panel.frame());
+    let center = (current.x + current.w / 2.0, current.y + current.h / 2.0);
+    let screen_opt = appkit_screen_for_point(&screens, center).or_else(|| {
+        ns_panel.screen().map(|s| AppKitScreen {
+            frame: ns_rect_to_appkit(s.frame()),
+            visible_frame: ns_rect_to_appkit(s.visibleFrame()),
+        })
+    });
+    let visible_frame = screen_opt
+        .map(|s| {
+            let anchor = OPEN_ANCHOR
+                .with(|slot| sanitize_macos_anchor_rect(s, slot.borrow().map(ns_rect_to_appkit)));
+            appkit_effective_visible_frame(s, anchor)
         })
         .unwrap_or(AppKitRect {
             x: 0.0,
@@ -334,101 +488,77 @@ pub fn resize_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h
             h: 950.0,
         });
     let next = appkit_panel_refit_in_place(current, visible_frame, (PANEL_W, logical_h), PANEL_GAP);
-    ns_win.setFrame_display(appkit_to_ns_rect(next), true);
+    ns_panel.setFrame_display(appkit_to_ns_rect(next), true);
 }
 
-/// Magpie `windowOpen`: true iff window is visible and not miniaturized
+/// Magpie `windowOpen`: true iff panel is visible and not miniaturized
 /// (ignores ScreenCaptureKit/WindowServer occlusion so covered panels reopen).
-pub fn is_macos_window_open<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> bool {
+pub fn is_macos_window_open<R: Runtime>(_panel: &tauri::WebviewWindow<R>) -> bool {
     if MainThreadMarker::new().is_none() {
         return false;
     }
-    let Ok(raw) = panel.ns_window() else {
-        return false;
-    };
-    let Some(ns_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
-        return false;
-    };
-    ns_win.isVisible() && !ns_win.isMiniaturized()
+    TRAY_PANEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|host| host.panel.isVisible() && !host.panel.isMiniaturized())
+    })
 }
 
 /// True iff the panel is visible and key (checking `isVisible && isKeyWindow`
 /// safely even under macOS 15/26 cooperative activation rules).
-pub fn is_macos_panel_key_or_front<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> bool {
+pub fn is_macos_panel_key_or_front<R: Runtime>(_panel: &tauri::WebviewWindow<R>) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
-    let Ok(raw) = panel.ns_window() else {
-        return false;
-    };
-    let Some(ns_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
-        return false;
-    };
-    if !ns_win.isVisible() || ns_win.isMiniaturized() {
-        return false;
-    }
-    if ns_win.isKeyWindow() {
-        return true;
-    }
-    let ns_app = NSApplication::sharedApplication(mtm);
-    ns_app.isActive()
-        && ns_app
-            .keyWindow()
-            .is_some_and(|kw| std::ptr::eq(&*kw, &*ns_win))
+    TRAY_PANEL.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return false;
+        };
+        if !host.panel.isVisible() || host.panel.isMiniaturized() {
+            return false;
+        }
+        if host.panel.isKeyWindow() {
+            return true;
+        }
+        let ns_app = NSApplication::sharedApplication(mtm);
+        ns_app.isActive()
+            && ns_app.keyWindow().is_some_and(|kw| {
+                std::ptr::eq(
+                    Retained::as_ptr(&kw).cast::<()>(),
+                    Retained::as_ptr(&host.panel).cast::<()>(),
+                )
+            })
+    })
 }
 
-/// Hide the macOS tray panel synchronously via `orderOut:` on the main thread,
-/// yielding focus back to the prior application when the main window is hidden.
-pub fn hide_macos_panel<R: Runtime>(app: &AppHandle<R>, panel: &tauri::WebviewWindow<R>) {
-    if let Some(mtm) = MainThreadMarker::new() {
-        if let Ok(raw) = panel.ns_window() {
-            if let Some(ns_win) = unsafe { Retained::retain(raw as *mut NSWindow) } {
-                ns_win.orderOut(None);
-                if !crate::trayui::is_main_window_visible() {
-                    NSApplication::sharedApplication(mtm).hide(None);
-                }
-                return;
+/// Hide the macOS tray panel synchronously via `orderOut:` on the main thread
+/// without hiding the entire `NSApplication`.
+pub fn hide_macos_panel<R: Runtime>(app: &AppHandle<R>, _panel: &tauri::WebviewWindow<R>) {
+    if MainThreadMarker::new().is_some() {
+        TRAY_PANEL.with(|slot| {
+            if let Some(host) = slot.borrow().as_ref() {
+                host.panel.orderOut(None);
             }
-        }
-        let _ = panel.hide();
-        if !crate::trayui::is_main_window_visible() {
-            NSApplication::sharedApplication(mtm).hide(None);
-        }
+        });
     } else {
-        let panel_c = panel.clone();
         let _ = app.run_on_main_thread(move || {
-            let mtm = MainThreadMarker::new();
-            if let Ok(raw) = panel_c.ns_window() {
-                if let Some(ns_win) = unsafe { Retained::retain(raw as *mut NSWindow) } {
-                    ns_win.orderOut(None);
-                    if let Some(mtm) = mtm {
-                        if !crate::trayui::is_main_window_visible() {
-                            NSApplication::sharedApplication(mtm).hide(None);
-                        }
-                    }
-                    return;
+            TRAY_PANEL.with(|slot| {
+                if let Some(host) = slot.borrow().as_ref() {
+                    host.panel.orderOut(None);
                 }
-            }
-            let _ = panel_c.hide();
-            if let Some(mtm) = mtm {
-                if !crate::trayui::is_main_window_visible() {
-                    NSApplication::sharedApplication(mtm).hide(None);
-                }
-            }
+            });
         });
     }
 }
 
-/// Synchronously position in AppKit logical point space, activate, and bring
-/// the tray panel to front on the main thread.
+/// Synchronously position in AppKit logical point space and bring the
+/// non-activating `NSPanel` tray host to front over normal or Fullscreen Spaces.
 pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: f64) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let Ok(raw) = panel.ns_window() else {
-        return;
-    };
-    let Some(ns_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
+    let Some((ns_panel, webview)) = ensure_macos_panel_host(panel, mtm) else {
         return;
     };
     let screens = all_appkit_screens(mtm);
@@ -446,7 +576,18 @@ pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: 
         })
         .unwrap_or((mouse.x, mouse.y));
     let screen = appkit_screen_for_point(&screens, anchor_pt).unwrap_or_else(|| {
-        let vf = NSScreen::mainScreen(mtm)
+        let main_s = NSScreen::mainScreen(mtm);
+        let f = main_s
+            .as_ref()
+            .map(|s| ns_rect_to_appkit(s.frame()))
+            .unwrap_or(AppKitRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1512.0,
+                h: 982.0,
+            });
+        let vf = main_s
+            .as_ref()
             .map(|s| ns_rect_to_appkit(s.visibleFrame()))
             .unwrap_or(AppKitRect {
                 x: 0.0,
@@ -455,25 +596,48 @@ pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: 
                 h: 950.0,
             });
         AppKitScreen {
-            frame: vf,
+            frame: f,
             visible_frame: vf,
         }
     });
+    let anchor = sanitize_macos_anchor_rect(screen, status_rect.map(ns_rect_to_appkit));
+    let effective_vf = appkit_effective_visible_frame(screen, anchor);
     let frame = appkit_panel_frame(
-        screen.visible_frame,
-        status_rect.map(ns_rect_to_appkit),
+        effective_vf,
+        anchor,
         (mouse.x, mouse.y),
         (PANEL_W, logical_h),
         6.0,
         PANEL_GAP,
     );
-    ns_win.setFrame_display(appkit_to_ns_rect(frame), true);
+    apply_tray_panel_attributes(&ns_panel);
+    ns_panel.setFrame_display(appkit_to_ns_rect(frame), true);
     let ns_app = NSApplication::sharedApplication(mtm);
-    ns_app.unhide(None);
-    #[allow(deprecated)]
-    ns_app.activateIgnoringOtherApps(true);
-    ns_win.orderFrontRegardless();
-    ns_win.makeKeyAndOrderFront(None);
+    if ns_app.isHidden() {
+        ns_app.unhideWithoutActivation();
+    }
+    ns_panel.orderFrontRegardless();
+    ns_panel.makeKeyAndOrderFront(None);
+    let needs_wv_focus = ns_panel.firstResponder().is_none_or(|fr| {
+        std::ptr::eq(
+            Retained::as_ptr(&fr).cast::<()>(),
+            Retained::as_ptr(&ns_panel).cast::<()>(),
+        )
+    });
+    if needs_wv_focus {
+        let wv_resp: &NSResponder = &webview;
+        let _ = ns_panel.makeFirstResponder(Some(wv_resp));
+    }
+    tracing::debug!(
+        x = frame.x,
+        y = frame.y,
+        w = frame.w,
+        h = frame.h,
+        level = ns_panel.level(),
+        is_key = ns_panel.isKeyWindow(),
+        is_visible = ns_panel.isVisible(),
+        "macos tray panel shown"
+    );
 }
 
 /// Show and focus the main window strictly on the main thread, restoring Dock

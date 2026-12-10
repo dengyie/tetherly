@@ -1040,6 +1040,10 @@ fn current_panel_height<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> f64 {
     if pending_bits != 0 {
         return f64::from_bits(pending_bits).clamp(PANEL_MIN_H, PANEL_MAX_H);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(h) = crate::traymac::current_macos_panel_height() {
+        return h;
+    }
     panel
         .inner_size()
         .ok()
