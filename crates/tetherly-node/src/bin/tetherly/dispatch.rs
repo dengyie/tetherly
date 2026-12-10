@@ -28,6 +28,8 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
             port,
             overlay_cidr,
             no_overlay,
+            relay_addr,
+            relay_token,
             screen_adb,
             screen_codec,
             screen_bitrate,
@@ -59,6 +61,8 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
                 port,
                 overlay_cidr,
                 no_overlay,
+                relay_addr,
+                relay_token,
                 screen_adb,
                 screen_codec,
                 screen_bitrate,
@@ -286,6 +290,34 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
         Cmd::Service { action, json } => {
             cmd_service::service(action, json).await?;
         }
+        Cmd::Update { action } => match action {
+            UpdateCmd::Status { json, ui_port } => {
+                cmd_core::update_status(json, ui_port).await?;
+            }
+            UpdateCmd::Check { tag, json, ui_port } => {
+                cmd_core::update_check(tag, json, ui_port).await?;
+            }
+            UpdateCmd::Apply {
+                tag,
+                no_shell,
+                force,
+                wait,
+                json,
+                ui_port,
+            } => {
+                cmd_core::update_apply(tag, no_shell, force, wait, json, ui_port).await?;
+            }
+            UpdateCmd::Config {
+                auto_check,
+                auto_install,
+                interval_secs,
+                json,
+                ui_port,
+            } => {
+                cmd_core::update_config(auto_check, auto_install, interval_secs, json, ui_port)
+                    .await?;
+            }
+        },
         Cmd::Bench { action } => {
             cmd_bench::bench(action).await?;
         }

@@ -79,7 +79,7 @@ fn file_meta() -> impl Strategy<Value = FileMeta> {
 fn input_event() -> impl Strategy<Value = InputEvent> {
     (
         any::<u64>(),
-        0u8..7,
+        0u8..9,
         (0..=1000i32, 0..=1000i32, any::<u8>(), any::<bool>()),
         (any::<i16>(), any::<i16>(), any::<u16>(), any::<u8>()),
     )
@@ -91,6 +91,8 @@ fn input_event() -> impl Strategy<Value = InputEvent> {
                 3 => InputEvent::button(seq, mask, down),
                 4 => InputEvent::wheel(seq, dx, dy),
                 5 => InputEvent::key(seq, code, down, mods),
+                6 => InputEvent::touch(seq, mask, mask % 4, x, y, code),
+                7 => InputEvent::device_action(seq, (mask % 11) + 1),
                 _ => InputEvent::clip_hint(seq),
             },
         )
@@ -263,8 +265,16 @@ proptest! {
     }
 
     #[test]
-    fn file_decision_roundtrips(transfer_id in text(24), resume in prop::option::of(any::<u64>())) {
-        let a = FileDecision { transfer_id, resume_from: resume };
+    fn file_decision_roundtrips(
+        transfer_id in text(24),
+        resume in prop::option::of(any::<u64>()),
+        reverse_pull in any::<bool>(),
+    ) {
+        let a = FileDecision {
+            transfer_id,
+            resume_from: resume,
+            reverse_pull,
+        };
         let payload = a.accept_frame().unwrap().payload;
         prop_assert_eq!(FileDecision::from_payload(&payload).unwrap(), a);
     }

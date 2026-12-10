@@ -153,3 +153,128 @@ export function listenLinkDetail(cb: (detail: LinkDetail) => void): () => void {
     }
   };
 }
+
+export type PhoneMirrorOpenOptions = {
+  peerId: string;
+  peerName?: string;
+  width?: number;
+  height?: number;
+  autoAttach?: boolean;
+};
+
+export type MirrorPeerEvent = {
+  peer_id: string;
+  peer_name?: string | null;
+  auto_attach: boolean;
+};
+
+function buildPhoneMirrorHash(opts: PhoneMirrorOpenOptions): string {
+  return (
+    `#phone-mirror&peer=${encodeURIComponent(opts.peerId)}` +
+    `&name=${encodeURIComponent(opts.peerName ?? "")}` +
+    `&attach=${opts.autoAttach ? "1" : "0"}`
+  );
+}
+
+export async function openPhoneMirrorWindow(opts: PhoneMirrorOpenOptions): Promise<boolean> {
+  if (!opts.peerId) return false;
+  const bridge = getTauriBridge();
+  if (bridge) {
+    try {
+      await bridge.core.invoke("open_phone_mirror", {
+        peerId: opts.peerId,
+        peerName: opts.peerName ?? null,
+        width: opts.width ?? null,
+        height: opts.height ?? null,
+        autoAttach: opts.autoAttach ?? false,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (typeof window === "undefined") return false;
+  const hash = buildPhoneMirrorHash(opts);
+  const w = Math.max(240, Math.round(opts.width ?? 360));
+  const h = Math.max(320, Math.round(opts.height ?? 824));
+  const url = `${location.pathname}${location.search}${hash}`;
+  const popup = window.open(url, "tetherly-phone-mirror", `popup=yes,width=${w},height=${h},resizable=yes`);
+  if (popup) {
+    try {
+      popup.focus();
+    } catch {
+      // ignore focus restrictions
+    }
+    return true;
+  }
+  location.hash = hash;
+  return true;
+}
+
+export async function resizePhoneMirrorWindow(width: number, height: number): Promise<void> {
+  const w = Math.round(width);
+  const h = Math.round(height);
+  const bridge = getTauriBridge();
+  if (bridge) {
+    try {
+      await bridge.core.invoke("resize_phone_mirror", { width: w, height: h });
+    } catch {
+      // ignore resize error when window is unavailable
+    }
+    return;
+  }
+  if (typeof window !== "undefined" && window.opener && typeof window.resizeTo === "function") {
+    try {
+      window.resizeTo(w, h);
+    } catch {
+      // ignore browser popup resize restrictions
+    }
+  }
+}
+
+export async function setPhoneMirrorAlwaysOnTop(alwaysOnTop: boolean): Promise<void> {
+  const bridge = getTauriBridge();
+  if (!bridge) return;
+  try {
+    await bridge.core.invoke("set_phone_mirror_always_on_top", { alwaysOnTop });
+  } catch {
+    // ignore when mirror window is unavailable
+  }
+}
+
+export async function closePhoneMirrorWindow(): Promise<void> {
+  const bridge = getTauriBridge();
+  if (bridge) {
+    try {
+      await bridge.core.invoke("close_phone_mirror");
+    } catch {
+      // ignore close error
+    }
+    return;
+  }
+  if (typeof window !== "undefined") {
+    if (window.opener) {
+      window.close();
+    } else {
+      location.hash = "";
+    }
+  }
+}
+
+export async function listenMirrorPeer(fn: (payload: MirrorPeerEvent) => void): Promise<() => void> {
+  const bridge = getTauriBridge();
+  if (!bridge?.event?.listen) return () => {};
+  try {
+    return await bridge.event.listen("tetherly://mirror-peer", (e) => {
+      const raw = e.payload as Record<string, unknown> | null;
+      if (!raw || typeof raw !== "object" || typeof raw.peer_id !== "string" || !raw.peer_id) return;
+      fn({
+        peer_id: raw.peer_id,
+        peer_name: typeof raw.peer_name === "string" ? raw.peer_name : null,
+        auto_attach: Boolean(raw.auto_attach),
+      });
+    });
+  } catch {
+    return () => {};
+  }
+}

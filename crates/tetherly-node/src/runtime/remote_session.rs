@@ -11,8 +11,9 @@ use super::input::{ActiveRemoteSessionState, RemoteSessionState};
 use super::*;
 use tetherly_core::frame::InnerFrame;
 use tetherly_core::{
-    CoreError, DeviceId, InputTunnelRole as CoreRole, RemoteSessionPhase, RemoteSessionReason,
-    RemoteSessionRequestFrame, RemoteSessionStateMachine,
+    CoreError, DeviceId, InputKind, InputTunnelRole as CoreRole, RemoteSessionDirection,
+    RemoteSessionPhase, RemoteSessionReason, RemoteSessionRequestFrame, RemoteSessionStateMachine,
+    REVERSE_MIRROR_CAP,
 };
 
 /// Report returned by `POST /api/remote/session/start`.
@@ -75,6 +76,11 @@ impl Node {
             .lock()
             .expect("last_h264")
             .clear();
+        *self
+            .shared
+            .screen_last_h264_idr
+            .lock()
+            .expect("last_h264_idr") = None;
         self.shared
             .screen_h264_discontinuity
             .store(false, std::sync::atomic::Ordering::Release);
@@ -92,6 +98,92 @@ impl Node {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
         self.clear_viewer_frame_buffers();
+    }
+
+    pub(crate) fn authorize_reverse_mirror(
+        &self,
+        peer_id: DeviceId,
+        session_id: String,
+        allow_control: bool,
+    ) {
+        const REVERSE_MIRROR_AUTH_TTL_MS: u64 = 30_000;
+        let now_ms = self.shared.clock.unix_ms();
+        *self
+            .shared
+            .pending_reverse_mirror
+            .lock()
+            .expect("pending_reverse_mirror") = Some(PendingReverseMirror {
+            peer_id,
+            session_id,
+            allow_control,
+            expires_at_ms: now_ms.saturating_add(REVERSE_MIRROR_AUTH_TTL_MS),
+            screen_attached: false,
+            input_attached: false,
+        });
+    }
+
+    pub(crate) fn clear_reverse_mirror(&self, session_id: Option<&str>) {
+        let mut slot = self
+            .shared
+            .pending_reverse_mirror
+            .lock()
+            .expect("pending_reverse_mirror");
+        if session_id.is_none()
+            || slot
+                .as_ref()
+                .is_some_and(|p| Some(p.session_id.as_str()) == session_id)
+        {
+            *slot = None;
+            self.shared.reverse_mirror_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn validate_reverse_mirror_attach(
+        &self,
+        peer: &DeviceId,
+        session_id: &str,
+        require_control: bool,
+    ) -> bool {
+        let now_ms = self.shared.clock.unix_ms();
+        let slot = self
+            .shared
+            .pending_reverse_mirror
+            .lock()
+            .expect("pending_reverse_mirror");
+        slot.as_ref().is_some_and(|p| {
+            &p.peer_id == peer
+                && p.session_id == session_id
+                && now_ms <= p.expires_at_ms
+                && (!require_control || p.allow_control)
+        })
+    }
+
+    pub(crate) fn mark_reverse_mirror_attached(&self, session_id: &str, is_input: bool) {
+        let mut slot = self
+            .shared
+            .pending_reverse_mirror
+            .lock()
+            .expect("pending_reverse_mirror");
+        if let Some(p) = slot.as_mut() {
+            if p.session_id == session_id {
+                if is_input {
+                    p.input_attached = true;
+                } else {
+                    p.screen_attached = true;
+                }
+                self.shared.reverse_mirror_notify.notify_waiters();
+            }
+        }
+    }
+
+    fn peer_needs_reverse_mirror(&self, peer_id: &DeviceId) -> bool {
+        let live = self.shared.live.lock().expect("live");
+        let Some(p) = live.get(peer_id) else {
+            return false;
+        };
+        let has_cap = p.caps.iter().any(|c| c == REVERSE_MIRROR_CAP);
+        let is_mobile = matches!(p.platform.to_ascii_lowercase().as_str(), "android" | "ios");
+        has_cap && (p.screen_port.is_none() || is_mobile)
     }
 
     /// Controller side: open a remote desktop control session to `peer`.
@@ -184,6 +276,9 @@ impl Node {
                         self.node.close_remote_session_input();
                         self.node.reset_embedded_session_flags();
                     }
+                    if let Some(ref sid) = self.session_id {
+                        self.node.clear_reverse_mirror(Some(sid));
+                    }
                     if self.request_sent && cleared {
                         if let (Some(sid), Some(peer)) =
                             (self.session_id.clone(), self.peer_id.clone())
@@ -227,6 +322,9 @@ impl Node {
             committed: false,
         };
 
+        let is_reverse_mirror = self.peer_needs_reverse_mirror(&peer_id);
+        let effective_embedded = embedded_viewer || is_reverse_mirror;
+
         // Optimistically register as SessionController BEFORE releasing any
         // same-peer roaming tunnel across `.await` so racing peers see Busy and
         // `embedded_remote_session_peer()` blocks concurrent roaming dials to `peer_id`.
@@ -247,15 +345,22 @@ impl Node {
                     session_id: session_id.clone(),
                     peer_id: peer_str.clone(),
                     role: CoreRole::SessionController,
+                    direction: if is_reverse_mirror {
+                        RemoteSessionDirection::PullMirror
+                    } else {
+                        RemoteSessionDirection::Standard
+                    },
+                    allow_control: true,
                     screen_width: 0,
                     screen_height: 0,
                     started_at_ms: now_ms,
                     last_activity_ms: now_ms,
                 },
                 machine: sm,
-                embedded: embedded_viewer,
+                embedded: effective_embedded,
             });
             start_guard.session_id = Some(session_id.clone());
+            start_guard.embedded = effective_embedded;
         }
 
         // 1. Channel isolation / polite takeover:
@@ -266,7 +371,7 @@ impl Node {
         //      roaming tunnel or bare 45719 channel points to the SAME target peer
         //      `peer_id` do we release/drop that same-peer roaming link so `45719`
         //      `input_client_task` on the host does not collide.
-        if !embedded_viewer {
+        if !effective_embedded {
             if self.active_tunnel_role() == Some(CoreRole::Controller) {
                 let _ = self
                     .input_tunnel_release(Some("remote session taking over"))
@@ -328,10 +433,10 @@ impl Node {
 
         self.shared
             .screen_embedded_viewer
-            .store(embedded_viewer, std::sync::atomic::Ordering::Relaxed);
+            .store(effective_embedded, std::sync::atomic::Ordering::Relaxed);
         *self.shared.remote_session_preset.lock().expect("rs_preset") = None;
         self.clear_viewer_frame_buffers();
-        if embedded_viewer {
+        if effective_embedded {
             let want_playout = if preset.is_some_and(|p| p.trim().eq_ignore_ascii_case("sharp")) {
                 tetherly_core::ScreenPlayoutMode::Adaptive
             } else {
@@ -340,25 +445,36 @@ impl Node {
             self.screen_set_playout_mode(want_playout);
         }
 
+        if is_reverse_mirror {
+            self.authorize_reverse_mirror(peer_id.clone(), session_id.clone(), true);
+        }
+
         // 2. Signaling (`remote_session` already reserved above before `.await`).
         let req = RemoteSessionRequestFrame {
             session_id: session_id.clone(),
             client_device_id: my_id,
             reason,
             timestamp_ms: now_ms,
+            direction: is_reverse_mirror.then_some(RemoteSessionDirection::PullMirror),
+            allow_control: is_reverse_mirror.then_some(true),
+            screen_width: None,
+            screen_height: None,
+            keymap_profile: None,
         };
         let req_frame: InnerFrame = match req.to_frame() {
             Ok(f) => f,
             Err(e) => {
                 *self.shared.remote_session.lock().expect("remote_session") = None;
                 self.reset_embedded_session_flags();
+                self.clear_reverse_mirror(Some(&session_id));
                 return Err(e);
             }
         };
         if let Err(e) = self.send_to(&peer_id, req_frame).await {
             *self.shared.remote_session.lock().expect("remote_session") = None;
             self.reset_embedded_session_flags();
-            if embedded_viewer {
+            self.clear_reverse_mirror(Some(&session_id));
+            if effective_embedded {
                 self.close_remote_session_input();
             }
             // Never leave a stale auto-allow latch from an earlier session
@@ -372,16 +488,101 @@ impl Node {
         }
         start_guard.request_sent = true;
 
-        // 3 & 4. Two-stage startup for embedded sessions vs legacy full-grab:
-        //    - Legacy (`embedded_viewer == false`) opens the roaming 45719 channel
-        //      and waits for `receive_remote_session_resp` to drive `enter_session`
-        //      and `Controlling`.
-        //    - Embedded (`embedded_viewer == true`) waits for the host's accept
-        //      (`Streaming`) BEFORE dialing the dedicated `RemoteSessionInputChannel`
-        //      on 45719, avoiding leaked 45719 tasks on fast rejects and avoiding
-        //      sending `Enter` before the channel is open.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let resp_state = if embedded_viewer {
+        // 3 & 4. Three startup modes:
+        //    - Reverse-mirror (`is_reverse_mirror == true`): wait for mobile
+        //      accept, then wait for mobile to reverse-dial 45720 + 45719.
+        //    - Embedded (`embedded_viewer == true`): wait for accept, dial 45719.
+        //    - Legacy (`embedded_viewer == false`): dial roaming 45719.
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if is_reverse_mirror { 20 } else { 5 });
+        let resp_state = if is_reverse_mirror {
+            let state = loop {
+                let snap = self
+                    .shared
+                    .remote_session
+                    .lock()
+                    .expect("remote_session")
+                    .as_ref()
+                    .filter(|s| s.state.session_id == session_id)
+                    .map(|s| (s.state.clone(), s.machine.phase));
+                match snap {
+                    None => {
+                        self.close_remote_session_input();
+                        self.reset_embedded_session_flags();
+                        self.clear_reverse_mirror(Some(&session_id));
+                        start_guard.request_sent = false;
+                        return Err(CoreError::InvalidPayload(format!(
+                            "remote mirror rejected or closed by peer {peer_str}"
+                        )));
+                    }
+                    Some((
+                        state,
+                        RemoteSessionPhase::Streaming | RemoteSessionPhase::Controlling,
+                    )) => {
+                        break state;
+                    }
+                    Some(_) => {}
+                }
+                if std::time::Instant::now() > deadline {
+                    self.teardown_session_silent(&session_id).await;
+                    start_guard.request_sent = false;
+                    return Err(CoreError::PingTimeout);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+
+            let attach_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let (scr_ok, inp_ok) = {
+                    let slot = self
+                        .shared
+                        .pending_reverse_mirror
+                        .lock()
+                        .expect("pending_reverse_mirror");
+                    match slot.as_ref().filter(|p| p.session_id == session_id) {
+                        Some(p) => (p.screen_attached, p.input_attached),
+                        None => (false, false),
+                    }
+                };
+                if scr_ok && inp_ok {
+                    break;
+                }
+                let still_alive = self
+                    .shared
+                    .remote_session
+                    .lock()
+                    .expect("remote_session")
+                    .as_ref()
+                    .is_some_and(|s| s.state.session_id == session_id);
+                if !still_alive {
+                    self.teardown_session_silent(&session_id).await;
+                    start_guard.request_sent = false;
+                    return Err(CoreError::InvalidPayload(format!(
+                        "remote mirror closed during attach by peer {peer_str}"
+                    )));
+                }
+                if std::time::Instant::now() > attach_deadline {
+                    if scr_ok {
+                        break;
+                    }
+                    self.teardown_session_silent(&session_id).await;
+                    start_guard.request_sent = false;
+                    return Err(CoreError::PingTimeout);
+                }
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    self.shared.reverse_mirror_notify.notified(),
+                )
+                .await;
+            }
+            self.shared
+                .remote_session
+                .lock()
+                .expect("remote_session")
+                .as_ref()
+                .map(|s| s.state.clone())
+                .unwrap_or(state)
+        } else if embedded_viewer {
             let (state, resp_phase) = loop {
                 let snap = self
                     .shared
@@ -543,14 +744,7 @@ impl Node {
         //    attach, wiping operator consent and refusing the session's Start
         //    (m6_7 part-2 CI race). A channel to a DIFFERENT peer is replaced
         //    — the session must ride a channel to its own host.
-        {
-            // Only reuse a channel this machine holds as the VIEWER for this
-            // exact peer. `screen_peer` is also written by the server-side
-            // attach (someone watching us), and `send_screen_control` falls
-            // back to the server channel when `screen_ctl` is missing — a
-            // role-blind check here would send the session's Start into the
-            // peer's viewer pump, where it is ignored, and the start would
-            // silently time out into a black screen.
+        if !is_reverse_mirror {
             let open_peer = self.shared.screen_peer.lock().expect("screen_peer").clone();
             let ctl_open = self.shared.screen_ctl.lock().await.is_some();
             if !(ctl_open && open_peer.as_ref() == Some(&peer_id)) {
@@ -564,7 +758,7 @@ impl Node {
             }
         }
         self.clear_viewer_frame_buffers();
-        if embedded_viewer {
+        if effective_embedded {
             let preset_req = tetherly_api::RemoteSessionPresetRequest {
                 preset: Some(preset.unwrap_or("smooth").to_string()),
                 ..Default::default()
@@ -582,7 +776,7 @@ impl Node {
         }
         start_guard.committed = true;
 
-        let viewer_pid = if embedded_viewer {
+        let viewer_pid = if effective_embedded {
             None
         } else {
             self.spawn_session_viewer(&peer_id)
@@ -625,9 +819,15 @@ impl Node {
                 timestamp_ms: now_ms,
             });
         };
+        let is_airplay =
+            state.state.peer_id == "airplay" || state.state.session_id.starts_with("rs_airplay");
+        if is_airplay {
+            self.shared.airplay.stop();
+        }
         let peer_id = DeviceId::parse(&state.peer_id).ok();
         *self.shared.remote_session.lock().expect("remote_session") = None;
         *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+        self.clear_reverse_mirror(Some(&state.session_id));
         self.reset_embedded_session_flags();
         self.clear_screen_last_error();
         if self
@@ -704,6 +904,16 @@ impl Node {
 
     /// Tear down an active remote desktop session if it currently belongs to `peer`.
     pub(crate) async fn teardown_remote_session_for_peer(&self, peer: &DeviceId, reason: &str) {
+        let pending_matches = self
+            .shared
+            .pending_reverse_mirror
+            .lock()
+            .expect("pending_reverse_mirror")
+            .as_ref()
+            .is_some_and(|p| &p.peer_id == peer);
+        if pending_matches {
+            self.clear_reverse_mirror(None);
+        }
         let matches = self
             .shared
             .remote_session
@@ -900,13 +1110,14 @@ impl Node {
         &self,
         events: &[tetherly_api::RemoteInputItem],
     ) -> Result<u32, CoreError> {
-        let (session_id, peer_id_str, embedded) = {
+        let (session_id, peer_id_str, embedded, allow_control) = {
             let guard = self.shared.remote_session.lock().expect("remote_session");
             match guard.as_ref() {
                 Some(s) if s.state.role == CoreRole::SessionController => (
                     s.state.session_id.clone(),
                     s.state.peer_id.clone(),
                     s.embedded,
+                    s.state.allow_control,
                 ),
                 Some(_) => {
                     return Err(CoreError::InvalidPayload(
@@ -920,6 +1131,11 @@ impl Node {
                 }
             }
         };
+        if !allow_control {
+            return Err(CoreError::InvalidPayload(
+                "remote session does not allow control".to_string(),
+            ));
+        }
         if events.is_empty() {
             return Ok(0);
         }
@@ -952,6 +1168,22 @@ impl Node {
                     let chars = norm.chars().count();
                     normalized_texts.push(norm);
                     chars
+                }
+                tetherly_api::RemoteInputItem::Touch { action, .. } => {
+                    if *action > tetherly_core::TOUCH_ACTION_CANCEL {
+                        return Err(CoreError::InvalidPayload(format!(
+                            "invalid touch action {action}"
+                        )));
+                    }
+                    1
+                }
+                tetherly_api::RemoteInputItem::DeviceAction { action } => {
+                    if !(1..=tetherly_core::DEVICE_ACTION_MAX).contains(action) {
+                        return Err(CoreError::InvalidPayload(format!(
+                            "invalid device action {action}"
+                        )));
+                    }
+                    1
                 }
                 tetherly_api::RemoteInputItem::ReleaseAll => 3,
                 _ => 1,
@@ -1021,6 +1253,35 @@ impl Node {
                             engine.refresh_remote_session();
                             out.extend(engine.drain());
                         }
+                        tetherly_api::RemoteInputItem::Touch {
+                            pointer_id,
+                            action,
+                            x,
+                            y,
+                            pressure,
+                        } => {
+                            let p = pressure.unwrap_or(if *action <= 1 { 65535 } else { 0 });
+                            let seq = engine.next_seq();
+                            engine.note_seq(seq);
+                            out.push(tetherly_core::InputEvent {
+                                seq,
+                                kind: InputKind::Touch {
+                                    pointer_id: *pointer_id,
+                                    action: *action,
+                                    x: (*x).clamp(0, tetherly_core::SCREEN_UNITS),
+                                    y: (*y).clamp(0, tetherly_core::SCREEN_UNITS),
+                                    pressure: p,
+                                },
+                            });
+                        }
+                        tetherly_api::RemoteInputItem::DeviceAction { action } => {
+                            let seq = engine.next_seq();
+                            engine.note_seq(seq);
+                            out.push(tetherly_core::InputEvent {
+                                seq,
+                                kind: InputKind::DeviceAction { action: *action },
+                            });
+                        }
                     }
                 }
                 out
@@ -1033,6 +1294,69 @@ impl Node {
         };
         self.touch_remote_session(&session_id);
         Ok(count)
+    }
+
+    /// Send a multi-touch event over an active reverse-mirror / embedded session.
+    pub fn remote_session_send_touch(
+        &self,
+        pointer_id: u8,
+        action: u8,
+        x: i32,
+        y: i32,
+        pressure: u16,
+    ) -> Result<(), CoreError> {
+        if action > tetherly_core::TOUCH_ACTION_CANCEL {
+            return Err(CoreError::InvalidPayload(format!(
+                "invalid touch action {action}"
+            )));
+        }
+        let session_id = {
+            let guard = self.shared.remote_session.lock().expect("remote_session");
+            match guard.as_ref() {
+                Some(s) if s.state.role == CoreRole::SessionController => {
+                    s.state.session_id.clone()
+                }
+                _ => {
+                    return Err(CoreError::InvalidPayload(
+                        "no active controller remote session".to_string(),
+                    ));
+                }
+            }
+        };
+        self.send_remote_session_raw_event(InputKind::Touch {
+            pointer_id,
+            action,
+            x: x.clamp(0, tetherly_core::SCREEN_UNITS),
+            y: y.clamp(0, tetherly_core::SCREEN_UNITS),
+            pressure,
+        })?;
+        self.touch_remote_session(&session_id);
+        Ok(())
+    }
+
+    /// Send a mobile hardware/navigation action over an active reverse-mirror session.
+    pub fn remote_session_send_device_action(&self, action: u8) -> Result<(), CoreError> {
+        if !(1..=tetherly_core::DEVICE_ACTION_MAX).contains(&action) {
+            return Err(CoreError::InvalidPayload(format!(
+                "invalid device action {action}"
+            )));
+        }
+        let session_id = {
+            let guard = self.shared.remote_session.lock().expect("remote_session");
+            match guard.as_ref() {
+                Some(s) if s.state.role == CoreRole::SessionController => {
+                    s.state.session_id.clone()
+                }
+                _ => {
+                    return Err(CoreError::InvalidPayload(
+                        "no active controller remote session".to_string(),
+                    ));
+                }
+            }
+        };
+        self.send_remote_session_raw_event(InputKind::DeviceAction { action })?;
+        self.touch_remote_session(&session_id);
+        Ok(())
     }
 
     /// Rich v1 status snapshot for `GET /api/v1/remote/session`.
@@ -1063,9 +1387,41 @@ impl Node {
             .lock()
             .expect("last_frame")
             .as_ref()
-            .map(|f| (Some(f.rect.w as u32), Some(f.rect.h as u32)))
+            .map(|f| (f.rect.w as u32, f.rect.h as u32))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| (Some(w), Some(h)))
             .unwrap_or((None, None));
+        let active_meta = self
+            .shared
+            .remote_session
+            .lock()
+            .expect("remote_session")
+            .as_ref()
+            .map(|s| (s.state.direction, s.state.allow_control));
+        let direction = active_meta.map(|(dir, _)| match dir {
+            RemoteSessionDirection::Standard => "standard".to_string(),
+            RemoteSessionDirection::PushMirror => "push_mirror".to_string(),
+            RemoteSessionDirection::PullMirror => "pull_mirror".to_string(),
+        });
+        let allow_control = active_meta.map(|(_, ac)| ac);
         let rep = self.remote_session_report();
+        let is_airplay = rep.peer_id.as_deref() == Some("airplay");
+        let airplay_st = is_airplay.then(|| self.airplay_status_v1());
+        let (frame_w, frame_h) = if let Some(ref st) = airplay_st {
+            (
+                (st.width > 0).then_some(st.width as u32).or(frame_w),
+                (st.height > 0).then_some(st.height as u32).or(frame_h),
+            )
+        } else {
+            (frame_w, frame_h)
+        };
+        let peer_platform = if is_airplay {
+            Some("ios".to_string())
+        } else {
+            rep.peer_id
+                .as_deref()
+                .and_then(|pid| self.peer_platform_by_str(pid))
+        };
         let peer_rtt_ms = rep.peer_id.as_deref().and_then(|pid| {
             let id = DeviceId::parse(pid).ok()?;
             self.live_peers()
@@ -1081,8 +1437,8 @@ impl Node {
             phase: rep.message.clone(),
             session_id: rep.session_id,
             peer_id: rep.peer_id,
-            screen_width: rep.screen_width.or(frame_w),
-            screen_height: rep.screen_height.or(frame_h),
+            screen_width: frame_w.or(rep.screen_width),
+            screen_height: frame_h.or(rep.screen_height),
             viewer_pid: rep.viewer_pid,
             preset,
             codec,
@@ -1101,6 +1457,9 @@ impl Node {
                 .lock()
                 .ok()
                 .and_then(|g| g.clone()),
+            direction,
+            allow_control,
+            peer_platform,
             message: rep.message,
             timestamp_ms: now_ms,
         }
@@ -1168,6 +1527,7 @@ impl Node {
             if state.session_id == session_id {
                 *self.shared.remote_session.lock().expect("remote_session") = None;
                 *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+                self.clear_reverse_mirror(Some(session_id));
                 self.reset_embedded_session_flags();
                 self.shared
                     .remote_session_auto_allowed
@@ -1283,6 +1643,211 @@ impl Node {
             }
         });
     }
+
+    /// Snapshot external GPL-isolated AirPlay 2 receiver sidecar status.
+    pub fn airplay_status_v1(&self) -> tetherly_api::AirPlayStatus {
+        let override_bin = self
+            .shared
+            .airplay_binary_override
+            .lock()
+            .expect("airplay_bin")
+            .clone();
+        let st = self
+            .shared
+            .airplay
+            .status(self.data_dir(), override_bin.as_deref());
+        tetherly_api::AirPlayStatus {
+            available: st.available,
+            binary_path: st.binary_path,
+            running: st.running,
+            service_name: st.service_name,
+            rtp_port: st.rtp_port,
+            frames_rx: st.frames_rx,
+            width: st.width,
+            height: st.height,
+            last_error: st.last_error,
+        }
+    }
+
+    fn handle_airplay_au(
+        &self,
+        session_id: &str,
+        advertised_name: &str,
+        announced: &std::sync::atomic::AtomicBool,
+        au: crate::airplay::DepacketizedAu,
+    ) {
+        let now_ms = self.shared.clock.unix_ms();
+        let w = u32::from(au.width);
+        let h = u32::from(au.height);
+        let allow_push = {
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
+            match guard.as_mut() {
+                Some(cur) if cur.state.peer_id != "airplay" => false,
+                Some(cur) => {
+                    if w > 0 && h > 0 {
+                        cur.state.screen_width = w;
+                        cur.state.screen_height = h;
+                    }
+                    cur.state.last_activity_ms = now_ms;
+                    true
+                }
+                None => {
+                    let mut sm = RemoteSessionStateMachine::new();
+                    let _ = sm.request_received();
+                    let _ = sm.accepted();
+                    *guard = Some(RemoteSessionState {
+                        state: crate::runtime::input::ActiveRemoteSessionState {
+                            session_id: session_id.to_string(),
+                            peer_id: "airplay".to_string(),
+                            role: CoreRole::SessionController,
+                            direction: RemoteSessionDirection::PushMirror,
+                            allow_control: false,
+                            screen_width: w,
+                            screen_height: h,
+                            started_at_ms: now_ms,
+                            last_activity_ms: now_ms,
+                        },
+                        machine: sm,
+                        embedded: true,
+                    });
+                    true
+                }
+            }
+        };
+        if !allow_push {
+            return;
+        }
+
+        self.push_external_h264_frame(au.seq, au.width, au.height, au.is_idr, au.ts_us, au.annex_b);
+
+        if w > 0 && h > 0 && !announced.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.emit(UiEvent::RemoteMirrorRequested {
+                session_id: session_id.to_string(),
+                peer_id: "airplay".to_string(),
+                peer_name: advertised_name.to_string(),
+                peer_platform: "ios".to_string(),
+                allow_control: false,
+                screen_width: w,
+                screen_height: h,
+                timestamp_ms: now_ms,
+            });
+        }
+    }
+
+    /// Start external AirPlay 2 sidecar (`uxplay-mini` / `uxplay`) streaming into
+    /// Tetherly's H.264 viewer slot and opening a read-only floating phone mirror window.
+    pub async fn airplay_start_v1(
+        &self,
+        service_name: Option<String>,
+        binary_path: Option<String>,
+    ) -> Result<tetherly_api::AirPlayStatus, CoreError> {
+        let cleaned_bin = binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref raw) = cleaned_bin {
+            if !crate::airplay::is_valid_airplay_binary_path(std::path::Path::new(raw)) {
+                return Err(CoreError::InvalidConfig(
+                    "invalid AirPlay binary override: basename must be uxplay or uxplay-mini"
+                        .to_string(),
+                ));
+            }
+        }
+        {
+            *self
+                .shared
+                .airplay_binary_override
+                .lock()
+                .expect("airplay_bin") = cleaned_bin.clone();
+        }
+
+        static AIRPLAY_SESSION_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let airplay_session_id = format!(
+            "rs_airplay_{}",
+            AIRPLAY_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        );
+
+        let non_airplay_active = {
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
+            if guard.as_ref().is_some_and(|s| s.state.peer_id == "airplay") {
+                *guard = None;
+            }
+            guard.as_ref().is_some_and(|s| s.state.peer_id != "airplay")
+        };
+        if !non_airplay_active {
+            self.shared
+                .screen_embedded_viewer
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.clear_viewer_frame_buffers();
+        }
+
+        let node = self.clone_handle();
+        let advertised_name = service_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Tetherly AirPlay")
+            .to_string();
+        let announced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sid_cb = airplay_session_id.clone();
+        let start_res = self
+            .shared
+            .airplay
+            .start_with_callback(
+                self.data_dir(),
+                service_name,
+                cleaned_bin,
+                Arc::new(move |au| {
+                    if !node.shared.airplay.is_running() {
+                        return;
+                    }
+                    node.handle_airplay_au(&sid_cb, &advertised_name, &announced, au);
+                }),
+            )
+            .await;
+        let st = match start_res {
+            Ok(st) => st,
+            Err(e) => {
+                if !non_airplay_active {
+                    self.shared
+                        .screen_embedded_viewer
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+        };
+        Ok(tetherly_api::AirPlayStatus {
+            available: st.available,
+            binary_path: st.binary_path,
+            running: st.running,
+            service_name: st.service_name,
+            rtp_port: st.rtp_port,
+            frames_rx: st.frames_rx,
+            width: st.width,
+            height: st.height,
+            last_error: st.last_error,
+        })
+    }
+
+    /// Stop the external AirPlay 2 sidecar and clear any synthetic `"airplay"` session.
+    pub async fn airplay_stop_v1(&self) -> tetherly_api::AirPlayStatus {
+        self.shared.airplay.stop();
+        let should_clear = {
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
+            if guard.as_ref().is_some_and(|s| s.state.peer_id == "airplay") {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_clear {
+            self.reset_embedded_session_flags();
+        }
+        self.airplay_status_v1()
+    }
 }
 
 #[cfg(test)]
@@ -1307,6 +1872,8 @@ mod tests {
                 session_id: "rs_km_emb".into(),
                 peer_id: peer.to_string(),
                 role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 0,
                 screen_height: 0,
                 started_at_ms: 10,
@@ -1426,6 +1993,8 @@ mod tests {
                 session_id: "rs_input_fidelity".into(),
                 peer_id: peer.to_string(),
                 role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 1920,
                 screen_height: 1080,
                 started_at_ms: 1,
@@ -1593,6 +2162,8 @@ mod tests {
                 session_id: "rs_cap_gate".into(),
                 peer_id: peer.to_string(),
                 role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 1920,
                 screen_height: 1080,
                 started_at_ms: 1,
@@ -1705,6 +2276,8 @@ mod tests {
                 session_id: "rs_non_emb".into(),
                 peer_id: peer.to_string(),
                 role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 1920,
                 screen_height: 1080,
                 started_at_ms: 1,
@@ -1843,6 +2416,8 @@ mod tests {
                 session_id: "rs_cp_rect".into(),
                 peer_id: ctrl_id.to_string(),
                 role: CoreRole::SessionTarget,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
                 screen_width: 1920,
                 screen_height: 1080,
                 started_at_ms: 1,
@@ -1902,5 +2477,293 @@ mod tests {
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(d_host);
         let _ = std::fs::remove_dir_all(d_ctrl);
+    }
+
+    #[tokio::test]
+    async fn airplay_au_guards_non_airplay_session_and_waits_for_nonzero_dims() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("airplay-guard");
+        let mut events = node.subscribe();
+        let announced = std::sync::atomic::AtomicBool::new(false);
+
+        // 1. Non-AirPlay session active -> AU must be skipped completely.
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_android_1".into(),
+                peer_id: "tdev_android".into(),
+                role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::PushMirror,
+                allow_control: true,
+                screen_width: 1080,
+                screen_height: 2400,
+                started_at_ms: 100,
+                last_activity_ms: 100,
+            },
+            machine: sm,
+            embedded: true,
+        });
+        node.handle_airplay_au(
+            "rs_airplay_1",
+            "iPhone",
+            &announced,
+            crate::airplay::DepacketizedAu {
+                seq: 1,
+                width: 1170,
+                height: 2532,
+                is_idr: true,
+                ts_us: 0,
+                annex_b: vec![0, 0, 0, 1, 0x65, 0x88],
+            },
+        );
+        assert!(!announced.load(std::sync::atomic::Ordering::Acquire));
+        assert!(node.shared.screen_last_h264.lock().unwrap().is_empty());
+
+        // 2. Idle -> 0x0 AU pushes frame but does NOT emit RemoteMirrorRequested yet.
+        *node.shared.remote_session.lock().unwrap() = None;
+        node.handle_airplay_au(
+            "rs_airplay_1",
+            "iPhone",
+            &announced,
+            crate::airplay::DepacketizedAu {
+                seq: 2,
+                width: 0,
+                height: 0,
+                is_idr: false,
+                ts_us: 1000,
+                annex_b: vec![0, 0, 0, 1, 0x41, 0x01],
+            },
+        );
+        assert!(!announced.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(node.shared.screen_last_h264.lock().unwrap().len(), 1);
+
+        // 3. Real dimensions arrive -> emits RemoteMirrorRequested with rs_airplay_1.
+        node.handle_airplay_au(
+            "rs_airplay_1",
+            "iPhone",
+            &announced,
+            crate::airplay::DepacketizedAu {
+                seq: 3,
+                width: 1170,
+                height: 2532,
+                is_idr: true,
+                ts_us: 2000,
+                annex_b: vec![0, 0, 0, 1, 0x65, 0x99],
+            },
+        );
+        assert!(announced.load(std::sync::atomic::Ordering::Acquire));
+        let ev = tokio::time::timeout(std::time::Duration::from_millis(200), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            UiEvent::RemoteMirrorRequested {
+                session_id,
+                peer_id,
+                screen_width,
+                screen_height,
+                ..
+            } => {
+                assert_eq!(session_id, "rs_airplay_1");
+                assert_eq!(peer_id, "airplay");
+                assert_eq!(screen_width, 1170);
+                assert_eq!(screen_height, 2532);
+            }
+            other => panic!("expected RemoteMirrorRequested, got {other:?}"),
+        }
+
+        // 4. Stopping airplay session via remote_session_stop clears session + IDR cache.
+        let rep = node.remote_session_stop("test done").await.unwrap();
+        assert_eq!(rep.session_id.as_deref(), Some("rs_airplay_1"));
+        assert!(node.shared.remote_session.lock().unwrap().is_none());
+        assert!(node.shared.screen_last_h264_idr.lock().unwrap().is_none());
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn same_peer_mirror_is_superseded_by_standard_request_while_other_peer_gets_busy() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("mirror-handoff");
+        {
+            let mut pol = node.shared.input_policy.lock().unwrap();
+            pol.enabled = true;
+            pol.allow_inbound_control = true;
+        }
+        let phone = DeviceId::from_id_pk(&[77u8; 32]);
+        let other = DeviceId::from_id_pk(&[78u8; 32]);
+        let (phone_tx, mut phone_rx) = tokio::sync::mpsc::channel(16);
+        let (other_tx, mut other_rx) = tokio::sync::mpsc::channel(16);
+        {
+            let mut sessions = node.shared.sessions.lock().await;
+            sessions.insert(phone.clone(), phone_tx);
+            sessions.insert(other.clone(), other_tx);
+        }
+        {
+            let mut trust = node.shared.trust.lock().unwrap();
+            trust.peers.insert(
+                phone.clone(),
+                tetherly_core::TrustedPeer {
+                    device_id: phone.clone(),
+                    id_pk: [77u8; 32],
+                    n_pk: [77u8; 32],
+                    alias: "phone".into(),
+                    paired_at: 1,
+                    revoked: false,
+                },
+            );
+            trust.peers.insert(
+                other.clone(),
+                tetherly_core::TrustedPeer {
+                    device_id: other.clone(),
+                    id_pk: [78u8; 32],
+                    n_pk: [78u8; 32],
+                    alias: "other".into(),
+                    paired_at: 1,
+                    revoked: false,
+                },
+            );
+        }
+
+        // Seed active PushMirror session for `phone`.
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "mirror_phone_1".into(),
+                peer_id: phone.to_string(),
+                role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::PushMirror,
+                allow_control: true,
+                screen_width: 864,
+                screen_height: 1920,
+                started_at_ms: 100,
+                last_activity_ms: 100,
+            },
+            machine: sm,
+            embedded: true,
+        });
+
+        // 1. Different peer requesting Standard while `phone` is mirroring must still get Busy.
+        let other_req = RemoteSessionRequestFrame {
+            session_id: "rd_other_1".into(),
+            client_device_id: other.to_string(),
+            reason: RemoteSessionReason::UserInitiated,
+            timestamp_ms: 200,
+            direction: None,
+            allow_control: None,
+            screen_width: None,
+            screen_height: None,
+            keymap_profile: None,
+        };
+        node.receive_remote_session_request(&other, other_req).await;
+        assert_eq!(
+            node.shared
+                .remote_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.state.session_id.as_str()),
+            Some("mirror_phone_1")
+        );
+        let other_frame = other_rx.try_recv().expect("other peer receives Busy resp");
+        let other_resp = tetherly_core::RemoteSessionRespFrame::from_frame(&other_frame)
+            .expect("decode Busy resp");
+        assert!(!other_resp.accepted);
+        assert_eq!(other_resp.reject_reason.as_deref(), Some("Busy"));
+
+        // 2. Same `phone` switching directly to Standard supersedes its PushMirror session cleanly.
+        let phone_req = RemoteSessionRequestFrame {
+            session_id: "rd_phone_2".into(),
+            client_device_id: phone.to_string(),
+            reason: RemoteSessionReason::UserInitiated,
+            timestamp_ms: 300,
+            direction: None,
+            allow_control: None,
+            screen_width: None,
+            screen_height: None,
+            keymap_profile: None,
+        };
+        node.receive_remote_session_request(&phone, phone_req).await;
+        let guard = node.shared.remote_session.lock().unwrap();
+        let active = guard.as_ref().expect("phone Standard session accepted");
+        assert_eq!(active.state.session_id, "rd_phone_2");
+        assert_eq!(active.state.role, CoreRole::SessionTarget);
+        assert_eq!(active.state.direction, RemoteSessionDirection::Standard);
+        drop(guard);
+        let phone_frame = phone_rx.try_recv().expect("phone receives accepted resp");
+        let phone_resp = tetherly_core::RemoteSessionRespFrame::from_frame(&phone_frame)
+            .expect("decode accept resp");
+        assert!(phone_resp.accepted);
+        assert_eq!(phone_resp.session_id, "rd_phone_2");
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_reverse_mirror_is_cleaned_up_on_screen_disconnect_without_affecting_standard() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("mirror-disconnect-cleanup");
+        let phone = DeviceId::from_id_pk(&[81u8; 32]);
+
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "mirror_disc_1".into(),
+                peer_id: phone.to_string(),
+                role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::PushMirror,
+                allow_control: true,
+                screen_width: 864,
+                screen_height: 1920,
+                started_at_ms: 100,
+                last_activity_ms: 100,
+            },
+            machine: sm,
+            embedded: true,
+        });
+        node.authorize_reverse_mirror(phone.clone(), "mirror_disc_1".into(), true);
+
+        let cleared_id = node.cleanup_stale_reverse_mirror_for_peer(&phone, "eof");
+        assert_eq!(cleared_id.as_deref(), Some("mirror_disc_1"));
+        assert!(node.shared.remote_session.lock().unwrap().is_none());
+        assert!(!node.validate_reverse_mirror_attach(&phone, "mirror_disc_1", false));
+
+        // Non-mirror Standard session must not be cleared by reverse-mirror disconnect cleanup.
+        let mut sm2 = RemoteSessionStateMachine::new();
+        sm2.request_received().unwrap();
+        sm2.accepted().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "std_keep_1".into(),
+                peer_id: phone.to_string(),
+                role: CoreRole::SessionTarget,
+                direction: RemoteSessionDirection::Standard,
+                allow_control: true,
+                screen_width: 1920,
+                screen_height: 1080,
+                started_at_ms: 200,
+                last_activity_ms: 200,
+            },
+            machine: sm2,
+            embedded: false,
+        });
+        assert!(node
+            .cleanup_stale_reverse_mirror_for_peer(&phone, "eof")
+            .is_none());
+        assert_eq!(
+            node.shared
+                .remote_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.state.session_id.as_str()),
+            Some("std_keep_1")
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

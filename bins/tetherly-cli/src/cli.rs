@@ -910,6 +910,64 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
+    /// Check for and apply official GitHub Releases self-updates.
+    Update {
+        #[command(subcommand)]
+        action: UpdateCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum UpdateCmd {
+    /// Show current version, update phase, and background check schedule.
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
+    /// Query GitHub Releases for the latest release or an explicit tag.
+    Check {
+        /// Optional release tag override (e.g. v0.6.6).
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
+    /// Download, SHA-256 verify, install, and hot-restart into a release.
+    Apply {
+        /// Optional release tag override (defaults to latest release).
+        #[arg(long)]
+        tag: Option<String>,
+        /// Skip upgrading the desktop shell installer (.msi / .dmg).
+        #[arg(long)]
+        no_shell: bool,
+        /// Reinstall even when already running the target version.
+        #[arg(long)]
+        force: bool,
+        /// Wait until the upgraded daemon passes health check.
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
+    /// Configure background update check/install behavior.
+    Config {
+        #[arg(long)]
+        auto_check: Option<bool>,
+        #[arg(long)]
+        auto_install: Option<bool>,
+        #[arg(long)]
+        interval_secs: Option<u64>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
 }
 
 #[cfg(test)]

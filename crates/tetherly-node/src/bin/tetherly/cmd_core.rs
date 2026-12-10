@@ -18,6 +18,8 @@ pub(crate) async fn run(
     port: u16,
     overlay_cidr: Option<String>,
     no_overlay: bool,
+    relay_addr: Option<String>,
+    relay_token: Option<String>,
     screen_adb: Option<String>,
     screen_codec: String,
     screen_bitrate: String,
@@ -253,6 +255,19 @@ pub(crate) async fn run(
     }
     if let Some(c) = overlay_cidr {
         cfg.overlay.cidrs = tetherly_node::parse_overlay_cidrs(&c);
+    }
+    if let Some(addr) = relay_addr {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            cfg.relay.enabled = true;
+            cfg.relay.addr = Some(trimmed.to_string());
+        }
+    }
+    if let Some(tok) = relay_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            cfg.relay.token = Some(trimmed.to_string());
+        }
     }
     // ANCS is optional and, on targets without a stack yet, honestly
     // absent; the pump below is only started when a link comes up.
@@ -537,6 +552,12 @@ pub(crate) async fn run(
     }
 
     node.run().await?;
+    let exit_code = node.requested_exit_code();
+    if exit_code != 0 {
+        drop(_tray);
+        drop(node);
+        std::process::exit(exit_code);
+    }
     Ok(())
 }
 

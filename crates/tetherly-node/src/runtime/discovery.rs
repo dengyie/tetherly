@@ -1117,6 +1117,7 @@ impl Node {
             let path_str = match peer.path {
                 PathKind::Lan => "lan",
                 PathKind::Overlay => "overlay",
+                PathKind::Relay => "relay",
             };
             (path_str.to_string(), peer.addr.to_string())
         };

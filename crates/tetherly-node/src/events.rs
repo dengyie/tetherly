@@ -587,6 +587,28 @@ pub enum UiEvent {
         reason: String,
         timestamp_ms: u64,
     },
+    RemoteMirrorRequested {
+        session_id: String,
+        peer_id: String,
+        peer_name: String,
+        peer_platform: String,
+        allow_control: bool,
+        screen_width: u32,
+        screen_height: u32,
+        timestamp_ms: u64,
+    },
+    UpdateStatusChanged {
+        phase: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest_tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest_version: Option<String>,
+        update_available: bool,
+        bytes_downloaded: u64,
+        bytes_total: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
+    },
     InputTunnelPolicyChanged {
         enabled: bool,
         allow_inbound_control: bool,

@@ -22,6 +22,10 @@ path = "src/bin/tetherly/main.rs"
 name = "tetherly-viewer"
 path = "src/bin/tetherly_viewer.rs"
 
+[[bin]]
+name = "tetherly-relay"
+path = "src/bin/tetherly_relay.rs"
+
 [dependencies]
 tetherly-core.workspace = true
 tetherly-crypto.workspace = true
@@ -39,6 +43,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 getrandom.workspace = true
+sha2.workspace = true
 arboard.workspace = true
 png = "0.18"
 zstd = "0.13"
@@ -92,6 +97,9 @@ windows = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_System_Com",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Variant",
     # Tray dropzone (src/platform/tray.rs): the OLE `IDropTarget` implementation
     # lives in System::Ole (its `ReleaseStgMedium`/`IDataObject::GetData` are
     # gated on Com_StructuredStorage + Gdi), `COINIT_APARTMENTTHREADED` in

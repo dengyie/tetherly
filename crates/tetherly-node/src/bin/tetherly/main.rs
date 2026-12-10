@@ -56,6 +56,20 @@ fn main() -> Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+
+    // Windows debug builds only get a 1 MiB primary thread stack, which can
+    // overflow inside unoptimized CLI/tokio setup before dispatch runs. Keep
+    // `main()` tiny and run the full entry point on an 8 MiB stack thread.
+    let handle = std::thread::Builder::new()
+        .name("tetherly-entry".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_main)?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("tetherly-entry thread panicked"))?
+}
+
+fn run_main() -> Result<()> {
     tetherly_node::platform::init_process_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--internal-restore-user-cursors") {
@@ -250,5 +264,5 @@ fn main() -> Result<()> {
         // §218: same per-worker lift as the tray daemon arm (see above).
         .on_thread_start(tetherly_node::platform::lift_current_thread_user_initiated)
         .build()?;
-    rt.block_on(async { dispatch(cli).await })
+    rt.block_on(Box::pin(dispatch(cli)))
 }

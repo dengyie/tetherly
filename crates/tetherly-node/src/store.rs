@@ -51,7 +51,12 @@ pub const BENCH_POLICY_FILE: &str = "bench_policy.json";
 pub const BANDWIDTH_PROFILES_FILE: &str = "bandwidth_profiles.json";
 pub const GESTURE_MAP_FILE: &str = "gesture_map.json";
 pub const PEER_NAMES_FILE: &str = "peer_names.json";
+pub const RELAY_CONFIG_FILE: &str = "relay_config.json";
+pub const UPDATE_CONFIG_FILE: &str = "update_config.json";
 pub const SEND_STAGING_DIR: &str = "send";
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_SECS: u64 = 21_600;
+pub const MIN_UPDATE_CHECK_INTERVAL_SECS: u64 = 300;
+pub const MAX_UPDATE_CHECK_INTERVAL_SECS: u64 = 604_800;
 pub const DEFAULT_MAX_HANDOFF_INBOX_ENTRIES: usize = 100;
 
 pub fn send_staging_dir(data_dir: &Path) -> PathBuf {
@@ -2323,7 +2328,10 @@ impl InputTunnelPolicy {
                     return tetherly_core::KeyMapProfile::identity();
                 };
                 let local = std::env::consts::OS;
-                if platform_family(peer_os) == platform_family(local) {
+                let peer_fam = platform_family(peer_os);
+                // Mobile targets (Android/iOS) have no desktop OS modifier swap;
+                // stay identity so Ctrl/Meta pass through cleanly unless overridden.
+                if peer_fam >= 3 || peer_fam == platform_family(local) {
                     return tetherly_core::KeyMapProfile::identity();
                 }
                 #[cfg(target_os = "macos")]
@@ -2347,11 +2355,16 @@ impl InputTunnelPolicy {
 }
 
 /// Collapse a platform string (hello `platform`, `std::env::consts::OS`, or a
-/// marketing name) into a family bucket so `macos`/`darwin`/`ios` compare
-/// equal, `windows` stands alone, and everything else is "other".
+/// marketing name) into a family bucket so `macos`/`darwin` compare equal,
+/// `windows` stands alone, `android` / `ios` have distinct mobile buckets, and
+/// everything else is "other".
 fn platform_family(p: &str) -> u8 {
     let p = p.to_ascii_lowercase();
-    if p.contains("mac") || p.contains("darwin") || p.contains("ios") {
+    if p.contains("android") {
+        3
+    } else if p.contains("ios") || p.contains("iphone") || p.contains("ipad") {
+        4
+    } else if p.contains("mac") || p.contains("darwin") {
         0
     } else if p.contains("win") {
         1
@@ -3199,6 +3212,105 @@ pub fn save_bandwidth_profiles(
         &dir.join(BANDWIDTH_PROFILES_FILE),
         &serde_json::to_vec_pretty(table)?,
     )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RelayConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub addr: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+pub fn load_relay_config(dir: &Path) -> RelayConfig {
+    let path = dir.join(RELAY_CONFIG_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return RelayConfig::default();
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load relay_config.json; using defaults");
+            RelayConfig::default()
+        }
+    }
+}
+
+pub fn save_relay_config(dir: &Path, cfg: &RelayConfig) -> Result<(), NodeStoreError> {
+    ensure_dir(dir)?;
+    let bytes = serde_json::to_vec_pretty(cfg)?;
+    atomic_write(&dir.join(RELAY_CONFIG_FILE), &bytes)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default = "default_update_auto_check")]
+    pub auto_check: bool,
+    #[serde(default = "default_update_auto_install")]
+    pub auto_install: bool,
+    #[serde(default = "default_update_check_interval_secs")]
+    pub check_interval_secs: u64,
+}
+
+fn default_update_auto_check() -> bool {
+    !cfg!(debug_assertions)
+}
+
+fn default_update_auto_install() -> bool {
+    !cfg!(debug_assertions)
+}
+
+fn default_update_check_interval_secs() -> u64 {
+    DEFAULT_UPDATE_CHECK_INTERVAL_SECS
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: default_update_auto_check(),
+            auto_install: default_update_auto_install(),
+            check_interval_secs: DEFAULT_UPDATE_CHECK_INTERVAL_SECS,
+        }
+    }
+}
+
+pub fn clamp_update_check_interval_secs(secs: u64) -> u64 {
+    secs.clamp(
+        MIN_UPDATE_CHECK_INTERVAL_SECS,
+        MAX_UPDATE_CHECK_INTERVAL_SECS,
+    )
+}
+
+pub fn load_update_config(dir: &Path) -> UpdateConfig {
+    let path = dir.join(UPDATE_CONFIG_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return UpdateConfig::default();
+    };
+    match serde_json::from_slice::<UpdateConfig>(&bytes) {
+        Ok(mut cfg) => {
+            cfg.check_interval_secs = clamp_update_check_interval_secs(cfg.check_interval_secs);
+            cfg
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load update_config.json; using defaults");
+            UpdateConfig::default()
+        }
+    }
+}
+
+pub fn save_update_config(dir: &Path, cfg: &UpdateConfig) -> Result<(), NodeStoreError> {
+    ensure_dir(dir)?;
+    let normalized = UpdateConfig {
+        auto_check: cfg.auto_check,
+        auto_install: cfg.auto_install,
+        check_interval_secs: clamp_update_check_interval_secs(cfg.check_interval_secs),
+    };
+    let bytes = serde_json::to_vec_pretty(&normalized)?;
+    atomic_write(&dir.join(UPDATE_CONFIG_FILE), &bytes)?;
     Ok(())
 }
 
@@ -4385,6 +4497,15 @@ mod tests {
             auto_pol.resolved_keymap_profile(None),
             tetherly_core::KeyMapProfile::identity()
         );
+        // Mobile peers (Android / iOS) stay identity on both Windows and macOS hosts.
+        assert_eq!(
+            auto_pol.resolved_keymap_profile(Some("android")),
+            tetherly_core::KeyMapProfile::identity()
+        );
+        assert_eq!(
+            auto_pol.resolved_keymap_profile(Some("ios")),
+            tetherly_core::KeyMapProfile::identity()
+        );
 
         // 3. Matching
         let prof_ok = PeerProfile {
@@ -5110,6 +5231,24 @@ mod tests {
             b"{corrupt-json",
             "corrupt routes.json must not be wiped on error"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_config_persistence_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tetherly-relay-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_dir(&dir).unwrap();
+
+        assert_eq!(load_relay_config(&dir), RelayConfig::default());
+        let cfg = RelayConfig {
+            enabled: true,
+            addr: Some("relay.example.com:45721".into()),
+            token: Some("secret-tok".into()),
+        };
+        save_relay_config(&dir, &cfg).unwrap();
+        assert_eq!(load_relay_config(&dir), cfg);
 
         let _ = fs::remove_dir_all(&dir);
     }

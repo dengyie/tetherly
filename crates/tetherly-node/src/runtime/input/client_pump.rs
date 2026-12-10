@@ -20,6 +20,53 @@ impl Node {
             }
         };
         self.admit_channel(&sess, None, "input")?;
+        if sess
+            .peer_hello
+            .caps
+            .iter()
+            .any(|c| c == tetherly_core::INPUT_ROLE_TARGET_CAP)
+        {
+            let sid = tetherly_core::parse_session_cap(&sess.peer_hello.caps)
+                .ok_or(tetherly_net::NetError::InputRequiresTrust)?;
+            if !self.validate_reverse_mirror_attach(&sess.peer_id, &sid, true) {
+                tracing::warn!(
+                    peer = %sess.peer_id,
+                    session_id = %sid,
+                    "rejected unauthorized reverse inputrole=target attach"
+                );
+                self.record_audit(
+                    AuditCategory::Security,
+                    AuditSeverity::Warning,
+                    "reverse_mirror_input_rejected",
+                    Some(sess.peer_id.to_string()),
+                    format!("Rejected unauthorized reverse input attach for session {sid}"),
+                    false,
+                );
+                return Err(tetherly_net::NetError::InputRequiresTrust);
+            }
+            let peer_str = sess.peer_id.to_string();
+            self.attach_remote_session_input(sess, addr);
+            if self.send_remote_session_enter().is_ok() {
+                let mut guard = self.shared.remote_session.lock().expect("remote_session");
+                if let Some(s) = guard.as_mut() {
+                    if s.state.session_id == sid
+                        && s.machine.phase == tetherly_core::RemoteSessionPhase::Streaming
+                    {
+                        let _ = s.machine.input_enabled();
+                    }
+                }
+            }
+            self.mark_reverse_mirror_attached(&sid, true);
+            self.record_audit(
+                AuditCategory::Security,
+                AuditSeverity::Notice,
+                "reverse_mirror_controlling",
+                Some(peer_str),
+                format!("Reverse mirror {sid} entered Controlling"),
+                true,
+            );
+            return Ok(());
+        }
         self.attach_input_client(sess).await;
         Ok(())
     }

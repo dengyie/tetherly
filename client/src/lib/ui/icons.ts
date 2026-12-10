@@ -92,6 +92,15 @@ const ICONS: Record<string, string> = {
   "zoom-in": '<circle cx="10" cy="10" r="7"/><path d="M10 7v6M7 10h6m8 11-6-6"/>',
   "zoom-out": '<circle cx="10" cy="10" r="7"/><path d="M7 10h6m8 11-6-6"/>',
   maximize: '<path d="M4 8V4h4m12 4V4h-4M4 16v4h4m12-4v4h-4"/>',
+  minimize: '<path d="M8 4v4H4m12-4v4h4M8 20v-4H4m12 4v-4h4"/>',
+  smartphone: '<rect x="6" y="3" width="12" height="18" rx="2"/><path d="M11 4h2m-1 13h.01"/>',
+  pin: '<path d="M15 4.5 11 8.5 7 10l-1.5 1.5 7 7L14 17l1.5-4 4-4"/><path d="m9 15-4.5 4.5"/><path d="m14.5 4 5.5 5.5"/>',
+  "pin-off": '<path d="m3 3 18 18"/><path d="m15 4.5-3.25 3.25m-2.57 1.43L7 10l-1.5 1.5 7 7L14 17l.82-2.2m1.43-2.55L19.5 9"/><path d="m9 15-4.5 4.5"/><path d="m14.5 4 5.5 5.5"/>',
+  "qr-code": '<rect x="4" y="4" width="6" height="6" rx="1"/><path d="M7 17v.01"/><rect x="14" y="4" width="6" height="6" rx="1"/><path d="M7 7v.01"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M17 7v.01M14 14h3m3 0v.01M14 14v3m0 3h3m0-3h3m0 0v3"/>',
+  "rotate-cw": '<path d="M4.05 11a8 8 0 1 1 .5 4m-.5 5v-5h5"/>',
+  "volume-up": '<path d="M15 8a5 5 0 0 1 0 8m2.7-11a9 9 0 0 1 0 14"/><path d="M6 15H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h2l3.5-4.5A.8.8 0 0 1 11 5v14a.8.8 0 0 1-1.5.5L6 15"/>',
+  "volume-down": '<path d="M15 8a5 5 0 0 1 0 8"/><path d="M6 15H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h2l3.5-4.5A.8.8 0 0 1 11 5v14a.8.8 0 0 1-1.5.5L6 15"/>',
+  camera: '<path d="M5 7h1a2 2 0 0 0 2-2 1 1 0 0 1 1-1h6a1 1 0 0 1 1 1 2 2 0 0 0 2 2h1a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2"/><circle cx="12" cy="13" r="3"/>',
 };
 
 export type IconName = keyof typeof ICONS | string;

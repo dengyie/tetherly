@@ -31,7 +31,7 @@ features: Array<string>,
  */
 lan_only: boolean, };
 
-export type LinkPath = "lan" | "overlay";
+export type LinkPath = "lan" | "overlay" | "relay";
 
 export type Device = { id: string,
 /**
@@ -105,7 +105,7 @@ export type ConnectRequest = { addr?: string, };
 
 export type BlockRequest = { reason?: string, };
 
-export type PinGrant = { pin: string, expires_in_secs: number, };
+export type PinGrant = { pin: string, expires_in_secs: number, pair_uri?: string, addrs?: Array<string>, port?: number, relay_addr?: string, device_id?: string, };
 
 export type LegacyRouteHits = { method: string, route: string,
 /**
@@ -1444,11 +1444,33 @@ export type RemoteSessionStopRequest = { reason?: string, };
 
 export type RemoteSessionPresetRequest = { preset?: string, codec?: string, scale_pct?: number, fps?: number, bitrate_kbps?: number, profile?: string, qp_max?: number, keymap?: string, };
 
-export type RemoteInputItem = { "kind": "move", x: number, y: number, } | { "kind": "button", mask: number, down: boolean, } | { "kind": "wheel", dx: number, dy: number, } | { "kind": "key", code: number, down: boolean, mods?: number, } | { "kind": "text", text: string, } | { "kind": "release_all" };
+export type RemoteInputItem = { "kind": "move", x: number, y: number, } | { "kind": "button", mask: number, down: boolean, } | { "kind": "wheel", dx: number, dy: number, } | { "kind": "key", code: number, down: boolean, mods?: number, } | { "kind": "text", text: string, } | { "kind": "release_all" } | { "kind": "touch", pointer_id: number, action: number, x: number, y: number, pressure?: number, } | { "kind": "device_action", action: number, };
 
 export type RemoteSessionInputRequest = { events: Array<RemoteInputItem>, };
 
 export type RemoteSessionInputReport = { ok: boolean, sent: number, };
 
-export type RemoteSessionStatus = { ok: boolean, active: boolean, phase: string, session_id?: string, peer_id?: string, screen_width?: number, screen_height?: number, viewer_pid?: number, preset?: string, codec?: string, keymap?: string, rtt_ms?: number, rx_frames: number, rx_bytes: number, stream_error?: string, message: string, timestamp_ms: number, };
+export type RemoteSessionStatus = { ok: boolean, active: boolean, phase: string, session_id?: string, peer_id?: string, screen_width?: number, screen_height?: number, viewer_pid?: number, preset?: string, codec?: string, keymap?: string, rtt_ms?: number, rx_frames: number, rx_bytes: number, stream_error?: string, direction?: string, allow_control?: boolean, peer_platform?: string, message: string, timestamp_ms: number, };
+
+export type RemoteSessionAudioStatus = { enabled: boolean, muted: boolean, available: boolean, backend: string, frames_tx: number, frames_rx: number, };
+
+export type RemoteSessionAudioPatch = { enabled?: boolean, muted?: boolean, };
+
+export type RelayStatus = { enabled: boolean, connected: boolean, addr?: string, has_token: boolean, last_error?: string, };
+
+export type RelayConfigPatch = { enabled?: boolean, addr?: string, token?: string, };
+
+export type AirPlayStatus = { available: boolean, binary_path?: string, running: boolean, service_name: string, rtp_port?: number, frames_rx: number, width: number, height: number, last_error?: string, };
+
+export type AirPlayStartRequest = { service_name?: string, binary_path?: string, };
+
+export type UpdatePhase = "idle" | "checking" | "available" | "downloading" | "verifying" | "installing" | "restarting" | "deferred" | "up_to_date" | "error";
+
+export type UpdateStatus = { repo: string, current_version: string, phase: UpdatePhase, auto_check: boolean, auto_install: boolean, check_interval_secs: number, can_self_update: boolean, unsupported_reason?: string, update_available: boolean, latest_tag?: string, latest_version?: string, release_url?: string, published_at?: string, release_notes?: string, active_asset?: string, bytes_downloaded: number, bytes_total: number, last_checked_ms?: number, last_error?: string, };
+
+export type UpdateConfigPatch = { auto_check?: boolean, auto_install?: boolean, check_interval_secs?: number, };
+
+export type UpdateCheckRequest = { tag?: string, };
+
+export type UpdateApplyRequest = { tag?: string, include_shell?: boolean, force?: boolean, };
 

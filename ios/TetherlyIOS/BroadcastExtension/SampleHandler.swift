@@ -1,0 +1,960 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+import AudioToolbox
+import CoreImage
+import CoreMedia
+import CoreVideo
+import Darwin
+import Foundation
+import ReplayKit
+import VideoToolbox
+
+/// ReplayKit Broadcast Upload Extension architected for the strict 50 MB iOS Extension ceiling.
+/// Scales frames via a single reused `CIContext` + `CVPixelBufferPool`, encodes H.264 via hardware
+/// `VTCompressionSession`, converts AVCC to Annex-B, captures `.audioApp` PCM S16LE chunks,
+/// and streams over the App Group Unix domain socket (`mirror.sock`) while polling reverse 5B directives.
+public final class SampleHandler: RPBroadcastSampleHandler {
+    private static var appGroupID: String {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "TetherlyAppGroupID") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "group.app.tetherly.shared"
+    }
+
+    private static let socketFileName = "mirror.sock"
+    private static let defaultMaxLongSide = 1280
+    private static let defaultBitrateBps = 2_500_000
+    private static let defaultFps = 30
+    private static let keyFrameInterval = 60
+    private static let maxAudioChunkBytes = 32_768
+
+    private static let cmdRequestIdr: UInt8 = 1
+    private static let cmdSetBitrateKbps: UInt8 = 2
+    private static let cmdStop: UInt8 = 3
+    private static let cmdSetFps: UInt8 = 4
+    private static let cmdSetScalePct: UInt8 = 5
+
+    // Single reused CIContext with intermediate caching disabled to keep memory well under 50 MB.
+    private let ciContext = CIContext(options: [
+        .cacheIntermediates: false,
+        .useSoftwareRenderer: false
+    ])
+
+    private let encodeQueue = DispatchQueue(
+        label: "app.tetherly.ios.broadcast-encode",
+        qos: .userInteractive
+    )
+    private let busyLock = NSLock()
+    private var isEncodingFrame = false
+    private var isStopping = false
+
+    private let audioBusyLock = NSLock()
+    private var isProcessingAudio = false
+
+    private var compressionSession: VTCompressionSession?
+    private var pixelBufferPool: CVPixelBufferPool?
+    private var encodedWidth: Int32 = 0
+    private var encodedHeight: Int32 = 0
+
+    private var activeMaxLongSide: Int = defaultMaxLongSide
+    private var activeBitrateBps: Int = defaultBitrateBps
+    private var activeFps: Int = defaultFps
+    private var minFrameIntervalNs: UInt64 = 0
+    private var lastEncodedFrameNs: UInt64 = 0
+    private var forceNextKeyframe = false
+
+    private var socketFd: Int32 = -1
+    private var readSource: DispatchSourceRead?
+    private var lastConnectAttemptNs: UInt64 = 0
+    private var directiveBuf = [UInt8](repeating: 0, count: 5)
+    private var directiveBufLen = 0
+
+    private var annexBScratch = Data(capacity: 256 * 1024)
+    private var framePacketScratch = Data(capacity: 256 * 1024)
+    private var pcmScratch = Data(capacity: 32 * 1024)
+    private var audioPacketScratch = Data(capacity: 32 * 1024)
+    private var audioBufferListScratch: UnsafeMutableRawPointer?
+    private var audioBufferListScratchCapacity = 0
+
+    deinit {
+        audioBufferListScratch?.deallocate()
+        audioBufferListScratch = nil
+    }
+
+    public override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        Darwin.signal(SIGPIPE, SIG_IGN)
+        busyLock.lock()
+        isStopping = false
+        busyLock.unlock()
+        encodeQueue.async { [weak self] in
+            self?.ensureSocketConnected()
+        }
+    }
+
+    public override func broadcastPaused() {
+        // Nothing queued; ReplayKit stops delivering video samples while paused.
+    }
+
+    public override func broadcastResumed() {
+        encodeQueue.async { [weak self] in
+            self?.ensureSocketConnected()
+        }
+    }
+
+    public override func broadcastFinished() {
+        busyLock.lock()
+        isEncodingFrame = false
+        isStopping = true
+        busyLock.unlock()
+
+        audioBusyLock.lock()
+        isProcessingAudio = false
+        audioBusyLock.unlock()
+
+        encodeQueue.sync {
+            tearDownEncoder()
+            closeSocket()
+        }
+    }
+
+    public override func processSampleBuffer(
+        _ sampleBuffer: CMSampleBuffer,
+        with sampleBufferType: RPSampleBufferType
+    ) {
+        busyLock.lock()
+        let stopping = isStopping
+        busyLock.unlock()
+        guard !stopping else { return }
+
+        switch sampleBufferType {
+        case .video:
+            guard let srcPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+            busyLock.lock()
+            if isEncodingFrame || isStopping {
+                busyLock.unlock()
+                return
+            }
+            isEncodingFrame = true
+            busyLock.unlock()
+
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+
+            // Retain the pixel buffer across async dispatch; `autoreleasepool` releases CI/VT temporaries immediately.
+            encodeQueue.async { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.busyLock.lock()
+                    self.isEncodingFrame = false
+                    self.busyLock.unlock()
+                }
+                autoreleasepool {
+                    self.encodeAndStreamFrame(srcPixelBuffer, pts: pts)
+                }
+            }
+
+        case .audioApp:
+            audioBusyLock.lock()
+            if isProcessingAudio {
+                audioBusyLock.unlock()
+                return
+            }
+            isProcessingAudio = true
+            audioBusyLock.unlock()
+
+            encodeQueue.async { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.audioBusyLock.lock()
+                    self.isProcessingAudio = false
+                    self.audioBusyLock.unlock()
+                }
+                autoreleasepool {
+                    self.handleAudioSampleBuffer(sampleBuffer)
+                }
+            }
+
+        case .audioMic:
+            break
+
+        @unknown default:
+            break
+        }
+    }
+
+    // MARK: - Video Encode & Stream Pipeline
+
+    private func encodeAndStreamFrame(_ srcPixelBuffer: CVPixelBuffer, pts: CMTime) {
+        guard ensureSocketConnected() else { return }
+        pollDirectives()
+        guard socketFd >= 0 else { return }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if !forceNextKeyframe,
+           minFrameIntervalNs > 0,
+           lastEncodedFrameNs > 0,
+           (nowNs &- lastEncodedFrameNs) < minFrameIntervalNs {
+            return
+        }
+
+        let srcW = CVPixelBufferGetWidth(srcPixelBuffer)
+        let srcH = CVPixelBufferGetHeight(srcPixelBuffer)
+        guard srcW > 0, srcH > 0 else { return }
+
+        let (dstW, dstH) = Self.scaledEvenDimensions(
+            width: srcW,
+            height: srcH,
+            maxLongSide: activeMaxLongSide
+        )
+
+        if compressionSession == nil || dstW != encodedWidth || dstH != encodedHeight {
+            tearDownEncoder()
+            guard configureEncoder(width: dstW, height: dstH) else { return }
+        }
+
+        guard let session = compressionSession else { return }
+
+        let bufferToEncode: CVPixelBuffer
+        if srcW == Int(dstW) && srcH == Int(dstH) {
+            // Exact match: zero-copy straight into VideoToolbox.
+            bufferToEncode = srcPixelBuffer
+        } else {
+            guard let scaled = scalePixelBuffer(srcPixelBuffer, targetWidth: Int(dstW), targetHeight: Int(dstH)) else {
+                return
+            }
+            bufferToEncode = scaled
+        }
+
+        var frameProperties: CFDictionary?
+        if forceNextKeyframe {
+            forceNextKeyframe = false
+            frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
+        }
+
+        lastEncodedFrameNs = nowNs
+
+        var flags = VTEncodeInfoFlags()
+        let status = VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: bufferToEncode,
+            presentationTimeStamp: pts,
+            duration: .invalid,
+            frameProperties: frameProperties,
+            sourceFrameRefcon: nil,
+            infoFlagsOut: &flags
+        )
+        if status != noErr {
+            tearDownEncoder()
+        }
+    }
+
+    private func configureEncoder(width: Int32, height: Int32) -> Bool {
+        var sessionOut: VTCompressionSession?
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: Self.compressionOutputCallback,
+            refcon: refcon,
+            compressionSessionOut: &sessionOut
+        )
+
+        guard createStatus == noErr, let session = sessionOut else {
+            return false
+        }
+
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_ProfileLevel,
+            value: kVTProfileLevel_H264_Baseline_AutoLevel
+        )
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            value: NSNumber(value: Self.keyFrameInterval)
+        )
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_AverageBitRate,
+            value: NSNumber(value: activeBitrateBps)
+        )
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_ExpectedFrameRate,
+            value: NSNumber(value: activeFps)
+        )
+
+        VTCompressionSessionPrepareToEncodeFrames(session)
+
+        compressionSession = session
+        encodedWidth = width
+        encodedHeight = height
+        pixelBufferPool = Self.createPixelBufferPool(width: Int(width), height: Int(height))
+        return true
+    }
+
+    private func tearDownEncoder() {
+        if let session = compressionSession {
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(session)
+            compressionSession = nil
+        }
+        pixelBufferPool = nil
+        encodedWidth = 0
+        encodedHeight = 0
+    }
+
+    private func scalePixelBuffer(
+        _ src: CVPixelBuffer,
+        targetWidth: Int,
+        targetHeight: Int
+    ) -> CVPixelBuffer? {
+        guard let pool = pixelBufferPool else { return nil }
+        var dstOut: CVPixelBuffer?
+        let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dstOut)
+        guard poolStatus == kCVReturnSuccess, let dst = dstOut else {
+            return nil
+        }
+
+        let srcW = CGFloat(CVPixelBufferGetWidth(src))
+        let srcH = CGFloat(CVPixelBufferGetHeight(src))
+        let sx = CGFloat(targetWidth) / srcW
+        let sy = CGFloat(targetHeight) / srcH
+
+        let ciImage = CIImage(cvPixelBuffer: src).transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        ciContext.render(
+            ciImage,
+            to: dst,
+            bounds: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight),
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+        return dst
+    }
+
+    private static func createPixelBufferPool(width: Int, height: Int) -> CVPixelBufferPool? {
+        let poolAttrs: [CFString: Any] = [
+            kCVPixelBufferPoolMinimumBufferCountKey: 3
+        ]
+        let pixelAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferWidthKey: width,
+            kCVPixelBufferHeightKey: height,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var poolOut: CVPixelBufferPool?
+        let status = CVPixelBufferPoolCreate(
+            kCFAllocatorDefault,
+            poolAttrs as CFDictionary,
+            pixelAttrs as CFDictionary,
+            &poolOut
+        )
+        return status == kCVReturnSuccess ? poolOut : nil
+    }
+
+    private static func scaledEvenDimensions(
+        width: Int,
+        height: Int,
+        maxLongSide: Int
+    ) -> (Int32, Int32) {
+        let longSide = max(width, height)
+        let scale = longSide > maxLongSide ? (Double(maxLongSide) / Double(longSide)) : 1.0
+        let w = max(2, (Int((Double(width) * scale).rounded()) & ~1))
+        let h = max(2, (Int((Double(height) * scale).rounded()) & ~1))
+        return (Int32(w), Int32(h))
+    }
+
+    // MARK: - VTCompressionOutputCallback (AVCC -> Annex-B -> Unix Socket)
+
+    private static let compressionOutputCallback: VTCompressionOutputCallback = {
+        outputCallbackRefCon,
+        _,
+        status,
+        infoFlags,
+        sampleBuffer in
+        guard status == noErr,
+              !infoFlags.contains(.frameDropped),
+              let refcon = outputCallbackRefCon,
+              let sampleBuffer,
+              CMSampleBufferDataIsReady(sampleBuffer) else {
+            return
+        }
+        let handler = Unmanaged<SampleHandler>.fromOpaque(refcon).takeUnretainedValue()
+        handler.encodeQueue.async {
+            autoreleasepool {
+                handler.handleEncodedSampleBuffer(sampleBuffer)
+            }
+        }
+    }
+
+    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        guard socketFd >= 0 else { return }
+
+        let isIDR = Self.isKeyFrame(sampleBuffer)
+        annexBScratch.removeAll(keepingCapacity: true)
+
+        if isIDR, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            appendH264ParameterSets(from: formatDesc, into: &annexBScratch)
+        }
+
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        guard appendAVCCAsAnnexB(from: blockBuffer, into: &annexBScratch), !annexBScratch.isEmpty else {
+            return
+        }
+
+        let w = UInt16(clamping: max(0, encodedWidth))
+        let h = UInt16(clamping: max(0, encodedHeight))
+        writeFramePacket(isIDR: isIDR, width: w, height: h, annexB: annexBScratch)
+    }
+
+    private static func isKeyFrame(_ sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer,
+            createIfNecessary: false
+        ) as? [[CFString: Any]], let first = attachments.first else {
+            return true
+        }
+        let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+        return !notSync
+    }
+
+    private func appendH264ParameterSets(from formatDesc: CMFormatDescription, into out: inout Data) {
+        var paramCount = 0
+        let countStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            formatDesc,
+            parameterSetIndex: 0,
+            parameterSetPointerOut: nil,
+            parameterSetSizeOut: nil,
+            parameterSetCountOut: &paramCount,
+            nalUnitHeaderLengthOut: nil
+        )
+        guard countStatus == noErr, paramCount > 0 else { return }
+
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        for idx in 0..<paramCount {
+            var ptr: UnsafePointer<UInt8>?
+            var size = 0
+            let status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDesc,
+                parameterSetIndex: idx,
+                parameterSetPointerOut: &ptr,
+                parameterSetSizeOut: &size,
+                parameterSetCountOut: nil,
+                nalUnitHeaderLengthOut: nil
+            )
+            if status == noErr, let ptr, size > 0 {
+                out.append(contentsOf: startCode)
+                out.append(ptr, count: size)
+            }
+        }
+    }
+
+    private func appendAVCCAsAnnexB(from blockBuffer: CMBlockBuffer, into out: inout Data) -> Bool {
+        let totalLength = CMBlockBufferGetDataLength(blockBuffer)
+        guard totalLength >= 4 else { return false }
+
+        var lengthAtOffset = 0
+        var totalCheck = 0
+        var rawPtr: UnsafeMutablePointer<CChar>?
+        let ptrStatus = CMBlockBufferGetDataPointer(
+            blockBuffer,
+            atOffset: 0,
+            lengthAtOffsetOut: &lengthAtOffset,
+            totalLengthOut: &totalCheck,
+            dataPointerOut: &rawPtr
+        )
+
+        if ptrStatus == kCMBlockBufferNoErr, lengthAtOffset == totalLength, let rawPtr {
+            rawPtr.withMemoryRebound(to: UInt8.self, capacity: totalLength) { bytes in
+                convertAVCCBytes(bytes, length: totalLength, into: &out)
+            }
+            return true
+        }
+
+        // Fallback for non-contiguous CMBlockBuffer
+        var contiguous = [UInt8](repeating: 0, count: totalLength)
+        let copyStatus = contiguous.withUnsafeMutableBytes { dst -> OSStatus in
+            guard let base = dst.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+            return CMBlockBufferCopyDataBytes(
+                blockBuffer,
+                atOffset: 0,
+                dataLength: totalLength,
+                destination: base
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return false }
+        contiguous.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress {
+                convertAVCCBytes(base, length: totalLength, into: &out)
+            }
+        }
+        return true
+    }
+
+    private func convertAVCCBytes(_ bytes: UnsafePointer<UInt8>, length: Int, into out: inout Data) {
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        var offset = 0
+        while offset + 4 <= length {
+            let nalLen = (Int(bytes[offset]) << 24)
+                | (Int(bytes[offset + 1]) << 16)
+                | (Int(bytes[offset + 2]) << 8)
+                | Int(bytes[offset + 3])
+            offset += 4
+            guard nalLen > 0, nalLen <= length - offset else { break }
+            out.append(contentsOf: startCode)
+            out.append(bytes.advanced(by: offset), count: nalLen)
+            offset += nalLen
+        }
+    }
+
+    // MARK: - App Audio Capture (.audioApp -> S16LE -> Unix Socket)
+
+    private func handleAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        guard ensureSocketConnected() else { return }
+        pollDirectives()
+        guard socketFd >= 0 else { return }
+
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
+            return
+        }
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM else { return }
+
+        let sampleRate = UInt32(asbd.mSampleRate.rounded())
+        guard (8_000...192_000).contains(sampleRate) else { return }
+
+        let srcChannels = Int(asbd.mChannelsPerFrame)
+        guard srcChannels >= 1 else { return }
+
+        let bitsPerChannel = Int(asbd.mBitsPerChannel)
+        let flags = asbd.mFormatFlags
+        let isFloat = (flags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (flags & kAudioFormatFlagIsSignedInteger) != 0
+        let isBigEndian = (flags & kAudioFormatFlagIsBigEndian) != 0
+        let isNonInterleaved = (flags & kAudioFormatFlagIsNonInterleaved) != 0
+
+        guard (isFloat && bitsPerChannel == 32) || (!isFloat && isSignedInt && bitsPerChannel == 16) else {
+            return
+        }
+
+        var neededSize = 0
+        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard sizeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size else {
+            return
+        }
+
+        if audioBufferListScratchCapacity < neededSize {
+            audioBufferListScratch?.deallocate()
+            audioBufferListScratch = UnsafeMutableRawPointer.allocate(
+                byteCount: neededSize,
+                alignment: MemoryLayout<AudioBufferList>.alignment
+            )
+            audioBufferListScratchCapacity = neededSize
+        }
+        guard let ablRaw = audioBufferListScratch else { return }
+        let ablPtr = ablRaw.assumingMemoryBound(to: AudioBufferList.self)
+
+        var retainedBlockBuffer: CMBlockBuffer?
+        let listStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &retainedBlockBuffer
+        )
+        guard listStatus == noErr else { return }
+        _ = retainedBlockBuffer
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        let outChannels = min(srcChannels, 2)
+        let bytesPerSample = bitsPerChannel / 8
+
+        pcmScratch.removeAll(keepingCapacity: true)
+
+        if !isNonInterleaved {
+            guard let firstBuf = buffers.first,
+                  let rawPtr = firstBuf.mData else {
+                return
+            }
+            let byteCount = Int(firstBuf.mDataByteSize)
+            let frameCount = byteCount / (srcChannels * bytesPerSample)
+            guard frameCount > 0 else { return }
+
+            let srcBytes = rawPtr.assumingMemoryBound(to: UInt8.self)
+            if !isFloat && !isBigEndian && srcChannels <= 2 && bitsPerChannel == 16 {
+                pcmScratch.append(srcBytes, count: frameCount * srcChannels * 2)
+            } else {
+                for frame in 0..<frameCount {
+                    for ch in 0..<outChannels {
+                        let offset = (frame * srcChannels + ch) * bytesPerSample
+                        let sample = Self.readPCMAsInt16(
+                            srcBytes,
+                            offset: offset,
+                            isFloat: isFloat,
+                            isBigEndian: isBigEndian
+                        )
+                        let u16 = UInt16(bitPattern: sample)
+                        pcmScratch.append(UInt8(u16 & 0xFF))
+                        pcmScratch.append(UInt8(u16 >> 8))
+                    }
+                }
+            }
+        } else {
+            guard buffers.count >= outChannels else { return }
+            var frameCount = Int.max
+            for ch in 0..<outChannels {
+                guard buffers[ch].mData != nil else { return }
+                let chFrames = Int(buffers[ch].mDataByteSize) / bytesPerSample
+                frameCount = min(frameCount, chFrames)
+            }
+            guard frameCount > 0, frameCount != Int.max else { return }
+
+            for frame in 0..<frameCount {
+                for ch in 0..<outChannels {
+                    guard let chPtr = buffers[ch].mData else { return }
+                    let chBytes = chPtr.assumingMemoryBound(to: UInt8.self)
+                    let sample = Self.readPCMAsInt16(
+                        chBytes,
+                        offset: frame * bytesPerSample,
+                        isFloat: isFloat,
+                        isBigEndian: isBigEndian
+                    )
+                    let u16 = UInt16(bitPattern: sample)
+                    pcmScratch.append(UInt8(u16 & 0xFF))
+                    pcmScratch.append(UInt8(u16 >> 8))
+                }
+            }
+        }
+
+        guard !pcmScratch.isEmpty else { return }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let basePtsUs: UInt64
+        if pts.isValid && pts.isNumeric && pts.seconds >= 0 {
+            basePtsUs = UInt64((pts.seconds * 1_000_000.0).rounded())
+        } else {
+            basePtsUs = DispatchTime.now().uptimeNanoseconds / 1_000
+        }
+
+        let frameBytes = outChannels * 2
+        let alignedMaxChunk = (Self.maxAudioChunkBytes / frameBytes) * frameBytes
+        var offset = 0
+        let total = pcmScratch.count
+        let rateF = Double(sampleRate)
+
+        while offset < total {
+            let chunkLen = min(alignedMaxChunk, total - offset)
+            let frameOffset = offset / frameBytes
+            let chunkPtsUs = basePtsUs &+ UInt64((Double(frameOffset) / rateF) * 1_000_000.0)
+            writeAudioPacket(
+                ptsUs: chunkPtsUs,
+                sampleRate: sampleRate,
+                channels: UInt8(outChannels),
+                pcm: pcmScratch,
+                range: offset..<(offset + chunkLen)
+            )
+            offset += chunkLen
+        }
+    }
+
+    private static func readPCMAsInt16(
+        _ bytes: UnsafePointer<UInt8>,
+        offset: Int,
+        isFloat: Bool,
+        isBigEndian: Bool
+    ) -> Int16 {
+        if isFloat {
+            let bits: UInt32
+            if isBigEndian {
+                bits = (UInt32(bytes[offset]) << 24)
+                    | (UInt32(bytes[offset + 1]) << 16)
+                    | (UInt32(bytes[offset + 2]) << 8)
+                    | UInt32(bytes[offset + 3])
+            } else {
+                bits = UInt32(bytes[offset])
+                    | (UInt32(bytes[offset + 1]) << 8)
+                    | (UInt32(bytes[offset + 2]) << 16)
+                    | (UInt32(bytes[offset + 3]) << 24)
+            }
+            let f = Float(bitPattern: bits)
+            guard f.isFinite else { return 0 }
+            let clamped = min(max(f, -1.0), 1.0)
+            if clamped <= -1.0 { return Int16.min }
+            if clamped >= 1.0 { return Int16.max }
+            return Int16((clamped * 32767.0).rounded())
+        } else {
+            let u16: UInt16
+            if isBigEndian {
+                u16 = (UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1])
+            } else {
+                u16 = UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+            }
+            return Int16(bitPattern: u16)
+        }
+    }
+
+    // MARK: - App Group Unix Domain Socket Client & Reverse Directives
+
+    @discardableResult
+    private func ensureSocketConnected() -> Bool {
+        if socketFd >= 0 { return true }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if nowNs - lastConnectAttemptNs < 250_000_000 {
+            return false
+        }
+        lastConnectAttemptNs = nowNs
+
+        guard let containerURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: Self.appGroupID
+        ) else {
+            return false
+        }
+
+        let sockPath = containerURL.appendingPathComponent(Self.socketFileName).path
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+
+        var noSigPipe: Int32 = 1
+        Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+
+        let pathBytes = Array(sockPath.utf8)
+        let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count < maxSunPath else {
+            Darwin.close(fd)
+            return false
+        }
+
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            _ = raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (idx, b) in pathBytes.enumerated() {
+                raw[idx] = b
+            }
+        }
+
+        let res = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard res == 0 else {
+            Darwin.close(fd)
+            return false
+        }
+
+        socketFd = fd
+        directiveBufLen = 0
+
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: encodeQueue)
+        src.setEventHandler { [weak self] in
+            self?.pollDirectives()
+        }
+        src.setCancelHandler {
+            Darwin.close(fd)
+        }
+        readSource = src
+        src.resume()
+        return true
+    }
+
+    private func pollDirectives() {
+        while socketFd >= 0 {
+            let remaining = directiveBuf.count - directiveBufLen
+            let n = directiveBuf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.recv(
+                    socketFd,
+                    base.advanced(by: directiveBufLen),
+                    remaining,
+                    MSG_DONTWAIT
+                )
+            }
+            if n > 0 {
+                directiveBufLen += n
+                if directiveBufLen == 5 {
+                    let cmd = directiveBuf[0]
+                    let arg = UInt32(directiveBuf[1])
+                        | (UInt32(directiveBuf[2]) << 8)
+                        | (UInt32(directiveBuf[3]) << 16)
+                        | (UInt32(directiveBuf[4]) << 24)
+                    directiveBufLen = 0
+                    applyDirective(cmd: cmd, arg: arg)
+                }
+            } else if n == 0 {
+                closeSocket()
+                return
+            } else {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { break }
+                closeSocket()
+                return
+            }
+        }
+    }
+
+    private func applyDirective(cmd: UInt8, arg: UInt32) {
+        switch cmd {
+        case Self.cmdRequestIdr:
+            forceNextKeyframe = true
+
+        case Self.cmdSetBitrateKbps:
+            let clampedKbps = min(max(Int(arg), 300), 16_000)
+            activeBitrateBps = clampedKbps * 1000
+            if let session = compressionSession {
+                VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_AverageBitRate,
+                    value: NSNumber(value: activeBitrateBps)
+                )
+            }
+
+        case Self.cmdStop:
+            busyLock.lock()
+            isStopping = true
+            busyLock.unlock()
+            tearDownEncoder()
+            closeSocket()
+            finishBroadcastWithError(
+                NSError(
+                    domain: "app.tetherly.ios.broadcast",
+                    code: 0,
+                    userInfo: [NSLocalizedDescriptionKey: "已停止屏幕广播投屏"]
+                )
+            )
+
+        case Self.cmdSetFps:
+            let clampedFps = min(max(Int(arg), 5), 60)
+            activeFps = clampedFps
+            minFrameIntervalNs = UInt64(1_000_000_000 / clampedFps)
+            if let session = compressionSession {
+                VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_ExpectedFrameRate,
+                    value: NSNumber(value: activeFps)
+                )
+            }
+
+        case Self.cmdSetScalePct:
+            let clampedPct = min(max(Int(arg), 25), 100)
+            activeMaxLongSide = max(320, (Self.defaultMaxLongSide * clampedPct) / 100)
+
+        default:
+            break
+        }
+    }
+
+    private func writeFramePacket(isIDR: Bool, width: UInt16, height: UInt16, annexB: Data) {
+        guard socketFd >= 0 else { return }
+
+        framePacketScratch.removeAll(keepingCapacity: true)
+        var lenLE = UInt32(annexB.count).littleEndian
+        var wLE = width.littleEndian
+        var hLE = height.littleEndian
+        let kindByte: UInt8 = isIDR ? 1 : 0
+
+        withUnsafeBytes(of: &lenLE) { framePacketScratch.append(contentsOf: $0) }
+        framePacketScratch.append(kindByte)
+        withUnsafeBytes(of: &wLE) { framePacketScratch.append(contentsOf: $0) }
+        withUnsafeBytes(of: &hLE) { framePacketScratch.append(contentsOf: $0) }
+        framePacketScratch.append(annexB)
+
+        sendAll(framePacketScratch)
+    }
+
+    private func writeAudioPacket(
+        ptsUs: UInt64,
+        sampleRate: UInt32,
+        channels: UInt8,
+        pcm: Data,
+        range: Range<Int>
+    ) {
+        guard socketFd >= 0 else { return }
+
+        audioPacketScratch.removeAll(keepingCapacity: true)
+        let payloadLen = 13 + range.count
+        var lenLE = UInt32(payloadLen).littleEndian
+        var zero16: UInt16 = 0
+        var ptsLE = ptsUs.littleEndian
+        var rateLE = sampleRate.littleEndian
+
+        withUnsafeBytes(of: &lenLE) { audioPacketScratch.append(contentsOf: $0) }
+        audioPacketScratch.append(2) // kind = audioPCM
+        withUnsafeBytes(of: &zero16) { audioPacketScratch.append(contentsOf: $0) }
+        withUnsafeBytes(of: &zero16) { audioPacketScratch.append(contentsOf: $0) }
+        withUnsafeBytes(of: &ptsLE) { audioPacketScratch.append(contentsOf: $0) }
+        withUnsafeBytes(of: &rateLE) { audioPacketScratch.append(contentsOf: $0) }
+        audioPacketScratch.append(channels)
+        audioPacketScratch.append(pcm[range])
+
+        sendAll(audioPacketScratch)
+    }
+
+    private func sendAll(_ packet: Data) {
+        guard socketFd >= 0 else { return }
+        let total = packet.count
+        var sent = 0
+        let ok = packet.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            while sent < total {
+                let n = Darwin.send(socketFd, base.advanced(by: sent), total - sent, 0)
+                if n > 0 {
+                    sent += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+
+        if !ok {
+            closeSocket()
+        }
+    }
+
+    private func closeSocket() {
+        directiveBufLen = 0
+        if let src = readSource {
+            readSource = nil
+            socketFd = -1
+            src.cancel()
+        } else if socketFd >= 0 {
+            Darwin.close(socketFd)
+            socketFd = -1
+        }
+    }
+}

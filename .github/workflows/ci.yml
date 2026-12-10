@@ -91,6 +91,41 @@ jobs:
         working-directory: android
         run: gradle :app:assembleDebug --no-daemon --stacktrace
 
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@v2
+      - name: verify C-ABI header syntax
+        run: clang -fsyntax-only -x c -std=c11 -Wall -Wextra -Werror crates/tetherly-android/include/tetherly_mobile.h
+      - name: build iOS simulator staticlib and verify C-ABI symbols
+        run: |
+          rustup target add aarch64-apple-ios-sim
+          cargo rustc --target aarch64-apple-ios-sim -p tetherly-android --lib --locked -- --crate-type=staticlib
+          LIB_PATH="target/aarch64-apple-ios-sim/debug/libtetherly_android.a"
+          test -f "$LIB_PATH"
+          HEADER_SYMS="$(grep -oE '\btetherly_[a-z0-9_]+\(' crates/tetherly-android/include/tetherly_mobile.h | tr -d '(' | sort -u)"
+          HEADER_COUNT="$(echo "$HEADER_SYMS" | wc -l | tr -d ' ')"
+          test "$HEADER_COUNT" -eq 45
+          HOST_TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
+          LLVM_NM="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/llvm-nm"
+          EXPORTED_SYMS="$("$LLVM_NM" --extern-only --defined-only "$LIB_PATH")"
+          for sym in $HEADER_SYMS; do
+            echo "$EXPORTED_SYMS" | grep -qE "[[:space:]]_?${sym}$" || { echo "Missing C-ABI symbol: $sym"; exit 1; }
+          done
+      - name: run TetherlyIOSCore Swift unit tests
+        run: swift test --package-path ios/TetherlyIOSCore
+      - name: build TetherlyIOS Swift package for iOS Simulator
+        run: |
+          cd ios/TetherlyIOS
+          xcodebuild build -scheme TetherlyIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+      - name: typecheck BroadcastExtension SampleHandler
+        run: xcrun --sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios16.0-simulator ios/TetherlyIOS/BroadcastExtension/SampleHandler.swift
+
   deny:
     runs-on: ubuntu-latest
     steps:

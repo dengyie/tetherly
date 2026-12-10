@@ -92,6 +92,7 @@ fn cfg(
         screen_display_id: 0,
         screen_sink: None,
         input_sink: None,
+        relay: tetherly_node::store::RelayConfig::default(),
     }
 }
 
@@ -3414,4 +3415,1663 @@ async fn m6_21_displays_unicode_and_legacy_peer_compat() {
     wait_session_gone(&host, Duration::from_secs(5)).await;
     host.shutdown();
     visitor.shutdown();
+}
+
+async fn pair_mobile_client_with_desktop(
+    desktop: &Node,
+    mobile_id: tetherly_crypto::Identity,
+    caps: Vec<String>,
+) -> (
+    tetherly_net::session::ActiveSession,
+    Arc<std::sync::Mutex<tetherly_core::MemoryTrustStore>>,
+) {
+    let pin_digits = tetherly_core::pin::parse_pin("25170394").expect("parse pin");
+    desktop.set_pin(pin_digits);
+    let trust = Arc::new(std::sync::Mutex::new(
+        tetherly_core::MemoryTrustStore::default(),
+    ));
+    let addr = SocketAddr::from(([127, 0, 0, 1], desktop.control_port()));
+    let stream = TcpStream::connect(addr).await.expect("connect 45717");
+    let cfg = SessionConfig {
+        identity: mobile_id,
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: Some(pin_digits),
+        pin_created_ms: tetherly_core::ports::SystemClock.unix_ms(),
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: false,
+        screen_only: false,
+        caps: Some(caps),
+    };
+    use tetherly_core::ports::Clock;
+    let _ = cfg.clock.unix_ms();
+    let sess = dial_session(stream, addr, &cfg).await.expect("pair 45717");
+    (sess, trust)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m7_1_mobile_reverse_push_mirror_streams_h264_and_receives_control() {
+    let (da, _ga) = temp_dir("m7-1-desktop");
+    let desktop = Node::start(cfg(da, "desktop", None)).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x41; 32], [0x42; 32]);
+    let mobile_dev_id = mobile_id.device_id().clone();
+    let caps = vec![
+        "notify".into(),
+        "screen".into(),
+        "screencodecs=h264".into(),
+        "input".into(),
+        tetherly_core::input_units_cap(),
+        tetherly_core::INPUT_UNICODE_CAP.into(),
+        tetherly_core::INPUT_TOUCH_CAP.into(),
+        tetherly_core::MOBILE_ACTIONS_CAP.into(),
+        tetherly_core::REVERSE_MIRROR_CAP.into(),
+    ];
+    let (mut ctrl_sess, trust) =
+        pair_mobile_client_with_desktop(&desktop, mobile_id.clone(), caps).await;
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    // 1. Phone requests PushMirror on 45717.
+    let sid = "rs-mobile-push-1";
+    let req = tetherly_core::RemoteSessionRequestFrame {
+        session_id: sid.into(),
+        client_device_id: mobile_dev_id.to_string(),
+        reason: tetherly_core::RemoteSessionReason::UserInitiated,
+        timestamp_ms: 1000,
+        direction: Some(tetherly_core::RemoteSessionDirection::PushMirror),
+        allow_control: Some(true),
+        screen_width: Some(1080),
+        screen_height: Some(2400),
+        keymap_profile: Some("identity".into()),
+    };
+    ctrl_sess
+        .send_bounded(req.to_frame().unwrap())
+        .await
+        .unwrap();
+
+    let resp = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .expect("resp timeout")
+            .expect("resp frame");
+        if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_RESP {
+            break tetherly_core::RemoteSessionRespFrame::from_frame(&f).unwrap();
+        }
+    };
+    assert!(resp.accepted, "push mirror must be accepted");
+    assert_eq!(resp.session_id, sid);
+
+    // 2. Phone dials 45720 with screenrole=source + session=<sid>.
+    let scr_addr = SocketAddr::from(([127, 0, 0, 1], desktop.screen_port()));
+    let scr_stream = TcpStream::connect(scr_addr).await.unwrap();
+    let scr_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: true,
+        caps: Some(vec![
+            "screen".into(),
+            "screencodecs=h264".into(),
+            tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg)
+        .await
+        .expect("reverse 45720 connect");
+
+    // 3. Phone dials 45719 with inputrole=target + session=<sid>.
+    let inp_addr = SocketAddr::from(([127, 0, 0, 1], desktop.input_port()));
+    let inp_stream = TcpStream::connect(inp_addr).await.unwrap();
+    let inp_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: false,
+        caps: Some(vec![
+            "input".into(),
+            tetherly_core::input_units_cap(),
+            tetherly_core::INPUT_UNICODE_CAP.into(),
+            tetherly_core::INPUT_TOUCH_CAP.into(),
+            tetherly_core::MOBILE_ACTIONS_CAP.into(),
+            tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg)
+        .await
+        .expect("reverse 45719 connect");
+
+    wait_session_controlling(&desktop, Duration::from_secs(5)).await;
+
+    // Arm WebCodecs H.264 consumer on desktop, then push Annex-B IDR from phone.
+    let desk_h264 = desktop.clone_handle();
+    let h264_waiter = tokio::spawn(async move {
+        desk_h264
+            .wait_screen_h264_chunk(0, Duration::from_secs(3))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let annex_b = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, // SPS
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, // PPS
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, // IDR
+    ];
+    let rect = tetherly_core::ScreenRect::new(0, 0, 1080, 2400).unwrap();
+    let sf = tetherly_core::ScreenFrame {
+        seq: 1,
+        rect,
+        format: tetherly_core::PixelFormat::Rgba8,
+        codec_tag: tetherly_core::SCREEN_COMPRESS_H264,
+        stride: 0,
+        bytes: annex_b.clone(),
+    };
+    for f in sf.to_frames().unwrap() {
+        scr_sess.send_bounded(f).await.unwrap();
+    }
+
+    let got_chunk = h264_waiter
+        .await
+        .unwrap()
+        .expect("desktop must receive phone H.264 chunk");
+    assert!(got_chunk.len() > 36);
+    assert_eq!(&got_chunk[36..], annex_b.as_slice());
+
+    // Desktop sends Touch + DeviceAction back to phone over 45719.
+    desktop
+        .remote_session_send_touch(0, tetherly_core::TOUCH_ACTION_DOWN, 5400, 1200, 65535)
+        .unwrap();
+    desktop
+        .remote_session_send_device_action(tetherly_core::DEVICE_ACTION_BACK)
+        .unwrap();
+
+    let mut saw_touch = false;
+    let mut saw_action = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while (!saw_touch || !saw_action) && std::time::Instant::now() < deadline {
+        if let Ok(Ok(f)) =
+            tokio::time::timeout(Duration::from_millis(200), inp_sess.recv_inner()).await
+        {
+            if let Ok(ev) = tetherly_core::InputEvent::from_frame(&f) {
+                match ev.kind {
+                    tetherly_core::InputKind::Touch {
+                        pointer_id: 0,
+                        action: 0,
+                        x: 5400,
+                        y: 1200,
+                        ..
+                    } => saw_touch = true,
+                    tetherly_core::InputKind::DeviceAction { action: 1 } => saw_action = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_touch, "phone must receive Touch event from desktop");
+    assert!(saw_action, "phone must receive DeviceAction from desktop");
+
+    desktop.remote_session_stop("m7_1 done").await.unwrap();
+    desktop.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m7_2_unauthorized_reverse_screen_and_input_roles_rejected() {
+    let (da, _ga) = temp_dir("m7-2-desktop");
+    let desktop = Node::start(cfg(da, "desktop", None)).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x51; 32], [0x52; 32]);
+    let (_ctrl_sess, trust) =
+        pair_mobile_client_with_desktop(&desktop, mobile_id.clone(), vec!["notify".into()]).await;
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    // Attempt reverse 45720 WITHOUT negotiating PushMirror/PullMirror first.
+    let scr_addr = SocketAddr::from(([127, 0, 0, 1], desktop.screen_port()));
+    let scr_stream = TcpStream::connect(scr_addr).await.unwrap();
+    let scr_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Rogue-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: true,
+        caps: Some(vec![
+            "screen".into(),
+            tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+            tetherly_core::session_cap("forged-sid"),
+        ]),
+    };
+    let mut scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg).await.unwrap();
+    // Server must close the connection cleanly without attaching viewer!
+    let closed = tokio::time::timeout(Duration::from_secs(2), scr_sess.recv_inner()).await;
+    assert!(
+        matches!(closed, Ok(Err(_))),
+        "unauthorized screenrole=source must be dropped by server: {closed:?}"
+    );
+    assert!(desktop.remote_session_status().is_none());
+
+    // Attempt reverse 45719 WITHOUT authorization.
+    let inp_addr = SocketAddr::from(([127, 0, 0, 1], desktop.input_port()));
+    let inp_stream = TcpStream::connect(inp_addr).await.unwrap();
+    let inp_cfg = SessionConfig {
+        identity: mobile_id,
+        name: "Rogue-Phone".into(),
+        platform: "android".into(),
+        trust,
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: false,
+        caps: Some(vec![
+            "input".into(),
+            tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+            tetherly_core::session_cap("forged-sid"),
+        ]),
+    };
+    let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg).await.unwrap();
+    let inp_closed = tokio::time::timeout(Duration::from_secs(2), inp_sess.recv_inner()).await;
+    assert!(
+        matches!(inp_closed, Ok(Err(_))),
+        "unauthorized inputrole=target must be dropped by server: {inp_closed:?}"
+    );
+
+    desktop.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m7_3_mobile_pull_mirror_from_desktop_initiates_reverse_attach() {
+    let (da, _ga) = temp_dir("m7-3-desktop");
+    let desktop = Node::start(cfg(da, "desktop", None)).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x61; 32], [0x62; 32]);
+    let mobile_dev_id = mobile_id.device_id().clone();
+    let caps = vec![
+        "notify".into(),
+        "screen".into(),
+        "screencodecs=h264".into(),
+        "input".into(),
+        tetherly_core::input_units_cap(),
+        tetherly_core::REVERSE_MIRROR_CAP.into(),
+    ];
+    let (mut ctrl_sess, trust) =
+        pair_mobile_client_with_desktop(&desktop, mobile_id.clone(), caps).await;
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    let desk_scr_port = desktop.screen_port();
+    let desk_inp_port = desktop.input_port();
+    let mobile_task = tokio::spawn(async move {
+        let req = loop {
+            let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+                .await
+                .unwrap()
+                .unwrap();
+            if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_REQUEST {
+                break tetherly_core::RemoteSessionRequestFrame::from_frame(&f).unwrap();
+            }
+        };
+        assert_eq!(
+            req.effective_direction(),
+            tetherly_core::RemoteSessionDirection::PullMirror
+        );
+
+        let resp = tetherly_core::RemoteSessionRespFrame {
+            session_id: req.session_id.clone(),
+            accepted: true,
+            reject_reason: None,
+            screen_width: 1080,
+            screen_height: 2400,
+            keymap_profile: Some("identity".into()),
+            timestamp_ms: 2000,
+        };
+        ctrl_sess
+            .send_bounded(resp.to_frame().unwrap())
+            .await
+            .unwrap();
+
+        let scr_addr = SocketAddr::from(([127, 0, 0, 1], desk_scr_port));
+        let scr_stream = TcpStream::connect(scr_addr).await.unwrap();
+        let scr_cfg = SessionConfig {
+            identity: mobile_id.clone(),
+            name: "Pixel-Phone".into(),
+            platform: "android".into(),
+            trust: Arc::clone(&trust),
+            lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+            tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+            pin: None,
+            pin_created_ms: 0,
+            clock: Arc::new(tetherly_core::ports::SystemClock),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_override: None,
+            resume_only: true,
+            screen_only: true,
+            caps: Some(vec![
+                "screen".into(),
+                "screencodecs=h264".into(),
+                tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+                tetherly_core::session_cap(&req.session_id),
+            ]),
+        };
+        let mut scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg).await.unwrap();
+
+        let inp_addr = SocketAddr::from(([127, 0, 0, 1], desk_inp_port));
+        let inp_stream = TcpStream::connect(inp_addr).await.unwrap();
+        let inp_cfg = SessionConfig {
+            identity: mobile_id,
+            name: "Pixel-Phone".into(),
+            platform: "android".into(),
+            trust,
+            lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+            tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+            pin: None,
+            pin_created_ms: 0,
+            clock: Arc::new(tetherly_core::ports::SystemClock),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_override: None,
+            resume_only: true,
+            screen_only: false,
+            caps: Some(vec![
+                "input".into(),
+                tetherly_core::input_units_cap(),
+                tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+                tetherly_core::session_cap(&req.session_id),
+            ]),
+        };
+        let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg).await.unwrap();
+
+        // Keep channels alive until desktop finishes start + stop.
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                tokio::select! {
+                    _ = scr_sess.recv_inner() => {}
+                    r = inp_sess.recv_inner() => {
+                        if r.is_err() { break; }
+                    }
+                    r = ctrl_sess.recv_inner() => {
+                        if let Ok(f) = r {
+                            if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_CLOSE {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    });
+
+    let rep = desktop
+        .remote_session_start_with_options(
+            &mobile_dev_id.to_string(),
+            tetherly_core::RemoteSessionReason::UserInitiated,
+            true,
+            Some("smooth"),
+        )
+        .await
+        .expect("desktop pull mirror start");
+    assert!(rep.ok);
+    assert_eq!(rep.screen_width, Some(1080));
+    assert_eq!(rep.screen_height, Some(2400));
+
+    desktop.remote_session_stop("m7_3 done").await.unwrap();
+    let _ = mobile_task.await;
+    desktop.shutdown();
+}
+
+#[test]
+fn m7_4_android_auto_keymap_stays_identity() {
+    let pol = tetherly_node::store::InputTunnelPolicy {
+        keymap: Some("auto".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        pol.resolved_keymap_profile(Some("android")),
+        tetherly_core::KeyMapProfile::identity()
+    );
+    assert_eq!(
+        pol.resolved_keymap_profile(Some("ios")),
+        tetherly_core::KeyMapProfile::identity()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m7_5_v1_http_mobile_touch_device_action_and_pin_pair_uri() {
+    let (da, _ga) = temp_dir("m7-5-desktop");
+    let desktop = Node::start(cfg(da, "desktop", None)).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+
+    let ui_port = tetherly_node::uihttp::bind_and_spawn(desktop.clone_handle(), 0)
+        .await
+        .unwrap();
+    let client_token = tetherly_node::apitoken::read_client(desktop.data_dir())
+        .expect("client.token must be minted beside uihttp");
+
+    // 1. POST /api/v1/pairing/pin/rotate & GET /api/v1/pairing/pin expose port, addrs, and pair_uri.
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/pairing/pin/rotate",
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(st, 201, "{}", String::from_utf8_lossy(&body));
+    let rotated: tetherly_api::PinGrant = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rotated.port, Some(desktop.control_port()));
+    let rotated_addrs = rotated.addrs.as_ref().expect("addrs must be present");
+    if !rotated_addrs.is_empty() {
+        let uri = rotated
+            .pair_uri
+            .as_deref()
+            .expect("pair_uri must be present when non-loopback IPs exist");
+        assert!(uri.starts_with("tetherly://pair?addrs="), "uri={uri}");
+        assert!(
+            uri.contains(&format!("&port={}", desktop.control_port())),
+            "uri={uri}"
+        );
+        assert!(uri.contains("&pin="), "uri={uri}");
+        assert!(uri.contains("&name="), "uri={uri}");
+    } else {
+        assert!(rotated.pair_uri.is_none());
+    }
+
+    let (st, _, body) =
+        v1_raw_http(ui_port, &client_token, "GET", "/api/v1/pairing/pin", None).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let fetched: tetherly_api::PinGrant = serde_json::from_slice(&body).unwrap();
+    assert_eq!(fetched.pin, rotated.pin);
+    assert_eq!(fetched.port, rotated.port);
+    assert_eq!(fetched.addrs, rotated.addrs);
+    assert_eq!(fetched.pair_uri, rotated.pair_uri);
+
+    // 2. Pair Android phone and establish PushMirror session.
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x71; 32], [0x72; 32]);
+    let mobile_dev_id = mobile_id.device_id().clone();
+    let caps = vec![
+        "notify".into(),
+        "screen".into(),
+        "screencodecs=h264".into(),
+        "input".into(),
+        tetherly_core::input_units_cap(),
+        tetherly_core::INPUT_UNICODE_CAP.into(),
+        tetherly_core::INPUT_TOUCH_CAP.into(),
+        tetherly_core::MOBILE_ACTIONS_CAP.into(),
+        tetherly_core::REVERSE_MIRROR_CAP.into(),
+    ];
+    let (mut ctrl_sess, trust) =
+        pair_mobile_client_with_desktop(&desktop, mobile_id.clone(), caps).await;
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    let sid = "rs-mobile-push-http-1";
+    let req = tetherly_core::RemoteSessionRequestFrame {
+        session_id: sid.into(),
+        client_device_id: mobile_dev_id.to_string(),
+        reason: tetherly_core::RemoteSessionReason::UserInitiated,
+        timestamp_ms: 1000,
+        direction: Some(tetherly_core::RemoteSessionDirection::PushMirror),
+        allow_control: Some(true),
+        screen_width: Some(1080),
+        screen_height: Some(2400),
+        keymap_profile: Some("identity".into()),
+    };
+    ctrl_sess
+        .send_bounded(req.to_frame().unwrap())
+        .await
+        .unwrap();
+
+    let resp = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .expect("resp timeout")
+            .expect("resp frame");
+        if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_RESP {
+            break tetherly_core::RemoteSessionRespFrame::from_frame(&f).unwrap();
+        }
+    };
+    assert!(resp.accepted);
+
+    let scr_addr = SocketAddr::from(([127, 0, 0, 1], desktop.screen_port()));
+    let scr_stream = TcpStream::connect(scr_addr).await.unwrap();
+    let scr_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: true,
+        caps: Some(vec![
+            "screen".into(),
+            "screencodecs=h264".into(),
+            tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let _scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg)
+        .await
+        .expect("reverse 45720 connect");
+
+    let inp_addr = SocketAddr::from(([127, 0, 0, 1], desktop.input_port()));
+    let inp_stream = TcpStream::connect(inp_addr).await.unwrap();
+    let inp_cfg = SessionConfig {
+        identity: mobile_id,
+        name: "Pixel-Phone".into(),
+        platform: "android".into(),
+        trust,
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: false,
+        caps: Some(vec![
+            "input".into(),
+            tetherly_core::input_units_cap(),
+            tetherly_core::INPUT_UNICODE_CAP.into(),
+            tetherly_core::INPUT_TOUCH_CAP.into(),
+            tetherly_core::MOBILE_ACTIONS_CAP.into(),
+            tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg)
+        .await
+        .expect("reverse 45719 connect");
+
+    wait_session_controlling(&desktop, Duration::from_secs(5)).await;
+
+    // 3. GET /api/v1/remote/session exposes push_mirror metadata.
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "GET",
+        "/api/v1/remote/session",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let status: tetherly_api::RemoteSessionStatus = serde_json::from_slice(&body).unwrap();
+    assert!(status.active);
+    assert_eq!(status.direction.as_deref(), Some("push_mirror"));
+    assert_eq!(status.allow_control, Some(true));
+    assert_eq!(status.peer_platform.as_deref(), Some("android"));
+    assert_eq!(status.screen_width, Some(1080));
+    assert_eq!(status.screen_height, Some(2400));
+
+    // 4. Invalid touch.action (>3) or device_action (0 or 12) returns HTTP 400.
+    for bad_body in [
+        r#"{"events":[{"kind":"touch","pointer_id":0,"action":4,"x":100,"y":100}]}"#,
+        r#"{"events":[{"kind":"device_action","action":0}]}"#,
+        r#"{"events":[{"kind":"device_action","action":12}]}"#,
+    ] {
+        let (st, _, resp_body) = v1_raw_http(
+            ui_port,
+            &client_token,
+            "POST",
+            "/api/v1/remote/session/input",
+            Some(bad_body),
+        )
+        .await;
+        assert_eq!(
+            st,
+            400,
+            "expected 400 for {bad_body}, got {st}: {}",
+            String::from_utf8_lossy(&resp_body)
+        );
+    }
+
+    // 5. Valid touch & device_action items over HTTP deliver InputKind::Touch & DeviceAction.
+    let valid_input = serde_json::json!({
+        "events": [
+            { "kind": "touch", "pointer_id": 0, "action": 0, "x": 5400, "y": 1200 },
+            { "kind": "touch", "pointer_id": 0, "action": 2, "x": 5400, "y": 1200 },
+            { "kind": "device_action", "action": 1 }
+        ]
+    })
+    .to_string();
+    let (st, _, body) = v1_raw_http(
+        ui_port,
+        &client_token,
+        "POST",
+        "/api/v1/remote/session/input",
+        Some(&valid_input),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let in_rep: tetherly_api::RemoteSessionInputReport = serde_json::from_slice(&body).unwrap();
+    assert!(in_rep.ok);
+    assert_eq!(in_rep.sent, 3);
+
+    let mut saw_down = false;
+    let mut saw_up = false;
+    let mut saw_action = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while (!saw_down || !saw_up || !saw_action) && std::time::Instant::now() < deadline {
+        if let Ok(Ok(f)) =
+            tokio::time::timeout(Duration::from_millis(200), inp_sess.recv_inner()).await
+        {
+            if let Ok(ev) = tetherly_core::InputEvent::from_frame(&f) {
+                match ev.kind {
+                    tetherly_core::InputKind::Touch {
+                        pointer_id: 0,
+                        action: 0,
+                        x: 5400,
+                        y: 1200,
+                        pressure: 65535,
+                    } => saw_down = true,
+                    tetherly_core::InputKind::Touch {
+                        pointer_id: 0,
+                        action: 2,
+                        x: 5400,
+                        y: 1200,
+                        pressure: 0,
+                    } => saw_up = true,
+                    tetherly_core::InputKind::DeviceAction { action: 1 } => saw_action = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        saw_down,
+        "phone must receive Touch DOWN with default pressure 65535"
+    );
+    assert!(
+        saw_up,
+        "phone must receive Touch UP with default pressure 0"
+    );
+    assert!(saw_action, "phone must receive DeviceAction Back");
+
+    desktop.remote_session_stop("m7_5 done").await.unwrap();
+    desktop.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m8_1_relay_full_duplex_mobile_mirror_and_remote_control() {
+    // 1. Spin up a local blind TCP relay server.
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap().to_string();
+    let (relay_stop_tx, relay_stop_rx) = tokio::sync::watch::channel(false);
+    let relay_task = tokio::spawn(async move {
+        let cfg = tetherly_net::relay::RelayServerConfig {
+            token: Some("m8-secret".into()),
+            ..Default::default()
+        };
+        let _ = tetherly_net::relay::run_relay_server(relay_listener, cfg, relay_stop_rx).await;
+    });
+
+    // 2. Start desktop Node configured with the relay (never dialed directly by mobile).
+    let (da, _ga) = temp_dir("m8-1-desktop");
+    let mut desktop_cfg = cfg(da, "desktop-relay", None);
+    desktop_cfg.relay = tetherly_node::store::RelayConfig {
+        enabled: true,
+        addr: Some(relay_addr.clone()),
+        token: Some("m8-secret".into()),
+    };
+    let desktop = Node::start(desktop_cfg).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+    let desktop_id = desktop.identity().device_id().to_string();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !desktop.relay_status_v1().connected && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(desktop.relay_status_v1().connected);
+
+    // 3. Pair mobile phone strictly via TRLY1 relay Control channel.
+    let pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+    desktop.set_pin(pin);
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x81; 32], [0x82; 32]);
+    let trust = Arc::new(std::sync::Mutex::new(
+        tetherly_core::MemoryTrustStore::default(),
+    ));
+    let (ctrl_stream, ctrl_peer_addr) = tetherly_net::relay::relay_dial(
+        &relay_addr,
+        &desktop_id,
+        tetherly_net::relay::RelayChannel::Control,
+        Some("m8-secret"),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("relay control dial");
+    let ctrl_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Relay".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: Some(pin),
+        pin_created_ms: tetherly_core::Clock::unix_ms(&tetherly_core::ports::SystemClock),
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: false,
+        screen_only: false,
+        caps: Some(vec![
+            "notify".into(),
+            "screen".into(),
+            "screencodecs=h264".into(),
+            "input".into(),
+            tetherly_core::input_units_cap(),
+            tetherly_core::INPUT_TOUCH_CAP.into(),
+            tetherly_core::MOBILE_ACTIONS_CAP.into(),
+            tetherly_core::REVERSE_MIRROR_CAP.into(),
+        ]),
+    };
+    let mut ctrl_sess = dial_session(ctrl_stream, ctrl_peer_addr, &ctrl_cfg)
+        .await
+        .expect("pair via relay");
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    let peers = desktop.live_peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].path, tetherly_core::PathKind::Relay);
+    // Critical: relayed inbound must NEVER pollute routes.json with relay server IP.
+    assert!(
+        desktop.routes().is_empty(),
+        "relayed control session must not persist relay IP in routes.json: {:?}",
+        desktop.routes()
+    );
+
+    // 4. PushMirror signaling + relayed 45720 Screen + relayed 45719 Input.
+    let sid = "rs-relay-push-1";
+    let req = tetherly_core::RemoteSessionRequestFrame {
+        session_id: sid.into(),
+        client_device_id: mobile_id.device_id().to_string(),
+        reason: tetherly_core::RemoteSessionReason::UserInitiated,
+        timestamp_ms: 1000,
+        direction: Some(tetherly_core::RemoteSessionDirection::PushMirror),
+        allow_control: Some(true),
+        screen_width: Some(1080),
+        screen_height: Some(2400),
+        keymap_profile: Some("identity".into()),
+    };
+    ctrl_sess
+        .send_bounded(req.to_frame().unwrap())
+        .await
+        .unwrap();
+    let resp = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .unwrap()
+            .unwrap();
+        if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_RESP {
+            break tetherly_core::RemoteSessionRespFrame::from_frame(&f).unwrap();
+        }
+    };
+    assert!(resp.accepted);
+
+    let (scr_stream, scr_addr) = tetherly_net::relay::relay_dial(
+        &relay_addr,
+        &desktop_id,
+        tetherly_net::relay::RelayChannel::Screen,
+        Some("m8-secret"),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("relay screen dial");
+    let scr_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Relay".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: true,
+        caps: Some(vec![
+            "screen".into(),
+            "screencodecs=h264".into(),
+            tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut scr_sess = dial_session(scr_stream, scr_addr, &scr_cfg).await.unwrap();
+
+    let (inp_stream, inp_addr) = tetherly_net::relay::relay_dial(
+        &relay_addr,
+        &desktop_id,
+        tetherly_net::relay::RelayChannel::Input,
+        Some("m8-secret"),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("relay input dial");
+    let inp_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-Relay".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: None,
+        pin_created_ms: 0,
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: true,
+        screen_only: false,
+        caps: Some(vec![
+            "input".into(),
+            tetherly_core::input_units_cap(),
+            tetherly_core::INPUT_TOUCH_CAP.into(),
+            tetherly_core::MOBILE_ACTIONS_CAP.into(),
+            tetherly_core::INPUT_ROLE_TARGET_CAP.into(),
+            tetherly_core::session_cap(sid),
+        ]),
+    };
+    let mut inp_sess = dial_session(inp_stream, inp_addr, &inp_cfg).await.unwrap();
+
+    // Verify phone pushes H.264 IDR over relay -> desktop viewer receives it, and desktop sends DeviceAction back.
+    let desk_h264 = desktop.clone_handle();
+    let h264_wait = tokio::spawn(async move {
+        desk_h264
+            .wait_screen_h264_chunk(0, Duration::from_secs(5))
+            .await
+    });
+    let annex_b = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x65, 0x88,
+    ];
+    let rect = tetherly_core::ScreenRect::new(0, 0, 1080, 2400).unwrap();
+    let sf = tetherly_core::ScreenFrame {
+        seq: 1,
+        rect,
+        format: tetherly_core::PixelFormat::Rgba8,
+        codec_tag: tetherly_core::SCREEN_COMPRESS_H264,
+        stride: 0,
+        bytes: annex_b.clone(),
+    };
+    for f in sf.to_frames().unwrap() {
+        scr_sess.send_bounded(f).await.unwrap();
+    }
+    let chunk = h264_wait.await.unwrap().expect("relayed h264 chunk");
+    assert_eq!(&chunk[36..], annex_b.as_slice());
+
+    desktop
+        .remote_session_send_device_action(tetherly_core::DEVICE_ACTION_HOME)
+        .unwrap();
+    let mut got_home = false;
+    let dl = std::time::Instant::now() + Duration::from_secs(3);
+    while !got_home && std::time::Instant::now() < dl {
+        if let Ok(Ok(f)) =
+            tokio::time::timeout(Duration::from_millis(200), inp_sess.recv_inner()).await
+        {
+            if let Ok(ev) = tetherly_core::InputEvent::from_frame(&f) {
+                if matches!(
+                    ev.kind,
+                    tetherly_core::InputKind::DeviceAction {
+                        action: tetherly_core::DEVICE_ACTION_HOME
+                    }
+                ) {
+                    got_home = true;
+                }
+            }
+        }
+    }
+    assert!(got_home, "relayed phone must receive DeviceAction HOME");
+    let relay_st = desktop.relay_status_v1();
+    assert!(
+        relay_st.enabled
+            && relay_st.connected
+            && relay_st.has_token
+            && relay_st.last_error.is_none(),
+        "unexpected relay status: {relay_st:?}"
+    );
+
+    desktop.remote_session_stop("m8_1 done").await.unwrap();
+    desktop.shutdown();
+    let _ = relay_stop_tx.send(true);
+    let _ = relay_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m8_2_airplay_reopen_lifecycle_and_idr_cache() {
+    let (da, _ga) = temp_dir("m8-2-desktop");
+    let mut desktop_cfg = cfg(da, "desktop-airplay-e2e", None);
+    desktop_cfg.screen_codec_h264 = true;
+    let desktop = Node::start(desktop_cfg).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+
+    // 1. Strict AirPlay binary override validation rejects arbitrary executables.
+    let err = desktop
+        .airplay_start_v1(None, Some("/bin/sh".into()))
+        .await
+        .expect_err("arbitrary binary override must be rejected");
+    assert!(
+        err.to_string().contains("uxplay"),
+        "unexpected error: {err}"
+    );
+    let err_win = desktop
+        .airplay_start_v1(None, Some(r"C:\Windows\System32\cmd.exe".into()))
+        .await
+        .expect_err("cmd.exe override must be rejected");
+    assert!(
+        err_win.to_string().contains("uxplay"),
+        "unexpected error: {err_win}"
+    );
+
+    // 2. Pair a mobile peer with PushMirror + H.264 stream to exercise >60-frame IDR cache & reopen.
+    let pin = tetherly_core::pin::parse_pin("51920481").unwrap();
+    desktop.set_pin(pin);
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x83; 32], [0x84; 32]);
+    let trust = Arc::new(std::sync::Mutex::new(
+        tetherly_core::MemoryTrustStore::default(),
+    ));
+    let mut ctrl_sess = dial_session(
+        TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], desktop.control_port())))
+            .await
+            .unwrap(),
+        SocketAddr::from(([127, 0, 0, 1], desktop.control_port())),
+        &SessionConfig {
+            identity: mobile_id.clone(),
+            name: "iPhone-AirPlay-Sim".into(),
+            platform: "ios".into(),
+            trust: Arc::clone(&trust),
+            lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+            tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+            pin: Some(pin),
+            pin_created_ms: tetherly_core::Clock::unix_ms(&tetherly_core::ports::SystemClock),
+            clock: Arc::new(tetherly_core::ports::SystemClock),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_override: None,
+            resume_only: false,
+            screen_only: false,
+            caps: Some(vec![
+                "screen".into(),
+                "screencodecs=h264".into(),
+                tetherly_core::REVERSE_MIRROR_CAP.into(),
+            ]),
+        },
+    )
+    .await
+    .unwrap();
+    wait_live(&desktop, Duration::from_secs(5)).await;
+
+    async fn open_push_session(
+        sid: &str,
+        ctrl_sess: &mut tetherly_net::session::ActiveSession,
+        mobile_id: &tetherly_crypto::Identity,
+        trust: &Arc<std::sync::Mutex<tetherly_core::MemoryTrustStore>>,
+        scr_port: u16,
+    ) -> tetherly_net::session::ActiveSession {
+        let req = tetherly_core::RemoteSessionRequestFrame {
+            session_id: sid.to_string(),
+            client_device_id: mobile_id.device_id().to_string(),
+            reason: tetherly_core::RemoteSessionReason::UserInitiated,
+            timestamp_ms: 1000,
+            direction: Some(tetherly_core::RemoteSessionDirection::PushMirror),
+            allow_control: Some(false),
+            screen_width: Some(1170),
+            screen_height: Some(2532),
+            keymap_profile: None,
+        };
+        ctrl_sess
+            .send_bounded(req.to_frame().unwrap())
+            .await
+            .unwrap();
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+                .await
+                .unwrap()
+                .unwrap();
+            if f.ty == tetherly_core::frame::TYPE_REMOTE_SESSION_RESP {
+                let resp = tetherly_core::RemoteSessionRespFrame::from_frame(&f).unwrap();
+                assert!(resp.accepted);
+                break;
+            }
+        }
+        dial_session(
+            TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], scr_port)))
+                .await
+                .unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], scr_port)),
+            &SessionConfig {
+                identity: mobile_id.clone(),
+                name: "iPhone-AirPlay-Sim".into(),
+                platform: "ios".into(),
+                trust: Arc::clone(trust),
+                lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+                tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+                pin: None,
+                pin_created_ms: 0,
+                clock: Arc::new(tetherly_core::ports::SystemClock),
+                handshake_timeout: HANDSHAKE_TIMEOUT,
+                hello_override: None,
+                resume_only: true,
+                screen_only: true,
+                caps: Some(vec![
+                    "screen".into(),
+                    "screencodecs=h264".into(),
+                    tetherly_core::SCREEN_ROLE_SOURCE_CAP.into(),
+                    tetherly_core::session_cap(sid),
+                ]),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn send_h264(sess: &mut tetherly_net::session::ActiveSession, seq: u64, bytes: Vec<u8>) {
+        let rect = tetherly_core::ScreenRect::new(0, 0, 1170, 2532).unwrap();
+        let sf = tetherly_core::ScreenFrame {
+            seq,
+            rect,
+            format: tetherly_core::PixelFormat::Rgba8,
+            codec_tag: tetherly_core::SCREEN_COMPRESS_H264,
+            stride: 0,
+            bytes,
+        };
+        for f in sf.to_frames().unwrap() {
+            sess.send_bounded(f).await.unwrap();
+        }
+    }
+
+    let mut scr_sess = open_push_session(
+        "rs-m8-2-first",
+        &mut ctrl_sess,
+        &mobile_id,
+        &trust,
+        desktop.screen_port(),
+    )
+    .await;
+
+    // Prime WebCodecs pass-through consumer (simulating initial mirror window attach).
+    assert!(desktop
+        .wait_screen_h264_chunk(0, Duration::from_millis(10))
+        .await
+        .is_none());
+
+    // Push 1 IDR followed by 65 P-frames (>60-frame FIFO ring capacity) while viewer
+    // stops draining (simulating close before reopen).
+    let idr_1 = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x65, 0x88,
+    ];
+    send_h264(&mut scr_sess, 1, idr_1.clone()).await;
+    for seq in 2..=66u64 {
+        send_h264(&mut scr_sess, seq, vec![0, 0, 0, 1, 0x41, seq as u8]).await;
+    }
+
+    let dl = std::time::Instant::now() + Duration::from_secs(5);
+    while desktop.screen_rx_stats().received < 66 && std::time::Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(desktop.screen_rx_stats().received >= 66);
+
+    // Cold viewer attaches with after_gen=0 after >60 frames -> immediately gets cached IDR!
+    let cached_chunk = desktop
+        .wait_screen_h264_chunk(0, Duration::from_secs(2))
+        .await
+        .expect("cold viewer must receive cached IDR after ring overflow");
+    let cached_flags = u32::from_le_bytes(cached_chunk[24..28].try_into().unwrap());
+    assert_eq!(cached_flags & 1, 1, "cached chunk must be marked IDR");
+    assert_eq!(&cached_chunk[36..], idr_1.as_slice());
+
+    // Stop session -> clears viewer frame buffers & IDR cache cleanly before reopen.
+    drop(scr_sess);
+    desktop.remote_session_stop("m8_2 reopen").await.unwrap();
+    assert!(
+        desktop
+            .wait_screen_h264_chunk(0, Duration::from_millis(40))
+            .await
+            .is_none(),
+        "stopping session must clear cached IDR so reopened viewer sees no stale frames"
+    );
+
+    // Reopen second session and verify fresh IDR arrives cleanly.
+    let mut scr_sess2 = open_push_session(
+        "rs-m8-2-reopen",
+        &mut ctrl_sess,
+        &mobile_id,
+        &trust,
+        desktop.screen_port(),
+    )
+    .await;
+    let desk_h264 = desktop.clone_handle();
+    let reopen_wait = tokio::spawn(async move {
+        desk_h264
+            .wait_screen_h264_chunk(0, Duration::from_secs(5))
+            .await
+    });
+    let idr_2 = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x65, 0x99,
+    ];
+    send_h264(&mut scr_sess2, 1, idr_2.clone()).await;
+    let reopened_chunk = reopen_wait
+        .await
+        .unwrap()
+        .expect("reopened viewer must receive new IDR");
+    assert_eq!(&reopened_chunk[36..], idr_2.as_slice());
+
+    let ap_stopped = desktop.airplay_stop_v1().await;
+    assert!(!ap_stopped.running);
+
+    desktop.remote_session_stop("m8_2 done").await.unwrap();
+    desktop.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m8_3_relay_blackhole_reconnect() {
+    use tetherly_net::relay::{
+        relay_dial, relay_register, run_relay_server, RelayChannel, RelayServerConfig,
+        RELAY_HANDSHAKE_TIMEOUT,
+    };
+    use tetherly_node::events::UiEvent;
+
+    // 1. Verify RelayHostControl blackhole read timeout directly.
+    let bh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bh_addr = bh_listener.local_addr().unwrap().to_string();
+    let bh_srv = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (sock, _) = bh_listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut lines = BufReader::new(r);
+        let mut line = String::new();
+        let _ = lines.read_line(&mut line).await;
+        w.write_all(b"TRLY1 REGISTERED\n").await.unwrap();
+        w.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut bh_ctrl = relay_register(&bh_addr, "tdev_m8_3_bh", None, RELAY_HANDSHAKE_TIMEOUT)
+        .await
+        .unwrap()
+        .with_read_timeout(Duration::from_millis(80));
+    assert!(matches!(
+        bh_ctrl.next_incoming().await,
+        Err(NetError::Timeout)
+    ));
+    bh_srv.abort();
+
+    // 2. Start relay 1 and connect desktop Node.
+    let r1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r1_addr = r1_listener.local_addr().unwrap().to_string();
+    let (r1_stop_tx, r1_stop_rx) = tokio::sync::watch::channel(false);
+    let r1_task = tokio::spawn(async move {
+        let cfg = RelayServerConfig {
+            token: Some("m8-3-tok".into()),
+            ping_interval: Duration::from_millis(80),
+            ..Default::default()
+        };
+        let _ = run_relay_server(r1_listener, cfg, r1_stop_rx).await;
+    });
+
+    let (da, _ga) = temp_dir("m8-3-desktop");
+    let mut desktop_cfg = cfg(da, "desktop-relay-bh", None);
+    desktop_cfg.relay = tetherly_node::store::RelayConfig {
+        enabled: true,
+        addr: Some(r1_addr.clone()),
+        token: Some("m8-3-tok".into()),
+    };
+    let desktop = Node::start(desktop_cfg).unwrap();
+    let mut ev_rx = desktop.subscribe();
+    desktop.spawn_listeners().await.unwrap();
+    let desktop_id = desktop.identity().device_id().to_string();
+
+    let dl1 = std::time::Instant::now() + Duration::from_secs(5);
+    while !desktop.relay_status_v1().connected && std::time::Instant::now() < dl1 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(desktop.relay_status_v1().connected);
+
+    // Expect live UiEvent::Status for relay connect.
+    let mut saw_connect_ev = false;
+    let ev_dl = std::time::Instant::now() + Duration::from_secs(2);
+    while !saw_connect_ev && std::time::Instant::now() < ev_dl {
+        if let Ok(Ok(UiEvent::Status { message })) =
+            tokio::time::timeout(Duration::from_millis(100), ev_rx.recv()).await
+        {
+            if message.contains("relay_status: connected") {
+                saw_connect_ev = true;
+            }
+        }
+    }
+    assert!(saw_connect_ev, "expected UiEvent::Status on relay connect");
+
+    // 3. Reconfiguring relay address immediately clears connected = false and re-registers on relay 2.
+    let r2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r2_addr = r2_listener.local_addr().unwrap().to_string();
+    let (r2_stop_tx, r2_stop_rx) = tokio::sync::watch::channel(false);
+    let r2_task = tokio::spawn(async move {
+        let cfg = RelayServerConfig {
+            token: Some("m8-3-tok".into()),
+            ..Default::default()
+        };
+        let _ = run_relay_server(r2_listener, cfg, r2_stop_rx).await;
+    });
+
+    let immediate = desktop
+        .set_relay_config(tetherly_api::RelayConfigPatch {
+            addr: Some(r2_addr.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        !immediate.connected,
+        "set_relay_config must clear connected=false immediately"
+    );
+
+    let dl2 = std::time::Instant::now() + Duration::from_secs(5);
+    while !desktop.relay_status_v1().connected && std::time::Instant::now() < dl2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(desktop.relay_status_v1().connected);
+
+    // 4. Shut down relay 2 (simulates drop/outage) -> status flips disconnected with error + UiEvent.
+    let _ = r2_stop_tx.send(true);
+    let _ = r2_task.await;
+    let dl3 = std::time::Instant::now() + Duration::from_secs(5);
+    while desktop.relay_status_v1().connected && std::time::Instant::now() < dl3 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let disc = desktop.relay_status_v1();
+    assert!(!disc.connected);
+    assert!(disc.last_error.is_some());
+
+    // 5. Point to relay 3 -> desktop reconnects and accepts a relayed Control dial cleanly.
+    let r3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r3_addr = r3_listener.local_addr().unwrap().to_string();
+    let (r3_stop_tx, r3_stop_rx) = tokio::sync::watch::channel(false);
+    let r3_task = tokio::spawn(async move {
+        let cfg = RelayServerConfig {
+            token: Some("m8-3-tok".into()),
+            ..Default::default()
+        };
+        let _ = run_relay_server(r3_listener, cfg, r3_stop_rx).await;
+    });
+    desktop
+        .set_relay_config(tetherly_api::RelayConfigPatch {
+            addr: Some(r3_addr.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let dl4 = std::time::Instant::now() + Duration::from_secs(5);
+    while !desktop.relay_status_v1().connected && std::time::Instant::now() < dl4 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(desktop.relay_status_v1().connected);
+
+    let (dialed_stream, _) = relay_dial(
+        &r3_addr,
+        &desktop_id,
+        RelayChannel::Control,
+        Some("m8-3-tok"),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("relay_dial must succeed after relay reconnect");
+    drop(dialed_stream);
+
+    desktop.shutdown();
+    let _ = r1_stop_tx.send(true);
+    let _ = r1_task.await;
+    let _ = r3_stop_tx.send(true);
+    let _ = r3_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m8_4_relay_reverse_file_transfer_desktop_to_mobile() {
+    use tetherly_core::frame::{FileDecision, FileOffer, FILE_REVERSE_PULL_MAGIC, TYPE_FILE_OFFER};
+    use tetherly_net::filechan::{read_header_with_timeout, recv_chunks_to_sink, CHUNK};
+    use tetherly_net::relay::{
+        relay_dial, run_relay_server, RelayChannel, RelayServerConfig, RELAY_HANDSHAKE_TIMEOUT,
+    };
+    use tetherly_node::runtime::TransferPhase;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Spin up a local blind TCP relay server.
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap().to_string();
+    let (relay_stop_tx, relay_stop_rx) = tokio::sync::watch::channel(false);
+    let relay_task = tokio::spawn(async move {
+        let cfg = RelayServerConfig {
+            token: Some("m8-4-secret".into()),
+            ..Default::default()
+        };
+        let _ = run_relay_server(relay_listener, cfg, relay_stop_rx).await;
+    });
+
+    // 2. Start desktop Node configured with the relay.
+    let (da, _ga) = temp_dir("m8-4-desktop");
+    let mut desktop_cfg = cfg(da, "desktop-relay-file", None);
+    desktop_cfg.relay = tetherly_node::store::RelayConfig {
+        enabled: true,
+        addr: Some(relay_addr.clone()),
+        token: Some("m8-4-secret".into()),
+    };
+    let desktop = Node::start(desktop_cfg).unwrap();
+    desktop.spawn_listeners().await.unwrap();
+    let desktop_id = desktop.identity().device_id().to_string();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !desktop.relay_status_v1().connected && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(desktop.relay_status_v1().connected);
+
+    // 3. Pair mobile peer strictly over RelayChannel::Control (no reachable LAN file_port).
+    let pin = tetherly_core::pin::parse_pin("48291035").unwrap();
+    desktop.set_pin(pin);
+    let mobile_id = tetherly_crypto::Identity::from_secrets([0x84; 32], [0x85; 32]);
+    let trust = Arc::new(std::sync::Mutex::new(
+        tetherly_core::MemoryTrustStore::default(),
+    ));
+    let (ctrl_stream, ctrl_peer_addr) = relay_dial(
+        &relay_addr,
+        &desktop_id,
+        RelayChannel::Control,
+        Some("m8-4-secret"),
+        RELAY_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .expect("relay control dial");
+    let ctrl_cfg = SessionConfig {
+        identity: mobile_id.clone(),
+        name: "Pixel-File-Relay".into(),
+        platform: "android".into(),
+        trust: Arc::clone(&trust),
+        lockout: Arc::new(std::sync::Mutex::new(tetherly_core::LockoutTable::default())),
+        tcp_limiter: Arc::new(std::sync::Mutex::new(tetherly_core::TcpLimiter::default())),
+        pin: Some(pin),
+        pin_created_ms: tetherly_core::Clock::unix_ms(&tetherly_core::ports::SystemClock),
+        clock: Arc::new(tetherly_core::ports::SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only: false,
+        screen_only: false,
+        caps: Some(vec!["files".into()]),
+    };
+    let mut ctrl_sess = dial_session(ctrl_stream, ctrl_peer_addr, &ctrl_cfg)
+        .await
+        .expect("pair via relay");
+    wait_live(&desktop, Duration::from_secs(5)).await;
+    let peers = desktop.live_peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].path, tetherly_core::PathKind::Relay);
+
+    // 4. Offer a real multi-chunk file from desktop -> mobile.
+    let payload: Vec<u8> = (0..150_000).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let expected_sha256 = tetherly_core::hex_sha256(&payload);
+    let staging_dir = desktop.send_staging_dir();
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    let staged_path = staging_dir.join("relay_reverse_test.bin");
+    std::fs::write(&staged_path, &payload).unwrap();
+
+    let tid = desktop
+        .offer_and_send_file(mobile_id.device_id(), &staged_path, Some("relay_photo.bin"))
+        .await
+        .expect("offer_and_send_file");
+
+    let offer = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .expect("recv FileOffer timeout")
+            .expect("recv FileOffer");
+        if f.ty == TYPE_FILE_OFFER {
+            break FileOffer::from_payload(&f.payload).unwrap();
+        }
+    };
+    assert_eq!(offer.transfer_id, tid);
+    assert_eq!(offer.files.len(), 1);
+    assert_eq!(offer.files[0].size, payload.len() as u64);
+    assert_eq!(offer.files[0].sha256, expected_sha256);
+
+    // 5. Send FileDecision::accept_reverse_pull(tid, None) and verify desktop stays armed (not Failed).
+    ctrl_sess
+        .send_bounded(
+            FileDecision::accept_reverse_pull(tid.clone(), None)
+                .accept_frame()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let armed = desktop.transfer_by_id(&tid).expect("active transfer");
+    assert_eq!(
+        armed.phase,
+        TransferPhase::Transferring,
+        "reverse-pull accept must not fail over PathKind::Relay: {:?}",
+        armed.error
+    );
+
+    // Helper to build a TFLR header.
+    let build_tflr = |tok: &[u8; 32], transfer_id: &str, start: u64| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(4 + 32 + 2 + transfer_id.len() + 8);
+        buf.extend_from_slice(&FILE_REVERSE_PULL_MAGIC);
+        buf.extend_from_slice(tok);
+        buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
+        buf.extend_from_slice(transfer_id.as_bytes());
+        buf.extend_from_slice(&start.to_be_bytes());
+        buf
+    };
+
+    // 6. Invalid token TFLR probe must fail closed WITHOUT consuming pending_out.
+    {
+        let (mut bad_stream, _) = relay_dial(
+            &relay_addr,
+            &desktop_id,
+            RelayChannel::File,
+            Some("m8-4-secret"),
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .expect("relay file dial (bad token)");
+        bad_stream
+            .write_all(&build_tflr(&[0xAB; 32], &tid, 0))
+            .await
+            .unwrap();
+        bad_stream.flush().await.unwrap();
+        let mut probe = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(3), bad_stream.read(&mut probe))
+            .await
+            .expect("bad token response timeout")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "invalid TFLR token must receive zero bytes and close");
+    }
+    let still_armed = desktop.transfer_by_id(&tid).expect("still armed");
+    assert_eq!(still_armed.phase, TransferPhase::Transferring);
+
+    // 7. Valid TFLR pull over RelayChannel::File streams exact encrypted chunks and completes.
+    let valid_token = tetherly_crypto::file_token(ctrl_sess.handshake_hash(), tid.as_bytes());
+    let (mut file_stream, _) = relay_dial(
+        &relay_addr,
+        &desktop_id,
+        RelayChannel::File,
+        Some("m8-4-secret"),
+        RELAY_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .expect("relay file dial (valid)");
+    file_stream
+        .write_all(&build_tflr(&valid_token, &tid, 0))
+        .await
+        .unwrap();
+    file_stream.flush().await.unwrap();
+
+    let (hdr_tid, total, start) =
+        read_header_with_timeout(&mut file_stream, Duration::from_secs(5))
+            .await
+            .expect("read TFL2 header");
+    assert_eq!(hdr_tid, tid);
+    assert_eq!(total, payload.len() as u64);
+    assert_eq!(start, 0);
+
+    let mut received = Vec::with_capacity(payload.len());
+    let digest = recv_chunks_to_sink(
+        &mut file_stream,
+        &mut received,
+        &valid_token,
+        &tid,
+        total,
+        start,
+        tetherly_core::FILE_MAX,
+        tetherly_core::IncrementalSha256::new(),
+        |_off, _len| Ok(()),
+    )
+    .await
+    .expect("recv_chunks_to_sink");
+    assert_eq!(received, payload);
+    assert_eq!(tetherly_core::hex_lower(&digest), expected_sha256);
+
+    let comp_dl = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let tr = desktop.transfer_by_id(&tid).expect("transfer_by_id");
+        if tr.phase == TransferPhase::Completed {
+            assert_eq!(tr.transferred, payload.len() as u64);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < comp_dl,
+            "desktop transfer did not reach Completed: {tr:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 8. Resumed reverse-pull from chunk boundary (start = CHUNK) via TFLR.
+    let resume_offset = CHUNK as u64;
+    let payload2: Vec<u8> = (0..150_000).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    let expected_sha2 = tetherly_core::hex_sha256(&payload2);
+    let staged_path2 = staging_dir.join("relay_reverse_resume.bin");
+    std::fs::write(&staged_path2, &payload2).unwrap();
+    let tid2 = desktop
+        .offer_and_send_file(
+            mobile_id.device_id(),
+            &staged_path2,
+            Some("relay_resume.bin"),
+        )
+        .await
+        .expect("offer_and_send_file resume");
+    let _offer2 = loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), ctrl_sess.recv_inner())
+            .await
+            .unwrap()
+            .unwrap();
+        if f.ty == TYPE_FILE_OFFER {
+            let o = FileOffer::from_payload(&f.payload).unwrap();
+            if o.transfer_id == tid2 {
+                break o;
+            }
+        }
+    };
+    ctrl_sess
+        .send_bounded(
+            FileDecision::accept_reverse_pull(tid2.clone(), Some(resume_offset))
+                .accept_frame()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let token2 = tetherly_crypto::file_token(ctrl_sess.handshake_hash(), tid2.as_bytes());
+    let (mut file_stream2, _) = relay_dial(
+        &relay_addr,
+        &desktop_id,
+        RelayChannel::File,
+        Some("m8-4-secret"),
+        RELAY_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .expect("relay file dial (resume)");
+    file_stream2
+        .write_all(&build_tflr(&token2, &tid2, resume_offset))
+        .await
+        .unwrap();
+    file_stream2.flush().await.unwrap();
+
+    let (hdr_tid2, total2, start2) =
+        read_header_with_timeout(&mut file_stream2, Duration::from_secs(5))
+            .await
+            .expect("read resumed TFL2 header");
+    assert_eq!(hdr_tid2, tid2);
+    assert_eq!(total2, payload2.len() as u64);
+    assert_eq!(start2, resume_offset);
+
+    let mut resumed_buf = payload2[..resume_offset as usize].to_vec();
+    let mut prefix_hasher = tetherly_core::IncrementalSha256::new();
+    prefix_hasher.update(&resumed_buf);
+    let digest2 = recv_chunks_to_sink(
+        &mut file_stream2,
+        &mut resumed_buf,
+        &token2,
+        &tid2,
+        total2,
+        start2,
+        tetherly_core::FILE_MAX,
+        prefix_hasher,
+        |_off, _len| Ok(()),
+    )
+    .await
+    .expect("recv resumed chunks");
+    assert_eq!(resumed_buf, payload2);
+    assert_eq!(tetherly_core::hex_lower(&digest2), expected_sha2);
+
+    let comp_dl2 = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let tr = desktop.transfer_by_id(&tid2).expect("transfer_by_id 2");
+        if tr.phase == TransferPhase::Completed {
+            assert_eq!(tr.transferred, payload2.len() as u64);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < comp_dl2,
+            "resumed desktop transfer did not reach Completed: {tr:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    desktop.shutdown();
+    let _ = relay_stop_tx.send(true);
+    let _ = relay_task.await;
 }

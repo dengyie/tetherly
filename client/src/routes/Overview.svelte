@@ -4,8 +4,9 @@
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
   import type { PairingState } from "../lib/stores/pairing";
-  import type { Inbox, Transfers } from "../lib/api/gen/api";
+  import type { Inbox, LinkPath, PinGrant, Transfers } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qr";
   import type { LinkState } from "../lib/transport/transport";
   import { isTauri, reconnectDaemon, restartDaemonService, type LinkDetail } from "../lib/shell/bridge";
   import { formatOfflineReason } from "../lib/stores/link";
@@ -77,6 +78,7 @@
   const canRelease = $derived(away && driving);
 
   let pin = $state("");
+  let pinGrantMeta = $state<PinGrant | null>(null);
   let pinBusy = $state(false);
   let clipBusy = $state(false);
   let renamingLocal = $state(false);
@@ -84,6 +86,20 @@
   let pinInputEl: HTMLInputElement | undefined = $state();
   let totalWindowSecs = $state(180);
   let remainingSecs = $state(0);
+
+  const hasRelay = $derived(
+    online.some((d) => d.path === "relay") ||
+      Boolean(pinGrantMeta?.relay_addr) ||
+      Boolean(system.system?.features?.includes("relay")),
+  );
+  const PATH_LABEL: Record<LinkPath, string> = {
+    lan: "局域网",
+    overlay: "Overlay",
+    relay: "中继",
+  };
+  const pathLabel = (p: LinkPath | null | undefined) => (p ? (PATH_LABEL[p] ?? p) : "");
+  const pathBadgeClass = (p: LinkPath | null | undefined) =>
+    p === "relay" ? "badge-accent" : p === "overlay" ? "badge-ok" : "";
 
   const pinActive = $derived(pairing.pairing?.pin_active === true);
   $effect(() => {
@@ -105,18 +121,26 @@
     return () => clearInterval(id);
   });
 
-  async function runPin(op: () => Promise<{ pin: string; expires_in_secs?: number } | null>) {
+  const qrSvg = $derived.by(() => {
+    if (!pin || !pinGrantMeta?.pair_uri) return null;
+    const matrix = encodeQrMatrix(pinGrantMeta.pair_uri);
+    return matrix ? qrMatrixToSvgPath(matrix) : null;
+  });
+
+  async function runPin(op: () => Promise<PinGrant | null>) {
     pinBusy = true;
     await withToast(async () => {
       const rep = await op();
       if (rep) {
         pin = rep.pin;
+        pinGrantMeta = rep;
         if (typeof rep.expires_in_secs === "number" && rep.expires_in_secs > 0) {
           remainingSecs = rep.expires_in_secs;
           totalWindowSecs = Math.max(rep.expires_in_secs, 60);
         }
       } else {
         pin = "";
+        pinGrantMeta = null;
       }
     });
     pinBusy = false;
@@ -168,6 +192,43 @@
     pushToast("自动复制失败，已选中 PIN 请按 Ctrl/Cmd+C 手动复制", "warning", 5000);
   }
 
+  async function copyPairUri() {
+    const uri = pinGrantMeta?.pair_uri;
+    if (!uri) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(uri);
+        pushToast("配对链接已复制到剪贴板", "success");
+        return;
+      } catch {
+        // Fall through to execCommand fallback.
+      }
+    }
+    if (typeof document !== "undefined") {
+      let ok = false;
+      const ta = document.createElement("textarea");
+      ta.value = uri;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      try {
+        ta.select();
+        ta.setSelectionRange(0, uri.length);
+        ok = typeof document.execCommand === "function" && document.execCommand("copy");
+      } catch {
+        ok = false;
+      } finally {
+        ta.remove();
+      }
+      if (ok) {
+        pushToast("配对链接已复制到剪贴板", "success");
+        return;
+      }
+    }
+    pushToast("复制配对链接失败，请手动复制", "warning", 5000);
+  }
+
   async function syncClipboard() {
     if (clipBusy) return;
     clipBusy = true;
@@ -180,7 +241,10 @@
 
   let wasActive = false;
   $effect(() => {
-    if (wasActive && !pinActive) pin = "";
+    if (wasActive && !pinActive) {
+      pin = "";
+      pinGrantMeta = null;
+    }
     wasActive = pinActive;
   });
 
@@ -319,6 +383,17 @@
         <div class="row compact"><div class="main name">版本</div><span class="val">{system.system.version} <span class="dim">· api {system.system.api}</span></span></div>
         <div class="row compact"><div class="main name">平台</div><span class="val">{system.system.platform}</span></div>
         <div class="row compact"><div class="main name">对端</div><span class="val">{system.system.peers.live} 在线 · {system.system.peers.trusted} 已信任</span></div>
+        {#if hasRelay}
+          <div class="row compact" data-testid="overview-relay-status">
+            <div class="main name">跨网中继</div>
+            <span class="val flex items-center gap-1.5">
+              <span class="badge badge-accent">含跨网中继</span>
+              {#if pinGrantMeta?.relay_addr}
+                <span class="mono text-[11px] dim">{pinGrantMeta.relay_addr}</span>
+              {/if}
+            </span>
+          </div>
+        {/if}
         <div class="row compact">
           <div class="main name">传输与收件</div>
           <span class="val mono text-[11.5px]">活跃 {transfers?.active_count ?? 0} · 收件 {inbox?.count ?? 0} ({bytes(inbox?.total_bytes ?? 0)})</span>
@@ -381,6 +456,40 @@
               </button>
             </div>
             <div class="sub mt-1">在另一台设备上输入此 PIN 完成配对</div>
+            {#if qrSvg && pinGrantMeta?.pair_uri}
+              <div class="mt-3 flex flex-col items-center gap-2" data-testid="pair-qr-panel">
+                <div class="bg-white p-2.5 rounded-lg inline-flex shadow-xs">
+                  <svg
+                    width="148"
+                    height="148"
+                    viewBox="0 0 {qrSvg.viewBoxSize} {qrSvg.viewBoxSize}"
+                    shape-rendering="crispEdges"
+                    role="img"
+                    aria-label="手机扫码配对二维码"
+                    class="text-black"
+                  >
+                    <path d={qrSvg.path} fill="currentColor" />
+                  </svg>
+                </div>
+                {#if pinGrantMeta.addrs && pinGrantMeta.addrs.length > 0}
+                  <div class="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[var(--muted)]">
+                    <span>候选地址：</span>
+                    {#each pinGrantMeta.addrs as addr (addr)}
+                      <span class="badge mono">{addr}{pinGrantMeta.port ? `:${pinGrantMeta.port}` : ""}</span>
+                    {/each}
+                  </div>
+                {/if}
+                {#if pinGrantMeta.relay_addr}
+                  <div class="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[var(--muted)]" data-testid="pair-qr-relay">
+                    <span class="badge badge-accent"><Icon name="globe" size={11} />二维码含盲中继兜底</span>
+                    <span class="badge mono">{pinGrantMeta.relay_addr}</span>
+                  </div>
+                {/if}
+                <button type="button" class="btn btn-sm" onclick={() => void copyPairUri()}>
+                  <Icon name="qr-code" size={13} />复制配对链接
+                </button>
+              </div>
+            {/if}
           </div>
         </div>
       {/if}
@@ -417,8 +526,11 @@
             {#if d.caps.includes("draghop")}
               <span class="badge badge-accent text-[10px]">多跳中继</span>
             {/if}
+            {#if d.path === "relay"}
+              <span class="badge {pathBadgeClass(d.path)} text-[10px]">{pathLabel(d.path)}</span>
+            {/if}
           </div>
-          <div class="sub">{d.platform ?? "?"}{d.path ? ` · ${d.path}` : ""}{d.addr ? ` · ${d.addr}` : ""}</div>
+          <div class="sub">{d.platform ?? "?"}{d.path ? ` · ${pathLabel(d.path)}` : ""}{d.addr ? ` · ${d.addr}` : ""}</div>
         </div>
         <div class="acts">
           <span class="val mono mr-1">{d.rtt_ms ?? "—"} ms</span>

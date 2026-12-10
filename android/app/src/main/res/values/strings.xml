@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Tetherly</string>
+    <string name="accessibility_service_label">Tetherly 远程控制输入</string>
+    <string name="accessibility_service_description">仅在您主动开启手机投屏并允许桌面控制时，用于注入触控手势、文字输入和系统导航操作。</string>
 </resources>

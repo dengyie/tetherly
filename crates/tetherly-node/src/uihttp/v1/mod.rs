@@ -74,7 +74,9 @@ pub(super) use tetherly_api::{
     PeerProfilePatch,
     PeerProfileUpdated,
     PinGrant,
+    RelayConfigPatch,
     RemoteActionRefreshRequest,
+    RemoteSessionAudioPatch,
     RemoteSessionInputReport,
     RemoteSessionInputRequest,
     RemoteSessionPresetRequest,
@@ -304,10 +306,15 @@ pub(super) fn allowed(path: &str) -> Option<&'static [&'static str]> {
         "/api/v1/routes" => Some(&["GET", "POST", "DELETE"]),
         "/api/v1/net" => Some(&["GET"]),
         "/api/v1/net/refresh" => Some(&["POST"]),
+        "/api/v1/relay" => Some(&["GET", "PATCH"]),
+        "/api/v1/airplay" => Some(&["GET"]),
+        "/api/v1/airplay/start" | "/api/v1/airplay/stop" => Some(&["POST"]),
         // §160: discovery + daemon lifecycle (restart/shutdown are the
         // pre-classified Admin routes the tier table reserved).
         "/api/v1/discovery" => Some(&["GET", "POST"]),
         "/api/v1/system/restart" | "/api/v1/system/shutdown" => Some(&["POST"]),
+        "/api/v1/system/update" => Some(&["GET", "PATCH"]),
+        "/api/v1/system/update/check" | "/api/v1/system/update/apply" => Some(&["POST"]),
         // §161: notify / reply / OTP + peer message domains.
         "/api/v1/notify" => Some(&["POST"]),
         "/api/v1/notify/candidates" | "/api/v1/notify/replies" => Some(&["GET"]),
@@ -381,6 +388,7 @@ pub(super) fn allowed(path: &str) -> Option<&'static [&'static str]> {
         | "/api/v1/remote/session/stop"
         | "/api/v1/remote/session/input" => Some(&["POST"]),
         "/api/v1/remote/session/preset" => Some(&["PATCH"]),
+        "/api/v1/remote/session/audio" => Some(&["GET", "PATCH"]),
         "/api/v1/screen/frame" | "/api/v1/screen/frame/h264" => Some(&["GET"]),
         // §165: handoff (URL/resource inbox) domain.
         "/api/v1/handoff" | "/api/v1/handoff/inbox" => Some(&["GET", "DELETE"]),
@@ -638,6 +646,20 @@ pub(super) async fn route(
         }
         ("GET", "/api/v1/layout") => Ok(json(200, &crate::apiv1::model::layout(node))),
         ("GET", "/api/v1/settings") => Ok(json(200, &crate::apiv1::model::settings(node))),
+        ("GET", "/api/v1/relay") => Ok(get_relay(node)),
+        ("PATCH", "/api/v1/relay") => patch_relay(node, body),
+        ("GET", "/api/v1/airplay") => Ok(json(200, &node.airplay_status_v1())),
+        ("POST", "/api/v1/airplay/start") => {
+            match parse_body::<tetherly_api::AirPlayStartRequest>(body) {
+                Ok(req) => node
+                    .airplay_start_v1(req.service_name, req.binary_path)
+                    .await
+                    .map(|s| json(200, &s))
+                    .map_err(core_error),
+                Err(e) => Err(e),
+            }
+        }
+        ("POST", "/api/v1/airplay/stop") => Ok(json(200, &node.airplay_stop_v1().await)),
         ("GET", "/api/v1/link") => Ok(json(200, &crate::apiv1::model::link_quality(node))),
         ("GET", "/api/v1/link/heartbeat") => Ok(json(200, &crate::apiv1::model::heartbeat(node))),
         ("PATCH", "/api/v1/link/heartbeat") => patch_heartbeat(node, body),
@@ -986,6 +1008,8 @@ pub(super) async fn route(
         ("POST", "/api/v1/remote/session/stop") => post_remote_session_stop(node, body).await,
         ("POST", "/api/v1/remote/session/input") => post_remote_session_input(node, body).await,
         ("PATCH", "/api/v1/remote/session/preset") => patch_remote_session_preset(node, body).await,
+        ("GET", "/api/v1/remote/session/audio") => get_remote_session_audio(node).await,
+        ("PATCH", "/api/v1/remote/session/audio") => patch_remote_session_audio(node, body).await,
         // §165: handoff (URL/resource inbox) domain.
         ("POST", "/api/v1/handoff/send") => post_handoff_send(node, query, body).await,
         ("POST", "/api/v1/handoff/send/multi") => post_handoff_send_multi(node, query, body).await,
@@ -1446,6 +1470,10 @@ pub(super) async fn route(
         }
         ("POST", "/api/v1/system/shutdown") => Ok(post_system_shutdown(node)),
         ("POST", "/api/v1/system/restart") => post_system_restart(node, body).await,
+        ("GET", "/api/v1/system/update") => Ok(json(200, &node.update_status_v1())),
+        ("PATCH", "/api/v1/system/update") => patch_system_update(node, body),
+        ("POST", "/api/v1/system/update/check") => post_system_update_check(node, body).await,
+        ("POST", "/api/v1/system/update/apply") => post_system_update_apply(node, body),
         // §161: notify domain.
         ("POST", "/api/v1/notify") => post_notify_send(node, body).await,
         ("GET", "/api/v1/notify/candidates") => get_notify_candidates(node, query).await,

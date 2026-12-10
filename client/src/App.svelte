@@ -42,9 +42,10 @@
     listenTrayShown,
     listenWindowVisibility,
   } from "./lib/transport/tauri";
-  import { reconnectDaemon, restartDaemonService } from "./lib/shell/bridge";
+  import { openPhoneMirrorWindow, reconnectDaemon, restartDaemonService } from "./lib/shell/bridge";
+  import { parsePhoneMirrorHash } from "./lib/remote/phoneMirror";
   import { formatOfflineReason, lastSeq, linkDetail, linkState, subscribeLinkDetail } from "./lib/stores/link";
-  import { applyEvent, applySnapshot, initialDevices, type DevicesState } from "./lib/stores/devices";
+  import { applyEvent, applySnapshot, deviceDisplayName, initialDevices, type DevicesState } from "./lib/stores/devices";
   import { applyEvent as sysEvent, applySnapshot as sysSnapshot, initialSystem, type SystemState } from "./lib/stores/system";
   import { applyEvent as pairEvent, applySnapshot as pairSnapshot, initialPairing, type PairingState } from "./lib/stores/pairing";
   import { applyEvent as inputEvent, applySnapshot as inputSnapshot, initialInput, type InputState } from "./lib/stores/input";
@@ -54,7 +55,7 @@
   import { applyEvent as settingsEvent, initialSettings, type SettingsState } from "./lib/stores/settings";
   import { applyEvent as activityEvent, initialActivity, type ActivityState } from "./lib/stores/activity";
   import { HYDRATED_SECTIONS, hydrateCoreSnapshot, hydrateSections, sectionOf, type HydratedSection } from "./lib/stores/hydrate";
-  import type { HotkeysConfigDto, Snapshot } from "./lib/api/gen/api";
+  import type { HotkeysConfigDto, Snapshot, UpdateStatus } from "./lib/api/gen/api";
   import { Api } from "./lib/api/client";
   import type { Transport } from "./lib/transport/transport";
   import { formatChordForDisplay } from "./lib/ui/hotkeys";
@@ -76,6 +77,7 @@
   import Settings from "./routes/Settings.svelte";
   import Activity from "./routes/Activity.svelte";
   import Tray from "./routes/Tray.svelte";
+  import PhoneMirror from "./routes/PhoneMirror.svelte";
 
   export type SseEventRecord = {
     uid: number;
@@ -89,13 +91,21 @@
   // opens the frameless 380-wide window at index with the #tray fragment
   // (§6.3) — the compact single-screen view replaces sidebar + header.
   const isTrayPanel = $state(/^#tray(?:&|$)/.test(location.hash));
+  const isPhoneMirror = $state(parsePhoneMirrorHash(location.hash).isMirror);
   document.documentElement.dataset.tray = isTrayPanel ? "panel" : "main";
+  document.documentElement.dataset.mirror = isPhoneMirror ? "1" : "";
 
   function readFragmentToken(): string | null {
     const m = /(?:^#|&)token=([^&]*)/.exec(location.hash);
     if (!m) return null;
     const t = decodeURIComponent(m[1]);
-    const keep = isTrayPanel ? "#tray" : "";
+    let keep = "";
+    if (isTrayPanel) {
+      keep = "#tray";
+    } else if (isPhoneMirror) {
+      const stripped = location.hash.replace(/&token=[^&]*/g, "").replace(/^#token=[^&]*&?/, "#");
+      keep = stripped === "#" || stripped === "" ? "#phone-mirror" : stripped;
+    }
     history.replaceState(null, "", location.pathname + location.search + keep);
     sessionStorage.setItem("tetherly_token", t);
     return t;
@@ -112,6 +122,11 @@
   let transfersTick = $state(0);
   let activityTick = $state(0);
   let layoutTick = $state(0);
+  let relayTick = $state(0);
+  let updateTick = $state(0);
+  let updateInfo = $state<UpdateStatus | null>(null);
+  let updateBannerDismissed = $state(false);
+  let settingsInitialTab = $state<string | undefined>(undefined);
   let inbox: InboxState = $state.raw(initialInbox());
   let layout: LayoutState = $state.raw(initialLayout());
   let settings: SettingsState = $state.raw(initialSettings());
@@ -372,6 +387,9 @@
     const client = new Api(t);
     activeTransport = t;
     api = client;
+    if (isPhoneMirror) {
+      return;
+    }
 
     let d = initialDevices();
     let s = initialSystem();
@@ -425,6 +443,7 @@
     let sawRealSnapshot = false;
     let hydratedOnce = false;
     let coreHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+    let updateProbeTimer: ReturnType<typeof setTimeout> | null = null;
     let lastSectionsHydrateMs = 0;
     let nextSseUid = 0;
     let lastTransferSig = "";
@@ -499,6 +518,27 @@
         });
     };
     refreshImpl = () => triggerHydration(0, true, true);
+    const MAX_HANDLED_MIRROR_SESSIONS = 32;
+    const handledMirrorSessionIds = new Set<string>();
+    const rememberMirrorSession = (sessionId: string) => {
+      if (!sessionId) return;
+      if (handledMirrorSessionIds.has(sessionId)) {
+        handledMirrorSessionIds.delete(sessionId);
+      }
+      handledMirrorSessionIds.add(sessionId);
+      while (handledMirrorSessionIds.size > MAX_HANDLED_MIRROR_SESSIONS) {
+        const oldest = handledMirrorSessionIds.values().next().value;
+        if (oldest === undefined) break;
+        handledMirrorSessionIds.delete(oldest);
+      }
+    };
+    const clearAirPlayMirrorSessions = () => {
+      for (const id of [...handledMirrorSessionIds]) {
+        if (id === "rs_airplay" || id.startsWith("rs_airplay_")) {
+          handledMirrorSessionIds.delete(id);
+        }
+      }
+    };
 
     const unsubscribe = t.subscribe(
       null,
@@ -522,6 +562,87 @@
         }
 
         apply(ev);
+        if (ev.type === "snapshot") {
+          handledMirrorSessionIds.clear();
+        }
+        if (!isTrayPanel && ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
+          const diag = ev.data as { kind?: unknown; payload?: unknown };
+          const payload =
+            diag.payload && typeof diag.payload === "object"
+              ? (diag.payload as Record<string, unknown>)
+              : null;
+          if (diag.kind === "remote_mirror_requested" && payload) {
+            const sessionId = typeof payload.session_id === "string" ? payload.session_id : "";
+            const peerId = typeof payload.peer_id === "string" ? payload.peer_id : "";
+            const rawName = typeof payload.peer_name === "string" ? payload.peer_name.trim() : "";
+            const screenW =
+              typeof payload.screen_width === "number" && payload.screen_width > 0 ? payload.screen_width : undefined;
+            const screenH =
+              typeof payload.screen_height === "number" && payload.screen_height > 0 ? payload.screen_height : undefined;
+            if (peerId && (!sessionId || !handledMirrorSessionIds.has(sessionId))) {
+              if (sessionId) rememberMirrorSession(sessionId);
+              const matched = d.byId.get(peerId);
+              const peerName = rawName || (matched ? deviceDisplayName(matched) : peerId);
+              pushToast(`收到手机投屏：${peerName}`, "info");
+              void openPhoneMirrorWindow({
+                peerId,
+                peerName,
+                width: screenW,
+                height: screenH,
+                autoAttach: true,
+              });
+            }
+          } else if (diag.kind === "relay_status") {
+            relayTick += 1;
+          } else if (diag.kind === "update_status_changed") {
+            updateTick += 1;
+            if (!isTrayPanel && api) {
+              void api
+                .updateStatus()
+                .then((st) => {
+                  if (st && typeof st.update_available === "boolean") {
+                    updateInfo = st;
+                  }
+                })
+                .catch(() => {});
+            }
+          } else if (
+            diag.kind === "remote_session" &&
+            payload &&
+            (payload.active === false || payload.phase === "idle" || payload.state === "idle")
+          ) {
+            if (typeof payload.session_id === "string" && payload.session_id) {
+              handledMirrorSessionIds.delete(payload.session_id);
+            }
+            if (payload.peer_id === "airplay") {
+              clearAirPlayMirrorSessions();
+            }
+          } else if (diag.kind === "airplay_status" && payload && payload.running === false) {
+            clearAirPlayMirrorSessions();
+          } else if (diag.kind === "screen_state_changed" && payload && payload.state === "idle") {
+            if (typeof payload.session_id === "string" && payload.session_id) {
+              handledMirrorSessionIds.delete(payload.session_id);
+            }
+            if (payload.peer === "airplay") {
+              clearAirPlayMirrorSessions();
+            }
+          }
+        } else if (
+          !isTrayPanel &&
+          (ev.type === "remote_session" || ev.type === "remote_session.changed") &&
+          ev.data &&
+          typeof ev.data === "object"
+        ) {
+          const rs = ev.data as Record<string, unknown>;
+          if (rs.active === false || rs.phase === "idle" || rs.state === "idle") {
+            if (typeof rs.session_id === "string" && rs.session_id) {
+              handledMirrorSessionIds.delete(rs.session_id);
+            }
+            if (rs.peer_id === "airplay") {
+              clearAirPlayMirrorSessions();
+            }
+          }
+        }
         if (isShelfInvalidation(ev)) shelfTick += 1;
         if (ev.type === "snapshot" || sec === "transfers" || ev.type === "transfers.changed") {
           if (ev.type === "transfers.changed") {
@@ -562,6 +683,20 @@
           }
           hydratedOnce = true;
           triggerHydration(ev.id, false);
+          if (!isTrayPanel && !isPhoneMirror && api && updateProbeTimer === null) {
+            updateProbeTimer = setTimeout(() => {
+              updateProbeTimer = null;
+              if (stopped || !api) return;
+              void api
+                .updateStatus()
+                .then((st) => {
+                  if (!stopped && st && typeof st.update_available === "boolean") {
+                    updateInfo = st;
+                  }
+                })
+                .catch(() => {});
+            }, 1500);
+          }
         }
       },
       (st) => {
@@ -663,6 +798,7 @@
       stopped = true;
       refreshImpl = null;
       if (coreHydrateTimer !== null) clearTimeout(coreHydrateTimer);
+      if (updateProbeTimer !== null) clearTimeout(updateProbeTimer);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisChange);
       }
@@ -733,9 +869,13 @@
   );
 </script>
 
-<svelte:window onkeydown={isTrayPanel ? undefined : onShellKey} />
+<svelte:window onkeydown={isTrayPanel || isPhoneMirror ? undefined : onShellKey} />
 
-{#if isTrayPanel}
+{#if isPhoneMirror}
+  {#if api && activeTransport}
+    <PhoneMirror {api} transport={activeTransport} />
+  {/if}
+{:else if isTrayPanel}
   <div class="shell h-screen" data-tray="panel">
     <Tray
       {devices}
@@ -804,6 +944,9 @@
         >
           <span class="nav-ic"><Icon name="settings" size={15} /></span>
           设置
+          {#if updateInfo?.update_available}
+            <span class="dot ml-auto" data-state="online" title="发现新版本"></span>
+          {/if}
         </button>
         <div class="gw" title="守护进程 {daemonAddr}">
           <span class="dot" data-state={$linkState}></span>
@@ -851,6 +994,31 @@
               onaction={() => void handleReconnect()}
               onsecondary={() => void handleRestartDaemon()}
               ondismiss={() => (bannerDismissed = true)}
+            />
+          {/if}
+
+          {#if $linkState === "live" && updateInfo?.update_available && !updateBannerDismissed}
+            <AlertBanner
+              tone="info"
+              title="发现新版本 {updateInfo.latest_tag ?? (updateInfo.latest_version ? `v${updateInfo.latest_version}` : '')}"
+              description="当前运行 v{updateInfo.current_version}，可一键从 GitHub Releases 自动下载、校验并重启更新。"
+              actionText={updateInfo.can_self_update ? "立即更新" : ""}
+              secondaryActionText="查看详情"
+              dismissible
+              onaction={() => {
+                settingsInitialTab = "maintenance";
+                page = "settings";
+                mobileNavOpen = false;
+                if (api) {
+                  void withToast(() => api!.applyUpdate(), "已开始后台更新");
+                }
+              }}
+              onsecondary={() => {
+                settingsInitialTab = "maintenance";
+                page = "settings";
+                mobileNavOpen = false;
+              }}
+              ondismiss={() => (updateBannerDismissed = true)}
             />
           {/if}
 
@@ -915,6 +1083,10 @@
               transport={activeTransport}
               devices={[...devices.byId.values()]}
               platform={system.system?.platform ?? null}
+              {relayTick}
+              {updateTick}
+              initialTab={settingsInitialTab}
+              onInitialTabConsumed={() => (settingsInitialTab = undefined)}
             />
           {:else if page === "layout" && api}
             <Layout data={layout.layout} {devices} {input} {system} {api} domainTick={layoutTick} />

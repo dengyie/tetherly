@@ -500,6 +500,13 @@ impl FileOffer {
     }
 }
 
+/// Wire magic for authenticated reverse-pull file requests (`TFLR | token[32] | tid_len u16be | tid | start u64be`).
+pub const FILE_REVERSE_PULL_MAGIC: [u8; 4] = *b"TFLR";
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileDecision {
     pub transfer_id: String,
@@ -507,6 +514,10 @@ pub struct FileDecision {
     /// data sender skips these. `None` on first accept (start at 0). Chunk-aligned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_from: Option<u64>,
+    /// When `true`, the receiver cannot accept an inbound TCP file push (e.g.
+    /// behind NAT/CGNAT/relay) and will pull chunks using [`FILE_REVERSE_PULL_MAGIC`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reverse_pull: bool,
 }
 
 impl FileDecision {
@@ -514,6 +525,7 @@ impl FileDecision {
         Self {
             transfer_id: transfer_id.into(),
             resume_from: None,
+            reverse_pull: false,
         }
     }
 
@@ -521,6 +533,15 @@ impl FileDecision {
         Self {
             transfer_id: transfer_id.into(),
             resume_from: Some(resume_from),
+            reverse_pull: false,
+        }
+    }
+
+    pub fn accept_reverse_pull(transfer_id: impl Into<String>, resume_from: Option<u64>) -> Self {
+        Self {
+            transfer_id: transfer_id.into(),
+            resume_from,
+            reverse_pull: true,
         }
     }
 
@@ -746,5 +767,39 @@ mod tests {
         inc2.update(&data);
         let bytes = inc2.finalize_bytes();
         assert_eq!(hex_lower(&bytes), expected);
+    }
+
+    #[test]
+    fn file_decision_reverse_pull_roundtrip_and_compat() {
+        let legacy_no_field = br#"{"transfer_id":"tr_legacy"}"#;
+        let dec_legacy = FileDecision::from_payload(legacy_no_field).unwrap();
+        assert_eq!(
+            dec_legacy,
+            FileDecision {
+                transfer_id: "tr_legacy".into(),
+                resume_from: None,
+                reverse_pull: false,
+            }
+        );
+
+        let resume_only = FileDecision::accept_resuming("tr_res", 65_536);
+        let resume_frame = resume_only.accept_frame().unwrap();
+        let resume_json = std::str::from_utf8(&resume_frame.payload).unwrap();
+        assert!(
+            !resume_json.contains("reverse_pull"),
+            "reverse_pull=false must be omitted for wire compatibility: {resume_json}"
+        );
+        assert_eq!(
+            FileDecision::from_payload(&resume_frame.payload).unwrap(),
+            resume_only
+        );
+
+        for resume_from in [None, Some(65_536)] {
+            let rev = FileDecision::accept_reverse_pull("tr_rev", resume_from);
+            assert!(rev.reverse_pull);
+            let frame = rev.accept_frame().unwrap();
+            let dec = FileDecision::from_payload(&frame.payload).unwrap();
+            assert_eq!(dec, rev);
+        }
     }
 }

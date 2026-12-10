@@ -13,6 +13,7 @@ pub const OVERLAY_PROBE_MS: u64 = 2000;
 pub enum PathKind {
     Lan,
     Overlay,
+    Relay,
 }
 
 pub fn default_overlay_cidrs() -> Vec<(Ipv4Addr, u8)> {
@@ -83,12 +84,17 @@ pub fn path_kind(addr: SocketAddr, cidrs: &[(Ipv4Addr, u8)]) -> PathKind {
     }
 }
 
-/// Keep an existing LAN session; replace overlay with LAN; otherwise take the new path.
+/// Keep a higher-priority existing path (`Lan > Overlay > Relay`) and upgrade lower-priority paths.
 pub fn prefer_existing(existing: PathKind, incoming: PathKind) -> PathKind {
-    match (existing, incoming) {
-        (PathKind::Lan, PathKind::Overlay) => PathKind::Lan,
-        (PathKind::Overlay, PathKind::Lan) => PathKind::Lan,
-        (a, _) => a,
+    let rank = |p: PathKind| match p {
+        PathKind::Lan => 2u8,
+        PathKind::Overlay => 1,
+        PathKind::Relay => 0,
+    };
+    if rank(incoming) > rank(existing) {
+        incoming
+    } else {
+        existing
     }
 }
 
@@ -221,9 +227,13 @@ mod tests {
     }
 
     #[test]
-    fn prefer_lan_over_overlay() {
+    fn prefer_lan_over_overlay_over_relay() {
         assert_eq!(
             prefer_existing(PathKind::Lan, PathKind::Overlay),
+            PathKind::Lan
+        );
+        assert_eq!(
+            prefer_existing(PathKind::Lan, PathKind::Relay),
             PathKind::Lan
         );
         assert_eq!(
@@ -233,6 +243,22 @@ mod tests {
         assert_eq!(
             prefer_existing(PathKind::Overlay, PathKind::Overlay),
             PathKind::Overlay
+        );
+        assert_eq!(
+            prefer_existing(PathKind::Overlay, PathKind::Relay),
+            PathKind::Overlay
+        );
+        assert_eq!(
+            prefer_existing(PathKind::Relay, PathKind::Lan),
+            PathKind::Lan
+        );
+        assert_eq!(
+            prefer_existing(PathKind::Relay, PathKind::Overlay),
+            PathKind::Overlay
+        );
+        assert_eq!(
+            prefer_existing(PathKind::Relay, PathKind::Relay),
+            PathKind::Relay
         );
     }
 }
