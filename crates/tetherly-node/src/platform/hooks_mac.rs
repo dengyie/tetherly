@@ -690,7 +690,8 @@ pub fn start_input_hooks(tx: InputHookSender) -> Result<HookControl, CoreError> 
                 // old echo-count/settle-zeroing scheme that ate real motion
                 // after every per-batch recenter. HID deltas only stand in
                 // on an axis clamped at the screen boundary (edge push).
-                let (pdx, pdy) = hook_move_state::advance(x, y, None);
+                let (pdx, pdy) = hook_move_state::consume_silent_warp_delta(x, y)
+                    .unwrap_or_else(|| hook_move_state::advance(x, y, None));
                 let hdx =
                     CGEvent::integer_value_field(Some(cg_event), CGEventField::MouseEventDeltaX)
                         as i32;

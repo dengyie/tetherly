@@ -658,6 +658,21 @@ impl Node {
             .expect("input_peer")
             .as_ref()
             .map(|p| p.to_string());
+        let has_real_sink = self.shared.input_real_sink.is_some();
+        let rx_coalesced = self.shared.input_rx_moves_coalesced.load(Ordering::Relaxed)
+            + if has_real_sink {
+                crate::platform::input_inject_coalesced()
+            } else {
+                0
+            };
+        let apply_last_us = self.shared.input_apply_last_us.load(Ordering::Relaxed);
+        let apply_max_us = self.shared.input_apply_max_us.load(Ordering::Relaxed);
+        let (rx_apply_last_us, rx_apply_max_us) = if cfg!(windows) && has_real_sink {
+            let (inj_last, inj_max) = crate::platform::input_inject_latency_us();
+            (inj_last, inj_max.max(apply_max_us))
+        } else {
+            (apply_last_us, apply_max_us)
+        };
         InputStatusReport {
             ok: true,
             channel_open,
@@ -669,10 +684,10 @@ impl Node {
             rx_wheel: self.shared.input_rx_wheel.load(Ordering::SeqCst),
             rx_keys: self.shared.input_rx_keys.load(Ordering::SeqCst),
             tx_buttons: self.shared.input_tx_buttons.load(Ordering::SeqCst),
-            rx_moves_coalesced: self.shared.input_rx_moves_coalesced.load(Ordering::Relaxed),
+            rx_moves_coalesced: rx_coalesced,
             rx_burst_max: self.shared.input_rx_burst_max.load(Ordering::Relaxed),
-            rx_apply_last_us: self.shared.input_apply_last_us.load(Ordering::Relaxed),
-            rx_apply_max_us: self.shared.input_apply_max_us.load(Ordering::Relaxed),
+            rx_apply_last_us,
+            rx_apply_max_us,
             tx_moves_coalesced: self.shared.input_tx_moves_coalesced.load(Ordering::Relaxed),
             capture_coalesced: self.shared.input_capture_coalesced.load(Ordering::Relaxed),
         }

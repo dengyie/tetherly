@@ -445,6 +445,56 @@ mod input_tests {
         assert!(!super::PENDING_WARP_VALID.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn consume_silent_warp_delta_handles_crossing_entry_recenter_and_exact_echo() {
+        use super::hook_move_state;
+        use std::sync::atomic::Ordering;
+
+        let _gate = super::warp_state_test_gate();
+        hook_move_state::clear_baseline();
+        super::PENDING_WARP_VALID.store(false, Ordering::SeqCst);
+
+        // 1. Crossing entry silent warp: cursor reaches top edge (418, 0),
+        //    parks silently at (735, 478). An in-flight pre-warp move at
+        //    (412, 0) keeps its true (-6, 0) delta and leaves warp armed; the
+        //    first post-warp real move at (723, 470) reports (-12, -8) relative
+        //    to (735, 478) and anchors the baseline.
+        assert_eq!(hook_move_state::advance(418, 0, None), (0, 0));
+        super::mark_pending_warp(735, 478);
+        assert!(!hook_move_state::take_warp_echo_reset_baseline(412, 0));
+        assert_eq!(hook_move_state::consume_silent_warp_delta(412, 0), None);
+        assert_eq!(hook_move_state::advance(412, 0, None), (-6, 0));
+        assert!(super::PENDING_WARP_VALID.load(Ordering::SeqCst));
+
+        assert!(!hook_move_state::take_warp_echo_reset_baseline(723, 470));
+        assert_eq!(
+            hook_move_state::consume_silent_warp_delta(723, 470),
+            Some((-12, -8))
+        );
+        assert!(!super::PENDING_WARP_VALID.load(Ordering::SeqCst));
+        assert_eq!(hook_move_state::advance(726, 468, None), (3, -2));
+
+        // 2. Recenter during LMB drag: cursor drifts to (1103, 478), warps
+        //    to center (735, 478) while hand continues rightward during drag.
+        assert_eq!(hook_move_state::advance(1103, 478, None), (377, 10));
+        super::mark_pending_warp(735, 478);
+        assert_eq!(hook_move_state::consume_silent_warp_delta(1108, 479), None);
+        assert_eq!(hook_move_state::advance(1108, 479, None), (5, 1));
+        assert_eq!(
+            hook_move_state::consume_silent_warp_delta(745, 480),
+            Some((10, 2))
+        );
+        assert!(!super::PENDING_WARP_VALID.load(Ordering::SeqCst));
+        assert_eq!(hook_move_state::advance(749, 481, None), (4, 1));
+
+        // 3. Exact echo at warp target still consumes via take_warp_echo_reset_baseline.
+        super::mark_pending_warp(735, 478);
+        assert!(hook_move_state::take_warp_echo_reset_baseline(735, 478));
+        assert!(!super::PENDING_WARP_VALID.load(Ordering::SeqCst));
+        assert_eq!(hook_move_state::consume_silent_warp_delta(740, 480), None);
+    }
+
     /// §231: position deltas are zero on an axis once WindowServer clamps
     /// the cursor at the screen boundary, but the Local-seat fast-push
     /// crossing (`tb_band_gate`) needs the hand's into-edge motion there.
