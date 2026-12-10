@@ -2,7 +2,7 @@
 
 > **For agentic workers:** This plan is executed inline in the current isolated worktree. Each task must complete its own failing evidence, minimal fix, and fresh verification before the next task starts.
 
-**Goal:** Close the high-signal reliability, privacy, and release reproducibility gaps identified from the v0.6.4 code baseline while preserving existing public behavior and keeping the project scope tight.
+**Goal:** Close the high-signal reliability, privacy, and release reproducibility gaps first identified on v0.6.4, then rebase and verify them against main commit `27bd59d` (workspace v0.6.6) while preserving existing behavior and project scope.
 
 **Architecture:** Keep validation at the boundary where untrusted bytes, network waits, request execution, or user-visible reports enter the system. Reuse existing error and timeout abstractions, add only narrow constants/helpers, and keep the existing API paths and token tiers intact. Defer large-module splitting until behavior fixes are verified, then split only along existing ownership boundaries if a low-risk seam is clear.
 
@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Work only in the isolated `codex/docs-status-baseline` worktree; leave the protected `main` worktree untouched.
+- Implement in the isolated `codex/docs-status-baseline` worktree. The user authorized a local merge to `main`; do not push or release.
 - Use UTF-8 without BOM and `apply_patch` for manual edits.
 - For each defect: add deterministic failing evidence first, run it red, implement the smallest root-cause fix, then rerun the same test and required regression checks.
 - Preserve existing API routes, response shapes, token-tier semantics, and platform behavior unless a test proves the current contract unsafe.
@@ -120,17 +120,21 @@
 
 ### Final verification
 
-- [x] Run `RUSTUP_TOOLCHAIN=stable cargo fmt --all -- --check` (local stable resolves to rustc 1.100.0; avoid downloading a duplicate named toolchain).
-- [x] Run `RUSTUP_TOOLCHAIN=stable cargo test --workspace --locked`.
-- [x] Run `RUSTUP_TOOLCHAIN=stable cargo clippy --workspace --all-targets --locked -- -D warnings`.
-- [x] Run `RUSTUP_TOOLCHAIN=stable cargo deny check advisories licenses bans sources` (passes with existing duplicate-version and unused-license-allowance notices).
-- [x] Run `pnpm check` and `pnpm test` from `client/` (162 tests); run Tauri shell tests (92) and shared loopback tests (15).
-- [x] Run YAML parsing, shell syntax checks, deterministic version searches, `git diff --check`, inspect the complete diff, and update `docs/STATUS.md` and `docs/INDEX.md` with verified outcomes, evidence links, and residual maintenance items.
+- [x] Run `cargo fmt --all -- --check` using the repository-pinned Rust toolchain.
+- [x] Run `cargo test --workspace --locked` using the repository-pinned Rust toolchain.
+- [x] Run `cargo clippy --workspace --all-targets --locked -- -D warnings` using the repository-pinned Rust toolchain.
+- [x] Run `cargo deny check advisories licenses bans sources` (passes with existing duplicate-version and unused-license-allowance notices).
+- [x] Run `pnpm check` and `pnpm test` from `client/` (rebased main: 183 tests); run focused Tauri shell and shared loopback tests.
+- [x] Run YAML parsing, verify every Rust toolchain action is pinned, run shell syntax checks, deterministic version searches and `git diff --check`; inspect the full diff and update the current docs/release index.
 
 ## Final review record
 
-- The full Rust workspace test, formatting, Clippy, cargo-deny, frontend type-check and Vitest suite passed on the local macOS host. The tests cover malformed TREC inputs (including a seekable container truncated below its header after open), request/handler deadlines, file-send timeout selection, hash-job permit ownership after cancellation, and screen-media path visibility by token tier. Snapshot-path mapping is also checked for Admin, non-admin, and absent values; current snapshot extraction does not populate this field.
-- CI and release workflow YAML parsed successfully; shell scripts passed `bash -n`; pinned Rust, Tauri CLI and cargo-ndk versions were checked for floating selectors, with exact Cargo SemVer requirements; `git diff --check` passed.
+- Findings were initially identified against `v0.6.4`, then rebased onto `main` commit `27bd59d` (workspace `v0.6.6`) after upstream merged the Windows MSI short-path and verbatim-path fix. Final verification was run on that baseline, including main's updated updater code and iOS CI job.
+- The full Rust workspace test passed (1364 tests); formatting, Clippy, cargo-deny, frontend type-check and Vitest also passed on the local macOS host (18 files / 183 frontend tests). Tests cover malformed TREC inputs, request/handler deadlines, file-send timeout selection, hash-job permit ownership after cancellation, and screen-media path visibility by token tier. Snapshot-path mapping covers Admin, non-admin and absent values; current snapshot extraction does not populate that field.
+- CI and release workflow YAML parsed successfully; every Rust toolchain action is pinned to the same immutable commit and Rust version. Shell scripts passed `bash -n`; Tauri CLI and cargo-ndk use exact Cargo SemVer requirements; `git diff --check` passed.
+- Rebase review found an iOS CI job inherited from v0.6.6 using floating Rust `stable`; it now uses the repository's pinned Rust version/action. The full workflow pin assertion was rerun after the correction.
+- The v0.6.5 and v0.6.6 release notes were missing from `docs/releases/`; they have been restored from the corresponding tag history, ADR-140, updater implementation and release workflow. They avoid claiming unobserved platform acceptance.
+- A remote `v0.6.7` release tag exists outside the current `main` history; its existing release note was restored from that immutable tag. Status documentation now distinguishes the `main` baseline from the latest release tag.
 - `cargo clippy` emitted the existing `ts-rs` serde-attribute notice. `cargo deny` exited successfully with existing duplicate-version and unused license-allowance notices.
-- Windows, Android device behavior, and macOS/Windows release bundle jobs were not executed locally. Their platform CI and device evidence remain required before making platform-specific release claims.
+- Windows, Android/iOS device behavior, and platform release bundle jobs were not executed locally. Their platform CI and device evidence remain required before making platform-specific release claims.
 - No P1/P2 finding remains in this iteration. Large-module decomposition is recorded as feature-led maintenance, not as a release blocker.

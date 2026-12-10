@@ -7,11 +7,11 @@
 | [`STATUS.md`](STATUS.md) | 当前版本、接口、端口、验证入口、限制和未完成修复队列 | **唯一当前状态入口** |
 | [`DEVELOPMENT.md`](DEVELOPMENT.md) | 产品目标、架构约束、威胁模型、开发规则和历史演进 | 活跃规范 + 历史流水；顶部状态以 `STATUS.md` 为准 |
 | [`adr/`](adr/) | 具体设计决策、协议和边界 | 决策记录；是否仍生效需与代码核对 |
-| [`releases/`](releases/) | 每个版本的发布内容和发布证据索引 | 不可回写的历史发布记录 |
+| [`releases/`](releases/) | 发布 tag、版本变更和发布边界（含 v0.6.5–v0.6.7） | 不可回写的历史发布记录 |
 | [`CONTROL_CLIENT_DEVELOPMENT.md`](CONTROL_CLIENT_DEVELOPMENT.md) | ADR-139 控制客户端的设计与 M0–M5 交付记录 | 历史设计/实现记录；当前行为以代码和 `STATUS.md` 为准 |
 | [`LEGACY_API_MAP.md`](LEGACY_API_MAP.md) | 旧 `/api/*` 到 v1 的迁移对照 | 历史迁移档案；不能用于设计新 API |
 | [`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md) | 旧审计轮次的 finding、修复批次和证据 | **已归档**；当前 finding 只登记在 `STATUS.md` 和新的 review 记录 |
-| [`superpowers/plans/2026-12-10-code-review-iteration.md`](superpowers/plans/2026-12-10-code-review-iteration.md) | v0.6.4 基线的本轮 review finding、最小修复和验证证据 | 当前迭代记录；项目状态摘要以 `STATUS.md` 为准 |
+| [`superpowers/plans/2026-12-10-code-review-iteration.md`](superpowers/plans/2026-12-10-code-review-iteration.md) | 从 v0.6.4 识别、并在 main commit `27bd59d`（workspace v0.6.6）基线上复核的 finding、修复和验证证据 | 当前迭代记录；项目状态摘要以 `STATUS.md` 为准 |
 | [`HANDOFF_NATIVE_DRAG_v0.3.md`](HANDOFF_NATIVE_DRAG_v0.3.md) | v0.3–v0.4 原生拖拽阶段交接 | 历史交接记录 |
 | [`MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md`](MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md) | 文件传输/拖拽的早期模块设计 | 历史设计；实现以当前代码和 ADR 为准 |
 

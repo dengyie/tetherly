@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库的唯一“当前事实”导航页。维护于 2026-12-10，基于 workspace `v0.6.4`、commit `99713634a60ea78da21e2088f988d7867ef9a044`。代码、契约、CI/release workflow 和最新发布说明是事实来源；本页负责把它们收敛成可执行的项目入口。
+> 这是仓库的唯一“当前事实”导航页。维护于 2026-12-10，按远端 `main` 的 workspace `v0.6.6`、commit `27bd59df8ad30f2337bc00680033a279525cbcd3` 建立基线。该提交包含 v0.6.6 之后的 Windows MSI 短路径与 verbatim 路径修复。本轮修复以此为基线；合入 main 后仍没有对应的新发布 tag。代码、契约、CI/release workflow 和 tag 是事实来源；本页负责把它们收敛成可执行的项目入口。
 
 ## 项目目标与边界
 
@@ -12,9 +12,11 @@ Tetherly 是一个局域网优先的个人多设备互联运行时：以 Rust da
 
 | 项目 | 当前事实 |
 |---|---|
-| Workspace / crate 版本 | `0.6.4`（`Cargo.toml`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致） |
-| Git 基线 | `v0.6.4`，`99713634a60ea78da21e2088f988d7867ef9a044` |
-| 最新发布说明 | [`releases/v0.6.4.md`](releases/v0.6.4.md) |
+| Workspace / crate 版本（main） | `0.6.6`（`Cargo.toml`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致） |
+| main 审查基线 | `27bd59df8ad30f2337bc00680033a279525cbcd3`（Windows MSI 短路径与 verbatim 路径修复） |
+| `v0.6.6` 发布 tag | `e87d4922c13faaf4f51daf9b21a3f9c72c353cf8` |
+| 最新发布 tag | `v0.6.7`，`130600d6757b2676fccaf7e7d7b68d03957805a1`；该 tag 位于 main 之外的发布线 |
+| 发布记录 | [`releases/v0.6.7.md`](releases/v0.6.7.md)；v0.6.5 / v0.6.6 分别见 [`releases/v0.6.5.md`](releases/v0.6.5.md) 和 [`releases/v0.6.6.md`](releases/v0.6.6.md) |
 | 发布判断 | 版本和产物事实以 tag、CI/release workflow、artifact 校验和现场 health/readiness 证据为准；本页不替代这些证据 |
 | Android 版本 | 从 workspace 版本注入 `versionName` 和 `versionCode`，发布构建要求 release signing 配置 |
 
@@ -44,7 +46,7 @@ Tetherly 是一个局域网优先的个人多设备互联运行时：以 Rust da
 
 ## 当前已知限制
 
-- Rust workspace、前端单测和 shell 语法检查可以在本地验证；Windows/macOS/Android 的平台行为仍需对应 CI、真机或现场证据，不能仅由本机测试推断。
+- Rust workspace、前端单测和 shell 语法检查可以在本地验证；Windows、Android、iOS 的平台行为及各平台 bundle 仍需对应 CI、真机或现场证据，不能仅由本机测试推断。
 - 文件发送有 300 秒服务端总预算，浏览器/Tauri/loopback 客户端预算为 360 秒；`FILE_MAX` 的 64 GiB 是输入大小上限，不代表所有存储设备都能在 deadline 内完成哈希。特别慢的本地卷或网络盘可能收到 HTTP 504。
 - `crates/tetherly-node/src/runtime/screen_stream.rs`（7,130 行）、`crates/tetherly-node/src/store.rs`（3,000 行级）和 `client/src/routes/RemoteDesktop.svelte`（2,496 行）仍然较大。前者围绕一个屏幕会话生命周期，后两者分别聚合策略持久化与远程桌面会话 UI；当前没有足够低风险的单一边界支持机械拆分。后续应随具体功能修改提取单一 ownership 域，并沿用 ADR-127/128/130 的路径稳定和等价性验证原则。
 - 当前 ADR 中有大量随版本演进的屏幕能力描述。它们是设计/历史依据，不代表每条能力都在所有平台上等价交付；状态以当前代码、契约、测试及平台 CI 为准。
@@ -52,7 +54,7 @@ Tetherly 是一个局域网优先的个人多设备互联运行时：以 Rust da
 
 ## 本轮 Review 与迭代结果
 
-针对 `v0.6.4` 基线完成了七项高信号修复，均先建立失败证据，再做最小边界修复：
+本轮 finding 最初在 `v0.6.4`（`9971363`）上识别，随后 rebase 到当前 `main` 的 `27bd59d`（workspace `v0.6.6`，包含 Windows MSI 路径修复）并复核。远端还存在不在 main 历史上的 `v0.6.7` 发布 tag；本轮只以用户指定的 main 分支为合入目标。围绕七项 finding 完成修复，并为快照路径字段补充一致性防护；实际缺陷以回归测试和边界证据验证：
 
 | finding | 修复与证据 |
 |---|---|
@@ -62,9 +64,11 @@ Tetherly 是一个局域网优先的个人多设备互联运行时：以 Rust da
 | Loopback HTTP handler 可能无限占用连接任务；旧的 timeout body 不符合 v1 错误 envelope | 普通 route 执行增加 25 秒预算；超时丢弃 handler future、以标准 JSON `gateway_timeout` 返回 504、关闭 keep-alive，让任务结束后释放连接 permit。新增 504 contract 映射与 handler 回归测试。连接饱和原本就是立即 503，无等待队列。 |
 | 文件发送必须先完整哈希，和 25 秒统一 handler deadline / 客户端 30 秒默认值冲突；取消 future 不会停止 `spawn_blocking` 哈希 | 四个文件发送 POST 路由使用 300 秒服务端预算、客户端统一 360 秒；普通 API 预算不变。单发和多发共用最多 4 个哈希 job 的 semaphore，permit 移入阻塞闭包，HTTP 超时不能释放仍在工作的槽位。route budget、并发 permit 生命周期及各 client 预算均有回归测试。 |
 | Screen recording/replay/playback 报告把本机绝对路径暴露给 client token；`ScreenSnapshot.path` 也需要遵循相同字段边界 | 在 API DTO 边界按 token tier 脱敏：Admin 保留路径，低权限 token 对非空值收到 `[redacted]`。HTTP 集成测试覆盖 recording/replay/playback；快照映射单测覆盖 `Some(path)` 的 Read/Admin 结果及 `None` 保持不变。当前快照提取器不设置路径，防护覆盖 DTO 将来出现路径值的情况。 |
-| Rust action 与 release 安装器版本可漂移 | Rust 固定 `1.100.0`，`dtolnay/rust-toolchain` 固定 commit `df2a88e9fe4098bad09cb42c3dec7187f15861fc`，Tauri CLI 固定 `2.13.0`、cargo-ndk 固定 `4.1.2`；Cargo 安装使用精确 `=x.y.z` 约束，release job 输出已安装工具版本。 |
+| Rust action 与 release 安装器版本可漂移 | Rust 固定 `1.100.0`，所有 CI/release `dtolnay/rust-toolchain` action 固定 commit `df2a88e9fe4098bad09cb42c3dec7187f15861fc`，Tauri CLI 固定 `2.13.0`、cargo-ndk 固定 `4.1.2`；Cargo 安装使用精确 `=x.y.z` 约束，release job 输出已安装工具版本。rebase 后发现的 iOS `stable` step 已一并固定。 |
 
-本轮完整验证通过：`RUSTUP_TOOLCHAIN=stable cargo test --workspace --locked`、`RUSTUP_TOOLCHAIN=stable cargo fmt --all -- --check`、`RUSTUP_TOOLCHAIN=stable cargo clippy --workspace --all-targets --locked -- -D warnings`、`RUSTUP_TOOLCHAIN=stable cargo deny check advisories licenses bans sources`、`pnpm check` 和 `pnpm test`（162 tests）；另有 TREC focused tests（4 项，含打开后容器截短回归）、Tauri shell 92 项、共享 loopback 15 项及文件发送 deadline / hash permit 生命周期回归测试通过。CI/release workflow YAML、shell 脚本语法、工具链固定版本断言和 `git diff --check` 均通过。Clippy 构建时 `ts-rs` 会提示忽略其不支持解析的 serde `deny_unknown_fields` 属性；`cargo deny` 会报告已有的重复依赖版本及未命中的 license allow-list 项。两项工具均以退出码 0 结束，这些提示不构成阻断。Windows、Android 真机、跨平台 release bundle 与现场行为没有在本机验证，仍以相应 CI 和设备证据为准。
+文档审计发现 `docs/releases/` 原先停在 `v0.6.4`，而 `v0.6.5` / `v0.6.6` tag 已存在；现已按 tag 对应 ADR、实现、workflow 和提交记录补齐两份说明，并明确平台验收仍需对应构建/设备证据。
+
+rebase 到 `27bd59d` 后完整验证通过：`cargo test --workspace --locked`（1364 项）、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo deny check advisories licenses bans sources`、`pnpm check` 和 `pnpm test`（18 个文件、183 项）。新增 iOS CI job 后，workflow YAML 解析和全 workflow Rust action 固定版本断言也通过；shell 脚本语法及 `git diff --check` 通过。Clippy 仍输出现有 `ts-rs` serde 属性提示，命令退出码为 0；cargo-deny 四类检查均通过。Windows、Android/iOS 真机、跨平台 release bundle 与现场行为没有在本机验证，仍以对应 CI 和设备证据为准。
 
 ## 当前未完成队列
 
@@ -75,22 +79,21 @@ Tetherly 是一个局域网优先的个人多设备互联运行时：以 Rust da
 仓库级验证命令：
 
 ```bash
-RUSTUP_TOOLCHAIN=stable cargo test --workspace --locked
-RUSTUP_TOOLCHAIN=stable cargo fmt --all -- --check
-RUSTUP_TOOLCHAIN=stable cargo clippy --workspace --all-targets --locked -- -D warnings
-cd client && pnpm check && pnpm test
+cargo test --workspace --locked
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+(cd client && pnpm check && pnpm test)
 for f in scripts/*.sh; do bash -n "$f"; done
-RUSTUP_TOOLCHAIN=stable cargo deny check advisories licenses bans sources
+cargo deny check advisories licenses bans sources
 ```
 
 文档治理至少运行：
 
 ```bash
 git diff --check
-rg -n "v0\\.6\\.4|99713634a60ea78da21e2088f988d7867ef9a044" docs README.md README.zh-CN.md
 ```
 
-本页中版本和 commit 指的是 review 的 `v0.6.4` 代码基线，不是当前 feature branch HEAD。完整复核结果及逐 finding RED → GREEN 证据见本轮 review 记录；平台特定行为仍以各平台 CI 和真机验证为准。
+仓库 Rust 命令默认读取根目录 `rust-toolchain.toml` 的固定版本。完整复核和逐 finding 证据见本轮 review 记录；平台特定行为仍以各平台 CI 和真机验证为准。
 
 ## 相关入口
 
@@ -99,5 +102,5 @@ rg -n "v0\\.6\\.4|99713634a60ea78da21e2088f988d7867ef9a044" docs README.md READM
 - 控制客户端设计历史：[`CONTROL_CLIENT_DEVELOPMENT.md`](CONTROL_CLIENT_DEVELOPMENT.md)
 - v1 迁移历史：[`LEGACY_API_MAP.md`](LEGACY_API_MAP.md)
 - 历史 review 记录：[`REVIEW_REMEDIATION_PLAN.md`](REVIEW_REMEDIATION_PLAN.md)
-- 当前发布：[`releases/v0.6.4.md`](releases/v0.6.4.md)
+- 最新发布记录：[`releases/v0.6.7.md`](releases/v0.6.7.md)；该 tag 不在当前 main 历史中，main 源码版本仍是 v0.6.6
 - 仍生效的设计决策：[`adr/`](adr/)
