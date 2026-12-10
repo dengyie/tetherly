@@ -29,11 +29,11 @@
 
 1. **完成**：文档、二维码凭据提示、smoke 脚本兼容性修复与 UTF-8 无 BOM 检查已完成。
 2. **完成**：本地前端、Playwright、Rust workspace、fmt、clippy、shell syntax 和 diff 检查通过；跨平台远端结果见 PR 与 main CI 记录。
-3. **完成**：PR #39 与 PR #41 已合入 main；当前基线已更新为 merge commit `206f1ac`。
-4. **发布已完成；部署待验**：GitHub Release `v0.6.12` 已发布，共 15 件资产并含 `SHA256SUMS`。在逐台部署前仍须下载并核验资产摘要；每台记录 tag、health version、daemon PID/start time、保护进程和 smoke 输出。
+3. **完成**：PR #39、PR #41 与 PR #42 已合入 main；当前 main HEAD 为 merge commit `f708079`，`v0.6.12` tag 仍指向发布 commit `206f1ac`。
+4. **完成**：GitHub Release `v0.6.12` 已发布，共 15 件资产并含 `SHA256SUMS`。部署所用 Mac daemon/viewer/DMG 与 Windows daemon/CLI 均已匹配 manifest 和 GitHub asset digest；逐台 health、daemon PID/start time、保护进程与 smoke 结果见下方收口记录。
 5. **仍未验证**：Android 实体配对、relay-only 网络、Shizuku 断连释放及 macOS 音频实时性等设备验收；发布报告需保留未验证边界。
 
-## 后续闭环（PR #41 与 v0.6.12）
+## 后续闭环（PR #41/#42 与 v0.6.12）
 
 - PR #41 将普通 UI handler timeout 的测试构建值从 100 ms 提至 1 s；生产仍为 25 s，504 timeout 单测仍保留。`cargo test -p tetherly-node --lib --locked` 582 项通过，fmt 与 `git diff --check` 通过。
 - PR #41 merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab` 已进入 main；PR CI `48639571620` / `48639699158` 与 main CI `48642591491` 均成功。
@@ -41,4 +41,8 @@
 - 2026-12-11 部署前只读快照显示 Mac `0.6.10`、home-win `0.6.11`、laptop-win 与 cucloud-win `0.6.10`，Windows health 均 healthy。尚无 v0.6.12 线上部署证据；部署后需按主机逐个记录版本、PID/start time、保护进程、health/readiness 与 smoke。
 - tag push CI `48646378523` 的 Linux 失败是 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 `tests/phase5.rs` 将 action 发到尚未 attached 的 input channel。Release workflow `48646378509` 已成功；两条 workflow 的结论彼此独立。
 - 该测试通过屏幕流收到 H.264 后就发送 DeviceAction；屏幕与输入是不同 relay stream，屏幕帧不能证明 input 已 attach。接收端 `accept_input` 在创建 input channel、发送初始 Enter 后才进入 `controlling`。测试等待匹配 session 到达 `controlling`，5 秒内未到时输出状态快照；没有改生产代码。
-- PR #42 旧 HEAD 的 push CI `48656855577` 又暴露 `m6_5_remote_session_screen_failure_returns_to_idle` 的清理时序：Linux 在 session slot 已清空后立即读取输入座位，观测到 `Remote` 并失败；同一 SHA 的 PR 事件 CI `48656927983` 成功。`receive_remote_session_close` 先清 slot，再由 `exit_session_for_peer` 恢复座位；与此同时 controller 可能已经通过 45719 发送 Enter，屏幕 Start 随后才被拒绝。测试对 session slot 与座位恢复分别等待，并修正了“没有 Enter 落地”的旧注释。当前本地 `cargo test -p tetherly --test phase5 --locked`：41 passed / 0 failed；这版修复尚待 PR 更新后的跨平台 CI。
+- PR #42 旧 HEAD 的 push CI `48656855577` 又暴露 `m6_5_remote_session_screen_failure_returns_to_idle` 的清理时序：Linux 在 session slot 已清空后立即读取输入座位，观测到 `Remote` 并失败；同一 SHA 的 PR 事件 CI `48656927983` 成功。`receive_remote_session_close` 先清 slot，再由 `exit_session_for_peer` 恢复座位；与此同时 controller 可能已经通过 45719 发送 Enter，屏幕 Start 随后才被拒绝。测试对 session slot 与座位恢复分别等待，并修正了“没有 Enter 落地”的旧注释。本地 `cargo test -p tetherly --test phase5 --locked` 为 41 passed / 0 failed；更新后的 PR push/PR CI 与合入后的 main CI 均通过。
+- PR #42 在两套更新后 CI `48662872252` / `48662882479` 全绿后，以 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f` 合入 main；main CI `48665221310` 七项全绿。PR #42 仅修改 `tests/phase5.rs` 和文档，没有改生产运行时代码。
+- **v0.6.12 线上部署完成**：Mac daemon `/Applications/Tetherly.app` 与 Tauri client `/Applications/Tetherly Client.app` 均为 `0.6.12`；daemon PID `9248`（`2026-12-10T22:58:07Z`），health `ok=true`，codesign 与稳定 Designated Requirement 校验通过。home-win daemon PID `18776`（`22:58:53Z`）、laptop-win PID `35944`（`22:35:45Z`）、cucloud-win PID `9992`（`22:35:00Z`）；三台均 SYSTEM、health `0.6.12`，Windows daemon SHA-256 `bc78739b…a28a40` 与 Release asset digest 一致，Windows client 均为 `0.6.12`。
+- home-win 部署前后 `easytier-core` PID `5060`、`komari-agent` PID `15100`、`verge-mihomo` PID `35068` 与 `sshd` 服务 PID `4160` 的进程身份保持不变。部署后 home-win、laptop-win、cucloud-win 的 `scripts/verify_cross_platform_smoke.sh` 分别 `19/19`，串行执行；剪贴板内容和 wheel speed 均经脚本恢复。
+- 最新四端事实与未覆盖的 Android/音频/更新取消实机项见 [`STATUS.md`](../../STATUS.md)。

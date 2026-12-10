@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`main` 基线为 PR #41 merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab`，workspace 版本 `0.6.12`。`v0.6.12` GitHub Release 已于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 成功；资产共 15 件，含 `SHA256SUMS`。PR #41 main CI `48642591491` 成功。tag CI `48646378523` 暴露 relay input attach 测试缺少状态等待；PR #42 的修复又由后续 Linux CI 揭露 `m6_5` 在 session slot 清空后立即读取输入座位的竞态。输入座位恢复等待已在当前候选中补上，本地 phase5 复跑 41/41；PR 远端 CI 仍需以更新后的 HEAD 验收。实现、契约、测试、workflow、tag、release、health/readiness 和 smoke 证据优先于本页摘要；现场版本只按实际 health/readiness 和进程快照记录。
+> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`main` 当前 HEAD 为 PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`，workspace 版本 `0.6.12`。PR #42 的两项 phase5 测试时序修复已通过 PR push/PR CI 与 main CI `48665221310`。`v0.6.12` GitHub Release 于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 成功，15 件资产。Mac daemon、viewer、DMG 与 Windows daemon/CLI 已按 `SHA256SUMS` 及 GitHub asset digest 校验并部署；四端 health 均为 `0.6.12`，三台 Windows smoke 均 `19/19`。tag 仍指向发布时的 `206f1ac`；PR #42 只改测试与文档，没有改运行时二进制。实现、契约、测试、workflow、tag、release、health/readiness 和 smoke 证据优先于本页摘要；现场版本只按实际 health/readiness 和进程快照记录。
 
 ## 项目目标与边界
 
@@ -11,15 +11,15 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | 项目 | 当前事实 |
 |---|---|
 | `main` workspace 版本 | `0.6.12`；`Cargo.toml`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致；Android `versionName` 从 workspace 版本注入 |
-| `main` 基线 | PR #41 merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab`；PR #39 的 relay QR 凭据提示与 PR #41 的测试 deadline 修复均已合入 |
+| `main` 基线 | PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`；PR #39 relay QR 凭据提示、PR #41 测试 deadline 修复和 PR #42 测试时序修复均已合入 |
 | 最新 tag | `v0.6.12`，tag object `dcd37909ad79ff8f1807fd60bad14b71e1085f31`，指向 `206f1ac23ea283f6542512f624842ff6d4f32fab` |
 | 最新 GitHub Release | `v0.6.12`；于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 全部成功；共 15 件资产，含 `SHA256SUMS`。上一版 `v0.6.11` 的 workflow `48589181312` 成功 |
-| main CI | merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab` 的 workflow `48642591491` 成功；PR #41 两套 CI `48639571620` / `48639699158` 成功 |
-| CI 时序修复 | tag run `48646378523` 的 Linux `phase5` 中 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 input attach 前发送 action；PR #42 已加上匹配 session 到达 `controlling` 的等待。本地全套 phase5 为 41/41。PR #42 旧 HEAD 的 push run `48656855577` 又在 `m6_5_remote_session_screen_failure_returns_to_idle` 观察到 `Remote` 座位；同 SHA 的 PR 事件 run `48656927983` 成功。根因是会话槽与输入泵清理先后完成，测试在 slot 清空后过早断言座位；当前候选改为等待 `Local`，完整远端验收待更新 HEAD CI |
+| main CI | PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f` 的 workflow `48665221310` 成功；PR #42 的 push/PR CI `48662872252` / `48662882479` 均成功；先前 PR #41/main CI `48639571620`、`48639699158`、`48642591491` 成功 |
+| CI 时序修复 | tag run `48646378523` 的 Linux `phase5` 中 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 input attach 前发送 action；PR #42 测试等待匹配 session 到 `controlling`。PR #42 旧 HEAD 的 push run `48656855577` 又在 `m6_5_remote_session_screen_failure_returns_to_idle` 观察到 `Remote` 座位；同 SHA 的 PR run `48656927983` 成功。根因是会话槽清空与输入泵恢复座位是两个异步步骤；测试现在分别等待 session slot 清空与座位返回 `Local`。本地 phase5 为 41/41，PR #42 两套 CI 和合入后的 main CI 全部成功；只改测试，无生产运行时代码变更 |
 | 本轮配对功能 | PR #35 / `2a1e85c` 已合入：桌面二维码/PIN 配对、Tauri 深链接与托盘入口、Android CameraX + ZXing 离线扫码和一步自动配对 |
 | 本轮修复 | PR #41 将测试构建的普通 UI handler timeout 从 `100 ms` 提高到 `1 s`，避免双层 loopback HTTP 测试被本机调度抖动击穿；生产 timeout 仍为 `25 s`，既有 HTTP 504 超时测试保留 |
 | 本轮脚本改动 | `scripts/verify_cross_platform_smoke.sh` 的 PowerShell `EncodedCommand` 兼容性修复；已在三个 Windows 节点 smoke 验证 |
-| v0.6.12 部署资产 | Mac daemon `tetherly-macos-arm64` 24,277,968 B；Windows daemon `tetherly-windows-x86_64.exe` 33,875,968 B；Windows CLI `tetherly-cli-windows-x86_64.exe` 14,069,760 B；Windows MSI 4,517,888 B；Mac viewer 505,040 B。`SHA256SUMS`（1,345 B）已下载，其 SHA-256 `92ba2157…79322c` 与 GitHub asset digest 一致；部署二进制尚未下载/校验。完整发布资产清单见 [`releases/v0.6.12.md`](releases/v0.6.12.md) |
+| v0.6.12 部署资产 | Mac daemon `tetherly-macos-arm64` 24,277,968 B；Windows daemon `tetherly-windows-x86_64.exe` 33,875,968 B；Windows CLI `tetherly-cli-windows-x86_64.exe` 14,069,760 B；Windows MSI 4,517,888 B；Mac viewer 505,040 B。`SHA256SUMS`（1,345 B）SHA-256 为 `92ba2157…79322c`，与 GitHub asset digest 一致；Mac daemon/viewer/DMG 与 Windows daemon/CLI 均匹配 manifest 和 GitHub digest。Windows MSI 未重新下载：三台客户端版本已是 `0.6.12`。完整发布资产清单见 [`releases/v0.6.12.md`](releases/v0.6.12.md) |
 
 ## 运行面与接口
 
@@ -42,9 +42,11 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 ## 本轮验证与现场证据
 
-- 修复后的 `scripts/verify_cross_platform_smoke.sh` 已在 `cucloud-win`（自动探测数据目录并保护 `easytier-core,komari-agent` 时 `19/19`）、`laptop-win`（`19/19`）和 `home-win`（`19/19`）通过；脚本的 macOS health smoke 也通过，生产 smoke 会触碰剪贴板和输入策略，已按要求串行运行。
-- 2026-12-11 部署前只读快照：Mac daemon `0.6.10`（health healthy；app `0.6.10`）；home-win daemon/MSI `0.6.11`（PID `24012`，SYSTEM）；laptop-win daemon/MSI `0.6.10`（PID `31792`，SYSTEM）；cucloud-win daemon/MSI `0.6.10`（PID `7368`，SYSTEM）。三台 Windows daemon health 均 healthy。Windows 保护进程快照：home-win `easytier-core`、`komari-agent`、`verge-mihomo` 在线；laptop-win 三者在线；cucloud-win `easytier-core`、`komari-agent` 在线。home-win 的 `0.6.11` 来源仍未确认；部署前须重新采集 PID、启动时间、health 与保护进程状态。
-- 当前生产 smoke 已证明 health、受保护进程和跨端剪贴板/输入/屏幕端口边界；它没有证明 Android 实体相机扫码、Shizuku 断连释放、macOS 音频实时性或 updater 取消语义。
+- PR #42 已于 `2026-12-10T22:43:25Z` 合入，merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`；main CI `48665221310` 全部成功。PR #42 的 push/PR CI `48662872252` / `48662882479` 也全部成功。
+- v0.6.12 已完成部署和版本核验：Mac daemon PID `9248`（启动 `2026-12-10T22:58:07Z`）、health/bundle `0.6.12`，代码签名与稳定 Designated Requirement 校验通过；Mac Tauri client `0.6.12`。home-win daemon PID `18776`（`2026-12-10T22:58:53Z`）、laptop-win PID `35944`（`2026-12-10T22:35:45Z`）、cucloud-win PID `9992`（`2026-12-10T22:35:00Z`）；三者 SYSTEM、health `0.6.12`，daemon SHA-256 均与 GitHub Release Windows daemon digest 一致。三台 Windows 桌面 client 均为 `0.6.12`。
+- Windows 保护进程在 home-win 部署前后保持同一实例：`easytier-core` PID `5060`、`komari-agent` PID `15100`、`verge-mihomo` PID `35068`、`sshd` 服务 PID `4160`；部署脚本检查通过，daemon 仍以 SYSTEM 运行。laptop-win 的 `easytier-core`/`komari-agent`/`verge-mihomo` PID 为 `31208`/`7068`/`29784`；cucloud-win 为 `1072`/`6524`，没有 `verge-mihomo`。
+- 部署后 `scripts/verify_cross_platform_smoke.sh` 对 home-win、laptop-win、cucloud-win 逐台串行运行，三台均 `19/19`；覆盖 health、Mac 辅助功能和输入采集、Windows SYSTEM 身份、输入策略恢复、Noise peer、双向 UTF-8/emoji 剪贴板、文件存储、屏幕端口与受保护进程。SMOKE 会临时修改剪贴板和本地 wheel speed，脚本确认原 wheel speed `1.2x` 恢复。
+- smoke 与 health 不等于设备全覆盖：Android 实体相机扫码、relay-only 网络、Shizuku 断连释放、macOS 音频实时性和 updater 取消语义仍保留在当前队列。
 
 ## 当前队列
 

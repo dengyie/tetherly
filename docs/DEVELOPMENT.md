@@ -1,6 +1,6 @@
 # Tetherly 开发文档
 
-> **当前状态入口：[`STATUS.md`](STATUS.md)。** 当前 `main` 基线是 PR #41 merge commit `206f1ac23ea283f6542512f624842ff6d4f32fab`，workspace/tag 为 `v0.6.12`；PR CI、main CI 和 Release workflow `48646378509` 均已成功。v0.6.12 已发布 15 件资产，`SHA256SUMS` 已校验；部署二进制尚未下载和核验。tag CI `48646378523` 的 Linux `phase5` 暴露一项 relay 输入 attach 测试时序问题，修复见 [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md)。版本、发布资产、现场部署和验证证据以 [`STATUS.md`](STATUS.md) 为准。本文件承担产品目标、架构约束、威胁模型和开发规则；下方版本流水是历史证据，不能覆盖当前事实。文档地图见 [`INDEX.md`](INDEX.md)。
+> **当前状态入口：[`STATUS.md`](STATUS.md)。** 当前 `main` 基线为 PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`，workspace/tag 为 `v0.6.12`；PR #42 CI 与合入后的 main CI `48665221310` 均成功。tag `v0.6.12` 仍指向发布 commit `206f1ac`，Release workflow `48646378509` 发布的 15 件资产中，本轮部署使用的 Mac daemon/viewer/DMG 和 Windows daemon/CLI 已按 `SHA256SUMS` 与 GitHub asset digest 校验。Mac 与三台 Windows 均已运行 v0.6.12，三台 Windows smoke 各 `19/19`。tag CI `48646378523` 暴露的两项 Linux `phase5` 时序问题已由 PR #42 的测试修复关闭；无生产运行时代码变更。版本、发布资产、现场部署和验证证据以 [`STATUS.md`](STATUS.md) 为准。本文件承担产品目标、架构约束、威胁模型和开发规则；下方版本流水是历史证据，不能覆盖当前事实。文档地图见 [`INDEX.md`](INDEX.md)。
 
 ## 当前配对与中继契约
 
