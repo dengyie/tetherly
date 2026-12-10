@@ -63,7 +63,7 @@
         <service
             android:name=".ProjectionService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection|microphone"/>
+            android:foregroundServiceType="mediaProjection|microphone|dataSync"/>
         <service
             android:name=".TetherlyInputService"
             android:exported="true"
@@ -85,5 +85,12 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths"/>
         </provider>
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
     </application>
 </manifest>

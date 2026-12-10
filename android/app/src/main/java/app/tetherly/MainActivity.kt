@@ -18,6 +18,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
+import app.tetherly.pro.ProEngineManager
+import app.tetherly.pro.ProEngineState
 import java.io.File
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -49,6 +51,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -235,6 +238,8 @@ private fun TetherlyMainScreen(
     val projectionRunning by ProjectionService.isRunning.collectAsState()
     val projectionStatus by ProjectionService.statusText.collectAsState()
     val accessibilityRunning by TetherlyInputService.isRunning.collectAsState()
+    val proEngineState by ProEngineManager.state.collectAsState()
+    val updateUiState by AndroidUpdater.state.collectAsState()
 
     var connState by remember { mutableIntStateOf(session.state()) }
     var activeAddr by remember { mutableStateOf(session.activeAddr()) }
@@ -249,6 +254,11 @@ private fun TetherlyMainScreen(
 
     var allowControl by remember { mutableStateOf(true) }
     var mutePhoneOnMirror by remember { mutableStateOf(prefs.mutePhoneOnMirror) }
+    var proScreenOffOnMirror by remember { mutableStateOf(prefs.proScreenOffOnMirror) }
+    var proVirtualDisplayMode by remember { mutableStateOf(prefs.proVirtualDisplayMode) }
+    var proVirtualDisplayPackage by remember { mutableStateOf(prefs.proVirtualDisplayPackage) }
+    var autoCheckUpdates by remember { mutableStateOf(prefs.autoCheckUpdates) }
+    var dismissUpdateBanner by remember { mutableStateOf(false) }
     var selectedResolution by remember { mutableStateOf(MirrorResolution.P1080) }
     var remoteDesktopPreset by remember { mutableStateOf("smooth") }
     var recordAudioPromptedThisSession by remember { mutableStateOf(false) }
@@ -288,6 +298,7 @@ private fun TetherlyMainScreen(
                 allowControl = pendingAllowControl,
                 pullSessionId = pendingPullSessionId,
                 mutePhoneSpeaker = mutePhoneOnMirror,
+                screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
             )
             scope.launch { snackbarHostState.showSnackbar("已开始屏幕投屏") }
         } else {
@@ -323,6 +334,19 @@ private fun TetherlyMainScreen(
     }
 
     fun requestMediaProjection(pullSessionId: String, allowCtrl: Boolean) {
+        if (proVirtualDisplayMode && proEngineState.serviceBound) {
+            ProjectionService.startVirtualDisplay(
+                ctx = context,
+                maxLongSide = selectedResolution.maxLongSide,
+                fps = 30,
+                bitrateKbps = selectedResolution.bitrateKbps,
+                allowControl = allowCtrl,
+                pullSessionId = pullSessionId,
+                launchPackage = proVirtualDisplayPackage.trim(),
+            )
+            scope.launch { snackbarHostState.showSnackbar("已启动 Pro 独立虚拟副屏投屏") }
+            return
+        }
         pendingPullSessionId = pullSessionId
         pendingAllowControl = allowCtrl
         if (Build.VERSION.SDK_INT >= 29 &&
@@ -401,7 +425,9 @@ private fun TetherlyMainScreen(
 
     LaunchedEffect(isForeground) {
         if (!isForeground) return@LaunchedEffect
+        ProEngineManager.refreshStatus()
         proStatus = AndroidProHelper.inspect(context)
+        AndroidUpdater.maybeAutoCheck(context)
         while (isActive) {
             val clips = session.takeClips()
             val latest = clips.lastOrNull { it.isNotEmpty() }
@@ -446,6 +472,83 @@ private fun TetherlyMainScreen(
                 }
                 FilledTonalButton(onClick = { showAddHostDialog = true }) {
                     Text("添加电脑")
+                }
+            }
+
+            // Optional In-App GitHub Release Update Banner
+            if (!dismissUpdateBanner) {
+                when (val upPhase = updateUiState.phase) {
+                    is AndroidUpdatePhase.Available -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "发现新版本 ${upPhase.release.tag}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                    Text(
+                                        text = "来自 GitHub Releases（SHA-256 校验）",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Button(
+                                        onClick = { AndroidUpdater.downloadAndInstall(context, upPhase.release) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Text("更新", fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = { dismissUpdateBanner = true }) {
+                                        Text("忽略", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    is AndroidUpdatePhase.ReadyToInstall -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${upPhase.release.tag} 安装包已就绪",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(
+                                    onClick = {
+                                        val err = AndroidUpdater.triggerInstall(context, upPhase.apkFile)
+                                        if (err != null) {
+                                            scope.launch { snackbarHostState.showSnackbar(err) }
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("立即安装", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                    else -> Unit
                 }
             }
 
@@ -543,6 +646,7 @@ private fun TetherlyMainScreen(
                         PermissionPill("无障碍", accessibilityRunning)
                         PermissionPill("投屏", projectionRunning)
                         PermissionPill("音频捕获", recordAudioGranted)
+                        PermissionPill("PRO 引擎", proEngineState.serviceBound)
                         PermissionPill("PRO 免弹窗", proStatus.projectMediaAllowed)
                     }
                 }
@@ -647,7 +751,7 @@ private fun TetherlyMainScreen(
                                 if (connState != 2 && (host.addrs.isNotEmpty() || !host.relayServer.isNullOrBlank())) {
                                     session.attachHost(host, "")
                                 }
-                                if (allowControl && !accessibilityRunning) {
+                                if (allowControl && !accessibilityRunning && !proEngineState.serviceBound) {
                                     showAccessibilityGuideDialog = true
                                 } else {
                                     requestMediaProjection(
@@ -797,6 +901,18 @@ private fun TetherlyMainScreen(
                                 )
                                 if (projectionRunning) {
                                     Spacer(Modifier.width(8.dp))
+                                    if (proEngineState.serviceBound && proEngineState.virtualDisplayId <= 0) {
+                                        OutlinedButton(
+                                            onClick = { ProjectionService.toggleScreenOff(context) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        ) {
+                                            Text(
+                                                if (proEngineState.screenPowerOff) "点亮屏幕" else "熄屏挂机",
+                                                fontSize = 12.sp,
+                                            )
+                                        }
+                                        Spacer(Modifier.width(6.dp))
+                                    }
                                     Button(
                                         onClick = { ProjectionService.stop(context) },
                                         colors = ButtonDefaults.buttonColors(
@@ -855,10 +971,42 @@ private fun TetherlyMainScreen(
                 }
             }
 
-            // 4. Android Pro Mode Card (PROJECT_MEDIA / Shizuku / ADB)
+            // 4. Android Pro Mode Card (Shizuku Engine: Screen-off / Virtual Display / InputManager / PROJECT_MEDIA)
             ProModeCard(
                 status = proStatus,
-                onRefresh = { proStatus = AndroidProHelper.inspect(context) },
+                engineState = proEngineState,
+                screenOffOnMirror = proScreenOffOnMirror,
+                onToggleScreenOff = {
+                    proScreenOffOnMirror = it
+                    prefs.proScreenOffOnMirror = it
+                },
+                virtualDisplayMode = proVirtualDisplayMode,
+                onToggleVirtualDisplay = {
+                    proVirtualDisplayMode = it
+                    prefs.proVirtualDisplayMode = it
+                },
+                virtualDisplayPackage = proVirtualDisplayPackage,
+                onChangeVirtualDisplayPackage = {
+                    proVirtualDisplayPackage = it
+                    prefs.proVirtualDisplayPackage = it
+                },
+                onRequestAndBindShizuku = {
+                    ProEngineManager.requestPermissionAndBind()
+                    proStatus = AndroidProHelper.inspect(context)
+                },
+                onGrantProjectMedia = {
+                    val ok = ProEngineManager.grantProjectMedia()
+                    proStatus = AndroidProHelper.inspect(context)
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            if (ok) "已通过 Shizuku 授予 PROJECT_MEDIA" else "授予失败：请先绑定 Pro 引擎",
+                        )
+                    }
+                },
+                onRefresh = {
+                    ProEngineManager.refreshStatus()
+                    proStatus = AndroidProHelper.inspect(context)
+                },
                 onCopyAdb = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("Tetherly ADB", proStatus.adbCommand))
@@ -867,6 +1015,24 @@ private fun TetherlyMainScreen(
                 onOpenShizuku = {
                     if (!AndroidProHelper.openShizukuApp(context)) {
                         scope.launch { snackbarHostState.showSnackbar("未找到 Shizuku 应用") }
+                    }
+                },
+            )
+
+            // 5. GitHub Releases App Update Card
+            AndroidUpdateCard(
+                state = updateUiState,
+                autoCheck = autoCheckUpdates,
+                onToggleAutoCheck = {
+                    autoCheckUpdates = it
+                    prefs.autoCheckUpdates = it
+                },
+                onCheckNow = { AndroidUpdater.checkForUpdate(context, force = true) },
+                onDownload = { meta -> AndroidUpdater.downloadAndInstall(context, meta) },
+                onInstall = { file ->
+                    val err = AndroidUpdater.triggerInstall(context, file)
+                    if (err != null) {
+                        scope.launch { snackbarHostState.showSnackbar(err) }
                     }
                 },
             )
@@ -1424,6 +1590,15 @@ private fun AddPairHostDialog(
 @Composable
 private fun ProModeCard(
     status: AndroidProHelper.ProStatus,
+    engineState: ProEngineState,
+    screenOffOnMirror: Boolean,
+    onToggleScreenOff: (Boolean) -> Unit,
+    virtualDisplayMode: Boolean,
+    onToggleVirtualDisplay: (Boolean) -> Unit,
+    virtualDisplayPackage: String,
+    onChangeVirtualDisplayPackage: (String) -> Unit,
+    onRequestAndBindShizuku: () -> Unit,
+    onGrantProjectMedia: () -> Unit,
     onRefresh: () -> Unit,
     onCopyAdb: () -> Unit,
     onOpenShizuku: () -> Unit,
@@ -1439,12 +1614,12 @@ private fun ProModeCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "Android PRO 模式（免每次投屏弹窗）",
+                text = "Android PRO 模式（Shizuku 系统级增强）",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "通过 Shizuku 或一次性 ADB 命令授予 PROJECT_MEDIA 后，可直接授权系统录屏，减少每次弹出确认框。",
+                text = "接入 Shizuku 后解锁：系统 InputManager 密码框穿透输入、投屏时物理屏熄屏挂机、独立虚拟副屏（不占手机主屏）及免系统录屏弹窗（PROJECT_MEDIA）。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1452,12 +1627,105 @@ private fun ProModeCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                PermissionPill("Shizuku 运行", status.shizukuRunning || engineState.shizukuRunning)
+                PermissionPill("Shizuku 授权", engineState.shizukuGranted)
+                PermissionPill("PRO 引擎在线", engineState.serviceBound)
                 PermissionPill("PROJECT_MEDIA", status.projectMediaAllowed)
-                PermissionPill(
-                    label = if (status.shizukuRunning) "Shizuku 运行中" else "Shizuku",
-                    granted = status.shizukuInstalled,
+            }
+            if (engineState.lastMessage.isNotBlank()) {
+                Text(
+                    text = engineState.lastMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
                 )
             }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "投屏时自动熄屏挂机（Pro）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "关闭手机物理显示屏但保持电脑端画面与触控正常（停止投屏自动亮屏）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = screenOffOnMirror,
+                    enabled = engineState.serviceBound && !virtualDisplayMode,
+                    onCheckedChange = onToggleScreenOff,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "独立虚拟副屏模式（Pro，免弹窗）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "在后台新建虚拟副屏并只投影给电脑，手机前台可正常做其他事",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = virtualDisplayMode,
+                    enabled = engineState.serviceBound,
+                    onCheckedChange = onToggleVirtualDisplay,
+                )
+            }
+
+            if (virtualDisplayMode) {
+                OutlinedTextField(
+                    value = virtualDisplayPackage,
+                    onValueChange = onChangeVirtualDisplayPackage,
+                    label = { Text("虚拟副屏初始启动应用包名（留空默认打开设置）") },
+                    placeholder = { Text("例如 com.android.chrome") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(onClick = onRequestAndBindShizuku) {
+                    Text(if (engineState.serviceBound) "Pro 引擎已连接" else "授权并启动 Pro 引擎")
+                }
+                if (engineState.serviceBound && !status.projectMediaAllowed) {
+                    FilledTonalButton(onClick = onGrantProjectMedia) {
+                        Text("一键授 PROJECT_MEDIA")
+                    }
+                }
+                OutlinedButton(onClick = onRefresh) {
+                    Text("刷新检测")
+                }
+                if (status.shizukuInstalled) {
+                    OutlinedButton(onClick = onOpenShizuku) {
+                        Text("打开 Shizuku")
+                    }
+                }
+                OutlinedButton(onClick = onCopyAdb) {
+                    Text("复制 ADB 命令")
+                }
+            }
+
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -1470,20 +1738,142 @@ private fun ProModeCard(
                     modifier = Modifier.padding(10.dp),
                 )
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AndroidUpdateCard(
+    state: AndroidUpdateUiState,
+    autoCheck: Boolean,
+    onToggleAutoCheck: (Boolean) -> Unit,
+    onCheckNow: () -> Unit,
+    onDownload: (AndroidReleaseMeta) -> Unit,
+    onInstall: (File) -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "应用更新（GitHub Releases）",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "当前版本: v${state.currentVersion} · 自动校验 SHA256SUMS",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = autoCheck,
+                    onCheckedChange = onToggleAutoCheck,
+                )
+            }
+
+            when (val p = state.phase) {
+                is AndroidUpdatePhase.Idle -> Text(
+                    text = "点击「检查更新」获取最新 APK 版本。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                is AndroidUpdatePhase.Checking -> Text(
+                    text = "正在连接 GitHub Releases 检查最新版本...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                is AndroidUpdatePhase.UpToDate -> Text(
+                    text = "已是最新版本 (${p.latestTag})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF2E7D32),
+                )
+                is AndroidUpdatePhase.Available -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "发现新版本: ${p.release.tag}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    if (p.release.releaseNotes.isNotBlank()) {
+                        Text(
+                            text = p.release.releaseNotes.take(240),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                is AndroidUpdatePhase.Downloading -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val pct = if (p.bytesTotal > 0) {
+                        (p.bytesDownloaded.toFloat() / p.bytesTotal.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    Text(
+                        text = "正在下载 ${p.release.tag} (${p.bytesDownloaded / 1024} / ${p.bytesTotal / 1024} KB)...",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (p.bytesTotal > 0) {
+                        LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+                is AndroidUpdatePhase.Verifying -> Text(
+                    text = "正在校验 ${p.release.tag} APK SHA-256 签名指纹...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                is AndroidUpdatePhase.ReadyToInstall -> Text(
+                    text = "已校验通过，可立即安装 ${p.release.tag} (${p.apkFile.name})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF2E7D32),
+                )
+                is AndroidUpdatePhase.Error -> Text(
+                    text = p.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilledTonalButton(onClick = onCopyAdb) {
-                    Text("复制 ADB 命令")
+                val busy = state.phase is AndroidUpdatePhase.Checking ||
+                    state.phase is AndroidUpdatePhase.Downloading ||
+                    state.phase is AndroidUpdatePhase.Verifying
+                OutlinedButton(onClick = onCheckNow, enabled = !busy) {
+                    Text("检查更新")
                 }
-                OutlinedButton(onClick = onRefresh) {
-                    Text("刷新检测")
-                }
-                if (status.shizukuInstalled) {
-                    OutlinedButton(onClick = onOpenShizuku) {
-                        Text("打开 Shizuku")
+                when (val p = state.phase) {
+                    is AndroidUpdatePhase.Available -> Button(onClick = { onDownload(p.release) }) {
+                        Text("下载并安装 ${p.release.tag}")
                     }
+                    is AndroidUpdatePhase.ReadyToInstall -> Button(onClick = { onInstall(p.apkFile) }) {
+                        Text("立即安装 ${p.release.tag}")
+                    }
+                    is AndroidUpdatePhase.Error -> {
+                        p.release?.let { rel ->
+                            Button(onClick = { onDownload(rel) }) {
+                                Text("重试下载 ${rel.tag}")
+                            }
+                        }
+                    }
+                    else -> Unit
                 }
             }
         }

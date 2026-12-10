@@ -6,10 +6,14 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
 
+import app.tetherly.pro.ProEngineManager
+import kotlinx.coroutines.flow.StateFlow
+
 /**
  * Android Pro Mode helper (zero extra dependencies):
  * - Checks `AppOpsManager` `PROJECT_MEDIA` mode (`appops set <pkg> PROJECT_MEDIA allow`).
  * - Detects Shizuku (`moe.shizuku.privileged.api`) installation and active provider state.
+ * - Integrates with `ProEngineManager` for screen-off mirror, trusted virtual display, and system InputManager control.
  * - Generates the exact ADB shell command to grant `PROJECT_MEDIA` persistently.
  */
 object AndroidProHelper {
