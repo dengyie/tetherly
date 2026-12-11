@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`v0.6.13` 由 PR #45 合入 main 的 `1a2155fac7c16618993fbc8c1fd6eff9652753a1` 构建、发布并部署到 Mac 与三台 Windows 主机。tag、15 项 Release 资产及 digest 核验、四端 health、Windows SYSTEM 与保护进程连续性、三台 `19/19` smoke 均已闭环。PR #44 的 H.264 keyframe debounce 修复保持每节点 500ms 契约；PR #46 只隔离 OTP 日志回归测试的全局 tracing 捕获，不改运行时代码，push/PR 两套全平台 CI 均已通过。当前事实以实现、契约、CI、Release 与现场证据为准；本页只作权威摘要。
+> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`v0.6.13` 由 PR #45 合入 main 的 `1a2155fac7c16618993fbc8c1fd6eff9652753a1` 构建、发布并部署到 Mac 与三台 Windows 主机。tag、15 项 Release 资产及 digest 核验、四端 health、Windows SYSTEM 与保护进程连续性、三台 `19/19` smoke 均已闭环。PR #44 的 H.264 keyframe debounce 修复保持每节点 500ms 契约；PR #46 只隔离 OTP 日志回归测试的全局 tracing 捕获，不改运行时代码，push/PR 两套全平台 CI 均已通过，并已以 merge commit `e5f4be622363b19e7da8e1360cd13c590448c179` 合入 main；合入后的 main CI `48719068003` 也已通过。当前事实以实现、契约、CI、Release 与现场证据为准；本页只作权威摘要。
 
 ## 项目目标与边界
 
@@ -17,7 +17,7 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | main / PR CI | 发布构建 main CI `48692672140` 七项全绿。PR #44 push/PR CI `48680591208` / `48680710329` 全绿。PR #45 版本同步 run `48688659665` 的 Windows attempt 1 在 OTP 日志断言失败、attempt 2 通过；PR run `48688919500` 全绿 |
 | CI 时序修复 | tag run `48646378523` 的 Linux `phase5` 中 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 input attach 前发送 action；PR #42 测试等待匹配 session 到 `controlling`。PR #42 旧 HEAD 的 push run `48656855577` 又在 `m6_5_remote_session_screen_failure_returns_to_idle` 观察到 `Remote` 座位；同 SHA 的 PR run `48656927983` 成功。根因是会话槽清空与输入泵恢复座位是两个异步步骤；测试现在分别等待 session slot 清空与座位返回 `Local`。本地 phase5 为 41/41，PR #42 两套 CI 和合入后的 main CI 全部成功；只改测试，无生产运行时代码变更 |
 | H.264 keyframe debounce 修复 | main CI `48674880272` 的 Windows `cargo test --workspace --locked` 暴露 `wait_screen_h264_chunk_packs_and_triggers_keyframe_request`：进程级裸地址去重表在 Node 地址复用时误抑制请求。PR #44 将时间戳移入 `Shared` 的原子字段，并以 CAS 保持每节点 500ms 去重；新增独立实例回归测试。PR #44 两套 CI 与 main CI `48683087888` 全绿；本地 node 583/583、phase5 41/41 |
-| OTP 日志隐私回归测试隔离 | PR #45 首次 Windows CI 的 `m1_6_logs_do_not_contain_otp_digits` 失败输出没有保留命中的日志行，因此无法据此判断是日志泄露还是测试捕获范围干扰。旧测试在并行的 `phase1` binary 中安装进程级全局 tracing subscriber，并扫描整个捕获缓冲；同进程其他用例的日志有机会进入断言范围。通知 ingest 当前只记录 `uid`、`app_id`、`has_otp` 等元数据。PR #46 将双节点回归移入独立 `notify_privacy` integration-test binary，在 subscriber 安装成功后经通知会话和 ingest 路径检查日志；push run `48713435269` 与 PR run `48713656813` 的全平台检查均通过。 |
+| OTP 日志隐私回归测试隔离 | PR #45 首次 Windows CI 的 `m1_6_logs_do_not_contain_otp_digits` 失败输出没有保留命中的日志行，因此无法据此判断是日志泄露还是测试捕获范围干扰。旧测试在并行的 `phase1` binary 中安装进程级全局 tracing subscriber，并扫描整个捕获缓冲；同进程其他用例的日志有机会进入断言范围。通知 ingest 当前只记录 `uid`、`app_id`、`has_otp` 等元数据。PR #46 将双节点回归移入独立 `notify_privacy` integration-test binary，在 subscriber 安装成功后经通知会话和 ingest 路径检查日志；push/PR run `48717411565`/`48717417000` 与合入后的 main CI `48719068003` 的全平台检查均通过。 |
 | 本轮配对功能 | PR #35 / `2a1e85c` 已合入：桌面二维码/PIN 配对、Tauri 深链接与托盘入口、Android CameraX + ZXing 离线扫码和一步自动配对 |
 | 本轮修复 | PR #41 将测试构建的普通 UI handler timeout 从 `100 ms` 提高到 `1 s`，避免双层 loopback HTTP 测试被本机调度抖动击穿；生产 timeout 仍为 `25 s`，既有 HTTP 504 超时测试保留 |
 | 本轮脚本改动 | `scripts/verify_cross_platform_smoke.sh` 的 PowerShell `EncodedCommand` 兼容性修复；已在三个 Windows 节点 smoke 验证 |
