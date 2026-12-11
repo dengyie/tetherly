@@ -20,8 +20,12 @@ tokio.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 futures-task.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 # Socket buffer sizing and DSCP marking for low-latency input transport.
 socket2 = { version = "0.6", default-features = false }
 
 [dev-dependencies]
 proptest.workspace = true
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "pem"] }

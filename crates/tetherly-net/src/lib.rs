@@ -21,8 +21,9 @@ pub use filechan::{
 };
 pub use mdns::SERVICE_TYPE;
 pub use relay::{
-    relay_accept, relay_dial, relay_register, run_relay_server, RelayChannel, RelayEndpoint,
-    RelayHostControl, RelayServerConfig, DEFAULT_RELAY_PORT, DEFAULT_RELAY_TLS_PORT,
+    connect_relay_tls, default_tls_client_config, relay_accept, relay_dial, relay_register,
+    run_relay_server, tls_client_config_with_roots, RelayChannel, RelayEndpoint, RelayHostControl,
+    RelayServerConfig, RelayStream, DEFAULT_RELAY_PORT, DEFAULT_RELAY_TLS_PORT,
     RELAY_HANDSHAKE_TIMEOUT, RELAY_MAX_LINE_BYTES,
 };
 pub use session::{
