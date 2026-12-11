@@ -69,20 +69,54 @@ pub async fn write_tagged<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Buffered reader over [`OwnedReadHalf`] supporting both `AsyncRead` and
+/// Read half used by a Tetherly session.
+#[doc(hidden)]
+pub trait SessionRead: AsyncRead + Unpin + Send {
+    /// Read only bytes that are already available without waiting.
+    fn try_read_nonblocking(&mut self, dst: &mut [u8]) -> io::Result<usize>;
+}
+
+impl SessionRead for OwnedReadHalf {
+    fn try_read_nonblocking(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.try_read(dst)
+    }
+}
+
+impl SessionRead for Box<dyn SessionRead> {
+    fn try_read_nonblocking(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.as_mut().try_read_nonblocking(dst)
+    }
+}
+
+impl<R> SessionRead for tokio::io::ReadHalf<R>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    fn try_read_nonblocking(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let mut cx = Context::from_waker(futures_task::noop_waker_ref());
+        let mut read_buf = ReadBuf::new(dst);
+        match Pin::new(self).poll_read(&mut cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => Ok(read_buf.filled().len()),
+            Poll::Ready(Err(err)) => Err(err),
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+/// Buffered reader over a session read half supporting both `AsyncRead` and
 /// non-blocking draining for inbound frame coalescing without losing bytes
 /// across `select!` cancellations.
 pub struct BufferedTcpReader {
-    inner: OwnedReadHalf,
+    inner: Box<dyn SessionRead>,
     buf: Vec<u8>,
     pos: usize,
     len: usize,
 }
 
 impl BufferedTcpReader {
-    pub fn with_capacity(capacity: usize, inner: OwnedReadHalf) -> Self {
+    pub fn with_capacity<R: SessionRead + 'static>(capacity: usize, inner: R) -> Self {
         Self {
-            inner,
+            inner: Box::new(inner),
             buf: vec![0u8; capacity.max(1024)],
             pos: 0,
             len: 0,
@@ -95,7 +129,7 @@ impl BufferedTcpReader {
         }
         self.pos = 0;
         self.len = 0;
-        match self.inner.try_read(&mut self.buf) {
+        match self.inner.try_read_nonblocking(&mut self.buf) {
             Ok(n) => {
                 self.len = n;
                 Ok(n)
@@ -308,4 +342,79 @@ impl TaggedReader {
 /// Read one tagged message written by [`write_tagged`].
 pub async fn read_tagged<R: AsyncRead + Unpin>(r: &mut R) -> Result<(u8, Vec<u8>), NetError> {
     TaggedReader::new().read_tagged(r).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn buffered_reader_preserves_coalesced_frames_for_sync_drain() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&[TAG_DATA, 0, 0, 0, 3, 1, 2, 3]);
+        wire.extend_from_slice(&[TAG_DATA, 0, 0, 0, 2, 4, 5]);
+        tx.write_all(&wire).await.unwrap();
+
+        let (rx, _tx) = tokio::io::split(rx);
+        let mut buffered = BufferedTcpReader::with_capacity(64, rx);
+        let mut tagged = TaggedReader::new();
+
+        assert_eq!(
+            tagged.read_tagged(&mut buffered).await.unwrap(),
+            (TAG_DATA, vec![1, 2, 3])
+        );
+        assert_eq!(
+            tagged.try_read_tagged_data(&mut buffered).unwrap(),
+            Some(vec![4, 5])
+        );
+        assert!(tagged
+            .try_read_tagged_data(&mut buffered)
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn buffered_reader_keeps_partial_header_across_cancelled_read() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let (rx, _tx) = tokio::io::split(rx);
+        let mut buffered = BufferedTcpReader::with_capacity(64, rx);
+        let mut tagged = TaggedReader::new();
+
+        tx.write_all(&[TAG_DATA, 0, 0]).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), tagged.read_tagged(&mut buffered))
+                .await
+                .is_err()
+        );
+
+        tx.write_all(&[0, 2, 7, 8]).await.unwrap();
+        assert_eq!(
+            tagged.read_tagged(&mut buffered).await.unwrap(),
+            (TAG_DATA, vec![7, 8])
+        );
+    }
+
+    #[tokio::test]
+    async fn buffered_reader_keeps_partial_body_across_cancelled_read() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let (rx, _tx) = tokio::io::split(rx);
+        let mut buffered = BufferedTcpReader::with_capacity(64, rx);
+        let mut tagged = TaggedReader::new();
+
+        tx.write_all(&[TAG_DATA, 0, 0, 0, 3, 7]).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), tagged.read_tagged(&mut buffered))
+                .await
+                .is_err()
+        );
+
+        tx.write_all(&[8, 9]).await.unwrap();
+        assert_eq!(
+            tagged.read_tagged(&mut buffered).await.unwrap(),
+            (TAG_DATA, vec![7, 8, 9])
+        );
+    }
 }
