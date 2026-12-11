@@ -7,17 +7,25 @@
 
 #![forbid(unsafe_code)]
 
+use crate::codec::SessionRead;
 use crate::error::NetError;
+use crate::session::SessionIo;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
 pub const DEFAULT_RELAY_PORT: u16 = 45721;
@@ -25,6 +33,81 @@ pub const DEFAULT_RELAY_TLS_PORT: u16 = 45722;
 pub const RELAY_MAX_LINE_BYTES: usize = 512;
 pub const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HOST_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A relay byte stream after transport selection.
+///
+/// Plaintext remains available for the legacy listener. TLS is selected only
+/// by an explicit `relay+tls://` endpoint and never falls back to plaintext.
+pub enum RelayStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl std::fmt::Debug for RelayStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(_) => f.debug_tuple("RelayStream::Plain").finish(),
+            Self::Tls(_) => f.debug_tuple("RelayStream::Tls").finish(),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for RelayStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.as_mut().get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for RelayStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.as_mut().get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.as_mut().get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.as_mut().get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+impl SessionIo for RelayStream {
+    fn into_session_parts(
+        self,
+    ) -> (
+        Box<dyn SessionRead>,
+        Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    ) {
+        match self {
+            Self::Plain(stream) => stream.into_session_parts(),
+            Self::Tls(stream) => {
+                let (reader, writer) = tokio::io::split(*stream);
+                (Box::new(reader), Box::new(writer))
+            }
+        }
+    }
+}
 
 /// Explicit transport selected by a relay endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +154,64 @@ impl RelayEndpoint {
     }
 }
 
+/// Build the production TLS client configuration from Mozilla's public root
+/// program. The protocol list is deliberately TLS 1.3 only.
+pub fn default_tls_client_config() -> Result<Arc<ClientConfig>, NetError> {
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    tls_client_config_with_roots(roots)
+}
+
+/// Build a TLS 1.3-only client configuration from an explicit trust store.
+///
+/// The explicit-root form is used by local fixtures and private deployments;
+/// it still uses rustls's standard DNS/IP verifier and does not expose a
+/// custom-verifier or certificate-skip escape hatch.
+pub fn tls_client_config_with_roots(roots: RootCertStore) -> Result<Arc<ClientConfig>, NetError> {
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(tls_error)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+fn tls_error(error: impl std::fmt::Display) -> NetError {
+    NetError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("relay TLS handshake failed: {error}"),
+    ))
+}
+
+/// Connect to an explicitly selected `relay+tls://` endpoint.
+///
+/// The endpoint is parsed before any socket bytes are sent. A failed TLS
+/// handshake returns immediately and never retries the legacy plaintext
+/// transport, preserving the no-downgrade boundary.
+pub async fn connect_relay_tls(
+    endpoint: &str,
+    config: Arc<ClientConfig>,
+    timeout: Duration,
+) -> Result<RelayStream, NetError> {
+    let RelayEndpoint::Tls {
+        address,
+        server_name,
+    } = RelayEndpoint::parse(endpoint)?
+    else {
+        return Err(io_invalid_input(
+            "relay: TLS connector requires relay+tls:// endpoint",
+        ));
+    };
+    let (stream, _) = connect_relay(&address, timeout).await?;
+    let name = ServerName::try_from(server_name).map_err(tls_error)?;
+    let connector = TlsConnector::from(config);
+    let tls = tokio::time::timeout(timeout, connector.connect(name, stream))
+        .await
+        .map_err(|_| NetError::Timeout)?
+        .map_err(tls_error)?;
+    Ok(RelayStream::Tls(Box::new(tls)))
+}
+
 fn parse_authority(authority: &str, default_port: u16) -> Result<(String, String), NetError> {
     if authority.is_empty()
         || authority.contains('/')
@@ -99,8 +240,6 @@ fn parse_authority(authority: &str, default_port: u16) -> Result<(String, String
             parse_port(port)?
         };
         (host.to_string(), port)
-    } else if let Ok(ip) = authority.parse::<std::net::Ipv6Addr>() {
-        (ip.to_string(), default_port)
     } else {
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, port)) if !host.contains(':') => (host, parse_port(port)?),
@@ -1204,6 +1343,7 @@ mod tests {
             "relay+tls://relay.example.test:0",
             "relay+tls://relay.example.test:not-a-port",
             "relay+tls://relay.example.test:1:2",
+            "2001:db8::1",
             "relay://relay.example.test:45721",
             "https://relay.example.test:45721",
             "[2001:db8::1",
