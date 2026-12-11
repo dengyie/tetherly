@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Current baseline:** Task 1 session I/O abstraction was merged by PR #52 into `main` (`9a805c4`). The endpoint parser slice in Task 2 is now implemented on this branch; TLS stream/client integration and Tasks 3–5 remain open.
+**Current baseline:** Task 1 session I/O abstraction was merged by PR #52 and the endpoint parser slice in Task 2 was merged by PR #53 into `main` (`acc5505`). TLS stream/client integration and Tasks 3–5 remain open.
 
 **Goal:** Add an explicit, certificate-verified TLS 1.3 transport for self-hosted relay while preserving old plaintext `TRLY1` clients on the trusted-network listener.
 
