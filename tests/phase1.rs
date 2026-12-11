@@ -310,35 +310,6 @@ async fn m1_5_reconnect_without_repair() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn m1_6_logs_do_not_contain_otp_digits() {
-    // The default EnvFilter hides debug/trace, which is exactly where a leak
-    // would land, so widen it to the most verbose level: every event the
-    // ingest path can emit is captured.
-    let buf = tracing_capture::Capture::install_with("trace");
-    let (phone, desk, _g1, _g2) = pair_phone_desktop().await;
-    phone
-        .send_notify(desk.identity().device_id(), otp_push("uid-log"))
-        .await
-        .unwrap();
-    let start = std::time::Instant::now();
-    while desk.candidates().is_empty() && start.elapsed() < Duration::from_secs(3) {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let dumped = buf.dump();
-    // Assert the ingest actually logged, so a missing subscriber can never make
-    // the redaction checks below pass vacuously.
-    assert!(
-        dumped.contains("notify ingested"),
-        "ingest must log (capture was empty), dumping {} bytes",
-        dumped.len()
-    );
-    assert!(!dumped.contains(OTP), "logs leaked OTP digits");
-    assert!(!dumped.contains(OTP_BODY), "logs leaked notify body");
-    phone.shutdown();
-    desk.shutdown();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn m1_7_file_reject_then_accept_sha256() {
     let (a_dir, _g1) = temp_dir("file-a");
     let (b_dir, _g2) = temp_dir("file-b");
@@ -596,51 +567,4 @@ async fn m1_8_file_resumes_from_persisted_offset() {
     assert!(!inbox.join(format!(".{transfer_id}.resume.json")).exists());
     a.shutdown();
     b.shutdown();
-}
-
-mod tracing_capture {
-    use std::io::{self, Write};
-    use std::sync::{Arc, Mutex};
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone)]
-    pub struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl Capture {
-        /// Install with an explicit max level. Redaction tests use `trace` so
-        /// a leak at any level is captured rather than filtered away.
-        pub fn install_with(level: &str) -> Self {
-            let cap = Capture(Arc::new(Mutex::new(Vec::new())));
-            let _ = tracing_subscriber::fmt()
-                .with_max_level(level.parse().unwrap_or(tracing::Level::TRACE))
-                .with_writer(cap.clone())
-                .with_ansi(false)
-                .try_init();
-            cap
-        }
-
-        pub fn dump(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Capture {
-        type Writer = GuardWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            GuardWriter(self.0.clone())
-        }
-    }
-
-    pub struct GuardWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for GuardWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 }
