@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`v0.6.13` 由 PR #45 合入 main 的 `1a2155fac7c16618993fbc8c1fd6eff9652753a1` 构建、发布并部署到 Mac 与三台 Windows 主机。tag、15 项 Release 资产及 digest 核验、四端 health、Windows SYSTEM 与保护进程连续性、三台 `19/19` smoke 均已闭环。PR #44 的 H.264 keyframe debounce 修复保持每节点 500ms 契约；PR #46 只隔离 OTP 日志回归测试的全局 tracing 捕获，不改运行时代码，push/PR 两套全平台 CI 均已通过，并已以 merge commit `e5f4be622363b19e7da8e1360cd13c590448c179` 合入 main；合入后的 main CI `48719068003` 也已通过。当前事实以实现、契约、CI、Release 与现场证据为准；本页只作权威摘要。
+> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`v0.6.13` 由 PR #45 合入 main 的 `1a2155fac7c16618993fbc8c1fd6eff9652753a1` 构建、发布并部署到 Mac 与三台 Windows 主机。tag、15 项 Release 资产及 digest 核验、四端 health、Windows SYSTEM 与保护进程连续性、三台 `19/19` smoke 均已闭环。PR #44 的 H.264 keyframe debounce 修复保持每节点 500ms 契约；PR #46 只隔离 OTP 日志回归测试的全局 tracing 捕获，不改运行时代码，push/PR 两套全平台 CI 均已通过，并以 merge commit `e5f4be622363b19e7da8e1360cd13c590448c179` 合入 main；PR #47 的文档 closeout 以 merge commit `6f766a3492c9a316f22e4ffe31a62fba370a4f17` 合入 main，最新 main CI `48723512971` 的 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项均通过。当前事实以实现、契约、CI、Release 与现场证据为准；本页只作权威摘要。
 
 ## 项目目标与边界
 
@@ -14,7 +14,7 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | `main` 产品代码基线 | `v0.6.13` 发布构建 commit `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #45 同步 Cargo、Tauri、Android 与客户端版本并补齐发布文档；此前 PR #39、#41、#42、#44 的可靠性与安全修复均已合入 |
 | 最新 tag | `v0.6.13`，annotated tag object `bba8274360d57cc14eb4172326ec41fbf4373128`，指向发布构建 commit `1a2155fac7c16618993fbc8c1fd6eff9652753a1` |
 | 最新 GitHub Release | [`v0.6.13`](https://github.com/dengyie/tetherly/releases/tag/v0.6.13)，于 `2026-12-11T02:29:51Z` 发布；release workflow `48695176695` 与 tag CI `48695176646` 全部成功，共 15 项资产（14 个安装/运行产物 + `SHA256SUMS`） |
-| main / PR CI | 发布构建 main CI `48692672140` 七项全绿。PR #44 push/PR CI `48680591208` / `48680710329` 全绿。PR #45 版本同步 run `48688659665` 的 Windows attempt 1 在 OTP 日志断言失败、attempt 2 通过；PR run `48688919500` 全绿 |
+| main / PR CI | 当前 main merge 为 PR #47 的 `6f766a3492c9a316f22e4ffe31a62fba370a4f17`；其 main CI `48723512971` 的 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项全绿。PR #46 的产品/测试修复 merge 为 `e5f4be622363b19e7da8e1360cd13c590448c179`，push/PR CI `48717411565` / `48717417000` 全绿；更早的发布构建 main CI `48692672140`、PR #44 `48680591208` / `48680710329` 和 PR #45 `48688659665` / `48688919500` 作为历史证据保留 |
 | CI 时序修复 | tag run `48646378523` 的 Linux `phase5` 中 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 input attach 前发送 action；PR #42 测试等待匹配 session 到 `controlling`。PR #42 旧 HEAD 的 push run `48656855577` 又在 `m6_5_remote_session_screen_failure_returns_to_idle` 观察到 `Remote` 座位；同 SHA 的 PR run `48656927983` 成功。根因是会话槽清空与输入泵恢复座位是两个异步步骤；测试现在分别等待 session slot 清空与座位返回 `Local`。本地 phase5 为 41/41，PR #42 两套 CI 和合入后的 main CI 全部成功；只改测试，无生产运行时代码变更 |
 | H.264 keyframe debounce 修复 | main CI `48674880272` 的 Windows `cargo test --workspace --locked` 暴露 `wait_screen_h264_chunk_packs_and_triggers_keyframe_request`：进程级裸地址去重表在 Node 地址复用时误抑制请求。PR #44 将时间戳移入 `Shared` 的原子字段，并以 CAS 保持每节点 500ms 去重；新增独立实例回归测试。PR #44 两套 CI 与 main CI `48683087888` 全绿；本地 node 583/583、phase5 41/41 |
 | OTP 日志隐私回归测试隔离 | PR #45 首次 Windows CI 的 `m1_6_logs_do_not_contain_otp_digits` 失败输出没有保留命中的日志行，因此无法据此判断是日志泄露还是测试捕获范围干扰。旧测试在并行的 `phase1` binary 中安装进程级全局 tracing subscriber，并扫描整个捕获缓冲；同进程其他用例的日志有机会进入断言范围。通知 ingest 当前只记录 `uid`、`app_id`、`has_otp` 等元数据。PR #46 将双节点回归移入独立 `notify_privacy` integration-test binary，在 subscriber 安装成功后经通知会话和 ingest 路径检查日志；push/PR run `48717411565`/`48717417000` 与合入后的 main CI `48719068003` 的全平台检查均通过。 |
@@ -31,7 +31,7 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 - 初次配对使用活节点的短期 8 位 PIN；PIN 只在 SPAKE2/Argon2id 流程中使用，不进入 SSE 事件。PIN 有效期为 180 秒，可通过 v1 pairing API 轮换或撤销。
 - 桌面生成的 `tetherly://pair?...` URI 包含地址、控制端口、PIN、设备名和可选 `device_id`。启用 self-hosted blind relay 时，URI 会附带 `relay` 与 `device_id`；只有桌面配置了非空 token 时才会附带 `relay_token`，即使同时有 LAN 地址也一样。Android 解析后把 token 保存到匹配的主机配置，重新扫码会按 `device_id` 更新已有主机。
-- Relay 是盲转发：服务端只解析有界的 `TRLY1 REGISTER` / `DIAL` / `ACCEPT` / `PING` 控制行，Control、File、Input、Screen 数据仍在 Noise 会话内端到端加密。当前 relay token 是服务级共享凭据，不是每台设备或每次配对的独立凭据；持 token 者可注册任意 device ID，重复 ID 会替换 relay 当前路由，使后续拨号指向新连接，并可请求拨号或接受其已知 rendezvous ID。Noise 身份验证仍要求设备私钥，因此 token 本身不能伪造受信任身份，但可造成路由劫持、拒绝服务和资源消耗。token 配置是可选的；服务端未配置 token 时，relay 控制命令不做身份校验，公网监听必须配置强 token。含 token 的二维码/链接按敏感凭据传递；泄露后协调轮换服务端与所有客户端 token、撤销 PIN、重生成 QR 并重新配对。
+- Relay 是盲转发：服务端解析有界的明文 `TRLY1 REGISTER` / `DIAL` / `ACCEPT` / `PING` 控制行，再桥接 Noise 加密的会话数据。当前客户端与 relay 之间没有 TLS；共享 token 会随控制行以明文 TCP 发送。能监听链路的攻击者可窃取长期共享 token，之后注册任意 device ID、替换相同 ID 的当前路由并造成路由劫持、拒绝服务或资源消耗；token 本身仍不能伪造 Noise 设备身份。token 配置可选，未配置时控制命令不做身份校验。强 token 不能抵御链路监听；当前 relay 只应经受信任的加密网络/隧道访问，不能把裸 TCP 公网暴露视为安全部署。含 token 的二维码/链接也按敏感凭据传递；泄露后协调轮换服务端与所有客户端 token、撤销 PIN、重生成 QR 并重新配对。
 - `relay_token` 目前不会从 `GET /api/v1/relay` 返回，UI 只显示是否已配置；日志、SSE 和错误响应不得包含 token 或 PIN。Relay metrics 也只报告计数，不报告凭据或载荷。
 - Android 扫码器先做轻量前缀分类，最终由 Rust `parse_pair_uri` 严格校验 authority、端口、PIN、地址和 relay 字段；不支持的二维码会回退到手动输入。当前没有实体相机/真实配对设备证据，发布验收不能把 JVM parser/前端 E2E 当作实机证明。
 
@@ -55,12 +55,14 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 ## 当前队列
 
-1. **P1：配对协议共享 token 的影响范围。** 配对 UI 已在 QR/链接确实携带 token 时显示提醒；`deploy/relay/README.md` 已补公网 relay 鉴权说明和轮换步骤。当前 token 仍是服务级共享凭据；后续评估设备级/一次性 token 时，必须覆盖设备绑定、过期与撤销、Android 已保存主机更新、旧客户端兼容及迁移回滚，在方案和互通测试完成前保持现有协议。
+1. **P1：relay 共享 token 与传输机密性。** `TRLY1` 控制行在普通 TCP 上传递，REGISTER/DIAL/ACCEPT 携带长期服务级共享 token；当前实现没有 TLS，Noise 只保护会话数据。链路监听者可窃取 token 并替换路由，但不能因此伪造 Noise 身份。强 token 不能防监听；当前只应通过受信任的加密网络/隧道使用。后续决定公网直连支持前，必须评估传输加密、设备绑定、过期/撤销、Android 已保存主机迁移、旧客户端兼容、服务端并行验签与回滚；没有决策和互通测试前不改协议。
 2. **P2：Android 实机配对验收。** 在实体相机、无相机设备和 relay-only 网络各跑一次扫码→保存→连接→重启恢复，记录解析失败、相机权限和 token 持久化结果。
 3. **P2：Android Pro 输入释放回归。** Android unit CI 已覆盖 dispatcher/livedrag 逻辑；仍需 Shizuku 设备断连、held key/touch 和离场回归证据。
 4. **P3：Android updater 取消/断网并发语义。** 增加可控 transport 或真机断网测试，确认取消不会留下可被误识别的 `.part`。
 5. **P3：macOS CoreAudio 回调实时性。** 只有测得丢帧或调度抖动后，才做预分配/环形缓冲的窄改动。
 6. **维护项：大模块渐进拆分。** 仅在明确 ownership、可独立测试且路径稳定时处理。
+
+长期执行顺序、每阶段的代码入口、失败证据、设备前置条件、停止条件和发布门禁见 [`superpowers/plans/2026-12-11-long-term-review-and-repair.md`](superpowers/plans/2026-12-11-long-term-review-and-repair.md)。Relay 的公网部署边界须先满足传输机密性要求，再评估 token 协议演进。
 
 ## 文档权威层级
 
@@ -99,3 +101,4 @@ Windows、Android/iOS 真机、macOS 音频权限和现场部署必须保留对�
 - [`releases/v0.6.12.md`](releases/v0.6.12.md) v0.6.12 历史发布与部署记录
 - [`releases/v0.6.11.md`](releases/v0.6.11.md) v0.6.11 release 记录
 - [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) 本轮 review、smoke 和待验收边界
+- [`superpowers/plans/2026-12-11-long-term-review-and-repair.md`](superpowers/plans/2026-12-11-long-term-review-and-repair.md) 长期 review、取证、修复、合入和发布执行计划

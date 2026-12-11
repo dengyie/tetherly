@@ -185,8 +185,8 @@ flowchart LR
 1. **Priority 1 — LAN 直连**：`NsdManager` 发现或保存的 RFC1918 IP，延迟 1–5ms，带宽跑满；
 2. **Priority 2 — EasyTier Mesh (`10.144.144.x`)**：手机开启 EasyTier 无状态节点时的 P2P 虚网直连；
 3. **Priority 3 — 自建盲中继 `tetherly-relay`（解决手机代理 VPN 与 EasyTier 冲突）**：
-   - 当手机同时开着 Clash/Shadowrocket 等 `VpnService` 导致无法挂载 EasyTier VPN 时，桌面端与手机端可同时出站 TLS 连接到用户自建云主机（如 `tencent-lh`）上的轻量 Rust 服务 `tetherly-relay`；
-   - **零知识端到端安全**：Relay 仅按目标 `DeviceId` 路由加密后的 Noise IK 包体，**不终止端到端加密、不持有私钥、无法解密任何屏幕/输入/剪贴板内容**；
+   - 当手机同时开着 Clash/Shadowrocket 等 `VpnService` 导致无法挂载 EasyTier VPN 时，桌面端与手机端可同时出站 TCP 连接到用户自建云主机上的轻量 Rust 服务 `tetherly-relay`。当前 `TRLY1` 没有 TLS，控制行和服务级共享 token 在链路上明文传输；因此应只经受信任的加密网络/隧道访问。此处早期设计所称的“TLS 连接”并未在当前实现中落地；
+   - **会话数据端到端加密**：Relay 解析有界的 `TRLY1` 控制行并按目标 `DeviceId` 建立 rendezvous，之后转发 Noise 密文；它不终止 Noise 会话、不持有设备私钥，因而不能解密屏幕/输入/剪贴板内容。控制行仍暴露路由元数据并携带共享 token，不能据此把整个 relay 传输称为零知识或具备传输机密性；
 4. **Stage 2 弱网传输演进**：为跨城 4G/5G 场景在 `tetherly-net` 增设可选 **QUIC (`quinn`) Datagram** 通道承担视频帧传输，激活 `tetherly-core` 已有的 **FEC + 选择性 NACK + TWCC + Trendline 拥塞控制**，消除 TCP 队头阻塞。
 
 ### 7.2 桌面端 scrcpy 风格独立悬浮小窗（Wave 2）
