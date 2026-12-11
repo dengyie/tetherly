@@ -652,6 +652,8 @@ struct Shared {
     pub(crate) screen_h264_notify: Arc<tokio::sync::Notify>,
     /// Monotonic millisecond timestamp when a WebCodecs client last polled `/api/v1/screen/frame/h264`.
     pub(crate) screen_h264_consumer_last_ms: AtomicU64,
+    /// Per-node debounce timestamp for H.264 IDR requests from WebCodecs consumers.
+    pub(crate) screen_h264_last_keyframe_request_ms: AtomicU64,
     /// Host displays + active display ID pushed over port 45720 (`TYPE_SCREEN_DISPLAYS`).
     pub(crate) screen_remote_displays: Mutex<Option<(u8, Vec<tetherly_core::ScreenDisplayInfo>)>>,
     /// Active captured monitor rect on THIS host `(left, top, width, height)` in virtual screen coords.
