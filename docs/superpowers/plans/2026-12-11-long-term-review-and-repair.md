@@ -1,6 +1,6 @@
 # Tetherly 长期 Review 与修复执行计划
 
-> 本计划以 `main` merge `e5bbcee`（PR #48）和 workspace `v0.6.13` 为基线。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
+> 本计划以 `main` merge `b94aee7`（PR #49）和 workspace `v0.6.13` 为基线。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
 
 **目标：** 在不扩张产品边界的前提下，按风险优先级持续验证并修复 Tetherly 的协议安全、Android 真机链路、输入释放、更新恢复和音频实时性问题，并让每一轮代码、测试、CI、发布和知识库记录保持一致。
 
@@ -10,7 +10,7 @@
 
 ## 全局约束
 
-- 当前代码基线为 `origin/main` `e5bbcee496baf040a156da6aafc9166f79cd4635`，发布 tag 为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`。
+- 当前代码基线为 `origin/main` `b94aee7736c51ed15860dcc657e012c45133e984`，发布 tag 为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`。
 - 主工作树 `/Users/mango/project/tetherly` 受保护；功能工作在独立分支或 worktree，合并前必须先 rebase 最新 `main`。
 - Obsidian vault `/Users/mango/Library/Mobile Documents/iCloud~md~obsidian/Documents/obsidian-note` 只在 `master` 直接修改。
 - 所有文档和代码使用 UTF-8、无 BOM；文档变更必须通过 `python3 .local/bin/doc-check`。
@@ -30,13 +30,13 @@
 - 修改：`00.MOC/routers/projects.md`
 - 修改：`00.MOC/项目索引.md`
 
-- [x] **步骤 1：核对主线事实。** 读取 `git rev-parse origin/main`、`git show -s --format='%H %s' origin/main`，确认当前 main merge 为 `e5bbcee496baf040a156da6aafc9166f79cd4635`，并从 GitHub Actions 记录确认 main CI `48771619010` 的七个 job 全部成功。
+- [x] **步骤 1：核对主线事实。** 读取 `git rev-parse origin/main`、`git show -s --format='%H %s' origin/main`，确认当前 main merge 为 `b94aee7736c51ed15860dcc657e012c45133e984`，并从 GitHub Actions 记录确认 main CI `48777335393` 的七个 job 全部成功。
   - PR #47 的 `6f766a3` / `48723512971` 保留为上一轮文档 closeout 证据，不再作为当前基线。
-- [x] **步骤 2：更新当前状态摘要。** 将 PR #46 的产品/测试修复 merge `e5f4be6`、PR #47 的文档 closeout merge `6f766a3` 与 PR #48 的长期 review 基线 merge `e5bbcee` 分开记录，并把最新 main CI 改为 `48771619010`；发布 tag 仍明确指向 `1a2155f`。
+- [x] **步骤 2：更新当前状态摘要。** 将 PR #46 的产品/测试修复 merge `e5f4be6`、PR #47 的文档 closeout merge `6f766a3`、PR #48 的长期 review 基线 merge `e5bbcee` 与 PR #49 的 main closeout merge `b94aee7` 分开记录，并把最新 main CI 改为 `48777335393`；发布 tag 仍明确指向 `1a2155f`。
 - [x] **步骤 3：把长期队列写成执行表。** 每项包含风险等级、代码入口、前置设备或权限、失败证据、验收命令、停止条件和“允许发布/不允许发布”结论。
 - [x] **步骤 4：同步四个 Obsidian canonical 入口。** 速读只保留当前基线、最新 merge、CI、发布状态和队列指针；历史流水保留原文但标记为历史。
 - [x] **步骤 5：验证文档闭环。** 在仓库运行 `git diff --check`；在 vault 运行 `python3 .local/bin/doc-check`；确认 vault 分支为 `master` 且工作树干净。
-- [x] **步骤 6：合入主线并确认合入后 CI。** PR #48 已以 merge commit `e5bbcee496baf040a156da6aafc9166f79cd4635` 合入 `main`；main CI `48771619010` 的七项 job 全部成功。此次仅为文档与治理基线更新，没有新的 Release 资产或线上二进制部署。
+- [x] **步骤 6：合入主线并确认合入后 CI。** PR #49 已以 merge commit `b94aee7736c51ed15860dcc657e012c45133e984` 合入 `main`；main CI `48777335393` 的七项 job 全部成功。此次仅为文档与治理基线更新，没有新的 Release 资产或线上二进制部署。
 
 ## 阶段 1：relay token 风险决策
 
@@ -44,8 +44,10 @@
 
 - [x] **步骤 1：建立当前协议矩阵。** `crates/tetherly-net/src/relay.rs` 显示 REGISTER/DIAL/ACCEPT 都复用一个可选服务级 token；字段以 ASCII 明文写入 TCP，未配置 token 时校验恒为通过。配对 URI 在 `crates/tetherly-node/src/uihttp/v1/devices_mesh.rs` 生成，Android `SavedHost.relay_token` 持久化；现有 loopback 测试覆盖有 token/错 token/无 token和桥接。
 - [x] **步骤 2：确认威胁边界。** 被动链路监听可取得 token 并重放；token 可让攻击者占用任意 device ID 路由、发起 dial/accept，导致连接劫持/拒绝服务/资源消耗。Noise 的身份验证独立阻止伪造受信任设备身份，但 Noise 不覆盖 relay 控制行。强 token 不解决明文传输问题。
-- [ ] **步骤 3：写传输与凭据兼容性决策。** 在支持不可信公网前决定端到端 TLS/其他传输加密形态，并覆盖客户端更新、证书/主机校验、滚动升级和回滚；若另需设备级/一次性 token，再纳入设备绑定、过期/撤销、Android 已保存主机迁移、旧客户端并行验签和回滚。没有决策和互通测试前保持协议不变，只允许通过可信加密网络/隧道使用，并保留强随机 token 与轮换 SOP。
-- [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：10/10 通过。测试确认 token 验证和 relay 桥接行为，不证明链路加密；修复阶段结论是文档/部署边界已纠正，协议修复仍待决策。
+- [x] **步骤 3：写传输与凭据兼容性决策。** [ADR-141](../../adr/141-relay-transport-and-token-evolution.md) 已拍板：公网第一阶段采用显式 TLS 入口和双端口迁移，保持 `TRLY1` 语义，不做明文降级；第一阶段不引入设备级/一次性 token。TLS fixture、证书/主机校验、滚动升级、旧客户端互通和回滚测试仍是实现前置条件。
+- [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：10/10 通过。测试确认 token 验证和 relay 桥接行为，不证明链路加密；当前结论是文档/部署边界已纠正，协议实现等待 ADR-141 的 TLS fixture 和互通门禁。
+
+**阶段 1 当前状态：** 决策已完成，代码实现未开始。下一工作单元是 TLS transport fixture、证书校验和双端口互通测试；在该单元通过前，不能把公网 relay 标为支持，也不能生成新的发布资产。
 
 ## 阶段 2：Android 真机配对验收
 
