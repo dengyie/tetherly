@@ -1,6 +1,6 @@
 # Tetherly 2026-12-11 review、文档与跨平台验收迭代
 
-> 本记录最初以 PR #38 合入后的 `main` `f97124d` / workspace `v0.6.11` 为代码基准，后续闭环已将 PR #39、PR #41 合入 main 并创建 `v0.6.12` tag。当前状态、Release 与部署证据见 [`STATUS.md`](../../STATUS.md)；本计划记录 review 过程与本轮剩余验收，不覆盖当前事实入口。
+> 本记录最初以 PR #38 合入后的 `main` `f97124d` / workspace `v0.6.11` 为代码基准，后续闭环已将 PR #39、PR #41、PR #42、PR #44 合入 main，并进入 `v0.6.13` 发布收口。当前状态、Release 与部署证据见 [`STATUS.md`](../../STATUS.md)；本计划记录 review 过程与本轮剩余验收，不覆盖当前事实入口。
 
 ## Review 结论
 
@@ -32,6 +32,13 @@
 3. **完成**：PR #39、PR #41 与 PR #42 已合入 main；最近一次代码基线为 merge commit `f708079`，`v0.6.12` tag 仍指向发布 commit `206f1ac`。
 4. **完成**：GitHub Release `v0.6.12` 已发布，共 15 件资产并含 `SHA256SUMS`。部署所用 Mac daemon/viewer/DMG 与 Windows daemon/CLI 均已匹配 manifest 和 GitHub asset digest；逐台 health、daemon PID/start time、保护进程与 smoke 结果见下方收口记录。
 5. **仍未验证**：Android 实体配对、relay-only 网络、Shizuku 断连释放及 macOS 音频实时性等设备验收；发布报告需保留未验证边界。
+
+## v0.6.13 H.264 修复与发布收口
+
+- main CI `48674880272` 的 Windows job 在 `runtime::screen_stream::wave2_track1_tests::wait_screen_h264_chunk_packs_and_triggers_keyframe_request` 失败；562 个 node 测试通过，失败点是 `try_recv()` 未收到预期 `KeyframeRequest`。
+- 根因是进程级 `OnceLock<Mutex<HashMap<usize, u64>>>` 用 `Arc<Shared>` 裸地址作 Node 身份；Node 销毁后旧地址记录保留，地址复用时在 500ms debounce 窗口内误抑制新 Node 的 keyframe 请求。
+- PR #44 将 timestamp 放入 `Shared::screen_h264_last_keyframe_request_ms`，用原子 CAS 保持每 Node 的 500ms 去重，并新增独立 Node 边界测试。PR 两套 CI `48680591208` / `48680710329` 和 main CI `48683087888` 全绿；本地 node 583/583、phase5 41/41。
+- `v0.6.13` 版本同步已完成；Release tag、15 项资产摘要、Mac/三台 Windows 版本核验与 smoke 待收口。
 
 ## 后续闭环（PR #41/#42 与 v0.6.12）
 
