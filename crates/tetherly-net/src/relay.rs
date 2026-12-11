@@ -21,9 +21,123 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
 pub const DEFAULT_RELAY_PORT: u16 = 45721;
+pub const DEFAULT_RELAY_TLS_PORT: u16 = 45722;
 pub const RELAY_MAX_LINE_BYTES: usize = 512;
 pub const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HOST_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Explicit transport selected by a relay endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayEndpoint {
+    /// Legacy `host[:port]` endpoint. This remains plaintext for compatibility.
+    Plain { address: String },
+    /// Certificate-verified TLS endpoint selected by `relay+tls://`.
+    Tls {
+        address: String,
+        /// DNS name or textual IP address used for certificate verification.
+        server_name: String,
+    },
+}
+
+impl RelayEndpoint {
+    /// Parse a relay endpoint without implicitly selecting a transport.
+    ///
+    /// Legacy input is treated as plaintext. TLS requires the exact
+    /// `relay+tls://` scheme; other URI schemes and URI paths are rejected.
+    pub fn parse(input: &str) -> Result<Self, NetError> {
+        if input.is_empty() || input.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(io_invalid_input("relay: endpoint contains whitespace"));
+        }
+
+        if let Some(authority) = input.strip_prefix("relay+tls://") {
+            let (address, server_name) = parse_authority(authority, DEFAULT_RELAY_TLS_PORT)?;
+            return Ok(Self::Tls {
+                address,
+                server_name,
+            });
+        }
+        if input.contains("://") {
+            return Err(io_invalid_input("relay: unsupported endpoint scheme"));
+        }
+
+        let (address, _) = parse_authority(input, DEFAULT_RELAY_PORT)?;
+        Ok(Self::Plain { address })
+    }
+
+    pub fn address(&self) -> &str {
+        match self {
+            Self::Plain { address } | Self::Tls { address, .. } => address,
+        }
+    }
+}
+
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, String), NetError> {
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return Err(io_invalid_input("relay: malformed endpoint authority"));
+    }
+
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| io_invalid_input("relay: malformed bracketed IPv6 authority"))?;
+        let host = &authority[1..close];
+        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(io_invalid_input("relay: invalid IPv6 host"));
+        }
+        let rest = &authority[close + 1..];
+        let port = if rest.is_empty() {
+            default_port
+        } else {
+            let port = rest
+                .strip_prefix(':')
+                .ok_or_else(|| io_invalid_input("relay: malformed endpoint authority"))?;
+            parse_port(port)?
+        };
+        (host.to_string(), port)
+    } else if let Ok(ip) = authority.parse::<std::net::Ipv6Addr>() {
+        (ip.to_string(), default_port)
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host, parse_port(port)?),
+            Some(_) => return Err(io_invalid_input("relay: IPv6 addresses must use brackets")),
+            None => (authority, default_port),
+        };
+        if host.is_empty()
+            || host
+                .chars()
+                .any(|c| c.is_ascii_control() || matches!(c, '[' | ']' | '/' | '?' | '#'))
+        {
+            return Err(io_invalid_input("relay: invalid relay host"));
+        }
+        (host.to_string(), port)
+    };
+
+    let address = if host_is_ipv6(&host) {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok((address, host))
+}
+
+fn parse_port(port: &str) -> Result<u16, NetError> {
+    let value = port
+        .parse::<u16>()
+        .map_err(|_| io_invalid_input("relay: invalid port"))?;
+    if value == 0 {
+        return Err(io_invalid_input("relay: port must be between 1 and 65535"));
+    }
+    Ok(value)
+}
+
+fn host_is_ipv6(host: &str) -> bool {
+    host.parse::<std::net::Ipv6Addr>().is_ok()
+}
 
 /// Compute the recommended host control-channel read timeout (`3 * ping_interval`,
 /// floored at 30 seconds) so silent NAT/firewall blackholes are detected cleanly.
@@ -1029,6 +1143,78 @@ mod tests {
             assert_eq!(RelayChannel::parse(s), Some(ch));
         }
         assert_eq!(RelayChannel::parse("unknown"), None);
+    }
+
+    #[test]
+    fn relay_endpoint_parser_keeps_legacy_and_tls_transports_explicit() {
+        assert_eq!(
+            RelayEndpoint::parse("relay.example.test").unwrap(),
+            RelayEndpoint::Plain {
+                address: "relay.example.test:45721".into()
+            }
+        );
+        assert_eq!(
+            RelayEndpoint::parse("relay.example.test:40000").unwrap(),
+            RelayEndpoint::Plain {
+                address: "relay.example.test:40000".into()
+            }
+        );
+        assert_eq!(
+            RelayEndpoint::parse("127.0.0.1").unwrap(),
+            RelayEndpoint::Plain {
+                address: "127.0.0.1:45721".into()
+            }
+        );
+        assert_eq!(
+            RelayEndpoint::parse("[2001:db8::1]").unwrap(),
+            RelayEndpoint::Plain {
+                address: "[2001:db8::1]:45721".into()
+            }
+        );
+        assert_eq!(
+            RelayEndpoint::parse("[2001:db8::1]:40000").unwrap(),
+            RelayEndpoint::Plain {
+                address: "[2001:db8::1]:40000".into()
+            }
+        );
+        assert_eq!(
+            RelayEndpoint::parse("relay+tls://relay.example.test").unwrap(),
+            RelayEndpoint::Tls {
+                address: "relay.example.test:45722".into(),
+                server_name: "relay.example.test".into(),
+            }
+        );
+        assert_eq!(
+            RelayEndpoint::parse("relay+tls://[2001:db8::1]:443").unwrap(),
+            RelayEndpoint::Tls {
+                address: "[2001:db8::1]:443".into(),
+                server_name: "2001:db8::1".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn relay_endpoint_parser_rejects_ambiguous_or_unsafe_authorities() {
+        for value in [
+            " relay.example.test",
+            "relay.example.test ",
+            "relay+tls://",
+            "relay+tls://relay.example.test/path",
+            "relay+tls://relay.example.test?x=1",
+            "relay+tls://relay.example.test:0",
+            "relay+tls://relay.example.test:not-a-port",
+            "relay+tls://relay.example.test:1:2",
+            "relay://relay.example.test:45721",
+            "https://relay.example.test:45721",
+            "[2001:db8::1",
+            "[]:45721",
+            "relay.example.test:45721@evil.test",
+        ] {
+            assert!(
+                RelayEndpoint::parse(value).is_err(),
+                "endpoint should be rejected: {value}"
+            );
+        }
     }
 
     #[test]

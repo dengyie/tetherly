@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Current baseline:** Task 1 session I/O abstraction was merged by PR #52 into `main` (`9a805c4`). The endpoint parser slice in Task 2 is now implemented on this branch; TLS stream/client integration and Tasks 3–5 remain open.
+
 **Goal:** Add an explicit, certificate-verified TLS 1.3 transport for self-hosted relay while preserving old plaintext `TRLY1` clients on the trusted-network listener.
 
 **Architecture:** Keep the `TRLY1` control grammar and Noise session semantics unchanged. Introduce a stream boundary that preserves the optimized owned TCP split for direct connections, supports TLS streams for relay connections, and shares the same parser, admission limits, timeouts, and bridge code on both relay listeners. Parse `relay+tls://` explicitly and validate DNS/IP server names against the configured public trust roots; a TLS error must end the attempt without retrying plaintext.
@@ -32,7 +34,7 @@
 - `crates/tetherly-net/tests/relay_tls.rs` and test-only certificate helpers: cover certificate validation, no-downgrade behavior, shared relay semantics, and all relay channels.
 - `deploy/relay/README.md`, `deploy/relay/docker-compose.yml`, `deploy/relay/tetherly-relay.service`, `docs/STATUS.md`, `docs/DEVELOPMENT.md`, and ADR-141: document TLS configuration, migration, rollback, and evidence.
 
-## Task 1: Generalize session I/O without changing the direct TCP path
+## Task 1: Generalize session I/O without changing the direct TCP path — **merged in PR #52 (`9a805c4`)**
 
 **Interfaces:** `accept_session` and `dial_session` accept `S: SessionIo`; `SessionIo::into_session_parts` returns a boxed `SessionRead` and boxed asynchronous writer. `TcpStream` uses `into_split`; the TLS variant added in Task 2 uses Tokio's asynchronous split. `ActiveSession` remains non-generic.
 
@@ -49,13 +51,13 @@
 
 **Interfaces:** `RelayEndpoint::parse(&str) -> Result<RelayEndpoint, NetError>` returns either `Plain { address }` for legacy input or `Tls { address, server_name }` for `relay+tls://...`. `RelayStream` implements `AsyncRead + AsyncWrite + Unpin + Send`, wraps either `TcpStream` or `TlsStream<TcpStream>`, and implements `SessionIo`. `relay_dial`, `relay_register`, and `relay_accept` keep their public arguments and return `RelayStream` (plus the existing peer address where applicable).
 
-- [ ] Add address parser tests for legacy DNS, IPv4, bracketed IPv6, explicit ports, omitted default ports, malformed authorities, whitespace, and unknown schemes.
+- [x] Add address parser tests for legacy DNS, IPv4, bracketed IPv6, explicit ports, omitted default ports, malformed authorities, whitespace, and unknown schemes. `RelayEndpoint::parse` keeps legacy `host[:port]` plaintext selection explicit and accepts TLS only through `relay+tls://`.
 - [ ] Add a local TLS fixture with a generated `relay.test` certificate and a test trust store; assert a valid DNS name succeeds, an untrusted certificate fails, an expired/invalid certificate fails, and a DNS name mismatch fails.
 - [ ] Add an IP SAN fixture and assert IP configuration succeeds only when the certificate carries the exact IP SAN.
 - [ ] Add a regression test with a plaintext listener at a TLS URI; assert the handshake fails and the client sends no plaintext `TRLY1` bytes after that failure.
 - [ ] Add Rustls 0.23 / `tokio-rustls` production dependencies, `webpki-roots` for public roots, and test-only `rcgen`; keep dependency features limited to ring crypto and Tokio runtime support.
 - [ ] Implement TLS 1.3 client config using the public root store and Rustls's standard DNS/IP verification; do not add a custom verifier or a certificate-skip option.
-- [ ] Keep legacy address parsing and plain `TcpStream::connect` unchanged; select TLS only for the exact `relay+tls://` scheme. Reject other explicit schemes instead of treating them as hostnames.
+- [x] Keep legacy address parsing and plain `TcpStream::connect` unchanged; the parser selects TLS only for the exact `relay+tls://` scheme and rejects other explicit schemes. The returned endpoint is not yet consumed by a TLS connector; that remains the next slice.
 - [ ] Run `cargo test -p tetherly-net --locked relay::tests` and the new `relay_tls` integration tests.
 
 ## Task 3: Add the second TLS listener to the relay server
