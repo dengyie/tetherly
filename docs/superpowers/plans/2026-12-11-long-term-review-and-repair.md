@@ -47,7 +47,18 @@
 - [x] **步骤 3：写传输与凭据兼容性决策。** [ADR-141](../../adr/141-relay-transport-and-token-evolution.md) 已拍板：公网第一阶段采用显式 TLS 入口和双端口迁移，保持 `TRLY1` 语义，不做明文降级；第一阶段不引入设备级/一次性 token。TLS fixture、证书/主机校验、滚动升级、旧客户端互通和回滚测试仍是实现前置条件。
 - [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：10/10 通过。测试确认 token 验证和 relay 桥接行为，不证明链路加密；当前结论是文档/部署边界已纠正，协议实现等待 ADR-141 的 TLS fixture 和互通门禁。
 
-**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，代码实现未开始。下一工作单元是先锁定 TLS 依赖、建立可控的本地 TLS transport fixture，再做证书校验和双端口互通测试；在该单元通过前，不能把公网 relay 标为支持，也不能生成新的发布资产。
+**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，代码实现未开始。实现子计划 [Relay TLS Transport](2026-12-11-relay-tls-transport.md) 已拆成 session I/O、TLS client verification、共享状态双监听、Android/桌面配置贯通与 staged rollback 五个可独立审查的门。PR #51 已合入 `d22a6d3`，main CI `48795404954` 的 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项均通过。session I/O 切片已在当前分支完成并通过 workspace 验证，但尚未引入 TLS 依赖或 relay listener；下一工作单元是证书 fixture、显式 endpoint parser 和 no-downgrade 测试。在公网 relay 支持、完整互通和现场证据通过前，不开放公网监听，也不生成新的发布资产。
+
+### 阶段 1.1：TLS relay 传输实现
+
+**子计划：** [`2026-12-11-relay-tls-transport.md`](2026-12-11-relay-tls-transport.md)。代码入口涉及 relay stream 的 I/O 生命周期、session 的 cancellation-safe reader、服务端双监听共享状态、desktop pairing URI、Android SavedHost 和部署配置。
+
+- [x] **步骤 1：确认 stream 边界。** 当前 `relay.rs` 控制面和桥接仍固定使用 `TcpStream`；`session.rs` 已增加 `SessionIo`，而 direct TCP 的 `ActiveSession` 仍通过 `OwnedReadHalf::try_read` 保留 tagged-frame 的非阻塞合并路径。单独增加 TLS connector 会影响 Noise session 接口，并可能改变 `select!` 取消与帧合并语义。
+- [x] **步骤 2：明确兼容切片。** 子计划保留 `TcpStream::into_split` 作为 direct/plain 的实现，仅 TLS 走 Tokio generic split；现有 `TaggedReader` partial header/body state 与 `ActiveSession` 继续非泛型，并通过 duplex-stream 测试证明 cancellation/surplus-byte 行为。
+- [x] **步骤 3：先完成通用 session I/O 与回归。** `SessionIo` 已承载当前 plain TCP；`BufferedTcpReader` 对 generic async halves 采用立即 `poll_read`，并以 partial header、partial body、coalesced frame 三项回归锁定 cancellation/排空语义。TLS stream 尚未接入，故本步骤不代表 TLS 已可用。
+- [ ] **步骤 4：再添加 TLS client/server fixture。** 本地生成可信和错误证书，覆盖 DNS/IP SAN、未知 CA、主机名不匹配和错误后不降级；同一 relay state 同时承载 plain 与 TLS listener。
+- [ ] **步骤 5：贯通 Android/Desktop。** 配置 `relay+tls://` 显式携带 scheme；覆盖 pairing URI、保存/重启/重扫、所有四个 relay channel、证书错误与回滚。
+- [ ] **步骤 6：跨平台验收后再进入部署。** Workspace、deny、Android、iOS 和 desktop CI 全绿后，才在 staging 按 TLS 新端口→旧可信入口并行→TLS 回滚顺序验收；真 Android relay-only 与桌面互通仍需实机证据。
 
 ## 阶段 2：Android 真机配对验收
 

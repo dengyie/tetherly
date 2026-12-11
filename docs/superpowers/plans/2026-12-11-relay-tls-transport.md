@@ -1,0 +1,98 @@
+# Relay TLS Transport Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Add an explicit, certificate-verified TLS 1.3 transport for self-hosted relay while preserving old plaintext `TRLY1` clients on the trusted-network listener.
+
+**Architecture:** Keep the `TRLY1` control grammar and Noise session semantics unchanged. Introduce a stream boundary that preserves the optimized owned TCP split for direct connections, supports TLS streams for relay connections, and shares the same parser, admission limits, timeouts, and bridge code on both relay listeners. Parse `relay+tls://` explicitly and validate DNS/IP server names against the configured public trust roots; a TLS error must end the attempt without retrying plaintext.
+
+**Tech Stack:** Rust workspace, Tokio 1, `tokio-rustls` with Rustls 0.23 / TLS 1.3, Mozilla `webpki-roots`, `rustls-pemfile` for server certificate loading, and `rcgen` only for local test fixtures.
+
+## Global Constraints
+
+- Preserve old `host:port` relay configuration as plaintext `TRLY1` on the existing listener.
+- Use `relay+tls://host:port` to opt into TLS; reject malformed TLS URIs and never downgrade after a TLS error.
+- Keep `TRLY1` wire fields, Noise identity checks, token comparison, admission limits, timeouts, and metrics semantics unchanged.
+- Use TLS 1.3 only and validate the server certificate chain plus DNS or IP subject name.
+- Keep the TLS listener separate from the legacy listener; use port `45722` as the documented default and allow operators to configure another bind address.
+- Do not log tokens, private key material, certificates' PEM bodies, or control payloads.
+- Keep the default deployment on the legacy listener until operators explicitly configure TLS certificates and new clients.
+- Do not issue a release or label public relay deployment supported until the full CI and staged deployment gates pass.
+
+## File Map
+
+- `crates/tetherly-net/src/codec.rs`: make the session's buffered reader work with any asynchronous read half while retaining cancellation-safe partial-frame state. Generic halves must perform one immediate `poll_read` with a no-op waker; returning `WouldBlock` is allowed only when that poll is pending.
+- `crates/tetherly-net/src/session.rs`: accept generic session streams and preserve direct `TcpStream::into_split` behavior.
+- `crates/tetherly-net/src/relay.rs`: parse explicit relay transport addresses, connect with verified TLS, use shared generic control parsing and bridging, and expose the shared-listener TLS server entry point.
+- `crates/tetherly-net/src/lib.rs` and `crates/tetherly-net/Cargo.toml`: export the stream type and add only the TLS dependencies needed by production and tests.
+- `crates/tetherly-node/src/bin/tetherly_relay.rs`: configure the optional TLS listener and load certificate/key files without changing legacy defaults.
+- `crates/tetherly-node/src/runtime/relay.rs`, `runtime/session.rs`, `runtime/screen_stream.rs`, `runtime/input/client_pump.rs`, and `runtime/files.rs`: accept relay streams for the same control, screen, input, and file handling paths.
+- `crates/tetherly-android/src/client.rs`, `mirror_host.rs`, `rd_viewer.rs`, `store.rs`, `qr.rs`, and `jni.rs`: carry the explicit TLS URI through saved-host, reconnect, and subchannel flows.
+- `crates/tetherly-node/src/uihttp/v1/devices_mesh.rs` and the desktop relay settings component/API types: preserve a configured TLS URI in status and pairing links and validate it through the shared Rust parser.
+- `crates/tetherly-net/tests/relay_tls.rs` and test-only certificate helpers: cover certificate validation, no-downgrade behavior, shared relay semantics, and all relay channels.
+- `deploy/relay/README.md`, `deploy/relay/docker-compose.yml`, `deploy/relay/tetherly-relay.service`, `docs/STATUS.md`, `docs/DEVELOPMENT.md`, and ADR-141: document TLS configuration, migration, rollback, and evidence.
+
+## Task 1: Generalize session I/O without changing the direct TCP path
+
+**Interfaces:** `accept_session` and `dial_session` accept `S: SessionIo`; `SessionIo::into_session_parts` returns a boxed `SessionRead` and boxed asynchronous writer. `TcpStream` uses `into_split`; the TLS variant added in Task 2 uses Tokio's asynchronous split. `ActiveSession` remains non-generic.
+
+- [x] Add codec tests for partial tagged headers, partial bodies, and two coalesced frames delivered through a generic `tokio::io::DuplexStream` reader.
+- [x] Run `cargo test -p tetherly-net --locked codec::tests`; the original concrete `OwnedReadHalf` boundary could not accept the generic duplex reader, establishing the pre-change boundary.
+- [x] Add an internal `SessionRead: AsyncRead + Send + Unpin` trait with `try_read_nonblocking(&mut [u8])`; `OwnedReadHalf` uses Tokio `try_read`, while generic halves perform one immediate `poll_read` with `futures_task::noop_waker_ref()` and return `WouldBlock` only when pending.
+- [x] Generalize `BufferedTcpReader` to hold `Box<dyn SessionRead>`; its read-ahead buffer preserves surplus bytes for synchronous `TaggedReader` draining.
+- [x] Preserve `TaggedReader`'s partial header/body state across cancelled `recv_inner` futures; added separate header and body cancellation regressions without changing wire framing or `MAX_OUTER`.
+- [x] Add the `SessionIo` trait and its `TcpStream` implementation; direct TCP still uses `TcpStream::into_split`, while a future TLS implementation can use Tokio's split and must retain the immediate-poll behavior above.
+- [x] Make handshake helpers consume boxed halves and keep `ActiveSession` fields concrete and non-generic.
+- [x] Run `cargo test -p tetherly-net --locked` and `cargo test --workspace --locked`; direct pairing, rekey, backpressure, cancellation, phase5 and Android tests remained green.
+
+## Task 2: Add explicit relay transport address and verified TLS client
+
+**Interfaces:** `RelayEndpoint::parse(&str) -> Result<RelayEndpoint, NetError>` returns either `Plain { address }` for legacy input or `Tls { address, server_name }` for `relay+tls://...`. `RelayStream` implements `AsyncRead + AsyncWrite + Unpin + Send`, wraps either `TcpStream` or `TlsStream<TcpStream>`, and implements `SessionIo`. `relay_dial`, `relay_register`, and `relay_accept` keep their public arguments and return `RelayStream` (plus the existing peer address where applicable).
+
+- [ ] Add address parser tests for legacy DNS, IPv4, bracketed IPv6, explicit ports, omitted default ports, malformed authorities, whitespace, and unknown schemes.
+- [ ] Add a local TLS fixture with a generated `relay.test` certificate and a test trust store; assert a valid DNS name succeeds, an untrusted certificate fails, an expired/invalid certificate fails, and a DNS name mismatch fails.
+- [ ] Add an IP SAN fixture and assert IP configuration succeeds only when the certificate carries the exact IP SAN.
+- [ ] Add a regression test with a plaintext listener at a TLS URI; assert the handshake fails and the client sends no plaintext `TRLY1` bytes after that failure.
+- [ ] Add Rustls 0.23 / `tokio-rustls` production dependencies, `webpki-roots` for public roots, and test-only `rcgen`; keep dependency features limited to ring crypto and Tokio runtime support.
+- [ ] Implement TLS 1.3 client config using the public root store and Rustls's standard DNS/IP verification; do not add a custom verifier or a certificate-skip option.
+- [ ] Keep legacy address parsing and plain `TcpStream::connect` unchanged; select TLS only for the exact `relay+tls://` scheme. Reject other explicit schemes instead of treating them as hostnames.
+- [ ] Run `cargo test -p tetherly-net --locked relay::tests` and the new `relay_tls` integration tests.
+
+## Task 3: Add the second TLS listener to the relay server
+
+**Interfaces:** add `run_relay_server_with_tls(plain_listener, Option<(tls_listener, Arc<ServerConfig>)>, cfg, shutdown, stats)`; both listeners share one relay state, one host/device map, one pending-rendezvous table, the same connection semaphore, and the same metrics.
+
+- [ ] Add server configuration tests that reject TLS-only flags without both a certificate chain and private key and reject TLS listener binding on the legacy address.
+- [ ] Add an in-process test that registers a host over TLS, dials it over TLS, accepts the rendezvous over TLS, and exchanges binary payloads in both directions.
+- [ ] Add a mixed-version test where the TLS host and plaintext legacy dialer do not share a rendezvous, then confirm a plaintext legacy host and dialer still complete over the old listener.
+- [ ] Extract one generic `handle_client` / bridge path over asynchronous streams; preserve existing line-size bounds, handshake timeout, connection semaphore, pending limits, idle timeout, shutdown cleanup, and counters.
+- [ ] Load PEM certificate chains and PKCS#8 private keys from configured files with `rustls-pemfile`; fail startup on empty, malformed, mismatched, or unsupported keys.
+- [ ] Add optional `--tls-listen`, `--tls-cert`, and `--tls-key` relay CLI flags; when certificate and key paths are configured without `--tls-listen`, bind TLS on `0.0.0.0:45722`. With no certificate/key paths, do not start a TLS listener.
+- [ ] Run `cargo test -p tetherly-net --locked relay` and `cargo test -p tetherly-node --locked tetherly_relay`.
+
+## Task 4: Carry TLS relay endpoints through Desktop and Android
+
+- [ ] Add parser tests proving `relay+tls://relay.test:45722` survives pairing URI encoding/decoding and is persisted by Android `SavedHost` across JSON round trips and legacy-host migration.
+- [ ] Add a desktop API/UI test proving the configured endpoint is returned and copied into pairing URI without stripping the scheme; token status remains boolean-only and token values stay absent from logs/errors.
+- [ ] Replace any direct `set_nodelay` calls made on relay-returned `TcpStream` with configuration performed before boxing the TCP stream; leave direct socket configuration unchanged.
+- [ ] Update Android control, remote desktop, mirror, input, and file relay paths to accept `RelayStream` through the existing `SessionIo`/`AsyncRead`/`AsyncWrite` boundaries.
+- [ ] Keep reconnect and subchannel dialing on the same explicit endpoint, and ensure a certificate failure is surfaced as a connection error without trying plaintext.
+- [ ] Run `cargo test -p tetherly-android --locked qr::tests`, Android store tests, relay E2E tests, and `cargo test -p tetherly-node --locked`.
+
+## Task 5: Prove compatibility and deployment rollback
+
+- [ ] Extend relay integration coverage to Control, File, Input, and Screen channels over TLS and assert binary Noise payload bytes pass unchanged through the blind relay.
+- [ ] Add a TLS server test that rejects legacy plaintext on the TLS listener and a TLS client test that rejects the plaintext listener with a certificate/handshake error and never retries.
+- [ ] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, frontend checks/tests, and `cargo deny check advisories licenses bans sources`.
+- [ ] Run Android and iOS CI builds to prove the TLS dependency graph compiles for both mobile targets; emulator success does not replace physical camera/pairing acceptance.
+- [ ] Add a staging procedure that enables both listeners, verifies new clients on TLS, verifies an old client on plaintext over the trusted tunnel, disables the TLS listener for rollback, and confirms existing plaintext behavior remains available.
+- [ ] Update `deploy/relay/README.md` with certificate/key permissions, firewall exposure, port `45722`, TLS URI examples, and explicit old-listener tunnel restrictions.
+- [ ] Keep production rollout and release blocked until at least one real desktop relay pair and one physical Android relay-only pair have been exercised; record devices, TLS hostname, certificate result, app versions, logs/screenshots, and rollback outcome.
+
+## Stop Conditions
+
+- Stop if the TLS crate graph breaks any supported mobile target, requires disabling certificate validation, or adds a custom TLS verifier.
+- Stop if the current session rekey/cancellation/backpressure guarantees cannot be retained by the stream abstraction without changing Noise semantics.
+- Stop if old plaintext clients cease to work on the existing trusted-network listener.
+- Stop if certificate errors trigger a plaintext attempt, or if token/control data appears in logs, metrics, or errors.
+- Do not create a release or expose the TLS listener publicly until all code, CI, staging, desktop, and physical Android gates pass.

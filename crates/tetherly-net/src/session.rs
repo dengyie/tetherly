@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::codec::{
-    read_len_prefixed, write_len_prefixed, BufferedTcpReader, TaggedReader, MAX_OUTER, TAG_DATA,
-    TAG_REKEY,
+    read_len_prefixed, write_len_prefixed, BufferedTcpReader, SessionRead, TaggedReader, MAX_OUTER,
+    TAG_DATA, TAG_REKEY,
 };
 use crate::error::NetError;
 use std::collections::VecDeque;
@@ -22,8 +22,7 @@ use tetherly_crypto::identity::Identity;
 use tetherly_crypto::noise::{prologue, NoiseHandshake, NoiseTransport};
 use tetherly_crypto::pairbind::{decrypt_pairbind, encrypt_pairbind, PairBind, PairBindRole};
 use tetherly_crypto::spake::SpakeRole;
-use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 use zeroize::Zeroize;
@@ -42,6 +41,22 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// unbounded write would wedge the session task forever while the caller keeps
 /// queueing frames into the void. 15s is far past any healthy LAN round trip.
 pub const SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// I/O stream accepted by the Noise session layer.
+///
+/// Implementations must split the stream without changing its byte sequence.
+/// TCP should use `TcpStream::into_split`; encrypted transports may use Tokio's
+/// asynchronous split implementation.
+pub trait SessionIo: AsyncRead + AsyncWrite + Send + Unpin + Sized {
+    fn into_session_parts(self) -> (Box<dyn SessionRead>, Box<dyn AsyncWrite + Send + Unpin>);
+}
+
+impl SessionIo for TcpStream {
+    fn into_session_parts(self) -> (Box<dyn SessionRead>, Box<dyn AsyncWrite + Send + Unpin>) {
+        let (reader, writer) = self.into_split();
+        (Box::new(reader), Box::new(writer))
+    }
+}
 
 /// Tune an input-channel TCP socket for minimal queueing latency:
 /// enable `TCP_NODELAY`, cap kernel send/receive buffers to 32 KiB to avoid
@@ -63,7 +78,7 @@ pub struct ActiveSession {
     pub peer_hello: Hello,
     pub peer_addr: SocketAddr,
     reader: BufferedTcpReader,
-    writer: OwnedWriteHalf,
+    writer: Box<dyn AsyncWrite + Send + Unpin>,
     tagged_reader: TaggedReader,
     transport: NoiseTransport,
     next_msg_id: u64,
@@ -472,8 +487,8 @@ fn pair_role(we_initiate_noise: bool) -> PairBindRole {
     }
 }
 
-pub async fn accept_session(
-    stream: TcpStream,
+pub async fn accept_session<S: SessionIo>(
+    stream: S,
     peer_addr: SocketAddr,
     cfg: &SessionConfig,
 ) -> Result<ActiveSession, NetError> {
@@ -490,8 +505,8 @@ pub async fn accept_session(
     .await
 }
 
-pub async fn dial_session(
-    stream: TcpStream,
+pub async fn dial_session<S: SessionIo>(
+    stream: S,
     peer_addr: SocketAddr,
     cfg: &SessionConfig,
 ) -> Result<ActiveSession, NetError> {
@@ -513,8 +528,8 @@ where
 }
 
 async fn write_then_read(
-    reader: &mut OwnedReadHalf,
-    writer: &mut OwnedWriteHalf,
+    reader: &mut BufferedTcpReader,
+    writer: &mut Box<dyn AsyncWrite + Send + Unpin>,
     outbound: &[u8],
     initiator: bool,
 ) -> Result<Vec<u8>, NetError> {
@@ -528,13 +543,15 @@ async fn write_then_read(
     }
 }
 
-async fn handshake(
-    stream: TcpStream,
+async fn handshake<S: SessionIo>(
+    stream: S,
     peer_addr: SocketAddr,
     cfg: &SessionConfig,
     we_initiate_noise: bool,
 ) -> Result<ActiveSession, NetError> {
-    let (mut reader, mut writer) = stream.into_split();
+    let (reader, writer) = stream.into_session_parts();
+    let mut reader = BufferedTcpReader::with_capacity(8192, reader);
+    let mut writer = writer;
     let local_hello = cfg.hello();
     let remote_bytes = write_then_read(
         &mut reader,
@@ -594,8 +611,8 @@ async fn handshake(
 }
 
 async fn pair_then_noise(
-    mut reader: OwnedReadHalf,
-    mut writer: OwnedWriteHalf,
+    mut reader: BufferedTcpReader,
+    mut writer: Box<dyn AsyncWrite + Send + Unpin>,
     peer_addr: SocketAddr,
     cfg: &SessionConfig,
     local_hello: Hello,
@@ -727,8 +744,8 @@ fn fail_lock(cfg: &SessionConfig, peer: &DeviceId, addr: SocketAddr) {
 }
 
 async fn finish_noise(
-    mut reader: OwnedReadHalf,
-    mut writer: OwnedWriteHalf,
+    mut reader: BufferedTcpReader,
+    mut writer: Box<dyn AsyncWrite + Send + Unpin>,
     peer_addr: SocketAddr,
     cfg: &SessionConfig,
     local_hello: Hello,
@@ -779,7 +796,7 @@ async fn finish_noise(
         peer_id: remote_hello.device_id.clone(),
         peer_hello: remote_hello.clone(),
         peer_addr,
-        reader: BufferedTcpReader::with_capacity(8192, reader),
+        reader,
         writer,
         tagged_reader: TaggedReader::new(),
         transport,
