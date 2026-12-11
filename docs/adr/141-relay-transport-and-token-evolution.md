@@ -4,7 +4,7 @@
 |---|---|
 | 状态 | **已拍板为分阶段方案；实现未开始** |
 | 日期 | 2026-12-11 |
-| 基线 | `v0.6.13` / `origin/main` `b94aee7` |
+| 基线 | `v0.6.13` / `origin/main` `355d1a7` |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
 
 ## 1. 背景与证据
