@@ -1,6 +1,6 @@
 # Tetherly 开发文档
 
-> **当前状态入口：[`STATUS.md`](STATUS.md)。** 当前 `main` 代码基线为 PR #42 merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`，workspace/tag 为 `v0.6.12`；PR #42 CI 与合入后的 main CI `48665221310` 均成功。tag `v0.6.12` 仍指向发布 commit `206f1ac`，Release workflow `48646378509` 发布的 15 件资产中，本轮部署使用的 Mac daemon/viewer/DMG 和 Windows daemon/CLI 已按 `SHA256SUMS` 与 GitHub asset digest 校验。Mac 与三台 Windows 均已运行 v0.6.12，三台 Windows smoke 各 `19/19`。tag CI `48646378523` 暴露的两项 Linux `phase5` 时序问题已由 PR #42 的测试修复关闭；无生产运行时代码变更。版本、发布资产、现场部署和验证证据以 [`STATUS.md`](STATUS.md) 为准。本文件承担产品目标、架构约束、威胁模型和开发规则；下方版本流水是历史证据，不能覆盖当前事实。文档地图见 [`INDEX.md`](INDEX.md)。
+> **当前状态入口：[`STATUS.md`](STATUS.md)。** 当前 `main` 代码基线为 PR #44 merge commit `5e364d4bf63da764c32bddfb532bfe5287325d51`，workspace 为 `v0.6.13`；PR #44 CI 与合入后的 main CI `48683087888` 均成功。`v0.6.12` 仍是当前线上 Release；`v0.6.13` 的 Release、资产校验与部署待按 [`STATUS.md`](STATUS.md) 收口。本轮 H.264 keyframe debounce 修复只收敛进程内 Node 状态归属，不改变协议或 500ms 行为契约。本文件承担产品目标、架构约束、威胁模型和开发规则；下方版本流水是历史证据，不能覆盖当前事实。文档地图见 [`INDEX.md`](INDEX.md)。
 
 ## 当前配对与中继契约
 
