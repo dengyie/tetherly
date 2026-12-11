@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Current baseline:** Task 1 session I/O abstraction was merged by PR #52; endpoint parser by PR #53; TLS client primitive, certificate fixtures, no-downgrade test, and rustls security baseline by PR #58 (`fab71ff` on `main`). PR #58 push/PR checks and the post-merge main CI `48886194017` all passed across the seven workspace jobs. TLS server listener, relay API migration, cross-platform wiring, staging, and Tasks 3–5 remain open.
+**Current baseline:** Task 1 session I/O abstraction was merged by PR #52; endpoint parser by PR #53; TLS client primitive, certificate fixtures, no-downgrade test, and rustls security baseline by PR #58 (`fab71ff`) and the PR #59 documentation closeout (`260bbcc`) are on `main`. PR #58 and PR #59 checks plus the post-merge main CI `48894754115` all passed across the seven workspace jobs. TLS server listener, relay API migration, cross-platform wiring, staging, and Tasks 3–5 remain open.
 
 **Goal:** Add an explicit, certificate-verified TLS 1.3 transport for self-hosted relay while preserving old plaintext `TRLY1` clients on the trusted-network listener.
 
