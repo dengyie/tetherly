@@ -1,6 +1,6 @@
 # Tetherly 长期 Review 与修复执行计划
 
-> 本计划以 `main` merge `355d1a7`（PR #56 合入后事实回写；包含 PR #55、PR #54、PR #53 与 PR #52）和 workspace `v0.6.13` 为基线。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
+> 本计划以 `main` merge `fab71ff`（PR #58 合入；包含 PR #56、PR #55、PR #54、PR #53 与 PR #52）和 workspace `v0.6.13` 为基线。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
 
 **目标：** 在不扩张产品边界的前提下，按风险优先级持续验证并修复 Tetherly 的协议安全、Android 真机链路、输入释放、更新恢复和音频实时性问题，并让每一轮代码、测试、CI、发布和知识库记录保持一致。
 
@@ -10,7 +10,7 @@
 
 ## 全局约束
 
-- 当前代码基线为 `origin/main` `355d1a747c4ba0d7b49ec7b7bf1ef43199b37b55`，发布 tag 为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`。
+- 当前代码基线为 `origin/main` `fab71ffbd4b2a68458f6cf6566d3968b22942eec`，发布 tag 为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`。
 - 主工作树 `/Users/mango/project/tetherly` 受保护；功能工作在独立分支或 worktree，合并前必须先 rebase 最新 `main`。
 - Obsidian vault `/Users/mango/Library/Mobile Documents/iCloud~md~obsidian/Documents/obsidian-note` 只在 `master` 直接修改。
 - 所有文档和代码使用 UTF-8、无 BOM；文档变更必须通过 `python3 .local/bin/doc-check`。
@@ -30,13 +30,13 @@
 - 修改：`00.MOC/routers/projects.md`
 - 修改：`00.MOC/项目索引.md`
 
-- [x] **步骤 1：核对主线事实。** 初始 review 基线为 `9a805c4defd56094523277ba28aeaebdd59c6910` / CI `48812029927`；PR #53 产品切片收口为 `acc5505f87c7751928ca852406a3fdd333f6a59c` / CI `48833305972`；本轮最终文档 post-merge 收口已重新核对 `origin/main=355d1a747c4ba0d7b49ec7b7bf1ef43199b37b55` 与 main CI `48860971124`，七个 job 全部成功。
+- [x] **步骤 1：核对主线事实。** 初始 review 基线为 `9a805c4defd56094523277ba28aeaebdd59c6910` / CI `48812029927`；PR #53 产品切片收口为 `acc5505f87c7751928ca852406a3fdd333f6a59c` / CI `48833305972`；PR #58 TLS client 收口为 `fab71ffbd4b2a68458f6cf6566d3968b22942eec` / PR checks `48883158435` / `48883170057`；合入后 main CI `48886194017` 的七项检查全部成功。
   - PR #47 的 `6f766a3` / `48723512971` 保留为上一轮文档 closeout 证据，不再作为当前基线。
-- [x] **步骤 2：更新当前状态摘要。** 将 PR #46 的产品/测试修复 merge `e5f4be6`、PR #47 的文档 closeout merge `6f766a3`、PR #48 的长期 review 基线 merge `e5bbcee`、PR #49 的 main closeout merge `b94aee7`、PR #50 的 relay 传输决策 merge `c7f696c`、PR #52 的 session I/O merge `9a805c4`、PR #53 的 endpoint parser merge `acc5505`、PR #54 的文档 closeout merge `38effa4`、PR #55 的最终文档基线 merge `c67cea0` 与 PR #56 的合入后事实回写 merge `355d1a7` 分开记录，并把最新 main CI 改为 `48860971124`；发布 tag 仍明确指向 `1a2155f`。
+- [x] **步骤 2：更新当前状态摘要。** 在既有 PR #46–#56 事实基础上加入 PR #58 TLS client merge `fab71ff`、push/PR checks `48883158435` / `48883170057` 与合入后 main CI `48886194017`；发布 tag 仍明确指向 `1a2155f`，PR #58 不生成发布资产。
 - [x] **步骤 3：把长期队列写成执行表。** 每项包含风险等级、代码入口、前置设备或权限、失败证据、验收命令、停止条件和“允许发布/不允许发布”结论。
 - [x] **步骤 4：同步四个 Obsidian canonical 入口。** 速读只保留当前基线、最新 merge、CI、发布状态和队列指针；历史流水保留原文但标记为历史。
 - [x] **步骤 5：验证文档闭环。** 在仓库运行 `git diff --check`；在 vault 运行 `python3 .local/bin/doc-check`；确认 vault 分支为 `master` 且工作树干净。
-- [x] **步骤 6：合入主线并确认合入后 CI。** PR #50、PR #52、PR #53、PR #54、PR #55 与 PR #56 已合入 `main`，当前 merge commit `355d1a747c4ba0d7b49ec7b7bf1ef43199b37b55`；main CI `48860971124` 的七项 job 全部成功。PR #54、PR #55 与 PR #56 只同步文档事实，没有新的 Release 资产或线上二进制部署。
+- [x] **步骤 6：合入主线并确认合入后 CI。** PR #50、PR #52、PR #53、PR #54、PR #55、PR #56 与 PR #58 已合入 `main`，当前 merge commit `fab71ffbd4b2a68458f6cf6566d3968b22942eec`；PR #58 的 push/PR checks 全部成功，合入后 main CI 为 `48886194017`。PR #58 没有生成 Release 资产或线上二进制部署。
 
 ## 阶段 1：relay token 风险决策
 
@@ -44,19 +44,19 @@
 
 - [x] **步骤 1：建立当前协议矩阵。** `crates/tetherly-net/src/relay.rs` 显示 REGISTER/DIAL/ACCEPT 都复用一个可选服务级 token；字段以 ASCII 明文写入 TCP，未配置 token 时校验恒为通过。配对 URI 在 `crates/tetherly-node/src/uihttp/v1/devices_mesh.rs` 生成，Android `SavedHost.relay_token` 持久化；现有 loopback 测试覆盖有 token/错 token/无 token和桥接。
 - [x] **步骤 2：确认威胁边界。** 被动链路监听可取得 token 并重放；token 可让攻击者占用任意 device ID 路由、发起 dial/accept，导致连接劫持/拒绝服务/资源消耗。Noise 的身份验证独立阻止伪造受信任设备身份，但 Noise 不覆盖 relay 控制行。强 token 不解决明文传输问题。
-- [x] **步骤 3：写传输与凭据兼容性决策。** [ADR-141](../../adr/141-relay-transport-and-token-evolution.md) 已拍板：公网第一阶段采用显式 TLS 入口和双端口迁移，保持 `TRLY1` 语义，不做明文降级；第一阶段不引入设备级/一次性 token。TLS fixture、证书/主机校验、滚动升级、旧客户端互通和回滚测试仍是实现前置条件。
-- [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：10/10 通过。测试确认 token 验证和 relay 桥接行为，不证明链路加密；当前结论是文档/部署边界已纠正，协议实现等待 ADR-141 的 TLS fixture 和互通门禁。
+- [x] **步骤 3：写传输与凭据兼容性决策。** [ADR-141](../../adr/141-relay-transport-and-token-evolution.md) 已拍板：公网第一阶段采用显式 TLS 入口和双端口迁移，保持 `TRLY1` 语义，不做明文降级；第一阶段不引入设备级/一次性 token。PR #58 已完成 client-side TLS fixture 与证书/主机校验；server fixture、滚动升级、旧客户端互通和回滚测试仍是实现前置条件。
+- [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：12/12 通过；`relay_tls` integration tests 5/5 通过。前者确认 token 验证和 relay 桥接行为，后者确认 TLS client 的证书校验与 no-downgrade；两者都不证明 server listener、四通道互通或公网部署已完成。
 
-**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，session I/O 切片由 PR #52 合入，endpoint parser 由 PR #53 合入 `acc5505`；PR #54、PR #55 与 PR #56 完成当前文档事实收口，当前 main merge 为 `355d1a7`，main CI `48860971124` 的 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项均通过。当前 main 已包含 `RelayEndpoint::parse` 和 parser 回归，但 TLS connector、TLS listener、跨端 stream 贯通和证书 fixture 仍未实现；下一工作单元是让 endpoint 进入不改变 legacy API 的 TLS client 边界，再补 no-downgrade/证书测试。在公网 relay 支持、完整互通和现场证据通过前，不开放公网监听，也不生成新的发布资产。
+**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，session I/O 由 PR #52 合入，endpoint parser 由 PR #53 合入，TLS client primitive/fixture/security baseline 由 PR #58 合入 `fab71ff`。`RelayStream`、TLS 1.3 client、DNS/IP SAN 校验和 no-downgrade 已有 12 个 relay unit + 5 个 TLS integration tests；TLS server listener、共享 relay state/bridge 泛化、`relay_*` API 接线、Desktop/Android、staging 和现场证据仍未实现。在公网 relay 支持、完整互通和现场证据通过前，不开放公网监听，也不生成新的发布资产。
 
 ### 阶段 1.1：TLS relay 传输实现
 
 **子计划：** [`2026-12-11-relay-tls-transport.md`](2026-12-11-relay-tls-transport.md)。代码入口涉及 relay stream 的 I/O 生命周期、session 的 cancellation-safe reader、服务端双监听共享状态、desktop pairing URI、Android SavedHost 和部署配置。
 
-- [x] **步骤 1：确认 stream 边界。** 当前 `relay.rs` 控制面和桥接仍固定使用 `TcpStream`；`session.rs` 已增加 `SessionIo`，而 direct TCP 的 `ActiveSession` 仍通过 `OwnedReadHalf::try_read` 保留 tagged-frame 的非阻塞合并路径。单独增加 TLS connector 会影响 Noise session 接口，并可能改变 `select!` 取消与帧合并语义。
-- [x] **步骤 2：明确兼容切片。** 子计划保留 `TcpStream::into_split` 作为 direct/plain 的实现，仅 TLS 走 Tokio generic split；现有 `TaggedReader` partial header/body state 与 `ActiveSession` 继续非泛型，并通过 duplex-stream 测试证明 cancellation/surplus-byte 行为。
-- [x] **步骤 3：先完成通用 session I/O 与回归。** `SessionIo` 已承载当前 plain TCP；`BufferedTcpReader` 对 generic async halves 采用立即 `poll_read`，并以 partial header、partial body、coalesced frame 三项回归锁定 cancellation/排空语义。TLS stream 尚未接入，故本步骤不代表 TLS 已可用。
-- [ ] **步骤 4：再添加 TLS client/server fixture。** 本地生成可信和错误证书，覆盖 DNS/IP SAN、未知 CA、主机名不匹配和错误后不降级；同一 relay state 同时承载 plain 与 TLS listener。
+- [x] **步骤 1：确认 stream 边界。** relay server 的控制面和桥接当前仍固定使用 `TcpStream`；client-side `RelayStream` 已能承载 plain/TLS。`session.rs` 的 `SessionIo` 由 direct TCP 和 TLS client 共用，而 direct TCP 的 `ActiveSession` 仍通过 `OwnedReadHalf::try_read` 保留 tagged-frame 的非阻塞合并路径；server 泛化仍可能影响 `select!` 取消与帧合并语义。
+- [x] **步骤 2：明确兼容切片。** 子计划保留 `TcpStream::into_split` 作为 direct/plain 的实现，TLS `RelayStream` 走 Tokio generic split；现有 `TaggedReader` partial header/body state 与 `ActiveSession` 继续非泛型，并通过 duplex-stream 测试证明 cancellation/surplus-byte 行为。
+- [x] **步骤 3：先完成通用 session I/O 与回归。** `SessionIo` 已承载 plain TCP 和 TLS client stream；`BufferedTcpReader` 对 generic async halves 采用立即 `poll_read`，并以 partial header、partial body、coalesced frame 三项回归锁定 cancellation/排空语义。server listener、relay API 接线和跨端互通仍未完成，因此本步骤不代表完整 TLS relay 已可用。
+- [ ] **步骤 4：补齐 TLS server fixture 与共享 relay bridge。** client-side fixture、DNS/IP SAN、未知 CA、主机名不匹配、过期证书和错误后不降级已由 PR #58 完成；下一步是让同一 relay state 同时承载 plain 与 TLS listener，并保持控制 parser、限流、超时、shutdown 和 bridge 语义一致。
 - [ ] **步骤 5：贯通 Android/Desktop。** 配置 `relay+tls://` 显式携带 scheme；覆盖 pairing URI、保存/重启/重扫、所有四个 relay channel、证书错误与回滚。
 - [ ] **步骤 6：跨平台验收后再进入部署。** Workspace、deny、Android、iOS 和 desktop CI 全绿后，才在 staging 按 TLS 新端口→旧可信入口并行→TLS 回滚顺序验收；真 Android relay-only 与桌面互通仍需实机证据。
 
