@@ -15,7 +15,7 @@
 | [`superpowers/plans/2026-12-10-main-review-iteration.md`](superpowers/plans/2026-12-10-main-review-iteration.md) | 基于 main `65f572a` / workspace `0.6.9` 的文档复核、Relay 状态竞态修复、Android 输入释放修复和发布部署记录 | 历史迭代记录；当前事实以 `STATUS.md` 为准 |
 | [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) | 配对/中继边界 review、PR #41/#42 时序修复、PR #44 H.264 debounce、v0.6.13 发布与四端部署、OTP 日志测试隔离 | 已完成迭代记录；当前事实和未完成队列见 `STATUS.md` |
 | [`superpowers/plans/2026-12-11-long-term-review-and-repair.md`](superpowers/plans/2026-12-11-long-term-review-and-repair.md) | relay token 决策、Android 真机配对、Pro 输入释放、updater 取消/断网、CoreAudio 取证和维护性拆分的长期执行顺序 | 活跃执行计划；每阶段完成后回写 `STATUS.md` |
-| [`superpowers/plans/2026-12-11-relay-tls-transport.md`](superpowers/plans/2026-12-11-relay-tls-transport.md) | relay TLS 1.3 双监听、session stream 兼容、证书校验、Android/桌面互通与回滚门禁的逐步实现计划 | P1 relay 实现子计划；session I/O 边界已完成，TLS/relay listener 尚未实现 |
+| [`superpowers/plans/2026-12-11-relay-tls-transport.md`](superpowers/plans/2026-12-11-relay-tls-transport.md) | relay TLS 1.3 双监听、session stream 兼容、证书校验、Android/桌面互通与回滚门禁的逐步实现计划 | P1 relay 实现子计划；session I/O 边界已完成并已合入 main，TLS/relay listener 尚未实现 |
 | [`adr/141-relay-transport-and-token-evolution.md`](adr/141-relay-transport-and-token-evolution.md) | relay 传输机密性、TLS 双端口迁移、token 演进和兼容/回滚验收矩阵 | 当前 P1 协议决策；TLS 尚未实现 |
 | [`HANDOFF_NATIVE_DRAG_v0.3.md`](HANDOFF_NATIVE_DRAG_v0.3.md) | v0.3–v0.4 原生拖拽阶段交接 | 历史交接记录 |
 | [`MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md`](MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md) | 文件传输/拖拽的早期模块设计 | 历史设计；实现以当前代码和 ADR 为准 |

@@ -1,6 +1,6 @@
 # Tetherly 长期 Review 与修复执行计划
 
-> 本计划以 `main` merge `c7f696c`（PR #50）和 workspace `v0.6.13` 为基线。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
+> 本计划以 `main` merge `9a805c4`（PR #52）和 workspace `v0.6.13` 为基线。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
 
 **目标：** 在不扩张产品边界的前提下，按风险优先级持续验证并修复 Tetherly 的协议安全、Android 真机链路、输入释放、更新恢复和音频实时性问题，并让每一轮代码、测试、CI、发布和知识库记录保持一致。
 
@@ -10,7 +10,7 @@
 
 ## 全局约束
 
-- 当前代码基线为 `origin/main` `c7f696c9012d63cd23f6a3a01899907defced4a0`，发布 tag 为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`。
+- 当前代码基线为 `origin/main` `9a805c4defd56094523277ba28aeaebdd59c6910`，发布 tag 为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`。
 - 主工作树 `/Users/mango/project/tetherly` 受保护；功能工作在独立分支或 worktree，合并前必须先 rebase 最新 `main`。
 - Obsidian vault `/Users/mango/Library/Mobile Documents/iCloud~md~obsidian/Documents/obsidian-note` 只在 `master` 直接修改。
 - 所有文档和代码使用 UTF-8、无 BOM；文档变更必须通过 `python3 .local/bin/doc-check`。
@@ -30,13 +30,13 @@
 - 修改：`00.MOC/routers/projects.md`
 - 修改：`00.MOC/项目索引.md`
 
-- [x] **步骤 1：核对主线事实。** 读取 `git rev-parse origin/main`、`git show -s --format='%H %s' origin/main`，确认当前 main merge 为 `c7f696c9012d63cd23f6a3a01899907defced4a0`，并从 GitHub Actions 记录确认 main CI `48789328239` 的七个 job 全部成功。
+- [x] **步骤 1：核对主线事实。** 读取 `git rev-parse origin/main`、`git show -s --format='%H %s' origin/main`，确认当前 main merge 为 `9a805c4defd56094523277ba28aeaebdd59c6910`，并从 GitHub Actions 记录确认 main CI `48812029927` 的七个 job 全部成功。
   - PR #47 的 `6f766a3` / `48723512971` 保留为上一轮文档 closeout 证据，不再作为当前基线。
-- [x] **步骤 2：更新当前状态摘要。** 将 PR #46 的产品/测试修复 merge `e5f4be6`、PR #47 的文档 closeout merge `6f766a3`、PR #48 的长期 review 基线 merge `e5bbcee`、PR #49 的 main closeout merge `b94aee7` 与 PR #50 的 relay 传输决策 merge `c7f696c` 分开记录，并把最新 main CI 改为 `48789328239`；发布 tag 仍明确指向 `1a2155f`。
+- [x] **步骤 2：更新当前状态摘要。** 将 PR #46 的产品/测试修复 merge `e5f4be6`、PR #47 的文档 closeout merge `6f766a3`、PR #48 的长期 review 基线 merge `e5bbcee`、PR #49 的 main closeout merge `b94aee7` 与 PR #50 的 relay 传输决策 merge `c7f696c` 与 PR #52 的 session I/O merge `9a805c4` 分开记录，并把最新 main CI 改为 `48812029927`；发布 tag 仍明确指向 `1a2155f`。
 - [x] **步骤 3：把长期队列写成执行表。** 每项包含风险等级、代码入口、前置设备或权限、失败证据、验收命令、停止条件和“允许发布/不允许发布”结论。
 - [x] **步骤 4：同步四个 Obsidian canonical 入口。** 速读只保留当前基线、最新 merge、CI、发布状态和队列指针；历史流水保留原文但标记为历史。
 - [x] **步骤 5：验证文档闭环。** 在仓库运行 `git diff --check`；在 vault 运行 `python3 .local/bin/doc-check`；确认 vault 分支为 `master` 且工作树干净。
-- [x] **步骤 6：合入主线并确认合入后 CI。** PR #50 已以 merge commit `c7f696c9012d63cd23f6a3a01899907defced4a0` 合入 `main`；main CI `48789328239` 的七项 job 全部成功。PR #50 仅包含文档与 ADR，没有新的 Release 资产或线上二进制部署。
+- [x] **步骤 6：合入主线并确认合入后 CI。** PR #50 与 PR #52 已合入 `main`，当前 merge commit `9a805c4defd56094523277ba28aeaebdd59c6910`；main CI `48812029927` 的七项 job 全部成功。PR #50 仅包含文档与 ADR；PR #52 只引入 session I/O 预备边界，没有新的 Release 资产或线上二进制部署。
 
 ## 阶段 1：relay token 风险决策
 
@@ -47,7 +47,7 @@
 - [x] **步骤 3：写传输与凭据兼容性决策。** [ADR-141](../../adr/141-relay-transport-and-token-evolution.md) 已拍板：公网第一阶段采用显式 TLS 入口和双端口迁移，保持 `TRLY1` 语义，不做明文降级；第一阶段不引入设备级/一次性 token。TLS fixture、证书/主机校验、滚动升级、旧客户端互通和回滚测试仍是实现前置条件。
 - [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：10/10 通过。测试确认 token 验证和 relay 桥接行为，不证明链路加密；当前结论是文档/部署边界已纠正，协议实现等待 ADR-141 的 TLS fixture 和互通门禁。
 
-**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，代码实现未开始。实现子计划 [Relay TLS Transport](2026-12-11-relay-tls-transport.md) 已拆成 session I/O、TLS client verification、共享状态双监听、Android/桌面配置贯通与 staged rollback 五个可独立审查的门。PR #51 已合入 `d22a6d3`，main CI `48795404954` 的 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项均通过。session I/O 切片已在当前分支完成并通过 workspace 验证，但尚未引入 TLS 依赖或 relay listener；下一工作单元是证书 fixture、显式 endpoint parser 和 no-downgrade 测试。在公网 relay 支持、完整互通和现场证据通过前，不开放公网监听，也不生成新的发布资产。
+**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，session I/O 切片已由 PR #52 合入 `9a805c4`；main CI `48812029927` 的 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项均通过。当前分支补齐了 `RelayEndpoint::parse` 和 parser 回归，但 TLS connector、TLS listener、跨端 stream 贯通和证书 fixture 仍未实现；下一工作单元是让 endpoint 进入不改变 legacy API 的 TLS client 边界，再补 no-downgrade/证书测试。在公网 relay 支持、完整互通和现场证据通过前，不开放公网监听，也不生成新的发布资产。
 
 ### 阶段 1.1：TLS relay 传输实现
 
