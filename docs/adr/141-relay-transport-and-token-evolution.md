@@ -4,7 +4,7 @@
 |---|---|
 | 状态 | **已拍板；TLS client primitive 已实现，server/跨端迁移未完成** |
 | 日期 | 2026-12-11 |
-| 基线 | `v0.6.13` / `origin/main` `fab71ff` / PR #58 |
+| 基线 | `v0.6.13` / `origin/main` `260bbcc` / PR #58 + PR #59 |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
 
 ## 1. 背景与证据
