@@ -30,7 +30,7 @@
 1. **完成**：文档、二维码凭据提示、smoke 脚本兼容性修复与 UTF-8 无 BOM 检查已完成。
 2. **完成**：本地前端、Playwright、Rust workspace、fmt、clippy、shell syntax 和 diff 检查通过；跨平台远端结果见 PR 与 main CI 记录。
 3. **完成**：PR #39、PR #41 与 PR #42 已合入 main；最近一次代码基线为 merge commit `f708079`，`v0.6.12` tag 仍指向发布 commit `206f1ac`。
-4. **完成**：GitHub Release `v0.6.12` 已发布，共 15 件资产并含 `SHA256SUMS`。部署所用 Mac daemon/viewer/DMG 与 Windows daemon/CLI 均已匹配 manifest 和 GitHub asset digest；逐台 health、daemon PID/start time、保护进程与 smoke 结果见下方收口记录。
+4. **完成（v0.6.12 阶段）**：GitHub Release `v0.6.12` 发布 15 项资产并完成该轮部署；逐台历史 evidence 保留在下方 v0.6.12 closeout。
 5. **仍未验证**：Android 实体配对、relay-only 网络、Shizuku 断连释放及 macOS 音频实时性等设备验收；发布报告需保留未验证边界。
 
 ## v0.6.13 H.264 修复与发布收口
@@ -38,7 +38,7 @@
 - main CI `48674880272` 的 Windows job 在 `runtime::screen_stream::wave2_track1_tests::wait_screen_h264_chunk_packs_and_triggers_keyframe_request` 失败；562 个 node 测试通过，失败点是 `try_recv()` 未收到预期 `KeyframeRequest`。
 - 根因是进程级 `OnceLock<Mutex<HashMap<usize, u64>>>` 用 `Arc<Shared>` 裸地址作 Node 身份；Node 销毁后旧地址记录保留，地址复用时在 500ms debounce 窗口内误抑制新 Node 的 keyframe 请求。
 - PR #44 将 timestamp 放入 `Shared::screen_h264_last_keyframe_request_ms`，用原子 CAS 保持每 Node 的 500ms 去重，并新增独立 Node 边界测试。PR 两套 CI `48680591208` / `48680710329` 和 main CI `48683087888` 全绿；本地 node 583/583、phase5 41/41。
-- `v0.6.13` 版本同步已完成；Release tag、15 项资产摘要、Mac/三台 Windows 版本核验与 smoke 待收口。
+- `v0.6.13` 版本同步、tag、15 项资产 digest、Mac/三台 Windows 部署与 smoke 已完成，详细发布证据在 [`../releases/v0.6.13.md`](../../releases/v0.6.13.md)。
 
 ## 后续闭环（PR #41/#42 与 v0.6.12）
 
@@ -53,3 +53,12 @@
 - **v0.6.12 线上部署完成**：Mac daemon `/Applications/Tetherly.app` 与 Tauri client `/Applications/Tetherly Client.app` 均为 `0.6.12`；daemon PID `9248`（`2026-12-10T22:58:07Z`），health `ok=true`，codesign 与稳定 Designated Requirement 校验通过。home-win daemon PID `18776`（`22:58:53Z`）、laptop-win PID `35944`（`22:35:45Z`）、cucloud-win PID `9992`（`22:35:00Z`）；三台均 SYSTEM、health `0.6.12`，Windows daemon SHA-256 `bc78739b…a28a40` 与 Release asset digest 一致，Windows client 均为 `0.6.12`。
 - home-win 部署前后 `easytier-core` PID `5060`、`komari-agent` PID `15100`、`verge-mihomo` PID `35068` 与 `sshd` 服务 PID `4160` 的进程身份保持不变。部署后 home-win、laptop-win、cucloud-win 的 `scripts/verify_cross_platform_smoke.sh` 分别 `19/19`，串行执行；剪贴板内容和 wheel speed 均经脚本恢复。
 - 最新四端事实与未覆盖的 Android/音频/更新取消实机项见 [`STATUS.md`](../../STATUS.md)。
+
+## v0.6.13 最终收口
+
+- `main` 发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；annotated tag object `bba8274360d57cc14eb4172326ec41fbf4373128` 指向该 commit。GitHub Release 于 `2026-12-11T02:29:51Z` 发布 15 项资产。
+- 发布 workflow `48695176695`、tag CI `48695176646`、发布 commit main CI `48692672140` 全部通过。`SHA256SUMS` digest 与 GitHub API 一致，14 项 manifest hash 全部逐项匹配 Release API。
+- Mac daemon PID `83860`、client `0.6.13`，health 和稳定签名校验通过。Windows `home-win` PID `25836`、`laptop-win` PID `22232`、`cucloud-win` PID `11560` 均为 SYSTEM；health/client `0.6.13`，daemon SHA-256 与 release asset 匹配。每台主机原有受保护进程 PID 与启动时间保持不变。
+- Windows smoke 串行运行：`home-win`、`laptop-win`、`cucloud-win` 各 `19/19`。Smoke 恢复本地 wheel speed `1.2x` 与剪贴板状态。
+- PR #45 首次 Windows CI 的 OTP 隐私测试失败输出没有保留命中的日志行，历史根因无法确认。原测试在并行 `phase1` integration-test binary 中安装进程级全局 tracing subscriber 并扫描整个捕获缓冲，因而可能接收到同一进程其他用例的日志。跟进将双节点通知 ingest 回归移入独立 `notify_privacy` binary；本地和 Windows 独立用例通过。此修复隔离测试捕获范围，不改变生产日志路径。全工作区 cargo test、fmt、clippy 和 diff check 已通过；新增隐私用例 1/1、调整后的 phase1 9/9。PR #46 push run `48713435269` 与 PR run `48713656813` 的全平台检查已通过。
+- 未结项仍是实体 Android 相机/relay-only/Shizuku 断连、Android updater 取消与离线语义，以及 macOS 音频实时性取证；详见 [`STATUS.md`](../../STATUS.md)。

@@ -1,6 +1,6 @@
 # Tetherly 开发文档
 
-> **当前状态入口：[`STATUS.md`](STATUS.md)。** 当前 `main` 代码基线为 PR #44 merge commit `5e364d4bf63da764c32bddfb532bfe5287325d51`，workspace 为 `v0.6.13`；PR #44 CI 与合入后的 main CI `48683087888` 均成功。`v0.6.12` 仍是当前线上 Release；`v0.6.13` 的 Release、资产校验与部署待按 [`STATUS.md`](STATUS.md) 收口。本轮 H.264 keyframe debounce 修复只收敛进程内 Node 状态归属，不改变协议或 500ms 行为契约。本文件承担产品目标、架构约束、威胁模型和开发规则；下方版本流水是历史证据，不能覆盖当前事实。文档地图见 [`INDEX.md`](INDEX.md)。
+> **当前状态入口：[`STATUS.md`](STATUS.md)。** 当前发布基线为 `v0.6.13`（PR #45，release commit `1a2155fac7c16618993fbc8c1fd6eff9652753a1`）；GitHub Release、tag CI 与 main CI 成功，已部署至 Mac 和三台 Windows 主机，daemon/client health 均为 `0.6.13`。PR #44 将 H.264 keyframe debounce 状态归属到各 Node，保持原 500ms 行为；PR #46 只隔离 OTP 隐私回归测试的全局 tracing 捕获范围，不改生产运行时代码。当前状态、发布和现场证据见 [`STATUS.md`](STATUS.md) 与 [`releases/v0.6.13.md`](releases/v0.6.13.md)。本文件承担产品目标、架构约束、威胁模型和开发规则；下方版本流水是历史证据，不能覆盖当前事实。文档地图见 [`INDEX.md`](INDEX.md)。
 
 ## 当前配对与中继契约
 
@@ -9675,7 +9675,7 @@ PR 守门：loopback + clippy + deny。BLE 与 DeskFlow 不挡 PR。
 
 - **取证先行**：SPA（client/）、Android、CLI 活代码全部仅调 `/api/v1`（SPA SSE 也走 `API_PREFIX=/api/v1/events`）；bins 中剩余 legacy 字面量全部是测试里对 `legacy_routes` 观测字段的 `starts_with` 断言，非活调用。`/api/state` 等核心读取在 v1 由 `system/devices/pairing` snapshot 族覆盖；`/api/peers` 全子路由由 `devices/{id}` + `devices/{id}/{action}` 覆盖。
 - **删除范围**：uihttp.rs route() 的 429 个 legacy arms（保留 `/`、`/assets/*`、404 fallback）+ `fn snapshot()`/`Snapshot`/`json_ok`/`err` 死码 + 27 个 `api_*.rs` 模块整体（~19k 行）+ dto.rs 瘦身 1308→46 行（仅留 DaemonRestartBody/Report——runtime lifecycle 与 lib 重导出仍在用、parse_hh_mm、node_clock_ms）+ apitoken.rs 的 `requires_token`（legacy 特权表，v1 已由 tier 模型全覆盖）及其两个测试 + trust.rs 的 `seed_trusted_peer` 测试后门。
-- **测试收敛**：根集成测试 phase1/2/4/5 共 107 个纯 legacy 测试 fn + 孤儿 helper（wait_input_port/PACER_SETTLE/ControllableDeltaScreenSource/urlencode_query/wait_inbox_any/wait_event/DirGuard::path）删除，phase1 13003→578、phase5 12698→1539；uihttp.rs mod tests 内 57 个 legacy 测试删除（8712→1838）。CORS 测试改用 v1 路径（evil POST `/api/v1/health` 先 403、plain GET `/api/v1/health` 开放端点 200）。`tracing_capture` 模块（OTP 日志泄漏测试依赖）从删除中抢救回 phase1。
+- **测试收敛**：根集成测试 phase1/2/4/5 共 107 个纯 legacy 测试 fn + 孤儿 helper（wait_input_port/PACER_SETTLE/ControllableDeltaScreenSource/urlencode_query/wait_inbox_any/wait_event/DirGuard::path）删除，phase1 13003→578、phase5 12698→1539；uihttp.rs mod tests 内 57 个 legacy 测试删除（8712→1838）。CORS 测试改用 v1 路径（evil POST `/api/v1/health` 先 403、plain GET `/api/v1/health` 开放端点 200）。`tracing_capture` 模块（OTP 日志泄漏测试依赖）从删除中抢救回 phase1；2026-12-11 该回归被迁到独立 `tests/notify_privacy.rs` binary，走双节点通知 ingest。PR #45 首次 Windows 失败的 panic 未打印命中日志，历史原因未知；隔离捕获范围用于避免同一 binary 中其它测试日志进入断言。
 - **保留**：`hub.legacy` 命中计数器与 `/api/v1/diagnostics` 的 `legacy_routes` 观测字段——外部 v0.2.6x 客户端仍在打 legacy 路由，观测数据是迁移验收证据；待后续版本确认归零后一并移除。
 - **门禁**：fmt --check 绿；clippy api+node+tetherly --all-targets 0 错 0 警；node lib 300 测试全绿；契约 42 全绿；bins 0 错。phase1/2/4/5 剩余 v1 测试交 CI 全跑。
 

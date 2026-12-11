@@ -1,6 +1,6 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`main` 最近一次代码基线为 PR #44 merge commit `5e364d4bf63da764c32bddfb532bfe5287325d51`，workspace 已升级到 `0.6.13`。PR #44 修复 H.264 WebCodecs keyframe 请求去重状态的节点归属问题，PR CI 两套与合入后的 main CI `48683087888` 均全绿；本地 workspace、前端和 phase5 也全绿。`v0.6.12` 仍是当前线上 Release，`v0.6.13` Release 与部署待完成；既有四端线上版本仍按实际 health/readiness 记录。实现、契约、测试、workflow、tag、release、health/readiness 和 smoke 证据优先于本页摘要；现场版本只按实际 health/readiness 和进程快照记录。
+> 这是仓库唯一的当前事实入口。维护于 2026-12-11；`v0.6.13` 由 PR #45 合入 main 的 `1a2155fac7c16618993fbc8c1fd6eff9652753a1` 构建、发布并部署到 Mac 与三台 Windows 主机。tag、15 项 Release 资产及 digest 核验、四端 health、Windows SYSTEM 与保护进程连续性、三台 `19/19` smoke 均已闭环。PR #44 的 H.264 keyframe debounce 修复保持每节点 500ms 契约；PR #46 只隔离 OTP 日志回归测试的全局 tracing 捕获，不改运行时代码，push/PR 两套全平台 CI 均已通过。当前事实以实现、契约、CI、Release 与现场证据为准；本页只作权威摘要。
 
 ## 项目目标与边界
 
@@ -11,16 +11,17 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | 项目 | 当前事实 |
 |---|---|
 | `main` workspace 版本 | `0.6.13`；`Cargo.toml`、`Cargo.lock`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致；Android `versionName` 从 workspace 版本注入 |
-| `main` 最近代码基线 | PR #44 merge commit `5e364d4bf63da764c32bddfb532bfe5287325d51`；PR #39 relay QR 凭据提示、PR #41 测试 deadline 修复、PR #42 测试时序修复和 PR #44 H.264 keyframe debounce 修复均已合入 |
-| 最新 tag | `v0.6.12`，tag object `dcd37909ad79ff8f1807fd60bad14b71e1085f31`，指向 `206f1ac23ea283f6542512f624842ff6d4f32fab` |
-| 最新 GitHub Release | `v0.6.12`；于 `2026-12-10T21:26:14Z` 发布，release workflow `48646378509` 全部成功；共 15 件资产，含 `SHA256SUMS`。上一版 `v0.6.11` 的 workflow `48589181312` 成功 |
-| main CI | PR #44 merge commit `5e364d4bf63da764c32bddfb532bfe5287325d51` 的 workflow `48683087888` 七项全绿；PR #44 的 push/PR CI `48680591208` / `48680710329` 也全绿；先前 PR #42/main CI `48662872252`、`48662882479`、`48665221310` 成功 |
+| `main` 产品代码基线 | `v0.6.13` 发布构建 commit `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #45 同步 Cargo、Tauri、Android 与客户端版本并补齐发布文档；此前 PR #39、#41、#42、#44 的可靠性与安全修复均已合入 |
+| 最新 tag | `v0.6.13`，annotated tag object `bba8274360d57cc14eb4172326ec41fbf4373128`，指向发布构建 commit `1a2155fac7c16618993fbc8c1fd6eff9652753a1` |
+| 最新 GitHub Release | [`v0.6.13`](https://github.com/dengyie/tetherly/releases/tag/v0.6.13)，于 `2026-12-11T02:29:51Z` 发布；release workflow `48695176695` 与 tag CI `48695176646` 全部成功，共 15 项资产（14 个安装/运行产物 + `SHA256SUMS`） |
+| main / PR CI | 发布构建 main CI `48692672140` 七项全绿。PR #44 push/PR CI `48680591208` / `48680710329` 全绿。PR #45 版本同步 run `48688659665` 的 Windows attempt 1 在 OTP 日志断言失败、attempt 2 通过；PR run `48688919500` 全绿 |
 | CI 时序修复 | tag run `48646378523` 的 Linux `phase5` 中 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 input attach 前发送 action；PR #42 测试等待匹配 session 到 `controlling`。PR #42 旧 HEAD 的 push run `48656855577` 又在 `m6_5_remote_session_screen_failure_returns_to_idle` 观察到 `Remote` 座位；同 SHA 的 PR run `48656927983` 成功。根因是会话槽清空与输入泵恢复座位是两个异步步骤；测试现在分别等待 session slot 清空与座位返回 `Local`。本地 phase5 为 41/41，PR #42 两套 CI 和合入后的 main CI 全部成功；只改测试，无生产运行时代码变更 |
 | H.264 keyframe debounce 修复 | main CI `48674880272` 的 Windows `cargo test --workspace --locked` 暴露 `wait_screen_h264_chunk_packs_and_triggers_keyframe_request`：进程级裸地址去重表在 Node 地址复用时误抑制请求。PR #44 将时间戳移入 `Shared` 的原子字段，并以 CAS 保持每节点 500ms 去重；新增独立实例回归测试。PR #44 两套 CI 与 main CI `48683087888` 全绿；本地 node 583/583、phase5 41/41 |
+| OTP 日志隐私回归测试隔离 | PR #45 首次 Windows CI 的 `m1_6_logs_do_not_contain_otp_digits` 失败输出没有保留命中的日志行，因此无法据此判断是日志泄露还是测试捕获范围干扰。旧测试在并行的 `phase1` binary 中安装进程级全局 tracing subscriber，并扫描整个捕获缓冲；同进程其他用例的日志有机会进入断言范围。通知 ingest 当前只记录 `uid`、`app_id`、`has_otp` 等元数据。PR #46 将双节点回归移入独立 `notify_privacy` integration-test binary，在 subscriber 安装成功后经通知会话和 ingest 路径检查日志；push run `48713435269` 与 PR run `48713656813` 的全平台检查均通过。 |
 | 本轮配对功能 | PR #35 / `2a1e85c` 已合入：桌面二维码/PIN 配对、Tauri 深链接与托盘入口、Android CameraX + ZXing 离线扫码和一步自动配对 |
 | 本轮修复 | PR #41 将测试构建的普通 UI handler timeout 从 `100 ms` 提高到 `1 s`，避免双层 loopback HTTP 测试被本机调度抖动击穿；生产 timeout 仍为 `25 s`，既有 HTTP 504 超时测试保留 |
 | 本轮脚本改动 | `scripts/verify_cross_platform_smoke.sh` 的 PowerShell `EncodedCommand` 兼容性修复；已在三个 Windows 节点 smoke 验证 |
-| 当前发布与部署 | `v0.6.12` 线上资产与四端验收仍见 [`releases/v0.6.12.md`](releases/v0.6.12.md)；`v0.6.13` 版本已在 main，Release 资产、摘要、四端部署和 smoke 尚待本轮完成 |
+| 当前发布与部署 | `v0.6.13` 已发布并部署到 Mac、`home-win`、`laptop-win`、`cucloud-win`；四端 daemon/client health 版本均为 `0.6.13`。Release digest、进程身份与 smoke 证据见 [`releases/v0.6.13.md`](releases/v0.6.13.md) |
 
 ## 运行面与接口
 
@@ -45,10 +46,11 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 - PR #42 已于 `2026-12-10T22:43:25Z` 合入，merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`；main CI `48665221310` 全部成功。PR #42 的 push/PR CI `48662872252` / `48662882479` 也全部成功。
 - PR #44 已合入，merge commit `5e364d4bf63da764c32bddfb532bfe5287325d51`；main CI `48683087888` 全部成功。PR #44 的 push/PR CI `48680591208` / `48680710329` 也全部成功。Windows CI 的原始失败已由节点级 H.264 debounce 修复清除。
-- `v0.6.13` 已在 main 完成版本同步；本地前端 190/190、Rust workspace、node 583/583、phase5 41/41、fmt、clippy、shell syntax 和 diff check 通过。Release tag、资产摘要和部署待完成。
-- v0.6.12 已完成部署和版本核验：Mac daemon PID `9248`（启动 `2026-12-10T22:58:07Z`）、health/bundle `0.6.12`，代码签名与稳定 Designated Requirement 校验通过；Mac Tauri client `0.6.12`。home-win daemon PID `18776`（`2026-12-10T22:58:53Z`）、laptop-win PID `35944`（`2026-12-10T22:35:45Z`）、cucloud-win PID `9992`（`2026-12-10T22:35:00Z`）；三者 SYSTEM、health `0.6.12`，daemon SHA-256 均与 GitHub Release Windows daemon digest 一致。三台 Windows 桌面 client 均为 `0.6.12`。
-- Windows 保护进程在 home-win 部署前后保持同一实例：`easytier-core` PID `5060`、`komari-agent` PID `15100`、`verge-mihomo` PID `35068`、`sshd` 服务 PID `4160`；部署脚本检查通过，daemon 仍以 SYSTEM 运行。laptop-win 的 `easytier-core`/`komari-agent`/`verge-mihomo` PID 为 `31208`/`7068`/`29784`；cucloud-win 为 `1072`/`6524`，没有 `verge-mihomo`。
-- 部署后 `scripts/verify_cross_platform_smoke.sh` 对 home-win、laptop-win、cucloud-win 逐台串行运行，三台均 `19/19`；覆盖 health、Mac 辅助功能和输入采集、Windows SYSTEM 身份、输入策略恢复、Noise peer、双向 UTF-8/emoji 剪贴板、文件存储、屏幕端口与受保护进程。SMOKE 会临时修改剪贴板和本地 wheel speed，脚本确认原 wheel speed `1.2x` 恢复。
+- PR #45 版本同步 run `48688659665`（Windows attempt 2）/ PR CI `48688919500`、发布构建 main CI `48692672140`、tag CI `48695176646` 与 release workflow `48695176695` 均成功。首次 Windows attempt 的 `m1_6` 失败输出未保留 OTP 命中行，历史失败原因仍未定。代码检查确认原测试使用进程级 subscriber 扫描同一 `phase1` binary 的完整捕获内容；该范围允许并发用例日志进入断言，但不能证明那次失败由此造成。PR #46 后续 push run `48713435269` 与 PR run `48713656813` 的 Linux/Windows/macOS、Android、iOS、frontend、deny 和 GitGuardian 检查均成功；新增 `notify_privacy` 用例 Windows 1/1、调整后的 phase1 9/9。
+- `v0.6.13` Release tag 与 15 项资产已核验。`SHA256SUMS` 的 GitHub API digest 为 `66d4400fb46a06b298b525d0d44045680625daeaae84692bc472265a9b6de2b1`，14 个条目全部匹配 API 对应资产 digest，清单自身 digest 也匹配。三台 Windows daemon 的 SHA-256 均为 `91c3783516e6e6afc03a53d9fd0dbd0f26ef82fdd0409097368f09ad4cb35572`，与 Release API 一致。
+- 四端部署完成：Mac daemon PID `83860`（`2026-12-11 10:40:31 +08:00`；health `0.6.13`、3 live / 5 trusted peers），Tauri client `0.6.13`；bundle deep/strict codesign 通过并满足稳定 Designated Requirement `identifier "dev.tetherly.tetherly"`。换包前脚本验证了 Release daemon、viewer 和 DMG 的 SHA256。
+- 三台 Windows daemon 均以 SYSTEM 运行，health 与 Tauri client 均为 `0.6.13`：`home-win` PID `25836`（启动 `2026-12-11T02:42:31Z`）、`laptop-win` PID `22232`（`02:49:11Z`）、`cucloud-win` PID `11560`（`02:56:26Z`）。Windows 保护进程在部署前后保持同一实例：home-win `easytier-core:5060`、`komari-agent:15100`、`verge-mihomo:35068`、`sshd:4160`；laptop-win `easytier-core:31208`、`komari-agent:7068`、`verge-mihomo:29784`、`sshd:33456`；cucloud-win `easytier-core:1072`、`komari-agent:6524`，没有运行 `verge-mihomo` 或 `sshd`。
+- 部署后 `scripts/verify_cross_platform_smoke.sh` 对 home-win、laptop-win、cucloud-win 串行运行，三台均 `19/19`；覆盖 health、Mac 辅助功能与输入采集、Windows SYSTEM、输入策略恢复、Noise peer、双向 UTF-8/emoji 剪贴板、文件存储、屏幕端口、保护进程和内存。Smoke 临时改写剪贴板和 wheel speed 后完成恢复，wheel speed 恢复为 `1.2x`。
 - smoke 与 health 不等于设备全覆盖：Android 实体相机扫码、relay-only 网络、Shizuku 断连释放、macOS 音频实时性和 updater 取消语义仍保留在当前队列。
 
 ## 当前队列
@@ -93,6 +95,7 @@ Windows、Android/iOS 真机、macOS 音频权限和现场部署必须保留对�
 
 - [`INDEX.md`](INDEX.md) 文档地图
 - [`DEVELOPMENT.md`](DEVELOPMENT.md) 开发与架构规则
-- [`releases/v0.6.12.md`](releases/v0.6.12.md) v0.6.12 tag、已发布资产与校验状态
+- [`releases/v0.6.13.md`](releases/v0.6.13.md) v0.6.13 tag、资产 digest 与四端部署状态
+- [`releases/v0.6.12.md`](releases/v0.6.12.md) v0.6.12 历史发布与部署记录
 - [`releases/v0.6.11.md`](releases/v0.6.11.md) v0.6.11 release 记录
 - [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) 本轮 review、smoke 和待验收边界
