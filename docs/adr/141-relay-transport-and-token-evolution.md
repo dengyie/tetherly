@@ -2,9 +2,9 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | **已拍板为分阶段方案；实现未开始** |
+| 状态 | **已拍板；TLS client primitive 已实现，server/跨端迁移未完成** |
 | 日期 | 2026-12-11 |
-| 基线 | `v0.6.13` / `origin/main` `355d1a7` |
+| 基线 | `v0.6.13` / `origin/main` `fab71ff` / PR #58 |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
 
 ## 1. 背景与证据
@@ -17,7 +17,7 @@
 - 能监听 relay 链路的攻击者可以窃取 token，之后占用任意 `device_id`、替换路由、制造拒绝服务或消耗连接资源；
 - 盗取 token 不能伪造 Noise 设备身份，因此当前风险是 relay 控制面劫持和可用性风险，不是直接伪造对端会话身份。
 
-现有 `cargo test -p tetherly-net --locked relay::tests -- --nocapture` 只证明语法、token 校验、超时和桥接行为；它不证明 TCP 控制面具有机密性。当前生产 relay 没有 TLS 实现，部署文档已将使用边界收紧为受信任的加密网络或隧道。
+现有 relay server 仍以普通 TCP 提供 `TRLY1` 控制面；`cargo test -p tetherly-net --locked relay::tests -- --nocapture` 只证明语法、token 校验、超时和桥接行为。PR #58 已加入 client-side TLS 1.3 primitive 和证书 fixture，但 `relay_register` / `relay_dial` / `relay_accept`、server TLS listener 和跨端业务接线尚未完成；生产 relay 仍按受信任加密网络或隧道边界运行。
 
 ## 2. 威胁模型与非目标
 
@@ -41,7 +41,7 @@
 
 ### D1：当前发行线保持 `TRLY1`，不宣称公网明文 relay 安全
 
-`TRLY1` 的线格式和当前客户端行为冻结在 v1。配置强 token 仍是必要的访问门槛，但不能被文档描述为传输加密。没有完成新传输层和互通测试前，relay 只能绑定在受信任的加密网络或已有加密隧道后；裸公网 TCP 不属于支持的安全部署。
+`TRLY1` 的线格式和当前客户端行为冻结在 v1。配置强 token 仍是必要的访问门槛，但不能被文档描述为传输加密。没有完成 server-side TLS transport 和互通测试前，relay 只能绑定在受信任的加密网络或已有加密隧道后；裸公网 TCP 不属于支持的安全部署。
 
 ### D2：公网 relay 的第一阶段采用外层 TLS 1.3，不修改 Noise 数据语义
 
@@ -83,9 +83,9 @@
 ### 进入代码阶段前
 
 - [ ] 确认公网 relay 是产品目标，而不是当前隧道部署的推测需求；
-- [ ] 选定 TLS 库、证书来源、主机名/IP 配置策略和 Android 信任库行为；
+- [x] 已为 client-side transport 选定 `rustls`/`tokio-rustls`、Mozilla roots 和标准 DNS/IP 校验；server certificate loading 与 Android 信任库行为仍待 Task 3–4 明确；
 - [ ] 为桌面、Android、relay server 写出字段/URI 兼容矩阵；
-- [ ] 准备本地双监听 fixture、证书错误 fixture、旧客户端回归和回滚脚本。
+- [ ] client-side 证书错误 fixture 已由 PR #58 准备；双监听 fixture、旧客户端互通和回滚脚本仍待补齐。
 
 ### 代码阶段最小切片
 
@@ -99,4 +99,4 @@
 
 ## 6. 当前结论
 
-本 ADR 完成的是 P1 的**决策和边界**，不是 TLS 已实现的声明。当前线上 relay 继续按 `deploy/relay/README.md` 的受信任加密网络/隧道要求运行；当前发布不新增代码、Release 资产或生产部署。下一轮应从 TLS transport fixture 和兼容性测试开始，而不是直接改 `relay.rs` 的线协议。
+本 ADR 的决策和边界已落地到 client-side TLS primitive：`RelayStream`、TLS 1.3 client config、标准 DNS/IP 校验、证书失败和 no-downgrade fixture 已随 PR #58 合入；这不等于 TLS relay 已完整可用。当前线上 relay 继续按 `deploy/relay/README.md` 的受信任加密网络/隧道要求运行；没有 server listener、跨端互通、staging rollback 和现场证据前，不新增 Release 资产或生产部署。下一轮应先泛化 relay server 的 stream/bridge 与双 listener，再接 Desktop/Android。
