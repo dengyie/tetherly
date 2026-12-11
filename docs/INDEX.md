@@ -14,6 +14,7 @@
 | [`superpowers/plans/2026-12-10-code-review-iteration.md`](superpowers/plans/2026-12-10-code-review-iteration.md) | 第一轮 v0.6.4→main 可靠性、隐私和发布复核证据 | 历史迭代记录；项目状态摘要以 `STATUS.md` 为准 |
 | [`superpowers/plans/2026-12-10-main-review-iteration.md`](superpowers/plans/2026-12-10-main-review-iteration.md) | 基于 main `65f572a` / workspace `0.6.9` 的文档复核、Relay 状态竞态修复、Android 输入释放修复和发布部署记录 | 历史迭代记录；当前事实以 `STATUS.md` 为准 |
 | [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) | 配对/中继边界 review、PR #41/#42 时序修复、PR #44 H.264 debounce、v0.6.13 发布与四端部署、OTP 日志测试隔离 | 已完成迭代记录；当前事实和未完成队列见 `STATUS.md` |
+| [`superpowers/plans/2026-12-11-long-term-review-and-repair.md`](superpowers/plans/2026-12-11-long-term-review-and-repair.md) | relay token 决策、Android 真机配对、Pro 输入释放、updater 取消/断网、CoreAudio 取证和维护性拆分的长期执行顺序 | 活跃执行计划；每阶段完成后回写 `STATUS.md` |
 | [`HANDOFF_NATIVE_DRAG_v0.3.md`](HANDOFF_NATIVE_DRAG_v0.3.md) | v0.3–v0.4 原生拖拽阶段交接 | 历史交接记录 |
 | [`MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md`](MODULE_FILE_TRANSFER_UI_AND_DRAG_DROP.md) | 文件传输/拖拽的早期模块设计 | 历史设计；实现以当前代码和 ADR 为准 |
 
