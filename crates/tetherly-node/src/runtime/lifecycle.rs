@@ -435,6 +435,7 @@ impl Node {
             screen_h264_gen: AtomicU64::new(0),
             screen_h264_notify: Arc::new(tokio::sync::Notify::new()),
             screen_h264_consumer_last_ms: AtomicU64::new(0),
+            screen_h264_last_keyframe_request_ms: AtomicU64::new(0),
             screen_remote_displays: Mutex::new(None),
             screen_active_display_rect: Mutex::new(None),
             screen_snapshot_count: AtomicU64::new(0),

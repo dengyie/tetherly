@@ -6453,6 +6453,21 @@ impl Node {
         out
     }
 
+    fn claim_h264_keyframe_request(last_request_ms: &AtomicU64, now_ms: u64) -> bool {
+        loop {
+            let previous = last_request_ms.load(Ordering::Acquire);
+            if previous != 0 && now_ms.saturating_sub(previous) < 500 {
+                return false;
+            }
+            if last_request_ms
+                .compare_exchange_weak(previous, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
     fn clear_h264_buffers_for_overlay(&self) {
         self.shared
             .screen_last_h264
@@ -6487,28 +6502,13 @@ impl Node {
                 let guard = self.shared.screen_last_h264.lock().expect("last_h264");
                 guard.back().is_none_or(|(_, u)| !u.is_idr)
             };
-            if needs_kf {
-                static LAST_KF_REQ: std::sync::OnceLock<
-                    std::sync::Mutex<std::collections::HashMap<usize, u64>>,
-                > = std::sync::OnceLock::new();
-                let key = std::sync::Arc::as_ptr(&self.shared) as usize;
-                let should_send = {
-                    let map = LAST_KF_REQ
-                        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-                    let mut guard = map.lock().expect("kf debounce");
-                    let prev = guard.get(&key).copied();
-                    let ok = prev.is_none_or(|t| now_mono.saturating_sub(t) >= 500);
-                    if ok {
-                        if guard.len() >= 64 {
-                            guard.clear();
-                        }
-                        guard.insert(key, now_mono);
-                    }
-                    ok
-                };
-                if should_send {
-                    let _ = self.send_screen_control(ControlMsg::KeyframeRequest).await;
-                }
+            if needs_kf
+                && Self::claim_h264_keyframe_request(
+                    &self.shared.screen_h264_last_keyframe_request_ms,
+                    now_mono,
+                )
+            {
+                let _ = self.send_screen_control(ControlMsg::KeyframeRequest).await;
             }
         }
 
@@ -6754,6 +6754,17 @@ mod wave2_track1_tests {
         })
         .unwrap();
         (node, dir)
+    }
+
+    #[test]
+    fn h264_keyframe_request_debounce_is_per_node() {
+        let first = AtomicU64::new(0);
+        let second = AtomicU64::new(0);
+
+        assert!(Node::claim_h264_keyframe_request(&first, 100));
+        assert!(!Node::claim_h264_keyframe_request(&first, 200));
+        assert!(Node::claim_h264_keyframe_request(&second, 200));
+        assert!(Node::claim_h264_keyframe_request(&first, 600));
     }
 
     #[test]
