@@ -1,6 +1,6 @@
 # Tetherly 长期 Review 与修复执行计划
 
-> 本计划以 `main` merge `6f766a3`（PR #47）和 workspace `v0.6.13` 为基线。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
+> 本计划以 `main` merge `e5bbcee`（PR #48）和 workspace `v0.6.13` 为基线。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
 
 **目标：** 在不扩张产品边界的前提下，按风险优先级持续验证并修复 Tetherly 的协议安全、Android 真机链路、输入释放、更新恢复和音频实时性问题，并让每一轮代码、测试、CI、发布和知识库记录保持一致。
 
@@ -10,7 +10,7 @@
 
 ## 全局约束
 
-- 当前代码基线为 `origin/main` `6f766a3492c9a316f22e4ffe31a62fba370a4f17`，发布 tag 为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`。
+- 当前代码基线为 `origin/main` `e5bbcee496baf040a156da6aafc9166f79cd4635`，发布 tag 为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`。
 - 主工作树 `/Users/mango/project/tetherly` 受保护；功能工作在独立分支或 worktree，合并前必须先 rebase 最新 `main`。
 - Obsidian vault `/Users/mango/Library/Mobile Documents/iCloud~md~obsidian/Documents/obsidian-note` 只在 `master` 直接修改。
 - 所有文档和代码使用 UTF-8、无 BOM；文档变更必须通过 `python3 .local/bin/doc-check`。
@@ -30,11 +30,13 @@
 - 修改：`00.MOC/routers/projects.md`
 - 修改：`00.MOC/项目索引.md`
 
-- [x] **步骤 1：核对主线事实。** 读取 `git rev-parse origin/main`、`git show -s --format='%H %s' origin/main`，并从 GitHub Actions 记录确认 main CI `48723512971` 的七个 job 全部成功。
-- [x] **步骤 2：更新当前状态摘要。** 将 PR #46 的产品/测试修复 merge `e5f4be6` 与 PR #47 的文档最终 merge `6f766a3` 分开记录，并把最新 main CI 改为 `48723512971`；发布 tag 仍明确指向 `1a2155f`。
+- [x] **步骤 1：核对主线事实。** 读取 `git rev-parse origin/main`、`git show -s --format='%H %s' origin/main`，确认当前 main merge 为 `e5bbcee496baf040a156da6aafc9166f79cd4635`，并从 GitHub Actions 记录确认 main CI `48771619010` 的七个 job 全部成功。
+  - PR #47 的 `6f766a3` / `48723512971` 保留为上一轮文档 closeout 证据，不再作为当前基线。
+- [x] **步骤 2：更新当前状态摘要。** 将 PR #46 的产品/测试修复 merge `e5f4be6`、PR #47 的文档 closeout merge `6f766a3` 与 PR #48 的长期 review 基线 merge `e5bbcee` 分开记录，并把最新 main CI 改为 `48771619010`；发布 tag 仍明确指向 `1a2155f`。
 - [x] **步骤 3：把长期队列写成执行表。** 每项包含风险等级、代码入口、前置设备或权限、失败证据、验收命令、停止条件和“允许发布/不允许发布”结论。
 - [x] **步骤 4：同步四个 Obsidian canonical 入口。** 速读只保留当前基线、最新 merge、CI、发布状态和队列指针；历史流水保留原文但标记为历史。
 - [x] **步骤 5：验证文档闭环。** 在仓库运行 `git diff --check`；在 vault 运行 `python3 .local/bin/doc-check`；确认 vault 分支为 `master` 且工作树干净。
+- [x] **步骤 6：合入主线并确认合入后 CI。** PR #48 已以 merge commit `e5bbcee496baf040a156da6aafc9166f79cd4635` 合入 `main`；main CI `48771619010` 的七项 job 全部成功。此次仅为文档与治理基线更新，没有新的 Release 资产或线上二进制部署。
 
 ## 阶段 1：relay token 风险决策
 
