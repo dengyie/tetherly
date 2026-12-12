@@ -1797,6 +1797,27 @@ where
         return Err(NetError::Io(e));
     }
 
+    let final_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&offer.file_name)
+        .to_string();
+    let is_apk = final_name.to_ascii_lowercase().ends_with(".apk");
+    let rec = ReceivedFile {
+        id: transfer_id.clone(),
+        name: final_name,
+        path: final_path.to_string_lossy().into_owned(),
+        size: total,
+        is_apk,
+    };
+    {
+        let mut queue = received_files.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= INBOX_MAX_LEN {
+            queue.pop_front();
+        }
+        queue.push_back(rec);
+    }
+
     if let Ok(done_frame) = (FileDone {
         transfer_id: transfer_id.clone(),
         sha256: computed_hex,
@@ -1807,25 +1828,6 @@ where
             warn!(transfer = %transfer_id, "outbound queue full dropping file.done");
         }
     }
-
-    let final_name = final_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&offer.file_name)
-        .to_string();
-    let is_apk = final_name.to_ascii_lowercase().ends_with(".apk");
-    let rec = ReceivedFile {
-        id: transfer_id,
-        name: final_name,
-        path: final_path.to_string_lossy().into_owned(),
-        size: total,
-        is_apk,
-    };
-    let mut queue = received_files.lock().unwrap_or_else(|e| e.into_inner());
-    if queue.len() >= INBOX_MAX_LEN {
-        queue.pop_front();
-    }
-    queue.push_back(rec);
     Ok(())
 }
 
