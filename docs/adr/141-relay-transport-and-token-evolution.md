@@ -2,9 +2,9 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | **已拍板；TLS client/server transport 与 Desktop/Android wiring 已实现，四通道、staging 和实机验收未完成** |
+| 状态 | **已拍板；TLS client/server transport、Desktop/Android wiring 与四通道 Noise 本地回归已完成；staging 和实机验收未完成** |
 | 日期 | 2026-12-11 |
-| 基线 | `v0.6.13` / `origin/main` HEAD `67f4325`（PR #64 文档同步）/ PR #63 product merge `2110bba` / TLS feature baseline `49330a3` / PR #58 + PR #59 + PR #61 + PR #62 + PR #63 |
+| 基线 | `v0.6.13` / `origin/main` HEAD `371d993`（PR #65 合入）/ PR #64 docs merge `67f4325` / PR #63 product merge `2110bba` / TLS feature baseline `49330a3` / PR #58 + PR #59 + PR #61 + PR #62 + PR #63 |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
 
 ## 1. 背景与证据
@@ -17,7 +17,7 @@
 - 能监听 relay 链路的攻击者可以窃取 token，之后占用任意 `device_id`、替换路由、制造拒绝服务或消耗连接资源；
 - 盗取 token 不能伪造 Noise 设备身份，因此当前风险是 relay 控制面劫持和可用性风险，不是直接伪造对端会话身份。
 
-现有 `main` relay server 仍以普通 TCP 提供默认 `TRLY1` 控制面；PR #61 已加入 `run_relay_server_with_tls`，让独立 TLS listener 与 legacy listener 共享 host/pending/semaphore/metrics/shutdown 和 bridge，并由 `load_tls_server_config` 使用 `rustls-pki-types::pem::PemObject` 加载 TLS 1.3 PEM 证书链/私钥。PR #58 已加入 client-side TLS 1.3 primitive 和证书 fixture；当前 `relay_register` / `relay_dial` / `relay_accept` 已接入 endpoint-selected `RelayStream`，Desktop/Android transport wiring 与 `relay+tls://` pairing/storage 也已完成。生产 relay 仍按受信任加密网络或隧道边界运行，直到四通道 Noise、staging 和设备验收完成。
+现有 `main` relay server 仍以普通 TCP 提供默认 `TRLY1` 控制面；PR #61 已加入 `run_relay_server_with_tls`，让独立 TLS listener 与 legacy listener 共享 host/pending/semaphore/metrics/shutdown 和 bridge，并由 `load_tls_server_config` 使用 `rustls-pki-types::pem::PemObject` 加载 TLS 1.3 PEM 证书链/私钥。PR #58 已加入 client-side TLS 1.3 primitive 和证书 fixture；当前 `relay_register` / `relay_dial` / `relay_accept` 已接入 endpoint-selected `RelayStream`，Desktop/Android transport wiring 与 `relay+tls://` pairing/storage 也已完成。PR #65 的本地集成回归已覆盖 Control、Screen、Input、File 四通道 Noise IK；生产 relay 仍按受信任加密网络或隧道边界运行，直到 staging rollback 和设备验收完成。
 
 ## 2. 威胁模型与非目标
 
