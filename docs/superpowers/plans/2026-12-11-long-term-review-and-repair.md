@@ -1,127 +1,166 @@
 # Tetherly 长期 Review 与修复执行计划
 
-> 本计划从当前 `main` HEAD `bd0df71`（PR #68 文档/部署门禁 closeout；PR #67 产品基线 `f78e74f`；PR #67 Android updater 并发取消修复合入；PR #66 Android Pro 输入释放为 `22ac151`；PR #65 四通道 TLS Noise 回归为 `371d993`；PR #63 relay TLS wiring merge 为 `2110bba`）和 TLS 功能基线 `49330a3`（PR #61；包含 PR #59、PR #58、PR #56、PR #55、PR #54、PR #53 与 PR #52）以及 workspace `v0.6.13` 继续执行。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
+> **执行方式：** 使用 `executing-plans` 按下列可独立验收的阶段在当前会话执行；勾选代表对应证据已经取得。状态、发布和部署事实统一见 [`STATUS.md`](../../STATUS.md)，本计划不追踪移动的 main HEAD。
 
-**目标：** 在不扩张产品边界的前提下，按风险优先级持续验证并修复 Tetherly 的协议安全、Android 真机链路、输入释放、更新恢复和音频实时性问题，并让每一轮代码、测试、CI、发布和知识库记录保持一致。
+**目标：** 以现有 LAN 优先、多设备互联能力为边界，优先解决传输安全、数据完整性和故障恢复，再做有证据支持的体验与维护性改进。
 
-**架构：** `docs/STATUS.md` 是唯一当前事实入口，`docs/DEVELOPMENT.md` 是设计与开发规则，ADR 只记录决策，发布文档只保存不可回写的发布证据。每个工程阶段都先建立可复现证据，再写失败回归测试，再做最小根因修复；没有设备或性能证据时只记录 `Manual-required` 或测量任务，不提前改协议或实时路径。
+**架构：** 保持 Rust daemon、Svelte/Tauri 客户端、Android Kotlin/JNI 的现有职责；协议决策进 ADR，当前事实进 STATUS，操作步骤进 runbook，发布证据进 release 记录。先诊断、再建立失败回归、最后做最小根因修复；不为文件长度或推测性能问题重写模块。
 
-**技术栈：** Rust workspace（core/net/node/api）、Svelte 5 + Tauri 2、Android Kotlin/Compose + JNI、macOS CoreAudio/CoreGraphics、GitHub Actions、GitHub Release、Obsidian 文档治理脚本。
+**技术栈：** Rust workspace、Tokio/Noise/rustls、Svelte 5 + Tauri 2、Kotlin/Compose + JNI、macOS CoreAudio、GitHub Actions/Release。
 
-## 全局约束
+## 全局约束与执行节奏
 
-- 当前 `origin/main` HEAD 为 `bd0df7111840566f30f8042a975fa334c64b6c3a`（PR #68 文档/部署门禁 closeout；PR #67 产品基线为 `f78e74f30e9c89aa10932989df3c2bb68eb42df0`；PR #67 Android updater 并发取消修复 merge；PR #66 Android Pro 输入释放 merge 为 `22ac1516dfe8dd168003f2970cca17e43cbeb0e9`；PR #65 四通道 TLS Noise 回归 merge 为 `371d993c3f3ada37aa4f8a227b7d06374b097dba`；PR #64 文档同步 merge 为 `67f4325f2249a0b5c86028c181c9228760db133e`；PR #63 产品 merge 为 `2110bbac3f324c4f07da72f034dba63816f013cb`），TLS 功能基线为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`（PR #61），发布 tag 仍为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #64 合入后的 main CI `48943552244`、PR #65 合入后的 main CI `48948794787`、PR #66 合入后的 main CI `48960439034`、PR #67 合入后的 main CI `48961764410` 和 PR #68 合入后的 main CI `48968240898` 均已记录，尚未生成新 Release 或部署。
-- 主工作树 `/Users/mango/project/tetherly` 受保护；功能工作在独立分支或 worktree，合并前必须先 rebase 最新 `main`。
-- Obsidian vault `/Users/mango/Library/Mobile Documents/iCloud~md~obsidian/Documents/obsidian-note` 只在 `master` 直接修改。
-- 所有文档和代码使用 UTF-8、无 BOM；文档变更必须通过 `python3 .local/bin/doc-check`。
-- 生产部署只接受带 `SHA256SUMS` 的 GitHub Release 或已验证 staging 产物；未完成现场证据时不得升级生产版本。
-- 不把历史 OTP 测试失败归因为日志泄露或 tracing 竞争，除非重新取得命中日志和可复现证据。
-- 不因模块行数或历史 TODO 机械重构；每次重构必须有 ownership、独立测试边界和行为不变证据。
+- 每次开始先检查分支、工作树和未提交差异；主工作树 `/Users/mango/project/tetherly` 受保护，功能修改在隔离分支完成。合入前先 fetch 并 rebase 最新 `origin/main`。
+- 代码和文档使用 UTF-8、无 BOM；Obsidian 只在 vault 主工作树 `master` 修改，保留他人改动。
+- 每个切片必须交付可评审的修复或取证结论；先完成一个切片的验证和合入，再开始下一处生产修改。设备阻塞不妨碍独立的代码调查和 ownership 评估。
+- 状态记录分为 `代码完成`、`CI 通过`、`现场待验收`、`已发布`、`已部署`；任何前一层都不自动满足后一层。
+- `STATUS.md` 保存带日期的已核验快照；最新 main/CI 查 GitHub。仅 SHA 因文档合入发生变化时不再开 PR，同一事实不复制到多个入口。
+- 不放宽 Noise 身份校验、TLS 证书校验、token 脱敏或文件摘要校验来使测试通过。历史 OTP 与 Windows SHA 失败没有复现证据时不推断根因。
+- 生产只部署校验过 `SHA256SUMS` 的 Release，或部署脚本允许且已经验证的 staging 产物；当前 TLS 切片必须满足下方发布门禁。下载政策和现场进程保护规则继续适用。
 
-## 阶段 0：事实和文档闭环
+## 已完成的实现基线（2026-12-12 核验）
 
-**文件：**
+- [x] 统一当前文档入口：[`STATUS.md`](../../STATUS.md)、[`DEVELOPMENT.md`](../../DEVELOPMENT.md)、[`INDEX.md`](../../INDEX.md)；历史流水保留在各自历史区域。
+- [x] Relay 传输决策和实现：session I/O（PR #52）、endpoint parser（#53）、TLS client（#58）、双 listener/shared bridge 与 CLI（#61）、Desktop/Android 接线（#63）、四通道 Noise IK 回归（#65）。执行细节见 [TLS 子计划](2026-12-11-relay-tls-transport.md) 和 [ADR-141](../../adr/141-relay-transport-and-token-evolution.md)。
+- [x] Android Pro 共享释放协调器和回归已由 PR #66 合入（`22ac151`）；updater 并发取消状态机和回归由 PR #67 合入（`f78e74f`）。两项仍需实体设备验收。
+- [x] 已核验快照 `f41383d` 的 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 七项成功；Android JNI/JVM/debug APK、iOS simulator/C ABI/Swift、三桌面平台、frontend 和 deny 均覆盖。
+- [x] `v0.6.13` 发布与四端部署历史证据保存在 [release 记录](../../releases/v0.6.13.md)。上述 TLS/Android 代码尚未形成新 Release；已核验的旧部署不能证明新代码现场可用。
 
-- 修改：`docs/STATUS.md`
-- 修改：`docs/DEVELOPMENT.md`
-- 修改：`docs/INDEX.md`（只有文档地图需要变化时）
-- 修改：`Note/Project/tetherly/tetherly 开发文档.md`
-- 修改：`00.MOC/AI-DOC-ROUTER.md`
-- 修改：`00.MOC/routers/projects.md`
-- 修改：`00.MOC/项目索引.md`
+## 下一轮执行队列
 
-- [x] **步骤 1：核对主线事实。** 初始 review 基线为 `9a805c4defd56094523277ba28aeaebdd59c6910` / CI `48812029927`；PR #53 产品切片收口为 `acc5505f87c7751928ca852406a3fdd333f6a59c` / CI `48833305972`；PR #58 TLS client 收口为 `fab71ffbd4b2a68458f6cf6566d3968b22942eec` / PR checks `48883158435` / `48883170057`；PR #59 文档 closeout 合入为 `260bbcca4d8dab4b530713190510bbe6a9b01e2a` / PR checks `48892474002` / `48892541453`；合入后 main CI `48894754115` 的七项检查全部成功。
-  - PR #47 的 `6f766a3` / `48723512971` 保留为上一轮文档 closeout 证据，不再作为当前基线。
-- [x] **步骤 2：更新当前状态摘要。** 在既有 PR #46–#56 事实基础上加入 PR #58 TLS client merge `fab71ff`、PR #59 文档 closeout merge `260bbcc`、PR #61 TLS server merge `49330a3`、各轮 push/PR checks 与合入后 main CI `48916524708`；发布 tag 仍明确指向 `1a2155f`，PR #58 与 PR #61 均不生成发布资产。
-- [x] **步骤 3：把长期队列写成执行表。** 每项包含风险等级、代码入口、前置设备或权限、失败证据、验收命令、停止条件和“允许发布/不允许发布”结论。
-- [x] **步骤 4：同步四个 Obsidian canonical 入口。** 速读只保留当前基线、最新 merge、CI、发布状态和队列指针；历史流水保留原文但标记为历史。
-- [x] **步骤 5：验证文档闭环。** 在仓库运行 `git diff --check`；在 vault 运行 `python3 .local/bin/doc-check`；确认 vault 分支为 `master` 且工作树干净。
-- [x] **步骤 6：合入主线并确认合入后 CI。** PR #50、PR #52、PR #53、PR #54、PR #55、PR #56、PR #58、PR #59、PR #61、PR #62、PR #63、PR #64、PR #65、PR #66、PR #67 与 PR #68 已合入 `main`；当前 main HEAD 为 PR #68 文档/部署门禁 closeout merge `bd0df7111840566f30f8042a975fa334c64b6c3a`；PR #67 Android updater 产品 merge 为 `f78e74f30e9c89aa10932989df3c2bb68eb42df0`；PR #66 Android Pro 输入释放 merge 为 `22ac1516dfe8dd168003f2970cca17e43cbeb0e9`；PR #64 文档同步 merge 为 `67f4325f2249a0b5c86028c181c9228760db133e`；PR #63 relay TLS wiring merge 为 `2110bbac3f324c4f07da72f034dba63816f013cb`，TLS 功能基线仍为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`；PR #63、PR #64、PR #65、PR #66 与 PR #67 的 push/PR checks 全部成功；PR #68 合入后的 main CI `48968240898`、PR #64 合入后的 main CI `48943552244`、PR #65 合入后的 main CI `48948794787`、PR #66 合入后的 main CI `48960439034` 和 PR #67 合入后的 main CI `48961764410` 均已成功。PR #58、PR #61、PR #62、PR #63、PR #64、PR #65、PR #66、PR #67 与 PR #68 均没有生成 TLS Release 资产或线上二进制部署。
+| 顺序 | 交付物 | 前置条件 | 完成标准 / 暂停条件 |
+|---|---|---|---|
+| 1 · P2 | Windows 续传 SHA 失败诊断或最小修复 | 原始失败日志、本地 fixture；Windows 复验需要对应执行环境 | 区分 fixture 与生产路径；无复现时保留开放调查，不标 fixed |
+| 2 · P1 | Relay staging 与跨端验收证据包 | 隔离 Linux relay、受信任证书、可信隧道、桌面和实体 Android | 双监听、证书拒绝、旧客户端、回滚与重启均通过；缺任一项不发布 TLS |
+| 3 · P2 | Android 配对与 Pro 输入矩阵 | 相机/无相机能力、权限控制、Shizuku、已校验 APK | 保存/重扫/重启、Leave/Binder death/会话替换均通过 |
+| 4 · P3 | Android updater 实机恢复矩阵 | 实体 Android、可控网络与更新资产 | 取消/断网/截断/重复触发/重试不留下可安装的损坏 APK |
+| 5 · P3 | macOS 音频测量结论 | 已授权音频输入与采集权限 | 稳定输入/高负载数据可复核；只有测得问题才进入优化 |
+| 可独立进行 | 三个大模块 ownership 与测试边界表 | 代码与历史，无设备依赖 | 明确状态所有者、清理责任和独立测试面；没有收益就不拆分 |
 
-## 阶段 1：relay token 风险决策
+风险优先级与执行顺序分开：relay 是 P1 发布阻断，Windows 已有失败记录可立即调查。每轮结尾记录已验证结果、剩余风险、下一项具体动作；现场缺设备或证书时写明缺项，不循环重跑无关 CI。
 
-**代码与文档入口：** `crates/tetherly-net/src/relay.rs`、`crates/tetherly-node/src/uihttp/v1/devices_mesh.rs`、`crates/tetherly-android/src/qr.rs`、Android pairing storage、`deploy/relay/README.md`、`docs/adr/140-mobile-projection-and-remote-control.md`。
+## 阶段 1：Windows 文件夹续传 SHA 失败调查
 
-- [x] **步骤 1：建立当前协议矩阵。** `crates/tetherly-net/src/relay.rs` 显示 REGISTER/DIAL/ACCEPT 都复用一个可选服务级 token；字段以 ASCII 明文写入 TCP，未配置 token 时校验恒为通过。配对 URI 在 `crates/tetherly-node/src/uihttp/v1/devices_mesh.rs` 生成，Android `SavedHost.relay_token` 持久化；现有 loopback 测试覆盖有 token/错 token/无 token和桥接。
-- [x] **步骤 2：确认威胁边界。** 被动链路监听可取得 token 并重放；token 可让攻击者占用任意 device ID 路由、发起 dial/accept，导致连接劫持/拒绝服务/资源消耗。Noise 的身份验证独立阻止伪造受信任设备身份，但 Noise 不覆盖 relay 控制行。强 token 不解决明文传输问题。
-- [x] **步骤 3：写传输与凭据兼容性决策。** [ADR-141](../../adr/141-relay-transport-and-token-evolution.md) 已拍板：公网第一阶段采用显式 TLS 入口和双端口迁移，保持 `TRLY1` 语义，不做明文降级；第一阶段不引入设备级/一次性 token。PR #58 已完成 client-side TLS fixture 与证书/主机校验，PR #61 已完成 server fixture、共享 bridge、旧客户端互通和严格 PEM loader；滚动升级、staging 和回滚仍是业务迁移前置条件。
-- [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：13/13 通过；PR #61 的初始 `relay_tls` integration tests 7/7 通过，另有 relay CLI 3/3 通过；当前 `relay_tls` 已扩展为 8/8。它们确认 token 验证、共享 listener/bridge、证书校验和 no-downgrade；四通道 Noise IK 的本地互通回归现已补齐，但仍不证明公网部署已完成。
+**文件与责任：**
 
-**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，session I/O 由 PR #52 合入，endpoint parser 由 PR #53 合入，TLS client primitive/fixture/security baseline 由 PR #58 合入 `fab71ff`，TLS server listener/shared bridge、严格 PEM loader 和 relay CLI 配置由 PR #61 合入 `49330a3`。该切片通过 13 个 relay unit、8 个 TLS integration（含四通道 Noise IK 本地回归）、3 个 relay CLI 测试以及 `cargo deny`；PR #63 跨平台检查全部通过；PR #63 合入后的 main CI `48940217229` 已通过（Windows Android E2E 失败 job 重跑后成功）；PR #64 合入后的 main CI `48943552244` 和 PR #65 合入后的 main CI `48948794787` 均已成功。`relay_*` API 接线、Desktop/Android transport wiring 和四通道 Noise IK 本地回归已完成；staging rollback 和现场证据仍未实现。在 staging rollback 和现场证据通过前，不开放公网监听，也不生成新的发布资产。
+- `crates/tetherly-node/src/runtime/files.rs`：`stream_folder_tests::streamed_folder_resumes_from_a_kept_prefix` 的 fixture、续传前缀、发送与接收结果。
+- `crates/tetherly-node/src/runtime/bundle.rs`：`scan_dir` 元数据快照、`pack_dir`、`write_tar` 与 `spawn_dir_stream` 的确定性输出。
+- `docs/STATUS.md`：只记录证据和结论，不把猜测写成根因。
 
-### 阶段 1.1：TLS relay 传输实现
+**已知证据：** [CI 48968240898 attempt 1](https://github.com/dengyie/tetherly/actions/runs/48968240898/attempts/1) 的 Windows node library 为 566 passed / 1 failed，接收端 `got.unwrap()` 返回 `File("sha256")`。同次运行重跑成功，本地 macOS 单项成功。测试先 `scan_dir`，再由 `pack_dir` 重新扫描生成前缀，最后使用第一次 scan 流式续传；两次 scan 是否不同尚未证明。
 
-**子计划：** [`2026-12-11-relay-tls-transport.md`](2026-12-11-relay-tls-transport.md)。代码入口涉及 relay stream 的 I/O 生命周期、session 的 cancellation-safe reader、服务端双监听共享状态、desktop pairing URI、Android SavedHost 和部署配置。
-
-- [x] **步骤 1：确认 stream 边界。** relay server 的控制面和桥接当前仍固定使用 `TcpStream`；client-side `RelayStream` 已能承载 plain/TLS。`session.rs` 的 `SessionIo` 由 direct TCP 和 TLS client 共用，而 direct TCP 的 `ActiveSession` 仍通过 `OwnedReadHalf::try_read` 保留 tagged-frame 的非阻塞合并路径；server 泛化仍可能影响 `select!` 取消与帧合并语义。
-- [x] **步骤 2：明确兼容切片。** 子计划保留 `TcpStream::into_split` 作为 direct/plain 的实现，TLS `RelayStream` 走 Tokio generic split；现有 `TaggedReader` partial header/body state 与 `ActiveSession` 继续非泛型，并通过 duplex-stream 测试证明 cancellation/surplus-byte 行为。
-- [x] **步骤 3：先完成通用 session I/O 与回归。** `SessionIo` 已承载 plain TCP 和 TLS client stream；`BufferedTcpReader` 对 generic async halves 采用立即 `poll_read`，并以 partial header、partial body、coalesced frame 三项回归锁定 cancellation/排空语义。公开 relay API、Desktop/Android transport wiring 与四通道 Noise IK 本地回归已完成；staging 和实机验收仍未完成，因此本步骤不代表完整 TLS relay 已可用。
-- [x] **步骤 4：补齐 TLS server fixture 与共享 relay bridge。** PR #61 让同一 relay state 同时承载 plain 与 TLS listener，并保持控制 parser、限流、超时、shutdown 和 bridge 语义一致；TLS↔TLS、TLS↔legacy rendezvous、TLS listener 明文拒绝和严格 PEM loader 均有回归。PR #61 已 rebase、review、全平台 CI 并合入 `main`；Release、staging 和实机门禁仍未完成。
-- [x] **步骤 5：贯通 Android/Desktop transport wiring。** `relay+tls://` 会显式保留在桌面配置、pairing URI、Android `SavedHost` 和重连/子通道路径；公开 API、配置校验、证书错误/no-downgrade 和 transport regression 已通过。四个 relay channel 的真实 Noise session 已有本地回归；保存/重启/重扫实机验收与回滚仍属于后续门禁。
-- [ ] **步骤 6：跨平台验收后再进入部署。** Workspace、deny、Android、iOS 和 desktop CI 全绿后，按 [`deploy/relay/README.md`](../../deploy/relay/README.md) 的 systemd runbook 在 staging 执行 TLS 新端口→旧可信入口并行→错误证书/no-downgrade→TLS 回滚→重启恢复顺序；真 Android relay-only 与桌面互通仍需实机证据。文档已经补齐，现场执行和证据归档仍是未完成项。
-
-## 阶段 2：Android 真机配对验收
-
-**代码与证据入口：** `android/app/`、`crates/tetherly-android/src/qr.rs`、`client/` pairing flows、`docs/STATUS.md`。
-
-- [ ] **步骤 1：建立设备矩阵。** 记录设备型号、Android 版本、相机能力、权限状态、LAN/relay-only 网络、APK 版本和测试日期；矩阵文件只记录非敏感设备信息。
-- [ ] **步骤 2：执行有相机流程。** 实体相机扫码 → 保存主机 → 连接 → 关闭并重启应用 → 恢复连接；记录 pairing URI 类型、设备 ID 匹配、relay token 是否持久化和错误提示。
-- [ ] **步骤 3：执行无相机 fallback。** 在无相机设备上验证手动输入/深链接 fallback，错误 authority、端口、PIN、缺 direct/relay 地址必须被 Rust parser 拒绝。
-- [ ] **步骤 4：执行权限与网络边界。** 分别拒绝相机权限、使用 relay-only、断开 LAN，再重复保存、连接和重启恢复；保存可复核日志、截图或录屏索引。
-- [ ] **步骤 5：判定。** JVM parser、Android CI 和前端 E2E 只能作为辅助证据；缺实体设备或网络证据时标记 `Manual-required`，不宣称 Android 配对完成，也不触发 release。
-
-## 阶段 3：Android Pro 输入释放
-
-**当前状态（2026-12-12）：** PR #68 已合入 `main`（merge `bd0df71`）；PR #67 已合入 `main`（merge `f78e74f`），updater 代码与 CI 回归已完成但真机取消/断网证据仍开放；PR #66 已合入 `main`（merge `22ac151`），共享协调器和 CI 回归已完成；本阶段只剩实体 Shizuku/Pro 设备对 Binder death、session supersession、远端 Leave 和重连状态的验收。
-
-**代码入口：** Shizuku Binder/service manager、`ProInputDispatcher`、Accessibility live-drag、`RemoteInputCmd::Leave` 和 disconnect cleanup。
-
-- [x] **步骤 1：先运行现有回归。** PR #66 的 Android workflow 已运行 `:app:testDebugUnitTest` 与 assemble debug；PR #67 的 Android workflow 已覆盖 updater 单测与 assemble debug；main CI `48961764410` 的 Android job 成功。本机 checkout 没有可用 Gradle wrapper，不重复宣称本地 Gradle 证据。
-- [ ] **步骤 2：执行受控断连场景。** 真机或可控 Binder stub 依次覆盖 held key、held mouse button、active multi-touch、远端 Leave、Binder death 和 session supersession；每项验证 key up、button up、touch cancel/stroke close、seat 恢复和重新连接不继承旧状态。
-- [ ] **步骤 3：若失败先写红测试。** 测试必须记录注入顺序，例如在 in-flight `ACTION_DOWN` 返回前不得发送 `ACTION_CANCEL`；不得直接在 cleanup 分支加延迟掩盖竞态。
-- [x] **步骤 4：最小修复并回归。** PR #66 已把共享释放出口和串行化边界收敛到 `ProSessionCoordinator`，补齐 Enter、Binder death、虚拟屏销毁前释放、重复触摸和中途失败回归；PR #66 workflow 与 main CI `48960439034` 通过。实体设备证据仍缺失，继续保留 `Manual-required`。
-
-## 阶段 4：Android updater 取消与断网
-
-**代码入口：** Android updater transport、`.part` 文件状态机、GitHub Release 下载和 SHA-256 校验。
-
-- [x] **步骤 1：补可控 transport。** PR #67 在 updater 的连接、响应体读取、取消和文件状态边界补齐了可控测试入口，覆盖取消前、下载中、响应截断、校验前和重复触发；测试断言任务状态与 `.part` 清理。
-- [x] **步骤 2：先验证失败行为。** PR #67 的 Android 单测覆盖断网、截断响应、取消、重复触发、双击并发和失败后的重试状态；确认失败不会把 `.part` 识别为有效 APK 或显示安装成功。
-- [x] **步骤 3：实施最小修复。** PR #67 只收紧 updater 状态机、清理和并发入口，保持 GitHub host allowlist、重定向限制、版本选择和 `SHA256SUMS` 校验规则不变；main CI `48961764410` 的 Android job 通过。
-- [ ] **步骤 4：现场验收。** 在至少一台实体 Android 设备重复取消、断网、截断、重试和安装前退出；没有设备证据时结论保持 `Manual-required`，不改变发布门禁措辞。
-
-## 阶段 5：macOS CoreAudio 实时性取证
-
-**代码入口：** macOS tap/AudioQueue callback、pending PCM 缓冲、音频块发送和现有音频 phase 测试。
-
-- [ ] **步骤 1：增加测量而非优化。** 记录 callback 间隔、临时 buffer 分配次数、pending PCM 峰值、underrun/drop 计数、CPU 占用和持续运行时长；测量默认关闭或采样，不能把日志写入实时回调热路径。
-- [ ] **步骤 2：取得现场基线。** 在授权的 macOS 音频设备上持续运行，至少保留一段稳定输入和高负载输入的可复核数据；没有设备证据时保持现状。
-- [ ] **步骤 3：只在测得问题后修复。** 若出现丢帧、underrun 或调度抖动，先写能复现峰值/丢帧的回归测试，再考虑预分配或环形缓冲；没有测量结果不得进行大规模音频重写。
-- [ ] **步骤 4：验证实时路径。** 运行 macOS CI/音频测试、workspace tests、clippy，并复查 callback 中无新增阻塞 I/O、锁等待或无界增长。
-
-## 阶段 6：维护性评估与渐进拆分
-
-**候选模块：** `crates/tetherly-node/src/runtime/screen_stream.rs`、`crates/tetherly-node/src/store.rs`、`client/src/lib/components/RemoteDesktop.svelte`。
-
-- [ ] **步骤 1：为每个候选模块画 ownership 表。** 记录状态拥有者、输入/输出接口、测试边界、跨线程共享字段和变更热点；没有清晰边界的模块暂缓拆分。
-- [ ] **步骤 2：选择单一垂直切片。** 只拆出一个可独立测试的 feature 子模块，保持协议、API、日志和 wire 行为不变；禁止为了减少行数移动代码。
-- [ ] **步骤 3：建立等价证据。** 拆分前后运行相关单测、契约测试、前端检查、workspace tests 和 diff review；若 review 噪声大于维护收益则回滚该拆分计划。
-
-## 每轮合入与发布门禁
-
-- [ ] 功能分支基于最新 `main`，提交只包含本轮目标和对应文档证据。
-- [ ] 代码修复有可复现失败证据；修复后重新运行同一证据链和最小回归集。
-- [ ] 本地至少通过：
+- [ ] 保存原始失败日志与 SHA/OS/attempt，定位失败在接收端完整摘要验证；不记录源文件内容或个人目录。
+- [ ] 对照两次 scan 的路径、类型、长度、mtime、mode 与 tar 前缀/整体 digest。先使用临时诊断区分元数据变化、非确定性打包、前缀偏移和接收写入；不要先改生产校验。
+- [ ] 在 macOS 和可用的 Windows 环境执行同一专项；记录次数与环境。只允许因复现目标进行有界重复，重跑通过不关闭原始失败：
 
   ```bash
-  cargo test --workspace --locked
+  cargo test -p tetherly-node --lib --locked runtime::files::stream_folder_tests::streamed_folder_resumes_from_a_kept_prefix -- --exact --nocapture
+  ```
+
+- [ ] 若找到根因，补能稳定失败的最小回归：fixture 问题修 fixture，生产序列化或续传问题修对应边界。记录旧实现失败、新实现通过的相同输入证据；不能跳过、放宽摘要断言或增加等待掩盖问题。
+- [ ] 修复后运行相关 bundle/stream folder 测试和三平台 CI；未复现则交付诊断结论、缺失证据与下次取证入口，状态保持开放。
+
+**退出标准：** 原始错误有可解释、可复现的触发条件，修复后同一回归通过且 corrupt-prefix 拒绝仍有效。仅文档说明或 CI 重跑成功不算修复完成。
+
+## 阶段 2：Relay staging 与迁移验收
+
+**文件与接口：** `crates/tetherly-net/src/relay.rs` 负责 `RelayStream`、TLS 验证与双 listener；`crates/tetherly-net/tests/relay_tls.rs` 负责本地 fixture；`crates/tetherly-node/src/bin/tetherly_relay.rs` 加载证书和绑定端口；操作步骤使用 [`deploy/relay/README.md`](../../../deploy/relay/README.md)，不另建一份 runbook。
+
+- [ ] 确认隔离 staging 主机、hostname、证书链/私钥、legacy 可信隧道和回滚资产。产品固定使用 Mozilla roots，不能把 `openssl -CAfile` 或测试专用 roots 当作 Desktop/Android 私有 CA 配置；可使用公网信任证书配合私有 DNS/私有端口。
+- [ ] 选定经过 review/CI 的 commit，构建并记录 relay、桌面、Android 各自 SHA 与二进制 digest；版本号相同不能替代 commit。执行 runbook 4.1–4.2 的双监听启动并记录 health、监听地址和时间。
+- [ ] 执行 runbook 4.3：真实桌面与实体 Android relay-only 的 register/reconnect、Control/Screen/Input/File；错误 CA/hostname 明确拒绝，不能降级明文；旧客户端仅通过 trusted tunnel 使用 legacy listener。
+- [ ] 执行 runbook 4.4：禁用 TLS listener、恢复旧客户端，再重启 staging 主机验证持久恢复。保留旧 binary、unit、证书配置和精确回滚命令。
+- [ ] 把设备型号/OS、build SHA、TLS hostname/校验结果、网络限制、日志或截图索引与回滚结果写入 STATUS 所链接的验收记录。不得保存 token、PIN、私钥或控制载荷。
+
+**本地回归入口（实现变化后运行）：**
+
+```bash
+cargo test -p tetherly-net --locked relay::tests
+cargo test -p tetherly-net --locked --test relay_tls
+cargo test -p tetherly-node --locked --bin tetherly-relay
+```
+
+已实现的 server 控制面和 bridge 为 generic async transport；plain/TLS 共用状态、限流与 shutdown。Direct TCP 仍保留 owned split，TLS 使用 generic split；既有 cancellation/partial-frame 回归须继续通过。不要把已完成的抽象重新列为开发工作。
+
+**退出标准：** runbook 所有现场行通过后才允许发布 TLS 变更。缺 hostname/证书/设备时保留 `Manual-required`，继续阶段 1 或维护性评估，不开放公网 listener。
+
+## 阶段 3：Android 配对与 Pro 输入验收
+
+**配对入口：** `android/app/src/main/java/app/tetherly/QrCodeScanner.kt`、`android/app/src/test/java/app/tetherly/QrPayloadDecoderTest.kt`、`crates/tetherly-android/src/qr.rs`、`crates/tetherly-android/src/store.rs`、`client/src/lib/ui/PairingModal.svelte`。
+
+- [ ] 建立设备矩阵：Android 版本、相机可用/不可用、权限拒绝、LAN/relay-only、APK SHA 与日期。LAN/相机项可先做，TLS relay-only 行依赖阶段 2。
+- [ ] 实测扫码或手动/深链输入 → 保存主机 → 连接 → 关闭/重启 → 恢复连接；重扫同 `device_id` 更新原主机，token 只记录持久化是否成功。
+- [ ] 拒绝相机权限并验证 fallback；非法 authority、端口、PIN、缺 direct/relay 地址应由 Rust parser 拒绝；错误反馈不泄露凭据。
+
+**Pro 入口：** `android/app/src/main/java/app/tetherly/pro/ProEngineManager.kt`（`ProSessionCoordinator`）、`android/app/src/main/java/app/tetherly/pro/TetherlyProService.kt`、`android/app/src/test/java/app/tetherly/pro/ProInputDispatcherTest.kt`。
+
+- [x] PR #66 已实现共享释放出口、Enter 清零、Binder death、虚拟屏销毁前释放与中途注入失败回归；Android CI 已通过。
+- [ ] 在实体 Shizuku 设备分别保持按键、鼠标按钮和多点触控，再触发远端 Leave、Binder death、会话替换和重连；记录释放顺序、seat 恢复与新会话不继承旧状态。
+- [ ] 若失败，用可控 Binder/dispatcher 边界建立红测试再修复；不在 cleanup 增加固定延迟。JVM stub 可以验证顺序，不能替代真实系统输入释放证据。
+
+**验证入口：** Rust parser/store 的现有专项及 Android CI；配置了 JDK 17、Gradle 8.9、SDK/NDK 的开发环境可执行：
+
+```bash
+cd android
+gradle :app:testDebugUnitTest --no-daemon --stacktrace
+gradle :app:assembleDebug --no-daemon --stacktrace
+```
+
+**退出标准：** 配对和 Pro 两张矩阵分别有设备证据；其中一张完成不代替另一张。设备缺失时只声明代码/CI 完成。
+
+## 阶段 4：Android updater 现场恢复
+
+**入口：** `android/app/src/main/java/app/tetherly/AndroidUpdater.kt` 与 `android/app/src/test/java/app/tetherly/AndroidUpdaterTest.kt`。
+
+- [x] PR #67 已覆盖取消、断网、截断响应、重复触发、并发任务状态与 `.part` 清理；Android CI 已通过。
+- [ ] 至少一台实体 Android 上执行检查前取消、下载中取消、断网、响应截断、双击触发、失败后重试和安装前退出；记录状态提示、临时文件结果、APK digest 与恢复结果。
+- [ ] 只有出现新失败时才修改状态机并补同边界红测试，保持 GitHub host allowlist、重定向限制、版本选择和 `SHA256SUMS` 校验不变。
+
+**退出标准：** 失败/取消不将 `.part` 视为可安装 APK，不显示安装成功；新任务可以重试，旧任务不能删除新任务产物。验证命令复用阶段 3 的 Android 单测和构建。
+
+## 阶段 5：macOS CoreAudio 先测量后优化
+
+**入口：** `crates/tetherly-node/src/screen/audio.rs` 的 Process Tap、pending PCM 与 AudioQueue callback；回归入口为现有 audio 测试。
+
+- [ ] 先 review 回调线程与缓冲所有者，设计默认关闭或采样的测量点：callback 间隔、分配次数、pending PCM 峰值、drop/underrun、CPU 和运行时长。记录采样开销，不在实时回调中写日志或执行阻塞 I/O。
+- [ ] 在已授权设备和权限下分别采集稳定输入与高负载输入，保留运行环境与可复核数据。没有测量前不宣称存在设备丢帧。
+- [ ] 只有测得异常后，写复现缓冲峰值/丢帧的回归并实施预分配或有界缓冲等单一修复；复跑同负载对照，确认无新增锁等待或无界增长。
+
+**退出标准：** 交付可复核性能结论；无异常时允许以“保持现状”结束取证，不为完成计划制造优化。
+
+## 阶段 6：维护性评估（可独立执行）
+
+**候选：** `crates/tetherly-node/src/runtime/screen_stream.rs`、`crates/tetherly-node/src/store.rs`、`client/src/routes/RemoteDesktop.svelte`。
+
+- [ ] 对每个模块记录状态所有者、外部入口、任务/资源清理责任、跨线程共享字段、共同变更热点和现有测试文件；先核实真实路径。
+- [ ] 根据实际缺陷或评审成本选择一个有独立测试面的垂直切片。没有边界则只交付 ownership 表，不要求必须拆分。
+- [ ] 若拆分，先锁定协议/API/日志行为，在同一 PR 保留前后测试和等价证据；避免同时调整状态机语义。收益小于 review 噪声时撤回拆分方案。
+
+**退出标准：** 一个明确的“保留/拆分”结论及证据；不把三处大模块重写作为长期任务的默认目标。
+
+## 合入、发布与部署分别验收
+
+### 允许合入 main
+
+- [ ] 功能分支已 rebase 最新 `origin/main`，diff 只包含目标变更，完成自审和相关回归。
+- [ ] Bug 修复有失败证据和同输入修复后验证；纯文档变更只需 UTF-8/无 BOM、链接、`git diff --check`，修改 vault 时运行其 `python3 .local/bin/doc-check`。
+- [ ] 按影响面执行本地测试；跨模块 Rust 变更执行下列完整回归，Android/桌面/脚本变更增加对应检查。每次 rebase 若有相关变化须重新验证。
+
+  ```bash
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets --locked -- -D warnings
+  cargo test --workspace --locked
   (cd client && pnpm check && pnpm test)
   for f in scripts/*.sh; do bash -n "$f"; done
   git diff --check
   ```
 
-- [ ] CI、设备、Release digest、health、进程连续性和 smoke 证据齐全后，才允许合入 `main`。
-- [ ] 生产发布只从带 `SHA256SUMS` 的 Release 取产物；部署后按主机记录版本、PID/start time、保护进程、health/readiness、smoke 和回滚资产。
-- [ ] 代码、仓库文档和四个 Obsidian canonical 入口同步完成后，重新运行仓库检查与 vault `doc-check`，再报告该阶段状态。
+- [ ] 新提交的必需 CI 均通过，未解释失败有明确风险处置。设备验收未完成但尚未发布的代码可保留显式限制合入；涉及安全、数据完整性或默认行为回归的未解决问题不得靠文档绕过。
+- [ ] 合入后确认 main CI 并向用户报告结果。不要再为记录该 docs merge 的 SHA 创建下一份 docs-only PR。
+
+### 允许发布和上线
+
+- [ ] 拟发布范围的 staging/设备门禁通过；TLS 必须满足阶段 2，Android 新行为分别满足阶段 3/4。已观察的文件完整性失败须有复现结论或明确发布风险评审，不能仅以重跑绿灯消除风险。
+- [ ] 同步版本与发布说明，从经过验证的 commit 构建 tag/Release；检查所有产物及 `SHA256SUMS`，保留已知可用回滚资产。Release 资产在构建后验证，不作为合入前条件。
+- [ ] 每台主机按既有部署脚本逐台执行，记录版本、digest、PID/启动时间、health/readiness、保护进程连续性和 smoke；失败立即按既定资产回滚。不得把构建/CI 成功报告为已部署。
+- [ ] 实际能力、风险或部署发生变化时更新仓库文档与 Obsidian canonical 入口、项目索引和两层路由，运行治理检查。未完成项保留下一步与缺失证据，不通过重复状态 PR 制造进展。

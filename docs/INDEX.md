@@ -6,7 +6,7 @@
 |---|---|---|
 | [`STATUS.md`](STATUS.md) | 当前版本、接口、端口、验证入口、限制和未完成修复队列 | **唯一当前状态入口** |
 | [`DEVELOPMENT.md`](DEVELOPMENT.md) | 产品目标、架构约束、威胁模型、开发规则和历史演进 | 活跃规范 + 历史流水；顶部状态以 `STATUS.md` 为准 |
-| [`../deploy/relay/README.md`](../deploy/relay/README.md) | self-hosted relay 的二进制、Docker、systemd、TLS 端口、证书和 token 运维说明 | 活跃运维入口；TLS 仍处于 transport wiring / staging 前阶段，发布边界以 `STATUS.md` 为准 |
+| [`../deploy/relay/README.md`](../deploy/relay/README.md) | self-hosted relay 的二进制、Docker、systemd、TLS 端口、证书和 token 运维说明 | 活跃运维入口；TLS transport wiring 已完成；staging 和设备验收待执行，发布边界以 `STATUS.md` 为准 |
 | [`adr/`](adr/) | 具体设计决策、协议和边界 | 决策记录；是否仍生效需与代码核对 |
 | [`releases/`](releases/) | 发布 tag、版本变更和发布边界（已发布至 v0.6.13） | 发布记录；tag、GitHub Release、资产 digest 与部署验收分别记录，以 `STATUS.md` 为准 |
 | [`CONTROL_CLIENT_DEVELOPMENT.md`](CONTROL_CLIENT_DEVELOPMENT.md) | ADR-139 控制客户端的设计与 M0–M5 交付记录 | 历史设计/实现记录；当前行为以代码和 `STATUS.md` 为准 |
@@ -15,7 +15,7 @@
 | [`superpowers/plans/2026-12-10-code-review-iteration.md`](superpowers/plans/2026-12-10-code-review-iteration.md) | 第一轮 v0.6.4→main 可靠性、隐私和发布复核证据 | 历史迭代记录；项目状态摘要以 `STATUS.md` 为准 |
 | [`superpowers/plans/2026-12-10-main-review-iteration.md`](superpowers/plans/2026-12-10-main-review-iteration.md) | 基于 main `65f572a` / workspace `0.6.9` 的文档复核、Relay 状态竞态修复、Android 输入释放修复和发布部署记录 | 历史迭代记录；当前事实以 `STATUS.md` 为准 |
 | [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) | 配对/中继边界 review、PR #41/#42 时序修复、PR #44 H.264 debounce、v0.6.13 发布与四端部署、OTP 日志测试隔离 | 已完成迭代记录；当前事实和未完成队列见 `STATUS.md` |
-| [`superpowers/plans/2026-12-11-long-term-review-and-repair.md`](superpowers/plans/2026-12-11-long-term-review-and-repair.md) | relay token 决策、Android 真机配对、Pro 输入释放、updater 取消/断网、CoreAudio 取证和维护性拆分的长期执行顺序 | 活跃执行计划；每阶段完成后回写 `STATUS.md` |
+| [`superpowers/plans/2026-12-11-long-term-review-and-repair.md`](superpowers/plans/2026-12-11-long-term-review-and-repair.md) | relay TLS 验收、Windows 续传失败调查、Android 真机验收、CoreAudio 取证和维护性评估的长期执行顺序 | 活跃执行计划；事实/风险变化时回写 `STATUS.md`，不为追逐最新 SHA 反复开 PR |
 | [`superpowers/plans/2026-12-11-relay-tls-transport.md`](superpowers/plans/2026-12-11-relay-tls-transport.md) | relay TLS 1.3 双监听、session stream 兼容、证书校验、Android/桌面互通与回滚门禁的逐步实现计划 | P1 relay 实现子计划；session I/O、endpoint parser、server listener/shared bridge、`relay_*` API、Desktop/Android transport wiring 与四通道 Noise 本地回归已完成；staging、实机验收和发布门禁仍未完成 |
 | [`adr/141-relay-transport-and-token-evolution.md`](adr/141-relay-transport-and-token-evolution.md) | relay 传输机密性、TLS 双端口迁移、token 演进和兼容/回滚验收矩阵 | 当前 P1 协议决策；TLS transport 与四通道 Noise 本地回归已完成，staging、实机互通和公网部署仍受门禁约束 |
 | [`HANDOFF_NATIVE_DRAG_v0.3.md`](HANDOFF_NATIVE_DRAG_v0.3.md) | v0.3–v0.4 原生拖拽阶段交接 | 历史交接记录 |

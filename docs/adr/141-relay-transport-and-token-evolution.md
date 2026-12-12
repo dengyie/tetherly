@@ -4,12 +4,12 @@
 |---|---|
 | 状态 | **已拍板；TLS client/server transport、Desktop/Android wiring 与四通道 Noise 本地回归已完成；staging 和实机验收未完成** |
 | 日期 | 2026-12-11 |
-| 基线 | `v0.6.13` / `origin/main` HEAD `bd0df71`（PR #68 文档/部署门禁 closeout；PR #67 产品基线 `f78e74f`）（PR #67 Android updater 并发取消修复合入；PR #66 Android Pro 输入释放为 `22ac151`；PR #65 四通道 TLS Noise 回归为 `371d993`）/ PR #64 docs merge `67f4325` / PR #63 product merge `2110bba` / TLS feature baseline `49330a3` / PR #58 + PR #59 + PR #61 + PR #62 + PR #63 + PR #64 + PR #65 + PR #66 + PR #67 |
+| 实现里程碑 | TLS client PR #58（`fab71ff`）、server PR #61（`49330a3`）、Desktop/Android 接线 PR #63（`2110bba`）、四通道 Noise 回归 PR #65（`371d993`）；发布/验收状态统一见 `STATUS.md` |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
 
 ## 1. 背景与证据
 
-当前 `crates/tetherly-net/src/relay.rs` 的 `TRLY1` 控制面是普通 TCP：
+`crates/tetherly-net/src/relay.rs` 的 legacy/default listener（也是 `v0.6.13` 发布行为）通过普通 TCP 承载 `TRLY1` 控制面：
 
 - `REGISTER`、`DIAL`、`ACCEPT` 会把服务级共享 token 直接写入 ASCII 控制行；
 - token 可选，未配置时控制命令不做身份校验；
@@ -80,11 +80,11 @@
 
 ## 5. 实施边界与停止条件
 
-### 进入代码阶段前
+### 决策、实现与上线前置条件
 
-- [ ] 确认公网 relay 是产品目标，而不是当前隧道部署的推测需求；
+- [ ] 上线前确认实际需要开放公网 relay 的部署范围、staging 主机与证书；现有 TLS 实现不构成开放公网的授权或验收证据；
 - [x] 已为 client-side transport 选定 `rustls`/`tokio-rustls`、Mozilla roots 和标准 DNS/IP 校验；server certificate loading 已使用 `rustls-pki-types::pem::PemObject`；Android 复用 Rust client 的标准验证配置，实体设备验收仍待完成；
-- [ ] 为桌面、Android、relay server 写出字段/URI 兼容矩阵；
+- [x] 第 4 节与 TLS 子计划记录 legacy/TLS URI、跨端保存、重连和回滚矩阵；代码兼容回归已合入，设备行仍待执行；
 - [x] client-side 证书错误 fixture 已由 PR #58 准备；server 双监听 fixture 已覆盖 TLS↔TLS bridge、TLS host↔legacy dialer 共享 rendezvous、TLS listener 明文拒绝和 no-downgrade；PEM loader 已覆盖空文件、错误 key、重复 key 和不匹配证书。
 - [x] 四通道 Noise IK 的 Control/Screen/Input/File 本地回归已补齐；仍待 Desktop/Android 实机验收和 staging rollback；`relay_register` / `relay_dial` / `relay_accept` 的 TLS API 接线已完成。
 

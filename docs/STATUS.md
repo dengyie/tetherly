@@ -1,8 +1,10 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 2026-12-12；`v0.6.13` 由 PR #45 合入 main 的 `1a2155fac7c16618993fbc8c1fd6eff9652753a1` 构建、发布并部署到 Mac 与三台 Windows 主机。tag、15 项 Release 资产及 digest 核验、四端 health、Windows SYSTEM 与保护进程连续性、三台 `19/19` smoke 均已闭环。PR #44 的 H.264 keyframe debounce 修复保持每节点 500ms 契约；PR #46 只隔离 OTP 日志回归测试的全局 tracing 捕获，不改运行时代码；PR #47 文档 closeout、PR #48 长期 review 基线、PR #49 main closeout 和 PR #50 relay 传输决策均已合入 main。PR #52、PR #53、PR #54、PR #55、PR #56、PR #58、PR #59、PR #61、PR #62、PR #63、PR #64、PR #65、PR #66、PR #67 与 PR #68 已合入 `main`；当前 main HEAD 为 PR #68 文档与部署门禁 closeout 的 squash merge commit `bd0df7111840566f30f8042a975fa334c64b6c3a`；此前 PR #67 Android updater 并发取消修复 merge 为 `f78e74f30e9c89aa10932989df3c2bb68eb42df0`；PR #66 Android Pro 输入释放 merge 为 `22ac1516dfe8dd168003f2970cca17e43cbeb0e9`；PR #64 文档合入 commit 为 `67f4325f2249a0b5c86028c181c9228760db133e`；PR #63 产品合入 commit 为 `2110bbac3f324c4f07da72f034dba63816f013cb`，TLS 功能基线仍为 PR #61 的 `49330a3e225b79b6d7ae90057d41e5d7975d055d`。PR #58 的两套 workflow（push `48883158435`、pull request `48883170057`）15 项检查全部通过；PR #59 与 PR #61 的两套 workflow 也全部通过；PR #61 合入后的 main CI `48916524708` 的 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项检查全部成功。当前事实以实现、契约、CI、Release 与现场证据为准；本页只作权威摘要。
+> 这是仓库唯一的当前事实入口。维护于 **2026-12-12**；下列 commit 和 CI 是注明日期的已核验快照，不承诺等于阅读时的 `main` HEAD。最新提交与检查请查 [main 提交](https://github.com/dengyie/tetherly/commits/main/) 和 [CI](https://github.com/dengyie/tetherly/actions/workflows/ci.yml?query=branch%3Amain)。不要为追逐文档合入产生的新 SHA 再开文档 PR；实现、验收结果或风险变化时再更新本页。
 
-> **最近主线变更（PR #68）：** PR #68 已将 relay staging/runbook、post-merge 状态和剩余 TODO 文档合入 `main`，squash merge commit 为 `bd0df7111840566f30f8042a975fa334c64b6c3a`；此前 PR #67 Android updater 并发取消修复已合入 `main`，merge commit 为 `f78e74f30e9c89aa10932989df3c2bb68eb42df0`；它收紧下载取消、断网、响应截断、重复触发、`.part` 清理和双击并发状态机，并补齐 Android 单测。PR #66 Android Pro 输入释放 merge 为 `22ac1516dfe8dd168003f2970cca17e43cbeb0e9`；PR #65 的四通道 TLS Noise 回归 merge 为 `371d993c3f3ada37aa4f8a227b7d06374b097dba`；PR #67 合入后的 main CI `48961764410`、PR #68 合入后的 main CI `48968240898`、PR #66 合入后的 main CI `48960439034`、PR #65 合入后的 main CI `48948794787` 和 PR #64 合入后的 main CI `48943552244` 均已成功。PR #67 与 PR #68 均没有新增 Release 资产或线上部署；updater 代码与 CI 回归已完成，但取消/断网真机证据仍未完成；Android Pro 的 Shizuku 实机断连/会话替换证据、relay staging rollback、桌面/Android relay 实机验收仍未完成；下文凡写“当前线上”仍指 `v0.6.13` 基线。
+**已核验源码基线：** `f41383ddad34cfc5c9b93795f7f54afbdeed3861`，对应 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 七项成功。TLS server（PR #61）、Desktop/Android relay wiring（PR #63）、四通道 Noise 回归（PR #65）、Android Pro 释放协调器（PR #66）与 updater 并发取消修复（PR #67）均已合入。发布和部署记录仍为 `v0.6.13`；上述实现尚未发布，staging 回滚及实体 Android 验收仍开放。
+
+**未关闭的失败证据：** [main CI 48968240898，attempt 1](https://github.com/dengyie/tetherly/actions/runs/48968240898/attempts/1) 的 Windows `streamed_folder_resumes_from_a_kept_prefix` 在接收端返回 `File("sha256")`（566 passed / 1 failed）。重跑成功、本地 macOS 单项成功均不能证明根因消除；保留为 P2 调查项。
 
 ## 项目目标与边界
 
@@ -13,11 +15,11 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | 项目 | 当前事实 |
 |---|---|
 | `main` workspace 版本 | `0.6.13`；`Cargo.toml`、`Cargo.lock`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致；Android `versionName` 从 workspace 版本注入 |
-| `main` 源码基线 | 当前 HEAD `bd0df7111840566f30f8042a975fa334c64b6c3a`（PR #68 文档与部署门禁 closeout 合入；此前 PR #67 Android updater 并发取消修复 merge 为 `f78e74f`；PR #66 Android Pro 输入释放为 `22ac151`；PR #65 四通道 TLS Noise 回归为 `371d993`，文档基线为 PR #64 的 `67f4325`，产品基线为 PR #63 的 `2110bba`）；TLS 功能基线为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`（PR #61），workspace 版本仍为 `0.6.13`，尚未形成 TLS Release 资产 |
+| 已核验源码快照（2026-12-12） | `f41383d`；产品代码最近合入为 PR #67（`f78e74f`）。Relay TLS server `49330a3`、跨端接线 `2110bba`、四通道 Noise 回归 `371d993`、Android Pro `22ac151`；workspace 版本仍为 `0.6.13`，版本号相同不表示已部署相同代码 |
 | 最新发布构建 | `v0.6.13` 的发布构建 commit `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #45 同步 Cargo、Tauri、Android 与客户端版本并补齐发布文档；此前 PR #39、#41、#42、#44 的可靠性与安全修复均已合入 |
 | 最新 tag | `v0.6.13`，annotated tag object `bba8274360d57cc14eb4172326ec41fbf4373128`，指向发布构建 commit `1a2155fac7c16618993fbc8c1fd6eff9652753a1` |
 | 最新 GitHub Release | [`v0.6.13`](https://github.com/dengyie/tetherly/releases/tag/v0.6.13)，于 `2026-12-11T02:29:51Z` 发布；release workflow `48695176695` 与 tag CI `48695176646` 全部成功，共 15 项资产（14 个安装/运行产物 + `SHA256SUMS`） |
-| main / PR CI | PR #63 relay TLS wiring、PR #64 文档同步、PR #65 四通道 TLS Noise 回归、PR #66 Android Pro 输入释放、PR #67 Android updater 并发取消修复和 PR #68 文档/部署门禁 closeout 均已合入；当前 main HEAD 为 `bd0df71`，产品代码的最新功能 merge 仍为 PR #67（Android updater），Android Pro merge 为 PR #66（`22ac151`），TLS/relay 测试证据 merge 为 PR #65（`371d993`）。PR #63–#67 的 push/PR workflow 均通过；PR #64 合入后的 main CI `48943552244`、PR #65 合入后的 main CI `48948794787`、PR #66 合入后的 main CI `48960439034`、PR #67 合入后的 main CI `48961764410` 和 PR #68 合入后的 main CI `48968240898` 已记录。PR #59 的文档 closeout 与合入后的 main CI `48894754115` 作为上一轮证据保留；更早的 PR #50、#49、#48、#47、#46 及发布构建 CI 作为历史证据保留 |
+| 已核验 CI（2026-12-12） | `f41383d` 的 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 在 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项成功。较早 run `48968240898` 首次 Windows SHA 失败仍待调查，重跑通过不作为修复证据 |
 | CI 时序修复 | tag run `48646378523` 的 Linux `phase5` 中 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 input attach 前发送 action；PR #42 测试等待匹配 session 到 `controlling`。PR #42 旧 HEAD 的 push run `48656855577` 又在 `m6_5_remote_session_screen_failure_returns_to_idle` 观察到 `Remote` 座位；同 SHA 的 PR run `48656927983` 成功。根因是会话槽清空与输入泵恢复座位是两个异步步骤；测试现在分别等待 session slot 清空与座位返回 `Local`。本地 phase5 为 41/41，PR #42 两套 CI 和合入后的 main CI 全部成功；只改测试，无生产运行时代码变更 |
 | H.264 keyframe debounce 修复 | main CI `48674880272` 的 Windows `cargo test --workspace --locked` 暴露 `wait_screen_h264_chunk_packs_and_triggers_keyframe_request`：进程级裸地址去重表在 Node 地址复用时误抑制请求。PR #44 将时间戳移入 `Shared` 的原子字段，并以 CAS 保持每节点 500ms 去重；新增独立实例回归测试。PR #44 两套 CI 与 main CI `48683087888` 全绿；本地 node 583/583、phase5 41/41 |
 | OTP 日志隐私回归测试隔离 | PR #45 首次 Windows CI 的 `m1_6_logs_do_not_contain_otp_digits` 失败输出没有保留命中的日志行，因此无法据此判断是日志泄露还是测试捕获范围干扰。旧测试在并行的 `phase1` binary 中安装进程级全局 tracing subscriber，并扫描整个捕获缓冲；同进程其他用例的日志有机会进入断言范围。通知 ingest 当前只记录 `uid`、`app_id`、`has_otp` 等元数据。PR #46 将双节点回归移入独立 `notify_privacy` integration-test binary，在 subscriber 安装成功后经通知会话和 ingest 路径检查日志；push/PR run `48717411565`/`48717417000` 与合入后的 main CI `48719068003` 的全平台检查均通过。 |
@@ -43,10 +45,10 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 - Android Standard 依赖 `MediaProjection` / `AccessibilityService`；Android Pro 通过 Shizuku UserService 使用系统输入注入、熄屏和虚拟显示。PR #66 已把 Pro 输入派发、Enter/Leave、Binder death、虚拟屏销毁和重连状态收敛到 `ProSessionCoordinator`，释放鼠标、键盘和多点触控状态并清空旧 session；CI 已覆盖中途 binder 失败、重复触摸、Enter 收口和释放顺序。远端 `Leave` 与 Binder 断开释放仍需实体 Shizuku 设备证据，Accessibility live-drag 离场时丢弃未执行手势，并在当前 continued stroke 完成后发送关闭段，避免指针滞留。
 - macOS CoreAudio Process Tap / AudioQueue 是实时回调路径；当前实现会在 tap 回调中构造临时 buffer、扩展 pending PCM 并切出音频块。它有实时线程分配风险，当前没有设备丢帧证据，仍是 P3 取证队列。
-- Android updater 通过 GitHub Releases、HTTPS host allowlist、重定向限制和 `SHA256SUMS` 校验下载 APK；检查/下载取消和断网语义仍需 Android CI/真机证据。
+- Android updater 通过 GitHub Releases、HTTPS host allowlist、重定向限制和 `SHA256SUMS` 校验下载 APK；PR #67 的取消/断网/截断/并发单测及 Android CI 已通过，实体设备验收仍未完成。
 - `screen_stream.rs`、`store.rs`、`RemoteDesktop.svelte` 仍是大模块；没有清晰 ownership 边界时不做机械拆分。
 
-## 本轮验证与现场证据
+## 已归档验证与现场证据（执行时快照）
 
 - PR #42 已于 `2026-12-10T22:43:25Z` 合入，merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`；main CI `48665221310` 全部成功。PR #42 的 push/PR CI `48662872252` / `48662882479` 也全部成功。
 - PR #44 已合入，merge commit `5e364d4bf63da764c32bddfb532bfe5287325d51`；main CI `48683087888` 全部成功。PR #44 的 push/PR CI `48680591208` / `48680710329` 也全部成功。Windows CI 的原始失败已由节点级 H.264 debounce 修复清除。
@@ -57,7 +59,7 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 - 部署后 `scripts/verify_cross_platform_smoke.sh` 对 home-win、laptop-win、cucloud-win 串行运行，三台均 `19/19`；覆盖 health、Mac 辅助功能与输入采集、Windows SYSTEM、输入策略恢复、Noise peer、双向 UTF-8/emoji 剪贴板、文件存储、屏幕端口、保护进程和内存。Smoke 临时改写剪贴板和 wheel speed 后完成恢复，wheel speed 恢复为 `1.2x`。
 - smoke 与 health 不等于设备全覆盖：Android 实体相机扫码、relay-only 网络、Shizuku 断连释放、macOS 音频实时性和 updater 取消语义仍保留在当前队列。
 
-## 本轮合入证据
+## 历史合入证据（非当前队列）
 
 - PR #53 `docs(net): record relay endpoint transport boundary` 已于 2026-12-11 合入 `main`，merge commit 为 `acc5505f87c7751928ca852406a3fdd333f6a59c`；PR workflow 两次 CI（原始 macOS 单测偶发失败后仅重跑失败 job）与合入后的 main CI `48833305972` 均全绿。
 - PR #54 `docs: close out relay endpoint merge status` 已于 2026-12-11 合入 `main`，merge commit 为 `38effa4062268a3bfb662c55ebed856cdfe1d92d`；PR workflow 首次 Windows phase3 出现 4 个既有输入漫游超时，重跑失败 job 后七项全绿；合入后的 main CI `48842479578` 七项全绿。该 PR 只同步文档事实，没有产品代码、Release 资产或线上二进制变更。
@@ -68,12 +70,13 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 ## 当前队列
 
-1. **P1：relay TLS 迁移验收（代码已合入，部署仍被阻断）。** PR #68 合入后的 main CI `48968240898`、PR #67 main CI `48961764410`、PR #66 main CI `48960439034` 与 PR #65 main CI `48948794787` 均七项检查全绿；`relay_tls` 8/8 覆盖证书校验、no-downgrade、双 listener bridge，以及 Control/Screen/Input/File Noise IK。可执行的 systemd staging 双监听、证书权限、health/metrics、旧客户端可信隧道兼容、错误证书、关闭 TLS listener 回滚和重启恢复步骤已写入 [`deploy/relay/README.md`](../deploy/relay/README.md)，但尚未在现场执行。剩余工作是按该 runbook 留存 staging 证据，再做真实桌面 pairing 和 Android relay-only pairing。全部留存连接、回滚和重启恢复证据前，继续保持公网 TLS Release/部署关闭；生产 relay 仍只通过可信加密网络或隧道访问。决策与矩阵见 [ADR-141](adr/141-relay-transport-and-token-evolution.md) 和 [relay TLS 子计划](superpowers/plans/2026-12-11-relay-tls-transport.md)。
+1. **P1：relay TLS 迁移验收。** 本地 `relay_tls` 8/8 与跨平台 CI 已通过。按 [runbook](../deploy/relay/README.md) 执行私有 staging 双监听、证书校验、旧客户端可信隧道兼容、TLS listener 回滚和重启恢复，再取得桌面与实体 Android relay-only 证据。产品客户端使用 Mozilla roots，staging 必须准备受信任证书。证据齐全前不发布此 TLS 变更或开放公网 listener；决策见 [ADR-141](adr/141-relay-transport-and-token-evolution.md)。
 2. **P2：Android 真机配对。** 需要有相机和无相机设备，覆盖相机权限拒绝、手动/深链 fallback、relay-only、保存、重启恢复、重扫更新和 token 持久化。Rust parser、JVM tests、Android CI 仅作为代码证据，不能代替设备验收。
 3. **P2：Android Pro 输入释放（代码修复已合入，设备验收仍开放）。** PR #66 已落地 `ProSessionCoordinator` 共享释放出口，覆盖 held key、mouse button、multi-touch、远端 Leave、Enter 收口、Binder death、session supersession、虚拟屏销毁前释放和重连清零；PR #66 的 Android CI 与 main CI `48960439034` 已通过。剩余工作只针对实体 Shizuku/Pro 设备：复现 Binder death/session supersession 的真实注入顺序、确认 seat 恢复与重连不继承旧状态，并保留日志或录屏索引；若发现失败，再补红测试和最小修复。
-4. **P3：Android updater 取消/断网。** PR #67 已修复并发取消、断网、响应截断、重复触发和 `.part` 清理状态机，并通过 Android CI `48961764410`；合入后的 main CI `48968240898` 记录了本次文档 closeout 的跨平台门禁；剩余是至少一台实体 Android 设备上的取消、断网、重试和安装前状态证据。保持 GitHub host allowlist、重定向限制和校验规则，若真机发现新失败再补红测试和最小修复。
+4. **P3：Android updater 取消/断网。** PR #67 状态机修复和 Android CI 已通过；剩余为实体设备取消、断网、截断、重复点击、`.part` 清理、重试和安装前退出验收。保持 host allowlist、重定向和摘要校验规则。
 5. **P3：macOS CoreAudio 实时性取证。** 尚无丢帧/underrun 的设备证据。先测 callback 间隔、pending PCM 峰值、drop/underrun 和 CPU；没有可复核异常前不改回调热路径或启动音频重写。
-6. **维护性评估：** `screen_stream.rs`、`store.rs`、`RemoteDesktop.svelte` 只做 ownership 和测试边界评估；不以文件长度作为拆分理由。只有存在明确独立责任、回归边界和行为等价证据时，才做单一垂直切片。
+6. **P2：Windows 文件夹续传 SHA 失败调查。** 原始失败与重跑记录见页首；入口为 `runtime/files.rs` 的 `stream_folder_tests` 和 `runtime/bundle.rs`。先对照两次扫描的元数据、tar 前缀与完整摘要，区分 fixture 不一致和生产续传缺陷；没有复现前不放宽摘要校验或加重试掩盖失败。
+7. **维护性评估：** `screen_stream.rs`、`store.rs`、`RemoteDesktop.svelte` 只做 ownership 和测试边界评估；不以文件长度作为拆分理由。只有存在明确独立责任、回归边界和行为等价证据时，才做单一垂直切片。
 
 长期执行顺序、每阶段的代码入口、失败证据、设备前置条件、停止条件和发布门禁见 [`superpowers/plans/2026-12-11-long-term-review-and-repair.md`](superpowers/plans/2026-12-11-long-term-review-and-repair.md)。Relay 的公网部署边界须先满足传输机密性要求，再评估 token 协议演进。
 
@@ -86,6 +89,8 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 5. `DEVELOPMENT.md`、控制客户端、legacy map 和历史 review 作为背景材料，旧版本措辞不覆盖当前事实。
 
 ## 验证入口
+
+以下是代码变更的完整回归入口；按影响面选择本地验证，跨平台检查由 CI 覆盖。纯文档变更检查 UTF-8/无 BOM、链接与 `git diff --check`；涉及知识库时另跑 vault `doc-check`。合入和发布门禁分别见长期计划。
 
 ```bash
 cargo test --workspace --locked
