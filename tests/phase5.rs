@@ -978,6 +978,15 @@ async fn m6_1_remote_session_request_accept_enter_pipeline() {
         .expect("session stop");
     wait_session_gone(&viewer, Duration::from_secs(3)).await;
     wait_session_gone(&host, Duration::from_secs(3)).await;
+    // The session slot is cleared by the control path while the seat is
+    // restored by the host input pump when it applies the Leave; the two run
+    // on separate tasks, so wait (bounded) for the seat instead of racing it.
+    let seat_start = std::time::Instant::now();
+    while host.input_seat() != Some(tetherly_core::CursorSeat::Local)
+        && seat_start.elapsed() < Duration::from_secs(3)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         host.input_seat(),
         Some(tetherly_core::CursorSeat::Local),
