@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Current baseline:** Task 1 session I/O abstraction was merged by PR #52; endpoint parser by PR #53; TLS client primitive, certificate fixtures, no-downgrade test, and rustls security baseline by PR #58 (`fab71ff`) and the PR #59 documentation closeout (`260bbcc`) are on `main`. PR #58 and PR #59 checks plus the post-merge main CI `48894754115` all passed across the seven workspace jobs. PR #61 currently carries the server listener/shared bridge primitive, strict PEM loader, and relay CLI configuration; it is not yet merged or deployed. Relay API migration, cross-platform wiring, staging, and physical acceptance remain open.
+**Current baseline:** Task 1 session I/O abstraction was merged by PR #52; endpoint parser by PR #53; TLS client primitive by PR #58 (`fab71ff`); and TLS server listener/shared bridge, strict PEM loader, and relay CLI configuration by PR #61 (merge `49330a3`) are on `main`. PR #61's push/PR checks and post-merge main CI `48916524708` passed across Ubuntu, macOS, Windows, Android, iOS, frontend, deny, and GitGuardian coverage. No Release or production deployment has been made for this transport slice. Relay API migration, cross-platform wiring, staging, and physical acceptance remain open.
 
 **Goal:** Add an explicit, certificate-verified TLS 1.3 transport for self-hosted relay while preserving old plaintext `TRLY1` clients on the trusted-network listener.
 
@@ -58,9 +58,9 @@
 - [x] Add Rustls `0.23.46` / `tokio-rustls 0.26.4` production dependencies, `webpki-roots 0.26.11` for public roots, and test-only `rcgen 0.13.2`; keep dependency features limited to ring crypto and Tokio runtime support.
 - [x] Implement TLS 1.3 client config using the public root store and Rustls's standard DNS/IP verification; no custom verifier or certificate-skip option exists.
 - [x] Keep legacy address parsing and plain `TcpStream::connect` unchanged; the parser selects TLS only for the exact `relay+tls://` scheme and rejects other explicit schemes. `connect_relay_tls` consumes only the explicit TLS endpoint and never downgrades.
-- [x] Run `cargo test -p tetherly-net --locked relay::tests` and `cargo test -p tetherly-net --locked --test relay_tls`; 12 relay unit tests and 5 TLS integration tests pass.
+- [x] Run `cargo test -p tetherly-net --locked relay::tests` and `cargo test -p tetherly-net --locked --test relay_tls`; 12 relay unit tests and 7 TLS integration tests pass.
 
-## Task 3: Add the second TLS listener to the relay server — **implemented on PR #61 candidate branch; merge pending**
+## Task 3: Add the second TLS listener to the relay server — **merged in PR #61 (`49330a3`); release/deployment pending**
 
 **Interfaces:** add `run_relay_server_with_tls(plain_listener, Option<(tls_listener, Arc<ServerConfig>)>, cfg, shutdown, stats)`; both listeners share one relay state, one host/device map, one pending-rendezvous table, the same connection semaphore, and the same metrics.
 
