@@ -12,9 +12,9 @@ use tetherly_core::session::LockoutTable;
 use tetherly_core::TcpLimiter;
 use tetherly_crypto::Identity;
 use tetherly_net::relay::{
-    connect_relay_tls, load_tls_server_config, relay_dial, run_relay_server_with_tls,
-    tls_client_config_with_roots, RelayChannel, RelayServerConfig, RelayServerStats, RelayStream,
-    RELAY_HANDSHAKE_TIMEOUT,
+    connect_relay_tls, load_tls_server_config, relay_accept, relay_dial, relay_register,
+    run_relay_server_with_tls, tls_client_config_with_roots, RelayChannel, RelayServerConfig,
+    RelayServerStats, RelayStream, RELAY_HANDSHAKE_TIMEOUT,
 };
 use tetherly_net::session::{accept_session, dial_session, SessionConfig, HANDSHAKE_TIMEOUT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -675,6 +675,304 @@ async fn tls_relay_carries_noise_sessions_for_all_channels() {
     }
 
     drop(host);
+    shutdown_tx.send(true).expect("relay shutdown");
+    server_task
+        .await
+        .expect("relay task join")
+        .expect("relay server shutdown");
+}
+
+async fn assert_bidirectional_bridge<A, B>(a: &mut A, b: &mut B, a_to_b: &[u8], b_to_a: &[u8])
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    a.write_all(a_to_b).await.expect("bridge a->b write");
+    a.flush().await.expect("bridge a->b flush");
+    let mut got = vec![0u8; a_to_b.len()];
+    b.read_exact(&mut got).await.expect("bridge a->b read");
+    assert_eq!(got, a_to_b);
+
+    b.write_all(b_to_a).await.expect("bridge b->a write");
+    b.flush().await.expect("bridge b->a flush");
+    let mut got = vec![0u8; b_to_a.len()];
+    a.read_exact(&mut got).await.expect("bridge b->a read");
+    assert_eq!(got, b_to_a);
+}
+
+async fn verify_plain_bridge(
+    plain_endpoint: &str,
+    host_id: &str,
+    token: &str,
+    c2h: &[u8],
+    h2c: &[u8],
+) {
+    let mut host = relay_register(
+        plain_endpoint,
+        host_id,
+        Some(token),
+        RELAY_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .expect("plain host register");
+    let dial_endpoint = plain_endpoint.to_string();
+    let dial_host = host_id.to_string();
+    let dial_token = token.to_string();
+    let dial_task = tokio::spawn(async move {
+        relay_dial(
+            &dial_endpoint,
+            &dial_host,
+            RelayChannel::Control,
+            Some(&dial_token),
+            RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await
+    });
+
+    let (rdv_id, ch) = host.next_incoming().await.expect("plain incoming");
+    assert_eq!(ch, RelayChannel::Control);
+    let mut accepted = relay_accept(
+        plain_endpoint,
+        &rdv_id,
+        Some(token),
+        RELAY_HANDSHAKE_TIMEOUT,
+    )
+    .await
+    .expect("plain accept");
+    let (mut dialed, _) = dial_task
+        .await
+        .expect("plain dial join")
+        .expect("plain dial");
+
+    assert_bidirectional_bridge(&mut dialed, &mut accepted, c2h, h2c).await;
+    drop(dialed);
+    drop(accepted);
+    drop(host);
+}
+
+#[tokio::test]
+async fn tls_listener_rollback_to_plain_only_preserves_legacy_and_rejects_tls() {
+    let plain_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("plain listener");
+    let plain_addr = plain_listener.local_addr().expect("plain address");
+    let tls_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("TLS listener");
+    let tls_addr = tls_listener.local_addr().expect("TLS address");
+    let (server, root) = server_material(&["localhost"], false);
+    let client_config = tls_client_config_with_roots(roots(root)).expect("client config");
+    let token = "rollback-relay-secret";
+    let cfg = RelayServerConfig {
+        token: Some(token.into()),
+        ping_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let stats = Arc::new(RelayServerStats::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(run_relay_server_with_tls(
+        plain_listener,
+        Some((tls_listener, server)),
+        cfg.clone(),
+        shutdown_rx,
+        stats.clone(),
+    ));
+
+    let tls_endpoint = format!("relay+tls://localhost:{}", tls_addr.port());
+    let mut tls_host =
+        connect_relay_tls(&tls_endpoint, client_config.clone(), Duration::from_secs(2))
+            .await
+            .expect("TLS host connection");
+    write_control_line(
+        &mut tls_host,
+        &format!("TRLY1 REGISTER rollback-tls-host {token}\n"),
+    )
+    .await;
+    assert_eq!(read_control_line(&mut tls_host).await, "TRLY1 REGISTERED\n");
+    let (mut tls_dialer, mut tls_accepter) = open_tls_channel(
+        &mut tls_host,
+        &tls_endpoint,
+        client_config.clone(),
+        "rollback-tls-host",
+        RelayChannel::Control,
+        token,
+    )
+    .await;
+    assert_bidirectional_bridge(
+        &mut tls_dialer,
+        &mut tls_accepter,
+        b"dual-tls-c2h\0\xff",
+        b"dual-tls-h2c\xfe",
+    )
+    .await;
+    drop(tls_dialer);
+    drop(tls_accepter);
+    drop(tls_host);
+
+    let plain_endpoint = plain_addr.to_string();
+    verify_plain_bridge(
+        &plain_endpoint,
+        "rollback-plain-host-dual",
+        token,
+        b"dual-plain-c2h\0\xaa",
+        b"dual-plain-h2c\xbb",
+    )
+    .await;
+    assert_eq!(
+        stats
+            .total_tunnels
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+
+    shutdown_tx.send(true).expect("dual server shutdown signal");
+    server_task
+        .await
+        .expect("dual server task join")
+        .expect("dual server shutdown");
+
+    // Restart on the same legacy plaintext address with TLS disabled (rollback mode).
+    let rollback_listener = TcpListener::bind(plain_addr)
+        .await
+        .expect("rollback plain listener");
+    let rollback_stats = Arc::new(RelayServerStats::default());
+    let (rollback_shutdown_tx, rollback_shutdown_rx) = watch::channel(false);
+    let rollback_task = tokio::spawn(run_relay_server_with_tls(
+        rollback_listener,
+        None,
+        cfg,
+        rollback_shutdown_rx,
+        rollback_stats.clone(),
+    ));
+
+    // (a) Disabled TLS port fails cleanly without hanging or panicking.
+    let disabled_tls =
+        connect_relay_tls(&tls_endpoint, client_config.clone(), Duration::from_secs(1)).await;
+    assert!(
+        disabled_tls.is_err(),
+        "disabled TLS port must fail cleanly after rollback"
+    );
+
+    // (b) Attempting TLS against the legacy plain port fails at handshake with no TRLY1 downgrade.
+    let plain_as_tls_endpoint = format!("relay+tls://localhost:{}", plain_addr.port());
+    let plain_as_tls = connect_relay_tls(
+        &plain_as_tls_endpoint,
+        client_config,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert!(
+        plain_as_tls.is_err(),
+        "TLS client pointed at plain port must fail handshake without plaintext downgrade"
+    );
+    assert_eq!(
+        rollback_stats
+            .total_tunnels
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    // (c) Legacy plaintext host + dialer continue working cleanly after rollback.
+    verify_plain_bridge(
+        &plain_endpoint,
+        "rollback-plain-host-after",
+        token,
+        b"rollback-plain-c2h\0\xcc",
+        b"rollback-plain-h2c\xdd",
+    )
+    .await;
+    assert_eq!(
+        rollback_stats
+            .total_tunnels
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    rollback_shutdown_tx
+        .send(true)
+        .expect("rollback shutdown signal");
+    rollback_task
+        .await
+        .expect("rollback task join")
+        .expect("rollback server shutdown");
+}
+
+#[tokio::test]
+async fn tls_listener_enforces_token_and_redacts_secret_on_error() {
+    let secret = "super-secret-relay-tok-987654";
+    let plain_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("plain listener");
+    let tls_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("TLS listener");
+    let tls_addr = tls_listener.local_addr().expect("TLS address");
+    let (server, root) = server_material(&["localhost"], false);
+    let client_config = tls_client_config_with_roots(roots(root)).expect("client config");
+    let stats = Arc::new(RelayServerStats::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(run_relay_server_with_tls(
+        plain_listener,
+        Some((tls_listener, server)),
+        RelayServerConfig {
+            token: Some(secret.into()),
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+        shutdown_rx,
+        stats.clone(),
+    ));
+
+    let endpoint = format!("relay+tls://localhost:{}", tls_addr.port());
+    for line in [
+        "TRLY1 REGISTER bad-host wrong-token\n",
+        "TRLY1 REGISTER bad-host -\n",
+        "TRLY1 DIAL bad-host control wrong-token\n",
+    ] {
+        let mut conn = connect_relay_tls(&endpoint, client_config.clone(), Duration::from_secs(2))
+            .await
+            .expect("TLS connection for auth rejection check");
+        write_control_line(&mut conn, line).await;
+        let resp = read_control_line(&mut conn).await;
+        assert!(
+            resp.starts_with("TRLY1 ERR "),
+            "expected TRLY1 ERR for {line:?}, got {resp:?}"
+        );
+        assert!(
+            !resp.contains("REGISTERED"),
+            "rejected command must never return REGISTERED: {resp:?}"
+        );
+        assert!(
+            !resp.contains(secret),
+            "relay error line leaked configured secret"
+        );
+    }
+    assert_eq!(
+        stats
+            .auth_rejections
+            .load(std::sync::atomic::Ordering::Relaxed),
+        3
+    );
+
+    let err = relay_dial(
+        &endpoint,
+        "bad-host",
+        RelayChannel::Control,
+        Some("wrong-token"),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err("relay_dial with wrong token/untrusted root must fail");
+    let display = err.to_string();
+    assert!(
+        !display.contains(secret),
+        "relay_dial Display error leaked configured secret: {display}"
+    );
+    assert!(
+        !display.contains("wrong-token"),
+        "relay_dial Display error leaked presented token: {display}"
+    );
+
     shutdown_tx.send(true).expect("relay shutdown");
     server_task
         .await

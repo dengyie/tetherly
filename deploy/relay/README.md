@@ -149,7 +149,7 @@ openssl s_client -connect STAGING_RELAY_HOST:45722 \
   | tee tls-handshake.txt
 ```
 
-The transcript must show a TLS 1.3 session and a successful certificate/name verification. OpenSSL uses its own trust store; success here does not prove the product accepted the chain. A private-CA diagnostic can add `-CAfile /path/to/staging-ca.pem`, but cannot satisfy the product acceptance rows. See the [OpenSSL s_client documentation](https://docs.openssl.org/3.0/man1/openssl-s_client/) for verification options. It must not contain a token or a control payload. Then run the product matrix and record the client build, endpoint, hostname, result, and timestamp:
+The transcript must show a TLS 1.3 session and a successful certificate/name verification. OpenSSL uses its own trust store; success here does not prove the product accepted the chain. A private-CA diagnostic can add `-CAfile /path/to/staging-ca.pem`, but cannot satisfy the product acceptance rows. See the [OpenSSL s_client documentation](https://docs.openssl.org/3.0/man1/openssl-s_client/) for verification options. It must not contain a token or a control payload. To automate the non-secret `/health`, `/metrics`, local socket, and OpenSSL TLS 1.3 checks above without reading any tokens or keys, run [`scripts/verify_relay_tls_staging.sh`](../../scripts/verify_relay_tls_staging.sh) (`--mode dual --host STAGING_RELAY_HOST --check-local-sockets --out-dir ./staging-evidence`). Then run the product matrix and record the client build, endpoint, hostname, result, and timestamp:
 
 | Case | Endpoint and network | Required result |
 |---|---|---|
@@ -175,7 +175,7 @@ sudo ss -ltnp | grep -E ':(45721|9090)\b'
 curl -fsS http://127.0.0.1:9090/health
 ```
 
-Run the existing-client row again through the trusted tunnel, confirm the TLS client now reports an explicit connection failure, and capture the post-rollback metrics and service `ActiveEnterTimestamp`. Finally, reboot the staging host once and repeat the listener, health, and legacy compatibility checks; a rollback that only works until reboot is a failed gate. Remove the temporary staging binary and certificate copies only after the evidence bundle has been archived according to the host's retention policy.
+Run the existing-client row again through the trusted tunnel, confirm the TLS client now reports an explicit connection failure, and capture the post-rollback metrics and service `ActiveEnterTimestamp` (you can automate the non-secret rollback health, metrics, loopback-only socket, and closed-TLS-port checks with [`scripts/verify_relay_tls_staging.sh`](../../scripts/verify_relay_tls_staging.sh) `--mode rollback --host STAGING_RELAY_HOST --check-local-sockets --out-dir ./staging-evidence`). Finally, reboot the staging host once and repeat the listener, health, and legacy compatibility checks; a rollback that only works until reboot is a failed gate. Remove the temporary staging binary and certificate copies only after the evidence bundle has been archived according to the host's retention policy.
 
 ### 4.5 Release and production stop conditions
 
