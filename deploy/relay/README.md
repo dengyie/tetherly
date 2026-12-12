@@ -1,14 +1,16 @@
 # Tetherly Self-Hosted Blind Relay (`tetherly-relay`)
 
-`tetherly-relay` is a blind TCP rendezvous relay (`TRLY1`) for Tetherly Desktop and Android nodes behind strict NATs or across WAN networks. It does not terminate the Noise session data, but its control lines and shared token are currently plaintext TCP.
+`tetherly-relay` is a blind TCP rendezvous relay (`TRLY1`) for Tetherly Desktop and Android nodes behind strict NATs or across WAN networks. It does not terminate the Noise session data, but its legacy control lines and shared token are plaintext TCP.
 
 All Control, Screen, Input, and File channels remain end-to-end encrypted with Noise inside the relayed TCP stream; the relay only reads bounded ASCII `TRLY1` control lines (`REGISTER`, `DIAL`, `ACCEPT`, `PING`/`PONG`) and forwards raw ciphertext bytes.
 
 The shared access token is optional for compatibility. When it is unset, relay control commands are unauthenticated. The legacy `TRLY1` client sends this long-lived shared token in plaintext TCP control lines; Noise protects the relayed session data but does not protect the token in transit. The default `45721` listener therefore remains behind a trusted encrypted network or tunnel. An explicit TLS 1.3 listener is available on `45722` when configured with a certificate chain and private key; it protects the same `TRLY1` control and bridge bytes without changing Noise semantics. A configured token is also included in pairing QR codes and links, so treat them as credentials.
 
+**Release boundary (2026-12-12):** the latest public release is still `v0.6.13`; it does not contain the TLS listener flags. The TLS examples below require a source build from the current `main` merge `49330a3` (or a later release that explicitly includes it). The TLS transport primitive is merged, but Desktop/Android relay API wiring, staging rollback, and physical-device acceptance are still open, so do not expose a new public TLS relay or create a release from this document alone.
+
 ## 1. Quick Start (Binary)
 
-Download `tetherly-relay-<platform>` from GitHub Releases (or build with `cargo build --release --locked -p tetherly-node --bin tetherly-relay`):
+For the legacy listener, download `tetherly-relay-<platform>` from the current GitHub Release. For the TLS listener, build from `main` at or after `49330a3` with `cargo build --release --locked -p tetherly-node --bin tetherly-relay`; the current `v0.6.13` binaries do not accept `--tls-listen`, `--tls-cert`, or `--tls-key`.
 
 ```bash
 export TETHERLY_RELAY_TOKEN="replace-with-a-strong-random-token"
@@ -40,6 +42,8 @@ TETHERLY_RELAY_TOKEN="replace-with-a-strong-random-token" \
   docker compose -f deploy/relay/docker-compose.yml up -d --build
 ```
 
+The checked-in Compose file is a legacy/plaintext baseline: it publishes `45721` and the local metrics port, and it does not mount certificates or publish `45722`. It is therefore suitable only for a trusted encrypted network or tunnel. Enabling TLS in Compose requires an explicit read-only certificate/key mount, `--tls-listen 0.0.0.0:45722`, `--tls-cert`, `--tls-key`, and a published `45722` port; perform that change only after the client migration and staging rollback gates in [`docs/STATUS.md`](../../docs/STATUS.md) pass.
+
 Verify health & metrics locally:
 
 ```bash
@@ -63,6 +67,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tetherly-relay
 sudo systemctl status tetherly-relay
 ```
+
+The checked-in `tetherly-relay.service` intentionally starts only the legacy `45721` listener and local metrics. It does not install certificates or enable `45722`; keep `45721` private. A TLS rollout needs a separate service override that supplies the certificate paths and `--tls-listen`, followed by staging and rollback verification before opening the TLS port.
 
 ## 4. Firewall & Client Setup
 
