@@ -203,6 +203,16 @@ class ScreenEncoder(
             directiveJob = null
             inputJob = null
 
+            if (allowControl) {
+                val activeDisplayId = if (virtualDisplayMode && proDisplayId > 0) proDisplayId else 0
+                if (ProEngineManager.isReady()) {
+                    ProEngineManager.releaseHeldInputs(activeDisplayId)
+                }
+                if (TetherlyInputService.isRunning.value) {
+                    TetherlyInputService.dispatch(listOf(RemoteInputCmd.Leave))
+                }
+            }
+
             releaseCodecLocked()
             if (virtualDisplayMode) {
                 proDisplayId = Display.INVALID_DISPLAY

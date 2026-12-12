@@ -48,16 +48,13 @@ object ProEngineManager {
     private var appContext: Context? = null
 
     @Volatile
-    private var service: ITetherlyProService? = null
-
-    @Volatile
     private var initialized: Boolean = false
 
     @Volatile
     private var bindingInProgress: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val dispatcher = ProInputDispatcher()
+    private val coordinator = ProSessionCoordinator()
 
     private var activeUserServiceArgs: Shizuku.UserServiceArgs? = null
 
@@ -85,34 +82,34 @@ object ProEngineManager {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val iface = ITetherlyProService.Stub.asInterface(binder)
             synchronized(this@ProEngineManager) {
                 bindingInProgress = false
-                val iface = ITetherlyProService.Stub.asInterface(binder)
-                service = iface
                 if (iface == null) {
                     clearBoundState("Pro 服务接口绑定为空")
                     return
                 }
-                val ctx = appContext
-                val pingRes = try {
-                    iface.ping()
-                } catch (t: Throwable) {
-                    "err:${t.message}"
-                }
-                if (ctx != null) {
-                    try {
-                        iface.grantProjectMedia(ctx.packageName)
-                    } catch (_: Throwable) {
-                    }
-                }
-                _state.value = _state.value.copy(
-                    shizukuRunning = true,
-                    shizukuGranted = true,
-                    serviceBound = true,
-                    lastMessage = "Pro 引擎已连接 ($pingRes)",
-                )
-                Log.i(TAG, "Connected TetherlyProService: $pingRes")
+                coordinator.onConnected(iface)
             }
+            val ctx = appContext
+            val pingRes = try {
+                iface.ping()
+            } catch (t: Throwable) {
+                "err:${t.message}"
+            }
+            if (ctx != null) {
+                try {
+                    iface.grantProjectMedia(ctx.packageName)
+                } catch (_: Throwable) {
+                }
+            }
+            _state.value = _state.value.copy(
+                shizukuRunning = true,
+                shizukuGranted = true,
+                serviceBound = true,
+                lastMessage = "Pro 引擎已连接 ($pingRes)",
+            )
+            Log.i(TAG, "Connected TetherlyProService: $pingRes")
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -141,8 +138,8 @@ object ProEngineManager {
     fun refreshStatus(note: String? = null) {
         val running = isBinderAlive()
         val granted = running && hasShizukuPermission()
-        val bound = running && service?.asBinder()?.isBinderAlive == true
-        if (!bound && service != null) {
+        val bound = running && coordinator.isReady()
+        if (!bound && coordinator.hasService()) {
             clearBoundState(note ?: "Pro 服务已断开")
             return
         }
@@ -156,7 +153,7 @@ object ProEngineManager {
         )
     }
 
-    fun isReady(): Boolean = service?.asBinder()?.isBinderAlive == true
+    fun isReady(): Boolean = coordinator.isReady()
 
     fun requestPermissionAndBind(): Boolean {
         val running = isBinderAlive()
@@ -221,7 +218,7 @@ object ProEngineManager {
 
     fun grantProjectMedia(): Boolean {
         val ctx = appContext ?: return false
-        val svc = service ?: return false
+        val svc = coordinator.currentService() ?: return false
         return try {
             val ok = svc.grantProjectMedia(ctx.packageName)
             refreshStatus(if (ok) "已通过 Shizuku 授予 PROJECT_MEDIA" else "授予 PROJECT_MEDIA 失败")
@@ -232,7 +229,7 @@ object ProEngineManager {
     }
 
     fun setScreenPowerOff(off: Boolean): Boolean {
-        val svc = service ?: return false
+        val svc = coordinator.currentService() ?: return false
         return try {
             val ok = svc.setScreenPowerOff(off)
             if (ok) {
@@ -255,12 +252,10 @@ object ProEngineManager {
         surface: Surface,
         launchPackage: String = "",
     ): Int {
-        val svc = service ?: return Display.INVALID_DISPLAY
         return try {
-            val id = svc.createVirtualDisplay(name, width, height, dpi, surface)
+            val id = coordinator.createVirtualDisplay(name, width, height, dpi, surface, launchPackage)
             if (id > 0) {
                 _state.value = _state.value.copy(virtualDisplayId = id)
-                svc.launchAppOnDisplay(id, launchPackage)
             }
             id
         } catch (t: Throwable) {
@@ -270,7 +265,7 @@ object ProEngineManager {
     }
 
     fun resizeVirtualDisplay(width: Int, height: Int, dpi: Int): Boolean {
-        val svc = service ?: return false
+        val svc = coordinator.currentService() ?: return false
         return try {
             svc.resizeVirtualDisplay(width, height, dpi)
         } catch (_: Throwable) {
@@ -279,7 +274,7 @@ object ProEngineManager {
     }
 
     fun setVirtualDisplaySurface(surface: Surface?): Boolean {
-        val svc = service ?: return false
+        val svc = coordinator.currentService() ?: return false
         return try {
             svc.setVirtualDisplaySurface(surface)
         } catch (_: Throwable) {
@@ -287,38 +282,35 @@ object ProEngineManager {
         }
     }
 
+    fun releaseHeldInputs(displayId: Int? = null): Boolean =
+        coordinator.releaseHeldInputs(displayId)
+
     fun releaseVirtualDisplay() {
-        val svc = service
         _state.value = _state.value.copy(virtualDisplayId = Display.INVALID_DISPLAY)
-        try {
-            svc?.releaseVirtualDisplay()
-        } catch (_: Throwable) {
-        }
+        coordinator.releaseVirtualDisplay()
     }
 
     /**
      * Dispatches incoming `RemoteInputCmd` events via `ITetherlyProService` when bound.
      * Returns `true` if handled via Pro engine, or `false` if Pro service is unavailable.
      */
-    @Synchronized
     fun dispatchInputs(
         events: List<RemoteInputCmd>,
         displayId: Int,
         screenWidth: Int,
         screenHeight: Int,
     ): Boolean {
-        val svc = service ?: return false
-        if (!svc.asBinder().isBinderAlive) return false
-        if (events.isEmpty()) return true
-        return dispatcher.dispatch(
+        return coordinator.dispatchInputs(
             ctx = appContext,
-            svc = svc,
             events = events,
             displayId = displayId,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             onScreenOffChanged = { off ->
                 _state.value = _state.value.copy(screenPowerOff = off)
+            },
+            onBinderDead = {
+                clearBoundState("Pro 服务已断开")
             },
         )
     }
@@ -338,16 +330,7 @@ object ProEngineManager {
     @Synchronized
     private fun clearBoundState(message: String) {
         bindingInProgress = false
-        val oldService = service
-        if (oldService != null) {
-            dispatcher.releaseHeldInputs(
-                svc = oldService,
-                displayId = _state.value.virtualDisplayId.takeIf { it > 0 } ?: 0,
-                now = SystemClock.uptimeMillis(),
-            )
-        }
-        service = null
-        dispatcher.reset()
+        coordinator.clearBoundState()
         _state.value = _state.value.copy(
             shizukuRunning = isBinderAlive(),
             shizukuGranted = isBinderAlive() && hasShizukuPermission(),
@@ -363,20 +346,160 @@ object ProEngineManager {
     }
 }
 
+internal class ProSessionCoordinator(
+    internal val dispatcher: ProInputDispatcher = ProInputDispatcher(),
+) {
+    @Volatile
+    private var service: ITetherlyProService? = null
+
+    @Volatile
+    var virtualDisplayId: Int = Display.INVALID_DISPLAY
+        private set
+
+    @Synchronized
+    fun onConnected(svc: ITetherlyProService?) {
+        dispatcher.reset()
+        service = svc
+    }
+
+    @Synchronized
+    fun hasService(): Boolean = service != null
+
+    @Synchronized
+    fun currentService(): ITetherlyProService? = service
+
+    @Synchronized
+    fun isReady(): Boolean = service?.asBinder()?.isBinderAlive == true
+
+    @Synchronized
+    fun createVirtualDisplay(
+        name: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        surface: Surface?,
+        launchPackage: String = "",
+    ): Int {
+        val svc = service ?: return Display.INVALID_DISPLAY
+        val id = svc.createVirtualDisplay(name, width, height, dpi, surface)
+        if (id > 0) {
+            virtualDisplayId = id
+            svc.launchAppOnDisplay(id, launchPackage)
+        }
+        return id
+    }
+
+    @Synchronized
+    fun dispatchInputs(
+        ctx: Context?,
+        events: List<RemoteInputCmd>,
+        displayId: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        onScreenOffChanged: (Boolean) -> Unit,
+        onBinderDead: (() -> Unit)? = null,
+    ): Boolean {
+        val svc = service ?: return false
+        val alive = try {
+            svc.asBinder().isBinderAlive
+        } catch (_: Throwable) {
+            false
+        }
+        if (!alive) {
+            clearBoundState()
+            onBinderDead?.invoke()
+            return false
+        }
+        if (events.isEmpty()) return true
+        val handled = dispatcher.dispatch(
+            ctx = ctx,
+            svc = svc,
+            events = events,
+            displayId = displayId,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            onScreenOffChanged = onScreenOffChanged,
+        )
+        if (!handled) {
+            val stillAlive = try {
+                svc.asBinder().isBinderAlive
+            } catch (_: Throwable) {
+                false
+            }
+            if (!stillAlive) {
+                clearBoundState()
+                onBinderDead?.invoke()
+            }
+        }
+        return handled
+    }
+
+    @Synchronized
+    fun releaseHeldInputs(
+        displayId: Int? = null,
+        now: Long = SystemClock.uptimeMillis(),
+    ): Boolean {
+        val svc = service ?: return false
+        val targetDisplayId = displayId
+            ?: dispatcher.lastDisplayId().takeIf { it > 0 }
+            ?: virtualDisplayId.takeIf { it > 0 }
+            ?: 0
+        return dispatcher.releaseHeldInputs(svc, targetDisplayId, now)
+    }
+
+    @Synchronized
+    fun releaseVirtualDisplay(now: Long = SystemClock.uptimeMillis()) {
+        val svc = service
+        val activeDisplayId = virtualDisplayId.takeIf { it > 0 }
+            ?: dispatcher.lastDisplayId().takeIf { it > 0 }
+            ?: 0
+        if (svc != null && activeDisplayId > 0) {
+            dispatcher.releaseHeldInputs(svc, activeDisplayId, now)
+        }
+        virtualDisplayId = Display.INVALID_DISPLAY
+        try {
+            svc?.releaseVirtualDisplay()
+        } catch (_: Throwable) {
+        }
+    }
+
+    @Synchronized
+    fun clearBoundState(now: Long = SystemClock.uptimeMillis()) {
+        val oldService = service
+        val activeDisplayId = virtualDisplayId.takeIf { it > 0 }
+            ?: dispatcher.lastDisplayId().takeIf { it > 0 }
+            ?: 0
+        if (oldService != null) {
+            dispatcher.releaseHeldInputs(oldService, activeDisplayId, now)
+        }
+        service = null
+        virtualDisplayId = Display.INVALID_DISPLAY
+        dispatcher.reset()
+    }
+}
+
 internal class ProInputDispatcher {
     private var cursorX: Float = 0f
     private var cursorY: Float = 0f
     private var leftDown: Boolean = false
     private var leftDownTimeMs: Long = 0L
     private var activeMods: Int = 0
+    private var lastDisplayId: Int = 0
     private val keyDownTimes = HashMap<Int, Long>()
     private val touchDownTimes = HashMap<Int, Long>()
     private val activeTouches = LinkedHashMap<Int, Pair<Float, Float>>()
 
     @Synchronized
+    fun lastDisplayId(): Int = lastDisplayId
+
+    private fun hasHeldInputs(): Boolean =
+        leftDown || keyDownTimes.isNotEmpty() || activeTouches.isNotEmpty()
+
+    @Synchronized
     fun reset() {
         leftDown = false
         activeMods = 0
+        lastDisplayId = 0
         keyDownTimes.clear()
         touchDownTimes.clear()
         activeTouches.clear()
@@ -392,6 +515,7 @@ internal class ProInputDispatcher {
         screenHeight: Int,
         onScreenOffChanged: (Boolean) -> Unit,
     ): Boolean {
+        lastDisplayId = displayId
         val w = screenWidth.coerceAtLeast(1)
         val h = screenHeight.coerceAtLeast(1)
         val unicodeBatch = StringBuilder()
@@ -512,12 +636,17 @@ internal class ProInputDispatcher {
                             onScreenOffChanged(svc.isScreenPowerOff)
                         }
                     }
-                    RemoteInputCmd.Enter -> Unit
+                    RemoteInputCmd.Enter -> {
+                        if (hasHeldInputs()) {
+                            releaseHeldInputs(svc, displayId, now)
+                        }
+                    }
                     RemoteInputCmd.Leave -> {
                         releaseHeldInputs(svc, displayId, now)
                     }
                 }
             } catch (_: Throwable) {
+                reset()
                 return false
             }
         }
@@ -599,6 +728,12 @@ internal class ProInputDispatcher {
         val py = ProInputKeyMapper.normalizedToPx(cmd.y, h)
         when (cmd.action) {
             0 -> {
+                if (activeTouches.containsKey(cmd.pointerId)) {
+                    activeTouches[cmd.pointerId] = px to py
+                    val downTime = touchDownTimes[0] ?: now
+                    sendTouchSnapshot(svc, displayId, MotionEvent.ACTION_MOVE, downTime, now)
+                    return
+                }
                 val isFirst = activeTouches.isEmpty()
                 if (isFirst) {
                     touchDownTimes[0] = now
@@ -621,7 +756,7 @@ internal class ProInputDispatcher {
                 }
             }
             2, 3 -> {
-                if (activeTouches.isEmpty()) return
+                if (activeTouches.isEmpty() || !activeTouches.containsKey(cmd.pointerId)) return
                 activeTouches[cmd.pointerId] = px to py
                 val idx = activeTouches.keys.indexOf(cmd.pointerId).coerceAtLeast(0)
                 val downTime = touchDownTimes[0] ?: now
