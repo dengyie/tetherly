@@ -2,6 +2,8 @@
 
 > 这是仓库唯一的当前事实入口。维护于 2026-12-12；`v0.6.13` 由 PR #45 合入 main 的 `1a2155fac7c16618993fbc8c1fd6eff9652753a1` 构建、发布并部署到 Mac 与三台 Windows 主机。tag、15 项 Release 资产及 digest 核验、四端 health、Windows SYSTEM 与保护进程连续性、三台 `19/19` smoke 均已闭环。PR #44 的 H.264 keyframe debounce 修复保持每节点 500ms 契约；PR #46 只隔离 OTP 日志回归测试的全局 tracing 捕获，不改运行时代码；PR #47 文档 closeout、PR #48 长期 review 基线、PR #49 main closeout 和 PR #50 relay 传输决策均已合入 main。PR #52、PR #53、PR #54、PR #55、PR #56、PR #58 与 PR #59 已合入 `main`，当前 main merge 为 `260bbcca4d8dab4b530713190510bbe6a9b01e2a`；PR #58 的两套 workflow（push `48883158435`、pull request `48883170057`）15 项检查全部通过；PR #59 的两套 workflow 也全部通过；合入后的 main CI `48894754115` 七项检查全部成功。当前事实以实现、契约、CI、Release 与现场证据为准；本页只作权威摘要。
 
+> **当前候选变更（PR #61）：** 隔离分支 `codex/relay-tls-server` 已完成 TLS server listener/shared bridge、严格 TLS 1.3 PEM loader 和 `tetherly-relay` TLS CLI 配置，并以 7 个 relay TLS 集成测试覆盖 TLS↔TLS、TLS↔legacy rendezvous、明文拒绝和 no-downgrade。依赖审计发现的 `rustls-pemfile` unmaintained blocker 已由 `rustls-pki-types::pem::PemObject` 替换解决，修复提交为 `89aeadc`；PR #61 尚未合入 `main`，没有 Release 资产或线上部署。下文凡写“当前 main/线上”仍指上方 `v0.6.13` 基线。
+
 ## 项目目标与边界
 
 Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加密对端会话、本机鉴权控制面和跨平台媒体/输入能力；桌面与移动客户端提供配对、键鼠漫游、远程桌面、文件、剪贴板、通知和移动投屏。迭代顺序固定为：先保证既有能力的正确性、鉴权、资源上界和故障恢复，再做体验或模块化改进；ADR 与长篇历史流水不能替代已实现的代码和测试。
@@ -65,7 +67,7 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 ## 当前队列
 
-1. **P1：relay 共享 token 与传输机密性。** 风险已用 [ADR-141](adr/141-relay-transport-and-token-evolution.md) 完成决策并由 PR #50 合入 `main`：当前 `TRLY1` 和服务级 token 保持兼容，公网直连第一阶段采用显式 TLS 入口和双端口迁移，第一阶段不引入设备级/一次性 token；完整互通、staging rollback 和现场证据完成前不开放裸公网 TCP。本轮已完成 server transport primitive：`run_relay_server_with_tls` 让 plain/TLS listener 共用 host/pending/semaphore/metrics/shutdown，`load_tls_server_config` 严格加载 TLS 1.3 PEM 链和私钥，CLI 通过 `--tls-listen/--tls-cert/--tls-key` 显式启用，7 个 relay TLS 集成测试覆盖证书失败、no-downgrade、TLS↔TLS bridge、TLS host↔legacy dialer 互通。仍未完成 `relay_register`/`relay_dial`/`relay_accept` 的 TLS API 接线、Desktop/Android 四通道、staging 和实机验收；当前线上继续只经受信任加密网络/隧道使用。
+1. **P1：relay 共享 token 与传输机密性。** 风险已用 [ADR-141](adr/141-relay-transport-and-token-evolution.md) 完成决策并由 PR #50 合入 `main`：当前 `TRLY1` 和服务级 token 保持兼容，公网直连第一阶段采用显式 TLS 入口和双端口迁移，第一阶段不引入设备级/一次性 token；完整互通、staging rollback 和现场证据完成前不开放裸公网 TCP。PR #61 候选已完成 server transport primitive：`run_relay_server_with_tls` 让 plain/TLS listener 共用 host/pending/semaphore/metrics/shutdown，`load_tls_server_config` 严格加载 TLS 1.3 PEM 链和私钥，CLI 通过 `--tls-listen/--tls-cert/--tls-key` 显式启用，7 个 relay TLS 集成测试覆盖证书失败、no-downgrade、TLS↔TLS bridge、TLS host↔legacy dialer 互通；`cargo deny check advisories licenses bans sources` 已通过。仍未完成 `relay_register`/`relay_dial`/`relay_accept` 的 TLS API 接线、Desktop/Android 四通道、staging 和实机验收；当前线上继续只经受信任加密网络/隧道使用。
 2. **P2：Android 实机配对验收。** 在实体相机、无相机设备和 relay-only 网络各跑一次扫码→保存→连接→重启恢复，记录解析失败、相机权限和 token 持久化结果。
 3. **P2：Android Pro 输入释放回归。** Android unit CI 已覆盖 dispatcher/livedrag 逻辑；仍需 Shizuku 设备断连、held key/touch 和离场回归证据。
 4. **P3：Android updater 取消/断网并发语义。** 增加可控 transport 或真机断网测试，确认取消不会留下可被误识别的 `.part`。

@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | **已拍板；TLS client 与 server listener primitive 已实现，跨端业务迁移未完成** |
+| 状态 | **已拍板；TLS client 与 server listener/shared bridge primitive 已实现，跨端业务迁移未完成** |
 | 日期 | 2026-12-11 |
 | 基线 | `v0.6.13` / `origin/main` `260bbcc` / PR #58 + PR #59 |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
@@ -17,7 +17,7 @@
 - 能监听 relay 链路的攻击者可以窃取 token，之后占用任意 `device_id`、替换路由、制造拒绝服务或消耗连接资源；
 - 盗取 token 不能伪造 Noise 设备身份，因此当前风险是 relay 控制面劫持和可用性风险，不是直接伪造对端会话身份。
 
-现有 `main` relay server 仍以普通 TCP 提供默认 `TRLY1` 控制面；本分支已加入 `run_relay_server_with_tls`，让独立 TLS listener 与 legacy listener 共享 host/pending/semaphore/metrics/shutdown 和 bridge，并由 `load_tls_server_config` 加载 TLS 1.3 PEM 证书链/私钥。PR #58 已加入 client-side TLS 1.3 primitive 和证书 fixture，但 `relay_register` / `relay_dial` / `relay_accept` 的 TLS API 接线和跨端业务接线尚未完成；生产 relay 仍按受信任加密网络或隧道边界运行。
+现有 `main` relay server 仍以普通 TCP 提供默认 `TRLY1` 控制面；PR #61 候选已加入 `run_relay_server_with_tls`，让独立 TLS listener 与 legacy listener 共享 host/pending/semaphore/metrics/shutdown 和 bridge，并由 `load_tls_server_config` 使用 `rustls-pki-types::pem::PemObject` 加载 TLS 1.3 PEM 证书链/私钥。PR #58 已加入 client-side TLS 1.3 primitive 和证书 fixture，但 `relay_register` / `relay_dial` / `relay_accept` 的 TLS API 接线和跨端业务接线尚未完成；生产 relay 仍按受信任加密网络或隧道边界运行。
 
 ## 2. 威胁模型与非目标
 
@@ -83,9 +83,9 @@
 ### 进入代码阶段前
 
 - [ ] 确认公网 relay 是产品目标，而不是当前隧道部署的推测需求；
-- [x] 已为 client-side transport 选定 `rustls`/`tokio-rustls`、Mozilla roots 和标准 DNS/IP 校验；server certificate loading 与 Android 信任库行为仍待 Task 3–4 明确；
+- [x] 已为 client-side transport 选定 `rustls`/`tokio-rustls`、Mozilla roots 和标准 DNS/IP 校验；server certificate loading 已使用 `rustls-pki-types::pem::PemObject`，Android 信任库行为仍待 Task 4 明确；
 - [ ] 为桌面、Android、relay server 写出字段/URI 兼容矩阵；
-- [x] client-side 证书错误 fixture 已由 PR #58 准备；server 双监听 fixture 已覆盖 TLS↔TLS bridge、TLS host↔legacy dialer 共享 rendezvous、TLS listener 明文拒绝和 no-downgrade。
+- [x] client-side 证书错误 fixture 已由 PR #58 准备；server 双监听 fixture 已覆盖 TLS↔TLS bridge、TLS host↔legacy dialer 共享 rendezvous、TLS listener 明文拒绝和 no-downgrade；PEM loader 已覆盖空文件、错误 key、重复 key 和不匹配证书。
 - [ ] `relay_register` / `relay_dial` / `relay_accept`、Desktop/Android 四通道和 staging rollback 仍待补齐。
 
 ### 代码阶段最小切片
