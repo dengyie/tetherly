@@ -1,6 +1,6 @@
 # Tetherly 长期 Review 与修复执行计划
 
-> 本计划从当前 `main` HEAD `74ce5b1`（PR #62 文档 merge）和 TLS 功能基线 `49330a3`（PR #61；包含 PR #59、PR #58、PR #56、PR #55、PR #54、PR #53 与 PR #52）以及 workspace `v0.6.13` 继续执行。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
+> 本计划从当前 `main` HEAD `2110bba`（PR #63 relay TLS wiring merge）和 TLS 功能基线 `49330a3`（PR #61；包含 PR #59、PR #58、PR #56、PR #55、PR #54、PR #53 与 PR #52）以及 workspace `v0.6.13` 继续执行。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
 
 **目标：** 在不扩张产品边界的前提下，按风险优先级持续验证并修复 Tetherly 的协议安全、Android 真机链路、输入释放、更新恢复和音频实时性问题，并让每一轮代码、测试、CI、发布和知识库记录保持一致。
 
@@ -10,7 +10,7 @@
 
 ## 全局约束
 
-- 当前 `origin/main` HEAD 为 `74ce5b142d034b7db3b79b59ca7abc196eff70db`（PR #62 文档 merge），TLS 功能基线为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`（PR #61），发布 tag 仍为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #61 合入后的 main CI `48916524708` 七项检查全部成功，尚未生成新 Release 或部署。
+- 当前 `origin/main` HEAD 为 `2110bbac3f324c4f07da72f034dba63816f013cb`（PR #63 relay TLS wiring merge），TLS 功能基线为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`（PR #61），发布 tag 仍为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #63 合入后的 main CI `48940217229` 首次 Windows Android E2E 时序失败，失败 job 已按协议重跑，尚未生成新 Release 或部署。
 - 主工作树 `/Users/mango/project/tetherly` 受保护；功能工作在独立分支或 worktree，合并前必须先 rebase 最新 `main`。
 - Obsidian vault `/Users/mango/Library/Mobile Documents/iCloud~md~obsidian/Documents/obsidian-note` 只在 `master` 直接修改。
 - 所有文档和代码使用 UTF-8、无 BOM；文档变更必须通过 `python3 .local/bin/doc-check`。
@@ -36,7 +36,7 @@
 - [x] **步骤 3：把长期队列写成执行表。** 每项包含风险等级、代码入口、前置设备或权限、失败证据、验收命令、停止条件和“允许发布/不允许发布”结论。
 - [x] **步骤 4：同步四个 Obsidian canonical 入口。** 速读只保留当前基线、最新 merge、CI、发布状态和队列指针；历史流水保留原文但标记为历史。
 - [x] **步骤 5：验证文档闭环。** 在仓库运行 `git diff --check`；在 vault 运行 `python3 .local/bin/doc-check`；确认 vault 分支为 `master` 且工作树干净。
-- [x] **步骤 6：合入主线并确认合入后 CI。** PR #50、PR #52、PR #53、PR #54、PR #55、PR #56、PR #58、PR #59、PR #61 与 PR #62 已合入 `main`；当前 main HEAD 为文档 merge `74ce5b142d034b7db3b79b59ca7abc196eff70db`，TLS 功能基线仍为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`；PR #61 的 push/PR checks 与合入后 main CI `48916524708` 全部成功。PR #58、PR #61 与 PR #62 均没有生成 TLS Release 资产或线上二进制部署。
+- [x] **步骤 6：合入主线并确认合入后 CI。** PR #50、PR #52、PR #53、PR #54、PR #55、PR #56、PR #58、PR #59、PR #61、PR #62 与 PR #63 已合入 `main`；当前 main HEAD 为 relay TLS wiring merge `2110bbac3f324c4f07da72f034dba63816f013cb`，TLS 功能基线仍为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`；PR #63 的 push/PR checks 全部成功，合入后 main CI `48940217229` 的失败 job 已按协议重跑。PR #58、PR #61、PR #62 与 PR #63 均没有生成 TLS Release 资产或线上二进制部署。
 
 ## 阶段 1：relay token 风险决策
 
@@ -47,7 +47,7 @@
 - [x] **步骤 3：写传输与凭据兼容性决策。** [ADR-141](../../adr/141-relay-transport-and-token-evolution.md) 已拍板：公网第一阶段采用显式 TLS 入口和双端口迁移，保持 `TRLY1` 语义，不做明文降级；第一阶段不引入设备级/一次性 token。PR #58 已完成 client-side TLS fixture 与证书/主机校验，PR #61 已完成 server fixture、共享 bridge、旧客户端互通和严格 PEM loader；滚动升级、staging 和回滚仍是业务迁移前置条件。
 - [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：13/13 通过；PR #61 的 `relay_tls` integration tests 7/7 通过，另有 relay CLI 3/3 通过。它们确认 token 验证、共享 listener/bridge、证书校验和 no-downgrade；仍不证明四通道 Noise 互通或公网部署已完成。
 
-**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，session I/O 由 PR #52 合入，endpoint parser 由 PR #53 合入，TLS client primitive/fixture/security baseline 由 PR #58 合入 `fab71ff`，TLS server listener/shared bridge、严格 PEM loader 和 relay CLI 配置由 PR #61 合入 `49330a3`。该切片通过 13 个 relay unit、7 个 TLS integration、3 个 relay CLI 测试以及 `cargo deny`；PR #61 跨平台检查和合入后的 main CI `48916524708` 均已全绿。`relay_*` API 接线和 Desktop/Android transport wiring 已完成；四通道 Noise 互通、staging rollback 和现场证据仍未实现。在四通道互通、staging rollback 和现场证据通过前，不开放公网监听，也不生成新的发布资产。
+**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，session I/O 由 PR #52 合入，endpoint parser 由 PR #53 合入，TLS client primitive/fixture/security baseline 由 PR #58 合入 `fab71ff`，TLS server listener/shared bridge、严格 PEM loader 和 relay CLI 配置由 PR #61 合入 `49330a3`。该切片通过 13 个 relay unit、7 个 TLS integration、3 个 relay CLI 测试以及 `cargo deny`；PR #63 跨平台检查全部通过；合入后的 main CI `48940217229` 首次 Windows Android E2E 时序失败已按协议只重跑失败 job。`relay_*` API 接线和 Desktop/Android transport wiring 已完成；四通道 Noise 互通、staging rollback 和现场证据仍未实现。在四通道互通、staging rollback 和现场证据通过前，不开放公网监听，也不生成新的发布资产。
 
 ### 阶段 1.1：TLS relay 传输实现
 

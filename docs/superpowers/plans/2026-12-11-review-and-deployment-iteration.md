@@ -63,4 +63,4 @@
 - PR #45 首次 Windows CI 的 OTP 隐私测试失败输出没有保留命中的日志行，历史根因无法确认。原测试在并行 `phase1` integration-test binary 中安装进程级全局 tracing subscriber 并扫描整个捕获缓冲，因而可能接收到同一进程其他用例的日志。跟进将双节点通知 ingest 回归移入独立 `notify_privacy` binary；本地和 Windows 独立用例通过。此修复隔离测试捕获范围，不改变生产日志路径。全工作区 cargo test、fmt、clippy 和 diff check 已通过；新增隐私用例 1/1、调整后的 phase1 9/9。PR #46 push/PR run `48717411565`/`48717417000` 与合入后的 main CI `48719068003` 的全平台检查已通过；merge commit 为 `e5f4be6`。
 - 未结项仍是实体 Android 相机/relay-only/Shizuku 断连、Android updater 取消与离线语义，以及 macOS 音频实时性取证；详见 [`STATUS.md`](../../STATUS.md)。
 
-> **后续边界勘误（2026-12-11）：** 本记录早期将“公网 relay 配置强 token”作为部署要求；当前代码核查确认 `TRLY1` 控制行和共享 token 仍走明文 TCP，强 token 不能抵御链路监听。现行部署边界以 [`STATUS.md`](../../STATUS.md) 和 [`deploy/relay/README.md`](../../deploy/relay/README.md) 为准：在传输加密落地前，relay 只能放在可信加密网络或隧道后。
+> **后续边界勘误（2026-12-11）：** 本记录早期将“公网 relay 配置强 token”作为部署要求；当前代码核查确认 `TRLY1` 控制行和共享 token 仍走明文 TCP，强 token 不能抵御链路监听。现行部署边界以 [`STATUS.md`](../../STATUS.md) 和 [`deploy/relay/README.md`](../../../deploy/relay/README.md) 为准：在传输加密落地前，relay 只能放在可信加密网络或隧道后。
