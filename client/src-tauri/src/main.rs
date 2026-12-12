@@ -1074,15 +1074,15 @@ fn run() {
                 .join("shell-prefs.json");
             handle.manage(traystate::ShellPrefsStore::load_or_default(prefs_path));
 
-            if start_minimized {
-                #[cfg(target_os = "macos")]
-                {
+            #[cfg(target_os = "macos")]
+            {
+                if start_minimized {
                     traymac::record_initial_policy(true);
                     app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                } else {
+                    traymac::record_initial_policy(false);
+                    app.set_activation_policy(tauri::ActivationPolicy::Regular);
                 }
-            } else {
-                #[cfg(target_os = "macos")]
-                traymac::record_initial_policy(false);
             }
             let port = handle.state::<Daemon>().port;
             let notice_seen = std::sync::Mutex::new(tray::NoticeSeen::new());

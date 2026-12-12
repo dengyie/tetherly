@@ -482,6 +482,46 @@ pub fn appkit_panel_refit_in_place(
     AppKitRect { x, y, w: nw, h: nh }
 }
 
+/// Top clearance reserved when anchoring under the cursor in a macOS Fullscreen
+/// Space whose `visibleFrame == frame` and whose status-item rect is offscreen.
+pub const MACOS_FULLSCREEN_MENUBAR_FALLBACK_PT: f64 = 38.0;
+
+/// Filter out zero-sized or offscreen-above-display status item rects reported
+/// while a fullscreen Space's auto-hidden menu bar is retracted or animating.
+pub fn sanitize_macos_anchor_rect(
+    screen: AppKitScreen,
+    anchor: Option<AppKitRect>,
+) -> Option<AppKitRect> {
+    let ar = anchor?;
+    if ar.w > 0.0
+        && ar.h > 0.0
+        && ar.y + ar.h > screen.frame.y
+        && ar.y < screen.frame.y + screen.frame.h - 4.0
+    {
+        Some(ar)
+    } else {
+        None
+    }
+}
+
+/// Effective visible frame for AppKit tray placement/resizing: in a Fullscreen
+/// Space (`visibleFrame == frame`, `top_inset < 1pt`), reserve top clearance
+/// whenever no on-screen status-item anchor rect was obtained.
+pub fn appkit_effective_visible_frame(
+    screen: AppKitScreen,
+    anchor: Option<AppKitRect>,
+) -> AppKitRect {
+    let mut vf = screen.visible_frame;
+    let top_inset = (screen.frame.y + screen.frame.h) - (vf.y + vf.h);
+    if anchor.is_none()
+        && top_inset < 1.0
+        && vf.h > MACOS_FULLSCREEN_MENUBAR_FALLBACK_PT + PANEL_MIN_H
+    {
+        vf.h -= MACOS_FULLSCREEN_MENUBAR_FALLBACK_PT;
+    }
+    vf
+}
+
 /// Refit an ALREADY visible panel to `new_size` in place (Magpie `panelrefit.go`),
 /// keeping its horizontal center and anchored edge stable so overflow panels
 /// never jump when Windows closes the overflow flyout, and bottom-anchored panels
@@ -998,6 +1038,88 @@ mod tests {
                 w: PANEL_W,
                 h: PANEL_H,
             }
+        );
+    }
+
+    #[test]
+    fn appkit_fullscreen_space_sanitizes_anchor_and_reserves_menubar_inset() {
+        let fullscreen = AppKitScreen {
+            frame: AppKitRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1470.0,
+                h: 956.0,
+            },
+            visible_frame: AppKitRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1470.0,
+                h: 956.0,
+            },
+        };
+
+        // Revealed fullscreen menubar status item stays anchored cleanly 6pt below the bar.
+        let revealed_status = AppKitRect {
+            x: 960.0,
+            y: 923.0,
+            w: 28.0,
+            h: 33.0,
+        };
+        let valid_anchor = sanitize_macos_anchor_rect(fullscreen, Some(revealed_status));
+        assert_eq!(valid_anchor, Some(revealed_status));
+        let vf_with_anchor = appkit_effective_visible_frame(fullscreen, valid_anchor);
+        assert_eq!(vf_with_anchor, fullscreen.visible_frame);
+        let placed_anchored = appkit_panel_frame(
+            vf_with_anchor,
+            valid_anchor,
+            (974.0, 940.0),
+            (PANEL_W, PANEL_H),
+            6.0,
+            PANEL_GAP,
+        );
+        assert_eq!(placed_anchored.y + placed_anchored.h, 917.0);
+
+        // Retracted/offscreen menubar status item is filtered out and fallback clearance applies.
+        let offscreen_status = AppKitRect {
+            x: 960.0,
+            y: 956.0,
+            w: 28.0,
+            h: 33.0,
+        };
+        let sanitized_none = sanitize_macos_anchor_rect(fullscreen, Some(offscreen_status));
+        assert_eq!(sanitized_none, None);
+        let vf_fallback = appkit_effective_visible_frame(fullscreen, sanitized_none);
+        assert_eq!(vf_fallback.h, 956.0 - MACOS_FULLSCREEN_MENUBAR_FALLBACK_PT);
+        let placed_fallback = appkit_panel_frame(
+            vf_fallback,
+            sanitized_none,
+            (974.0, 954.0),
+            (PANEL_W, PANEL_H),
+            6.0,
+            PANEL_GAP,
+        );
+        assert!(
+            placed_fallback.y + placed_fallback.h <= 956.0 - MACOS_FULLSCREEN_MENUBAR_FALLBACK_PT
+        );
+
+        // Normal Desktop screen with existing menubar top inset leaves visible_frame untouched.
+        let desktop = AppKitScreen {
+            frame: AppKitRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1512.0,
+                h: 982.0,
+            },
+            visible_frame: AppKitRect {
+                x: 0.0,
+                y: 70.0,
+                w: 1512.0,
+                h: 880.0,
+            },
+        };
+        assert_eq!(
+            appkit_effective_visible_frame(desktop, None),
+            desktop.visible_frame
         );
     }
 }
