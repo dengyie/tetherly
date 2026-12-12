@@ -224,7 +224,11 @@ class TetherlyInputService : AccessibilityService() {
                 is RemoteInputCmd.Key -> {
                     handleKey(cmd)
                 }
-                RemoteInputCmd.Enter -> {}
+                RemoteInputCmd.Enter -> {
+                    if (leftDown || liveDragStroke != null || touchTracks.isNotEmpty() || touchLivePointerId != null) {
+                        handleLeave(closedTouchBatch)
+                    }
+                }
                 RemoteInputCmd.Leave -> {
                     handleLeave(closedTouchBatch)
                 }

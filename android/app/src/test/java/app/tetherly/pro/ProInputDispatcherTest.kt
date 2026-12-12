@@ -1,5 +1,6 @@
 package app.tetherly.pro
 
+import android.os.IBinder
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.InputDevice
@@ -16,7 +17,13 @@ import org.junit.Test
 
 class ProInputDispatcherTest {
     private data class InjectedKey(val action: Int, val keyCode: Int)
-    private data class InjectedMotion(val action: Int, val source: Int)
+    private data class InjectedMotion(
+        val action: Int,
+        val source: Int,
+        val pointerCount: Int = 1,
+        val pointerIds: List<Int> = listOf(0),
+        val displayId: Int = 0,
+    )
 
     @Test
     fun leaveReleasesHeldMouseKeysAndTouches() {
@@ -49,10 +56,10 @@ class ProInputDispatcherTest {
         )
         assertEquals(
             listOf(
-                InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_MOUSE),
-                InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_TOUCHSCREEN),
-                InjectedMotion(MotionEvent.ACTION_CANCEL, InputDevice.SOURCE_MOUSE),
-                InjectedMotion(MotionEvent.ACTION_CANCEL, InputDevice.SOURCE_TOUCHSCREEN),
+                InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_MOUSE, 1, listOf(0), 7),
+                InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_TOUCHSCREEN, 1, listOf(0), 7),
+                InjectedMotion(MotionEvent.ACTION_CANCEL, InputDevice.SOURCE_MOUSE, 1, listOf(0), 7),
+                InjectedMotion(MotionEvent.ACTION_CANCEL, InputDevice.SOURCE_TOUCHSCREEN, 1, listOf(0), 7),
             ),
             motions,
         )
@@ -179,21 +186,286 @@ class ProInputDispatcherTest {
         assertTrue("release raced ahead of the input injection", cancelSawCompletedDown.get())
     }
 
+    @Test
+    fun enterSupersedesOrphanedHeldInputs() {
+        val motions = mutableListOf<InjectedMotion>()
+        val keys = mutableListOf<InjectedKey>()
+        val service = createService(motions, keys)
+        val dispatcher = ProInputDispatcher()
+
+        assertTrue(
+            dispatcher.dispatch(
+                ctx = null,
+                svc = service,
+                events = listOf(
+                    RemoteInputCmd.Button(mask = 1, down = true),
+                    RemoteInputCmd.Key(code = 0x41, down = true, mods = 0),
+                    RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 1000, y = 1000, pressure = 1000),
+                    RemoteInputCmd.Touch(pointerId = 1, action = 0, x = 2000, y = 2000, pressure = 1000),
+                ),
+                displayId = 7,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            ),
+        )
+        motions.clear()
+        keys.clear()
+
+        assertTrue(
+            dispatcher.dispatch(
+                ctx = null,
+                svc = service,
+                events = listOf(
+                    RemoteInputCmd.Enter,
+                    RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 3000, y = 3000, pressure = 1000),
+                ),
+                displayId = 7,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            ),
+        )
+
+        assertEquals(listOf(InjectedKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A)), keys)
+        assertEquals(
+            listOf(
+                InjectedMotion(MotionEvent.ACTION_CANCEL, InputDevice.SOURCE_MOUSE, 1, listOf(0), 7),
+                InjectedMotion(MotionEvent.ACTION_CANCEL, InputDevice.SOURCE_TOUCHSCREEN, 2, listOf(0, 1), 7),
+                InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_TOUCHSCREEN, 1, listOf(0), 7),
+            ),
+            motions,
+        )
+    }
+
+    @Test
+    fun binderDeathMidBatchResetsHeldStateForReconnect() {
+        val motions = mutableListOf<InjectedMotion>()
+        val keys = mutableListOf<InjectedKey>()
+        var calls = 0
+        val dyingService = createService(
+            motions,
+            keys,
+            onMotion = {
+                calls++
+                if (calls == 2) throw RuntimeException("DeadObjectException")
+            },
+        )
+        val dispatcher = ProInputDispatcher()
+
+        val ok = dispatcher.dispatch(
+            ctx = null,
+            svc = dyingService,
+            events = listOf(
+                RemoteInputCmd.Button(mask = 1, down = true),
+                RemoteInputCmd.Key(code = 0x41, down = true, mods = 0),
+                RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 1000, y = 1000, pressure = 1000),
+            ),
+            displayId = 7,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            onScreenOffChanged = {},
+        )
+        assertFalse("dead binder exception must return false", ok)
+
+        val freshMotions = mutableListOf<InjectedMotion>()
+        val freshKeys = mutableListOf<InjectedKey>()
+        val freshService = createService(freshMotions, freshKeys)
+        assertTrue(
+            dispatcher.dispatch(
+                ctx = null,
+                svc = freshService,
+                events = listOf(
+                    RemoteInputCmd.Leave,
+                    RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 4000, y = 4000, pressure = 1000),
+                ),
+                displayId = 7,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            ),
+        )
+        assertTrue("reconnected service must not inherit orphaned key down", freshKeys.isEmpty())
+        assertEquals(
+            listOf(InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_TOUCHSCREEN, 1, listOf(0), 7)),
+            freshMotions,
+        )
+    }
+
+    @Test
+    fun touchGuardsIgnoreUnknownUpAndDuplicateDown() {
+        val motions = mutableListOf<InjectedMotion>()
+        val service = createService(motions, mutableListOf())
+        val dispatcher = ProInputDispatcher()
+
+        assertTrue(
+            dispatcher.dispatch(
+                ctx = null,
+                svc = service,
+                events = listOf(
+                    RemoteInputCmd.Touch(pointerId = 9, action = 2, x = 1000, y = 1000, pressure = 0),
+                    RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 1000, y = 1000, pressure = 1000),
+                    RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 1500, y = 1500, pressure = 1000),
+                ),
+                displayId = 0,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            ),
+        )
+
+        assertEquals(
+            listOf(
+                InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_TOUCHSCREEN, 1, listOf(0), 0),
+                InjectedMotion(MotionEvent.ACTION_MOVE, InputDevice.SOURCE_TOUCHSCREEN, 1, listOf(0), 0),
+            ),
+            motions,
+        )
+    }
+
+    @Test
+    fun coordinatorReleasesVirtualDisplayInputsBeforeDestroyAndResetsOnBinderDeath() {
+        val callLog = mutableListOf<String>()
+        val motions = mutableListOf<InjectedMotion>()
+        val keys = mutableListOf<InjectedKey>()
+        val aliveFlag = AtomicBoolean(true)
+        val svc1 = createService(
+            motions = motions,
+            keys = keys,
+            binderAlive = aliveFlag,
+            callLog = callLog,
+            createdDisplayId = 7,
+        )
+        val coordinator = ProSessionCoordinator()
+        coordinator.onConnected(svc1)
+        assertEquals(7, coordinator.createVirtualDisplay("vd", 1080, 1920, 320, null, ""))
+        assertTrue(
+            coordinator.dispatchInputs(
+                ctx = null,
+                events = listOf(
+                    RemoteInputCmd.Button(mask = 1, down = true),
+                    RemoteInputCmd.Key(code = 0x41, down = true, mods = 0),
+                    RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 1000, y = 1000, pressure = 1000),
+                    RemoteInputCmd.Touch(pointerId = 1, action = 0, x = 2000, y = 2000, pressure = 1000),
+                ),
+                displayId = 7,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            ),
+        )
+        callLog.clear()
+        coordinator.releaseVirtualDisplay(now = 42L)
+
+        val releaseIdx = callLog.indexOf("releaseVirtualDisplay")
+        assertTrue("releaseVirtualDisplay must be called", releaseIdx > 0)
+        assertTrue(
+            "mouse cancel on display 7 must precede releaseVirtualDisplay",
+            callLog.subList(0, releaseIdx).contains("motion:7:${MotionEvent.ACTION_CANCEL}"),
+        )
+        assertTrue(
+            "key up on display 7 must precede releaseVirtualDisplay",
+            callLog.subList(0, releaseIdx).contains("key:7:${KeyEvent.ACTION_UP}"),
+        )
+
+        // Binder death triggers clean reset and reconnect starts with zero inherited held inputs.
+        assertEquals(7, coordinator.createVirtualDisplay("vd2", 1080, 1920, 320, null, ""))
+        assertTrue(
+            coordinator.dispatchInputs(
+                ctx = null,
+                events = listOf(RemoteInputCmd.Key(code = 0x41, down = true, mods = 0)),
+                displayId = 7,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            ),
+        )
+        aliveFlag.set(false)
+        val binderDeadCalled = AtomicBoolean(false)
+        assertFalse(
+            coordinator.dispatchInputs(
+                ctx = null,
+                events = listOf(RemoteInputCmd.Key(code = 0x41, down = false, mods = 0)),
+                displayId = 7,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+                onBinderDead = { binderDeadCalled.set(true) },
+            ),
+        )
+        assertTrue("onBinderDead callback should fire when binder dies", binderDeadCalled.get())
+
+        val freshMotions = mutableListOf<InjectedMotion>()
+        val freshKeys = mutableListOf<InjectedKey>()
+        val freshSvc = createService(freshMotions, freshKeys)
+        coordinator.onConnected(freshSvc)
+        assertTrue(
+            coordinator.dispatchInputs(
+                ctx = null,
+                events = listOf(
+                    RemoteInputCmd.Leave,
+                    RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 5000, y = 5000, pressure = 1000),
+                ),
+                displayId = 0,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            ),
+        )
+        assertTrue("new session must inherit no held keys from dead binder", freshKeys.isEmpty())
+        assertEquals(
+            listOf(InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_TOUCHSCREEN, 1, listOf(0), 0)),
+            freshMotions,
+        )
+    }
+
     private fun createService(
         motions: MutableList<InjectedMotion>,
         keys: MutableList<InjectedKey>,
         acceptInjections: Boolean = true,
         onMotion: (Int) -> Unit = {},
+        binderAlive: AtomicBoolean = AtomicBoolean(true),
+        callLog: MutableList<String>? = null,
+        createdDisplayId: Int = 0,
     ): ITetherlyProService {
+        val binderProxy = Proxy.newProxyInstance(
+            IBinder::class.java.classLoader,
+            arrayOf(IBinder::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "isBinderAlive", "pingBinder" -> binderAlive.get()
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    else -> null
+                }
+            }
+        } as IBinder
         val handler = InvocationHandler { _, method, args ->
             when (method.name) {
+                "asBinder" -> binderProxy
+                "createVirtualDisplay" -> {
+                    callLog?.add("createVirtualDisplay")
+                    createdDisplayId
+                }
+                "releaseVirtualDisplay" -> {
+                    callLog?.add("releaseVirtualDisplay")
+                    Unit
+                }
                 "injectKey" -> {
-                    keys += InjectedKey(args!![1] as Int, args[2] as Int)
+                    val did = args!![0] as Int
+                    val action = args[1] as Int
+                    callLog?.add("key:$did:$action")
+                    keys += InjectedKey(action, args[2] as Int)
                     acceptInjections
                 }
                 "injectMotion" -> {
-                    val action = args!![1] as Int
-                    motions += InjectedMotion(action, args[6] as Int)
+                    val displayId = args!![0] as Int
+                    val action = args[1] as Int
+                    val count = args[2] as Int
+                    val ids = (args[3] as IntArray).take(count)
+                    callLog?.add("motion:$displayId:$action")
+                    motions += InjectedMotion(action, args[6] as Int, count, ids, displayId)
                     onMotion(action)
                     acceptInjections
                 }
