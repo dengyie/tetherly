@@ -1261,6 +1261,7 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
     let apk_bytes_srv = apk_bytes.clone();
     let txt_bytes_srv = txt_bytes.clone();
 
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let (stream, addr) = listener.accept().await.unwrap();
         let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
@@ -1376,6 +1377,13 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
         };
         assert_eq!(done_apk.transfer_id, tid_apk);
         assert_eq!(done_apk.sha256, apk_sha);
+
+        // Keep the control session and listener alive until the test observes
+        // connection and drains `received_files`, preventing a premature EOF
+        // from triggering a reconnect to a closed port.
+        let _ = tokio::time::timeout(Duration::from_secs(30), done_rx).await;
+        drop(sess);
+        drop(listener);
     });
 
     let dir = std::env::temp_dir().join(format!(
@@ -1431,11 +1439,12 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
     // Queue is drained once.
     assert_eq!(handle.take_received_files_json(), "");
 
+    let _ = done_tx.send(());
+    handle.stop();
     tokio::time::timeout(SUBCHANNEL_WAIT, server)
         .await
         .expect("file_and_apk_rx server timed out")
         .unwrap();
-    handle.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1984,6 +1993,8 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
     let hh_slot: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<FileDone>();
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let (ctl_done_tx, ctl_done_rx) = tokio::sync::watch::channel(false);
+    let ctl_offered = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let host_task = tokio::spawn({
         let relay_addr = relay_addr.clone();
@@ -1994,6 +2005,8 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
         let tid_expected = tid_expected.clone();
         let hh_slot = hh_slot.clone();
         let done_tx = done_tx.clone();
+        let ctl_done_rx = ctl_done_rx.clone();
+        let ctl_offered = ctl_offered.clone();
         async move {
             let mut synth_seq = 2000u16;
             while let Ok((rdv_id, channel)) = host_ctrl.next_incoming().await {
@@ -2008,6 +2021,8 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
                 let tid_expected = tid_expected.clone();
                 let hh_slot = hh_slot.clone();
                 let done_tx = done_tx.clone();
+                let mut ctl_done_rx = ctl_done_rx.clone();
+                let ctl_offered = ctl_offered.clone();
 
                 tokio::spawn(async move {
                     let mut stream = relay_accept(
@@ -2025,39 +2040,52 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
                                 .await
                                 .unwrap();
                             *hh_slot.lock().unwrap() = Some(*sess.handshake_hash());
-                            let offer = FileOffer {
-                                transfer_id: tid_expected.clone(),
-                                files: vec![FileMeta {
-                                    name: "relay-doc.txt".into(),
-                                    size: payload.len() as u64,
-                                    sha256: payload_sha,
-                                    bundle: None,
-                                    sha256_trailer: false,
-                                }],
-                            };
-                            sess.send_inner(offer.to_frame().unwrap()).await.unwrap();
+                            if !ctl_offered.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                let offer = FileOffer {
+                                    transfer_id: tid_expected.clone(),
+                                    files: vec![FileMeta {
+                                        name: "relay-doc.txt".into(),
+                                        size: payload.len() as u64,
+                                        sha256: payload_sha,
+                                        bundle: None,
+                                        sha256_trailer: false,
+                                    }],
+                                };
+                                sess.send_inner(offer.to_frame().unwrap()).await.unwrap();
 
-                            let dec = loop {
-                                let f = sess.recv_inner().await.unwrap();
-                                if f.ty == TYPE_FILE_ACCEPT {
-                                    break FileDecision::from_payload(&f.payload).unwrap();
-                                }
-                            };
-                            assert_eq!(dec.transfer_id, tid_expected);
-                            assert!(
-                                dec.reverse_pull,
-                                "relayed phone must request reverse_pull=true"
-                            );
+                                let dec = loop {
+                                    let f = sess.recv_inner().await.unwrap();
+                                    if f.ty == TYPE_FILE_ACCEPT {
+                                        break FileDecision::from_payload(&f.payload).unwrap();
+                                    }
+                                };
+                                assert_eq!(dec.transfer_id, tid_expected);
+                                assert!(
+                                    dec.reverse_pull,
+                                    "relayed phone must request reverse_pull=true"
+                                );
 
-                            let done = loop {
-                                let f = sess.recv_inner().await.unwrap();
-                                if f.ty == TYPE_FILE_DONE {
-                                    break FileDone::from_payload(&f.payload).unwrap();
+                                let done = loop {
+                                    let f = sess.recv_inner().await.unwrap();
+                                    if f.ty == TYPE_FILE_DONE {
+                                        break FileDone::from_payload(&f.payload).unwrap();
+                                    }
+                                };
+                                if let Some(tx) = done_tx.lock().unwrap().take() {
+                                    let _ = tx.send(done);
                                 }
-                            };
-                            if let Some(tx) = done_tx.lock().unwrap().take() {
-                                let _ = tx.send(done);
                             }
+
+                            // Keep the control session open until the test drains
+                            // `received_files` and shuts down, avoiding EOF -> reconnect.
+                            let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                                while !*ctl_done_rx.borrow() {
+                                    if ctl_done_rx.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                            .await;
                         }
                         RelayChannel::File => {
                             let mut magic = [0u8; 4];
@@ -2149,6 +2177,7 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
     assert!(rx_path.starts_with(dir.join("inbox")));
     assert_eq!(std::fs::read(&rx_path).unwrap(), payload);
 
+    let _ = ctl_done_tx.send(true);
     handle.stop();
     let _ = relay_stop_tx.send(true);
     host_task.abort();
