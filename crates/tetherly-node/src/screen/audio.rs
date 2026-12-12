@@ -4,12 +4,202 @@
 //! and pure-Rust sample rate / channel conversion helpers.
 
 #[cfg(any(windows, target_os = "macos"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::Arc;
 use tetherly_core::ScreenAudioFrame;
 #[cfg(any(windows, target_os = "macos"))]
 use tetherly_core::AUDIO_CODEC_PCM_S16LE;
+
+/// Environment variable that enables opt-in CoreAudio callback telemetry (`1`, `true`, `yes`).
+pub const AUDIO_TELEMETRY_ENV: &str = "TETHERLY_AUDIO_TELEMETRY";
+
+/// Parse an opt-in telemetry flag string (`"1"`, `"true"`, `"yes"`, case-insensitive, trimmed).
+pub fn parse_telemetry_flag(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+}
+
+/// Point-in-time snapshot of real-time audio callback measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AudioCallbackSnapshot {
+    pub elapsed_ms: u64,
+    pub callbacks: u64,
+    pub interval_samples: u64,
+    pub min_interval_us: u64,
+    pub max_interval_us: u64,
+    pub avg_interval_us: u64,
+    pub max_duration_us: u64,
+    pub avg_duration_us: u64,
+    pub alloc_events: u64,
+    pub pending_pcm_peak_bytes: u64,
+    pub channel_full_drops: u64,
+    pub underrun_callbacks: u64,
+    pub underrun_silence_bytes: u64,
+    pub overflow_drop_bytes: u64,
+}
+
+/// Lock-free, zero-allocation atomic telemetry collector for audio callbacks.
+#[derive(Debug)]
+pub struct AudioCallbackTelemetry {
+    enabled: bool,
+    callbacks: AtomicU64,
+    last_callback_us: AtomicU64,
+    interval_samples: AtomicU64,
+    min_interval_us: AtomicU64,
+    max_interval_us: AtomicU64,
+    sum_interval_us: AtomicU64,
+    max_duration_us: AtomicU64,
+    sum_duration_us: AtomicU64,
+    alloc_events: AtomicU64,
+    pending_pcm_peak_bytes: AtomicU64,
+    channel_full_drops: AtomicU64,
+    underrun_callbacks: AtomicU64,
+    underrun_silence_bytes: AtomicU64,
+    overflow_drop_bytes: AtomicU64,
+}
+
+impl Default for AudioCallbackTelemetry {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl AudioCallbackTelemetry {
+    /// Construct a collector configured from [`AUDIO_TELEMETRY_ENV`] (default OFF).
+    pub fn from_env() -> Self {
+        let enabled = parse_telemetry_flag(std::env::var(AUDIO_TELEMETRY_ENV).ok().as_deref());
+        Self::new(enabled)
+    }
+
+    /// Construct a collector with explicit enabled state.
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            callbacks: AtomicU64::new(0),
+            last_callback_us: AtomicU64::new(u64::MAX),
+            interval_samples: AtomicU64::new(0),
+            min_interval_us: AtomicU64::new(u64::MAX),
+            max_interval_us: AtomicU64::new(0),
+            sum_interval_us: AtomicU64::new(0),
+            max_duration_us: AtomicU64::new(0),
+            sum_duration_us: AtomicU64::new(0),
+            alloc_events: AtomicU64::new(0),
+            pending_pcm_peak_bytes: AtomicU64::new(0),
+            channel_full_drops: AtomicU64::new(0),
+            underrun_callbacks: AtomicU64::new(0),
+            underrun_silence_bytes: AtomicU64::new(0),
+            overflow_drop_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Fast check whether telemetry recording is active.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Record one real-time callback invocation (zero allocations, zero locks, zero I/O).
+    pub fn record_callback(
+        &self,
+        since_start_us: u64,
+        duration_us: u64,
+        alloc_events: u64,
+        pending_bytes: u64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.callbacks.fetch_add(1, Ordering::Relaxed);
+        let prev = self
+            .last_callback_us
+            .swap(since_start_us, Ordering::Relaxed);
+        if prev != u64::MAX && since_start_us >= prev {
+            let interval = since_start_us - prev;
+            self.interval_samples.fetch_add(1, Ordering::Relaxed);
+            self.min_interval_us.fetch_min(interval, Ordering::Relaxed);
+            self.max_interval_us.fetch_max(interval, Ordering::Relaxed);
+            self.sum_interval_us.fetch_add(interval, Ordering::Relaxed);
+        }
+        self.max_duration_us
+            .fetch_max(duration_us, Ordering::Relaxed);
+        self.sum_duration_us
+            .fetch_add(duration_us, Ordering::Relaxed);
+        if alloc_events > 0 {
+            self.alloc_events.fetch_add(alloc_events, Ordering::Relaxed);
+        }
+        self.pending_pcm_peak_bytes
+            .fetch_max(pending_bytes, Ordering::Relaxed);
+    }
+
+    /// Record a capture frame dropped because the downstream channel was full.
+    pub fn record_channel_full_drop(&self) {
+        if !self.enabled {
+            return;
+        }
+        self.channel_full_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an output callback underrun that padded `silence_bytes` of zeros.
+    pub fn record_underrun(&self, silence_bytes: u64) {
+        if !self.enabled {
+            return;
+        }
+        self.underrun_callbacks.fetch_add(1, Ordering::Relaxed);
+        if silence_bytes > 0 {
+            self.underrun_silence_bytes
+                .fetch_add(silence_bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Record `dropped_bytes` discarded from the player queue due to overflow.
+    pub fn record_overflow_drop(&self, dropped_bytes: u64) {
+        if !self.enabled || dropped_bytes == 0 {
+            return;
+        }
+        self.overflow_drop_bytes
+            .fetch_add(dropped_bytes, Ordering::Relaxed);
+    }
+
+    /// Capture an aggregated snapshot of all counters at `elapsed_ms`.
+    pub fn snapshot(&self, elapsed_ms: u64) -> AudioCallbackSnapshot {
+        let callbacks = self.callbacks.load(Ordering::Relaxed);
+        let interval_samples = self.interval_samples.load(Ordering::Relaxed);
+        let raw_min_interval = self.min_interval_us.load(Ordering::Relaxed);
+        let min_interval_us = if interval_samples == 0 || raw_min_interval == u64::MAX {
+            0
+        } else {
+            raw_min_interval
+        };
+        let max_interval_us = self.max_interval_us.load(Ordering::Relaxed);
+        let sum_interval_us = self.sum_interval_us.load(Ordering::Relaxed);
+        let avg_interval_us = sum_interval_us.checked_div(interval_samples).unwrap_or(0);
+        let max_duration_us = self.max_duration_us.load(Ordering::Relaxed);
+        let sum_duration_us = self.sum_duration_us.load(Ordering::Relaxed);
+        let avg_duration_us = sum_duration_us.checked_div(callbacks).unwrap_or(0);
+
+        AudioCallbackSnapshot {
+            elapsed_ms,
+            callbacks,
+            interval_samples,
+            min_interval_us,
+            max_interval_us,
+            avg_interval_us,
+            max_duration_us,
+            avg_duration_us,
+            alloc_events: self.alloc_events.load(Ordering::Relaxed),
+            pending_pcm_peak_bytes: self.pending_pcm_peak_bytes.load(Ordering::Relaxed),
+            channel_full_drops: self.channel_full_drops.load(Ordering::Relaxed),
+            underrun_callbacks: self.underrun_callbacks.load(Ordering::Relaxed),
+            underrun_silence_bytes: self.underrun_silence_bytes.load(Ordering::Relaxed),
+            overflow_drop_bytes: self.overflow_drop_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
 
 pub const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const TARGET_AUDIO_CHANNELS: u8 = 2;
@@ -950,6 +1140,7 @@ mod mac_audio {
         pending_pcm: Vec<u8>,
         tx: tokio::sync::mpsc::Sender<ScreenAudioFrame>,
         stop: Arc<AtomicBool>,
+        telemetry: AudioCallbackTelemetry,
     }
 
     unsafe extern "C" fn tap_io_proc(
@@ -972,6 +1163,9 @@ mod mac_audio {
         if num_buffers == 0 {
             return 0;
         }
+        let telemetry_enabled = state.telemetry.is_enabled();
+        let cb_start = telemetry_enabled.then(Instant::now);
+        let mut alloc_events: u64 = 1; // `slices` Vec::with_capacity(num_buffers)
         let base_ptr = unsafe { addr_of!((*in_input_data).m_buffers).cast::<CaAudioBuffer>() };
         let mut slices: Vec<&[u8]> = Vec::with_capacity(num_buffers);
         for i in 0..num_buffers {
@@ -987,6 +1181,18 @@ mod mac_audio {
             }
         }
         if slices.is_empty() {
+            if let Some(cb_start) = cb_start {
+                let since_start_us = cb_start
+                    .saturating_duration_since(state.started)
+                    .as_micros() as u64;
+                let duration_us = cb_start.elapsed().as_micros() as u64;
+                state.telemetry.record_callback(
+                    since_start_us,
+                    duration_us,
+                    alloc_events,
+                    state.pending_pcm.len() as u64,
+                );
+            }
             return 0;
         }
         let converted = convert_coreaudio_buffers_to_48k_stereo_s16le(
@@ -996,9 +1202,14 @@ mod mac_audio {
             state.is_float,
             state.is_non_interleaved,
         );
+        if !converted.is_empty() {
+            alloc_events += 1;
+        }
         state.pending_pcm.extend_from_slice(&converted);
+        let pending_bytes = state.pending_pcm.len() as u64;
         while state.pending_pcm.len() >= AUDIO_CHUNK_BYTES {
             let chunk: Vec<u8> = state.pending_pcm.drain(..AUDIO_CHUNK_BYTES).collect();
+            alloc_events += 1;
             let frame = ScreenAudioFrame {
                 seq: state.seq,
                 pts_us: state.started.elapsed().as_micros() as u64,
@@ -1008,11 +1219,28 @@ mod mac_audio {
                 pcm: chunk,
             };
             state.seq = state.seq.saturating_add(1);
-            if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = state.tx.try_send(frame)
-            {
-                state.stop.store(true, Ordering::Relaxed);
-                break;
+            match state.tx.try_send(frame) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    state.telemetry.record_channel_full_drop();
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    state.stop.store(true, Ordering::Relaxed);
+                    break;
+                }
             }
+        }
+        if let Some(cb_start) = cb_start {
+            let since_start_us = cb_start
+                .saturating_duration_since(state.started)
+                .as_micros() as u64;
+            let duration_us = cb_start.elapsed().as_micros() as u64;
+            state.telemetry.record_callback(
+                since_start_us,
+                duration_us,
+                alloc_events,
+                pending_bytes,
+            );
         }
         0
     }
@@ -1255,6 +1483,7 @@ mod mac_audio {
             pending_pcm: Vec::with_capacity(AUDIO_CHUNK_BYTES * 2),
             tx,
             stop: Arc::clone(&stop),
+            telemetry: AudioCallbackTelemetry::from_env(),
         });
         let state_ptr = Box::into_raw(state);
         let mut io_proc_id: *mut c_void = null_mut();
@@ -1281,9 +1510,31 @@ mod mac_audio {
             tracing::warn!(start_status, "coreaudio tap: AudioDeviceStart failed");
         }
 
-        unsafe {
+        let state = unsafe {
             let _ = AudioDeviceDestroyIOProcID(agg_id, io_proc_id);
-            drop(Box::from_raw(state_ptr));
+            Box::from_raw(state_ptr)
+        };
+        if state.telemetry.is_enabled() {
+            let snap = state
+                .telemetry
+                .snapshot(state.started.elapsed().as_millis() as u64);
+            tracing::info!(
+                elapsed_ms = snap.elapsed_ms,
+                callbacks = snap.callbacks,
+                interval_samples = snap.interval_samples,
+                min_interval_us = snap.min_interval_us,
+                max_interval_us = snap.max_interval_us,
+                avg_interval_us = snap.avg_interval_us,
+                max_duration_us = snap.max_duration_us,
+                avg_duration_us = snap.avg_duration_us,
+                alloc_events = snap.alloc_events,
+                pending_pcm_peak_bytes = snap.pending_pcm_peak_bytes,
+                channel_full_drops = snap.channel_full_drops,
+                "coreaudio capture callback telemetry summary"
+            );
+        }
+        drop(state);
+        unsafe {
             let _ = AudioHardwareDestroyAggregateDevice(agg_id);
             let _ = destroy_tap(tap_id);
         }
@@ -1292,6 +1543,8 @@ mod mac_audio {
     struct PlayerShared {
         buf: Mutex<VecDeque<u8>>,
         stopped: AtomicBool,
+        started: Instant,
+        telemetry: AudioCallbackTelemetry,
     }
 
     struct SendAq(AudioQueueRef);
@@ -1312,24 +1565,45 @@ mod mac_audio {
         if shared.stopped.load(Ordering::Relaxed) {
             return;
         }
+        let telemetry_enabled = shared.telemetry.is_enabled();
+        let cb_start = telemetry_enabled.then(Instant::now);
+        let mut pending_bytes: u64 = 0;
         let cap = unsafe { (*in_buf).m_audio_data_bytes_capacity as usize };
         let data_ptr = unsafe { (*in_buf).m_audio_data.cast::<u8>() };
         if cap > 0 && !data_ptr.is_null() {
             let out = unsafe { std::slice::from_raw_parts_mut(data_ptr, cap) };
             if let Ok(mut q) = shared.buf.lock() {
+                if telemetry_enabled {
+                    pending_bytes = q.len() as u64;
+                }
                 let avail = q.len().min(cap);
                 for slot in out.iter_mut().take(avail) {
                     *slot = q.pop_front().unwrap_or(0);
                 }
                 if avail < cap {
                     out[avail..].fill(0);
+                    if telemetry_enabled {
+                        shared.telemetry.record_underrun((cap - avail) as u64);
+                    }
                 }
             } else {
                 out.fill(0);
+                if telemetry_enabled {
+                    shared.telemetry.record_underrun(cap as u64);
+                }
             }
             unsafe { (*in_buf).m_audio_data_byte_size = cap as u32 };
         }
         let _ = unsafe { AudioQueueEnqueueBuffer(in_aq, in_buf, 0, null()) };
+        if let Some(cb_start) = cb_start {
+            let since_start_us = cb_start
+                .saturating_duration_since(shared.started)
+                .as_micros() as u64;
+            let duration_us = cb_start.elapsed().as_micros() as u64;
+            shared
+                .telemetry
+                .record_callback(since_start_us, duration_us, 0, pending_bytes);
+        }
     }
 
     /// macOS AudioToolbox `AudioQueue` 48 kHz stereo S16LE output player.
@@ -1348,6 +1622,8 @@ mod mac_audio {
             let shared = Arc::new(PlayerShared {
                 buf: Mutex::new(VecDeque::with_capacity(AUDIO_CHUNK_BYTES * 8)),
                 stopped: AtomicBool::new(false),
+                started: Instant::now(),
+                telemetry: AudioCallbackTelemetry::from_env(),
             });
             let asbd = AudioStreamBasicDescription {
                 m_sample_rate: TARGET_AUDIO_SAMPLE_RATE as f64,
@@ -1439,6 +1715,9 @@ mod mac_audio {
                 let drop_len = (q.len() + pcm.len()) - MAX_CAP;
                 let n = drop_len.min(q.len());
                 q.drain(..n);
+                if self.shared.telemetry.is_enabled() {
+                    self.shared.telemetry.record_overflow_drop(n as u64);
+                }
             }
             q.extend(pcm);
         }
@@ -1455,6 +1734,27 @@ mod mac_audio {
             }
             if let Some(SendSharedRaw(ptr)) = self.raw_shared.take() {
                 unsafe { drop(Arc::from_raw(ptr)) };
+            }
+            if self.shared.telemetry.is_enabled() {
+                let snap = self
+                    .shared
+                    .telemetry
+                    .snapshot(self.shared.started.elapsed().as_millis() as u64);
+                tracing::info!(
+                    elapsed_ms = snap.elapsed_ms,
+                    callbacks = snap.callbacks,
+                    interval_samples = snap.interval_samples,
+                    min_interval_us = snap.min_interval_us,
+                    max_interval_us = snap.max_interval_us,
+                    avg_interval_us = snap.avg_interval_us,
+                    max_duration_us = snap.max_duration_us,
+                    avg_duration_us = snap.avg_duration_us,
+                    pending_pcm_peak_bytes = snap.pending_pcm_peak_bytes,
+                    underrun_callbacks = snap.underrun_callbacks,
+                    underrun_silence_bytes = snap.underrun_silence_bytes,
+                    overflow_drop_bytes = snap.overflow_drop_bytes,
+                    "coreaudio player callback telemetry summary"
+                );
             }
         }
     }
@@ -1611,5 +1911,136 @@ mod tests {
         let mono_out =
             convert_coreaudio_buffers_to_48k_stereo_s16le(&[&mono], 44_100, 1, false, true);
         assert_eq!(mono_out.len(), 480 * 4);
+    }
+
+    #[test]
+    fn telemetry_flag_parsing_handles_truthy_falsy_and_whitespace() {
+        assert!(!parse_telemetry_flag(None));
+        assert!(!parse_telemetry_flag(Some("")));
+        assert!(!parse_telemetry_flag(Some("   ")));
+        assert!(!parse_telemetry_flag(Some("0")));
+        assert!(!parse_telemetry_flag(Some("false")));
+        assert!(!parse_telemetry_flag(Some("no")));
+        assert!(!parse_telemetry_flag(Some("off")));
+        assert!(!parse_telemetry_flag(Some("2")));
+
+        assert!(parse_telemetry_flag(Some("1")));
+        assert!(parse_telemetry_flag(Some(" 1 \n")));
+        assert!(parse_telemetry_flag(Some("true")));
+        assert!(parse_telemetry_flag(Some("TRUE")));
+        assert!(parse_telemetry_flag(Some("  True  ")));
+        assert!(parse_telemetry_flag(Some("yes")));
+        assert!(parse_telemetry_flag(Some("YeS")));
+        assert!(!AudioCallbackTelemetry::default().is_enabled());
+    }
+
+    #[test]
+    fn disabled_telemetry_is_complete_noop() {
+        let telemetry = AudioCallbackTelemetry::new(false);
+        assert!(!telemetry.is_enabled());
+
+        telemetry.record_callback(10_000, 250, 3, 4_096);
+        telemetry.record_callback(30_000, 500, 2, 8_192);
+        telemetry.record_channel_full_drop();
+        telemetry.record_underrun(1_920);
+        telemetry.record_overflow_drop(3_840);
+
+        let snap = telemetry.snapshot(500);
+        assert_eq!(
+            snap,
+            AudioCallbackSnapshot {
+                elapsed_ms: 500,
+                ..AudioCallbackSnapshot::default()
+            }
+        );
+    }
+
+    #[test]
+    fn telemetry_records_intervals_durations_peaks_and_drops() {
+        let telemetry = AudioCallbackTelemetry::new(true);
+        assert!(telemetry.is_enabled());
+
+        // Callback 1: no previous callback so interval_samples remains 0.
+        telemetry.record_callback(10_000, 100, 2, 3_840);
+        let after_one = telemetry.snapshot(10);
+        assert_eq!(after_one.callbacks, 1);
+        assert_eq!(after_one.interval_samples, 0);
+        assert_eq!(after_one.min_interval_us, 0);
+        assert_eq!(after_one.max_interval_us, 0);
+        assert_eq!(after_one.avg_interval_us, 0);
+        assert_eq!(after_one.max_duration_us, 100);
+        assert_eq!(after_one.avg_duration_us, 100);
+
+        // Callback 2: +20_000 us interval, duration 300 us, higher pending peak.
+        telemetry.record_callback(30_000, 300, 3, 11_520);
+        // Callback 3: +10_000 us interval, duration 200 us, lower pending bytes.
+        telemetry.record_callback(40_000, 200, 1, 7_680);
+        // Callback 4: +30_000 us interval, duration 400 us, zero allocs.
+        telemetry.record_callback(70_000, 400, 0, 1_920);
+
+        telemetry.record_channel_full_drop();
+        telemetry.record_channel_full_drop();
+        telemetry.record_underrun(960);
+        telemetry.record_underrun(1_920);
+        telemetry.record_underrun(0);
+        telemetry.record_overflow_drop(3_840);
+        telemetry.record_overflow_drop(0);
+        telemetry.record_overflow_drop(1_280);
+
+        let snap = telemetry.snapshot(75);
+        assert_eq!(snap.elapsed_ms, 75);
+        assert_eq!(snap.callbacks, 4);
+        assert_eq!(snap.interval_samples, 3);
+        assert_eq!(snap.min_interval_us, 10_000);
+        assert_eq!(snap.max_interval_us, 30_000);
+        assert_eq!(snap.avg_interval_us, 20_000);
+        assert_eq!(snap.max_duration_us, 400);
+        assert_eq!(snap.avg_duration_us, 250);
+        assert_eq!(snap.alloc_events, 6);
+        assert_eq!(snap.pending_pcm_peak_bytes, 11_520);
+        assert_eq!(snap.channel_full_drops, 2);
+        assert_eq!(snap.underrun_callbacks, 3);
+        assert_eq!(snap.underrun_silence_bytes, 2_880);
+        assert_eq!(snap.overflow_drop_bytes, 5_120);
+    }
+
+    #[test]
+    fn telemetry_concurrent_atomic_updates_preserve_exact_totals_and_peak() {
+        use std::sync::Arc;
+
+        let telemetry = Arc::new(AudioCallbackTelemetry::new(true));
+        let threads = 4u64;
+        let iters = 250u64;
+        let mut handles = Vec::new();
+
+        for t in 0..threads {
+            let tel = Arc::clone(&telemetry);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..iters {
+                    let ts = (t * iters + i + 1) * 1_000;
+                    let duration = 50 + ((t + i) % 25);
+                    let pending = (t + 1) * 1_000 + i;
+                    tel.record_callback(ts, duration, 2, pending);
+                    tel.record_channel_full_drop();
+                    tel.record_underrun(128);
+                    tel.record_overflow_drop(256);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let total_calls = threads * iters;
+        let snap = telemetry.snapshot(1_000);
+        assert_eq!(snap.callbacks, total_calls);
+        assert_eq!(snap.alloc_events, total_calls * 2);
+        assert_eq!(snap.pending_pcm_peak_bytes, threads * 1_000 + (iters - 1));
+        assert_eq!(snap.max_duration_us, 50 + 24);
+        assert_eq!(snap.channel_full_drops, total_calls);
+        assert_eq!(snap.underrun_callbacks, total_calls);
+        assert_eq!(snap.underrun_silence_bytes, total_calls * 128);
+        assert_eq!(snap.overflow_drop_bytes, total_calls * 256);
     }
 }
