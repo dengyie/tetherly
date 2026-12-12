@@ -81,7 +81,7 @@
 - [x] Update Desktop relay registration/incoming dispatch and Android control, remote desktop, mirror, input, and file relay paths to accept `RelayStream` through the existing `SessionIo`/`AsyncRead`/`AsyncWrite` boundaries.
 - [x] Keep reconnect and subchannel dialing on the same explicit endpoint; certificate failure remains a connection error with no plaintext retry.
 - [x] Run targeted Android parser/store tests, the relay API implementation path's TLS register→dial→accept bridge regression, relay TLS fixtures, Node/Android checks, and Node relay tests.
-- [ ] Run full four-channel Noise integration and physical desktop/Android relay-only acceptance.
+- [x] Run local four-channel Noise IK integration for Control/Screen/Input/File; physical desktop/Android relay-only acceptance remains manual-required.
 
 ## Task 5: Prove compatibility and deployment rollback — **open**
 

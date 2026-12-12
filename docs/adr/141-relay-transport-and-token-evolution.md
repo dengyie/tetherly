@@ -4,7 +4,7 @@
 |---|---|
 | 状态 | **已拍板；TLS client/server transport 与 Desktop/Android wiring 已实现，四通道、staging 和实机验收未完成** |
 | 日期 | 2026-12-11 |
-| 基线 | `v0.6.13` / `origin/main` HEAD `2110bba` / TLS feature baseline `49330a3` / PR #58 + PR #59 + PR #61 + PR #62 + PR #63 |
+| 基线 | `v0.6.13` / `origin/main` HEAD `67f4325`（PR #64 文档同步）/ PR #63 product merge `2110bba` / TLS feature baseline `49330a3` / PR #58 + PR #59 + PR #61 + PR #62 + PR #63 |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
 
 ## 1. 背景与证据
@@ -86,7 +86,7 @@
 - [x] 已为 client-side transport 选定 `rustls`/`tokio-rustls`、Mozilla roots 和标准 DNS/IP 校验；server certificate loading 已使用 `rustls-pki-types::pem::PemObject`；Android 复用 Rust client 的标准验证配置，实体设备验收仍待完成；
 - [ ] 为桌面、Android、relay server 写出字段/URI 兼容矩阵；
 - [x] client-side 证书错误 fixture 已由 PR #58 准备；server 双监听 fixture 已覆盖 TLS↔TLS bridge、TLS host↔legacy dialer 共享 rendezvous、TLS listener 明文拒绝和 no-downgrade；PEM loader 已覆盖空文件、错误 key、重复 key 和不匹配证书。
-- [ ] 四通道 Noise 端到端、Desktop/Android 实机验收和 staging rollback 仍待补齐；`relay_register` / `relay_dial` / `relay_accept` 的 TLS API 接线已完成。
+- [x] 四通道 Noise IK 的 Control/Screen/Input/File 本地回归已补齐；仍待 Desktop/Android 实机验收和 staging rollback；`relay_register` / `relay_dial` / `relay_accept` 的 TLS API 接线已完成。
 
 ### 代码阶段最小切片
 
@@ -100,4 +100,4 @@
 
 ## 6. 当前结论
 
-本 ADR 的决策和边界已落地到 client/server transport 与业务接线：`RelayStream`、TLS 1.3 client/server config、标准 DNS/IP 校验、证书失败、no-downgrade、双监听 bridge fixture、relay API 的 TLS register→dial→accept implementation path 回归、Desktop/Android relay wiring 和 pairing/storage 保留均已完成；这不等于 TLS relay 已完整可用。当前线上 relay 继续按 `deploy/relay/README.md` 的受信任加密网络/隧道要求运行；没有四通道跨端互通、staging rollback 和现场证据前，不新增 Release 资产或生产部署。下一轮是四通道 Noise 互通、staging 和设备验收，并保持旧 listener 可回滚。
+本 ADR 的决策和边界已落地到 client/server transport 与业务接线：`RelayStream`、TLS 1.3 client/server config、标准 DNS/IP 校验、证书失败、no-downgrade、双监听 bridge fixture、relay API 的 TLS register→dial→accept implementation path 回归、Desktop/Android relay wiring 和 pairing/storage 保留均已完成；这不等于 TLS relay 已完整可用。当前线上 relay 继续按 `deploy/relay/README.md` 的受信任加密网络/隧道要求运行；没有 staging rollback 和现场证据前，不新增 Release 资产或生产部署。下一轮是 staging 和设备验收，并保持旧 listener 可回滚。

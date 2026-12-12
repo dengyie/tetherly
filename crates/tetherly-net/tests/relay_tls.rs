@@ -1,15 +1,22 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use rcgen::{CertificateParams, DistinguishedName, DnType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig};
+use tetherly_core::frame::{ping, pong, TYPE_PING, TYPE_PONG};
+use tetherly_core::ports::{Clock, MemoryTrustStore, SystemClock};
+use tetherly_core::session::LockoutTable;
+use tetherly_core::TcpLimiter;
+use tetherly_crypto::Identity;
 use tetherly_net::relay::{
     connect_relay_tls, load_tls_server_config, relay_dial, run_relay_server_with_tls,
-    tls_client_config_with_roots, RelayChannel, RelayServerConfig, RelayServerStats,
+    tls_client_config_with_roots, RelayChannel, RelayServerConfig, RelayServerStats, RelayStream,
     RELAY_HANDSHAKE_TIMEOUT,
 };
+use tetherly_net::session::{accept_session, dial_session, SessionConfig, HANDSHAKE_TIMEOUT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -234,6 +241,108 @@ where
     stream.flush().await.expect("control flush");
 }
 
+async fn open_tls_channel(
+    host: &mut RelayStream,
+    endpoint: &str,
+    client_config: Arc<rustls::ClientConfig>,
+    target_device_id: &str,
+    channel: RelayChannel,
+    token: &str,
+) -> (RelayStream, RelayStream) {
+    let mut dialer = connect_relay_tls(endpoint, client_config.clone(), Duration::from_secs(2))
+        .await
+        .expect("TLS dialer connection");
+    write_control_line(
+        &mut dialer,
+        &format!(
+            "TRLY1 DIAL {target_device_id} {} {token}\n",
+            channel.as_str()
+        ),
+    )
+    .await;
+
+    let incoming = read_control_line(host).await;
+    let parts: Vec<&str> = incoming.trim_end().split(' ').collect();
+    assert_eq!(
+        parts.as_slice().get(0..2),
+        Some(["TRLY1", "INCOMING"].as_slice())
+    );
+    assert_eq!(parts.get(3).copied(), Some(channel.as_str()));
+    let rendezvous = parts[2];
+
+    let mut accepter = connect_relay_tls(endpoint, client_config, Duration::from_secs(2))
+        .await
+        .expect("TLS accepter connection");
+    write_control_line(
+        &mut accepter,
+        &format!("TRLY1 ACCEPT {rendezvous} {token}\n"),
+    )
+    .await;
+    assert_eq!(read_control_line(&mut accepter).await, "TRLY1 OK\n");
+    assert_eq!(read_control_line(&mut dialer).await, "TRLY1 OK\n");
+    (dialer, accepter)
+}
+
+fn noise_config(
+    identity: Identity,
+    name: &str,
+    trust: Arc<Mutex<MemoryTrustStore>>,
+    pin: Option<[u8; 8]>,
+    resume_only: bool,
+    screen_only: bool,
+    caps: Option<Vec<String>>,
+) -> SessionConfig {
+    SessionConfig {
+        identity,
+        name: name.into(),
+        platform: "linux".into(),
+        trust,
+        lockout: Arc::new(Mutex::new(LockoutTable::default())),
+        tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
+        pin,
+        pin_created_ms: SystemClock.unix_ms(),
+        clock: Arc::new(SystemClock),
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        hello_override: None,
+        resume_only,
+        screen_only,
+        caps,
+    }
+}
+
+async fn prove_tls_noise_channel(
+    dialer: RelayStream,
+    accepter: RelayStream,
+    client_cfg: SessionConfig,
+    host_cfg: SessionConfig,
+    sequence: u64,
+) {
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 1));
+    let host_task = tokio::spawn(async move {
+        let mut session = accept_session(accepter, peer_addr, &host_cfg)
+            .await
+            .expect("TLS relay Noise accept");
+        let frame = session.recv_inner().await.expect("TLS relay Noise receive");
+        assert_eq!(frame.ty, TYPE_PING);
+        session
+            .send_inner(pong(sequence))
+            .await
+            .expect("TLS relay Noise reply");
+    });
+
+    let mut client = dial_session(dialer, peer_addr, &client_cfg)
+        .await
+        .expect("TLS relay Noise dial");
+    client
+        .send_inner(ping(sequence))
+        .await
+        .expect("TLS relay Noise send");
+    let reply = client.recv_inner().await.expect("TLS relay Noise response");
+    assert_eq!(reply.ty, TYPE_PONG);
+    assert_eq!(reply.payload, sequence.to_be_bytes());
+    host_task.await.expect("TLS relay Noise host task");
+}
+
 #[tokio::test]
 async fn tls_listener_shares_state_with_plain_listener_and_bridges_bytes() {
     let plain_listener = TcpListener::bind("127.0.0.1:0")
@@ -448,6 +557,125 @@ async fn tls_listener_shares_state_with_plain_listener_and_bridges_bytes() {
         3
     );
     let _ = shutdown_tx.send(true);
+    server_task
+        .await
+        .expect("relay task join")
+        .expect("relay server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_relay_carries_noise_sessions_for_all_channels() {
+    let plain_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("plain listener");
+    let tls_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("TLS listener");
+    let tls_addr = tls_listener.local_addr().expect("TLS address");
+    let (server, root) = server_material(&["localhost"], false);
+    let client_config = tls_client_config_with_roots(roots(root)).expect("client config");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(run_relay_server_with_tls(
+        plain_listener,
+        Some((tls_listener, server)),
+        RelayServerConfig {
+            token: Some("noise-tls-token".into()),
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+        shutdown_rx,
+        Arc::new(RelayServerStats::default()),
+    ));
+    let endpoint = format!("relay+tls://localhost:{}", tls_addr.port());
+
+    let mut host = connect_relay_tls(&endpoint, client_config.clone(), Duration::from_secs(2))
+        .await
+        .expect("TLS host connection");
+    write_control_line(&mut host, "TRLY1 REGISTER noise-host noise-tls-token\n").await;
+    assert_eq!(read_control_line(&mut host).await, "TRLY1 REGISTERED\n");
+
+    let host_identity = Identity::from_secrets([0x71; 32], [0x72; 32]);
+    let client_identity = Identity::from_secrets([0x81; 32], [0x82; 32]);
+    let host_trust = Arc::new(Mutex::new(MemoryTrustStore::default()));
+    let client_trust = Arc::new(Mutex::new(MemoryTrustStore::default()));
+    let pin = tetherly_core::pin::parse_pin("25170394").expect("test PIN");
+
+    let (control_dialer, control_accepter) = open_tls_channel(
+        &mut host,
+        &endpoint,
+        client_config.clone(),
+        "noise-host",
+        RelayChannel::Control,
+        "noise-tls-token",
+    )
+    .await;
+    prove_tls_noise_channel(
+        control_dialer,
+        control_accepter,
+        noise_config(
+            client_identity.clone(),
+            "noise-client",
+            client_trust.clone(),
+            Some(pin),
+            false,
+            false,
+            None,
+        ),
+        noise_config(
+            host_identity.clone(),
+            "noise-host",
+            host_trust.clone(),
+            Some(pin),
+            false,
+            false,
+            None,
+        ),
+        1,
+    )
+    .await;
+
+    for (sequence, channel, caps, screen_only) in [
+        (2, RelayChannel::Screen, vec!["screen".to_string()], true),
+        (3, RelayChannel::Input, vec!["input".to_string()], false),
+        (4, RelayChannel::File, vec!["file".to_string()], false),
+    ] {
+        let (dialer, accepter) = open_tls_channel(
+            &mut host,
+            &endpoint,
+            client_config.clone(),
+            "noise-host",
+            channel,
+            "noise-tls-token",
+        )
+        .await;
+        prove_tls_noise_channel(
+            dialer,
+            accepter,
+            noise_config(
+                client_identity.clone(),
+                "noise-client",
+                client_trust.clone(),
+                None,
+                true,
+                screen_only,
+                Some(caps.clone()),
+            ),
+            noise_config(
+                host_identity.clone(),
+                "noise-host",
+                host_trust.clone(),
+                None,
+                true,
+                screen_only,
+                Some(caps),
+            ),
+            sequence,
+        )
+        .await;
+    }
+
+    drop(host);
+    shutdown_tx.send(true).expect("relay shutdown");
     server_task
         .await
         .expect("relay task join")
