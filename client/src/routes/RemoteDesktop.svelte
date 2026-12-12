@@ -39,6 +39,7 @@
     STREAM_STALL_MS,
   } from "../lib/remote/pump";
   import { DEVICE_ACTION } from "../lib/remote/phoneMirror";
+  import { loadRdPrefs, resolveRdPrefs, saveRdPrefs } from "../lib/remote/prefs";
   import { WebCodecsH264Player } from "../lib/remote/webcodecs";
   import { listenFileDrops } from "../lib/shelf";
   import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
@@ -105,53 +106,18 @@
 
   const onlineTrusted = $derived(devices.filter((d) => d.trusted && !d.blocked && d.online));
 
-  const RD_PREFS_KEY = "tetherly-rd-prefs";
   const AUTO_RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 12000];
-
-  type RdPrefs = {
-    autoReconnect?: boolean;
-    hideLocalCursor?: boolean;
-    fitToContainer?: boolean;
-    zoomPct?: number;
-    keymap?: string;
-  };
-
-  function loadRdPrefs(): RdPrefs {
-    if (typeof localStorage === "undefined") return {};
-    try {
-      const raw = localStorage.getItem(RD_PREFS_KEY);
-      if (!raw) return {};
-      const parsed = JSON.parse(raw) as RdPrefs;
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-
-  function saveRdPrefs(prefs: RdPrefs) {
-    if (typeof localStorage === "undefined") return;
-    try {
-      localStorage.setItem(RD_PREFS_KEY, JSON.stringify(prefs));
-    } catch {
-      // ignore quota / restricted storage
-    }
-  }
-
-  const initialPrefs = loadRdPrefs();
+  const initialPrefs = resolveRdPrefs(loadRdPrefs());
 
   let selectedPeer = $state("");
   let preset = $state("smooth");
-  let keymap = $state(typeof initialPrefs.keymap === "string" ? initialPrefs.keymap : "auto");
+  let keymap = $state(initialPrefs.keymap);
   let keyboardEnabled = $state(true);
   let viewOnly = $state(false);
-  let hideLocalCursor = $state(Boolean(initialPrefs.hideLocalCursor));
-  let autoReconnect = $state(Boolean(initialPrefs.autoReconnect));
-  let zoomPct = $state(
-    typeof initialPrefs.zoomPct === "number" && initialPrefs.zoomPct >= 50 && initialPrefs.zoomPct <= 200
-      ? initialPrefs.zoomPct
-      : 100,
-  );
-  let fitToContainer = $state(initialPrefs.fitToContainer !== undefined ? Boolean(initialPrefs.fitToContainer) : true);
+  let hideLocalCursor = $state(initialPrefs.hideLocalCursor);
+  let autoReconnect = $state(initialPrefs.autoReconnect);
+  let zoomPct = $state(initialPrefs.zoomPct);
+  let fitToContainer = $state(initialPrefs.fitToContainer);
 
   $effect(() => {
     saveRdPrefs({
