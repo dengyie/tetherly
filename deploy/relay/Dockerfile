@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.85-bookworm AS builder
+# Keep the relay container compiler aligned with rust-toolchain.toml and CI.
+# A different compiler here can produce a binary that is not reproducible from
+# the release workflow even when Cargo.lock is unchanged.
+FROM rust:1.100-bookworm AS builder
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p tetherly-node --bin tetherly-relay
