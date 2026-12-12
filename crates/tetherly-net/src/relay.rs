@@ -10,12 +10,10 @@
 use crate::codec::SessionRead;
 use crate::error::NetError;
 use crate::session::SessionIo;
-use rustls::pki_types::{PrivateKeyDer, ServerName};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -200,38 +198,26 @@ pub fn load_tls_server_config(
     certificate_chain_path: impl AsRef<Path>,
     private_key_path: impl AsRef<Path>,
 ) -> Result<Arc<ServerConfig>, NetError> {
-    let cert_file = File::open(certificate_chain_path.as_ref()).map_err(NetError::Io)?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certificates: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certificates: Vec<_> = CertificateDer::pem_file_iter(certificate_chain_path.as_ref())
+        .map_err(pem_error)?
         .collect::<Result<_, _>>()
-        .map_err(NetError::Io)?;
+        .map_err(pem_error)?;
     if certificates.is_empty() {
         return Err(io_invalid_input("relay: certificate chain is empty"));
     }
 
-    let key_file = File::open(private_key_path.as_ref()).map_err(NetError::Io)?;
-    let mut key_reader = BufReader::new(key_file);
-    let mut private_key = None;
-    for item in std::iter::from_fn(|| rustls_pemfile::read_one(&mut key_reader).transpose()) {
-        let item = item.map_err(NetError::Io)?;
-        let candidate = match item {
-            rustls_pemfile::Item::Pkcs1Key(key) => PrivateKeyDer::Pkcs1(key),
-            rustls_pemfile::Item::Pkcs8Key(key) => PrivateKeyDer::Pkcs8(key),
-            rustls_pemfile::Item::Sec1Key(key) => PrivateKeyDer::Sec1(key),
-            rustls_pemfile::Item::X509Certificate(_)
-            | rustls_pemfile::Item::SubjectPublicKeyInfo(_)
-            | rustls_pemfile::Item::Crl(_)
-            | rustls_pemfile::Item::Csr(_) => continue,
-            _ => continue,
-        };
-        if private_key.replace(candidate).is_some() {
-            return Err(io_invalid_input(
-                "relay: private key file must contain exactly one private key",
-            ));
-        }
+    let mut key_iter =
+        PrivateKeyDer::pem_file_iter(private_key_path.as_ref()).map_err(pem_error)?;
+    let private_key = key_iter
+        .next()
+        .transpose()
+        .map_err(pem_error)?
+        .ok_or_else(|| io_invalid_input("relay: private key is missing"))?;
+    if key_iter.next().transpose().map_err(pem_error)?.is_some() {
+        return Err(io_invalid_input(
+            "relay: private key file must contain exactly one private key",
+        ));
     }
-    let private_key =
-        private_key.ok_or_else(|| io_invalid_input("relay: private key is missing"))?;
 
     let config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -248,6 +234,16 @@ fn tls_error(error: impl std::fmt::Display) -> NetError {
         std::io::ErrorKind::InvalidData,
         format!("relay TLS handshake failed: {error}"),
     ))
+}
+
+fn pem_error(error: rustls::pki_types::pem::Error) -> NetError {
+    match error {
+        rustls::pki_types::pem::Error::Io(error) => NetError::Io(error),
+        error => NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("relay: invalid TLS PEM: {error}"),
+        )),
+    }
 }
 
 /// Connect to an explicitly selected `relay+tls://` endpoint.

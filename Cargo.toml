@@ -60,7 +60,6 @@ proptest = "1"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"] }
 webpki-roots = "=0.26.11"
-rustls-pemfile = "=2.2.0"
 
 [package]
 name = "tetherly"
