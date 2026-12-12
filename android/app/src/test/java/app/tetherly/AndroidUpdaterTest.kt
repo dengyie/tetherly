@@ -1,5 +1,20 @@
 package app.tetherly
 
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.SocketTimeoutException
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -76,5 +91,461 @@ class AndroidUpdaterTest {
         assertNotNull(meta?.apkAsset)
         assertNotNull(meta?.sha256Asset)
         assertEquals(12345678L, meta?.apkAsset?.size)
+    }
+
+    @Test
+    fun cancelAtAllFourCheckpointsCleansPartAndAllowsRetry() = runBlocking {
+        val updatesDir = Files.createTempDirectory("tetherly-upd-cancel").toFile()
+        try {
+            val payload = ByteArray(16_384) { (it % 251).toByte() }
+            val digest = sha256Hex(payload)
+            val meta = sampleRelease("v0.6.14", payload.size.toLong())
+            val sumsUrl = meta.sha256Asset!!.downloadUrl
+            val apkUrl = meta.apkAsset!!.downloadUrl
+            val latestUrl = "https://api.github.com/repos/dengyie/tetherly/releases/latest"
+
+            // (a) Cancel right before/during SHA256SUMS fetch.
+            val sumsStarted = CountDownLatch(1)
+            val sumsClosed = CountDownLatch(1)
+            lateinit var engine: AndroidUpdateEngine
+            val transport = FakeTransport { url, _ ->
+                when (url) {
+                    sumsUrl -> {
+                        sumsStarted.countDown()
+                        UpdateHttpResponse(
+                            code = 200,
+                            contentLength = -1,
+                            headers = emptyMap(),
+                            bodyStream = {
+                                object : InputStream() {
+                                    override fun read(): Int {
+                                        sumsClosed.await(2, TimeUnit.SECONDS)
+                                        throw IOException("aborted")
+                                    }
+                                }
+                            },
+                            close = { sumsClosed.countDown() },
+                        )
+                    }
+                    else -> error("unexpected url $url")
+                }
+            }
+            engine = newEngine(updatesDir, transport, currentVersion = "0.6.13")
+            val j1 = engine.downloadAndInstall(meta)!!
+            assertTrue(sumsStarted.await(2, TimeUnit.SECONDS))
+            engine.cancel()
+            j1.join()
+            assertEquals(AndroidUpdatePhase.Available(meta), engine.state.value.phase)
+            assertNoTempOrApkFiles(updatesDir)
+
+            // (b) Cancel mid-APK download while stream is blocked on second chunk.
+            val midReadReached = CountDownLatch(1)
+            val midStreamClosed = CountDownLatch(1)
+            val sumsText = "$digest  ${AndroidUpdateLogic.APK_ASSET_NAME}\n"
+            val midTransport = FakeTransport { url, _ ->
+                when (url) {
+                    sumsUrl -> textResponse(200, sumsText)
+                    apkUrl -> UpdateHttpResponse(
+                        code = 200,
+                        contentLength = payload.size.toLong(),
+                        headers = emptyMap(),
+                        bodyStream = {
+                            object : InputStream() {
+                                private var sentFirst = false
+                                override fun read(): Int = throw UnsupportedOperationException()
+                                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                    if (!sentFirst) {
+                                        sentFirst = true
+                                        val firstLen = minOf(len, 1024)
+                                        System.arraycopy(payload, 0, b, off, firstLen)
+                                        return firstLen
+                                    }
+                                    midReadReached.countDown()
+                                    midStreamClosed.await(2, TimeUnit.SECONDS)
+                                    throw IOException("closed")
+                                }
+                            }
+                        },
+                        close = { midStreamClosed.countDown() },
+                    )
+                    else -> error("unexpected url $url")
+                }
+            }
+            val midEngine = newEngine(updatesDir, midTransport, currentVersion = "0.6.13")
+            val j2 = midEngine.downloadAndInstall(meta)!!
+            assertTrue(midReadReached.await(2, TimeUnit.SECONDS))
+            midEngine.cancel()
+            j2.join()
+            assertEquals(AndroidUpdatePhase.Available(meta), midEngine.state.value.phase)
+            assertNoTempOrApkFiles(updatesDir)
+
+            // (c) Cancel right before SHA-256 verification (during close of APK stream at EOF).
+            lateinit var cEngine: AndroidUpdateEngine
+            val cTransport = FakeTransport { url, _ ->
+                when (url) {
+                    sumsUrl -> textResponse(200, sumsText)
+                    apkUrl -> UpdateHttpResponse(
+                        code = 200,
+                        contentLength = payload.size.toLong(),
+                        headers = emptyMap(),
+                        bodyStream = { ByteArrayInputStream(payload) },
+                        close = { cEngine.cancel() },
+                    )
+                    else -> error("unexpected url $url")
+                }
+            }
+            cEngine = newEngine(updatesDir, cTransport, currentVersion = "0.6.13")
+            val j3 = cEngine.downloadAndInstall(meta)!!
+            j3.join()
+            assertEquals(AndroidUpdatePhase.Available(meta), cEngine.state.value.phase)
+            assertNoTempOrApkFiles(updatesDir)
+
+            // (d) Cancel right before final promote check; use empty close-hook after checkForUpdate + retry succeed.
+            lateinit var dEngine: AndroidUpdateEngine
+            val dTransport = FakeTransport { url, _ ->
+                when (url) {
+                    latestUrl -> textResponse(200, sampleReleaseJson("v0.6.14", payload.size.toLong()))
+                    sumsUrl -> {
+                        // Cancel when SHA256SUMS finishes reading, just before Verifying / promote if already read APK.
+                        textResponse(200, sumsText)
+                    }
+                    apkUrl -> UpdateHttpResponse(
+                        code = 200,
+                        contentLength = payload.size.toLong(),
+                        headers = emptyMap(),
+                        bodyStream = { ByteArrayInputStream(payload) },
+                        close = { },
+                    )
+                    else -> error("unexpected url $url")
+                }
+            }
+            // Intercept clockMs during final progress emit to cancel before Verifying/promote, then retry cleanly.
+            val cancelOnDownloadEmit = AtomicInteger(1)
+            lateinit var dClockEngine: AndroidUpdateEngine
+            val nowVal = AtomicLong(1_000L)
+            dClockEngine = newEngine(
+                updatesDir = updatesDir,
+                transport = dTransport,
+                currentVersion = "0.6.13",
+                clockMs = {
+                    val v = nowVal.addAndGet(500L)
+                    if (cancelOnDownloadEmit.compareAndSet(1, 0)) {
+                        dClockEngine.cancel()
+                    }
+                    v
+                },
+            )
+            val j4 = dClockEngine.downloadAndInstall(meta)!!
+            j4.join()
+            assertEquals(AndroidUpdatePhase.Available(meta), dClockEngine.state.value.phase)
+            assertNoTempOrApkFiles(updatesDir)
+
+            // Retry after cancellation succeeds cleanly to ReadyToInstall.
+            val jRetry = dClockEngine.downloadAndInstall(meta)!!
+            jRetry.join()
+            val phase = dClockEngine.state.value.phase
+            assertTrue("expected ReadyToInstall on retry, got $phase", phase is AndroidUpdatePhase.ReadyToInstall)
+            val ready = phase as AndroidUpdatePhase.ReadyToInstall
+            assertNull(AndroidUpdateLogic.validateInstallableApkFile(ready.apkFile))
+            assertTrue(ready.apkFile.exists())
+            assertEquals(0, updatesDir.listFiles { f -> f.name.endsWith(".part") }?.size ?: 0)
+        } finally {
+            updatesDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun truncatedStreamTimeoutAndNetworkDisconnectCleanPartAndNeverMarkReady() = runBlocking {
+        val updatesDir = Files.createTempDirectory("tetherly-upd-err").toFile()
+        try {
+            val payload = ByteArray(8192) { (it * 3 % 251).toByte() }
+            val meta = sampleRelease("v0.6.14", payload.size.toLong())
+            val sumsText = "${sha256Hex(payload)}  ${AndroidUpdateLogic.APK_ASSET_NAME}\n"
+
+            val modes = listOf("truncated", "timeout", "reset")
+            for (mode in modes) {
+                val transport = FakeTransport { url, _ ->
+                    when (url) {
+                        meta.sha256Asset!!.downloadUrl -> textResponse(200, sumsText)
+                        meta.apkAsset!!.downloadUrl -> UpdateHttpResponse(
+                            code = 200,
+                            contentLength = payload.size.toLong(),
+                            headers = emptyMap(),
+                            bodyStream = {
+                                when (mode) {
+                                    "truncated" -> ByteArrayInputStream(payload.copyOf(1024))
+                                    "timeout" -> failingAfterFirstChunkStream(payload, SocketTimeoutException("read timed out"))
+                                    else -> failingAfterFirstChunkStream(payload, IOException("connection reset"))
+                                }
+                            },
+                            close = {},
+                        )
+                        else -> error("unexpected url $url")
+                    }
+                }
+                val engine = newEngine(updatesDir, transport, currentVersion = "0.6.13")
+                val job = engine.downloadAndInstall(meta)!!
+                job.join()
+                val phase = engine.state.value.phase
+                assertTrue("mode=$mode must end in Error, got $phase", phase is AndroidUpdatePhase.Error)
+                assertEquals(meta, (phase as AndroidUpdatePhase.Error).release)
+                assertNoTempOrApkFiles(updatesDir)
+            }
+        } finally {
+            updatesDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun doubleClickDownloadIgnoresDuplicateAndPreservesInFlightDownload() = runBlocking {
+        val updatesDir = Files.createTempDirectory("tetherly-upd-dup").toFile()
+        try {
+            val payload = ByteArray(4096) { (it % 199).toByte() }
+            val meta = sampleRelease("v0.6.14", payload.size.toLong())
+            val sumsText = "${sha256Hex(payload)}  ${AndroidUpdateLogic.APK_ASSET_NAME}\n"
+            val apkRequests = AtomicInteger(0)
+            val downloadStarted = CountDownLatch(1)
+            val allowFinish = CountDownLatch(1)
+
+            val transport = FakeTransport { url, _ ->
+                when (url) {
+                    meta.sha256Asset!!.downloadUrl -> textResponse(200, sumsText)
+                    meta.apkAsset!!.downloadUrl -> {
+                        apkRequests.incrementAndGet()
+                        UpdateHttpResponse(
+                            code = 200,
+                            contentLength = payload.size.toLong(),
+                            headers = emptyMap(),
+                            bodyStream = {
+                                object : InputStream() {
+                                    private var pos = 0
+                                    override fun read(): Int = throw UnsupportedOperationException()
+                                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                        if (pos == 0) {
+                                            downloadStarted.countDown()
+                                            allowFinish.await(3, TimeUnit.SECONDS)
+                                        }
+                                        if (pos >= payload.size) return -1
+                                        val n = minOf(len, payload.size - pos)
+                                        System.arraycopy(payload, pos, b, off, n)
+                                        pos += n
+                                        return n
+                                    }
+                                }
+                            },
+                            close = { allowFinish.countDown() },
+                        )
+                    }
+                    else -> error("unexpected url $url")
+                }
+            }
+            val engine = newEngine(updatesDir, transport, currentVersion = "0.6.13")
+            val first = engine.downloadAndInstall(meta)
+            assertNotNull(first)
+            assertTrue(downloadStarted.await(2, TimeUnit.SECONDS))
+
+            // Second tap while downloading must be a no-op and return null.
+            val second = engine.downloadAndInstall(meta)
+            assertNull("duplicate download click must be ignored while in flight", second)
+            allowFinish.countDown()
+            first!!.join()
+
+            assertEquals(1, apkRequests.get())
+            assertTrue(engine.state.value.phase is AndroidUpdatePhase.ReadyToInstall)
+        } finally {
+            updatesDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun partFileNeverRecognizedAsCachedApkAndRejectedByInstallValidator() = runBlocking {
+        val updatesDir = Files.createTempDirectory("tetherly-upd-part").toFile()
+        try {
+            val fakeSize = 4096L
+            val stalePart = File(updatesDir, "tetherly-v0.6.14.apk.part").apply {
+                writeBytes(ByteArray(fakeSize.toInt()) { 7 })
+            }
+            val genPart = File(updatesDir, "tetherly-v0.6.14.apk.99.part").apply {
+                writeBytes(ByteArray(fakeSize.toInt()) { 9 })
+            }
+            assertNotNull(AndroidUpdateLogic.validateInstallableApkFile(stalePart))
+            assertNotNull(AndroidUpdateLogic.validateInstallableApkFile(genPart))
+
+            val emptyApk = File(updatesDir, "empty.apk").apply { writeBytes(ByteArray(0)) }
+            assertNotNull(AndroidUpdateLogic.validateInstallableApkFile(emptyApk))
+
+            val validApk = File(updatesDir, "valid.apk").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            assertNull(AndroidUpdateLogic.validateInstallableApkFile(validApk))
+
+            val json = sampleReleaseJson("v0.6.14", fakeSize)
+            val transport = FakeTransport { _, _ -> textResponse(200, json) }
+            val engine = newEngine(updatesDir, transport, currentVersion = "0.6.13")
+            engine.checkForUpdate(force = true)!!.join()
+
+            assertTrue(
+                "checkForUpdate must report Available, never ReadyToInstall, for .part files",
+                engine.state.value.phase is AndroidUpdatePhase.Available,
+            )
+            assertFalse("stale .part should be deleted", stalePart.exists())
+            assertFalse("stale gen .part should be deleted", genPart.exists())
+        } finally {
+            updatesDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun untrustedRedirectExcessiveRedirectsAndSha256MismatchDeletePart() = runBlocking {
+        val updatesDir = Files.createTempDirectory("tetherly-upd-sec").toFile()
+        try {
+            val payload = ByteArray(2048) { 11 }
+            val meta = sampleRelease("v0.6.14", payload.size.toLong())
+            val sumsText = "${"0".repeat(64)}  ${AndroidUpdateLogic.APK_ASSET_NAME}\n"
+
+            // 1. Untrusted redirect target rejected.
+            val badRedirectTransport = FakeTransport { url, _ ->
+                if (url == meta.sha256Asset!!.downloadUrl) {
+                    UpdateHttpResponse(
+                        code = 302,
+                        contentLength = 0,
+                        headers = mapOf("location" to "https://evil.example.com/SHA256SUMS"),
+                        bodyStream = { ByteArrayInputStream(ByteArray(0)) },
+                        close = {},
+                    )
+                } else error("unexpected $url")
+            }
+            val e1 = newEngine(updatesDir, badRedirectTransport, currentVersion = "0.6.13")
+            e1.downloadAndInstall(meta)!!.join()
+            assertTrue(e1.state.value.phase is AndroidUpdatePhase.Error)
+            assertNoTempOrApkFiles(updatesDir)
+
+            // 2. >5 redirects rejected.
+            val hopCount = AtomicInteger(0)
+            val loopTransport = FakeTransport { _, _ ->
+                val n = hopCount.incrementAndGet()
+                UpdateHttpResponse(
+                    code = 302,
+                    contentLength = 0,
+                    headers = mapOf("location" to "https://objects.githubusercontent.com/hop/$n"),
+                    bodyStream = { ByteArrayInputStream(ByteArray(0)) },
+                    close = {},
+                )
+            }
+            val e2 = newEngine(updatesDir, loopTransport, currentVersion = "0.6.13")
+            e2.downloadAndInstall(meta)!!.join()
+            assertTrue(e2.state.value.phase is AndroidUpdatePhase.Error)
+            assertEquals(6, hopCount.get())
+            assertNoTempOrApkFiles(updatesDir)
+
+            // 3. SHA-256 mismatch deletes .part and emits Error without promoting .apk.
+            val mismatchTransport = FakeTransport { url, _ ->
+                when (url) {
+                    meta.sha256Asset!!.downloadUrl -> textResponse(200, sumsText)
+                    meta.apkAsset!!.downloadUrl -> UpdateHttpResponse(
+                        code = 200,
+                        contentLength = payload.size.toLong(),
+                        headers = emptyMap(),
+                        bodyStream = { ByteArrayInputStream(payload) },
+                        close = {},
+                    )
+                    else -> error("unexpected $url")
+                }
+            }
+            val e3 = newEngine(updatesDir, mismatchTransport, currentVersion = "0.6.13")
+            e3.downloadAndInstall(meta)!!.join()
+            assertTrue(e3.state.value.phase is AndroidUpdatePhase.Error)
+            assertNoTempOrApkFiles(updatesDir)
+        } finally {
+            updatesDir.deleteRecursively()
+        }
+    }
+
+    private fun newEngine(
+        updatesDir: File,
+        transport: UpdateHttpTransport,
+        currentVersion: String,
+        clockMs: () -> Long = { System.currentTimeMillis() },
+    ): AndroidUpdateEngine {
+        var etag = ""
+        var lastChecked = 0L
+        return AndroidUpdateEngine(
+            updatesDirProvider = { updatesDir },
+            currentVersionProvider = { currentVersion },
+            readEtag = { etag },
+            writeEtag = { etag = it },
+            readLastCheckedMs = { lastChecked },
+            writeLastCheckedMs = { lastChecked = it },
+            transport = transport,
+            clockMs = clockMs,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        )
+    }
+
+    private class FakeTransport(
+        private val handler: (String, Map<String, String>) -> UpdateHttpResponse,
+    ) : UpdateHttpTransport {
+        override fun open(
+            url: String,
+            headers: Map<String, String>,
+            connectTimeoutMs: Int,
+            readTimeoutMs: Int,
+        ): UpdateHttpResponse = handler(url, headers)
+    }
+
+    private fun textResponse(code: Int, text: String): UpdateHttpResponse {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        return UpdateHttpResponse(
+            code = code,
+            contentLength = bytes.size.toLong(),
+            headers = emptyMap(),
+            bodyStream = { ByteArrayInputStream(bytes) },
+            close = {},
+        )
+    }
+
+    private fun failingAfterFirstChunkStream(payload: ByteArray, ex: IOException): InputStream =
+        object : InputStream() {
+            private var sent = false
+            override fun read(): Int = throw UnsupportedOperationException()
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (!sent) {
+                    sent = true
+                    val n = minOf(len, 512)
+                    System.arraycopy(payload, 0, b, off, n)
+                    return n
+                }
+                throw ex
+            }
+        }
+
+    private fun sampleReleaseJson(tag: String, apkSize: Long): String = """
+        {
+          "tag_name": "$tag",
+          "html_url": "https://github.com/dengyie/tetherly/releases/tag/$tag",
+          "published_at": "2026-12-12T00:00:00Z",
+          "body": "Test release",
+          "assets": [
+            {
+              "name": "${AndroidUpdateLogic.APK_ASSET_NAME}",
+              "size": $apkSize,
+              "browser_download_url": "https://github.com/dengyie/tetherly/releases/download/$tag/${AndroidUpdateLogic.APK_ASSET_NAME}"
+            },
+            {
+              "name": "${AndroidUpdateLogic.SHA256SUMS_NAME}",
+              "size": 256,
+              "browser_download_url": "https://github.com/dengyie/tetherly/releases/download/$tag/${AndroidUpdateLogic.SHA256SUMS_NAME}"
+            }
+          ]
+        }
+    """.trimIndent()
+
+    private fun sampleRelease(tag: String, apkSize: Long): AndroidReleaseMeta =
+        AndroidUpdateLogic.parseReleaseJson(sampleReleaseJson(tag, apkSize))!!
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun assertNoTempOrApkFiles(dir: File) {
+        val left = dir.listFiles()?.filter { it.name.endsWith(".part") || it.name.endsWith(".apk") }.orEmpty()
+        assertTrue("expected no .part/.apk files left in $dir, found: $left", left.isEmpty())
     }
 }
