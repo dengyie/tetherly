@@ -1056,12 +1056,17 @@ fn current_panel_height<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> f64 {
 #[cfg(target_os = "macos")]
 fn show_panel_with_geometry<R: Runtime>(app: &AppHandle<R>, panel: &tauri::WebviewWindow<R>) {
     let h = current_panel_height(panel);
-    LAST_PANEL_SHOW_MS.store(monotonic_now_ms(), Ordering::SeqCst);
+    let prev_show_ms = LAST_PANEL_SHOW_MS.swap(monotonic_now_ms(), Ordering::SeqCst);
     set_window_visible_cached(app, TRAY_PANEL_LABEL, true);
     if !MAIN_VISIBLE.load(Ordering::Acquire) {
         crate::traymac::set_policy_if_needed(app, true);
     }
-    crate::traymac::show_macos_panel(panel, h);
+    if !crate::traymac::show_macos_panel(panel, h) {
+        PENDING_PANEL_H.store(h.to_bits(), Ordering::SeqCst);
+        LAST_PANEL_SHOW_MS.store(prev_show_ms, Ordering::SeqCst);
+        set_window_visible_cached(app, TRAY_PANEL_LABEL, false);
+        return;
+    }
     let _ = app.emit_to(TRAY_PANEL_LABEL, "tetherly://tray-shown", ());
 }
 

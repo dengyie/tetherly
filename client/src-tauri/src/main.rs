@@ -1076,9 +1076,12 @@ fn run() {
 
             #[cfg(target_os = "macos")]
             {
-                traymac::sync_initial_policy();
                 if start_minimized {
-                    traymac::set_policy_if_needed(&handle, true);
+                    traymac::record_initial_policy(true);
+                    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                } else {
+                    traymac::record_initial_policy(false);
+                    app.set_activation_policy(tauri::ActivationPolicy::Regular);
                 }
             }
             let port = handle.state::<Daemon>().port;

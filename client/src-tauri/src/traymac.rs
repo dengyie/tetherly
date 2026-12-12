@@ -301,53 +301,75 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-/// Sync the cached activation policy from the live `NSApplication` state once
-/// during `setup` so `LSUIElement = true` in `Info.plist` is respected from
-/// frame 0 without drift.
-pub fn sync_initial_policy() {
-    if let Some(mtm) = MainThreadMarker::new() {
-        let policy = NSApplication::sharedApplication(mtm).activationPolicy();
-        let val = if policy == NSApplicationActivationPolicy::Accessory {
+/// Seed the cached activation policy to match the policy configured on
+/// `tauri::App` during `.setup()` before `tao` runs `applicationDidFinishLaunching:`.
+pub fn record_initial_policy(is_accessory: bool) {
+    ACTIVATION_POLICY.store(
+        if is_accessory {
             POLICY_ACCESSORY
         } else {
             POLICY_REGULAR
-        };
-        ACTIVATION_POLICY.store(val, Ordering::SeqCst);
+        },
+        Ordering::SeqCst,
+    );
+}
+
+fn policy_code(policy: NSApplicationActivationPolicy) -> u8 {
+    if policy == NSApplicationActivationPolicy::Accessory {
+        POLICY_ACCESSORY
+    } else if policy == NSApplicationActivationPolicy::Regular {
+        POLICY_REGULAR
+    } else {
+        POLICY_UNSET
     }
 }
 
-/// Only invoke `set_activation_policy` on genuine Accessory <-> Regular
-/// transitions. Calling it unconditionally on every tray click triggered an
-/// async WindowServer/LaunchServices policy sync that stripped panel focus
-/// 200-500ms after `Show`.
+fn apply_policy_on_main(mtm: MainThreadMarker, target_accessory: bool) {
+    let (want, ns_policy) = if target_accessory {
+        (POLICY_ACCESSORY, NSApplicationActivationPolicy::Accessory)
+    } else {
+        (POLICY_REGULAR, NSApplicationActivationPolicy::Regular)
+    };
+    let ns_app = NSApplication::sharedApplication(mtm);
+    if ns_app.activationPolicy() == ns_policy {
+        ACTIVATION_POLICY.store(want, Ordering::SeqCst);
+        return;
+    }
+    if ns_app.setActivationPolicy(ns_policy) {
+        ACTIVATION_POLICY.store(want, Ordering::SeqCst);
+    } else {
+        let actual = policy_code(ns_app.activationPolicy());
+        ACTIVATION_POLICY.store(actual, Ordering::SeqCst);
+        tracing::warn!(
+            target_accessory,
+            actual,
+            "macos: NSApplication::setActivationPolicy returned false"
+        );
+    }
+}
+
+/// Only invoke `setActivationPolicy:` on genuine Accessory <-> Regular
+/// transitions, synchronously on the main thread so callers like
+/// `show_macos_main` never race with an async `Message::SetActivationPolicy`
+/// queue and rapid callers never double-fire a WindowServer policy sync.
 pub fn set_policy_if_needed<R: Runtime>(app: &AppHandle<R>, target_accessory: bool) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        apply_policy_on_main(mtm, target_accessory);
+        return;
+    }
     let want = if target_accessory {
         POLICY_ACCESSORY
     } else {
         POLICY_REGULAR
     };
-    if let Some(mtm) = MainThreadMarker::new() {
-        let current = NSApplication::sharedApplication(mtm).activationPolicy();
-        let current_val = if current == NSApplicationActivationPolicy::Accessory {
-            POLICY_ACCESSORY
-        } else if current == NSApplicationActivationPolicy::Regular {
-            POLICY_REGULAR
-        } else {
-            POLICY_UNSET
-        };
-        if current_val != POLICY_UNSET {
-            ACTIVATION_POLICY.store(current_val, Ordering::SeqCst);
-        }
-    }
-    if ACTIVATION_POLICY.swap(want, Ordering::SeqCst) == want {
+    if ACTIVATION_POLICY.load(Ordering::SeqCst) == want {
         return;
     }
-    let policy = if target_accessory {
-        tauri::ActivationPolicy::Accessory
-    } else {
-        tauri::ActivationPolicy::Regular
-    };
-    let _ = app.set_activation_policy(policy);
+    let _ = app.run_on_main_thread(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            apply_policy_on_main(mtm, target_accessory);
+        }
+    });
 }
 
 fn apply_tray_panel_attributes(ns_panel: &TetherlyShellTrayPanel) {
@@ -376,11 +398,24 @@ fn ensure_macos_panel_host<R: Runtime>(
         return Some(existing);
     }
 
-    let raw = webview_win.ns_window().ok()?;
-    let tao_win = unsafe { Retained::retain(raw as *mut NSWindow) }?;
-    let tao_content = tao_win.contentView()?;
+    let raw = match webview_win.ns_window() {
+        Ok(raw) => raw,
+        Err(err) => {
+            tracing::warn!(%err, "macos tray panel: failed to get carrier NSWindow");
+            return None;
+        }
+    };
+    let Some(tao_win) = (unsafe { Retained::retain(raw as *mut NSWindow) }) else {
+        tracing::warn!("macos tray panel: carrier NSWindow pointer was null");
+        return None;
+    };
+    let Some(tao_content) = tao_win.contentView() else {
+        tracing::warn!("macos tray panel: carrier NSWindow has no contentView");
+        return None;
+    };
     let subviews = tao_content.subviews();
     if subviews.count() == 0 {
+        tracing::warn!("macos tray panel: carrier contentView has no WKWebView subview");
         return None;
     }
     let webview = subviews.objectAtIndex(0);
@@ -487,6 +522,7 @@ pub fn resize_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h
         });
     let next = appkit_panel_refit_in_place(current, visible_frame, (PANEL_W, logical_h), PANEL_GAP);
     ns_panel.setFrame_display(appkit_to_ns_rect(next), true);
+    ns_panel.invalidateShadow();
 }
 
 /// Magpie `windowOpen`: true iff panel is visible and not miniaturized
@@ -552,12 +588,14 @@ pub fn hide_macos_panel<R: Runtime>(app: &AppHandle<R>, _panel: &tauri::WebviewW
 
 /// Synchronously position in AppKit logical point space and bring the
 /// non-activating `NSPanel` tray host to front over normal or Fullscreen Spaces.
-pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: f64) {
+pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: f64) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
-        return;
+        tracing::warn!("macos tray panel: show_macos_panel called off main thread");
+        return false;
     };
     let Some((ns_panel, webview)) = ensure_macos_panel_host(panel, mtm) else {
-        return;
+        tracing::warn!("macos tray panel: panel host unavailable; aborting show");
+        return false;
     };
     let screens = all_appkit_screens(mtm);
     let status_rect = status_item_screen_rect(mtm);
@@ -610,6 +648,7 @@ pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: 
     );
     apply_tray_panel_attributes(&ns_panel);
     ns_panel.setFrame_display(appkit_to_ns_rect(frame), true);
+    ns_panel.invalidateShadow();
     let ns_app = NSApplication::sharedApplication(mtm);
     if ns_app.isHidden() {
         ns_app.unhideWithoutActivation();
@@ -626,7 +665,7 @@ pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: 
         let wv_resp: &NSResponder = &webview;
         let _ = ns_panel.makeFirstResponder(Some(wv_resp));
     }
-    tracing::debug!(
+    tracing::info!(
         x = frame.x,
         y = frame.y,
         w = frame.w,
@@ -636,6 +675,7 @@ pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: 
         is_visible = ns_panel.isVisible(),
         "macos tray panel shown"
     );
+    true
 }
 
 /// Show and focus the main window strictly on the main thread, restoring Dock
