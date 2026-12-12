@@ -58,6 +58,18 @@ define_class!(
         fn can_become_main_window(&self) -> bool {
             false
         }
+
+        /// Preserve `wry#739` menu key-equivalent forwarding (e.g. `Cmd+C` on
+        /// the selectable pairing PIN) after reparenting `WryWebView` out of
+        /// `WryWebViewParent`, without triggering `NSPanel`'s default `Escape` close.
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if let Some(menu) = MainThreadMarker::new()
+                .and_then(|mtm| NSApplication::sharedApplication(mtm).mainMenu())
+            {
+                let _ = menu.performKeyEquivalent(event);
+            }
+        }
     }
 );
 
@@ -437,6 +449,7 @@ fn ensure_macos_panel_host<R: Runtime>(
     apply_tray_panel_attributes(&panel);
     panel.setMovable(false);
     panel.setHidesOnDeactivate(false);
+    panel.setCanHide(false);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(true);
