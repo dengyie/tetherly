@@ -6,11 +6,11 @@ All Control, Screen, Input, and File channels remain end-to-end encrypted with N
 
 The shared access token is optional for compatibility. When it is unset, relay control commands are unauthenticated. The legacy `TRLY1` client sends this long-lived shared token in plaintext TCP control lines; Noise protects the relayed session data but does not protect the token in transit. The default `45721` listener therefore remains behind a trusted encrypted network or tunnel. An explicit TLS 1.3 listener is available on `45722` when configured with a certificate chain and private key; it protects the same `TRLY1` control and bridge bytes without changing Noise semantics. A configured token is also included in pairing QR codes and links, so treat them as credentials.
 
-**Release boundary (2026-12-12):** the latest public release is still `v0.6.13`; it does not contain the TLS listener flags. The TLS examples below require a source build from the current `main` merge `49330a3` (or a later release that explicitly includes it). The TLS transport primitive is merged, but Desktop/Android relay API wiring, staging rollback, and physical-device acceptance are still open, so do not expose a new public TLS relay or create a release from this document alone.
+**Release boundary (2026-12-12):** the latest public release is still `v0.6.13`; it does not contain the TLS listener flags or the current Desktop/Android transport wiring. The TLS examples below require a source build from the current `main` (HEAD `74ce5b1`, with TLS feature baseline `49330a3`) or a later release that explicitly includes it. The relay API and channel transport wiring are implemented and locally regression-tested, but four-channel Noise proof, staging rollback, and physical-device acceptance are still open, so do not expose a new public TLS relay or create a release from this document alone.
 
 ## 1. Quick Start (Binary)
 
-For the legacy listener, download `tetherly-relay-<platform>` from the current GitHub Release. For the TLS listener, build from `main` at or after `49330a3` with `cargo build --release --locked -p tetherly-node --bin tetherly-relay`; the current `v0.6.13` binaries do not accept `--tls-listen`, `--tls-cert`, or `--tls-key`.
+For the legacy listener, download `tetherly-relay-<platform>` from the current GitHub Release. For the TLS listener, build from `main` at or after the TLS feature baseline `49330a3` (the current main HEAD is `74ce5b1`) with `cargo build --release --locked -p tetherly-node --bin tetherly-relay`; the current `v0.6.13` binaries do not accept `--tls-listen`, `--tls-cert`, or `--tls-key`.
 
 ```bash
 export TETHERLY_RELAY_TOKEN="replace-with-a-strong-random-token"
@@ -73,7 +73,7 @@ The checked-in `tetherly-relay.service` intentionally starts only the legacy `45
 ## 4. Firewall & Client Setup
 
 1. Keep inbound TCP on port `45721` limited to the trusted encrypted network/tunnel. If exposing a relay directly, expose only the TLS listener on `45722` after the client transport migration is deployed. Keep `--metrics-listen` bound to `127.0.0.1:9090` unless scraped inside a private VPC.
-2. New clients will use an explicit `relay+tls://<relay-host>:45722` endpoint after the Desktop/Android API migration lands. Existing clients continue to use `<relay-host>:45721` through the trusted tunnel; there is no automatic TLS-to-plaintext fallback.
+2. New clients use an explicit `relay+tls://<relay-host>:45722` endpoint after the Desktop/Android transport wiring is deployed and staging passes. Existing clients continue to use `<relay-host>:45721` through the trusted tunnel; there is no automatic TLS-to-plaintext fallback.
 3. Pair or reconnect from Tetherly Android. The pairing QR/link includes the configured relay address and, when set on Desktop, the shared token. Android saves the token with the matching host; rescanning a QR with the same `device_id` updates that saved host.
 
 ## 5. Token Rotation & Exposure Response

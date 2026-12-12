@@ -267,6 +267,19 @@ mod tests {
     }
 
     #[test]
+    fn preserves_explicit_tls_relay_endpoint() {
+        let parsed = parse_pair_uri(
+            "tetherly://pair?addrs=&port=45717&pin=12345678&relay=relay%2Btls%3A%2F%2Frelay.example.com%3A45722&device_id=tdev_tls",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.relay_addr.as_deref(),
+            Some("relay+tls://relay.example.com:45722")
+        );
+        assert_eq!(parsed.device_id.as_deref(), Some("tdev_tls"));
+    }
+
+    #[test]
     fn defaults_port_and_decodes_percent_encoded_name() {
         let parsed = parse_pair_uri(
             "tetherly://pair?addrs=10.0.0.5&name=Mango%27s%20%E7%94%B5%E8%84%91&pin=1234%205678",

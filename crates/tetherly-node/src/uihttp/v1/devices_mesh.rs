@@ -897,5 +897,17 @@ mod tests {
             with_tok,
             "tetherly://pair?addrs=&port=45717&pin=12345678&name=Desk&relay=relay.example.com%3A45721&device_id=tdev_abc&relay_token=tok%2B1%2F2"
         );
+
+        let tls = build_pair_uri_with_relay(
+            &[],
+            45717,
+            "12345678",
+            "Desk",
+            Some(("relay+tls://relay.example.com:45722", "tdev_tls", None)),
+        );
+        assert_eq!(
+            tls,
+            "tetherly://pair?addrs=&port=45717&pin=12345678&name=Desk&relay=relay%2Btls%3A%2F%2Frelay.example.com%3A45722&device_id=tdev_tls"
+        );
     }
 }

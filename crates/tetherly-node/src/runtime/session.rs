@@ -6,7 +6,7 @@ use crate::store::remember_route;
 use std::net::SocketAddr;
 use tetherly_core::frame::InnerFrame;
 use tetherly_core::{CoreError, DeviceId};
-use tetherly_net::session::accept_session;
+use tetherly_net::session::{accept_session, SessionIo};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -39,18 +39,18 @@ impl Node {
         self.accept_one_inner(stream, addr, None, true).await
     }
 
-    pub(super) async fn accept_one_relayed(
+    pub(super) async fn accept_one_relayed<S: SessionIo>(
         &self,
-        stream: TcpStream,
+        stream: S,
         addr: SocketAddr,
     ) -> Result<(), tetherly_net::NetError> {
         self.accept_one_inner(stream, addr, Some(tetherly_core::PathKind::Relay), false)
             .await
     }
 
-    async fn accept_one_inner(
+    async fn accept_one_inner<S: SessionIo>(
         &self,
-        stream: TcpStream,
+        stream: S,
         addr: SocketAddr,
         path_override: Option<tetherly_core::PathKind>,
         update_route: bool,

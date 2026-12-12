@@ -473,12 +473,20 @@ mod tests {
             "addrs": [],
             "port": 45717,
             "device_id": "tdev_1",
-            "relay_server": "relay.example.com:45721",
+            "relay_server": "relay+tls://relay.example.com:45722",
             "relay_token": "sec"
         }"#;
         let host2 = SavedHost::from_json_str(with_relay).unwrap();
-        assert_eq!(host2.relay_addr.as_deref(), Some("relay.example.com:45721"));
+        assert_eq!(
+            host2.relay_addr.as_deref(),
+            Some("relay+tls://relay.example.com:45722")
+        );
         assert_eq!(host2.relay_token.as_deref(), Some("sec"));
         assert_eq!(host2.device_id.as_deref(), Some("tdev_1"));
+
+        let encoded = SavedHost::hosts_to_json_string(std::slice::from_ref(&host2));
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let roundtrip = SavedHost::from_json_value(&value[0]).unwrap();
+        assert_eq!(roundtrip.relay_addr, host2.relay_addr);
     }
 }

@@ -31,7 +31,7 @@ use tetherly_crypto::identity::Identity;
 use tetherly_net::filechan::{
     read_header_with_timeout, recv_chunks_to_sink, recv_digest_trailer, FILE_HEADER_TIMEOUT,
 };
-use tetherly_net::relay::{relay_dial, RelayChannel};
+use tetherly_net::relay::{relay_dial, RelayChannel, RelayStream};
 use tetherly_net::session::{
     dial_session, ActiveSession, SessionConfig, CONTROL_PORT, FILE_PORT, HANDSHAKE_TIMEOUT,
     INPUT_PORT, SCREEN_PORT,
@@ -431,7 +431,7 @@ impl SessionHandle {
         channel: RelayChannel,
         port: u16,
         timeout: Duration,
-    ) -> Result<(TcpStream, SocketAddr), String> {
+    ) -> Result<(RelayStream, SocketAddr), String> {
         let route = self
             .active_route()
             .ok_or_else(|| "no active control session".to_string())?;
@@ -444,7 +444,7 @@ impl SessionHandle {
                     .map_err(|e| format!("connect {target}: {e}"))?;
                 let _ = stream.set_nodelay(true);
                 let peer_addr = stream.peer_addr().unwrap_or(target);
-                Ok((stream, peer_addr))
+                Ok((RelayStream::Plain(stream), peer_addr))
             }
             ActiveRoute::Relayed {
                 relay_addr,
@@ -460,7 +460,6 @@ impl SessionHandle {
                 )
                 .await
                 .map_err(|e| format!("relay dial {} ({}): {e}", relay_addr, channel.as_str()))?;
-                let _ = stream.set_nodelay(true);
                 Ok((stream, peer_addr))
             }
         }
@@ -1090,7 +1089,6 @@ impl Worker {
                     .await
                     {
                         Ok((stream, peer_addr)) => {
-                            let _ = stream.set_nodelay(true);
                             match dial_session(stream, peer_addr, &self.session_config()).await {
                                 Ok(sess) => {
                                     let route = ActiveRoute::Relayed {
@@ -1632,12 +1630,13 @@ async fn pull_file_over_route(
         }
         ActiveRoute::Direct(control_addr) => {
             let target = SocketAddr::new(control_addr.ip(), peer_file_port);
-            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
+            let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
                 .await
-                .map_err(|_| NetError::Timeout)??
+                .map_err(|_| NetError::Timeout)??;
+            let _ = stream.set_nodelay(true);
+            RelayStream::Plain(stream)
         }
     };
-    let _ = stream.set_nodelay(true);
 
     let tid_bytes = transfer_id.as_bytes();
     let tid_len = u16::try_from(tid_bytes.len()).map_err(|_| NetError::Handshake)?;

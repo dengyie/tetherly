@@ -426,9 +426,9 @@ impl Node {
 
     /// Accept either an inbound push file upload (`TFL1`/`TFL2`) or an
     /// authenticated reverse-pull request (`TFLR`) over TCP or `RelayChannel::File`.
-    pub async fn accept_file_or_reverse_pull(
+    pub async fn accept_file_or_reverse_pull<S: AsyncRead + AsyncWrite + Unpin + Send>(
         &self,
-        mut stream: TcpStream,
+        mut stream: S,
         peer_addr: SocketAddr,
     ) -> Result<(), tetherly_net::NetError> {
         let mut magic = [0u8; 4];
@@ -447,9 +447,9 @@ impl Node {
         }
     }
 
-    async fn handle_reverse_pull(
+    async fn handle_reverse_pull<S: AsyncRead + AsyncWrite + Unpin + Send>(
         &self,
-        mut stream: TcpStream,
+        mut stream: S,
         peer_addr: SocketAddr,
     ) -> Result<(), tetherly_net::NetError> {
         let (token, tid, start) = tokio::time::timeout(FILE_HEADER_TIMEOUT, async {
@@ -2917,9 +2917,9 @@ impl Node {
         });
     }
 
-    async fn send_outbound_over_stream(
+    async fn send_outbound_over_stream<S: AsyncRead + AsyncWrite + Unpin + Send>(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut S,
         transfer_id: &str,
         outbound: OutboundFile,
         start: u64,
@@ -2978,9 +2978,9 @@ impl Node {
         }
     }
 
-    async fn send_dir_over_stream(
+    async fn send_dir_over_stream<S: AsyncRead + AsyncWrite + Unpin + Send>(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut S,
         token: &[u8; 32],
         transfer_id: &str,
         scan: std::sync::Arc<super::bundle::DirScan>,

@@ -105,6 +105,12 @@ impl tokio::io::AsyncWrite for RelayStream {
 }
 
 impl SessionIo for RelayStream {
+    fn configure_low_latency(&self) {
+        if let Self::Plain(stream) = self {
+            crate::session::configure_low_latency_tcp(stream);
+        }
+    }
+
     fn into_session_parts(
         self,
     ) -> (
@@ -265,14 +271,47 @@ pub async fn connect_relay_tls(
             "relay: TLS connector requires relay+tls:// endpoint",
         ));
     };
-    let (stream, _) = connect_relay(&address, timeout).await?;
-    let name = ServerName::try_from(server_name).map_err(tls_error)?;
+    let (stream, _) = connect_relay_tls_inner(&address, &server_name, config, timeout).await?;
+    Ok(stream)
+}
+
+async fn connect_relay_tls_inner(
+    address: &str,
+    server_name: &str,
+    config: Arc<ClientConfig>,
+    timeout: Duration,
+) -> Result<(RelayStream, SocketAddr), NetError> {
+    let (stream, peer_addr) = connect_relay(address, timeout).await?;
+    let name = ServerName::try_from(server_name.to_owned()).map_err(tls_error)?;
     let connector = TlsConnector::from(config);
     let tls = tokio::time::timeout(timeout, connector.connect(name, stream))
         .await
         .map_err(|_| NetError::Timeout)?
         .map_err(tls_error)?;
-    Ok(RelayStream::Tls(Box::new(tls)))
+    Ok((RelayStream::Tls(Box::new(tls)), peer_addr))
+}
+
+async fn connect_relay_stream_with_config(
+    endpoint: &str,
+    timeout: Duration,
+    tls_config: Option<Arc<ClientConfig>>,
+) -> Result<(RelayStream, SocketAddr), NetError> {
+    match RelayEndpoint::parse(endpoint)? {
+        RelayEndpoint::Plain { address } => {
+            let (stream, peer_addr) = connect_relay(&address, timeout).await?;
+            Ok((RelayStream::Plain(stream), peer_addr))
+        }
+        RelayEndpoint::Tls {
+            address,
+            server_name,
+        } => {
+            let config = match tls_config {
+                Some(config) => config,
+                None => default_tls_client_config()?,
+            };
+            connect_relay_tls_inner(&address, &server_name, config, timeout).await
+        }
+    }
 }
 
 fn parse_authority(authority: &str, default_port: u16) -> Result<(String, String), NetError> {
@@ -413,7 +452,7 @@ pub struct RelayServerStats {
 
 /// Host control channel connected to a relay server.
 pub struct RelayHostControl {
-    stream: TcpStream,
+    stream: RelayStream,
     read_timeout: Duration,
 }
 
@@ -701,7 +740,38 @@ pub async fn relay_dial(
     channel: RelayChannel,
     token: Option<&str>,
     timeout: Duration,
-) -> Result<(TcpStream, SocketAddr), NetError> {
+) -> Result<(RelayStream, SocketAddr), NetError> {
+    relay_dial_inner(relay_addr, target_device_id, channel, token, timeout, None).await
+}
+
+#[cfg(test)]
+async fn relay_dial_with_tls_config(
+    relay_addr: &str,
+    target_device_id: &str,
+    channel: RelayChannel,
+    token: Option<&str>,
+    timeout: Duration,
+    tls_config: Arc<ClientConfig>,
+) -> Result<(RelayStream, SocketAddr), NetError> {
+    relay_dial_inner(
+        relay_addr,
+        target_device_id,
+        channel,
+        token,
+        timeout,
+        Some(tls_config),
+    )
+    .await
+}
+
+async fn relay_dial_inner(
+    relay_addr: &str,
+    target_device_id: &str,
+    channel: RelayChannel,
+    token: Option<&str>,
+    timeout: Duration,
+    tls_config: Option<Arc<ClientConfig>>,
+) -> Result<(RelayStream, SocketAddr), NetError> {
     if !is_valid_field(target_device_id) {
         return Err(io_invalid_input("relay: invalid target_device_id"));
     }
@@ -709,7 +779,8 @@ pub async fn relay_dial(
     let target = target_device_id.to_string();
 
     tokio::time::timeout(timeout, async move {
-        let (mut stream, peer_addr) = connect_relay(relay_addr, timeout).await?;
+        let (mut stream, peer_addr) =
+            connect_relay_stream_with_config(relay_addr, timeout, tls_config).await?;
         let req = format!("TRLY1 DIAL {target} {} {tok}\n", channel.as_str());
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
@@ -735,6 +806,27 @@ pub async fn relay_register(
     token: Option<&str>,
     timeout: Duration,
 ) -> Result<RelayHostControl, NetError> {
+    relay_register_inner(relay_addr, device_id, token, timeout, None).await
+}
+
+#[cfg(test)]
+async fn relay_register_with_tls_config(
+    relay_addr: &str,
+    device_id: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    tls_config: Arc<ClientConfig>,
+) -> Result<RelayHostControl, NetError> {
+    relay_register_inner(relay_addr, device_id, token, timeout, Some(tls_config)).await
+}
+
+async fn relay_register_inner(
+    relay_addr: &str,
+    device_id: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    tls_config: Option<Arc<ClientConfig>>,
+) -> Result<RelayHostControl, NetError> {
     if !is_valid_field(device_id) {
         return Err(io_invalid_input("relay: invalid device_id"));
     }
@@ -742,7 +834,8 @@ pub async fn relay_register(
     let dev = device_id.to_string();
 
     tokio::time::timeout(timeout, async move {
-        let (mut stream, _) = connect_relay(relay_addr, timeout).await?;
+        let (mut stream, _) =
+            connect_relay_stream_with_config(relay_addr, timeout, tls_config).await?;
         let req = format!("TRLY1 REGISTER {dev} {tok}\n");
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
@@ -770,7 +863,28 @@ pub async fn relay_accept(
     rendezvous_id: &str,
     token: Option<&str>,
     timeout: Duration,
-) -> Result<TcpStream, NetError> {
+) -> Result<RelayStream, NetError> {
+    relay_accept_inner(relay_addr, rendezvous_id, token, timeout, None).await
+}
+
+#[cfg(test)]
+async fn relay_accept_with_tls_config(
+    relay_addr: &str,
+    rendezvous_id: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    tls_config: Arc<ClientConfig>,
+) -> Result<RelayStream, NetError> {
+    relay_accept_inner(relay_addr, rendezvous_id, token, timeout, Some(tls_config)).await
+}
+
+async fn relay_accept_inner(
+    relay_addr: &str,
+    rendezvous_id: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    tls_config: Option<Arc<ClientConfig>>,
+) -> Result<RelayStream, NetError> {
     if !is_valid_field(rendezvous_id) {
         return Err(io_invalid_input("relay: invalid rendezvous_id"));
     }
@@ -778,7 +892,8 @@ pub async fn relay_accept(
     let rdv = rendezvous_id.to_string();
 
     tokio::time::timeout(timeout, async move {
-        let (mut stream, _) = connect_relay(relay_addr, timeout).await?;
+        let (mut stream, _) =
+            connect_relay_stream_with_config(relay_addr, timeout, tls_config).await?;
         let req = format!("TRLY1 ACCEPT {rdv} {tok}\n");
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
@@ -1388,7 +1503,36 @@ async fn bridge_streams(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn tls_test_server() -> (Arc<ServerConfig>, CertificateDer<'static>) {
+        let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let mut distinguished_name = DistinguishedName::new();
+        distinguished_name.push(DnType::CommonName, "localhost");
+        params.distinguished_name = distinguished_name;
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = cert.der().clone();
+        let server =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert_der.clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                )
+                .unwrap();
+        (Arc::new(server), cert_der)
+    }
+
+    fn tls_test_client(root: CertificateDer<'static>) -> Arc<ClientConfig> {
+        let mut roots = RootCertStore::empty();
+        roots.add(root).unwrap();
+        tls_client_config_with_roots(roots).unwrap()
+    }
 
     async fn spawn_test_relay(
         cfg: RelayServerConfig,
@@ -1561,6 +1705,81 @@ mod tests {
 
         let _ = shutdown.send(true);
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn tls_relay_api_register_dial_accept_and_bridge_preserves_binary_bytes() {
+        let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let (server_config, root) = tls_test_server();
+        let client_config = tls_test_client(root);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(run_relay_server_with_tls(
+            plain_listener,
+            Some((tls_listener, server_config)),
+            RelayServerConfig {
+                token: Some("api-tls-token".into()),
+                ping_interval: Duration::from_secs(60),
+                ..Default::default()
+            },
+            shutdown_rx,
+            Arc::new(RelayServerStats::default()),
+        ));
+        let endpoint = format!("relay+tls://localhost:{}", tls_addr.port());
+
+        let mut host = relay_register_with_tls_config(
+            &endpoint,
+            "api-tls-host",
+            Some("api-tls-token"),
+            RELAY_HANDSHAKE_TIMEOUT,
+            client_config.clone(),
+        )
+        .await
+        .unwrap();
+        let dial_endpoint = endpoint.clone();
+        let dial_config = client_config.clone();
+        let dial_task = tokio::spawn(async move {
+            relay_dial_with_tls_config(
+                &dial_endpoint,
+                "api-tls-host",
+                RelayChannel::Control,
+                Some("api-tls-token"),
+                RELAY_HANDSHAKE_TIMEOUT,
+                dial_config,
+            )
+            .await
+        });
+
+        let (rendezvous_id, channel) = host.next_incoming().await.unwrap();
+        assert_eq!(channel, RelayChannel::Control);
+        let mut accepted = relay_accept_with_tls_config(
+            &endpoint,
+            &rendezvous_id,
+            Some("api-tls-token"),
+            RELAY_HANDSHAKE_TIMEOUT,
+            client_config,
+        )
+        .await
+        .unwrap();
+        let (mut dialed, _) = dial_task.await.unwrap().unwrap();
+
+        let c2h = b"api-tls-dial\0\xff";
+        dialed.write_all(c2h).await.unwrap();
+        let mut got = vec![0u8; c2h.len()];
+        accepted.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, c2h);
+        let h2c = b"api-tls-host\xfe";
+        accepted.write_all(h2c).await.unwrap();
+        let mut got = vec![0u8; h2c.len()];
+        dialed.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, h2c);
+
+        drop(dialed);
+        drop(accepted);
+        drop(host);
+        shutdown_tx.send(true).unwrap();
+        server_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
