@@ -1,6 +1,6 @@
 # Tetherly 长期 Review 与修复执行计划
 
-> 本计划从当前 `main` HEAD `371d993`（PR #65 四通道 TLS Noise 回归合入；PR #63 relay TLS wiring merge 为 `2110bba`）和 TLS 功能基线 `49330a3`（PR #61；包含 PR #59、PR #58、PR #56、PR #55、PR #54、PR #53 与 PR #52）以及 workspace `v0.6.13` 继续执行。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
+> 本计划从当前 `main` HEAD `22ac151`（PR #66 Android Pro 输入释放修复合入；PR #65 四通道 TLS Noise 回归为 `371d993`；PR #63 relay TLS wiring merge 为 `2110bba`）和 TLS 功能基线 `49330a3`（PR #61；包含 PR #59、PR #58、PR #56、PR #55、PR #54、PR #53 与 PR #52）以及 workspace `v0.6.13` 继续执行。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
 
 **目标：** 在不扩张产品边界的前提下，按风险优先级持续验证并修复 Tetherly 的协议安全、Android 真机链路、输入释放、更新恢复和音频实时性问题，并让每一轮代码、测试、CI、发布和知识库记录保持一致。
 
@@ -10,7 +10,7 @@
 
 ## 全局约束
 
-- 当前 `origin/main` HEAD 为 `371d993c3f3ada37aa4f8a227b7d06374b097dba`（PR #65 四通道 TLS Noise 回归 merge；PR #64 文档同步 merge 为 `67f4325f2249a0b5c86028c181c9228760db133e`；PR #63 产品 merge 为 `2110bbac3f324c4f07da72f034dba63816f013cb`），TLS 功能基线为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`（PR #61），发布 tag 仍为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #64 合入后的 main CI `48943552244` 和 PR #65 合入后的 main CI `48948794787` 均已成功，尚未生成新 Release 或部署。
+- 当前 `origin/main` HEAD 为 `22ac1516dfe8dd168003f2970cca17e43cbeb0e9`（PR #66 Android Pro 输入释放修复 merge；PR #65 四通道 TLS Noise 回归 merge 为 `371d993c3f3ada37aa4f8a227b7d06374b097dba`；PR #64 文档同步 merge 为 `67f4325f2249a0b5c86028c181c9228760db133e`；PR #63 产品 merge 为 `2110bbac3f324c4f07da72f034dba63816f013cb`），TLS 功能基线为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`（PR #61），发布 tag 仍为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #64 合入后的 main CI `48943552244`、PR #65 合入后的 main CI `48948794787` 和 PR #66 合入后的 main CI `48960439034` 均已成功，尚未生成新 Release 或部署。
 - 主工作树 `/Users/mango/project/tetherly` 受保护；功能工作在独立分支或 worktree，合并前必须先 rebase 最新 `main`。
 - Obsidian vault `/Users/mango/Library/Mobile Documents/iCloud~md~obsidian/Documents/obsidian-note` 只在 `master` 直接修改。
 - 所有文档和代码使用 UTF-8、无 BOM；文档变更必须通过 `python3 .local/bin/doc-check`。
@@ -36,7 +36,7 @@
 - [x] **步骤 3：把长期队列写成执行表。** 每项包含风险等级、代码入口、前置设备或权限、失败证据、验收命令、停止条件和“允许发布/不允许发布”结论。
 - [x] **步骤 4：同步四个 Obsidian canonical 入口。** 速读只保留当前基线、最新 merge、CI、发布状态和队列指针；历史流水保留原文但标记为历史。
 - [x] **步骤 5：验证文档闭环。** 在仓库运行 `git diff --check`；在 vault 运行 `python3 .local/bin/doc-check`；确认 vault 分支为 `master` 且工作树干净。
-- [x] **步骤 6：合入主线并确认合入后 CI。** PR #50、PR #52、PR #53、PR #54、PR #55、PR #56、PR #58、PR #59、PR #61、PR #62、PR #63、PR #64 与 PR #65 已合入 `main`；当前 main HEAD 为 PR #65 四通道 TLS Noise 回归 merge `371d993c3f3ada37aa4f8a227b7d06374b097dba`；PR #64 文档同步 merge 为 `67f4325f2249a0b5c86028c181c9228760db133e`；PR #63 relay TLS wiring merge 为 `2110bbac3f324c4f07da72f034dba63816f013cb`，TLS 功能基线仍为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`；PR #63、PR #64 与 PR #65 的 push/PR checks 全部成功；PR #64 合入后的 main CI `48943552244` 和 PR #65 合入后的 main CI `48948794787` 均已成功。PR #58、PR #61、PR #62、PR #63、PR #64 与 PR #65 均没有生成 TLS Release 资产或线上二进制部署。
+- [x] **步骤 6：合入主线并确认合入后 CI。** PR #50、PR #52、PR #53、PR #54、PR #55、PR #56、PR #58、PR #59、PR #61、PR #62、PR #63、PR #64、PR #65 与 PR #66 已合入 `main`；当前 main HEAD 为 PR #66 Android Pro 输入释放修复 merge `22ac1516dfe8dd168003f2970cca17e43cbeb0e9`；PR #64 文档同步 merge 为 `67f4325f2249a0b5c86028c181c9228760db133e`；PR #63 relay TLS wiring merge 为 `2110bbac3f324c4f07da72f034dba63816f013cb`，TLS 功能基线仍为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`；PR #63、PR #64 与 PR #65 的 push/PR checks 全部成功；PR #64 合入后的 main CI `48943552244`、PR #65 合入后的 main CI `48948794787` 和 PR #66 合入后的 main CI `48960439034` 均已成功。PR #58、PR #61、PR #62、PR #63、PR #64、PR #65 与 PR #66 均没有生成 TLS Release 资产或线上二进制部署。
 
 ## 阶段 1：relay token 风险决策
 
@@ -72,12 +72,14 @@
 
 ## 阶段 3：Android Pro 输入释放
 
+**当前状态（2026-12-12）：** PR #66 已合入 `main`（merge `22ac151`），共享协调器和 CI 回归已完成；本阶段只剩实体 Shizuku/Pro 设备对 Binder death、session supersession、远端 Leave 和重连状态的验收。
+
 **代码入口：** Shizuku Binder/service manager、`ProInputDispatcher`、Accessibility live-drag、`RemoteInputCmd::Leave` 和 disconnect cleanup。
 
-- [ ] **步骤 1：先运行现有回归。** 在 JDK 17/Gradle 8.9 环境运行 `cd android && gradle :app:testDebugUnitTest`，保存输入 dispatcher、live-drag 和 binder death 的测试结果。
+- [x] **步骤 1：先运行现有回归。** PR #66 的 Android workflow 已运行 `:app:testDebugUnitTest` 与 assemble debug；main CI `48960439034` 的 Android job 成功。本机 checkout 没有可用 Gradle wrapper，不重复宣称本地 Gradle 证据。
 - [ ] **步骤 2：执行受控断连场景。** 真机或可控 Binder stub 依次覆盖 held key、held mouse button、active multi-touch、远端 Leave、Binder death 和 session supersession；每项验证 key up、button up、touch cancel/stroke close、seat 恢复和重新连接不继承旧状态。
 - [ ] **步骤 3：若失败先写红测试。** 测试必须记录注入顺序，例如在 in-flight `ACTION_DOWN` 返回前不得发送 `ACTION_CANCEL`；不得直接在 cleanup 分支加延迟掩盖竞态。
-- [ ] **步骤 4：最小修复并回归。** 只修改共享释放出口和串行化边界，重复 Gradle 单测、Rust workspace、Android CI；任一设备证据缺失则保留 `Manual-required`。
+- [x] **步骤 4：最小修复并回归。** PR #66 已把共享释放出口和串行化边界收敛到 `ProSessionCoordinator`，补齐 Enter、Binder death、虚拟屏销毁前释放、重复触摸和中途失败回归；PR #66 workflow 与 main CI `48960439034` 通过。实体设备证据仍缺失，继续保留 `Manual-required`。
 
 ## 阶段 4：Android updater 取消与断网
 

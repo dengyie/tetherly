@@ -6,7 +6,7 @@
 |---|---|---|
 | [`STATUS.md`](STATUS.md) | 当前版本、接口、端口、验证入口、限制和未完成修复队列 | **唯一当前状态入口** |
 | [`DEVELOPMENT.md`](DEVELOPMENT.md) | 产品目标、架构约束、威胁模型、开发规则和历史演进 | 活跃规范 + 历史流水；顶部状态以 `STATUS.md` 为准 |
-| [`../deploy/relay/README.md`](../deploy/relay/README.md) | self-hosted relay 的二进制、Docker、systemd、TLS 端口、证书和 token 运维说明 | 活跃运维入口；TLS 仍处于 transport primitive / staging 前阶段，发布边界以 `STATUS.md` 为准 |
+| [`../deploy/relay/README.md`](../deploy/relay/README.md) | self-hosted relay 的二进制、Docker、systemd、TLS 端口、证书和 token 运维说明 | 活跃运维入口；TLS 仍处于 transport wiring / staging 前阶段，发布边界以 `STATUS.md` 为准 |
 | [`adr/`](adr/) | 具体设计决策、协议和边界 | 决策记录；是否仍生效需与代码核对 |
 | [`releases/`](releases/) | 发布 tag、版本变更和发布边界（已发布至 v0.6.13） | 发布记录；tag、GitHub Release、资产 digest 与部署验收分别记录，以 `STATUS.md` 为准 |
 | [`CONTROL_CLIENT_DEVELOPMENT.md`](CONTROL_CLIENT_DEVELOPMENT.md) | ADR-139 控制客户端的设计与 M0–M5 交付记录 | 历史设计/实现记录；当前行为以代码和 `STATUS.md` 为准 |
