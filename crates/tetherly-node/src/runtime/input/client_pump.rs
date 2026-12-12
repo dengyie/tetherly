@@ -2,14 +2,33 @@
 //! Input runtime `client_pump` handlers split from `runtime/input.rs`.
 
 use super::*;
+use tetherly_net::relay::RelayStream;
+use tetherly_net::session::SessionIo;
+use tokio::net::TcpStream;
+
+pub(crate) trait InputChannelStream: SessionIo {
+    fn configure_input_socket(&self);
+}
+
+impl InputChannelStream for TcpStream {
+    fn configure_input_socket(&self) {
+        crate::platform::configure_low_latency_input_tcp(self);
+    }
+}
+
+impl InputChannelStream for RelayStream {
+    fn configure_input_socket(&self) {
+        self.configure_low_latency();
+    }
+}
 
 impl Node {
-    pub(crate) async fn accept_input(
+    pub(crate) async fn accept_input<S: InputChannelStream>(
         &self,
-        stream: TcpStream,
+        stream: S,
         addr: SocketAddr,
     ) -> Result<(), tetherly_net::NetError> {
-        crate::platform::configure_low_latency_input_tcp(&stream);
+        stream.configure_input_socket();
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         let sess = match accept_session(stream, addr, &cfg).await {

@@ -48,10 +48,19 @@ pub const SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// TCP should use `TcpStream::into_split`; encrypted transports may use Tokio's
 /// asynchronous split implementation.
 pub trait SessionIo: AsyncRead + AsyncWrite + Send + Unpin + Sized {
+    /// Apply the low-latency socket policy when this stream is a direct TCP
+    /// connection. Encrypted relay streams intentionally leave this as a
+    /// no-op because their underlying socket is owned by the relay transport.
+    fn configure_low_latency(&self) {}
+
     fn into_session_parts(self) -> (Box<dyn SessionRead>, Box<dyn AsyncWrite + Send + Unpin>);
 }
 
 impl SessionIo for TcpStream {
+    fn configure_low_latency(&self) {
+        configure_low_latency_tcp(self);
+    }
+
     fn into_session_parts(self) -> (Box<dyn SessionRead>, Box<dyn AsyncWrite + Send + Unpin>) {
         let (reader, writer) = self.into_split();
         (Box::new(reader), Box::new(writer))

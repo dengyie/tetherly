@@ -7,7 +7,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tetherly_core::CoreError;
-use tetherly_net::relay::{relay_accept, relay_register, RelayChannel, RELAY_HANDSHAKE_TIMEOUT};
+use tetherly_net::relay::{
+    relay_accept, relay_register, RelayChannel, RelayEndpoint, RELAY_HANDSHAKE_TIMEOUT,
+};
 use tracing::{debug, info, warn};
 
 const RELAY_BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -66,6 +68,8 @@ impl Node {
                 {
                     return Err(CoreError::InvalidConfig("invalid relay addr".into()));
                 }
+                RelayEndpoint::parse(trimmed)
+                    .map_err(|_| CoreError::InvalidConfig("invalid relay addr".into()))?;
                 next.addr = Some(trimmed.to_string());
             }
         }

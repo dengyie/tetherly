@@ -15,8 +15,7 @@ use tetherly_core::{
     TYPE_SCREEN_FEC, TYPE_SCREEN_NACK, TYPE_SCREEN_PROBE, TYPE_SCREEN_PROFILE, TYPE_SCREEN_SYNC,
     TYPE_SCREEN_TWCC,
 };
-use tetherly_net::session::{accept_session, dial_session, ActiveSession};
-use tokio::net::TcpStream;
+use tetherly_net::session::{accept_session, dial_session, ActiveSession, SessionIo};
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -206,12 +205,12 @@ impl Node {
 
     /// Accept a 45720 screen connection. The peer wants to view this machine's
     /// screen. We refuse to stream until the local user clicks `allow()`.
-    pub(super) async fn accept_screen(
+    pub(super) async fn accept_screen<S: SessionIo>(
         &self,
-        stream: TcpStream,
+        stream: S,
         addr: SocketAddr,
     ) -> Result<(), tetherly_net::NetError> {
-        let _ = stream.set_nodelay(true);
+        stream.configure_low_latency();
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.screen_only = true;

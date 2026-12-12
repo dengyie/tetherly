@@ -19,7 +19,6 @@ use tetherly_core::{
     RemoteSessionRespFrame, RemoteSessionStateMachine, ScreenEdge, ScreenState,
 };
 use tetherly_net::session::{accept_session, dial_session, ActiveSession};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 /// Return/hop edge masks and remote screen dimensions for a peer.

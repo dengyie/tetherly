@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Current baseline:** Task 1 session I/O abstraction was merged by PR #52; endpoint parser by PR #53; TLS client primitive by PR #58 (`fab71ff`); and TLS server listener/shared bridge, strict PEM loader, and relay CLI configuration by PR #61 (merge `49330a3`) are on `main`. PR #61's push/PR checks and post-merge main CI `48916524708` passed across Ubuntu, macOS, Windows, Android, iOS, frontend, deny, and GitGuardian coverage. No Release or production deployment has been made for this transport slice. Relay API migration, cross-platform wiring, staging, and physical acceptance remain open.
+**Current baseline:** The current `main` HEAD is PR #62's documentation merge `74ce5b1`; the TLS feature baseline is PR #61 merge `49330a3`. Task 1 session I/O abstraction was merged by PR #52; endpoint parser by PR #53; TLS client primitive by PR #58 (`fab71ff`); and TLS server listener/shared bridge, strict PEM loader, and relay CLI configuration by PR #61. The current working slice additionally routes public `relay_register` / `relay_dial` / `relay_accept` through endpoint-selected `RelayStream`, preserves TLS endpoints through Desktop/Android pairing and storage, and accepts the stream across Control, Screen, Input, and File dispatch boundaries. The relay API implementation path's TLS register→dial→accept binary regression, relay unit/TLS fixtures, and Node/Android checks pass in this worktree. PR #61's push/PR checks and post-merge main CI `48916524708` passed across Ubuntu, macOS, Windows, Android, iOS, frontend, deny, and GitGuardian coverage. No Release or production deployment has been made for this transport slice. Channel-level Noise proof, staging, rollback, and physical acceptance remain open.
 
 **Goal:** Add an explicit, certificate-verified TLS 1.3 transport for self-hosted relay while preserving old plaintext `TRLY1` clients on the trusted-network listener.
 
@@ -49,7 +49,7 @@
 
 ## Task 2: Add explicit relay transport address and verified TLS client
 
-**Current interfaces:** `RelayEndpoint::parse(&str) -> Result<RelayEndpoint, NetError>` returns either `Plain { address }` for legacy input or `Tls { address, server_name }` for `relay+tls://...`. `RelayStream` implements `AsyncRead + AsyncWrite + Unpin + Send`, wraps either `TcpStream` or `TlsStream<TcpStream>`, and implements `SessionIo`; `connect_relay_tls` returns it for the explicit TLS client path. The existing `relay_dial`, `relay_register`, and `relay_accept` APIs still return `TcpStream`/`RelayHostControl` and are intentionally left for the server/API migration slice in Tasks 3–4.
+**Current interfaces:** `RelayEndpoint::parse(&str) -> Result<RelayEndpoint, NetError>` returns either `Plain { address }` for legacy input or `Tls { address, server_name }` for `relay+tls://...`. `RelayStream` implements `AsyncRead + AsyncWrite + Unpin + Send`, wraps either `TcpStream` or `TlsStream<TcpStream>`, and implements `SessionIo`; `connect_relay_tls`, `relay_dial`, `relay_register`, and `relay_accept` all select this transport explicitly. Direct TCP retains low-latency socket configuration; TLS streams never call TCP-only socket methods. Desktop/Android channel boundaries consume the same stream type, while channel-level Noise and device evidence remain separate gates.
 
 - [x] Add address parser tests for legacy DNS, IPv4, bracketed IPv6, explicit ports, omitted default ports, malformed authorities, whitespace, and unknown schemes. `RelayEndpoint::parse` keeps legacy `host[:port]` plaintext selection explicit and accepts TLS only through `relay+tls://`.
 - [x] Add a local TLS fixture with generated certificates and an explicit test trust store; valid DNS, unknown CA, expired certificate, and DNS mismatch are covered by `crates/tetherly-net/tests/relay_tls.rs`.
@@ -58,7 +58,7 @@
 - [x] Add Rustls `0.23.46` / `tokio-rustls 0.26.4` production dependencies, `webpki-roots 0.26.11` for public roots, and test-only `rcgen 0.13.2`; keep dependency features limited to ring crypto and Tokio runtime support.
 - [x] Implement TLS 1.3 client config using the public root store and Rustls's standard DNS/IP verification; no custom verifier or certificate-skip option exists.
 - [x] Keep legacy address parsing and plain `TcpStream::connect` unchanged; the parser selects TLS only for the exact `relay+tls://` scheme and rejects other explicit schemes. `connect_relay_tls` consumes only the explicit TLS endpoint and never downgrades.
-- [x] Run `cargo test -p tetherly-net --locked relay::tests` and `cargo test -p tetherly-net --locked --test relay_tls`; 12 relay unit tests and 7 TLS integration tests pass.
+- [x] Run `cargo test -p tetherly-net --locked relay::tests` and `cargo test -p tetherly-net --locked --test relay_tls`; 13 relay unit tests and 7 TLS integration tests pass.
 
 ## Task 3: Add the second TLS listener to the relay server — **merged in PR #61 (`49330a3`); release/deployment pending**
 
@@ -73,20 +73,21 @@
 - [x] Run `cargo test -p tetherly-net --locked --test relay_tls`, `cargo test -p tetherly-net --locked relay::tests`, and `cargo test -p tetherly-node --locked --bin tetherly-relay`.
 - [x] Run `cargo deny check advisories licenses bans sources`; no advisory, license, ban, or source error remains after removing `rustls-pemfile`.
 
-## Task 4: Carry TLS relay endpoints through Desktop and Android
+## Task 4: Carry TLS relay endpoints through Desktop and Android — **transport wiring complete; acceptance pending**
 
-- [ ] Add parser tests proving `relay+tls://relay.test:45722` survives pairing URI encoding/decoding and is persisted by Android `SavedHost` across JSON round trips and legacy-host migration.
-- [ ] Add a desktop API/UI test proving the configured endpoint is returned and copied into pairing URI without stripping the scheme; token status remains boolean-only and token values stay absent from logs/errors.
-- [ ] Replace any direct `set_nodelay` calls made on relay-returned `TcpStream` with configuration performed before boxing the TCP stream; leave direct socket configuration unchanged.
-- [ ] Update Android control, remote desktop, mirror, input, and file relay paths to accept `RelayStream` through the existing `SessionIo`/`AsyncRead`/`AsyncWrite` boundaries.
-- [ ] Keep reconnect and subchannel dialing on the same explicit endpoint, and ensure a certificate failure is surfaced as a connection error without trying plaintext.
-- [ ] Run `cargo test -p tetherly-android --locked qr::tests`, Android store tests, relay E2E tests, and `cargo test -p tetherly-node --locked`.
+- [x] Add parser tests proving `relay+tls://relay.test:45722` survives pairing URI encoding/decoding and is persisted by Android `SavedHost` across JSON round trips and legacy-host migration.
+- [x] Add a desktop pairing/configuration regression proving the configured endpoint is validated by `RelayEndpoint::parse` and copied into pairing URI without stripping the scheme; token status remains boolean-only.
+- [x] Preserve direct socket tuning while keeping TLS relay streams generic: direct TCP retains low-latency configuration, while TLS streams do not call TCP-only socket methods.
+- [x] Update Desktop relay registration/incoming dispatch and Android control, remote desktop, mirror, input, and file relay paths to accept `RelayStream` through the existing `SessionIo`/`AsyncRead`/`AsyncWrite` boundaries.
+- [x] Keep reconnect and subchannel dialing on the same explicit endpoint; certificate failure remains a connection error with no plaintext retry.
+- [x] Run targeted Android parser/store tests, the relay API implementation path's TLS register→dial→accept bridge regression, relay TLS fixtures, Node/Android checks, and Node relay tests.
+- [ ] Run full four-channel Noise integration and physical desktop/Android relay-only acceptance.
 
-## Task 5: Prove compatibility and deployment rollback
+## Task 5: Prove compatibility and deployment rollback — **open**
 
-- [ ] Extend relay integration coverage to Control, File, Input, and Screen channels over TLS and assert binary Noise payload bytes pass unchanged through the blind relay.
+- [ ] Extend relay integration coverage to Control, File, Input, and Screen channels over TLS and assert binary Noise payload bytes pass unchanged through the blind relay. The API implementation path's TLS register→dial→accept bridge is covered; channel-level Noise proof remains open.
 - [x] Add a TLS server test that rejects legacy plaintext on the TLS listener and retain the TLS client test that rejects the plaintext listener with a certificate/handshake error and never retries.
-- [ ] Run the full merge gate after the candidate is rebased onto the latest `main`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, frontend checks/tests, and `cargo deny check advisories licenses bans sources`. A local workspace run on 2026-12-12 had one intermittent `instance_lock` test failure under full parallel load; the test passed in isolated and repeated node-library runs, so CI remains the final cross-platform gate.
+- [x] Run the local merge gate before rebasing: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, frontend `pnpm check && pnpm test`, shell syntax checks, `git diff --check`, and `cargo deny check advisories licenses bans sources` all pass in this worktree on 2026-12-12. Re-run the required subset after rebasing onto the latest `main`; CI remains the cross-platform gate. A prior local workspace run had one intermittent `instance_lock` failure under full parallel load; the complete rerun passed.
 - [ ] Run Android and iOS CI builds to prove the TLS dependency graph compiles for both mobile targets; emulator success does not replace physical camera/pairing acceptance.
 - [ ] Add a staging procedure that enables both listeners, verifies new clients on TLS, verifies an old client on plaintext over the trusted tunnel, disables the TLS listener for rollback, and confirms existing plaintext behavior remains available.
 - [ ] Update `deploy/relay/README.md` with certificate/key permissions, firewall exposure, port `45722`, TLS URI examples, and explicit old-listener tunnel restrictions.
