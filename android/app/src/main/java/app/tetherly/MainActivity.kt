@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -297,6 +298,10 @@ private fun TetherlyMainScreen(
     fun autoPairFromUri(uri: String) {
         val parsed = session.parsePairUri(uri)
         if (!parsed.ok || parsed.pin.isBlank() || (parsed.addrs.isEmpty() && parsed.relayServer.isNullOrBlank())) {
+            Log.w(
+                TAG,
+                "autoPairFromUri: incomplete URI (ok=${parsed.ok}, addrs=${parsed.addrs.size}, hasRelay=${!parsed.relayServer.isNullOrBlank()}, hasPin=${parsed.pin.isNotBlank()})",
+            )
             prefillPairUri = uri
             showAddHostDialog = true
             return
@@ -314,6 +319,10 @@ private fun TetherlyMainScreen(
         val hostName = parsed.name.trim().ifEmpty {
             parsed.addrs.firstOrNull() ?: cleanRelay ?: "桌面主机"
         }
+        Log.i(
+            TAG,
+            "autoPairFromUri: pairing host='$hostName' deviceId=${cleanDevId ?: "-"} addrs=${parsed.addrs.size} port=${parsed.port} relay=${cleanRelay != null} reuseExisting=${existingId != null}",
+        )
         val host = SavedHost(
             id = existingId ?: UUID.randomUUID().toString(),
             name = hostName,
@@ -326,6 +335,7 @@ private fun TetherlyMainScreen(
         )
         val saveErr = session.saveHost(host)
         if (saveErr.isNotEmpty()) {
+            Log.w(TAG, "autoPairFromUri: saveHost failed for '$hostName': $saveErr")
             prefillPairUri = uri
             showAddHostDialog = true
             scope.launch { snackbarHostState.showSnackbar("保存主机失败: $saveErr") }
@@ -338,11 +348,13 @@ private fun TetherlyMainScreen(
         val connErr = session.attachHost(host, parsed.pin)
         savedHosts = session.listHosts()
         if (connErr.isNotEmpty()) {
+            Log.w(TAG, "autoPairFromUri: attachHost failed for '$hostName': $connErr")
             prefillPairUri = uri
             showAddHostDialog = true
             scope.launch { snackbarHostState.showSnackbar("连接失败: $connErr") }
             return
         }
+        Log.i(TAG, "autoPairFromUri: attachHost initiated for '$hostName' (id=${host.id})")
         scope.launch { snackbarHostState.showSnackbar("已扫码并正在连接 $hostName…") }
     }
 
@@ -443,9 +455,20 @@ private fun TetherlyMainScreen(
     // 1s status + PullMirror request poll.
     LaunchedEffect(Unit) {
         while (isActive) {
-            connState = session.state()
-            activeAddr = session.activeAddr()
-            routeKind = session.routeKind()
+            val nextState = session.state()
+            val nextAddr = session.activeAddr()
+            val nextRoute = session.routeKind()
+            if (nextState != connState) {
+                if (nextState == 3) {
+                    val err = session.lastError().ifBlank { "unknown" }
+                    Log.w(TAG, "session state: $connState -> $nextState addr=${nextAddr.ifBlank { "-" }} route=${nextRoute.ifBlank { "-" }} err=$err")
+                } else {
+                    Log.i(TAG, "session state: $connState -> $nextState addr=${nextAddr.ifBlank { "-" }} route=${nextRoute.ifBlank { "-" }}")
+                }
+            }
+            connState = nextState
+            activeAddr = nextAddr
+            routeKind = nextRoute
             deviceId = session.identity
             notifEnabled = isNotificationListenerEnabled(context) && hasPostNotificationsPermission(context)
             recordAudioGranted = hasRecordAudioPermission(context)
@@ -2040,3 +2063,5 @@ private fun openBatteryOptimizationSettings(ctx: Context) {
         ctx.startActivity(fallback)
     }
 }
+
+private const val TAG = "TetherlyMain"

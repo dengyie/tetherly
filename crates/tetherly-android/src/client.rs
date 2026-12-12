@@ -916,7 +916,12 @@ impl Worker {
                 Ok((mut sess, route)) => {
                     let peer = sess.peer_id.clone();
                     let is_relayed = matches!(route, ActiveRoute::Relayed { .. });
-                    info!(peer = %peer, route = %classify_route_kind(Some(&route)), "android session up");
+                    info!(
+                        peer = %peer,
+                        route = %classify_route_kind(Some(&route)),
+                        freshly_paired = sess.freshly_paired,
+                        "android session up"
+                    );
                     self.persist_trust();
                     *self.active_addr.lock().unwrap_or_else(|e| e.into_inner()) = match &route {
                         ActiveRoute::Direct(sa) => Some(*sa),

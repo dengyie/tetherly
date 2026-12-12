@@ -356,3 +356,53 @@ async fn initiator_rejects_rekey_pending_overflow() {
     assert!(matches!(err, NetError::Handshake), "{err:?}");
     server.await.unwrap();
 }
+
+/// First-time PIN pairing marks `freshly_paired = true`, while subsequent
+/// Noise IK resume handshakes leave `freshly_paired = false`.
+#[tokio::test]
+async fn freshly_paired_is_true_on_initial_pair_and_false_on_resume() {
+    let mut server_cfg = cfg(0x81, "server");
+    let mut client_cfg = cfg(0x82, "client");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // 1. Initial pairing with shared PIN.
+    let sc = server_cfg.clone();
+    let srv_pair = tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.unwrap();
+        let sess = accept_session(stream, peer, &sc).await.unwrap();
+        (sess.freshly_paired, listener)
+    });
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let cli_pair = dial_session(stream, addr, &client_cfg).await.unwrap();
+    assert!(
+        cli_pair.freshly_paired,
+        "client dial should mark freshly_paired on initial pair"
+    );
+    drop(cli_pair);
+    let (srv_paired, listener) = srv_pair.await.unwrap();
+    assert!(
+        srv_paired,
+        "server accept should mark freshly_paired on initial pair"
+    );
+
+    // 2. Clear PINs; resume over trusted Noise IK should report freshly_paired = false.
+    server_cfg.pin = None;
+    client_cfg.pin = None;
+    let sc = server_cfg.clone();
+    let srv_resume = tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.unwrap();
+        let sess = accept_session(stream, peer, &sc).await.unwrap();
+        sess.freshly_paired
+    });
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let cli_resume = dial_session(stream, addr, &client_cfg).await.unwrap();
+    assert!(
+        !cli_resume.freshly_paired,
+        "client resume must not mark freshly_paired"
+    );
+    assert!(
+        !srv_resume.await.unwrap(),
+        "server resume must not mark freshly_paired"
+    );
+}

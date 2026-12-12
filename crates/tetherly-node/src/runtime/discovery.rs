@@ -1558,6 +1558,7 @@ impl Node {
         }
         let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
         let cfg = self.session_config();
+        let used_pin = cfg.pin.map(|p| (p, cfg.pin_created_ms));
         let sess = match dial_session(stream, addr, &cfg).await {
             Ok(s) => s,
             Err(e) => {
@@ -1571,6 +1572,9 @@ impl Node {
         }
         let peer_id_str = sess.peer_id.to_string();
         self.persist_trust();
+        if sess.freshly_paired {
+            self.record_peer_paired(&sess, super::SessionDirection::Outbound, addr, used_pin);
+        }
         if self
             .attach_with_direction(sess, super::SessionDirection::Outbound)
             .await

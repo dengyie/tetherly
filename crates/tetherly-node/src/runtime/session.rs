@@ -56,6 +56,7 @@ impl Node {
         update_route: bool,
     ) -> Result<(), tetherly_net::NetError> {
         let cfg = self.session_config();
+        let used_pin = cfg.pin.map(|p| (p, cfg.pin_created_ms));
         let sess = match accept_session(stream, addr, &cfg).await {
             Ok(s) => s,
             Err(e) => {
@@ -70,6 +71,9 @@ impl Node {
         }
         let peer_id_str = sess.peer_id.to_string();
         self.persist_trust();
+        if sess.freshly_paired {
+            self.record_peer_paired(&sess, super::SessionDirection::Inbound, addr, used_pin);
+        }
         if self
             .attach_with_direction_and_path(sess, super::SessionDirection::Inbound, path_override)
             .await

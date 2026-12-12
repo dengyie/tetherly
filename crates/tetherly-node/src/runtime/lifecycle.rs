@@ -3788,6 +3788,183 @@ mod tests {
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pairing_consumes_pin_and_records_peer_paired_audit() {
+        let (a, dir_a) = crate::runtime::clipboard_policy_tests::temp_test_node("pair-consume-a");
+        let (b, dir_b) = crate::runtime::clipboard_policy_tests::temp_test_node("pair-consume-b");
+        a.spawn_listeners().await.unwrap();
+        b.spawn_listeners().await.unwrap();
+
+        let mut rx_a = a.subscribe();
+        let mut rx_b = b.subscribe();
+        let pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+        a.set_pin(pin);
+        b.set_pin(pin);
+        assert!(a.pin_if_fresh().is_some());
+        assert!(b.pin_if_fresh().is_some());
+
+        a.dial(b.control_addr()).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !(a.is_trusted(b.identity().device_id()) && b.is_trusted(a.identity().device_id())) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pairing never completed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert!(a.pin_if_fresh().is_none(), "outbound PIN must be consumed");
+        assert!(!a.pin_report().active);
+        assert!(b.pin_if_fresh().is_none(), "inbound PIN must be consumed");
+        assert!(!b.pin_report().active);
+
+        let mut saw_a_revoked = false;
+        while let Ok(ev) = rx_a.try_recv() {
+            if matches!(
+                ev,
+                crate::events::UiEvent::PinStateChanged { active: false }
+            ) {
+                saw_a_revoked = true;
+            }
+        }
+        let mut saw_b_revoked = false;
+        while let Ok(ev) = rx_b.try_recv() {
+            if matches!(
+                ev,
+                crate::events::UiEvent::PinStateChanged { active: false }
+            ) {
+                saw_b_revoked = true;
+            }
+        }
+        assert!(
+            saw_a_revoked,
+            "outbound side should emit PinStateChanged {{ active: false }}"
+        );
+        assert!(
+            saw_b_revoked,
+            "inbound side should emit PinStateChanged {{ active: false }}"
+        );
+
+        let a_audit = a.audit_report(
+            Some(crate::runtime::audit::AuditCategory::Security),
+            None,
+            Some(20),
+            None,
+        );
+        assert!(a_audit.entries.iter().any(|e| {
+            e.action == "peer_paired"
+                && e.target.as_deref() == Some(b.identity().device_id().as_str())
+                && e.success
+        }));
+
+        let b_audit = b.audit_report(
+            Some(crate::runtime::audit::AuditCategory::Security),
+            None,
+            Some(20),
+            None,
+        );
+        assert!(b_audit.entries.iter().any(|e| {
+            e.action == "peer_paired"
+                && e.target.as_deref() == Some(a.identity().device_id().as_str())
+                && e.success
+        }));
+
+        a.shutdown();
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_handshake_does_not_consume_new_pin_or_duplicate_peer_paired() {
+        let (a, dir_a) = crate::runtime::clipboard_policy_tests::temp_test_node("pair-resume-a");
+        let (b, dir_b) = crate::runtime::clipboard_policy_tests::temp_test_node("pair-resume-b");
+        a.spawn_listeners().await.unwrap();
+        b.spawn_listeners().await.unwrap();
+
+        let pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+        a.set_pin(pin);
+        b.set_pin(pin);
+        a.dial(b.control_addr()).await.unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !(a.is_trusted(b.identity().device_id()) && b.is_trusted(a.identity().device_id())) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pairing never completed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(b.pin_if_fresh().is_none());
+
+        a.disconnect_peer(b.identity().device_id().as_str())
+            .await
+            .unwrap();
+        b.generate_pin().unwrap();
+        assert!(b.pin_if_fresh().is_some());
+
+        a.dial(b.control_addr()).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !b
+            .shared
+            .live
+            .lock()
+            .unwrap()
+            .contains_key(a.identity().device_id())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "resume never attached"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            b.pin_if_fresh().is_some(),
+            "resume handshake for already-trusted peer must not consume newly armed PIN"
+        );
+        let paired_count = b
+            .audit_report(
+                Some(crate::runtime::audit::AuditCategory::Security),
+                None,
+                Some(20),
+                None,
+            )
+            .entries
+            .iter()
+            .filter(|e| e.action == "peer_paired")
+            .count();
+        assert_eq!(
+            paired_count, 1,
+            "resume must not record duplicate peer_paired"
+        );
+
+        a.shutdown();
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn consume_pin_matching_ignores_rotated_pin() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("pin-rotate-guard");
+        let pin1 = tetherly_core::pin::parse_pin("25170394").unwrap();
+        let pin2 = tetherly_core::pin::parse_pin("49307152").unwrap();
+        node.set_pin(pin1);
+        let created1 = node.pin_report().created_at_ms;
+        node.set_pin(pin2);
+
+        assert!(
+            !node.consume_pin_matching(pin1, created1),
+            "stale PIN snapshot must not revoke rotated PIN"
+        );
+        assert!(node.pin_if_fresh().is_some());
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]
