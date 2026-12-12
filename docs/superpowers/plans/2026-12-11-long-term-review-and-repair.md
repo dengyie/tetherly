@@ -1,6 +1,6 @@
 # Tetherly 长期 Review 与修复执行计划
 
-> 本计划从当前 `main` HEAD `bd0df71`（PR #68 文档/部署门禁 closeout；PR #67 产品基线 `f78e74f`；PR #67 Android updater 并发取消修复合入；PR #66 Android Pro 输入释放为 `22ac151`；PR #65 四通道 TLS Noise 回归为 `371d993`；PR #63 relay TLS wiring merge 为 `2110bba`）和 TLS 功能基线 `49330a3`（PR #61；包含 PR #59、PR #58、PR #56、PR #55、PR #54、PR #53 与 PR #52）以及 workspace `v0.6.13` 继续执行。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
+> 本计划从当前 `main` HEAD `f41383d`（PR #69 文档 closeout；PR #68 基线 `bd0df71`；PR #67 产品基线 `f78e74f`；PR #67 Android updater 并发取消修复合入；PR #66 Android Pro 输入释放为 `22ac151`；PR #65 四通道 TLS Noise 回归为 `371d993`；PR #63 relay TLS wiring merge 为 `2110bba`）和 TLS 功能基线 `49330a3`（PR #61；包含 PR #59、PR #58、PR #56、PR #55、PR #54、PR #53 与 PR #52）以及 workspace `v0.6.13` 继续执行。它是执行顺序和验收门槛，不覆盖当前事实；当前事实只写入 [`docs/STATUS.md`](../../STATUS.md)。
 
 **目标：** 在不扩张产品边界的前提下，按风险优先级持续验证并修复 Tetherly 的协议安全、Android 真机链路、输入释放、更新恢复和音频实时性问题，并让每一轮代码、测试、CI、发布和知识库记录保持一致。
 
@@ -10,7 +10,7 @@
 
 ## 全局约束
 
-- 当前 `origin/main` HEAD 为 `bd0df7111840566f30f8042a975fa334c64b6c3a`（PR #68 文档/部署门禁 closeout；PR #67 产品基线为 `f78e74f30e9c89aa10932989df3c2bb68eb42df0`；PR #67 Android updater 并发取消修复 merge；PR #66 Android Pro 输入释放 merge 为 `22ac1516dfe8dd168003f2970cca17e43cbeb0e9`；PR #65 四通道 TLS Noise 回归 merge 为 `371d993c3f3ada37aa4f8a227b7d06374b097dba`；PR #64 文档同步 merge 为 `67f4325f2249a0b5c86028c181c9228760db133e`；PR #63 产品 merge 为 `2110bbac3f324c4f07da72f034dba63816f013cb`），TLS 功能基线为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`（PR #61），发布 tag 仍为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #64 合入后的 main CI `48943552244`、PR #65 合入后的 main CI `48948794787`、PR #66 合入后的 main CI `48960439034`、PR #67 合入后的 main CI `48961764410` 和 PR #68 合入后的 main CI `48968240898` 均已记录，尚未生成新 Release 或部署。
+- 当前 `origin/main` HEAD 为 `f41383ddad34cfc5c9b93795f7f54afbdeed3861`（PR #69 文档 closeout；PR #68 基线为 `bd0df7111840566f30f8042a975fa334c64b6c3a`；PR #67 产品基线为 `f78e74f30e9c89aa10932989df3c2bb68eb42df0`；PR #67 Android updater 并发取消修复 merge；PR #66 Android Pro 输入释放 merge 为 `22ac1516dfe8dd168003f2970cca17e43cbeb0e9`；PR #65 四通道 TLS Noise 回归 merge 为 `371d993c3f3ada37aa4f8a227b7d06374b097dba`；PR #64 文档同步 merge 为 `67f4325f2249a0b5c86028c181c9228760db133e`；PR #63 产品 merge 为 `2110bbac3f324c4f07da72f034dba63816f013cb`），TLS 功能基线为 `49330a3e225b79b6d7ae90057d41e5d7975d055d`（PR #61），发布 tag 仍为 `v0.6.13`，发布构建 commit 为 `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #64 合入后的 main CI `48943552244`、PR #65 合入后的 main CI `48948794787`、PR #66 合入后的 main CI `48960439034`、PR #67 合入后的 main CI `48961764410`、PR #68 合入后的 main CI `48968240898` 和 PR #69 合入后的 main CI `48973280784` 已记录，尚未生成新 Release 或部署。
 - 主工作树 `/Users/mango/project/tetherly` 受保护；功能工作在独立分支或 worktree，合并前必须先 rebase 最新 `main`。
 - Obsidian vault `/Users/mango/Library/Mobile Documents/iCloud~md~obsidian/Documents/obsidian-note` 只在 `master` 直接修改。
 - 所有文档和代码使用 UTF-8、无 BOM；文档变更必须通过 `python3 .local/bin/doc-check`。
@@ -72,7 +72,7 @@
 
 ## 阶段 3：Android Pro 输入释放
 
-**当前状态（2026-12-12）：** PR #68 已合入 `main`（merge `bd0df71`）；PR #67 已合入 `main`（merge `f78e74f`），updater 代码与 CI 回归已完成但真机取消/断网证据仍开放；PR #66 已合入 `main`（merge `22ac151`），共享协调器和 CI 回归已完成；本阶段只剩实体 Shizuku/Pro 设备对 Binder death、session supersession、远端 Leave 和重连状态的验收。
+**当前状态（2026-12-12）：** PR #69 已合入 `main`（merge `f41383d`）；PR #68 已合入 `main`（merge `bd0df71`）；PR #67 已合入 `main`（merge `f78e74f`），updater 代码与 CI 回归已完成但真机取消/断网证据仍开放；PR #66 已合入 `main`（merge `22ac151`），共享协调器和 CI 回归已完成；本阶段只剩实体 Shizuku/Pro 设备对 Binder death、session supersession、远端 Leave 和重连状态的验收。
 
 **代码入口：** Shizuku Binder/service manager、`ProInputDispatcher`、Accessibility live-drag、`RemoteInputCmd::Leave` 和 disconnect cleanup。
 

@@ -4,7 +4,7 @@
 |---|---|
 | 状态 | **已拍板；TLS client/server transport、Desktop/Android wiring 与四通道 Noise 本地回归已完成；staging 和实机验收未完成** |
 | 日期 | 2026-12-11 |
-| 基线 | `v0.6.13` / `origin/main` HEAD `bd0df71`（PR #68 文档/部署门禁 closeout；PR #67 产品基线 `f78e74f`）（PR #67 Android updater 并发取消修复合入；PR #66 Android Pro 输入释放为 `22ac151`；PR #65 四通道 TLS Noise 回归为 `371d993`）/ PR #64 docs merge `67f4325` / PR #63 product merge `2110bba` / TLS feature baseline `49330a3` / PR #58 + PR #59 + PR #61 + PR #62 + PR #63 + PR #64 + PR #65 + PR #66 + PR #67 |
+| 基线 | `v0.6.13` / `origin/main` HEAD `f41383d`（PR #69 文档 closeout；PR #68 基线 `bd0df71`；PR #67 产品基线 `f78e74f`）（PR #67 Android updater 并发取消修复合入；PR #66 Android Pro 输入释放为 `22ac151`；PR #65 四通道 TLS Noise 回归为 `371d993`）/ PR #64 docs merge `67f4325` / PR #63 product merge `2110bba` / TLS feature baseline `49330a3` / PR #58 + PR #59 + PR #61 + PR #62 + PR #63 + PR #64 + PR #65 + PR #66 + PR #67 |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
 
 ## 1. 背景与证据
