@@ -45,9 +45,9 @@
 - [x] **步骤 1：建立当前协议矩阵。** `crates/tetherly-net/src/relay.rs` 显示 REGISTER/DIAL/ACCEPT 都复用一个可选服务级 token；字段以 ASCII 明文写入 TCP，未配置 token 时校验恒为通过。配对 URI 在 `crates/tetherly-node/src/uihttp/v1/devices_mesh.rs` 生成，Android `SavedHost.relay_token` 持久化；现有 loopback 测试覆盖有 token/错 token/无 token和桥接。
 - [x] **步骤 2：确认威胁边界。** 被动链路监听可取得 token 并重放；token 可让攻击者占用任意 device ID 路由、发起 dial/accept，导致连接劫持/拒绝服务/资源消耗。Noise 的身份验证独立阻止伪造受信任设备身份，但 Noise 不覆盖 relay 控制行。强 token 不解决明文传输问题。
 - [x] **步骤 3：写传输与凭据兼容性决策。** [ADR-141](../../adr/141-relay-transport-and-token-evolution.md) 已拍板：公网第一阶段采用显式 TLS 入口和双端口迁移，保持 `TRLY1` 语义，不做明文降级；第一阶段不引入设备级/一次性 token。PR #58 已完成 client-side TLS fixture 与证书/主机校验；server fixture、滚动升级、旧客户端互通和回滚测试仍是实现前置条件。
-- [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：12/12 通过；`relay_tls` integration tests 5/5 通过。前者确认 token 验证和 relay 桥接行为，后者确认 TLS client 的证书校验与 no-downgrade；两者都不证明 server listener、四通道互通或公网部署已完成。
+- [x] **步骤 4：验证当前边界。** `cargo test -p tetherly-net --locked relay::tests -- --nocapture`：12/12 通过；PR #61 候选的 `relay_tls` integration tests 7/7 通过，另有 relay CLI 3/3 通过。它们确认 token 验证、共享 listener/bridge、证书校验和 no-downgrade；仍不证明 `relay_*` API、四通道互通或公网部署已完成。
 
-**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，session I/O 由 PR #52 合入，endpoint parser 由 PR #53 合入，TLS client primitive/fixture/security baseline 由 PR #58 合入 `fab71ff`。`RelayStream`、TLS 1.3 client、DNS/IP SAN 校验和 no-downgrade 已有 12 个 relay unit + 5 个 TLS integration tests；TLS server listener、共享 relay state/bridge 泛化、`relay_*` API 接线、Desktop/Android、staging 和现场证据仍未实现。在公网 relay 支持、完整互通和现场证据通过前，不开放公网监听，也不生成新的发布资产。
+**阶段 1 当前状态：** 决策已完成并随 PR #50 合入 `main`，session I/O 由 PR #52 合入，endpoint parser 由 PR #53 合入，TLS client primitive/fixture/security baseline 由 PR #58 合入 `fab71ff`。PR #61 候选已补齐 TLS server listener、共享 relay state/bridge 泛化、严格 PEM loader 和 relay CLI 配置，并通过 12 个 relay unit、7 个 TLS integration、3 个 relay CLI 测试以及 `cargo deny`。`relay_*` API 接线、Desktop/Android、四通道互通、staging 和现场证据仍未实现。在公网 relay 支持、完整互通和现场证据通过前，不开放公网监听，也不生成新的发布资产。
 
 ### 阶段 1.1：TLS relay 传输实现
 
@@ -56,7 +56,7 @@
 - [x] **步骤 1：确认 stream 边界。** relay server 的控制面和桥接当前仍固定使用 `TcpStream`；client-side `RelayStream` 已能承载 plain/TLS。`session.rs` 的 `SessionIo` 由 direct TCP 和 TLS client 共用，而 direct TCP 的 `ActiveSession` 仍通过 `OwnedReadHalf::try_read` 保留 tagged-frame 的非阻塞合并路径；server 泛化仍可能影响 `select!` 取消与帧合并语义。
 - [x] **步骤 2：明确兼容切片。** 子计划保留 `TcpStream::into_split` 作为 direct/plain 的实现，TLS `RelayStream` 走 Tokio generic split；现有 `TaggedReader` partial header/body state 与 `ActiveSession` 继续非泛型，并通过 duplex-stream 测试证明 cancellation/surplus-byte 行为。
 - [x] **步骤 3：先完成通用 session I/O 与回归。** `SessionIo` 已承载 plain TCP 和 TLS client stream；`BufferedTcpReader` 对 generic async halves 采用立即 `poll_read`，并以 partial header、partial body、coalesced frame 三项回归锁定 cancellation/排空语义。server listener、relay API 接线和跨端互通仍未完成，因此本步骤不代表完整 TLS relay 已可用。
-- [ ] **步骤 4：补齐 TLS server fixture 与共享 relay bridge。** client-side fixture、DNS/IP SAN、未知 CA、主机名不匹配、过期证书和错误后不降级已由 PR #58 完成；下一步是让同一 relay state 同时承载 plain 与 TLS listener，并保持控制 parser、限流、超时、shutdown 和 bridge 语义一致。
+- [x] **步骤 4：补齐 TLS server fixture 与共享 relay bridge。** PR #61 候选让同一 relay state 同时承载 plain 与 TLS listener，并保持控制 parser、限流、超时、shutdown 和 bridge 语义一致；TLS↔TLS、TLS↔legacy rendezvous、TLS listener 明文拒绝和严格 PEM loader 均有回归。合并前仍需 rebase、CI 和 review。
 - [ ] **步骤 5：贯通 Android/Desktop。** 配置 `relay+tls://` 显式携带 scheme；覆盖 pairing URI、保存/重启/重扫、所有四个 relay channel、证书错误与回滚。
 - [ ] **步骤 6：跨平台验收后再进入部署。** Workspace、deny、Android、iOS 和 desktop CI 全绿后，才在 staging 按 TLS 新端口→旧可信入口并行→TLS 回滚顺序验收；真 Android relay-only 与桌面互通仍需实机证据。
 
