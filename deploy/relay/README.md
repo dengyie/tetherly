@@ -6,11 +6,11 @@ All Control, Screen, Input, and File channels remain end-to-end encrypted with N
 
 The shared access token is optional for compatibility. When it is unset, relay control commands are unauthenticated. The legacy `TRLY1` client sends this long-lived shared token in plaintext TCP control lines; Noise protects the relayed session data but does not protect the token in transit. The default `45721` listener therefore remains behind a trusted encrypted network or tunnel. An explicit TLS 1.3 listener is available on `45722` when configured with a certificate chain and private key; it protects the same `TRLY1` control and bridge bytes without changing Noise semantics. A configured token is also included in pairing QR codes and links, so treat them as credentials.
 
-**Release boundary (2026-12-12):** the latest public release is still `v0.6.13`; it does not contain the TLS listener flags or the current Desktop/Android transport wiring. The TLS examples below require a source build from the current `main` (HEAD `f41383d`, with TLS feature baseline `49330a3`) or a later release that explicitly includes it. The relay API and channel transport wiring are implemented and locally regression-tested, but staging rollback and physical-device acceptance are still open; the four-channel Noise IK path has local regression coverage, so do not expose a new public TLS relay or create a release from this document alone.
+**Release boundary (2026-12-12):** the latest public release is still `v0.6.13`; it does not contain the TLS listener flags or the current Desktop/Android transport wiring. The TLS examples below require a source build from a reviewed commit containing the TLS server (`49330a3`) and Desktop/Android wiring (`2110bba`) or a later release that explicitly includes it. The relay API and channel transport wiring are implemented and locally regression-tested, but staging rollback and physical-device acceptance are still open; the four-channel Noise IK path has local regression coverage, so do not expose a new public TLS relay or create a release from this document alone.
 
 ## 1. Quick Start (Binary)
 
-For the legacy listener, download `tetherly-relay-<platform>` from the current GitHub Release. For the TLS listener, build from `main` at or after the TLS feature baseline `49330a3` (the current main HEAD is `f41383d`) with `cargo build --release --locked -p tetherly-node --bin tetherly-relay`; the current `v0.6.13` binaries do not accept `--tls-listen`, `--tls-cert`, or `--tls-key`.
+For the legacy listener, download `tetherly-relay-<platform>` from the current GitHub Release. For the TLS listener, build from a reviewed commit containing the TLS server baseline `49330a3` with `cargo build --release --locked -p tetherly-node --bin tetherly-relay`; the current `v0.6.13` binaries do not accept `--tls-listen`, `--tls-cert`, or `--tls-key`.
 
 ```bash
 export TETHERLY_RELAY_TOKEN="replace-with-a-strong-random-token"
@@ -96,7 +96,7 @@ sudo sha256sum /var/lib/tetherly-relay/staging/tetherly-relay
 sudo openssl x509 -in /etc/tetherly/relay/fullchain.pem -noout -subject -issuer -dates -ext subjectAltName
 ```
 
-The certificate SAN must contain the exact DNS name or IP address used by `relay+tls://`; the client performs standard DNS/IP verification. Store the token in `/etc/tetherly/relay.env` with mode `0600` or `0640` and do not paste it into commands, logs, screenshots, or evidence files.
+The certificate SAN must contain the exact DNS name or IP address used by `relay+tls://`; the client performs standard DNS/IP verification. Stock Desktop/Android clients use Mozilla public roots via `default_tls_client_config`; they expose no private-CA configuration. Product acceptance therefore needs a chain trusted by those roots for the staging hostname, even when DNS resolves privately and both ports remain private. An OpenSSL private-CA diagnostic or the custom-root test helper does not change the product trust store. Store the token in `/etc/tetherly/relay.env` with mode `0600` or `0640` and do not paste it into commands, logs, screenshots, or evidence files.
 
 ### 4.2 Enable both listeners in a systemd drop-in
 
@@ -134,20 +134,22 @@ First check the non-secret health and counters:
 
 ```bash
 curl -fsS http://127.0.0.1:9090/health
-curl -fsS http://127.0.0.1:9090/metrics > /var/lib/tetherly-relay/staging/metrics-after-start.txt
+set -o pipefail
+curl -fsS http://127.0.0.1:9090/metrics | sudo tee /var/lib/tetherly-relay/staging/metrics-after-start.txt >/dev/null
 sudo journalctl -u tetherly-relay --since '10 minutes ago' --no-pager
 ```
 
-Verify the certificate and TLS version from the staging client network. Use the same hostname that appears in the client endpoint and a trusted CA file when the staging certificate is private:
+Verify the certificate and TLS version from the staging client network. Run this on the staging client, saving the transcript in its writable working directory. Use the exact DNS hostname from the product endpoint; SNI alone does not verify that name:
 
 ```bash
+set -o pipefail
 openssl s_client -connect STAGING_RELAY_HOST:45722 \
-  -servername STAGING_RELAY_HOST -tls1_3 -verify_return_error \
-  -CAfile /path/to/staging-ca.pem </dev/null 2>&1 \
-  | tee /var/lib/tetherly-relay/staging/tls-handshake.txt
+  -servername STAGING_RELAY_HOST -verify_hostname STAGING_RELAY_HOST \
+  -tls1_3 -verify_return_error </dev/null 2>&1 \
+  | tee tls-handshake.txt
 ```
 
-The transcript must show a TLS 1.3 session and a successful certificate verification. It must not contain a token or a control payload. Then run the product matrix and record the client build, endpoint, hostname, result, and timestamp:
+The transcript must show a TLS 1.3 session and a successful certificate/name verification. OpenSSL uses its own trust store; success here does not prove the product accepted the chain. A private-CA diagnostic can add `-CAfile /path/to/staging-ca.pem`, but cannot satisfy the product acceptance rows. See the [OpenSSL s_client documentation](https://docs.openssl.org/3.0/man1/openssl-s_client/) for verification options. It must not contain a token or a control payload. Then run the product matrix and record the client build, endpoint, hostname, result, and timestamp:
 
 | Case | Endpoint and network | Required result |
 |---|---|---|
