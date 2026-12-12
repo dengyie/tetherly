@@ -495,8 +495,16 @@ async fn run_mirror_host(
             set_mirror_error(&shared, "control session not connected");
             return;
         }
+        let stop_fut = shared.stop_notify.notified();
+        tokio::pin!(stop_fut);
+        stop_fut.as_mut().enable();
+        if shared.stop.load(Ordering::Acquire) {
+            send_close(&session, &session_id, "mirror stopped");
+            shared.state.store(MIRROR_IDLE, Ordering::Release);
+            return;
+        }
         let resp = tokio::select! {
-            _ = shared.stop_notify.notified() => {
+            _ = &mut stop_fut => {
                 send_close(&session, &session_id, "mirror stopped");
                 shared.state.store(MIRROR_IDLE, Ordering::Release);
                 return;
@@ -541,8 +549,16 @@ async fn run_mirror_host(
         ]),
     };
 
+    let stop_fut = shared.stop_notify.notified();
+    tokio::pin!(stop_fut);
+    stop_fut.as_mut().enable();
+    if shared.stop.load(Ordering::Acquire) {
+        send_close(&session, &session_id, "mirror stopped");
+        shared.state.store(MIRROR_IDLE, Ordering::Release);
+        return;
+    }
     let mut screen_sess = tokio::select! {
-        _ = shared.stop_notify.notified() => {
+        _ = &mut stop_fut => {
             send_close(&session, &session_id, "mirror stopped");
             shared.state.store(MIRROR_IDLE, Ordering::Release);
             return;
@@ -582,8 +598,16 @@ async fn run_mirror_host(
                 sid_cap,
             ]),
         };
+        let stop_fut = shared.stop_notify.notified();
+        tokio::pin!(stop_fut);
+        stop_fut.as_mut().enable();
+        if shared.stop.load(Ordering::Acquire) {
+            send_close(&session, &session_id, "mirror stopped");
+            shared.state.store(MIRROR_IDLE, Ordering::Release);
+            return;
+        }
         tokio::select! {
-            _ = shared.stop_notify.notified() => {
+            _ = &mut stop_fut => {
                 send_close(&session, &session_id, "mirror stopped");
                 shared.state.store(MIRROR_IDLE, Ordering::Release);
                 return;
@@ -666,6 +690,9 @@ async fn run_mirror_host(
         let stop_fut = shared.stop_notify.notified();
         tokio::pin!(stop_fut);
         stop_fut.as_mut().enable();
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
 
         let close_fut = close_notify.notified();
         tokio::pin!(close_fut);

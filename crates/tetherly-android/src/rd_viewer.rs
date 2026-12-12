@@ -506,8 +506,16 @@ async fn run_viewer(
         return;
     }
 
+    let stop_fut = shared.stop_notify.notified();
+    tokio::pin!(stop_fut);
+    stop_fut.as_mut().enable();
+    if shared.stop.load(Ordering::Acquire) {
+        send_close(&session, &session_id, "viewer stopped");
+        shared.state.store(RD_IDLE, Ordering::Release);
+        return;
+    }
     let resp = tokio::select! {
-        _ = shared.stop_notify.notified() => {
+        _ = &mut stop_fut => {
             send_close(&session, &session_id, "viewer stopped");
             shared.state.store(RD_IDLE, Ordering::Release);
             return;
@@ -550,8 +558,16 @@ async fn run_viewer(
         ]),
     };
 
+    let stop_fut = shared.stop_notify.notified();
+    tokio::pin!(stop_fut);
+    stop_fut.as_mut().enable();
+    if shared.stop.load(Ordering::Acquire) {
+        send_close(&session, &session_id, "viewer stopped");
+        shared.state.store(RD_IDLE, Ordering::Release);
+        return;
+    }
     let mut screen_sess = tokio::select! {
-        _ = shared.stop_notify.notified() => {
+        _ = &mut stop_fut => {
             send_close(&session, &session_id, "viewer stopped");
             shared.state.store(RD_IDLE, Ordering::Release);
             return;
@@ -589,8 +605,16 @@ async fn run_viewer(
 
     // Dial input BEFORE sending ControlMsg::Start so the screen receive loop
     // starts pumping immediately without stalling frame 1 behind an input dial.
+    let stop_fut = shared.stop_notify.notified();
+    tokio::pin!(stop_fut);
+    stop_fut.as_mut().enable();
+    if shared.stop.load(Ordering::Acquire) {
+        teardown(&session, &session_id, Some(&mut screen_sess), None, 1).await;
+        shared.state.store(RD_IDLE, Ordering::Release);
+        return;
+    }
     let mut input_sess = tokio::select! {
-        _ = shared.stop_notify.notified() => {
+        _ = &mut stop_fut => {
             teardown(&session, &session_id, Some(&mut screen_sess), None, 1).await;
             shared.state.store(RD_IDLE, Ordering::Release);
             return;
@@ -672,6 +696,9 @@ async fn run_viewer(
         let stop_fut = shared.stop_notify.notified();
         tokio::pin!(stop_fut);
         stop_fut.as_mut().enable();
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
 
         let close_fut = close_notify.notified();
         tokio::pin!(close_fut);

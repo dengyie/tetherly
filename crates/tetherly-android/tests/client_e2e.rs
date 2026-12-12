@@ -3,10 +3,12 @@
 //! server (the desktop's control path), pairs with the PIN, and delivers a
 //! `notify.push`. Runs on every CI platform — no Android toolchain needed.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tetherly_android::AndroidClient;
+use tetherly_android::{
+    AndroidClient, MirrorHostHandle, RemoteViewerHandle, SessionHandle, MIRROR_ERROR, RD_ERROR,
+};
 use tetherly_core::ports::{Clock, MemoryTrustStore, SystemClock};
 use tetherly_core::session::LockoutTable;
 use tetherly_core::{NotifyPush, TcpLimiter};
@@ -14,6 +16,113 @@ use tetherly_crypto::Identity;
 use tetherly_net::session::{accept_session, SessionConfig, HANDSHAKE_TIMEOUT};
 use tetherly_net::SessionEvent;
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Bounds peak concurrent Argon2id (64 MiB, t=3) pairing derivations across
+/// parallel test tasks while keeping every test's pairing 100% real.
+static PAIR_CONCURRENCY: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+const CONNECT_WAIT: Duration = Duration::from_secs(30);
+const SUBCHANNEL_WAIT: Duration = Duration::from_secs(15);
+
+async fn acquire_pair_permit() -> OwnedSemaphorePermit {
+    PAIR_CONCURRENCY
+        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("pair concurrency semaphore")
+}
+
+async fn wait_connected(handle: &SessionHandle, context: &str) {
+    let deadline = Instant::now() + CONNECT_WAIT;
+    while handle.connected_peer().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        handle.connected_peer().is_some(),
+        "{context}: client should connect within {CONNECT_WAIT:?} (state={}, err={:?})",
+        handle.state_code(),
+        handle.last_error()
+    );
+}
+
+async fn wait_connected_with_ports(
+    handle: &SessionHandle,
+    scr_port: u16,
+    inp_port: u16,
+    context: &str,
+) {
+    let deadline = Instant::now() + CONNECT_WAIT;
+    while (handle.connected_peer().is_none()
+        || handle.peer_ports().screen_port != scr_port
+        || handle.peer_ports().input_port != inp_port)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        handle.connected_peer().is_some(),
+        "{context}: client should connect within {CONNECT_WAIT:?} (state={}, err={:?})",
+        handle.state_code(),
+        handle.last_error()
+    );
+    let ports = handle.peer_ports();
+    assert_eq!(
+        ports.screen_port,
+        scr_port,
+        "{context}: screen_port mismatch (state={}, err={:?})",
+        handle.state_code(),
+        handle.last_error()
+    );
+    assert_eq!(
+        ports.input_port,
+        inp_port,
+        "{context}: input_port mismatch (state={}, err={:?})",
+        handle.state_code(),
+        handle.last_error()
+    );
+}
+
+async fn wait_viewer_state(viewer: &RemoteViewerHandle, target: i32, context: &str) {
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
+    loop {
+        let code = viewer.state_code();
+        if code == target || (target != RD_ERROR && code == RD_ERROR) || Instant::now() >= deadline
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        viewer.state_code(),
+        target,
+        "{context}: viewer state={} expected {target}, err={:?}",
+        viewer.state_code(),
+        viewer.last_error()
+    );
+}
+
+async fn wait_mirror_state(mirror: &MirrorHostHandle, target: i32, context: &str) {
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
+    loop {
+        let code = mirror.state_code();
+        if code == target
+            || (target != MIRROR_ERROR && code == MIRROR_ERROR)
+            || Instant::now() >= deadline
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        mirror.state_code(),
+        target,
+        "{context}: mirror state={} expected {target}, err={:?}",
+        mirror.state_code(),
+        mirror.last_error()
+    );
+}
 
 fn pin() -> [u8; 8] {
     tetherly_core::pin::parse_pin("25170394").unwrap()
@@ -56,6 +165,7 @@ async fn android_client_pairs_and_delivers_notify() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let client = AndroidClient::load_or_create(dir.clone(), "android-test").unwrap();
     let handle = client.start(
         format!("127.0.0.1:{port}").parse().unwrap(),
@@ -63,15 +173,8 @@ async fn android_client_pairs_and_delivers_notify() {
         false,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while handle.connected_peer().is_none() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        handle.connected_peer().is_some(),
-        "client should connect: {:?}",
-        handle.last_error()
-    );
+    wait_connected(&handle, "notify").await;
+    drop(pair_permit);
 
     let push = NotifyPush {
         uid: "e2e-1".into(),
@@ -84,7 +187,10 @@ async fn android_client_pairs_and_delivers_notify() {
     };
     assert!(handle.notify(push), "queued while connected");
 
-    let (app_id, body, app_name) = server.await.unwrap();
+    let (app_id, body, app_name) = tokio::time::timeout(SUBCHANNEL_WAIT, server)
+        .await
+        .expect("notify server timed out")
+        .unwrap();
     assert_eq!(app_id, "com.example.sms");
     assert_eq!(app_name, "Messages");
     assert_eq!(body, "【网易】验证码：868740");
@@ -128,6 +234,7 @@ async fn rtt_bench_collects_samples_against_pong_server() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let samples = tetherly_android::rtt_bench(
         format!("127.0.0.1:{port}").parse().unwrap(),
         dir.clone(),
@@ -138,6 +245,7 @@ async fn rtt_bench_collects_samples_against_pong_server() {
     )
     .await
     .expect("bench runs against a live pong server");
+    drop(pair_permit);
 
     assert_eq!(samples.len(), 16, "one sample per answered ping");
     let p50 = percentile(&samples, 0.50).unwrap();
@@ -145,7 +253,10 @@ async fn rtt_bench_collects_samples_against_pong_server() {
     assert!(p50 <= p95, "p50 must not exceed p95");
     assert!(p95 < 1_000_000, "localhost RTT stays well under 1s");
 
-    server.await.unwrap();
+    tokio::time::timeout(SUBCHANNEL_WAIT, server)
+        .await
+        .expect("pong server timed out")
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -176,6 +287,7 @@ async fn android_client_receives_a_quick_reply_once() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let client = AndroidClient::load_or_create(dir.clone(), "android-test").unwrap();
     let handle = client.start(
         format!("127.0.0.1:{port}").parse().unwrap(),
@@ -183,14 +295,21 @@ async fn android_client_receives_a_quick_reply_once() {
         false,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    wait_connected(&handle, "quick_reply").await;
+    drop(pair_permit);
+
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
     let replies = loop {
         let r = handle.take_replies();
         if !r.is_empty() {
             break r;
         }
-        if Instant::now() > deadline {
-            panic!("reply did not arrive: {:?}", handle.last_error());
+        if Instant::now() >= deadline {
+            panic!(
+                "reply did not arrive within {SUBCHANNEL_WAIT:?}: state={}, err={:?}",
+                handle.state_code(),
+                handle.last_error()
+            );
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
@@ -203,7 +322,7 @@ async fn android_client_receives_a_quick_reply_once() {
 
     let _ = done_tx.send(());
     handle.stop();
-    let _ = server.await;
+    let _ = tokio::time::timeout(SUBCHANNEL_WAIT, server).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -363,6 +482,7 @@ async fn android_remote_viewer_receives_h264_and_sends_input() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let client = AndroidClient::load_or_create(dir.clone(), "android-rd-test").unwrap();
     let handle = client.start(
         format!("127.0.0.1:{ctl_port}").parse().unwrap(),
@@ -370,38 +490,26 @@ async fn android_remote_viewer_receives_h264_and_sends_input() {
         false,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while (handle.connected_peer().is_none()
-        || handle.peer_ports().screen_port != scr_port
-        || handle.peer_ports().input_port != inp_port)
-        && Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(handle.peer_ports().screen_port, scr_port);
-    assert_eq!(handle.peer_ports().input_port, inp_port);
+    wait_connected_with_ports(&handle, scr_port, inp_port, "rd_viewer").await;
+    drop(pair_permit);
 
     let viewer = RemoteViewerHandle::start(&handle, "smooth".into()).unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while viewer.state_code() != RD_CONTROLLING && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        viewer.state_code(),
-        RD_CONTROLLING,
-        "viewer err: {:?}",
-        viewer.last_error()
-    );
+    wait_viewer_state(&viewer, RD_CONTROLLING, "rd_viewer start").await;
     assert_eq!(viewer.screen_size(), (1280, 720));
 
     let pkt = tokio::task::spawn_blocking({
         let v = viewer.clone();
-        move || v.poll_h264_packed(0, Duration::from_secs(5))
+        move || v.poll_h264_packed(0, SUBCHANNEL_WAIT)
     })
     .await
     .unwrap();
-    assert!(pkt.len() > 28);
+    assert!(
+        pkt.len() > 28,
+        "expected H.264 packet, got {} bytes (state={}, err={:?})",
+        pkt.len(),
+        viewer.state_code(),
+        viewer.last_error()
+    );
     let gen = u64::from_le_bytes(pkt[0..8].try_into().unwrap());
     let seq = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
     let w = u32::from_le_bytes(pkt[16..20].try_into().unwrap());
@@ -423,15 +531,20 @@ async fn android_remote_viewer_receives_h264_and_sends_input() {
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     viewer.stop();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while viewer.state_code() != RD_IDLE && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(viewer.state_code(), RD_IDLE);
+    wait_viewer_state(&viewer, RD_IDLE, "rd_viewer stop").await;
 
-    ctl_task.await.unwrap();
-    scr_task.await.unwrap();
-    let rx_kinds = inp_task.await.unwrap();
+    tokio::time::timeout(SUBCHANNEL_WAIT, ctl_task)
+        .await
+        .expect("rd_viewer ctl_task timed out")
+        .unwrap();
+    tokio::time::timeout(SUBCHANNEL_WAIT, scr_task)
+        .await
+        .expect("rd_viewer scr_task timed out")
+        .unwrap();
+    let rx_kinds = tokio::time::timeout(SUBCHANNEL_WAIT, inp_task)
+        .await
+        .expect("rd_viewer inp_task timed out")
+        .unwrap();
     assert!(rx_kinds.iter().any(|k| matches!(k, InputKind::Enter)));
     assert!(rx_kinds
         .iter()
@@ -629,6 +742,7 @@ async fn android_mirror_host_pushes_h264_and_receives_reverse_control() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let client = AndroidClient::load_or_create(dir.clone(), "android-mirror-test").unwrap();
     let handle = client.start(
         format!("127.0.0.1:{ctl_port}").parse().unwrap(),
@@ -636,14 +750,8 @@ async fn android_mirror_host_pushes_h264_and_receives_reverse_control() {
         false,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while (handle.connected_peer().is_none()
-        || handle.peer_ports().screen_port != scr_port
-        || handle.peer_ports().input_port != inp_port)
-        && Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_connected_with_ports(&handle, scr_port, inp_port, "mirror_host").await;
+    drop(pair_permit);
 
     let mirror = MirrorHostHandle::start(
         &handle,
@@ -656,34 +764,29 @@ async fn android_mirror_host_pushes_h264_and_receives_reverse_control() {
     )
     .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while mirror.state_code() != MIRROR_STREAMING && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        mirror.state_code(),
-        MIRROR_STREAMING,
-        "mirror err: {:?}",
-        mirror.last_error()
-    );
+    wait_mirror_state(&mirror, MIRROR_STREAMING, "mirror_host start").await;
 
     assert!(mirror.push_h264_frame(1080, 2400, true, push_au));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
     let dir_json = loop {
         let s = mirror.take_directive_json();
         if !s.is_empty() && s.contains("2000") {
             break s;
         }
-        if Instant::now() > deadline {
-            panic!("timed out waiting for encoder directive; last={s}");
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for encoder directive (state={}, err={:?}); last={s}",
+                mirror.state_code(),
+                mirror.last_error()
+            );
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(dir_json.contains("\"request_idr\":true"), "{dir_json}");
     assert!(dir_json.contains("\"bitrate_kbps\":2000"), "{dir_json}");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
     let mut all_inputs = Vec::new();
     while all_inputs.len() < 3 && Instant::now() < deadline {
         let s = mirror.take_inputs_json();
@@ -693,7 +796,13 @@ async fn android_mirror_host_pushes_h264_and_receives_reverse_control() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(all_inputs.len(), 3, "{all_inputs:?}");
+    assert_eq!(
+        all_inputs.len(),
+        3,
+        "expected 3 inputs (state={}, err={:?}): {all_inputs:?}",
+        mirror.state_code(),
+        mirror.last_error()
+    );
     assert_eq!(all_inputs[0]["kind"], "touch");
     assert_eq!(all_inputs[1]["kind"], "device_action");
     assert_eq!(all_inputs[1]["action"], DEVICE_ACTION_BACK);
@@ -701,20 +810,20 @@ async fn android_mirror_host_pushes_h264_and_receives_reverse_control() {
 
     mirror.stop();
     let _ = inp_done_tx.send(());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while mirror.state_code() != MIRROR_IDLE && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        mirror.state_code(),
-        MIRROR_IDLE,
-        "mirror err: {:?}",
-        mirror.last_error()
-    );
+    wait_mirror_state(&mirror, MIRROR_IDLE, "mirror_host stop").await;
 
-    let ctl_sid = ctl_task.await.unwrap();
-    let scr_sid = scr_task.await.unwrap();
-    let inp_sid = inp_task.await.unwrap();
+    let ctl_sid = tokio::time::timeout(SUBCHANNEL_WAIT, ctl_task)
+        .await
+        .expect("mirror_host ctl_task timed out")
+        .unwrap();
+    let scr_sid = tokio::time::timeout(SUBCHANNEL_WAIT, scr_task)
+        .await
+        .expect("mirror_host scr_task timed out")
+        .unwrap();
+    let inp_sid = tokio::time::timeout(SUBCHANNEL_WAIT, inp_task)
+        .await
+        .expect("mirror_host inp_task timed out")
+        .unwrap();
     assert_eq!(ctl_sid, scr_sid);
     assert_eq!(ctl_sid, inp_sid);
 
@@ -1008,6 +1117,7 @@ async fn android_client_and_mirror_work_over_blind_relay() {
     let dir =
         std::env::temp_dir().join(format!("tetherly-android-relay-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let client =
         AndroidClient::load_or_create_with_platform(dir.clone(), "android-relay-e2e", "android")
             .unwrap();
@@ -1022,15 +1132,8 @@ async fn android_client_and_mirror_work_over_blind_relay() {
         false,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while handle.connected_peer().is_none() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(
-        handle.connected_peer().is_some(),
-        "relay failover should connect: {:?}",
-        handle.last_error()
-    );
+    wait_connected(&handle, "blind_relay").await;
+    drop(pair_permit);
     assert_eq!(handle.route_kind(), "Relay");
     assert_eq!(
         handle.active_addr(),
@@ -1041,37 +1144,31 @@ async fn android_client_and_mirror_work_over_blind_relay() {
 
     // 1) Remote Desktop viewer over blind relay.
     let viewer = RemoteViewerHandle::start(&handle, "smooth".into()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while viewer.state_code() != RD_CONTROLLING && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        viewer.state_code(),
-        RD_CONTROLLING,
-        "rd viewer err: {:?}",
-        viewer.last_error()
-    );
+    wait_viewer_state(&viewer, RD_CONTROLLING, "blind_relay rd_viewer start").await;
     let pkt = tokio::task::spawn_blocking({
         let v = viewer.clone();
-        move || v.poll_h264_packed(0, Duration::from_secs(5))
+        move || v.poll_h264_packed(0, SUBCHANNEL_WAIT)
     })
     .await
     .unwrap();
+    assert!(
+        pkt.len() > 28,
+        "expected relay RD packet, got {} bytes (state={}, err={:?})",
+        pkt.len(),
+        viewer.state_code(),
+        viewer.last_error()
+    );
     assert_eq!(&pkt[28..], sample_rd_idr.as_slice());
 
     viewer.send_move(1234, 5678);
     viewer.send_button(BTN_LEFT, true);
     tokio::time::sleep(Duration::from_millis(50)).await;
     viewer.stop();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while viewer.state_code() != RD_IDLE && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(viewer.state_code(), RD_IDLE);
+    wait_viewer_state(&viewer, RD_IDLE, "blind_relay rd_viewer stop").await;
 
-    let rd_kinds = tokio::time::timeout(Duration::from_secs(5), rd_inp_rx)
+    let rd_kinds = tokio::time::timeout(SUBCHANNEL_WAIT, rd_inp_rx)
         .await
-        .unwrap()
+        .expect("blind_relay rd_inp_rx timed out")
         .unwrap();
     assert!(rd_kinds
         .iter()
@@ -1095,25 +1192,16 @@ async fn android_client_and_mirror_work_over_blind_relay() {
         },
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while mirror.state_code() != MIRROR_STREAMING && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        mirror.state_code(),
-        MIRROR_STREAMING,
-        "mirror err: {:?}",
-        mirror.last_error()
-    );
+    wait_mirror_state(&mirror, MIRROR_STREAMING, "blind_relay mirror start").await;
     assert!(mirror.push_h264_frame(1080, 2400, true, sample_mirror_idr.clone()));
 
-    let received_mirror_au = tokio::time::timeout(Duration::from_secs(5), mirror_scr_rx)
+    let received_mirror_au = tokio::time::timeout(SUBCHANNEL_WAIT, mirror_scr_rx)
         .await
-        .unwrap()
+        .expect("blind_relay mirror_scr_rx timed out")
         .unwrap();
     assert_eq!(received_mirror_au, sample_mirror_idr);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
     let mut all_inputs = Vec::new();
     while all_inputs.len() < 2 && Instant::now() < deadline {
         let s = mirror.take_inputs_json();
@@ -1123,7 +1211,13 @@ async fn android_client_and_mirror_work_over_blind_relay() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(all_inputs.len(), 2, "{all_inputs:?}");
+    assert_eq!(
+        all_inputs.len(),
+        2,
+        "expected 2 mirror inputs (state={}, err={:?}): {all_inputs:?}",
+        mirror.state_code(),
+        mirror.last_error()
+    );
     assert_eq!(all_inputs[0]["kind"], "touch");
     assert_eq!(all_inputs[0]["x"], 4200);
     assert_eq!(all_inputs[1]["kind"], "device_action");
@@ -1131,25 +1225,17 @@ async fn android_client_and_mirror_work_over_blind_relay() {
 
     mirror.stop();
     let _ = mirror_inp_done_tx.send(());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while mirror.state_code() != MIRROR_IDLE && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        mirror.state_code(),
-        MIRROR_IDLE,
-        "mirror err: {:?}",
-        mirror.last_error()
-    );
+    wait_mirror_state(&mirror, MIRROR_IDLE, "blind_relay mirror stop").await;
 
-    tokio::time::timeout(Duration::from_secs(5), ctl_done_rx)
+    tokio::time::timeout(SUBCHANNEL_WAIT, ctl_done_rx)
         .await
-        .unwrap()
+        .expect("blind_relay ctl_done_rx timed out")
         .unwrap();
 
     handle.stop();
     let _ = relay_stop_tx.send(true);
     host_task.abort();
+    let _ = host_task.await;
     let _ = relay_task.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1175,6 +1261,7 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
     let apk_bytes_srv = apk_bytes.clone();
     let txt_bytes_srv = txt_bytes.clone();
 
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let (stream, addr) = listener.accept().await.unwrap();
         let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
@@ -1290,6 +1377,13 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
         };
         assert_eq!(done_apk.transfer_id, tid_apk);
         assert_eq!(done_apk.sha256, apk_sha);
+
+        // Keep the control session and listener alive until the test observes
+        // connection and drains `received_files`, preventing a premature EOF
+        // from triggering a reconnect to a closed port.
+        let _ = tokio::time::timeout(Duration::from_secs(30), done_rx).await;
+        drop(sess);
+        drop(listener);
     });
 
     let dir = std::env::temp_dir().join(format!(
@@ -1297,6 +1391,7 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let client = AndroidClient::load_or_create(dir.clone(), "android-file-test").unwrap();
     let handle = client.start(
         format!("127.0.0.1:{port}").parse().unwrap(),
@@ -1304,7 +1399,10 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
         false,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    wait_connected(&handle, "file_and_apk_rx").await;
+    drop(pair_permit);
+
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
     let mut received: Vec<serde_json::Value> = Vec::new();
     while received.len() < 2 && Instant::now() < deadline {
         let json = handle.take_received_files_json();
@@ -1314,7 +1412,13 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert_eq!(received.len(), 2, "expected 2 received files: {received:?}");
+    assert_eq!(
+        received.len(),
+        2,
+        "expected 2 received files (state={}, err={:?}): {received:?}",
+        handle.state_code(),
+        handle.last_error()
+    );
 
     assert_eq!(received[0]["id"], "tr_txt_1");
     assert_eq!(received[0]["name"], "notes.txt");
@@ -1335,8 +1439,12 @@ async fn android_receives_file_and_apk_from_desktop_over_45718() {
     // Queue is drained once.
     assert_eq!(handle.take_received_files_json(), "");
 
-    server.await.unwrap();
+    let _ = done_tx.send(());
     handle.stop();
+    tokio::time::timeout(SUBCHANNEL_WAIT, server)
+        .await
+        .expect("file_and_apk_rx server timed out")
+        .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1532,6 +1640,7 @@ async fn android_rd_viewer_reassembles_fec_shards_and_acks() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let client = AndroidClient::load_or_create(dir.clone(), "android-fec-test").unwrap();
     let handle = client.start(
         format!("127.0.0.1:{ctl_port}").parse().unwrap(),
@@ -1539,29 +1648,25 @@ async fn android_rd_viewer_reassembles_fec_shards_and_acks() {
         false,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while (handle.connected_peer().is_none()
-        || handle.peer_ports().screen_port != scr_port
-        || handle.peer_ports().input_port != inp_port)
-        && Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_connected_with_ports(&handle, scr_port, inp_port, "rd_fec").await;
+    drop(pair_permit);
 
     let viewer = RemoteViewerHandle::start(&handle, "smooth".into()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while viewer.state_code() != RD_CONTROLLING && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(viewer.state_code(), RD_CONTROLLING);
+    wait_viewer_state(&viewer, RD_CONTROLLING, "rd_fec start").await;
 
     let pkt1 = tokio::task::spawn_blocking({
         let v = viewer.clone();
-        move || v.poll_h264_packed(0, Duration::from_secs(5))
+        move || v.poll_h264_packed(0, SUBCHANNEL_WAIT)
     })
     .await
     .unwrap();
-    assert!(pkt1.len() > 28);
+    assert!(
+        pkt1.len() > 28,
+        "expected FEC pkt1, got {} bytes (state={}, err={:?})",
+        pkt1.len(),
+        viewer.state_code(),
+        viewer.last_error()
+    );
     let gen1 = u64::from_le_bytes(pkt1[0..8].try_into().unwrap());
     let seq1 = u64::from_le_bytes(pkt1[8..16].try_into().unwrap());
     assert_eq!(seq1, 1);
@@ -1569,11 +1674,17 @@ async fn android_rd_viewer_reassembles_fec_shards_and_acks() {
 
     let pkt3 = tokio::task::spawn_blocking({
         let v = viewer.clone();
-        move || v.poll_h264_packed(gen1, Duration::from_secs(5))
+        move || v.poll_h264_packed(gen1, SUBCHANNEL_WAIT)
     })
     .await
     .unwrap();
-    assert!(pkt3.len() > 28);
+    assert!(
+        pkt3.len() > 28,
+        "expected FEC pkt3, got {} bytes (state={}, err={:?})",
+        pkt3.len(),
+        viewer.state_code(),
+        viewer.last_error()
+    );
     let seq3 = u64::from_le_bytes(pkt3[8..16].try_into().unwrap());
     let flags3 = u32::from_le_bytes(pkt3[24..28].try_into().unwrap());
     assert_eq!(seq3, 3);
@@ -1581,14 +1692,20 @@ async fn android_rd_viewer_reassembles_fec_shards_and_acks() {
     assert_eq!(&pkt3[28..], sample_p.as_slice());
 
     viewer.stop();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while viewer.state_code() != RD_IDLE && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_viewer_state(&viewer, RD_IDLE, "rd_fec stop").await;
 
-    ctl_task.await.unwrap();
-    scr_task.await.unwrap();
-    inp_task.await.unwrap();
+    tokio::time::timeout(SUBCHANNEL_WAIT, ctl_task)
+        .await
+        .expect("rd_fec ctl_task timed out")
+        .unwrap();
+    tokio::time::timeout(SUBCHANNEL_WAIT, scr_task)
+        .await
+        .expect("rd_fec scr_task timed out")
+        .unwrap();
+    tokio::time::timeout(SUBCHANNEL_WAIT, inp_task)
+        .await
+        .expect("rd_fec inp_task timed out")
+        .unwrap();
     handle.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1751,6 +1868,7 @@ async fn android_bidirectional_screen_audio_rd_viewer_and_mirror_host() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let client = AndroidClient::load_or_create(dir.clone(), "android-audio-test").unwrap();
     let handle = client.start(
         format!("127.0.0.1:{ctl_port}").parse().unwrap(),
@@ -1758,26 +1876,16 @@ async fn android_bidirectional_screen_audio_rd_viewer_and_mirror_host() {
         false,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while (handle.connected_peer().is_none()
-        || handle.peer_ports().screen_port != scr_port
-        || handle.peer_ports().input_port != inp_port)
-        && Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_connected_with_ports(&handle, scr_port, inp_port, "bidir_audio").await;
+    drop(pair_permit);
 
     // 1) RD viewer receives ScreenAudioFrame via poll_audio.
     let viewer = RemoteViewerHandle::start(&handle, "smooth".into()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while viewer.state_code() != RD_CONTROLLING && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(viewer.state_code(), RD_CONTROLLING);
+    wait_viewer_state(&viewer, RD_CONTROLLING, "bidir_audio rd_viewer start").await;
 
     let packed_audio = tokio::task::spawn_blocking({
         let v = viewer.clone();
-        move || v.poll_audio(0, 5_000)
+        move || v.poll_audio(0, SUBCHANNEL_WAIT.as_millis() as u64)
     })
     .await
     .unwrap()
@@ -1792,10 +1900,7 @@ async fn android_bidirectional_screen_audio_rd_viewer_and_mirror_host() {
     assert_eq!(&packed_audio[13..], rd_audio_pcm.as_slice());
 
     viewer.stop();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while viewer.state_code() != RD_IDLE && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_viewer_state(&viewer, RD_IDLE, "bidir_audio rd_viewer stop").await;
 
     // 2) Reverse mirror pushes ScreenAudioFrame via push_audio.
     let mirror = MirrorHostHandle::start(
@@ -1808,16 +1913,12 @@ async fn android_bidirectional_screen_audio_rd_viewer_and_mirror_host() {
         },
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while mirror.state_code() != MIRROR_STREAMING && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(mirror.state_code(), MIRROR_STREAMING);
+    wait_mirror_state(&mirror, MIRROR_STREAMING, "bidir_audio mirror start").await;
     assert!(mirror.push_audio(2000, 44_100, 1, &mirror_audio_pcm));
 
-    let rx_mirror_audio = tokio::time::timeout(Duration::from_secs(5), mirror_audio_rx)
+    let rx_mirror_audio = tokio::time::timeout(SUBCHANNEL_WAIT, mirror_audio_rx)
         .await
-        .unwrap()
+        .expect("bidir_audio mirror_audio_rx timed out")
         .unwrap();
     assert_eq!(rx_mirror_audio.pts_us, 2000);
     assert_eq!(rx_mirror_audio.sample_rate, 44_100);
@@ -1825,14 +1926,20 @@ async fn android_bidirectional_screen_audio_rd_viewer_and_mirror_host() {
     assert_eq!(rx_mirror_audio.pcm, mirror_audio_pcm);
 
     mirror.stop();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while mirror.state_code() != MIRROR_IDLE && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_mirror_state(&mirror, MIRROR_IDLE, "bidir_audio mirror stop").await;
 
-    ctl_task.await.unwrap();
-    scr_task.await.unwrap();
-    inp_task.await.unwrap();
+    tokio::time::timeout(SUBCHANNEL_WAIT, ctl_task)
+        .await
+        .expect("bidir_audio ctl_task timed out")
+        .unwrap();
+    tokio::time::timeout(SUBCHANNEL_WAIT, scr_task)
+        .await
+        .expect("bidir_audio scr_task timed out")
+        .unwrap();
+    tokio::time::timeout(SUBCHANNEL_WAIT, inp_task)
+        .await
+        .expect("bidir_audio inp_task timed out")
+        .unwrap();
     handle.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1886,6 +1993,8 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
     let hh_slot: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<FileDone>();
     let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let (ctl_done_tx, ctl_done_rx) = tokio::sync::watch::channel(false);
+    let ctl_offered = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let host_task = tokio::spawn({
         let relay_addr = relay_addr.clone();
@@ -1896,6 +2005,8 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
         let tid_expected = tid_expected.clone();
         let hh_slot = hh_slot.clone();
         let done_tx = done_tx.clone();
+        let ctl_done_rx = ctl_done_rx.clone();
+        let ctl_offered = ctl_offered.clone();
         async move {
             let mut synth_seq = 2000u16;
             while let Ok((rdv_id, channel)) = host_ctrl.next_incoming().await {
@@ -1910,6 +2021,8 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
                 let tid_expected = tid_expected.clone();
                 let hh_slot = hh_slot.clone();
                 let done_tx = done_tx.clone();
+                let mut ctl_done_rx = ctl_done_rx.clone();
+                let ctl_offered = ctl_offered.clone();
 
                 tokio::spawn(async move {
                     let mut stream = relay_accept(
@@ -1927,39 +2040,52 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
                                 .await
                                 .unwrap();
                             *hh_slot.lock().unwrap() = Some(*sess.handshake_hash());
-                            let offer = FileOffer {
-                                transfer_id: tid_expected.clone(),
-                                files: vec![FileMeta {
-                                    name: "relay-doc.txt".into(),
-                                    size: payload.len() as u64,
-                                    sha256: payload_sha,
-                                    bundle: None,
-                                    sha256_trailer: false,
-                                }],
-                            };
-                            sess.send_inner(offer.to_frame().unwrap()).await.unwrap();
+                            if !ctl_offered.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                                let offer = FileOffer {
+                                    transfer_id: tid_expected.clone(),
+                                    files: vec![FileMeta {
+                                        name: "relay-doc.txt".into(),
+                                        size: payload.len() as u64,
+                                        sha256: payload_sha,
+                                        bundle: None,
+                                        sha256_trailer: false,
+                                    }],
+                                };
+                                sess.send_inner(offer.to_frame().unwrap()).await.unwrap();
 
-                            let dec = loop {
-                                let f = sess.recv_inner().await.unwrap();
-                                if f.ty == TYPE_FILE_ACCEPT {
-                                    break FileDecision::from_payload(&f.payload).unwrap();
-                                }
-                            };
-                            assert_eq!(dec.transfer_id, tid_expected);
-                            assert!(
-                                dec.reverse_pull,
-                                "relayed phone must request reverse_pull=true"
-                            );
+                                let dec = loop {
+                                    let f = sess.recv_inner().await.unwrap();
+                                    if f.ty == TYPE_FILE_ACCEPT {
+                                        break FileDecision::from_payload(&f.payload).unwrap();
+                                    }
+                                };
+                                assert_eq!(dec.transfer_id, tid_expected);
+                                assert!(
+                                    dec.reverse_pull,
+                                    "relayed phone must request reverse_pull=true"
+                                );
 
-                            let done = loop {
-                                let f = sess.recv_inner().await.unwrap();
-                                if f.ty == TYPE_FILE_DONE {
-                                    break FileDone::from_payload(&f.payload).unwrap();
+                                let done = loop {
+                                    let f = sess.recv_inner().await.unwrap();
+                                    if f.ty == TYPE_FILE_DONE {
+                                        break FileDone::from_payload(&f.payload).unwrap();
+                                    }
+                                };
+                                if let Some(tx) = done_tx.lock().unwrap().take() {
+                                    let _ = tx.send(done);
                                 }
-                            };
-                            if let Some(tx) = done_tx.lock().unwrap().take() {
-                                let _ = tx.send(done);
                             }
+
+                            // Keep the control session open until the test drains
+                            // `received_files` and shuts down, avoiding EOF -> reconnect.
+                            let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                                while !*ctl_done_rx.borrow() {
+                                    if ctl_done_rx.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                            .await;
                         }
                         RelayChannel::File => {
                             let mut magic = [0u8; 4];
@@ -2005,6 +2131,7 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
     let client = AndroidClient::load_or_create(dir.clone(), "android-tflr-test").unwrap();
     let handle = client.start_multi_with_relay(
         vec![unreachable_direct],
@@ -2017,14 +2144,17 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
         false,
     );
 
-    let done = tokio::time::timeout(Duration::from_secs(30), done_rx)
+    wait_connected(&handle, "relay_tflr_pull").await;
+    drop(pair_permit);
+
+    let done = tokio::time::timeout(SUBCHANNEL_WAIT, done_rx)
         .await
-        .unwrap()
+        .expect("relay_tflr_pull done_rx timed out")
         .unwrap();
     assert_eq!(done.transfer_id, tid_expected);
     assert_eq!(done.sha256, payload_sha);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
     let mut received: Vec<serde_json::Value> = Vec::new();
     while received.is_empty() && Instant::now() < deadline {
         let json = handle.take_received_files_json();
@@ -2034,16 +2164,24 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(received.len(), 1);
+    assert_eq!(
+        received.len(),
+        1,
+        "expected 1 received file (state={}, err={:?}): {received:?}",
+        handle.state_code(),
+        handle.last_error()
+    );
     assert_eq!(received[0]["id"], tid_expected);
     assert_eq!(received[0]["name"], "relay-doc.txt");
     let rx_path = std::path::PathBuf::from(received[0]["path"].as_str().unwrap());
     assert!(rx_path.starts_with(dir.join("inbox")));
     assert_eq!(std::fs::read(&rx_path).unwrap(), payload);
 
+    let _ = ctl_done_tx.send(true);
     handle.stop();
     let _ = relay_stop_tx.send(true);
     host_task.abort();
+    let _ = host_task.await;
     let _ = relay_task.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
