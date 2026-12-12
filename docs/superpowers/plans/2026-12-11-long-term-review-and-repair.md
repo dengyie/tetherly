@@ -49,15 +49,17 @@
 
 **已知证据：** [CI 48968240898 attempt 1](https://github.com/dengyie/tetherly/actions/runs/48968240898/attempts/1) 的 Windows node library 为 566 passed / 1 failed，接收端 `got.unwrap()` 返回 `File("sha256")`。同次运行重跑成功，本地 macOS 单项成功。测试先 `scan_dir`，再由 `pack_dir` 重新扫描生成前缀，最后使用第一次 scan 流式续传；两次 scan 是否不同尚未证明。
 
-- [ ] 保存原始失败日志与 SHA/OS/attempt，定位失败在接收端完整摘要验证；不记录源文件内容或个人目录。
-- [ ] 对照两次 scan 的路径、类型、长度、mtime、mode 与 tar 前缀/整体 digest。先使用临时诊断区分元数据变化、非确定性打包、前缀偏移和接收写入；不要先改生产校验。
+> 2026-12-13 进度：PR #71（merge `bbf87634d4c5464cd63c29d68b0511e150f651a5`）落地目录漂移检测、`symlink_metadata` live 查询与接收端句柄关闭顺序修复，3 个回归先红后绿；本地 80 次专项运行未自然复现原始失败，阶段保持开放取证。
+
+- [x] 保存原始失败日志与 SHA/OS/attempt，定位失败在接收端完整摘要验证；不记录源文件内容或个人目录。
+- [x] 对照两次 scan 的路径、类型、长度、mtime、mode 与 tar 前缀/整体 digest。先使用临时诊断区分元数据变化、非确定性打包、前缀偏移和接收写入；不要先改生产校验。
 - [ ] 在 macOS 和可用的 Windows 环境执行同一专项；记录次数与环境。只允许因复现目标进行有界重复，重跑通过不关闭原始失败：
 
   ```bash
   cargo test -p tetherly-node --lib --locked runtime::files::stream_folder_tests::streamed_folder_resumes_from_a_kept_prefix -- --exact --nocapture
   ```
 
-- [ ] 若找到根因，补能稳定失败的最小回归：fixture 问题修 fixture，生产序列化或续传问题修对应边界。记录旧实现失败、新实现通过的相同输入证据；不能跳过、放宽摘要断言或增加等待掩盖问题。
+- [x] 若找到根因，补能稳定失败的最小回归（已对可确定性复现的目录漂移缺口补回归；原始触发条件未证明）：fixture 问题修 fixture，生产序列化或续传问题修对应边界。记录旧实现失败、新实现通过的相同输入证据；不能跳过、放宽摘要断言或增加等待掩盖问题。
 - [ ] 修复后运行相关 bundle/stream folder 测试和三平台 CI；未复现则交付诊断结论、缺失证据与下次取证入口，状态保持开放。
 
 **退出标准：** 原始错误有可解释、可复现的触发条件，修复后同一回归通过且 corrupt-prefix 拒绝仍有效。仅文档说明或 CI 重跑成功不算修复完成。
@@ -79,6 +81,8 @@ cargo test -p tetherly-net --locked relay::tests
 cargo test -p tetherly-net --locked --test relay_tls
 cargo test -p tetherly-node --locked --bin tetherly-relay
 ```
+
+PR #73（merge `28ed5bb`）新增 TLS listener 回滚与 token 脱敏集成测试，以及 runbook 4.3/4.4 的取证脚本 [`verify_relay_tls_staging.sh`](../../../scripts/verify_relay_tls_staging.sh)；现场 staging 仍为 `Manual-required`。
 
 已实现的 server 控制面和 bridge 为 generic async transport；plain/TLS 共用状态、限流与 shutdown。Direct TCP 仍保留 owned split，TLS 使用 generic split；既有 cancellation/partial-frame 回归须继续通过。不要把已完成的抽象重新列为开发工作。
 
@@ -122,7 +126,7 @@ gradle :app:assembleDebug --no-daemon --stacktrace
 
 **入口：** `crates/tetherly-node/src/screen/audio.rs` 的 Process Tap、pending PCM 与 AudioQueue callback；回归入口为现有 audio 测试。
 
-- [ ] 先 review 回调线程与缓冲所有者，设计默认关闭或采样的测量点：callback 间隔、分配次数、pending PCM 峰值、drop/underrun、CPU 和运行时长。记录采样开销，不在实时回调中写日志或执行阻塞 I/O。
+- [x] 先 review 回调线程与缓冲所有者，设计默认关闭或采样的测量点（PR #74，merge `c6d23d3`，`TETHERLY_AUDIO_TELEMETRY=1` 开启）：callback 间隔、分配次数、pending PCM 峰值、drop/underrun、CPU 和运行时长。记录采样开销，不在实时回调中写日志或执行阻塞 I/O。
 - [ ] 在已授权设备和权限下分别采集稳定输入与高负载输入，保留运行环境与可复核数据。没有测量前不宣称存在设备丢帧。
 - [ ] 只有测得异常后，写复现缓冲峰值/丢帧的回归并实施预分配或有界缓冲等单一修复；复跑同负载对照，确认无新增锁等待或无界增长。
 
@@ -132,9 +136,11 @@ gradle :app:assembleDebug --no-daemon --stacktrace
 
 **候选：** `crates/tetherly-node/src/runtime/screen_stream.rs`、`crates/tetherly-node/src/store.rs`、`client/src/routes/RemoteDesktop.svelte`。
 
-- [ ] 对每个模块记录状态所有者、外部入口、任务/资源清理责任、跨线程共享字段、共同变更热点和现有测试文件；先核实真实路径。
-- [ ] 根据实际缺陷或评审成本选择一个有独立测试面的垂直切片。没有边界则只交付 ownership 表，不要求必须拆分。
-- [ ] 若拆分，先锁定协议/API/日志行为，在同一 PR 保留前后测试和等价证据；避免同时调整状态机语义。收益小于 review 噪声时撤回拆分方案。
+> 2026-12-13 结论：见 [ownership 审计](../specs/2026-12-12-large-module-ownership-audit.md)；`screen_stream.rs`、`store.rs` 保留现状，`RemoteDesktop.svelte` 抽出 `prefs.ts` 单一切片。
+
+- [x] 对每个模块记录状态所有者、外部入口、任务/资源清理责任、跨线程共享字段、共同变更热点和现有测试文件；先核实真实路径。
+- [x] 根据实际缺陷或评审成本选择一个有独立测试面的垂直切片。没有边界则只交付 ownership 表，不要求必须拆分。
+- [x] 若拆分，先锁定协议/API/日志行为，在同一 PR 保留前后测试和等价证据；避免同时调整状态机语义。收益小于 review 噪声时撤回拆分方案。
 
 **退出标准：** 一个明确的“保留/拆分”结论及证据；不把三处大模块重写作为长期任务的默认目标。
 

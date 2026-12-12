@@ -66,17 +66,18 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 - PR #55 `docs: record post-merge main baseline` 已于 2026-12-11 合入 `main`，merge commit 为 `c67cea0ced1501aac21a5a8e0ee77b9e88637ff9`；PR workflow 与合入后的 main CI `48851247198` 的 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项全部成功。该 PR 只把 PR #54 之后的主线证据回写到权威文档，没有产品代码、Release 资产或线上二进制变更。
 - PR #56 `docs: record final main CI baseline` 已于 2026-12-11 合入 `main`，merge commit 为 `355d1a747c4ba0d7b49ec7b7bf1ef43199b37b55`；其 PR 检查的第二次完整运行七项成功，第一次 Windows 运行记录 4 个既有 Android integration-test 时序失败，重跑后成功；合入后的 main CI `48860971124` 七项成功。该 PR 只回写 PR #55 合入后的最终 main 事实，没有产品代码、Release 资产或线上二进制变更。
 - 原始 macOS 失败为 `instance_lock::tests::second_acquire_is_held_until_first_drops` 的一次性失败（582 passed / 1 failed）；本地专项 30 次、node library 5 次、PR workflow 重跑及 main CI 均通过，未修改产品代码，保留原始失败与重跑证据。
+- 2026-12-13 长期队列代码批次：PR #71（Windows 文件夹续传：`write_tar` 校验目录 mtime/类型漂移、`scan_dir` 改用 `symlink_metadata`、接收端先关闭句柄再校验/删除 `.part`，merge `bbf87634d4c5464cd63c29d68b0511e150f651a5`）、PR #72（Android `Notify` 停止唤醒丢失修复、`ReceivedFile` 先入队再回 `FileDone`、client_e2e 并发/超时与 fake server 生命周期竞态修复，merge `fede89f3b2ee38396dbc6250682d43b732aa877c`）、PR #73（relay TLS listener 回滚与 token 脱敏集成测试 + `scripts/verify_relay_tls_staging.sh`，merge `28ed5bb3fbd58d149e5d3b5e40e286053c8f8244`）、PR #74（默认关闭的 CoreAudio 回调遥测 `TETHERLY_AUDIO_TELEMETRY=1`，merge `c6d23d359f9e157a453bc5f0638dd6224781c5b0`）均在 PR CI 七项全绿后合入。Windows SHA 原始失败在本地 80 次专项运行中未自然复现，PR #71 修复的是可确定性复现的目录漂移缺口，原始触发条件仍未被证明。
 - PR #58 合入了 TLS client 依赖、`RelayStream` 与证书验证 fixture；本轮分支补齐了 server listener/共享 bridge primitive 和 CLI 证书加载，但没有跨端业务接线、发布资产或线上部署。线上 relay 仍只能置于受信任的加密网络/隧道后。
 
 ## 当前队列
 
-1. **P1：relay TLS 迁移验收。** 本地 `relay_tls` 8/8 与跨平台 CI 已通过。按 [runbook](../deploy/relay/README.md) 执行私有 staging 双监听、证书校验、旧客户端可信隧道兼容、TLS listener 回滚和重启恢复，再取得桌面与实体 Android relay-only 证据。产品客户端使用 Mozilla roots，staging 必须准备受信任证书。证据齐全前不发布此 TLS 变更或开放公网 listener；决策见 [ADR-141](adr/141-relay-transport-and-token-evolution.md)。
+1. **P1：relay TLS 迁移验收。** 本地 `relay_tls` 10/10（含 PR #73 的 TLS listener 回滚与 token 脱敏用例）与跨平台 CI 已通过；staging 取证可使用 [`scripts/verify_relay_tls_staging.sh`](../scripts/verify_relay_tls_staging.sh) 的 `--mode dual|rollback`。按 [runbook](../deploy/relay/README.md) 执行私有 staging 双监听、证书校验、旧客户端可信隧道兼容、TLS listener 回滚和重启恢复，再取得桌面与实体 Android relay-only 证据。产品客户端使用 Mozilla roots，staging 必须准备受信任证书。证据齐全前不发布此 TLS 变更或开放公网 listener；决策见 [ADR-141](adr/141-relay-transport-and-token-evolution.md)。
 2. **P2：Android 真机配对。** 需要有相机和无相机设备，覆盖相机权限拒绝、手动/深链 fallback、relay-only、保存、重启恢复、重扫更新和 token 持久化。Rust parser、JVM tests、Android CI 仅作为代码证据，不能代替设备验收。
 3. **P2：Android Pro 输入释放（代码修复已合入，设备验收仍开放）。** PR #66 已落地 `ProSessionCoordinator` 共享释放出口，覆盖 held key、mouse button、multi-touch、远端 Leave、Enter 收口、Binder death、session supersession、虚拟屏销毁前释放和重连清零；PR #66 的 Android CI 与 main CI `48960439034` 已通过。剩余工作只针对实体 Shizuku/Pro 设备：复现 Binder death/session supersession 的真实注入顺序、确认 seat 恢复与重连不继承旧状态，并保留日志或录屏索引；若发现失败，再补红测试和最小修复。
 4. **P3：Android updater 取消/断网。** PR #67 状态机修复和 Android CI 已通过；剩余为实体设备取消、断网、截断、重复点击、`.part` 清理、重试和安装前退出验收。保持 host allowlist、重定向和摘要校验规则。
-5. **P3：macOS CoreAudio 实时性取证。** 尚无丢帧/underrun 的设备证据。先测 callback 间隔、pending PCM 峰值、drop/underrun 和 CPU；没有可复核异常前不改回调热路径或启动音频重写。
-6. **P2：Windows 文件夹续传 SHA 失败调查。** 原始失败与重跑记录见页首；入口为 `runtime/files.rs` 的 `stream_folder_tests` 和 `runtime/bundle.rs`。先对照两次扫描的元数据、tar 前缀与完整摘要，区分 fixture 不一致和生产续传缺陷；没有复现前不放宽摘要校验或加重试掩盖失败。
-7. **维护性评估：** `screen_stream.rs`、`store.rs`、`RemoteDesktop.svelte` 只做 ownership 和测试边界评估；不以文件长度作为拆分理由。只有存在明确独立责任、回归边界和行为等价证据时，才做单一垂直切片。
+5. **P3：macOS CoreAudio 实时性取证（测量点已合入，现场采样开放）。** PR #74 已加入默认关闭的无锁回调遥测（callback 间隔、pending PCM 峰值、drop/underrun 计数，停止时汇总日志），以 `TETHERLY_AUDIO_TELEMETRY=1` 开启。剩余为已授权 Mac 上的稳定/高负载采样；没有可复核异常前不改回调热路径或启动音频重写。
+6. **P2：Windows 文件夹续传 SHA 失败调查（加固已合入，原始根因开放）。** PR #71 补齐了目录漂移检测与 live metadata 查询，并新增 3 个先红后绿的回归；摘要校验未放宽。原始 CI 失败在本地 80 次运行中未复现，若 main CI 再次出现 `File("sha256")`，保留日志并对照两次 scan 元数据继续调查。
+7. **维护性评估（已完成）：** 结论见 [ownership 审计](superpowers/specs/2026-12-12-large-module-ownership-audit.md)：`screen_stream.rs`、`store.rs` 保留现状；`RemoteDesktop.svelte` 只抽出偏好设置切片 `client/src/lib/remote/prefs.ts`（含 5 个单测），行为等价。
 
 长期执行顺序、每阶段的代码入口、失败证据、设备前置条件、停止条件和发布门禁见 [`superpowers/plans/2026-12-11-long-term-review-and-repair.md`](superpowers/plans/2026-12-11-long-term-review-and-repair.md)。Relay 的公网部署边界须先满足传输机密性要求，再评估 token 协议演进。
 
