@@ -1143,6 +1143,7 @@ private fun TetherlyMainScreen(
                 },
                 onCheckNow = { AndroidUpdater.checkForUpdate(context, force = true) },
                 onDownload = { meta -> AndroidUpdater.downloadAndInstall(context, meta) },
+                onCancel = { AndroidUpdater.cancel() },
                 onInstall = { file ->
                     val err = AndroidUpdater.triggerInstall(context, file)
                     if (err != null) {
@@ -1894,6 +1895,7 @@ private fun AndroidUpdateCard(
     onToggleAutoCheck: (Boolean) -> Unit,
     onCheckNow: () -> Unit,
     onDownload: (AndroidReleaseMeta) -> Unit,
+    onCancel: () -> Unit,
     onInstall: (File) -> Unit,
 ) {
     Card(
@@ -2006,6 +2008,9 @@ private fun AndroidUpdateCard(
                 when (val p = state.phase) {
                     is AndroidUpdatePhase.Available -> Button(onClick = { onDownload(p.release) }) {
                         Text("下载并安装 ${p.release.tag}")
+                    }
+                    is AndroidUpdatePhase.Downloading -> OutlinedButton(onClick = onCancel) {
+                        Text("取消下载")
                     }
                     is AndroidUpdatePhase.ReadyToInstall -> Button(onClick = { onInstall(p.apkFile) }) {
                         Text("立即安装 ${p.release.tag}")
