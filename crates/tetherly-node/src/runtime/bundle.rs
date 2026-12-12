@@ -158,7 +158,14 @@ fn scan_dir_limited(src: &Path, limit: u64) -> Result<DirScan, String> {
             if is_litter(name_str) {
                 continue;
             }
-            let Ok(ft) = child.file_type() else { continue };
+            // Query the entry's own metadata without following symlinks instead of
+            // DirEntry::metadata() / file_type(), which on Windows read cached
+            // parent-directory index entries that can lag behind MFT updates.
+            let path = child.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
             let kind = if ft.is_dir() {
                 EntryKind::Dir
             } else if ft.is_file() {
@@ -166,9 +173,8 @@ fn scan_dir_limited(src: &Path, limit: u64) -> Result<DirScan, String> {
             } else {
                 continue; // symlinks and special files are skipped
             };
-            let Ok(meta) = child.metadata() else { continue };
             let entry = ScanEntry {
-                path: child.path(),
+                path,
                 rel: rel.join(&name),
                 kind,
                 len: if kind == EntryKind::File {
@@ -243,13 +249,23 @@ fn changed(path: &Path) -> std::io::Error {
 }
 
 /// Write the tar of `scan` into `out`: exactly `scan.total` bytes, or an
-/// error if a file changed since the scan (length or mtime).
+/// error if an entry changed since the scan (type, length, or mtime).
 fn write_tar<W: std::io::Write>(scan: &DirScan, out: W) -> std::io::Result<W> {
     let mut b = tar::Builder::new(out);
     for e in &scan.entries {
         match e.kind {
-            EntryKind::Dir => b.append_data(&mut e.header(0), &e.rel, std::io::empty())?,
+            EntryKind::Dir => {
+                let meta = std::fs::symlink_metadata(&e.path)?;
+                if !meta.file_type().is_dir() || mtime_of(&meta) != e.mtime {
+                    return Err(changed(&e.path));
+                }
+                b.append_data(&mut e.header(0), &e.rel, std::io::empty())?;
+            }
             EntryKind::File => {
+                let link_meta = std::fs::symlink_metadata(&e.path)?;
+                if !link_meta.file_type().is_file() {
+                    return Err(changed(&e.path));
+                }
                 let f = std::fs::File::open(&e.path)?;
                 let meta = f.metadata()?;
                 if meta.len() != e.len || mtime_of(&meta) != e.mtime {
@@ -603,6 +619,24 @@ pub(crate) fn move_dir_into(src: &Path, dir: &Path, name: &str) -> std::io::Resu
 }
 
 #[cfg(test)]
+pub(crate) fn set_dir_modified(dir: &Path, time: std::time::SystemTime) {
+    #[cfg(windows)]
+    let f = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let f = std::fs::File::open(dir).unwrap();
+    f.set_modified(time).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -785,6 +819,36 @@ mod tests {
         assert!((got.len() as u64) < scan.total);
         let err = gen.await.unwrap().unwrap_err();
         assert!(err.to_string().contains("被修改"), "{err}");
+    }
+
+    /// A directory whose mtime changes after the scan fails the stream
+    /// instead of emitting stale tar headers that disagree with another scan.
+    #[tokio::test]
+    async fn dir_changed_after_scan_fails_the_stream() {
+        let src = sample_folder("dir-changed");
+        let scan = std::sync::Arc::new(scan_dir(&src).unwrap());
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        set_dir_modified(&src.join("sub"), later);
+        let (reader, gen) = spawn_dir_stream(scan, 0);
+        let _ = collect(reader).await;
+        let err = gen.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("被修改"), "{err}");
+        let _ = std::fs::remove_dir_all(src.parent().unwrap());
+    }
+
+    /// A directory replaced by a file after the scan fails the stream.
+    #[tokio::test]
+    async fn dir_replaced_with_file_after_scan_fails_the_stream() {
+        let src = sample_folder("dir-replaced");
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        let scan = std::sync::Arc::new(scan_dir(&src).unwrap());
+        std::fs::remove_dir(src.join("empty")).unwrap();
+        std::fs::write(src.join("empty"), b"now a file").unwrap();
+        let (reader, gen) = spawn_dir_stream(scan, 0);
+        let _ = collect(reader).await;
+        let err = gen.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("被修改"), "{err}");
+        let _ = std::fs::remove_dir_all(src.parent().unwrap());
     }
 
     /// Dropping the reader (cancel, socket error) stops the generator.

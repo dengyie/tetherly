@@ -742,6 +742,7 @@ impl Node {
                 .open(&part)?;
             f.set_len(start)?;
             f.sync_all()?;
+            drop(f);
             tokio::fs::OpenOptions::new()
                 .write(true)
                 .open(&part)
@@ -821,6 +822,9 @@ impl Node {
             return Err(e);
         }
 
+        // Drop part_file so the file handle is released before remove or rename.
+        drop(part_file);
+
         self.set_transfer_phase(&transfer_id, TransferPhase::Verifying, None);
 
         let computed_digest = tetherly_core::hex_lower(&res.unwrap());
@@ -834,9 +838,6 @@ impl Node {
             );
             return Err(tetherly_net::NetError::File("sha256".into()));
         }
-
-        // Drop part_file so the file handle is released before rename.
-        drop(part_file);
 
         // v0.3.3: a bundled folder unpacks into a real folder, installed at
         // the native drag's published path or as a fresh inbox folder. Every
@@ -4005,6 +4006,11 @@ mod stream_folder_tests {
                 .and_then(|t| t.resume_from)
                 .unwrap_or(0);
         assert_eq!(start, 2 * tetherly_core::FILE_CHUNK as u64);
+        assert_eq!(
+            scan_dir(&src).unwrap().fingerprint,
+            scan.fingerprint,
+            "unchanged folder scan must be deterministic"
+        );
         let tar = r.dirs[1].join("full.tar");
         pack_dir(&src, &tar).unwrap();
         let bytes = std::fs::read(&tar).unwrap();
@@ -4074,6 +4080,38 @@ mod stream_folder_tests {
         }
         assert!(got.is_err());
         assert!(!r.rx.shared.cfg.data_dir.join("inbox/proj").exists());
+        for d in &r.dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A directory whose metadata drifts between the kept prefix's scan and
+    /// the resumed stream aborts on the sender instead of succeeding on send
+    /// and failing receiver SHA-256 verification.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dir_changed_after_the_scan_is_never_installed() {
+        let r = rig("stream-dir-changed").await;
+        let src = make_folder(&r.dirs[1]);
+        let scan = Arc::new(scan_dir(&src).unwrap());
+        let start = 2 * tetherly_core::FILE_CHUNK as u64;
+        let tid = offer(&r, &scan, Some(start));
+        let tar = r.dirs[1].join("full.tar");
+        pack_dir(&src, &tar).unwrap();
+        let bytes = std::fs::read(&tar).unwrap();
+        let inbox = r.rx.shared.cfg.data_dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join(format!(".{tid}.part")), &bytes[..start as usize]).unwrap();
+
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        crate::runtime::bundle::set_dir_modified(&src.join("deep/er"), later);
+
+        let (sent, got) = run(&r, &tid, scan, start).await;
+        match sent {
+            Err(tetherly_net::NetError::File(m)) => assert!(m.contains("修改"), "{m}"),
+            other => panic!("sender must report the dir change, got {other:?}"),
+        }
+        assert!(got.is_err());
+        assert!(!inbox.join("proj").exists());
         for d in &r.dirs {
             let _ = std::fs::remove_dir_all(d);
         }
