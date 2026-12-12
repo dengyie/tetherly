@@ -5,9 +5,14 @@ use std::time::Duration;
 use rcgen::{CertificateParams, DistinguishedName, DnType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig};
-use tetherly_net::relay::{connect_relay_tls, tls_client_config_with_roots};
+use tetherly_net::relay::{
+    connect_relay_tls, load_tls_server_config, relay_dial, run_relay_server_with_tls,
+    tls_client_config_with_roots, RelayChannel, RelayServerConfig, RelayServerStats,
+    RELAY_HANDSHAKE_TIMEOUT,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 struct Fixture {
@@ -20,6 +25,30 @@ async fn fixture(names: &[&str]) -> Fixture {
 }
 
 async fn fixture_with_expired(names: &[&str], expired: bool) -> Fixture {
+    let (server, cert_der) = server_material(names, expired);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let addr = listener.local_addr().expect("listener address");
+    let acceptor = TlsAcceptor::from(server);
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let Ok(mut stream) = acceptor.accept(stream).await else {
+            // Certificate and hostname rejection is an expected fixture
+            // outcome; do not turn it into a detached task panic.
+            return;
+        };
+        let mut request = [0u8; 4];
+        if stream.read_exact(&mut request).await.is_ok() {
+            let _ = stream.write_all(b"PONG").await;
+            let _ = stream.flush().await;
+        }
+    });
+    Fixture {
+        addr,
+        root: cert_der,
+    }
+}
+
+fn server_material(names: &[&str], expired: bool) -> (Arc<ServerConfig>, CertificateDer<'static>) {
     let mut params =
         CertificateParams::new(names.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
             .expect("certificate params");
@@ -43,25 +72,57 @@ async fn fixture_with_expired(names: &[&str], expired: bool) -> Fixture {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
             )
             .expect("server config");
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-    let addr = listener.local_addr().expect("listener address");
-    let acceptor = TlsAcceptor::from(Arc::new(server));
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let Ok(mut stream) = acceptor.accept(stream).await else {
-            // Certificate and hostname rejection is an expected fixture
-            // outcome; do not turn it into a detached task panic.
-            return;
-        };
-        let mut request = [0u8; 4];
-        if stream.read_exact(&mut request).await.is_ok() {
-            let _ = stream.write_all(b"PONG").await;
-            let _ = stream.flush().await;
-        }
-    });
-    Fixture {
-        addr,
-        root: cert_der,
+    (Arc::new(server), cert_der)
+}
+
+#[test]
+fn tls_server_config_loader_rejects_empty_and_mismatched_pem() {
+    let mut params = CertificateParams::new(vec!["localhost".into()]).expect("certificate params");
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "localhost");
+    params.distinguished_name = dn;
+    let cert_key = rcgen::KeyPair::generate().expect("certificate key");
+    let cert = params.self_signed(&cert_key).expect("certificate");
+    let other_key = rcgen::KeyPair::generate().expect("other key");
+    let base = std::env::temp_dir().join(format!(
+        "tetherly-relay-tls-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let cert_path = base.with_extension("crt");
+    let key_path = base.with_extension("key");
+    let empty_path = base.with_extension("empty");
+    std::fs::write(&cert_path, cert.pem()).expect("write certificate");
+    std::fs::write(&key_path, other_key.serialize_pem()).expect("write key");
+    std::fs::write(&empty_path, b"").expect("write empty file");
+
+    assert!(load_tls_server_config(&empty_path, &key_path).is_err());
+    assert!(load_tls_server_config(&cert_path, &empty_path).is_err());
+    assert!(load_tls_server_config(&cert_path, &key_path).is_err());
+
+    let matching_key_path = base.with_extension("matching.key");
+    std::fs::write(&matching_key_path, cert_key.serialize_pem()).expect("write matching key");
+    assert!(load_tls_server_config(&cert_path, &matching_key_path).is_ok());
+
+    let duplicate_key_path = base.with_extension("duplicate.key");
+    std::fs::write(
+        &duplicate_key_path,
+        format!("{}{}", cert_key.serialize_pem(), other_key.serialize_pem()),
+    )
+    .expect("write duplicate keys");
+    assert!(load_tls_server_config(&cert_path, &duplicate_key_path).is_err());
+
+    for path in [
+        &cert_path,
+        &key_path,
+        &empty_path,
+        &matching_key_path,
+        &duplicate_key_path,
+    ] {
+        std::fs::remove_file(path).expect("remove test file");
     }
 }
 
@@ -143,4 +204,252 @@ async fn tls_endpoint_rejects_plaintext_and_does_not_downgrade() {
     let result = connect_relay_tls(&endpoint, config, Duration::from_secs(2)).await;
     assert!(result.is_err(), "plaintext listener must fail TLS");
     server.await.expect("server task");
+}
+
+async fn read_control_line<S>(stream: &mut S) -> String
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).await.expect("control line");
+        line.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+        assert!(line.len() <= 512, "control line fixture exceeded bound");
+    }
+    String::from_utf8(line).expect("ASCII control line")
+}
+
+async fn write_control_line<S>(stream: &mut S, line: &str)
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    stream
+        .write_all(line.as_bytes())
+        .await
+        .expect("control write");
+    stream.flush().await.expect("control flush");
+}
+
+#[tokio::test]
+async fn tls_listener_shares_state_with_plain_listener_and_bridges_bytes() {
+    let plain_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("plain listener");
+    let plain_addr = plain_listener.local_addr().expect("plain address");
+    let tls_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("TLS listener");
+    let tls_addr = tls_listener.local_addr().expect("TLS address");
+    let (server, root) = server_material(&["localhost"], false);
+    let client_config = tls_client_config_with_roots(roots(root.clone())).expect("client config");
+    let stats = Arc::new(RelayServerStats::default());
+    let cfg = RelayServerConfig {
+        token: Some("relay-secret".into()),
+        ping_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(run_relay_server_with_tls(
+        plain_listener,
+        Some((tls_listener, server)),
+        cfg,
+        shutdown_rx,
+        stats.clone(),
+    ));
+
+    let endpoint = format!("relay+tls://localhost:{}", tls_addr.port());
+    let mut tls_host = connect_relay_tls(&endpoint, client_config.clone(), Duration::from_secs(2))
+        .await
+        .expect("TLS host connection");
+    write_control_line(&mut tls_host, "TRLY1 REGISTER tls-host relay-secret\n").await;
+    assert_eq!(read_control_line(&mut tls_host).await, "TRLY1 REGISTERED\n");
+
+    // A TLS dialer can rendezvous with a TLS host through the shared state.
+    let mut tls_dialer =
+        connect_relay_tls(&endpoint, client_config.clone(), Duration::from_secs(2))
+            .await
+            .expect("TLS dialer connection");
+    write_control_line(
+        &mut tls_dialer,
+        "TRLY1 DIAL tls-host control relay-secret\n",
+    )
+    .await;
+    let incoming = read_control_line(&mut tls_host).await;
+    let parts: Vec<&str> = incoming.trim_end().split(' ').collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(&parts[..2], ["TRLY1", "INCOMING"]);
+    assert!(parts[2].len() >= 16);
+    assert_eq!(parts[3], "control");
+    let rendezvous = parts[2].to_string();
+
+    let mut tls_accept =
+        connect_relay_tls(&endpoint, client_config.clone(), Duration::from_secs(2))
+            .await
+            .expect("TLS accept connection");
+    write_control_line(
+        &mut tls_accept,
+        &format!("TRLY1 ACCEPT {rendezvous} relay-secret\n"),
+    )
+    .await;
+    assert_eq!(read_control_line(&mut tls_accept).await, "TRLY1 OK\n");
+    assert_eq!(read_control_line(&mut tls_dialer).await, "TRLY1 OK\n");
+
+    let c2h = b"tls-client-\0payload\xff";
+    let h2c = b"tls-host-\0reply\xfe";
+    tls_dialer.write_all(c2h).await.expect("TLS client payload");
+    let mut got = vec![0u8; c2h.len()];
+    tls_accept
+        .read_exact(&mut got)
+        .await
+        .expect("TLS host payload");
+    assert_eq!(got, c2h);
+    tls_accept.write_all(h2c).await.expect("TLS host reply");
+    let mut got = vec![0u8; h2c.len()];
+    tls_dialer
+        .read_exact(&mut got)
+        .await
+        .expect("TLS client reply");
+    assert_eq!(got, h2c);
+    drop(tls_dialer);
+    drop(tls_accept);
+
+    // A legacy plaintext dialer can still rendezvous with the TLS host,
+    // proving that both listeners use one pending table and host registry.
+    let plain_endpoint = plain_addr.to_string();
+    let plain_dial = tokio::spawn({
+        let plain_endpoint = plain_endpoint.clone();
+        async move {
+            relay_dial(
+                &plain_endpoint,
+                "tls-host",
+                RelayChannel::File,
+                Some("relay-secret"),
+                RELAY_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        }
+    });
+    let incoming = read_control_line(&mut tls_host).await;
+    let parts: Vec<&str> = incoming.trim_end().split(' ').collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[3], "file");
+    let rendezvous = parts[2];
+    let mut tls_accept =
+        connect_relay_tls(&endpoint, client_config.clone(), Duration::from_secs(2))
+            .await
+            .expect("TLS accept for plaintext dialer");
+    write_control_line(
+        &mut tls_accept,
+        &format!("TRLY1 ACCEPT {rendezvous} relay-secret\n"),
+    )
+    .await;
+    assert_eq!(read_control_line(&mut tls_accept).await, "TRLY1 OK\n");
+    let (mut plain_dial, _) = plain_dial
+        .await
+        .expect("plain dial task")
+        .expect("plain dial");
+    assert_eq!(
+        stats
+            .active_tunnels
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    plain_dial
+        .write_all(b"plain-to-tls")
+        .await
+        .expect("plain payload");
+    let mut got = vec![0u8; 12];
+    tls_accept.read_exact(&mut got).await.expect("TLS payload");
+    assert_eq!(got, b"plain-to-tls");
+    tls_accept
+        .write_all(b"tls-to-plain")
+        .await
+        .expect("TLS reply");
+    let mut got = vec![0u8; 12];
+    plain_dial.read_exact(&mut got).await.expect("plain reply");
+    assert_eq!(got, b"tls-to-plain");
+    drop(plain_dial);
+    drop(tls_accept);
+
+    // The legacy listener still supports a complete plaintext host/dialer
+    // rendezvous while the TLS listener is enabled.
+    let mut plain_host = TcpStream::connect(plain_addr)
+        .await
+        .expect("plain host connection");
+    write_control_line(&mut plain_host, "TRLY1 REGISTER plain-host relay-secret\n").await;
+    assert_eq!(
+        read_control_line(&mut plain_host).await,
+        "TRLY1 REGISTERED\n"
+    );
+    let plain_dial = tokio::spawn({
+        let plain_endpoint = plain_endpoint.clone();
+        async move {
+            relay_dial(
+                &plain_endpoint,
+                "plain-host",
+                RelayChannel::Input,
+                Some("relay-secret"),
+                RELAY_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        }
+    });
+    let incoming = read_control_line(&mut plain_host).await;
+    let parts: Vec<&str> = incoming.trim_end().split(' ').collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[3], "input");
+    let mut plain_accept = TcpStream::connect(plain_addr)
+        .await
+        .expect("plain accept connection");
+    write_control_line(
+        &mut plain_accept,
+        &format!("TRLY1 ACCEPT {} relay-secret\n", parts[2]),
+    )
+    .await;
+    assert_eq!(read_control_line(&mut plain_accept).await, "TRLY1 OK\n");
+    let (mut plain_dial, _) = plain_dial
+        .await
+        .expect("plain dial task")
+        .expect("plain dial");
+    plain_dial
+        .write_all(b"legacy-plain")
+        .await
+        .expect("plain payload");
+    let mut got = vec![0u8; 12];
+    plain_accept
+        .read_exact(&mut got)
+        .await
+        .expect("plain payload read");
+    assert_eq!(got, b"legacy-plain");
+    drop(plain_dial);
+    drop(plain_accept);
+    drop(plain_host);
+
+    // Plaintext bytes sent to the TLS listener are rejected at the TLS
+    // handshake and never interpreted as TRLY1 control data.
+    let mut raw = TcpStream::connect(tls_addr).await.expect("TLS raw socket");
+    raw.write_all(b"TRLY1 REGISTER legacy -\n")
+        .await
+        .expect("raw write");
+    let mut bytes = [0u8; 8];
+    let result = tokio::time::timeout(Duration::from_secs(1), raw.read(&mut bytes)).await;
+    if let Ok(Ok(n)) = result {
+        assert!(n == 0 || bytes[0] != b'T');
+    }
+
+    assert_eq!(
+        stats
+            .total_tunnels
+            .load(std::sync::atomic::Ordering::Relaxed),
+        3
+    );
+    let _ = shutdown_tx.send(true);
+    server_task
+        .await
+        .expect("relay task join")
+        .expect("relay server shutdown");
 }

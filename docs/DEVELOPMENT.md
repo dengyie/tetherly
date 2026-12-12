@@ -4,7 +4,7 @@
 
 ## 当前配对与中继契约
 
-- relay endpoint 解析已在 PR #53 合入 `main`，收敛到 `tetherly_net::relay::RelayEndpoint`：legacy `host[:port]` 继续使用明文 listener，TLS 只能通过显式 `relay+tls://host[:port]` 选择；未知 scheme、路径、空白、非法端口和未加括号的 IPv6 会被拒绝。PR #58 已把 TLS endpoint 接入 `RelayStream`：`connect_relay_tls` 使用 TLS 1.3、Mozilla roots 和 rustls 标准 DNS/IP SAN 校验，失败后不尝试明文；plain TCP 仍保留原有 `SessionIo` split 路径。
+- relay endpoint 解析已在 PR #53 合入 `main`，收敛到 `tetherly_net::relay::RelayEndpoint`：legacy `host[:port]` 继续使用明文 listener，TLS 只能通过显式 `relay+tls://host[:port]` 选择；未知 scheme、路径、空白、非法端口和未加括号的 IPv6 会被拒绝。PR #58 已把 TLS endpoint 接入 `RelayStream`：`connect_relay_tls` 使用 TLS 1.3、Mozilla roots 和 rustls 标准 DNS/IP SAN 校验，失败后不尝试明文；plain TCP 仍保留原有 `SessionIo` split 路径。本轮进一步提供 `run_relay_server_with_tls` 双 listener 入口，plain/TLS 共用控制面、rendezvous、限流、指标和 bridge；`tetherly-relay` 通过 `--tls-listen`、`--tls-cert`、`--tls-key` 显式启用 TLS，缺省 TLS 端口为 `45722`。这些 server primitive 已有本地 TLS↔TLS、TLS↔legacy bridge fixture，但客户端公开 `relay_register` / `relay_dial` / `relay_accept` 尚未迁移，不能把该入口描述为跨端业务已完成。
 
 - 桌面端的 `PairingModal` 通过活节点 v1 pairing API 轮换 180 秒 PIN，并把 LAN 地址、控制端口、设备名和可选 relay 信息编码为 `tetherly://pair?...`。PIN 不经 SSE 广播，二维码和 PIN 都必须按短期凭据处理。
 - `crates/tetherly-android/src/qr.rs` 是 Android 解析的严格契约：scheme 必须为 `tetherly://`、authority 必须为 `pair`，至少存在一个 direct address 或 relay，端口必须为 `1..=65535`，PIN 必须是 8 位数字。Kotlin `QrPayloadDecoder` 只负责相机解码和轻量分类，不能代替 Rust parser 的最终校验。

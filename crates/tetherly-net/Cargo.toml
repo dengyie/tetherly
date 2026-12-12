@@ -23,6 +23,7 @@ futures-task.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
+rustls-pemfile.workspace = true
 # Socket buffer sizing and DSCP marking for low-latency input transport.
 socket2 = { version = "0.6", default-features = false }
 

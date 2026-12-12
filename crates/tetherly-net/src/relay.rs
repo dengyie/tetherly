@@ -10,21 +10,24 @@
 use crate::codec::SessionRead;
 use crate::error::NetError;
 use crate::session::SessionIo;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::{PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::BufReader;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::client::TlsStream;
+use tokio_rustls::server::TlsAcceptor;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
@@ -33,6 +36,17 @@ pub const DEFAULT_RELAY_TLS_PORT: u16 = 45722;
 pub const RELAY_MAX_LINE_BYTES: usize = 512;
 pub const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HOST_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The transport boundary shared by the legacy TCP and TLS relay listeners.
+///
+/// The relay never interprets bytes after the bounded `TRLY1` control phase;
+/// both transports therefore use the same admission, rendezvous, and bridge
+/// implementation once they have been accepted.
+trait RelayTransport: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T> RelayTransport for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
+
+type RelayIo = Box<dyn RelayTransport>;
 
 /// A relay byte stream after transport selection.
 ///
@@ -173,6 +187,59 @@ pub fn tls_client_config_with_roots(roots: RootCertStore) -> Result<Arc<ClientCo
             .map_err(tls_error)?
             .with_root_certificates(roots)
             .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Load a TLS 1.3-only relay server configuration from PEM files.
+///
+/// The certificate file must contain a non-empty certificate chain and the key
+/// file must contain one supported private key. Parsing and key/cert mismatches
+/// fail before a listener is started, so a partially configured relay cannot
+/// accidentally expose an unauthenticated TLS endpoint.
+pub fn load_tls_server_config(
+    certificate_chain_path: impl AsRef<Path>,
+    private_key_path: impl AsRef<Path>,
+) -> Result<Arc<ServerConfig>, NetError> {
+    let cert_file = File::open(certificate_chain_path.as_ref()).map_err(NetError::Io)?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certificates: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<_, _>>()
+        .map_err(NetError::Io)?;
+    if certificates.is_empty() {
+        return Err(io_invalid_input("relay: certificate chain is empty"));
+    }
+
+    let key_file = File::open(private_key_path.as_ref()).map_err(NetError::Io)?;
+    let mut key_reader = BufReader::new(key_file);
+    let mut private_key = None;
+    for item in std::iter::from_fn(|| rustls_pemfile::read_one(&mut key_reader).transpose()) {
+        let item = item.map_err(NetError::Io)?;
+        let candidate = match item {
+            rustls_pemfile::Item::Pkcs1Key(key) => PrivateKeyDer::Pkcs1(key),
+            rustls_pemfile::Item::Pkcs8Key(key) => PrivateKeyDer::Pkcs8(key),
+            rustls_pemfile::Item::Sec1Key(key) => PrivateKeyDer::Sec1(key),
+            rustls_pemfile::Item::X509Certificate(_)
+            | rustls_pemfile::Item::SubjectPublicKeyInfo(_)
+            | rustls_pemfile::Item::Crl(_)
+            | rustls_pemfile::Item::Csr(_) => continue,
+            _ => continue,
+        };
+        if private_key.replace(candidate).is_some() {
+            return Err(io_invalid_input(
+                "relay: private key file must contain exactly one private key",
+            ));
+        }
+    }
+    let private_key =
+        private_key.ok_or_else(|| io_invalid_input("relay: private key is missing"))?;
+
+    let config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(tls_error)?
+            .with_no_client_auth()
+            .with_single_cert(certificates, private_key)
+            .map_err(tls_error)?;
     Ok(Arc::new(config))
 }
 
@@ -484,40 +551,33 @@ fn verify_token(expected: Option<&str>, presented: &str) -> bool {
 
 /// Read a single `\n`-terminated ASCII control line up to `RELAY_MAX_LINE_BYTES`
 /// without consuming any bytes beyond `\n` from `stream`.
-async fn read_line_bounded(stream: &mut TcpStream) -> Result<String, LineReadError> {
+async fn read_line_bounded<R>(stream: &mut R) -> Result<String, LineReadError>
+where
+    R: AsyncRead + Unpin + ?Sized,
+{
     let mut line = Vec::with_capacity(64);
-    let mut peek_buf = [0u8; RELAY_MAX_LINE_BYTES];
 
+    // Reading one byte at a time keeps the exact old contract that no bytes
+    // after the newline are consumed.  This is required for TLS streams,
+    // which do not expose `TcpStream::peek`, and control lines are bounded to
+    // 512 bytes so the cost is limited to the handshake/control path.
     loop {
-        let n = stream
-            .peek(&mut peek_buf)
-            .await
-            .map_err(LineReadError::Io)?;
-        if n == 0 {
-            return Err(LineReadError::Eof);
-        }
-        if let Some(pos) = peek_buf[..n].iter().position(|&b| b == b'\n') {
-            let consume = pos + 1;
-            if line.len() + consume > RELAY_MAX_LINE_BYTES {
-                return Err(LineReadError::TooLong);
-            }
-            let mut exact = vec![0u8; consume];
-            stream
-                .read_exact(&mut exact)
-                .await
-                .map_err(LineReadError::Io)?;
-            line.extend_from_slice(&exact);
-            break;
-        }
-        if line.len() + n >= RELAY_MAX_LINE_BYTES {
+        if line.len() >= RELAY_MAX_LINE_BYTES {
             return Err(LineReadError::TooLong);
         }
-        let mut exact = vec![0u8; n];
-        stream
-            .read_exact(&mut exact)
-            .await
-            .map_err(LineReadError::Io)?;
-        line.extend_from_slice(&exact);
+        let mut byte = [0u8; 1];
+        match stream.read_exact(&mut byte).await {
+            Ok(_) => {
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(LineReadError::Eof);
+            }
+            Err(error) => return Err(LineReadError::Io(error)),
+        }
     }
 
     if line.ends_with(b"\n") {
@@ -535,11 +595,14 @@ async fn read_line_bounded(stream: &mut TcpStream) -> Result<String, LineReadErr
     String::from_utf8(line).map_err(|_| LineReadError::InvalidLine)
 }
 
-async fn write_line_timeout(
-    stream: &mut TcpStream,
+async fn write_line_timeout<W>(
+    stream: &mut W,
     bytes: &[u8],
     timeout: Duration,
-) -> Result<(), NetError> {
+) -> Result<(), NetError>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
     tokio::time::timeout(timeout, async {
         stream.write_all(bytes).await?;
         stream.flush().await?;
@@ -745,7 +808,7 @@ struct HostEntry {
 
 struct PendingRendezvous {
     host_device_id: String,
-    tx: oneshot::Sender<(TcpStream, OwnedSemaphorePermit)>,
+    tx: oneshot::Sender<(RelayIo, OwnedSemaphorePermit)>,
 }
 
 struct RelayState {
@@ -793,9 +856,35 @@ pub async fn run_relay_server(
 pub async fn run_relay_server_with_stats(
     listener: TcpListener,
     cfg: RelayServerConfig,
+    shutdown: watch::Receiver<bool>,
+    stats: Arc<RelayServerStats>,
+) -> Result<(), NetError> {
+    run_relay_server_with_tls(listener, None, cfg, shutdown, stats).await
+}
+
+/// Run the relay with the legacy plaintext listener and an optional explicit
+/// TLS listener. Both listeners share the same host table, pending rendezvous
+/// map, connection semaphore, metrics, shutdown signal, and bridge logic.
+///
+/// TLS handshake failures close only the affected TLS connection. They do not
+/// retry on the plaintext listener and do not stop accepting legacy clients.
+pub async fn run_relay_server_with_tls(
+    listener: TcpListener,
+    tls_listener: Option<(TcpListener, Arc<rustls::ServerConfig>)>,
+    cfg: RelayServerConfig,
     mut shutdown: watch::Receiver<bool>,
     stats: Arc<RelayServerStats>,
 ) -> Result<(), NetError> {
+    if let Some((tls_listener, _)) = tls_listener.as_ref() {
+        let plain_addr = listener.local_addr().map_err(NetError::Io)?;
+        let tls_addr = tls_listener.local_addr().map_err(NetError::Io)?;
+        if plain_addr == tls_addr {
+            return Err(io_invalid_input(
+                "relay: TLS listener must use a different address than the plaintext listener",
+            ));
+        }
+    }
+
     let max_conns = cfg.max_connections.max(1);
     let state = Arc::new(RelayState {
         cfg,
@@ -805,6 +894,10 @@ pub async fn run_relay_server_with_stats(
         hosts: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
     });
+    let tls_acceptor = tls_listener
+        .as_ref()
+        .map(|(_, config)| TlsAcceptor::from(config.clone()));
+    let mut tls_listener = tls_listener.map(|(listener, _)| listener);
     let mut tasks = tokio::task::JoinSet::new();
 
     loop {
@@ -821,10 +914,11 @@ pub async fn run_relay_server_with_stats(
             _ = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((mut stream, peer_addr)) => {
+                    Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
                         let Ok(permit) = state.conn_semaphore.clone().try_acquire_owned() else {
                             tasks.spawn(async move {
+                                let mut stream: RelayIo = Box::new(stream);
                                 send_err(&mut stream, "server_busy").await;
                             });
                             continue;
@@ -832,13 +926,55 @@ pub async fn run_relay_server_with_stats(
                         let state = state.clone();
                         let stop = shutdown.clone();
                         tasks.spawn(async move {
-                            handle_client(stream, peer_addr, state, stop, permit).await;
+                            handle_client(Box::new(stream), peer_addr, state, stop, permit).await;
                         });
                     }
                     Err(e) => {
                         warn!(%e, "relay accept failed");
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
+                }
+            },
+            accepted = async {
+                match tls_listener.as_mut() {
+                    Some(listener) => listener.accept().await.map(Some),
+                    None => std::future::pending::<Result<Option<(TcpStream, SocketAddr)>, std::io::Error>>().await,
+                }
+            } => {
+                match accepted {
+                    Ok(Some((stream, peer_addr))) => {
+                        let Ok(permit) = state.conn_semaphore.clone().try_acquire_owned() else {
+                            // A TLS client cannot receive a TRLY1 error until
+                            // the handshake completes; closing here preserves
+                            // the same connection admission limit.
+                            drop(stream);
+                            continue;
+                        };
+                        let Some(acceptor) = tls_acceptor.clone() else {
+                            drop(permit);
+                            drop(stream);
+                            continue;
+                        };
+                        let state = state.clone();
+                        let stop = shutdown.clone();
+                        tasks.spawn(async move {
+                            let tls = match tokio::time::timeout(
+                                RELAY_HANDSHAKE_TIMEOUT,
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(stream)) => stream,
+                                Ok(Err(_)) | Err(_) => return,
+                            };
+                            handle_client(Box::new(tls), peer_addr, state, stop, permit).await;
+                        });
+                    }
+                    Err(e) => {
+                        warn!(%e, "relay TLS accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Ok(None) => unreachable!("TLS accept future is pending when listener is absent"),
                 }
             }
         }
@@ -864,14 +1000,14 @@ async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn send_err(stream: &mut TcpStream, reason: &str) {
+async fn send_err(stream: &mut RelayIo, reason: &str) {
     let line = format!("TRLY1 ERR {reason}\n");
     let _ = write_line_timeout(stream, line.as_bytes(), RELAY_HANDSHAKE_TIMEOUT).await;
     let _ = stream.shutdown().await;
 }
 
 async fn handle_client(
-    mut stream: TcpStream,
+    mut stream: RelayIo,
     peer_addr: SocketAddr,
     state: Arc<RelayState>,
     mut shutdown: watch::Receiver<bool>,
@@ -965,7 +1101,7 @@ async fn handle_client(
 }
 
 async fn handle_host_register(
-    mut stream: TcpStream,
+    mut stream: RelayIo,
     device_id: String,
     state: Arc<RelayState>,
     mut shutdown: watch::Receiver<bool>,
@@ -1073,7 +1209,7 @@ fn remove_host_if_current(state: &RelayState, device_id: &str, conn_id: u64) {
 }
 
 async fn handle_dial(
-    mut client_stream: TcpStream,
+    mut client_stream: RelayIo,
     peer_addr: SocketAddr,
     target_device_id: String,
     channel: RelayChannel,
@@ -1094,7 +1230,7 @@ async fn handle_dial(
         return;
     };
 
-    let (tx, rx) = oneshot::channel::<(TcpStream, OwnedSemaphorePermit)>();
+    let (tx, rx) = oneshot::channel::<(RelayIo, OwnedSemaphorePermit)>();
     let limit_hit = {
         let mut pending = state.pending.lock().expect("relay pending");
         let host_pending = pending
@@ -1174,8 +1310,8 @@ impl Drop for TunnelGuard {
 }
 
 async fn copy_half(
-    mut reader: OwnedReadHalf,
-    mut writer: OwnedWriteHalf,
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
     stats: &RelayServerStats,
     last_activity_ms: &AtomicU64,
     start: tokio::time::Instant,
@@ -1222,8 +1358,8 @@ async fn wait_idle_timeout(
 }
 
 async fn bridge_streams(
-    client_stream: TcpStream,
-    host_stream: TcpStream,
+    client_stream: RelayIo,
+    host_stream: RelayIo,
     peer_addr: SocketAddr,
     state: &RelayState,
     mut shutdown: watch::Receiver<bool>,
@@ -1236,8 +1372,8 @@ async fn bridge_streams(
 
     let start = tokio::time::Instant::now();
     let last_activity_ms = AtomicU64::new(0);
-    let (cr, cw) = client_stream.into_split();
-    let (hr, hw) = host_stream.into_split();
+    let (cr, cw) = tokio::io::split(client_stream);
+    let (hr, hw) = tokio::io::split(host_stream);
 
     let c2h = copy_half(cr, hw, &state.stats, &last_activity_ms, start);
     let h2c = copy_half(hr, cw, &state.stats, &last_activity_ms, start);

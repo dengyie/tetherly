@@ -4,7 +4,7 @@
 
 All Control, Screen, Input, and File channels remain end-to-end encrypted with Noise inside the relayed TCP stream; the relay only reads bounded ASCII `TRLY1` control lines (`REGISTER`, `DIAL`, `ACCEPT`, `PING`/`PONG`) and forwards raw ciphertext bytes.
 
-The shared access token is optional for compatibility. When it is unset, relay control commands are unauthenticated. The current `TRLY1` client sends this long-lived shared token in plaintext TCP control lines; Noise protects the relayed session data but does not protect the token in transit. A strong token does not prevent a network-path observer from stealing it. Until client and server transport encryption is implemented, expose the relay only through a trusted encrypted network or tunnel; do not treat a public plaintext TCP listener as secure. A configured token is also included in pairing QR codes and links, so treat them as credentials.
+The shared access token is optional for compatibility. When it is unset, relay control commands are unauthenticated. The legacy `TRLY1` client sends this long-lived shared token in plaintext TCP control lines; Noise protects the relayed session data but does not protect the token in transit. The default `45721` listener therefore remains behind a trusted encrypted network or tunnel. An explicit TLS 1.3 listener is available on `45722` when configured with a certificate chain and private key; it protects the same `TRLY1` control and bridge bytes without changing Noise semantics. A configured token is also included in pairing QR codes and links, so treat them as credentials.
 
 ## 1. Quick Start (Binary)
 
@@ -14,11 +14,16 @@ Download `tetherly-relay-<platform>` from GitHub Releases (or build with `cargo 
 export TETHERLY_RELAY_TOKEN="replace-with-a-strong-random-token"
 tetherly-relay \
   --listen 0.0.0.0:45721 \
+  --tls-listen 0.0.0.0:45722 \
+  --tls-cert /etc/tetherly/relay/fullchain.pem \
+  --tls-key /etc/tetherly/relay/privkey.pem \
   --metrics-listen 127.0.0.1:9090
 ```
 
 CLI options:
 - `--listen <addr>` (default `0.0.0.0:45721`): TCP rendezvous/data port.
+- `--tls-listen <addr>` (default `0.0.0.0:45722` when TLS files are set): explicit TLS 1.3 rendezvous/data port. It must differ from `--listen`.
+- `--tls-cert <path>` and `--tls-key <path>`: PEM certificate chain and private key. They must be supplied together; startup fails on empty, malformed, or mismatched files. Keep the key readable only by the relay service account.
 - `--token <secret>` (or `TETHERLY_RELAY_TOKEN` env): optional shared access token; configure a high-entropy value for any deployment, but remember that it does not provide transport confidentiality or make a public plaintext listener safe.
 - `--max-pending <n>` (default `32`): max pending rendezvous requests per host.
 - `--max-connections <n>` (default `4096`): max concurrent TCP sockets.
@@ -61,8 +66,8 @@ sudo systemctl status tetherly-relay
 
 ## 4. Firewall & Client Setup
 
-1. Allow inbound TCP on port `45721` only from the trusted encrypted network/tunnel. Keep `--metrics-listen` bound to `127.0.0.1:9090` unless scraped inside a private VPC. This relay currently does not provide TLS.
-2. On Tetherly Desktop (`Settings -> Network -> Self-hosted Blind Relay`), enter `<relay-host>:45721` and the same shared token configured on the relay server, then enable it.
+1. Keep inbound TCP on port `45721` limited to the trusted encrypted network/tunnel. If exposing a relay directly, expose only the TLS listener on `45722` after the client transport migration is deployed. Keep `--metrics-listen` bound to `127.0.0.1:9090` unless scraped inside a private VPC.
+2. New clients will use an explicit `relay+tls://<relay-host>:45722` endpoint after the Desktop/Android API migration lands. Existing clients continue to use `<relay-host>:45721` through the trusted tunnel; there is no automatic TLS-to-plaintext fallback.
 3. Pair or reconnect from Tetherly Android. The pairing QR/link includes the configured relay address and, when set on Desktop, the shared token. Android saves the token with the matching host; rescanning a QR with the same `device_id` updates that saved host.
 
 ## 5. Token Rotation & Exposure Response

@@ -6,7 +6,10 @@ use clap::Parser;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tetherly_net::relay::{run_relay_server_with_stats, RelayServerConfig, RelayServerStats};
+use tetherly_net::relay::{
+    load_tls_server_config, run_relay_server_with_tls, RelayServerConfig, RelayServerStats,
+    DEFAULT_RELAY_TLS_PORT,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -53,6 +56,16 @@ struct Args {
     /// Address and port to listen on.
     #[arg(long, default_value = "0.0.0.0:45721")]
     listen: String,
+    /// Optional address and port for the explicit TLS relay listener. When
+    /// certificates are configured without this flag, defaults to port 45722.
+    #[arg(long)]
+    tls_listen: Option<String>,
+    /// PEM certificate chain for the TLS listener.
+    #[arg(long)]
+    tls_cert: Option<std::path::PathBuf>,
+    /// PEM private key for the TLS listener.
+    #[arg(long)]
+    tls_key: Option<std::path::PathBuf>,
     /// Optional shared access token (fallback env: TETHERLY_RELAY_TOKEN).
     #[arg(long)]
     token: Option<String>,
@@ -170,6 +183,27 @@ async fn run_metrics_server(
     }
 }
 
+fn resolve_tls_options(
+    tls_listen: Option<String>,
+    tls_cert: Option<std::path::PathBuf>,
+    tls_key: Option<std::path::PathBuf>,
+) -> anyhow::Result<Option<(String, std::path::PathBuf, std::path::PathBuf)>> {
+    match (tls_cert, tls_key) {
+        (None, None) if tls_listen.is_none() => Ok(None),
+        (Some(cert), Some(key)) => Ok(Some((
+            tls_listen.unwrap_or_else(|| format!("0.0.0.0:{DEFAULT_RELAY_TLS_PORT}")),
+            cert,
+            key,
+        ))),
+        (None, None) => Err(anyhow::anyhow!(
+            "--tls-listen requires both --tls-cert and --tls-key"
+        )),
+        _ => Err(anyhow::anyhow!(
+            "--tls-cert and --tls-key must be provided together"
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -186,11 +220,38 @@ async fn main() -> anyhow::Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let tls_options = resolve_tls_options(args.tls_listen, args.tls_cert, args.tls_key)?;
+    let tls_config = tls_options
+        .as_ref()
+        .map(|(_, cert, key)| {
+            load_tls_server_config(cert, key).with_context(|| {
+                format!(
+                    "load relay TLS certificate/key ({}, {})",
+                    cert.display(),
+                    key.display()
+                )
+            })
+        })
+        .transpose()?;
+
     let listener = TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("bind relay listener on {}", args.listen))?;
     let bound = listener.local_addr()?;
     info!(%bound, token_required = token.is_some(), max_pending = args.max_pending, "tetherly-relay listening");
+
+    let tls_listener = match (tls_options, tls_config) {
+        (Some((listen, _, _)), Some(config)) => {
+            let listener = TcpListener::bind(&listen)
+                .await
+                .with_context(|| format!("bind relay TLS listener on {listen}"))?;
+            let bound = listener.local_addr()?;
+            info!(%bound, "tetherly-relay TLS listener enabled");
+            Some((listener, config))
+        }
+        (None, None) => None,
+        _ => unreachable!("TLS options and TLS config are resolved together"),
+    };
 
     let defaults = RelayServerConfig::default();
     let cfg = RelayServerConfig {
@@ -243,7 +304,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    run_relay_server_with_stats(listener, cfg, shutdown_rx, stats)
+    run_relay_server_with_tls(listener, tls_listener, cfg, shutdown_rx, stats)
         .await
         .context("relay server failed")?;
     Ok(())
@@ -252,6 +313,25 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_cli_requires_a_complete_certificate_configuration() {
+        assert!(resolve_tls_options(None, None, None).unwrap().is_none());
+        assert!(resolve_tls_options(Some("127.0.0.1:45722".into()), None, None,).is_err());
+        assert!(resolve_tls_options(None, Some("server.crt".into()), None,).is_err());
+        assert!(resolve_tls_options(None, None, Some("server.key".into()),).is_err());
+    }
+
+    #[test]
+    fn tls_cli_defaults_to_the_documented_port() {
+        let (listen, cert, key) =
+            resolve_tls_options(None, Some("server.crt".into()), Some("server.key".into()))
+                .unwrap()
+                .expect("TLS options");
+        assert_eq!(listen, format!("0.0.0.0:{DEFAULT_RELAY_TLS_PORT}"));
+        assert_eq!(cert, std::path::PathBuf::from("server.crt"));
+        assert_eq!(key, std::path::PathBuf::from("server.key"));
+    }
 
     #[tokio::test]
     async fn metrics_http_serves_health_metrics_and_404() {

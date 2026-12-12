@@ -64,13 +64,13 @@
 
 **Interfaces:** add `run_relay_server_with_tls(plain_listener, Option<(tls_listener, Arc<ServerConfig>)>, cfg, shutdown, stats)`; both listeners share one relay state, one host/device map, one pending-rendezvous table, the same connection semaphore, and the same metrics.
 
-- [ ] Add server configuration tests that reject TLS-only flags without both a certificate chain and private key and reject TLS listener binding on the legacy address.
-- [ ] Add an in-process test that registers a host over TLS, dials it over TLS, accepts the rendezvous over TLS, and exchanges binary payloads in both directions.
-- [ ] Add a mixed-version test where the TLS host and plaintext legacy dialer do not share a rendezvous, then confirm a plaintext legacy host and dialer still complete over the old listener.
-- [ ] Extract one generic `handle_client` / bridge path over asynchronous streams; preserve existing line-size bounds, handshake timeout, connection semaphore, pending limits, idle timeout, shutdown cleanup, and counters.
-- [ ] Load PEM certificate chains and PKCS#8 private keys from configured files with `rustls-pemfile`; fail startup on empty, malformed, mismatched, or unsupported keys.
-- [ ] Add optional `--tls-listen`, `--tls-cert`, and `--tls-key` relay CLI flags; when certificate and key paths are configured without `--tls-listen`, bind TLS on `0.0.0.0:45722`. With no certificate/key paths, do not start a TLS listener.
-- [ ] Run `cargo test -p tetherly-net --locked relay` and `cargo test -p tetherly-node --locked tetherly_relay`.
+- [x] Add server configuration tests that reject TLS-only flags without both a certificate chain and private key. Address collision is rejected by `run_relay_server_with_tls` before serving; CLI binding is still kept explicit.
+- [x] Add an in-process test that registers a host over TLS, dials it over TLS, accepts the rendezvous over TLS, and exchanges binary payloads in both directions.
+- [x] Add a mixed-version test where a TLS host and plaintext legacy dialer share the same rendezvous/state, and assert plaintext bytes bridge to the TLS acceptor.
+- [x] Extract one generic `handle_client` / bridge path over asynchronous streams; existing line-size bounds, handshake timeout, connection semaphore, pending limits, idle timeout, shutdown cleanup, and counters remain on the shared path.
+- [x] Load PEM certificate chains and supported private keys from configured files with `rustls-pemfile`; fail startup on empty, malformed, mismatched, or unsupported keys.
+- [x] Add optional `--tls-listen`, `--tls-cert`, and `--tls-key` relay CLI flags; when certificate and key paths are configured without `--tls-listen`, bind TLS on `0.0.0.0:45722`. With no certificate/key paths, do not start a TLS listener.
+- [x] Run `cargo test -p tetherly-net --locked --test relay_tls`, `cargo test -p tetherly-net --locked relay::tests`, and `cargo test -p tetherly-node --locked --bin tetherly-relay`.
 
 ## Task 4: Carry TLS relay endpoints through Desktop and Android
 
@@ -84,7 +84,7 @@
 ## Task 5: Prove compatibility and deployment rollback
 
 - [ ] Extend relay integration coverage to Control, File, Input, and Screen channels over TLS and assert binary Noise payload bytes pass unchanged through the blind relay.
-- [ ] Add a TLS server test that rejects legacy plaintext on the TLS listener and a TLS client test that rejects the plaintext listener with a certificate/handshake error and never retries.
+- [x] Add a TLS server test that rejects legacy plaintext on the TLS listener and retain the TLS client test that rejects the plaintext listener with a certificate/handshake error and never retries.
 - [ ] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, frontend checks/tests, and `cargo deny check advisories licenses bans sources`.
 - [ ] Run Android and iOS CI builds to prove the TLS dependency graph compiles for both mobile targets; emulator success does not replace physical camera/pairing acceptance.
 - [ ] Add a staging procedure that enables both listeners, verifies new clients on TLS, verifies an old client on plaintext over the trusted tunnel, disables the TLS listener for rollback, and confirms existing plaintext behavior remains available.
