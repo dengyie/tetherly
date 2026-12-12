@@ -4,7 +4,7 @@
 |---|---|
 | 状态 | **已拍板；TLS client/server transport 与 Desktop/Android wiring 已实现，四通道、staging 和实机验收未完成** |
 | 日期 | 2026-12-11 |
-| 基线 | `v0.6.13` / `origin/main` HEAD `74ce5b1` / TLS feature baseline `49330a3` / PR #58 + PR #59 + PR #61 + PR #62 |
+| 基线 | `v0.6.13` / `origin/main` HEAD `2110bba` / TLS feature baseline `49330a3` / PR #58 + PR #59 + PR #61 + PR #62 + PR #63 |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
 
 ## 1. 背景与证据
