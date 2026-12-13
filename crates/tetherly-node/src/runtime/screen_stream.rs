@@ -1566,8 +1566,7 @@ impl Node {
             // Drop synchronous OS audio threads off async workers after releasing
             // `screen_peer` ownership.
             let _ = tokio::task::spawn_blocking(move || {
-                drop(audio_capture);
-                drop(audio_player);
+                let _cleanup = (audio_capture, audio_player);
             })
             .await;
             if still_active {
@@ -3851,7 +3850,10 @@ impl Node {
                     }
                 }
             }
-            drop(audio_player);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _cleanup = audio_player;
+            })
+            .await;
             receiver.on_peer_gone();
             let final_playout_stats = receiver.playout_stats();
             let final_cursor_stats = receiver.cursor_stats();
