@@ -270,6 +270,7 @@ internal class AndroidUpdateEngine(
     private var activeJob: Job? = null
     private var activeCloseHook: (() -> Unit)? = null
     private var lastKnownMeta: AndroidReleaseMeta? = null
+    private var lastAutoCheckAtMs: Long? = null
 
     fun init() {
         synchronized(opLock) {
@@ -285,16 +286,7 @@ internal class AndroidUpdateEngine(
     fun maybeAutoCheck(autoCheckEnabled: Boolean): Job? {
         init()
         if (!autoCheckEnabled) return null
-        val shouldCheck = synchronized(opLock) {
-            val phase = _state.value.phase
-            if (isBusyPhase(phase)) {
-                false
-            } else {
-                val elapsed = clockMs() - readLastCheckedMs()
-                elapsed >= checkIntervalMs || phase is AndroidUpdatePhase.Idle
-            }
-        }
-        return if (shouldCheck) checkForUpdate(force = false) else null
+        return startCheck(force = false, respectAutoInterval = true)
     }
 
     fun cancel() {
@@ -324,6 +316,10 @@ internal class AndroidUpdateEngine(
 
     fun checkForUpdate(force: Boolean = true): Job? {
         init()
+        return startCheck(force = force, respectAutoInterval = false)
+    }
+
+    private fun startCheck(force: Boolean, respectAutoInterval: Boolean): Job? {
         val gen: Long
         val currentVer: String
         val cachedEtag: String
@@ -331,6 +327,20 @@ internal class AndroidUpdateEngine(
         synchronized(opLock) {
             if (isBusyPhase(_state.value.phase)) {
                 return null
+            }
+            if (respectAutoInterval) {
+                val now = clockMs()
+                val persisted = readLastCheckedMs().takeIf { it > 0L }
+                val lastAuto = lastAutoCheckAtMs
+                val lastAt = when {
+                    lastAuto != null && persisted != null -> maxOf(lastAuto, persisted)
+                    lastAuto != null -> lastAuto
+                    else -> persisted
+                }
+                if (lastAt != null && (now - lastAt) < checkIntervalMs) {
+                    return null
+                }
+                lastAutoCheckAtMs = now
             }
             gen = ++activeGen
             currentVer = _state.value.currentVersion

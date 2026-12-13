@@ -31,7 +31,7 @@ mod win_gatt;
 #[path = "ancs/macos.rs"]
 mod macos;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[path = "ancs/bluez.rs"]
 pub mod bluez;
 

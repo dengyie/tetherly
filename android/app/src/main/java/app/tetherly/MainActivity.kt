@@ -18,7 +18,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.FileProvider
 import app.tetherly.pro.ProEngineManager
 import app.tetherly.pro.ProEngineState
 import java.io.File
@@ -69,9 +68,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,9 +86,11 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 private enum class MirrorResolution(
@@ -118,7 +121,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         prefs = Prefs(this)
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -223,15 +228,18 @@ private fun TetherlyMainScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
-    var isForeground by remember { mutableStateOf(true) }
+    var isForeground by remember {
+        mutableStateOf(appLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
     DisposableEffect(appLifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> isForeground = true
+                Lifecycle.Event.ON_RESUME -> isForeground = true
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isForeground = false
                 else -> Unit
             }
         }
+        isForeground = appLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         appLifecycle.addObserver(observer)
         onDispose { appLifecycle.removeObserver(observer) }
     }
@@ -250,27 +258,136 @@ private fun TetherlyMainScreen(
         mutableStateOf(isNotificationListenerEnabled(context) && hasPostNotificationsPermission(context))
     }
     var recordAudioGranted by remember { mutableStateOf(hasRecordAudioPermission(context)) }
-    var proStatus by remember { mutableStateOf(AndroidProHelper.inspect(context)) }
-    var savedHosts by remember { mutableStateOf(session.listHosts()) }
+    var proStatus by remember {
+        mutableStateOf(
+            AndroidProHelper.ProStatus(
+                projectMediaAllowed = false,
+                shizukuInstalled = false,
+                shizukuRunning = false,
+                adbCommand = AndroidProHelper.adbProjectMediaCommand(context),
+            ),
+        )
+    }
+    var savedHosts by remember { mutableStateOf(emptyList<SavedHost>()) }
+    var activeAttachedHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var hostActionBusy by remember { mutableStateOf(false) }
 
-    var allowControl by remember { mutableStateOf(true) }
+    var allowControl by rememberSaveable { mutableStateOf(true) }
     var mutePhoneOnMirror by remember { mutableStateOf(prefs.mutePhoneOnMirror) }
     var proScreenOffOnMirror by remember { mutableStateOf(prefs.proScreenOffOnMirror) }
     var proVirtualDisplayMode by remember { mutableStateOf(prefs.proVirtualDisplayMode) }
     var proVirtualDisplayPackage by remember { mutableStateOf(prefs.proVirtualDisplayPackage) }
     var autoCheckUpdates by remember { mutableStateOf(prefs.autoCheckUpdates) }
-    var dismissUpdateBanner by remember { mutableStateOf(false) }
-    var selectedResolution by remember { mutableStateOf(MirrorResolution.P1080) }
-    var remoteDesktopPreset by remember { mutableStateOf("smooth") }
-    var recordAudioPromptedThisSession by remember { mutableStateOf(false) }
-    var pendingProjectionAfterAudioPerm by remember { mutableStateOf(false) }
+    var dismissUpdateBanner by rememberSaveable { mutableStateOf(false) }
+    var selectedResolution by rememberSaveable { mutableStateOf(MirrorResolution.P1080) }
+    var remoteDesktopPreset by rememberSaveable { mutableStateOf("smooth") }
+    var recordAudioPromptedThisSession by rememberSaveable { mutableStateOf(false) }
+    var pendingProjectionAfterAudioPerm by rememberSaveable { mutableStateOf(false) }
 
-    var showAddHostDialog by remember { mutableStateOf(false) }
-    var showQrScanner by remember { mutableStateOf(false) }
-    var prefillPairUri by remember { mutableStateOf("") }
-    var pendingPullRequest by remember { mutableStateOf<PullMirrorRequest?>(null) }
-    var pendingApkFile by remember { mutableStateOf<ReceivedFile?>(null) }
-    var showAccessibilityGuideDialog by remember { mutableStateOf(false) }
+    var showAddHostDialog by rememberSaveable { mutableStateOf(false) }
+    var showQrScanner by rememberSaveable { mutableStateOf(false) }
+    var prefillPairUri by rememberSaveable { mutableStateOf("") }
+    var pendingPullReqId by rememberSaveable { mutableStateOf("") }
+    var pendingPullReqClientId by rememberSaveable { mutableStateOf("") }
+    var pendingPullReqAllowCtrl by rememberSaveable { mutableStateOf(true) }
+    var pendingPullReqTimestampMs by rememberSaveable { mutableLongStateOf(0L) }
+    var pendingPullReqOriginAddr by rememberSaveable { mutableStateOf("") }
+    val pendingPullRequest = remember(
+        pendingPullReqId,
+        pendingPullReqClientId,
+        pendingPullReqAllowCtrl,
+        pendingPullReqTimestampMs,
+    ) {
+        if (pendingPullReqId.isEmpty()) {
+            null
+        } else {
+            PullMirrorRequest(
+                sessionId = pendingPullReqId,
+                clientDeviceId = pendingPullReqClientId,
+                allowControl = pendingPullReqAllowCtrl,
+                timestampMs = pendingPullReqTimestampMs,
+            )
+        }
+    }
+    fun setPendingPullRequest(req: PullMirrorRequest?, originAddr: String = "") {
+        if (req == null) {
+            pendingPullReqId = ""
+            pendingPullReqClientId = ""
+            pendingPullReqAllowCtrl = true
+            pendingPullReqTimestampMs = 0L
+            pendingPullReqOriginAddr = ""
+        } else {
+            pendingPullReqId = req.sessionId
+            pendingPullReqClientId = req.clientDeviceId
+            pendingPullReqAllowCtrl = req.allowControl
+            pendingPullReqTimestampMs = req.timestampMs
+            pendingPullReqOriginAddr = originAddr
+        }
+    }
+
+    var pendingApkId by rememberSaveable { mutableStateOf("") }
+    var pendingApkName by rememberSaveable { mutableStateOf("") }
+    var pendingApkPath by rememberSaveable { mutableStateOf("") }
+    var pendingApkSize by rememberSaveable { mutableLongStateOf(0L) }
+    val pendingApkFile = remember(pendingApkId, pendingApkName, pendingApkPath, pendingApkSize) {
+        if (pendingApkPath.isEmpty()) {
+            null
+        } else {
+            ReceivedFile(
+                id = pendingApkId,
+                name = pendingApkName,
+                path = pendingApkPath,
+                size = pendingApkSize,
+                isApk = true,
+            )
+        }
+    }
+    fun setPendingApkFile(file: ReceivedFile?) {
+        if (file == null) {
+            pendingApkId = ""
+            pendingApkName = ""
+            pendingApkPath = ""
+            pendingApkSize = 0L
+        } else {
+            pendingApkId = file.id
+            pendingApkName = file.name
+            pendingApkPath = file.path
+            pendingApkSize = file.size
+        }
+    }
+
+    var showAccessibilityGuideDialog by rememberSaveable { mutableStateOf(false) }
+
+    // Pending MediaProjection trigger params (user-initiated or PullMirror).
+    var pendingPullSessionId by rememberSaveable { mutableStateOf("") }
+    var pendingPullOriginAddr by rememberSaveable { mutableStateOf("") }
+    var pendingAllowControl by rememberSaveable { mutableStateOf(true) }
+
+    fun invalidatePendingPullMirror(reason: String, notifyPeerOnIo: Boolean = true) {
+        val openReqId = pendingPullReqId
+        if (openReqId.isNotEmpty()) {
+            PullMirrorTracker.markRejectedOrSuperseded(openReqId)
+            setPendingPullRequest(null)
+            if (notifyPeerOnIo) {
+                scope.launch(Dispatchers.IO) { session.rejectPullMirror(openReqId, reason) }
+            }
+        }
+        val inflightSid = pendingPullSessionId
+        if (inflightSid.isNotEmpty()) {
+            PullMirrorTracker.markRejectedOrSuperseded(inflightSid)
+            pendingPullSessionId = ""
+            pendingPullOriginAddr = ""
+            if (notifyPeerOnIo) {
+                scope.launch(Dispatchers.IO) { session.rejectPullMirror(inflightSid, reason) }
+            }
+        }
+    }
+
+    fun refreshHosts() {
+        scope.launch {
+            savedHosts = withContext(Dispatchers.IO) { session.listHosts() }
+        }
+    }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -296,66 +413,74 @@ private fun TetherlyMainScreen(
     }
 
     fun autoPairFromUri(uri: String) {
-        val parsed = session.parsePairUri(uri)
-        if (!parsed.ok || parsed.pin.isBlank() || (parsed.addrs.isEmpty() && parsed.relayServer.isNullOrBlank())) {
-            Log.w(
-                TAG,
-                "autoPairFromUri: incomplete URI (ok=${parsed.ok}, addrs=${parsed.addrs.size}, hasRelay=${!parsed.relayServer.isNullOrBlank()}, hasPin=${parsed.pin.isNotBlank()})",
+        scope.launch {
+            val parsed = withContext(Dispatchers.IO) { session.parsePairUri(uri) }
+            if (!parsed.ok || parsed.pin.isBlank() || (parsed.addrs.isEmpty() && parsed.relayServer.isNullOrBlank())) {
+                Log.w(
+                    TAG,
+                    "autoPairFromUri: incomplete URI (ok=${parsed.ok}, addrs=${parsed.addrs.size}, hasRelay=${!parsed.relayServer.isNullOrBlank()}, hasPin=${parsed.pin.isNotBlank()})",
+                )
+                prefillPairUri = uri
+                showAddHostDialog = true
+                return@launch
+            }
+            val cleanRelay = parsed.relayServer?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanToken = parsed.relayToken?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanDevId = parsed.deviceId?.trim()?.takeIf { it.isNotEmpty() }
+            val existingHosts = withContext(Dispatchers.IO) { session.listHosts() }
+            val existingId = QrPayloadDecoder.pickExistingHostId(
+                existing = existingHosts,
+                deviceId = cleanDevId,
+                addrs = parsed.addrs,
+                port = parsed.port,
             )
-            prefillPairUri = uri
-            showAddHostDialog = true
-            return
+            val hostName = parsed.name.trim().ifEmpty {
+                parsed.addrs.firstOrNull() ?: cleanRelay ?: "桌面主机"
+            }
+            Log.i(
+                TAG,
+                "autoPairFromUri: pairing host='$hostName' deviceId=${cleanDevId ?: "-"} addrs=${parsed.addrs.size} port=${parsed.port} relay=${cleanRelay != null} reuseExisting=${existingId != null}",
+            )
+            val host = SavedHost(
+                id = existingId ?: UUID.randomUUID().toString(),
+                name = hostName,
+                addrs = parsed.addrs,
+                port = parsed.port,
+                deviceId = cleanDevId,
+                autoConnect = true,
+                relayServer = cleanRelay,
+                relayToken = cleanToken,
+            )
+            val saveErr = withContext(Dispatchers.IO) { session.saveHost(host) }
+            if (saveErr.isNotEmpty()) {
+                Log.w(TAG, "autoPairFromUri: saveHost failed for '$hostName': $saveErr")
+                prefillPairUri = uri
+                showAddHostDialog = true
+                snackbarHostState.showSnackbar("保存主机失败: $saveErr")
+                return@launch
+            }
+            if (parsed.addrs.isNotEmpty()) {
+                prefs.desktopAddr = "${parsed.addrs.first()}:${parsed.port}"
+            }
+            prefs.pin = parsed.pin
+            invalidatePendingPullMirror("superseded")
+            activeAttachedHostId = host.id
+            val (connErr, updatedHosts) = withContext(Dispatchers.IO) {
+                val err = session.attachHost(host, parsed.pin)
+                val list = session.listHosts()
+                err to list
+            }
+            savedHosts = updatedHosts
+            if (connErr.isNotEmpty()) {
+                Log.w(TAG, "autoPairFromUri: attachHost failed for '$hostName': $connErr")
+                prefillPairUri = uri
+                showAddHostDialog = true
+                snackbarHostState.showSnackbar("连接失败: $connErr")
+                return@launch
+            }
+            Log.i(TAG, "autoPairFromUri: attachHost initiated for '$hostName' (id=${host.id})")
+            snackbarHostState.showSnackbar("已扫码并正在连接 $hostName…")
         }
-        val cleanRelay = parsed.relayServer?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanToken = parsed.relayToken?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanDevId = parsed.deviceId?.trim()?.takeIf { it.isNotEmpty() }
-        val existingHosts = session.listHosts()
-        val existingId = QrPayloadDecoder.pickExistingHostId(
-            existing = existingHosts,
-            deviceId = cleanDevId,
-            addrs = parsed.addrs,
-            port = parsed.port,
-        )
-        val hostName = parsed.name.trim().ifEmpty {
-            parsed.addrs.firstOrNull() ?: cleanRelay ?: "桌面主机"
-        }
-        Log.i(
-            TAG,
-            "autoPairFromUri: pairing host='$hostName' deviceId=${cleanDevId ?: "-"} addrs=${parsed.addrs.size} port=${parsed.port} relay=${cleanRelay != null} reuseExisting=${existingId != null}",
-        )
-        val host = SavedHost(
-            id = existingId ?: UUID.randomUUID().toString(),
-            name = hostName,
-            addrs = parsed.addrs,
-            port = parsed.port,
-            deviceId = cleanDevId,
-            autoConnect = true,
-            relayServer = cleanRelay,
-            relayToken = cleanToken,
-        )
-        val saveErr = session.saveHost(host)
-        if (saveErr.isNotEmpty()) {
-            Log.w(TAG, "autoPairFromUri: saveHost failed for '$hostName': $saveErr")
-            prefillPairUri = uri
-            showAddHostDialog = true
-            scope.launch { snackbarHostState.showSnackbar("保存主机失败: $saveErr") }
-            return
-        }
-        if (parsed.addrs.isNotEmpty()) {
-            prefs.desktopAddr = "${parsed.addrs.first()}:${parsed.port}"
-        }
-        prefs.pin = parsed.pin
-        val connErr = session.attachHost(host, parsed.pin)
-        savedHosts = session.listHosts()
-        if (connErr.isNotEmpty()) {
-            Log.w(TAG, "autoPairFromUri: attachHost failed for '$hostName': $connErr")
-            prefillPairUri = uri
-            showAddHostDialog = true
-            scope.launch { snackbarHostState.showSnackbar("连接失败: $connErr") }
-            return
-        }
-        Log.i(TAG, "autoPairFromUri: attachHost initiated for '$hostName' (id=${host.id})")
-        scope.launch { snackbarHostState.showSnackbar("已扫码并正在连接 $hostName…") }
     }
 
     LaunchedEffect(incomingPairUri) {
@@ -368,32 +493,70 @@ private fun TetherlyMainScreen(
         }
     }
 
-    // Pending MediaProjection trigger params (user-initiated or PullMirror).
-    var pendingPullSessionId by remember { mutableStateOf("") }
-    var pendingAllowControl by remember { mutableStateOf(true) }
-
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         val data = result.data
+        val pullSid = pendingPullSessionId
+        val originAddr = pendingPullOriginAddr
+        val allowCtrl = pendingAllowControl
+        pendingPullSessionId = ""
+        pendingPullOriginAddr = ""
+
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            ProjectionService.start(
-                ctx = context,
-                resultCode = result.resultCode,
-                data = data,
-                maxLongSide = selectedResolution.maxLongSide,
-                fps = 30,
-                bitrateKbps = selectedResolution.bitrateKbps,
-                allowControl = pendingAllowControl,
-                pullSessionId = pendingPullSessionId,
-                mutePhoneSpeaker = mutePhoneOnMirror,
-                screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
-            )
-            scope.launch { snackbarHostState.showSnackbar("已开始屏幕投屏") }
+            if (pullSid.isNotEmpty()) {
+                scope.launch {
+                    val (curState, curAddr) = withContext(Dispatchers.IO) {
+                        session.state() to session.activeAddr()
+                    }
+                    val validTarget = curState == 2 &&
+                        (originAddr.isEmpty() || curAddr == originAddr) &&
+                        !PullMirrorTracker.isRejectedOrSuperseded(pullSid)
+                    if (!validTarget) {
+                        PullMirrorTracker.markRejectedOrSuperseded(pullSid)
+                        if (curState == 2) {
+                            withContext(Dispatchers.IO) { session.rejectPullMirror(pullSid, "superseded") }
+                        }
+                        snackbarHostState.showSnackbar("投屏请求已取消或目标电脑已切换")
+                        return@launch
+                    }
+                    PullMirrorTracker.markRejectedOrSuperseded(pullSid)
+                    ProjectionService.start(
+                        ctx = context,
+                        resultCode = result.resultCode,
+                        data = data,
+                        maxLongSide = selectedResolution.maxLongSide,
+                        fps = 30,
+                        bitrateKbps = selectedResolution.bitrateKbps,
+                        allowControl = allowCtrl,
+                        pullSessionId = pullSid,
+                        mutePhoneSpeaker = mutePhoneOnMirror,
+                        screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
+                    )
+                    snackbarHostState.showSnackbar("已开始屏幕投屏")
+                }
+            } else {
+                ProjectionService.start(
+                    ctx = context,
+                    resultCode = result.resultCode,
+                    data = data,
+                    maxLongSide = selectedResolution.maxLongSide,
+                    fps = 30,
+                    bitrateKbps = selectedResolution.bitrateKbps,
+                    allowControl = allowCtrl,
+                    pullSessionId = "",
+                    mutePhoneSpeaker = mutePhoneOnMirror,
+                    screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
+                )
+                scope.launch { snackbarHostState.showSnackbar("已开始屏幕投屏") }
+            }
         } else {
+            if (pullSid.isNotEmpty()) {
+                PullMirrorTracker.markRejectedOrSuperseded(pullSid)
+                scope.launch(Dispatchers.IO) { session.rejectPullMirror(pullSid, "cancelled") }
+            }
             scope.launch { snackbarHostState.showSnackbar("已取消屏幕投屏授权") }
         }
-        pendingPullSessionId = ""
     }
 
     fun launchMediaProjectionSystemPrompt() {
@@ -422,8 +585,22 @@ private fun TetherlyMainScreen(
         }
     }
 
-    fun requestMediaProjection(pullSessionId: String, allowCtrl: Boolean) {
+    fun requestMediaProjection(
+        pullSessionId: String,
+        allowCtrl: Boolean,
+        originAddr: String = activeAddr,
+    ) {
+        if (pullSessionId.isEmpty()) {
+            // User-initiated PushMirror supersedes any stale pending PullMirror request.
+            invalidatePendingPullMirror("superseded")
+        } else if (PullMirrorTracker.isRejectedOrSuperseded(pullSessionId)) {
+            scope.launch { snackbarHostState.showSnackbar("投屏请求已取消或过期") }
+            return
+        }
         if (proVirtualDisplayMode && proEngineState.serviceBound) {
+            if (pullSessionId.isNotEmpty()) {
+                PullMirrorTracker.markRejectedOrSuperseded(pullSessionId)
+            }
             ProjectionService.startVirtualDisplay(
                 ctx = context,
                 maxLongSide = selectedResolution.maxLongSide,
@@ -437,6 +614,7 @@ private fun TetherlyMainScreen(
             return
         }
         pendingPullSessionId = pullSessionId
+        pendingPullOriginAddr = if (pullSessionId.isNotEmpty()) originAddr else ""
         pendingAllowControl = allowCtrl
         if (Build.VERSION.SDK_INT >= 29 &&
             !hasRecordAudioPermission(context) &&
@@ -450,47 +628,148 @@ private fun TetherlyMainScreen(
         }
     }
 
-    fun refreshHosts() {
-        savedHosts = session.listHosts()
+    suspend fun ensureHostAttachedAndConnected(host: SavedHost): Boolean {
+        val currentMatches = connState == 2 &&
+            MainScreenHostMatcher.hostMatchesActive(host, activeAddr, activeAttachedHostId, savedHosts)
+        if (currentMatches) return true
+        if (host.addrs.isEmpty() && host.relayServer.isNullOrBlank()) {
+            scope.launch { snackbarHostState.showSnackbar("主机缺少直连地址或 Relay 配置") }
+            return false
+        }
+        invalidatePendingPullMirror("superseded")
+        activeAttachedHostId = host.id
+        val attachErr = withContext(Dispatchers.IO) {
+            session.attachHost(host, "")
+        }
+        if (attachErr.isNotEmpty()) {
+            val refreshed = withContext(Dispatchers.IO) { session.listHosts() }
+            savedHosts = refreshed
+            scope.launch { snackbarHostState.showSnackbar("连接失败: $attachErr") }
+            return false
+        }
+        repeat(120) {
+            val (st, addr, route) = withContext(Dispatchers.IO) {
+                Triple(session.state(), session.activeAddr(), session.routeKind())
+            }
+            connState = st
+            activeAddr = addr
+            routeKind = route
+            if (st == 2) return true
+            if (st == 3) {
+                val lastErr = withContext(Dispatchers.IO) { session.lastError() }.ifBlank { "连接失败" }
+                scope.launch { snackbarHostState.showSnackbar("连接 ${host.name} 失败: $lastErr") }
+                return false
+            }
+            delay(50)
+        }
+        scope.launch { snackbarHostState.showSnackbar("连接 ${host.name} 超时，请稍后重试") }
+        return false
     }
 
-    // 1s status + PullMirror request poll.
-    LaunchedEffect(Unit) {
+    // Foreground-gated 1s status, host list, PullMirror, and received-file poll off Dispatchers.Main.
+    LaunchedEffect(isForeground) {
+        if (!isForeground) return@LaunchedEffect
+        var prevActiveTargetAddr = activeAddr
         while (isActive) {
-            val nextState = session.state()
-            val nextAddr = session.activeAddr()
-            val nextRoute = session.routeKind()
-            if (nextState != connState) {
-                if (nextState == 3) {
-                    val err = session.lastError().ifBlank { "unknown" }
-                    Log.w(TAG, "session state: $connState -> $nextState addr=${nextAddr.ifBlank { "-" }} route=${nextRoute.ifBlank { "-" }} err=$err")
+            val poll = withContext(Dispatchers.IO) {
+                val st = session.state()
+                val addr = session.activeAddr()
+                val route = session.routeKind()
+                val err = if (st == 3) session.lastError() else ""
+                val id = session.identity
+                val hosts = session.listHosts()
+                val pullReqs = session.takePullMirrorRequests()
+                val rxFiles = session.takeReceivedFiles()
+                MainPollSnapshot(
+                    state = st,
+                    addr = addr,
+                    route = route,
+                    lastError = err,
+                    deviceId = id,
+                    hosts = hosts,
+                    pullRequests = pullReqs,
+                    receivedFiles = rxFiles,
+                )
+            }
+            if (poll.state != connState) {
+                if (poll.state == 3) {
+                    val err = poll.lastError.ifBlank { "unknown" }
+                    Log.w(TAG, "session state: $connState -> ${poll.state} addr=${poll.addr.ifBlank { "-" }} route=${poll.route.ifBlank { "-" }} err=$err")
                 } else {
-                    Log.i(TAG, "session state: $connState -> $nextState addr=${nextAddr.ifBlank { "-" }} route=${nextRoute.ifBlank { "-" }}")
+                    Log.i(TAG, "session state: $connState -> ${poll.state} addr=${poll.addr.ifBlank { "-" }} route=${poll.route.ifBlank { "-" }}")
                 }
             }
-            connState = nextState
-            activeAddr = nextAddr
-            routeKind = nextRoute
-            deviceId = session.identity
+            val targetChanged = poll.state != 2 ||
+                (prevActiveTargetAddr.isNotEmpty() && poll.addr != prevActiveTargetAddr) ||
+                (pendingPullReqId.isNotEmpty() && pendingPullReqOriginAddr.isNotEmpty() && poll.addr != pendingPullReqOriginAddr) ||
+                (pendingPullSessionId.isNotEmpty() && pendingPullOriginAddr.isNotEmpty() && poll.addr != pendingPullOriginAddr)
+            if (targetChanged) {
+                invalidatePendingPullMirror("superseded", notifyPeerOnIo = poll.state == 2)
+            }
+            if (poll.state == 2 && poll.addr.isNotEmpty()) {
+                prevActiveTargetAddr = poll.addr
+            } else if (poll.state != 2) {
+                prevActiveTargetAddr = ""
+            }
+
+            connState = poll.state
+            activeAddr = poll.addr
+            routeKind = poll.route
+            deviceId = poll.deviceId
             notifEnabled = isNotificationListenerEnabled(context) && hasPostNotificationsPermission(context)
             recordAudioGranted = hasRecordAudioPermission(context)
-            savedHosts = session.listHosts()
+            savedHosts = poll.hosts
 
-            if (isForeground && pendingPullRequest == null) {
-                val requests = session.takePullMirrorRequests()
-                if (requests.isNotEmpty()) {
-                    pendingPullRequest = requests.last()
+            if (poll.pullRequests.isNotEmpty()) {
+                if (poll.state != 2) {
+                    for (stale in poll.pullRequests) {
+                        PullMirrorTracker.markRejectedOrSuperseded(stale.sessionId)
+                    }
+                } else if (projectionRunning || pendingPullSessionId.isNotEmpty()) {
+                    val busyIds = poll.pullRequests.map { it.sessionId }.filter { it.isNotBlank() }
+                    for (sid in busyIds) {
+                        PullMirrorTracker.markRejectedOrSuperseded(sid)
+                    }
+                    if (busyIds.isNotEmpty()) {
+                        scope.launch(Dispatchers.IO) {
+                            for (sid in busyIds) {
+                                session.rejectPullMirror(sid, "busy")
+                            }
+                        }
+                    }
+                } else {
+                    val (latest, superseded) = PullMirrorTracker.filterIncomingBatch(poll.pullRequests)
+                    if (superseded.isNotEmpty()) {
+                        val supersededIds = superseded.map { it.sessionId }
+                        for (sid in supersededIds) {
+                            PullMirrorTracker.markRejectedOrSuperseded(sid)
+                        }
+                        scope.launch(Dispatchers.IO) {
+                            for (sid in supersededIds) {
+                                session.rejectPullMirror(sid, "superseded")
+                            }
+                        }
+                    }
+                    if (latest != null) {
+                        val prevOpen = pendingPullRequest
+                        if (prevOpen != null && prevOpen.sessionId != latest.sessionId) {
+                            PullMirrorTracker.markRejectedOrSuperseded(prevOpen.sessionId)
+                            scope.launch(Dispatchers.IO) {
+                                session.rejectPullMirror(prevOpen.sessionId, "superseded")
+                            }
+                        }
+                        PullMirrorTracker.markSeen(latest.sessionId)
+                        setPendingPullRequest(latest, poll.addr)
+                    }
                 }
             }
-            if (isForeground) {
-                val files = session.takeReceivedFiles()
-                for (file in files) {
-                    if (file.isApk) {
-                        pendingApkFile = file
-                    } else {
-                        scope.launch {
-                            snackbarHostState.showSnackbar("已接收文件: ${file.name}")
-                        }
+
+            for (file in poll.receivedFiles) {
+                if (file.isApk) {
+                    setPendingApkFile(file)
+                } else {
+                    scope.launch {
+                        snackbarHostState.showSnackbar("已接收文件: ${file.name}")
                     }
                 }
             }
@@ -512,7 +791,8 @@ private fun TetherlyMainScreen(
                 .orEmpty()
             if (text.isNotEmpty() &&
                 text != session.lastRemoteClipText &&
-                text != session.lastSentClipText
+                text != session.lastSentClipText &&
+                !ProEngineManager.shouldSuppressClipboardEcho(text)
             ) {
                 session.sendClip(text)
             }
@@ -526,10 +806,10 @@ private fun TetherlyMainScreen(
     LaunchedEffect(isForeground) {
         if (!isForeground) return@LaunchedEffect
         ProEngineManager.refreshStatus()
-        proStatus = AndroidProHelper.inspect(context)
+        proStatus = withContext(Dispatchers.IO) { AndroidProHelper.inspect(context) }
         AndroidUpdater.maybeAutoCheck(context)
         while (isActive) {
-            val clips = session.takeClips()
+            val clips = withContext(Dispatchers.IO) { session.takeClips() }
             val latest = clips.lastOrNull { it.isNotEmpty() }
             if (latest != null && latest != session.lastRemoteClipText) {
                 session.lastRemoteClipText = latest
@@ -828,58 +1108,87 @@ private fun TetherlyMainScreen(
                 }
             } else {
                 savedHosts.forEach { host ->
-                    val hostMatchesActive = activeAddr.isNotBlank() && (
-                        host.addrs.any { activeAddr.startsWith(it) } ||
-                            (!host.relayServer.isNullOrBlank() && activeAddr == host.relayServer)
-                        )
+                    val hostMatchesActive = MainScreenHostMatcher.hostMatchesActive(
+                        host = host,
+                        activeAddr = activeAddr,
+                        activeHostId = activeAttachedHostId,
+                        allHosts = savedHosts,
+                    )
                     SavedHostCard(
                         host = host,
                         isCurrentActive = hostMatchesActive,
                         isConnected = connState == 2,
                         projectionRunning = projectionRunning,
                         onConnect = {
-                            val err = session.attachHost(host, "")
-                            refreshHosts()
+                            if (hostActionBusy) return@SavedHostCard
+                            hostActionBusy = true
                             scope.launch {
-                                snackbarHostState.showSnackbar(
-                                    if (err.isEmpty()) "正在连接 ${host.name}" else "连接失败: $err",
-                                )
+                                try {
+                                    invalidatePendingPullMirror("superseded")
+                                    activeAttachedHostId = host.id
+                                    val (err, hosts) = withContext(Dispatchers.IO) {
+                                        val res = session.attachHost(host, "")
+                                        res to session.listHosts()
+                                    }
+                                    savedHosts = hosts
+                                    snackbarHostState.showSnackbar(
+                                        if (err.isEmpty()) "正在连接 ${host.name}" else "连接失败: $err",
+                                    )
+                                } finally {
+                                    hostActionBusy = false
+                                }
                             }
                         },
                         onRemoteControl = {
-                            if (ProjectionService.isRunning.value || NativeBridge.mirrorState() != 0) {
-                                ProjectionService.stop(context)
-                                NativeBridge.mirrorStop()
+                            if (hostActionBusy) return@SavedHostCard
+                            hostActionBusy = true
+                            scope.launch {
+                                try {
+                                    if (ProjectionService.isRunning.value || NativeBridge.mirrorState() != 0) {
+                                        ProjectionService.stop(context)
+                                        withContext(Dispatchers.IO) { NativeBridge.mirrorStop() }
+                                    }
+                                    if (!ensureHostAttachedAndConnected(host)) {
+                                        return@launch
+                                    }
+                                    context.startActivity(
+                                        Intent(context, RemoteDesktopActivity::class.java).apply {
+                                            putExtra(RemoteDesktopActivity.EXTRA_HOST_NAME, host.name)
+                                            putExtra(RemoteDesktopActivity.EXTRA_PRESET, remoteDesktopPreset)
+                                        },
+                                    )
+                                } finally {
+                                    hostActionBusy = false
+                                }
                             }
-                            if (connState != 2 && (host.addrs.isNotEmpty() || !host.relayServer.isNullOrBlank())) {
-                                session.attachHost(host, "")
-                            }
-                            context.startActivity(
-                                Intent(context, RemoteDesktopActivity::class.java).apply {
-                                    putExtra(RemoteDesktopActivity.EXTRA_HOST_NAME, host.name)
-                                    putExtra(RemoteDesktopActivity.EXTRA_PRESET, remoteDesktopPreset)
-                                },
-                            )
                         },
                         onStartProjection = {
+                            if (hostActionBusy) return@SavedHostCard
                             if (projectionRunning) {
                                 scope.launch {
                                     snackbarHostState.showSnackbar("投屏已在运行中")
                                 }
                             } else {
-                                if (NativeBridge.rdState() in 1..3) {
-                                    NativeBridge.rdStop()
-                                }
-                                if (connState != 2 && (host.addrs.isNotEmpty() || !host.relayServer.isNullOrBlank())) {
-                                    session.attachHost(host, "")
-                                }
-                                if (allowControl && !accessibilityRunning && !proEngineState.serviceBound) {
-                                    showAccessibilityGuideDialog = true
-                                } else {
-                                    requestMediaProjection(
-                                        pullSessionId = "",
-                                        allowCtrl = allowControl,
-                                    )
+                                hostActionBusy = true
+                                scope.launch {
+                                    try {
+                                        if (NativeBridge.rdState() in 1..3) {
+                                            withContext(Dispatchers.IO) { NativeBridge.rdStop() }
+                                        }
+                                        if (!ensureHostAttachedAndConnected(host)) {
+                                            return@launch
+                                        }
+                                        if (allowControl && !accessibilityRunning && !proEngineState.serviceBound) {
+                                            showAccessibilityGuideDialog = true
+                                        } else {
+                                            requestMediaProjection(
+                                                pullSessionId = "",
+                                                allowCtrl = allowControl,
+                                            )
+                                        }
+                                    } finally {
+                                        hostActionBusy = false
+                                    }
                                 }
                             }
                         },
@@ -894,8 +1203,8 @@ private fun TetherlyMainScreen(
                             if (text.isEmpty()) {
                                 scope.launch { snackbarHostState.showSnackbar("手机剪贴板为空") }
                             } else {
-                                val ok = session.sendClip(text)
                                 scope.launch {
+                                    val ok = withContext(Dispatchers.IO) { session.sendClip(text) }
                                     snackbarHostState.showSnackbar(
                                         if (ok) "已发送手机剪贴板到电脑" else "发送失败：请先连接电脑",
                                     )
@@ -903,9 +1212,15 @@ private fun TetherlyMainScreen(
                             }
                         },
                         onRemove = {
-                            val err = session.deleteHost(host.id)
-                            refreshHosts()
                             scope.launch {
+                                val (err, hosts) = withContext(Dispatchers.IO) {
+                                    val res = session.deleteHost(host.id)
+                                    res to session.listHosts()
+                                }
+                                if (err.isEmpty() && activeAttachedHostId == host.id) {
+                                    activeAttachedHostId = null
+                                }
+                                savedHosts = hosts
                                 snackbarHostState.showSnackbar(
                                     if (err.isEmpty()) "已移除 ${host.name}" else "移除失败: $err",
                                 )
@@ -1196,7 +1511,9 @@ private fun TetherlyMainScreen(
                 showAddHostDialog = false
                 prefillPairUri = ""
             },
-            onSaved = { msg ->
+            onSaved = { msg, savedHostId ->
+                invalidatePendingPullMirror("superseded")
+                activeAttachedHostId = savedHostId
                 refreshHosts()
                 showAddHostDialog = false
                 prefillPairUri = ""
@@ -1208,7 +1525,7 @@ private fun TetherlyMainScreen(
     // Received APK Install Prompt
     pendingApkFile?.let { apk ->
         AlertDialog(
-            onDismissRequest = { pendingApkFile = null },
+            onDismissRequest = { setPendingApkFile(null) },
             title = { Text("收到 Android 安装包") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1222,8 +1539,8 @@ private fun TetherlyMainScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    pendingApkFile = null
-                    val err = triggerApkInstall(context, apk)
+                    setPendingApkFile(null)
+                    val err = AndroidUpdater.triggerInstall(context, File(apk.path))
                     if (err != null) {
                         scope.launch { snackbarHostState.showSnackbar(err) }
                     }
@@ -1232,7 +1549,7 @@ private fun TetherlyMainScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingApkFile = null }) {
+                TextButton(onClick = { setPendingApkFile(null) }) {
                     Text("稍后")
                 }
             },
@@ -1276,8 +1593,11 @@ private fun TetherlyMainScreen(
     pendingPullRequest?.let { req ->
         AlertDialog(
             onDismissRequest = {
-                session.rejectPullMirror(req.sessionId, "rejected")
-                pendingPullRequest = null
+                PullMirrorTracker.markRejectedOrSuperseded(req.sessionId)
+                setPendingPullRequest(null)
+                scope.launch(Dispatchers.IO) {
+                    session.rejectPullMirror(req.sessionId, "rejected")
+                }
             },
             title = { Text("电脑请求查看手机屏幕") },
             text = {
@@ -1297,10 +1617,15 @@ private fun TetherlyMainScreen(
             confirmButton = {
                 Button(onClick = {
                     val accepted = req
-                    pendingPullRequest = null
+                    setPendingPullRequest(null)
+                    if (PullMirrorTracker.isRejectedOrSuperseded(accepted.sessionId)) {
+                        scope.launch { snackbarHostState.showSnackbar("投屏请求已失效") }
+                        return@Button
+                    }
                     requestMediaProjection(
                         pullSessionId = accepted.sessionId,
                         allowCtrl = accepted.allowControl && allowControl,
+                        originAddr = activeAddr,
                     )
                 }) {
                     Text("同意投屏")
@@ -1308,8 +1633,11 @@ private fun TetherlyMainScreen(
             },
             dismissButton = {
                 TextButton(onClick = {
-                    session.rejectPullMirror(req.sessionId, "rejected")
-                    pendingPullRequest = null
+                    PullMirrorTracker.markRejectedOrSuperseded(req.sessionId)
+                    setPendingPullRequest(null)
+                    scope.launch(Dispatchers.IO) {
+                        session.rejectPullMirror(req.sessionId, "rejected")
+                    }
                 }) {
                     Text("拒绝")
                 }
@@ -1466,9 +1794,10 @@ private fun AddPairHostDialog(
     initialPairUri: String = "",
     onOpenScanner: () -> Unit,
     onDismiss: () -> Unit,
-    onSaved: (String) -> Unit,
+    onSaved: (String, String) -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val lanDiscovery = remember { LanDiscovery(context) }
     val discoveredPeers by lanDiscovery.peers.collectAsState()
 
@@ -1485,18 +1814,21 @@ private fun AddPairHostDialog(
         if (hasPrefillPairUri) "45717" else NativeBridge.splitAddr(prefs.desktopAddr)?.second?.toString() ?: "45717"
     }
 
-    var name by remember { mutableStateOf("") }
-    var addrsText by remember { mutableStateOf(initialHost) }
-    var portText by remember { mutableStateOf(initialPort) }
-    var pin by remember { mutableStateOf("") }
-    var relayServer by remember { mutableStateOf("") }
-    var relayToken by remember { mutableStateOf("") }
-    var deviceId by remember { mutableStateOf("") }
-    var dialogError by remember { mutableStateOf<String?>(null) }
+    var name by rememberSaveable(initialPairUri) { mutableStateOf("") }
+    var addrsText by rememberSaveable(initialPairUri) { mutableStateOf(initialHost) }
+    var portText by rememberSaveable(initialPairUri) { mutableStateOf(initialPort) }
+    var pin by rememberSaveable(initialPairUri) { mutableStateOf("") }
+    var relayServer by rememberSaveable(initialPairUri) { mutableStateOf("") }
+    var relayToken by rememberSaveable(initialPairUri) { mutableStateOf("") }
+    var deviceId by rememberSaveable(initialPairUri) { mutableStateOf("") }
+    var dialogError by rememberSaveable(initialPairUri) { mutableStateOf<String?>(null) }
+    var prefilledUriApplied by rememberSaveable(initialPairUri) { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialPairUri) {
-        if (initialPairUri.isNotBlank()) {
-            val parsed = session.parsePairUri(initialPairUri)
+        if (initialPairUri.isNotBlank() && prefilledUriApplied != initialPairUri) {
+            prefilledUriApplied = initialPairUri
+            val parsed = withContext(Dispatchers.IO) { session.parsePairUri(initialPairUri) }
             if (parsed.ok) {
                 name = parsed.name
                 addrsText = parsed.addrs.joinToString(", ")
@@ -1731,56 +2063,73 @@ private fun AddPairHostDialog(
             }
         },
         confirmButton = {
-            Button(onClick = {
-                val addrs = addrsText.split(',', ' ', ';', '\n')
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .distinct()
-                val cleanRelay = relayServer.trim()
-                val cleanToken = relayToken.trim()
-                val cleanDeviceId = deviceId.trim()
-                val port = portText.toIntOrNull()
-                if (addrs.isEmpty() && cleanRelay.isEmpty()) {
-                    dialogError = "请输入至少一个直连 IP 或 Relay 服务器地址"
-                    return@Button
-                }
-                if (cleanRelay.isNotEmpty() && addrs.isEmpty() && cleanDeviceId.isEmpty()) {
-                    dialogError = "仅使用 Relay 连接时必须填写电脑设备 ID（可通过粘贴配对链接自动填入）"
-                    return@Button
-                }
-                if (port == null || port !in 1..65535) {
-                    dialogError = "端口必须在 1 到 65535 之间"
-                    return@Button
-                }
-                val hostName = name.trim().ifEmpty { addrs.firstOrNull() ?: cleanRelay }
-                val host = SavedHost(
-                    id = UUID.randomUUID().toString(),
-                    name = hostName,
-                    addrs = addrs,
-                    port = port,
-                    deviceId = cleanDeviceId.ifEmpty { null },
-                    autoConnect = true,
-                    relayServer = cleanRelay.ifEmpty { null },
-                    relayToken = cleanToken.ifEmpty { null },
-                )
-                val saveErr = session.saveHost(host)
-                if (saveErr.isNotEmpty()) {
-                    dialogError = saveErr
-                    return@Button
-                }
-                if (addrs.isNotEmpty()) {
-                    prefs.desktopAddr = "${addrs.first()}:$port"
-                }
-                if (pin.isNotEmpty()) {
-                    prefs.pin = pin
-                }
-                val connErr = session.attachHost(host, pin)
-                if (connErr.isNotEmpty()) {
-                    dialogError = connErr
-                    return@Button
-                }
-                onSaved("已保存并连接 $hostName")
-            }) {
+            Button(
+                enabled = !saving,
+                onClick = {
+                    val addrs = addrsText.split(',', ' ', ';', '\n')
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                    val cleanRelay = relayServer.trim()
+                    val cleanToken = relayToken.trim()
+                    val cleanDeviceId = deviceId.trim()
+                    val port = portText.toIntOrNull()
+                    if (addrs.isEmpty() && cleanRelay.isEmpty()) {
+                        dialogError = "请输入至少一个直连 IP 或 Relay 服务器地址"
+                        return@Button
+                    }
+                    if (cleanRelay.isNotEmpty() && addrs.isEmpty() && cleanDeviceId.isEmpty()) {
+                        dialogError = "仅使用 Relay 连接时必须填写电脑设备 ID（可通过粘贴配对链接自动填入）"
+                        return@Button
+                    }
+                    if (port == null || port !in 1..65535) {
+                        dialogError = "端口必须在 1 到 65535 之间"
+                        return@Button
+                    }
+                    val hostName = name.trim().ifEmpty { addrs.firstOrNull() ?: cleanRelay }
+                    saving = true
+                    scope.launch {
+                        try {
+                            val existingHosts = withContext(Dispatchers.IO) { session.listHosts() }
+                            val existingId = QrPayloadDecoder.pickExistingHostId(
+                                existing = existingHosts,
+                                deviceId = cleanDeviceId.ifEmpty { null },
+                                addrs = addrs,
+                                port = port,
+                            )
+                            val host = SavedHost(
+                                id = existingId ?: UUID.randomUUID().toString(),
+                                name = hostName,
+                                addrs = addrs,
+                                port = port,
+                                deviceId = cleanDeviceId.ifEmpty { null },
+                                autoConnect = true,
+                                relayServer = cleanRelay.ifEmpty { null },
+                                relayToken = cleanToken.ifEmpty { null },
+                            )
+                            val saveErr = withContext(Dispatchers.IO) { session.saveHost(host) }
+                            if (saveErr.isNotEmpty()) {
+                                dialogError = saveErr
+                                return@launch
+                            }
+                            if (addrs.isNotEmpty()) {
+                                prefs.desktopAddr = "${addrs.first()}:$port"
+                            }
+                            if (pin.isNotEmpty()) {
+                                prefs.pin = pin
+                            }
+                            val connErr = withContext(Dispatchers.IO) { session.attachHost(host, pin) }
+                            if (connErr.isNotEmpty()) {
+                                dialogError = connErr
+                                return@launch
+                            }
+                            onSaved("已保存并连接 $hostName", host.id)
+                        } finally {
+                            saving = false
+                        }
+                    }
+                },
+            ) {
                 Text("保存并连接")
             }
         },
@@ -2090,31 +2439,163 @@ private fun AndroidUpdateCard(
     }
 }
 
-private fun triggerApkInstall(ctx: Context, file: ReceivedFile): String? {
-    val apkFile = File(file.path)
-    if (!apkFile.exists()) return "安装包不存在: ${file.name}"
-    if (Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
-        return try {
-            val settingsIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                data = Uri.fromParts("package", ctx.packageName, null)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+private data class MainPollSnapshot(
+    val state: Int,
+    val addr: String,
+    val route: String,
+    val lastError: String,
+    val deviceId: String,
+    val hosts: List<SavedHost>,
+    val pullRequests: List<PullMirrorRequest>,
+    val receivedFiles: List<ReceivedFile>,
+)
+
+internal object MainScreenHostMatcher {
+    fun parseEndpoint(raw: String): Pair<String, Int?>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.contains("://")) return null
+        if (trimmed.startsWith('[')) {
+            val closeIdx = trimmed.indexOf(']')
+            if (closeIdx <= 1) return null
+            val host = trimmed.substring(1, closeIdx).trim().lowercase()
+            if (host.isEmpty()) return null
+            val rest = trimmed.substring(closeIdx + 1).trim()
+            if (rest.isEmpty()) return host to null
+            if (!rest.startsWith(':')) return null
+            val port = rest.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            return host to port
+        }
+        val firstColon = trimmed.indexOf(':')
+        val lastColon = trimmed.lastIndexOf(':')
+        if (firstColon < 0) {
+            return trimmed.lowercase() to null
+        }
+        if (firstColon != lastColon) {
+            return trimmed.lowercase() to null
+        }
+        val host = trimmed.substring(0, lastColon).trim().lowercase()
+        if (host.isEmpty()) return null
+        val port = trimmed.substring(lastColon + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        return host to port
+    }
+
+    fun matchesEndpoint(host: SavedHost, activeAddr: String): Boolean {
+        val cleanActive = activeAddr.trim()
+        if (cleanActive.isEmpty()) return false
+
+        val cleanRelay = host.relayServer?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanRelay != null && cleanRelay.equals(cleanActive, ignoreCase = true)) {
+            return true
+        }
+
+        val (activeHost, activePort) = parseEndpoint(cleanActive) ?: return false
+        val candidates = buildList {
+            addAll(host.addrs)
+            host.lastAddr?.let { add(it) }
+        }
+        for (rawCandidate in candidates) {
+            val (candHost, candPort) = parseEndpoint(rawCandidate) ?: continue
+            if (candHost != activeHost) continue
+            val effectivePort = candPort ?: host.port
+            if (activePort == null || effectivePort == activePort) {
+                return true
             }
-            ctx.startActivity(settingsIntent)
-            "请先开启「允许安装未知应用」权限后重试"
-        } catch (_: Throwable) {
-            "缺少安装未知应用权限"
+        }
+        return false
+    }
+
+    fun hostMatchesActive(
+        host: SavedHost,
+        activeAddr: String,
+        activeHostId: String?,
+        allHosts: List<SavedHost>,
+    ): Boolean {
+        if (activeAddr.isBlank()) return false
+        if (!matchesEndpoint(host, activeAddr)) return false
+        if (!activeHostId.isNullOrBlank()) {
+            val explicitTarget = allHosts.firstOrNull { it.id == activeHostId }
+            if (explicitTarget != null && matchesEndpoint(explicitTarget, activeAddr)) {
+                return host.id == activeHostId
+            }
+        }
+        val matching = allHosts.filter { matchesEndpoint(it, activeAddr) }
+        if (matching.size > 1) {
+            val owner = matching.firstOrNull { it.autoConnect } ?: matching.first()
+            return host.id == owner.id
+        }
+        return true
+    }
+}
+
+internal object PullMirrorTracker {
+    private const val MAX_TRACKED_IDS = 256
+    private val lock = Any()
+    private val seenOrHandledIds = LinkedHashSet<String>()
+    private val rejectedOrSupersededIds = LinkedHashSet<String>()
+
+    fun isRejectedOrSuperseded(sessionId: String): Boolean {
+        val clean = sessionId.trim()
+        if (clean.isEmpty()) return true
+        synchronized(lock) {
+            return clean in rejectedOrSupersededIds
         }
     }
-    return try {
-        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", apkFile)
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    fun markSeen(sessionId: String) {
+        val clean = sessionId.trim()
+        if (clean.isEmpty()) return
+        synchronized(lock) {
+            rememberBounded(seenOrHandledIds, clean)
         }
-        ctx.startActivity(installIntent)
-        null
-    } catch (t: Throwable) {
-        "打开安装器失败: ${t.message ?: "unknown"}"
+    }
+
+    fun markRejectedOrSuperseded(sessionId: String) {
+        val clean = sessionId.trim()
+        if (clean.isEmpty()) return
+        synchronized(lock) {
+            rememberBounded(seenOrHandledIds, clean)
+            rememberBounded(rejectedOrSupersededIds, clean)
+        }
+    }
+
+    fun filterIncomingBatch(
+        requests: List<PullMirrorRequest>,
+    ): Pair<PullMirrorRequest?, List<PullMirrorRequest>> {
+        val valid = ArrayList<PullMirrorRequest>()
+        synchronized(lock) {
+            for (req in requests) {
+                val sid = req.sessionId.trim()
+                if (sid.isEmpty() || sid in seenOrHandledIds || sid in rejectedOrSupersededIds) {
+                    continue
+                }
+                if (valid.none { it.sessionId.trim() == sid }) {
+                    valid.add(req)
+                }
+            }
+        }
+        if (valid.isEmpty()) return null to emptyList()
+        val latest = valid.last()
+        val superseded = if (valid.size > 1) valid.dropLast(1) else emptyList()
+        return latest to superseded
+    }
+
+    fun resetForTests() {
+        synchronized(lock) {
+            seenOrHandledIds.clear()
+            rejectedOrSupersededIds.clear()
+        }
+    }
+
+    private fun rememberBounded(set: LinkedHashSet<String>, id: String) {
+        if (set.contains(id)) return
+        if (set.size >= MAX_TRACKED_IDS) {
+            val it = set.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            }
+        }
+        set.add(id)
     }
 }
 

@@ -459,6 +459,107 @@ class AndroidUpdaterTest {
         }
     }
 
+    @Test
+    fun returningToIdleDoesNotBypassSixHourAutoCheckThrottle() = runBlocking {
+        val updatesDir = Files.createTempDirectory("tetherly-upd-throttle").toFile()
+        try {
+            val nowMs = AtomicLong(1_000_000L)
+            val requestCount = AtomicInteger(0)
+            val checkStarted = CountDownLatch(1)
+            val releaseFirst = CountDownLatch(1)
+            var etag = ""
+            var lastChecked = 0L
+
+            val transport = FakeTransport { _, _ ->
+                val n = requestCount.incrementAndGet()
+                if (n == 1) {
+                    checkStarted.countDown()
+                    UpdateHttpResponse(
+                        code = 200,
+                        contentLength = -1,
+                        headers = emptyMap(),
+                        bodyStream = {
+                            object : InputStream() {
+                                override fun read(): Int {
+                                    releaseFirst.await(2, TimeUnit.SECONDS)
+                                    throw IOException("cancelled")
+                                }
+                            }
+                        },
+                        close = { releaseFirst.countDown() },
+                    )
+                } else {
+                    textResponse(200, sampleReleaseJson("v0.6.13", 1024L))
+                }
+            }
+
+            val engine = AndroidUpdateEngine(
+                updatesDirProvider = { updatesDir },
+                currentVersionProvider = { "0.6.13" },
+                readEtag = { etag },
+                writeEtag = { etag = it },
+                readLastCheckedMs = { lastChecked },
+                writeLastCheckedMs = { lastChecked = it },
+                transport = transport,
+                clockMs = { nowMs.get() },
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            )
+
+            // 1. First auto-check runs and gets cancelled mid-flight, returning state to Idle.
+            val firstJob = engine.maybeAutoCheck(autoCheckEnabled = true)
+            assertNotNull(firstJob)
+            assertTrue(checkStarted.await(2, TimeUnit.SECONDS))
+            engine.cancel()
+            firstJob!!.join()
+            assertEquals(AndroidUpdatePhase.Idle, engine.state.value.phase)
+            assertEquals(1, requestCount.get())
+
+            // 2. Subsequent auto-check within 6h while Idle MUST be throttled.
+            nowMs.addAndGet(30L * 60L * 1000L)
+            assertNull(
+                "returning to Idle must not bypass 6h auto-check throttle",
+                engine.maybeAutoCheck(autoCheckEnabled = true),
+            )
+            assertEquals(1, requestCount.get())
+
+            // 3. Manual check still works immediately inside the 6h auto-check cooldown.
+            val manualJob = engine.checkForUpdate(force = true)
+            assertNotNull(manualJob)
+            manualJob!!.join()
+            assertEquals(2, requestCount.get())
+            assertTrue(engine.state.value.phase is AndroidUpdatePhase.UpToDate)
+
+            // 4. A fresh engine instance starting in Idle also respects persisted lastCheckedMs.
+            val restartedEngine = AndroidUpdateEngine(
+                updatesDirProvider = { updatesDir },
+                currentVersionProvider = { "0.6.13" },
+                readEtag = { etag },
+                writeEtag = { etag = it },
+                readLastCheckedMs = { lastChecked },
+                writeLastCheckedMs = { lastChecked = it },
+                transport = transport,
+                clockMs = { nowMs.get() },
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            )
+            assertEquals(AndroidUpdatePhase.Idle, restartedEngine.state.value.phase)
+            nowMs.addAndGet(60L * 60L * 1000L)
+            assertNull(
+                "fresh Idle engine within 6h of persisted check must stay throttled",
+                restartedEngine.maybeAutoCheck(autoCheckEnabled = true),
+            )
+            assertEquals(2, requestCount.get())
+
+            // 5. After full 6h elapsed, auto-check runs again.
+            nowMs.set(lastChecked + AndroidUpdateLogic.CHECK_INTERVAL_MS)
+            val afterCooldown = restartedEngine.maybeAutoCheck(autoCheckEnabled = true)
+            assertNotNull(afterCooldown)
+            afterCooldown!!.join()
+            assertEquals(3, requestCount.get())
+        } finally {
+            updatesDir.deleteRecursively()
+        }
+    }
+
     private fun newEngine(
         updatesDir: File,
         transport: UpdateHttpTransport,

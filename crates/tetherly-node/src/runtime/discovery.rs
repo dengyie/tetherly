@@ -535,6 +535,14 @@ impl Node {
     }
 
     pub async fn dial_peer(&self, target: &str) -> Result<SocketAddr, tetherly_net::NetError> {
+        self.dial_peer_with_pin(target, None).await
+    }
+
+    pub async fn dial_peer_with_pin(
+        &self,
+        target: &str,
+        one_shot_pin: Option<[u8; 8]>,
+    ) -> Result<SocketAddr, tetherly_net::NetError> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
             return Err(tetherly_net::NetError::Discovery(
@@ -544,7 +552,7 @@ impl Node {
 
         // 1. Direct SocketAddr parse
         if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-            self.dial(sa).await?;
+            self.dial_with_pin(sa, one_shot_pin).await?;
             return Ok(sa);
         }
 
@@ -568,7 +576,7 @@ impl Node {
                     // Argon2) by its own handshake timeout. An outer cap here
                     // cut slow-but-healthy paths and could cancel after the
                     // far side had committed the session.
-                    if self.dial(sa).await.is_ok() {
+                    if self.dial_with_pin(sa, one_shot_pin).await.is_ok() {
                         return Ok(sa);
                     }
                 }
@@ -585,7 +593,7 @@ impl Node {
 
         if let Some(r) = route_candidate {
             if let Ok(sa) = r.addr.parse::<SocketAddr>() {
-                if self.dial(sa).await.is_ok() {
+                if self.dial_with_pin(sa, one_shot_pin).await.is_ok() {
                     return Ok(sa);
                 }
             }
@@ -1553,12 +1561,19 @@ impl Node {
     }
 
     pub async fn dial(&self, addr: SocketAddr) -> Result<(), tetherly_net::NetError> {
+        self.dial_with_pin(addr, None).await
+    }
+
+    pub async fn dial_with_pin(
+        &self,
+        addr: SocketAddr,
+        one_shot_pin: Option<[u8; 8]>,
+    ) -> Result<(), tetherly_net::NetError> {
         if self.already_live_on_ip(addr) {
             return Ok(());
         }
         let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
-        let cfg = self.session_config();
-        let used_pin = cfg.pin.map(|p| (p, cfg.pin_created_ms));
+        let (cfg, used_shared_pin) = self.session_config_snapshot_trust(false, one_shot_pin);
         let sess = match dial_session(stream, addr, &cfg).await {
             Ok(s) => s,
             Err(e) => {
@@ -1566,15 +1581,11 @@ impl Node {
                 return Err(e);
             }
         };
-        if self.is_blocked(sess.peer_id.as_str()) {
-            warn!(peer = %sess.peer_id, "outbound dial aborted: peer is blocked");
-            return Err(CoreError::PeerBlocked(sess.peer_id.to_string()).into());
+        if let Err(e) = self.commit_outbound_session(&sess, addr, used_shared_pin) {
+            self.shared.telemetry.record_handshake_failed();
+            return Err(e);
         }
         let peer_id_str = sess.peer_id.to_string();
-        self.persist_trust();
-        if sess.freshly_paired {
-            self.record_peer_paired(&sess, super::SessionDirection::Outbound, addr, used_pin);
-        }
         if self
             .attach_with_direction(sess, super::SessionDirection::Outbound)
             .await
@@ -1585,8 +1596,8 @@ impl Node {
     }
 
     /// Background overlay scan dial: never consumes/exposes an active pairing
-    /// PIN (`session_config_inner(false)`) and returns the proven `DeviceId` so
-    /// `overlay_scan_loop` can cache `overlay_ip -> DeviceId`.
+    /// PIN and returns the proven `DeviceId` so `overlay_scan_loop` can cache
+    /// `overlay_ip -> DeviceId`.
     pub(super) async fn dial_overlay_probe(
         &self,
         addr: SocketAddr,
@@ -1595,7 +1606,8 @@ impl Node {
             return Ok(None);
         }
         let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
-        let mut cfg = self.session_config_inner(false);
+        let (mut cfg, _) = self.session_config_snapshot_trust(false, None);
+        cfg.pin = None;
         cfg.handshake_timeout = super::RECONNECT_CONNECT_TIMEOUT;
         let sess = match dial_session(stream, addr, &cfg).await {
             Ok(s) => s,
@@ -1649,6 +1661,7 @@ async fn hold_advertisement(stop: &mut watch::Receiver<bool>, adv_rx: &mut watch
 
 #[cfg(test)]
 mod tests {
+    use tetherly_core::CoreError;
     use tokio::sync::watch;
 
     #[tokio::test]
@@ -1665,5 +1678,87 @@ mod tests {
             ended.is_ok(),
             "hold must end, not spin, once its stop sender is gone"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dial_peer_with_pin_preserves_inbound_shared_pin() {
+        let (a, dir_a) = crate::runtime::clipboard_policy_tests::temp_test_node("dial-one-shot-a");
+        let (b, dir_b) = crate::runtime::clipboard_policy_tests::temp_test_node("dial-one-shot-b");
+        let (c, dir_c) = crate::runtime::clipboard_policy_tests::temp_test_node("dial-one-shot-c");
+        b.spawn_listeners().await.unwrap();
+        c.spawn_listeners().await.unwrap();
+
+        let inbound_pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+        let outbound_pin = tetherly_core::pin::parse_pin("49307152").unwrap();
+        a.set_pin(inbound_pin);
+        let before = a.pin_report();
+        b.set_pin(outbound_pin);
+
+        let resolved = a
+            .dial_peer_with_pin(&b.control_addr().to_string(), Some(outbound_pin))
+            .await
+            .expect("explicit one-shot PIN dial succeeds");
+        assert_eq!(resolved, b.control_addr());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(a.is_trusted(b.identity().device_id()) && b.is_trusted(a.identity().device_id())) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pairing never settled"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            a.pin_report(),
+            before,
+            "explicit one-shot outbound PIN must not overwrite or consume inbound shared.pin"
+        );
+
+        // Even when the explicit one-shot PIN happens to match the armed inbound PIN digits,
+        // `shared.pin` must still remain active and unconsumed.
+        c.set_pin(inbound_pin);
+        a.dial_peer_with_pin(&c.control_addr().to_string(), Some(inbound_pin))
+            .await
+            .expect("one-shot PIN matching inbound digits still succeeds");
+        assert_eq!(a.pin_report(), before);
+
+        a.shutdown();
+        b.shutdown();
+        c.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+        let _ = std::fs::remove_dir_all(dir_c);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dial_with_pin_rejects_blocked_peer_without_persisting_trust() {
+        let (a, dir_a) = crate::runtime::clipboard_policy_tests::temp_test_node("dial-blocked-a");
+        let (b, dir_b) = crate::runtime::clipboard_policy_tests::temp_test_node("dial-blocked-b");
+        b.spawn_listeners().await.unwrap();
+
+        let inbound_pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+        let outbound_pin = tetherly_core::pin::parse_pin("49307152").unwrap();
+        a.set_pin(inbound_pin);
+        b.set_pin(outbound_pin);
+        a.block_peer(b.identity().device_id().as_str(), Some("blocked"))
+            .await
+            .unwrap();
+
+        let err = a
+            .dial_with_pin(b.control_addr(), Some(outbound_pin))
+            .await
+            .expect_err("dial to blocked peer must fail");
+        assert!(matches!(
+            err,
+            tetherly_net::NetError::Core(CoreError::PeerBlocked(_))
+        ));
+        assert!(!a.is_trusted(b.identity().device_id()));
+        assert!(crate::store::load_trust(&dir_a).unwrap().peers.is_empty());
+        assert!(a.pin_if_fresh().is_some());
+
+        a.shutdown();
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }

@@ -156,27 +156,43 @@ class TetherlyProService : ITetherlyProService.Stub {
     override fun launchAppOnDisplay(displayId: Int, packageName: String?): Boolean {
         if (displayId <= 0) return false
         val pkg = packageName?.trim().orEmpty()
-        return if (pkg.isNotEmpty() && pkg.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '/' }) {
+        if (pkg.isNotEmpty() && pkg.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '/' || it == '$' }) {
             if (pkg.contains('/')) {
-                runShell("am", "start", "--display", displayId.toString(), "-n", pkg)
+                val explicitComponent = parseResolvedComponent(pkg)
+                if (explicitComponent != null &&
+                    runShell("am", "start", "--display", displayId.toString(), "-n", explicitComponent)
+                ) {
+                    return true
+                }
             } else {
-                // Launch launcher intent of chosen package on target virtual display via monkey/am fallback
                 val component = resolveLauncherComponent(pkg)
-                if (component != null) {
+                if (component != null &&
                     runShell("am", "start", "--display", displayId.toString(), "-n", component)
-                } else {
-                    runShell(
-                        "monkey",
-                        "-p",
-                        pkg,
+                ) {
+                    return true
+                }
+                if (runShell(
+                        "am",
+                        "start",
+                        "--display",
+                        displayId.toString(),
+                        "-a",
+                        "android.intent.action.MAIN",
                         "-c",
                         "android.intent.category.LAUNCHER",
-                        "1",
+                        "-p",
+                        pkg,
                     )
+                ) {
+                    return true
                 }
             }
-        } else {
-            runShell(
+        }
+        return launchDefaultDisplayApp(displayId)
+    }
+
+    private fun launchDefaultDisplayApp(displayId: Int): Boolean {
+        if (runShell(
                 "am",
                 "start",
                 "--display",
@@ -184,18 +200,64 @@ class TetherlyProService : ITetherlyProService.Stub {
                 "-a",
                 "android.settings.SETTINGS",
             )
+        ) {
+            return true
         }
+        val homeComponent = resolveHomeComponent()
+        if (homeComponent != null &&
+            runShell("am", "start", "--display", displayId.toString(), "-n", homeComponent)
+        ) {
+            return true
+        }
+        return runShell(
+            "am",
+            "start",
+            "--display",
+            displayId.toString(),
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.HOME",
+        )
     }
 
     private fun resolveLauncherComponent(pkg: String): String? {
+        val shellResolved = parseResolvedComponent(
+            runShellOutput(
+                "cmd",
+                "package",
+                "resolve-activity",
+                "--brief",
+                "-a",
+                "android.intent.action.MAIN",
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "-p",
+                pkg,
+            ),
+        )
+        if (shellResolved != null) return shellResolved
         val ctx = hostContext ?: resolveSystemContextFallback() ?: return null
         return try {
             val intent = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return null
-            intent.component?.flattenToShortString()
+            intent.component?.flattenToShortString()?.let(::parseResolvedComponent)
         } catch (_: Throwable) {
             null
         }
     }
+
+    private fun resolveHomeComponent(): String? = parseResolvedComponent(
+        runShellOutput(
+            "cmd",
+            "package",
+            "resolve-activity",
+            "--brief",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.HOME",
+        ),
+    )
 
     override fun injectMotion(
         displayId: Int,
@@ -395,6 +457,30 @@ class TetherlyProService : ITetherlyProService.Stub {
 
     companion object {
         private const val TAG = "TetherlyProService"
+        private const val SHELL_TIMEOUT_MS = 4_000L
+        private const val MAX_SHELL_OUTPUT_CHARS = 256 * 1024
+
+        internal fun parseResolvedComponent(output: String?): String? {
+            if (output.isNullOrBlank()) return null
+            val lines = output.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+            for (line in lines.asReversed()) {
+                if (' ' in line || '=' in line) continue
+                val slash = line.indexOf('/')
+                if (slash <= 0 || slash >= line.length - 1) continue
+                val pkgPart = line.substring(0, slash)
+                val clsPart = line.substring(slash + 1)
+                if ('/' in clsPart) continue
+                val validPkg = pkgPart.all { it.isLetterOrDigit() || it == '.' || it == '_' }
+                val validCls = clsPart.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '$' }
+                if (validPkg && validCls) {
+                    return line
+                }
+            }
+            return null
+        }
 
         @SuppressLint("PrivateApi")
         internal fun resolveSystemContextFallback(): Context? = try {
@@ -425,33 +511,80 @@ class TetherlyProService : ITetherlyProService.Stub {
             return ctx
         }
 
-        private fun runShell(vararg cmd: String): Boolean = try {
-            val proc = ProcessBuilder(*cmd).redirectErrorStream(true).start()
-            val finished = proc.waitFor(4, TimeUnit.SECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                false
-            } else {
-                proc.exitValue() == 0
+        private fun execShell(vararg cmd: String, timeoutMs: Long = SHELL_TIMEOUT_MS): Pair<Boolean, String> {
+            var proc: Process? = null
+            return try {
+                proc = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+                try {
+                    proc.outputStream.close()
+                } catch (_: Throwable) {
+                }
+                val outBuf = StringBuffer()
+                val stream = proc.inputStream
+                val readerThread = Thread {
+                    try {
+                        stream.bufferedReader().use { reader ->
+                            val buf = CharArray(2048)
+                            while (true) {
+                                val n = reader.read(buf)
+                                if (n < 0) break
+                                synchronized(outBuf) {
+                                    if (outBuf.length < MAX_SHELL_OUTPUT_CHARS) {
+                                        val take = minOf(n, MAX_SHELL_OUTPUT_CHARS - outBuf.length)
+                                        outBuf.append(buf, 0, take)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }.apply {
+                    isDaemon = true
+                    name = "TetherlyProShellDrain"
+                    start()
+                }
+
+                val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    try {
+                        proc.waitFor(200, TimeUnit.MILLISECONDS)
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        stream.close()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        readerThread.join(200)
+                    } catch (_: Throwable) {
+                    }
+                    return false to ""
+                }
+                try {
+                    readerThread.join(500)
+                } catch (_: Throwable) {
+                }
+                try {
+                    stream.close()
+                } catch (_: Throwable) {
+                }
+                val result = synchronized(outBuf) { outBuf.toString() }
+                (proc.exitValue() == 0) to result
+            } catch (_: Throwable) {
+                try {
+                    proc?.destroyForcibly()
+                } catch (_: Throwable) {
+                }
+                false to ""
             }
-        } catch (_: Throwable) {
-            false
         }
 
-        private fun runShellOutput(vararg cmd: String): String? = try {
-            val proc = ProcessBuilder(*cmd).redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().readText()
-            val finished = proc.waitFor(4, TimeUnit.SECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                null
-            } else if (proc.exitValue() == 0) {
-                out
-            } else {
-                null
-            }
-        } catch (_: Throwable) {
-            null
+        private fun runShell(vararg cmd: String): Boolean = execShell(*cmd).first
+
+        private fun runShellOutput(vararg cmd: String): String? {
+            val (ok, out) = execShell(*cmd)
+            return if (ok) out else null
         }
     }
 }

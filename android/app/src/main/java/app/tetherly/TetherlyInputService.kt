@@ -508,11 +508,32 @@ class TetherlyInputService : AccessibilityService() {
             TOUCH_ACTION_DOWN -> {
                 pendingWheelDx = 0
                 pendingWheelDy = 0
+                val existing = touchTracks[cmd.pointerId]
+                if (existing != null) {
+                    if (touchLivePointerId == cmd.pointerId && liveDragStroke != null) {
+                        stepLiveDrag(pt.x, pt.y)
+                        return
+                    }
+                    val last = existing.points.lastOrNull()
+                    if (last == null || hypot(pt.x - last.x, pt.y - last.y) >= 2f) {
+                        existing.points.add(pt)
+                    }
+                    return
+                }
                 if (touchTracks.size >= GestureDescription.getMaxStrokeCount()) return
-                if (touchTracks.size == 1 && touchLivePointerId != null) {
-                    // Cancel any stale single-finger live drag before switching to multi-touch
-                    liveDragStroke = null
+                val livePointerId = touchLivePointerId
+                if (livePointerId != null || (touchTracks.isNotEmpty() && liveDragStroke != null)) {
+                    // Finish any active single-finger live drag cleanly before switching to multi-touch.
+                    val anchorX = dragLastX
+                    val anchorY = dragLastY
                     touchLivePointerId = null
+                    finishLiveDrag(anchorX, anchorY)
+                    if (livePointerId != null) {
+                        touchTracks[livePointerId]?.let { liveTrack ->
+                            liveTrack.points.clear()
+                            liveTrack.points.add(PointPx(anchorX, anchorY))
+                        }
+                    }
                 }
                 val track = TouchTrack(
                     pointerId = cmd.pointerId,
@@ -546,7 +567,7 @@ class TetherlyInputService : AccessibilityService() {
                     promoteTouchToLiveDrag(track)
                 }
             }
-            TOUCH_ACTION_UP, TOUCH_ACTION_CANCEL -> {
+            TOUCH_ACTION_UP -> {
                 val track = touchTracks.remove(cmd.pointerId) ?: return
                 mainHandler.removeCallbacks(holdPromoteRunnable)
                 if (touchLivePointerId == cmd.pointerId) {
@@ -559,6 +580,14 @@ class TetherlyInputService : AccessibilityService() {
                     track.points.add(pt)
                 }
                 closedTouchBatch.add(track)
+            }
+            TOUCH_ACTION_CANCEL -> {
+                touchTracks.remove(cmd.pointerId) ?: return
+                mainHandler.removeCallbacks(holdPromoteRunnable)
+                if (touchLivePointerId == cmd.pointerId) {
+                    touchLivePointerId = null
+                    finishLiveDrag(dragLastX, dragLastY)
+                }
             }
         }
     }

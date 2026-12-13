@@ -143,9 +143,9 @@ require_cmd curl
 METRICS_BASE="${METRICS_URL%/}"
 
 printf '[1/3] Checking relay health and metrics at %s\n' "${METRICS_BASE}"
-HEALTH_OUT="$(curl -fsS "${METRICS_BASE}/health")"
+HEALTH_OUT="$(curl -fsS --connect-timeout 5 --max-time 15 "${METRICS_BASE}/health")"
 [[ -n "${HEALTH_OUT}" ]] || die "${METRICS_BASE}/health returned an empty response"
-METRICS_OUT="$(curl -fsS "${METRICS_BASE}/metrics")"
+METRICS_OUT="$(curl -fsS --connect-timeout 5 --max-time 15 "${METRICS_BASE}/metrics")"
 [[ -n "${METRICS_OUT}" ]] || die "${METRICS_BASE}/metrics returned an empty response"
 
 if [[ -n "${OUT_DIR}" ]]; then
@@ -233,9 +233,15 @@ if [[ -n "${HOST}" ]]; then
     printf '[3/3] Probing TLS 1.3 handshake and certificate verification for %s:%s\n' \
       "${HOST}" "${TLS_PORT}"
     set +e
-    OPENSSL_OUT="$(openssl s_client -connect "${HOST}:${TLS_PORT}" \
-      -servername "${HOST}" -verify_hostname "${HOST}" \
-      -tls1_3 -verify_return_error </dev/null 2>&1)"
+    if command -v timeout >/dev/null 2>&1; then
+      OPENSSL_OUT="$(timeout 10 openssl s_client -connect "${HOST}:${TLS_PORT}" \
+        -servername "${HOST}" -verify_hostname "${HOST}" \
+        -tls1_3 -verify_return_error </dev/null 2>&1)"
+    else
+      OPENSSL_OUT="$(openssl s_client -connect "${HOST}:${TLS_PORT}" \
+        -servername "${HOST}" -verify_hostname "${HOST}" \
+        -tls1_3 -verify_return_error </dev/null 2>&1)"
+    fi
     OPENSSL_RC=$?
     set -e
 

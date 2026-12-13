@@ -12,9 +12,10 @@ use tetherly_core::session::LockoutTable;
 use tetherly_core::TcpLimiter;
 use tetherly_crypto::Identity;
 use tetherly_net::relay::{
-    connect_relay_tls, load_tls_server_config, relay_accept, relay_dial, relay_register,
-    run_relay_server_with_tls, tls_client_config_with_roots, RelayChannel, RelayServerConfig,
-    RelayServerStats, RelayStream, RELAY_HANDSHAKE_TIMEOUT,
+    connect_relay_tls, load_tls_server_config, relay_accept, relay_dial,
+    relay_dial_with_tls_config, relay_register, run_relay_server_with_tls,
+    tls_client_config_with_roots, RelayChannel, RelayServerConfig, RelayServerStats, RelayStream,
+    RELAY_HANDSHAKE_TIMEOUT,
 };
 use tetherly_net::session::{accept_session, dial_session, SessionConfig, HANDSHAKE_TIMEOUT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -954,16 +955,29 @@ async fn tls_listener_enforces_token_and_redacts_secret_on_error() {
         3
     );
 
-    let err = relay_dial(
+    let err = relay_dial_with_tls_config(
         &endpoint,
         "bad-host",
         RelayChannel::Control,
         Some("wrong-token"),
         Duration::from_secs(2),
+        client_config,
     )
     .await
-    .expect_err("relay_dial with wrong token/untrusted root must fail");
+    .expect_err("relay_dial_with_tls_config with wrong token must fail");
+    assert!(
+        matches!(
+            &err,
+            tetherly_net::NetError::Io(io_err)
+                if io_err.kind() == std::io::ErrorKind::PermissionDenied
+        ),
+        "expected PermissionDenied (bad_token) after TLS verification succeeded, got: {err:?}"
+    );
     let display = err.to_string();
+    assert!(
+        display.contains("bad_token"),
+        "expected bad_token error after TLS verification succeeded: {display}"
+    );
     assert!(
         !display.contains(secret),
         "relay_dial Display error leaked configured secret: {display}"
@@ -971,6 +985,12 @@ async fn tls_listener_enforces_token_and_redacts_secret_on_error() {
     assert!(
         !display.contains("wrong-token"),
         "relay_dial Display error leaked presented token: {display}"
+    );
+    assert_eq!(
+        stats
+            .auth_rejections
+            .load(std::sync::atomic::Ordering::Relaxed),
+        4
     );
 
     shutdown_tx.send(true).expect("relay shutdown");

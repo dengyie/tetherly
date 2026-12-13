@@ -34,6 +34,7 @@ pub const DEFAULT_RELAY_TLS_PORT: u16 = 45722;
 pub const RELAY_MAX_LINE_BYTES: usize = 512;
 pub const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HOST_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The transport boundary shared by the legacy TCP and TLS relay listeners.
 ///
@@ -106,8 +107,9 @@ impl tokio::io::AsyncWrite for RelayStream {
 
 impl SessionIo for RelayStream {
     fn configure_low_latency(&self) {
-        if let Self::Plain(stream) = self {
-            crate::session::configure_low_latency_tcp(stream);
+        match self {
+            Self::Plain(stream) => crate::session::configure_low_latency_tcp(stream),
+            Self::Tls(stream) => crate::session::configure_low_latency_tcp(stream.get_ref().0),
         }
     }
 
@@ -454,6 +456,7 @@ pub struct RelayServerStats {
 pub struct RelayHostControl {
     stream: RelayStream,
     read_timeout: Duration,
+    read_buf: Vec<u8>,
 }
 
 impl RelayHostControl {
@@ -481,10 +484,13 @@ impl RelayHostControl {
     /// so silent NAT/firewall blackholes trigger reconnect instead of hanging.
     pub async fn next_incoming(&mut self) -> Result<(String, RelayChannel), NetError> {
         loop {
-            let line = tokio::time::timeout(self.read_timeout, read_line_bounded(&mut self.stream))
-                .await
-                .map_err(|_| NetError::Timeout)?
-                .map_err(line_err_to_net)?;
+            let line = tokio::time::timeout(
+                self.read_timeout,
+                read_line_into_buf(&mut self.stream, &mut self.read_buf),
+            )
+            .await
+            .map_err(|_| NetError::Timeout)?
+            .map_err(line_err_to_net)?;
             let parts: Vec<&str> = line.split(' ').collect();
             match parts.as_slice() {
                 ["TRLY1", "PING"] => {
@@ -585,36 +591,42 @@ fn verify_token(expected: Option<&str>, presented: &str) -> bool {
 }
 
 /// Read a single `\n`-terminated ASCII control line up to `RELAY_MAX_LINE_BYTES`
-/// without consuming any bytes beyond `\n` from `stream`.
-async fn read_line_bounded<R>(stream: &mut R) -> Result<String, LineReadError>
+/// into caller-owned `buf` without consuming any bytes beyond `\n` from `stream`.
+///
+/// Retaining partial bytes in `buf` makes this helper cancel-safe across
+/// `tokio::select!` branches and timeouts.
+async fn read_line_into_buf<R>(stream: &mut R, buf: &mut Vec<u8>) -> Result<String, LineReadError>
 where
     R: AsyncRead + Unpin + ?Sized,
 {
-    let mut line = Vec::with_capacity(64);
-
     // Reading one byte at a time keeps the exact old contract that no bytes
     // after the newline are consumed.  This is required for TLS streams,
     // which do not expose `TcpStream::peek`, and control lines are bounded to
     // 512 bytes so the cost is limited to the handshake/control path.
     loop {
-        if line.len() >= RELAY_MAX_LINE_BYTES {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if pos >= RELAY_MAX_LINE_BYTES {
+                buf.drain(..=pos);
+                return Err(LineReadError::TooLong);
+            }
+            let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+            return parse_control_line(line_bytes);
+        }
+        if buf.len() >= RELAY_MAX_LINE_BYTES {
+            buf.clear();
             return Err(LineReadError::TooLong);
         }
         let mut byte = [0u8; 1];
-        match stream.read_exact(&mut byte).await {
-            Ok(_) => {
-                line.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(LineReadError::Eof);
-            }
+        match stream.read(&mut byte).await {
+            Ok(0) => return Err(LineReadError::Eof),
+            Ok(_) => buf.push(byte[0]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(LineReadError::Io(error)),
         }
     }
+}
 
+fn parse_control_line(mut line: Vec<u8>) -> Result<String, LineReadError> {
     if line.ends_with(b"\n") {
         line.pop();
     }
@@ -628,6 +640,16 @@ where
         return Err(LineReadError::InvalidLine);
     }
     String::from_utf8(line).map_err(|_| LineReadError::InvalidLine)
+}
+
+/// Read a single `\n`-terminated ASCII control line up to `RELAY_MAX_LINE_BYTES`
+/// without consuming any bytes beyond `\n` from `stream`.
+async fn read_line_bounded<R>(stream: &mut R) -> Result<String, LineReadError>
+where
+    R: AsyncRead + Unpin + ?Sized,
+{
+    let mut buf = Vec::with_capacity(64);
+    read_line_into_buf(stream, &mut buf).await
 }
 
 async fn write_line_timeout<W>(
@@ -744,8 +766,9 @@ pub async fn relay_dial(
     relay_dial_inner(relay_addr, target_device_id, channel, token, timeout, None).await
 }
 
-#[cfg(test)]
-async fn relay_dial_with_tls_config(
+/// Dial a remote registered `target_device_id` on `channel` via an explicit
+/// `relay+tls://` endpoint using a caller-supplied [`ClientConfig`].
+pub async fn relay_dial_with_tls_config(
     relay_addr: &str,
     target_device_id: &str,
     channel: RelayChannel,
@@ -846,6 +869,7 @@ async fn relay_register_inner(
             return Ok(RelayHostControl {
                 stream,
                 read_timeout: DEFAULT_HOST_READ_TIMEOUT,
+                read_buf: Vec::with_capacity(64),
             });
         }
         if let Some(reason) = resp.strip_prefix("TRLY1 ERR ") {
@@ -973,6 +997,10 @@ pub async fn run_relay_server_with_stats(
     run_relay_server_with_tls(listener, None, cfg, shutdown, stats).await
 }
 
+fn configure_accepted_relay_tcp(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+}
+
 /// Run the relay with the legacy plaintext listener and an optional explicit
 /// TLS listener. Both listeners share the same host table, pending rendezvous
 /// map, connection semaphore, metrics, shutdown signal, and bridge logic.
@@ -1026,14 +1054,13 @@ pub async fn run_relay_server_with_tls(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
-                        let _ = stream.set_nodelay(true);
                         let Ok(permit) = state.conn_semaphore.clone().try_acquire_owned() else {
-                            tasks.spawn(async move {
-                                let mut stream: RelayIo = Box::new(stream);
-                                send_err(&mut stream, "server_busy").await;
-                            });
+                            // Drop excess plaintext connections promptly instead of
+                            // queueing unbounded rejection tasks or stalling the accept loop.
+                            drop(stream);
                             continue;
                         };
+                        configure_accepted_relay_tcp(&stream);
                         let state = state.clone();
                         let stop = shutdown.clone();
                         tasks.spawn(async move {
@@ -1061,6 +1088,7 @@ pub async fn run_relay_server_with_tls(
                             drop(stream);
                             continue;
                         };
+                        configure_accepted_relay_tcp(&stream);
                         let Some(acceptor) = tls_acceptor.clone() else {
                             drop(permit);
                             drop(stream);
@@ -1113,8 +1141,12 @@ async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
 
 async fn send_err(stream: &mut RelayIo, reason: &str) {
     let line = format!("TRLY1 ERR {reason}\n");
-    let _ = write_line_timeout(stream, line.as_bytes(), RELAY_HANDSHAKE_TIMEOUT).await;
-    let _ = stream.shutdown().await;
+    if write_line_timeout(stream, line.as_bytes(), RELAY_HANDSHAKE_TIMEOUT)
+        .await
+        .is_ok()
+    {
+        let _ = tokio::time::timeout(RELAY_SHUTDOWN_TIMEOUT, stream.shutdown()).await;
+    }
 }
 
 async fn handle_client(
@@ -1251,6 +1283,7 @@ async fn handle_host_register(
     // Consume the immediate first tick so we wait a full interval before pinging.
     ticker.tick().await;
     let mut awaiting_pong = false;
+    let mut read_buf = Vec::with_capacity(64);
 
     loop {
         if *shutdown.borrow() {
@@ -1282,7 +1315,7 @@ async fn handle_host_register(
                 }
                 awaiting_pong = true;
             }
-            res = read_line_bounded(&mut stream) => {
+            res = read_line_into_buf(&mut stream, &mut read_buf) => {
                 match res {
                     Ok(line) if line == "TRLY1 PONG" => {
                         awaiting_pong = false;
@@ -1426,23 +1459,30 @@ async fn copy_half(
     stats: &RelayServerStats,
     last_activity_ms: &AtomicU64,
     start: tokio::time::Instant,
-) {
+) -> Result<(), ()> {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => {
-                let _ = writer.shutdown().await;
-                break;
+                let res = tokio::time::timeout(RELAY_SHUTDOWN_TIMEOUT, async {
+                    writer.flush().await?;
+                    writer.shutdown().await
+                })
+                .await;
+                return match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) | Err(_) => Err(()),
+                };
             }
             Ok(n) => {
-                if writer.write_all(&buf[..n]).await.is_err() {
-                    break;
+                if writer.write_all(&buf[..n]).await.is_err() || writer.flush().await.is_err() {
+                    return Err(());
                 }
                 stats.bytes_relayed.fetch_add(n as u64, Ordering::Relaxed);
                 let elapsed = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 last_activity_ms.store(elapsed, Ordering::Relaxed);
             }
-            Err(_) => break,
+            Err(_) => return Err(()),
         }
     }
 }
@@ -1488,14 +1528,35 @@ async fn bridge_streams(
 
     let c2h = copy_half(cr, hw, &state.stats, &last_activity_ms, start);
     let h2c = copy_half(hr, cw, &state.stats, &last_activity_ms, start);
+    tokio::pin!(c2h);
+    tokio::pin!(h2c);
 
-    tokio::select! {
-        _ = async { tokio::join!(c2h, h2c); } => {}
-        _ = wait_shutdown(&mut shutdown) => {
-            debug!(%peer_addr, "relay tunnel cancelled on shutdown");
-        }
-        _ = wait_idle_timeout(state.cfg.idle_tunnel_timeout, &last_activity_ms, start) => {
-            debug!(%peer_addr, "relay tunnel closed on idle timeout");
+    let mut c2h_done = false;
+    let mut h2c_done = false;
+    while !(c2h_done && h2c_done) {
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown) => {
+                debug!(%peer_addr, "relay tunnel cancelled on shutdown");
+                break;
+            }
+            _ = wait_idle_timeout(state.cfg.idle_tunnel_timeout, &last_activity_ms, start) => {
+                debug!(%peer_addr, "relay tunnel closed on idle timeout");
+                break;
+            }
+            res = &mut c2h, if !c2h_done => {
+                c2h_done = true;
+                if res.is_err() {
+                    debug!(%peer_addr, "relay tunnel c2h error; closing paired half");
+                    break;
+                }
+            }
+            res = &mut h2c, if !h2c_done => {
+                h2c_done = true;
+                if res.is_err() {
+                    debug!(%peer_addr, "relay tunnel h2c error; closing paired half");
+                    break;
+                }
+            }
         }
     }
 }
@@ -2010,8 +2071,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         let mut third_conn = TcpStream::connect(addr).await.unwrap();
-        let resp = read_line_bounded(&mut third_conn).await.unwrap();
-        assert_eq!(resp, "TRLY1 ERR server_busy");
+        let res = tokio::time::timeout(Duration::from_secs(1), read_line_bounded(&mut third_conn))
+            .await
+            .expect("excess connection must be dropped promptly");
+        assert!(matches!(
+            res,
+            Err(LineReadError::Eof | LineReadError::Io(_))
+        ));
 
         drop(idle_conn);
         let _ = tx.send(true);
@@ -2144,5 +2210,407 @@ mod tests {
         let mut tmp = [0u8; 1];
         assert!(matches!(c_stream.read(&mut tmp).await, Ok(0) | Err(_)));
         assert!(matches!(h_stream.read(&mut tmp).await, Ok(0) | Err(_)));
+    }
+
+    #[tokio::test]
+    async fn read_line_into_buf_preserves_partial_bytes_across_select_cancellation() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let mut buf = Vec::new();
+
+        writer.write_all(b"TRLY1 PO").await.unwrap();
+        let cancelled = tokio::select! {
+            _ = read_line_into_buf(&mut reader, &mut buf) => false,
+            _ = tokio::time::sleep(Duration::from_millis(20)) => true,
+        };
+        assert!(cancelled, "incomplete line should wait and get cancelled");
+        assert_eq!(buf, b"TRLY1 PO");
+
+        writer.write_all(b"NG\nTRLY1 PING\n").await.unwrap();
+        let line1 = read_line_into_buf(&mut reader, &mut buf).await.unwrap();
+        assert_eq!(line1, "TRLY1 PONG");
+        assert!(buf.is_empty(), "must not consume past newline: {buf:?}");
+
+        let line2 = read_line_into_buf(&mut reader, &mut buf).await.unwrap();
+        assert_eq!(line2, "TRLY1 PING");
+
+        // Exact max-length line (511 ASCII bytes + '\n' = 512 bytes) succeeds.
+        let exact_max = format!("{}\n", "a".repeat(RELAY_MAX_LINE_BYTES - 1));
+        writer.write_all(exact_max.as_bytes()).await.unwrap();
+        let got_max = read_line_into_buf(&mut reader, &mut buf).await.unwrap();
+        assert_eq!(got_max.len(), RELAY_MAX_LINE_BYTES - 1);
+
+        // 512 bytes without '\n' triggers TooLong.
+        let too_long = "b".repeat(RELAY_MAX_LINE_BYTES);
+        writer.write_all(too_long.as_bytes()).await.unwrap();
+        assert!(matches!(
+            read_line_into_buf(&mut reader, &mut buf).await,
+            Err(LineReadError::TooLong)
+        ));
+    }
+
+    #[tokio::test]
+    async fn host_register_preserves_partial_pong_across_incoming_dispatch() {
+        let cfg = RelayServerConfig {
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let (addr, shutdown, handle) = spawn_test_relay(cfg).await;
+        let addr_str = addr.to_string();
+
+        let mut host = TcpStream::connect(addr).await.unwrap();
+        host.write_all(b"TRLY1 REGISTER tdev_split -\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_line_bounded(&mut host).await.unwrap(),
+            "TRLY1 REGISTERED"
+        );
+
+        // Send partial PONG before triggering an INCOMING rendezvous in select!.
+        host.write_all(b"TRLY1 PO").await.unwrap();
+        host.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let dial_addr = addr_str.clone();
+        let dial_task = tokio::spawn(async move {
+            relay_dial(
+                &dial_addr,
+                "tdev_split",
+                RelayChannel::Control,
+                None,
+                RELAY_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        });
+
+        let incoming = read_line_bounded(&mut host).await.unwrap();
+        let rdv = incoming
+            .strip_prefix("TRLY1 INCOMING ")
+            .and_then(|rest| rest.strip_suffix(" control"))
+            .expect("incoming control line")
+            .to_string();
+
+        // Now complete the partial PONG; framing must remain intact.
+        host.write_all(b"NG\n").await.unwrap();
+        host.flush().await.unwrap();
+
+        let _accepted = relay_accept(&addr_str, &rdv, None, RELAY_HANDSHAKE_TIMEOUT)
+            .await
+            .unwrap();
+        let _dialed = dial_task.await.unwrap().unwrap();
+
+        let _ = shutdown.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn saturated_semaphore_drops_excess_connections_promptly_and_bounds_send_err_shutdown() {
+        let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain_listener.local_addr().unwrap();
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let (server_config, _root) = tls_test_server();
+        let (tx, rx) = watch::channel(false);
+        let stats = Arc::new(RelayServerStats::default());
+        let cfg = RelayServerConfig {
+            max_connections: 1,
+            ping_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let handle = tokio::spawn(run_relay_server_with_tls(
+            plain_listener,
+            Some((tls_listener, server_config)),
+            cfg,
+            rx,
+            stats,
+        ));
+
+        // Hold the sole semaphore permit with an active registered host.
+        let mut holder = TcpStream::connect(plain_addr).await.unwrap();
+        holder
+            .write_all(b"TRLY1 REGISTER tdev_holder -\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_line_bounded(&mut holder).await.unwrap(),
+            "TRLY1 REGISTERED"
+        );
+
+        // Excess plaintext and TLS-port connections must be dropped promptly.
+        let mut excess_plain = TcpStream::connect(plain_addr).await.unwrap();
+        let plain_res =
+            tokio::time::timeout(Duration::from_secs(1), read_line_bounded(&mut excess_plain))
+                .await
+                .expect("excess plaintext connection must be dropped promptly");
+        assert!(matches!(
+            plain_res,
+            Err(LineReadError::Eof | LineReadError::Io(_))
+        ));
+
+        let mut excess_tls = TcpStream::connect(tls_addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let tls_res = tokio::time::timeout(Duration::from_secs(1), excess_tls.read(&mut byte))
+            .await
+            .expect("excess TLS connection must be dropped promptly");
+        assert!(matches!(tls_res, Ok(0) | Err(_)));
+
+        // Releasing the permit restores capacity for a subsequent host.
+        drop(holder);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut recovered = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(ctrl) = relay_register(
+                &plain_addr.to_string(),
+                "tdev_recovered",
+                None,
+                Duration::from_millis(250),
+            )
+            .await
+            {
+                recovered = Some(ctrl);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            recovered.is_some(),
+            "capacity must recover once permit is dropped"
+        );
+
+        // Verify send_err shutdown timeout bounds slowloris shutdown stalls.
+        struct SlowShutdownStream {
+            written: Vec<u8>,
+        }
+        impl AsyncRead for SlowShutdownStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for SlowShutdownStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let mut slow: RelayIo = Box::new(SlowShutdownStream {
+            written: Vec::new(),
+        });
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            RELAY_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
+            send_err(&mut slow, "malformed"),
+        )
+        .await
+        .expect("send_err must bound slow shutdown");
+        assert!(started.elapsed() < RELAY_SHUTDOWN_TIMEOUT + Duration::from_secs(2));
+
+        drop(recovered);
+        let _ = tx.send(true);
+        let _ = handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bridge_streams_flushes_writes_and_cancels_paired_half_on_error() {
+        struct BufferedFlushStream {
+            pending: Vec<u8>,
+            flushed_tx: mpsc::UnboundedSender<Vec<u8>>,
+        }
+        impl AsyncRead for BufferedFlushStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for BufferedFlushStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.pending.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if !self.pending.is_empty() {
+                    let batch = std::mem::take(&mut self.pending);
+                    let _ = self.flushed_tx.send(batch);
+                }
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct FailingReadStream;
+        impl AsyncRead for FailingReadStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "simulated read error",
+                )))
+            }
+        }
+        impl AsyncWrite for FailingReadStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Verify copy_half flushes writes promptly even before EOF.
+        let (mut src_writer, src_reader) = tokio::io::duplex(256);
+        let (flushed_tx, mut flushed_rx) = mpsc::unbounded_channel();
+        let sink = BufferedFlushStream {
+            pending: Vec::new(),
+            flushed_tx,
+        };
+        let stats = Arc::new(RelayServerStats::default());
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let start = tokio::time::Instant::now();
+        let copy_stats = stats.clone();
+        let copy_activity = last_activity_ms.clone();
+        let copy_task = tokio::spawn(async move {
+            copy_half(src_reader, sink, &copy_stats, &copy_activity, start).await
+        });
+        src_writer.write_all(b"flush-me").await.unwrap();
+        let flushed = tokio::time::timeout(Duration::from_secs(1), flushed_rx.recv())
+            .await
+            .expect("copy_half must flush without waiting for EOF")
+            .expect("flushed chunk");
+        assert_eq!(flushed, b"flush-me");
+        drop(src_writer);
+        assert!(copy_task.await.unwrap().is_ok());
+
+        // Verify error in one bridge direction cancels and closes the paired half cleanly.
+        let (mut peer_end, host_bridge_end) = tokio::io::duplex(256);
+        let state = RelayState {
+            cfg: RelayServerConfig {
+                idle_tunnel_timeout: Duration::from_secs(60),
+                ..Default::default()
+            },
+            stats: Arc::new(RelayServerStats::default()),
+            conn_semaphore: Arc::new(Semaphore::new(4)),
+            next_conn_id: AtomicU64::new(1),
+            hosts: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+        };
+        let (_tx, rx) = watch::channel(false);
+        let bridge_addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            bridge_streams(
+                Box::new(FailingReadStream),
+                Box::new(host_bridge_end),
+                bridge_addr,
+                &state,
+                rx,
+            ),
+        )
+        .await
+        .expect("error in one half must cancel paired half immediately");
+        let mut buf = [0u8; 1];
+        assert_eq!(peer_end.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(state.stats.active_tunnels.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn low_latency_configuration_sets_tcp_nodelay_for_plain_and_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (plain_client, plain_server) =
+            tokio::join!(TcpStream::connect(addr), listener.accept());
+        let plain_client = plain_client.unwrap();
+        let (plain_server, _) = plain_server.unwrap();
+        plain_client.set_nodelay(false).unwrap();
+        plain_server.set_nodelay(false).unwrap();
+        configure_accepted_relay_tcp(&plain_server);
+        assert!(plain_server.nodelay().unwrap());
+
+        let plain_relay = RelayStream::Plain(plain_client);
+        plain_relay.configure_low_latency();
+        let RelayStream::Plain(ref inner_plain) = plain_relay else {
+            unreachable!();
+        };
+        assert!(inner_plain.nodelay().unwrap());
+
+        // Verify TLS accepted socket & RelayStream::Tls::configure_low_latency.
+        let (server_config, root) = tls_test_server();
+        let client_config = tls_test_client(root);
+        let acceptor = TlsAcceptor::from(server_config);
+        let connector = TlsConnector::from(client_config);
+
+        let accept_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            sock.set_nodelay(false).unwrap();
+            configure_accepted_relay_tcp(&sock);
+            let tls = acceptor.accept(sock).await.unwrap();
+            assert!(tls.get_ref().0.nodelay().unwrap());
+            tls
+        });
+
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        client_sock.set_nodelay(false).unwrap();
+        let server_name = ServerName::try_from("localhost".to_string()).unwrap();
+        let client_tls = connector.connect(server_name, client_sock).await.unwrap();
+        assert!(!client_tls.get_ref().0.nodelay().unwrap());
+        let tls_relay = RelayStream::Tls(Box::new(client_tls));
+        tls_relay.configure_low_latency();
+        let RelayStream::Tls(ref inner_tls) = tls_relay else {
+            unreachable!();
+        };
+        assert!(inner_tls.get_ref().0.nodelay().unwrap());
+
+        let _server_tls = accept_task.await.unwrap();
     }
 }
