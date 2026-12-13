@@ -578,16 +578,17 @@ fn is_symlink_or_reparse(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return true;
     };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
-        if crate::store::is_windows_reparse_point(path).unwrap_or(true) {
+        if meta.file_type().is_symlink() {
             return true;
         }
+        crate::store::is_windows_reparse_point(path).unwrap_or(true)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn find_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -1517,12 +1518,22 @@ mod tests {
         ] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let user_override = data_dir.join("uxplay.exe");
-        let data_bin_exe = data_bin.join("uxplay-mini.exe");
-        let user_path_exe = user_path_dir.join("uxplay.exe");
-        let pd_evil_exe = pd_evil.join("uxplay.exe");
-        let pf_exe = pf_tetherly.join("uxplay-mini.exe");
-        let pd_tetherly_exe = pd_tetherly.join("uxplay.exe");
+        let bin_mini = if cfg!(windows) {
+            "uxplay-mini.exe"
+        } else {
+            "uxplay-mini"
+        };
+        let bin_std = if cfg!(windows) {
+            "uxplay.exe"
+        } else {
+            "uxplay"
+        };
+        let user_override = data_dir.join(bin_std);
+        let data_bin_exe = data_bin.join(bin_mini);
+        let user_path_exe = user_path_dir.join(bin_std);
+        let pd_evil_exe = pd_evil.join(bin_std);
+        let pf_exe = pf_tetherly.join(bin_mini);
+        let pd_tetherly_exe = pd_tetherly.join(bin_std);
         for f in [
             &user_override,
             &data_bin_exe,
@@ -1548,7 +1559,7 @@ mod tests {
             .join("..")
             .join("..")
             .join("user_appdata")
-            .join("uxplay.exe");
+            .join(bin_std);
         assert!(verify_airplay_binary_with_policy(&traversal, true, false, &roots).is_err());
         assert!(detect_airplay_binary_with_policy(
             Some(user_override.to_str().unwrap()),
