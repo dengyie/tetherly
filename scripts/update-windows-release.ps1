@@ -113,6 +113,141 @@ function Resolve-TetherlyDataDir {
     return 'C:\ProgramData\tetherly'
 }
 
+function Test-IsLocalSystemProcess {
+    param([object]$ProcCim)
+    if (-not $ProcCim) {
+        return $false
+    }
+    try {
+        $sidRes = Invoke-CimMethod -InputObject $ProcCim -MethodName GetOwnerSid -ErrorAction Stop
+        if ($sidRes -and $sidRes.Sid -eq 'S-1-5-18') {
+            return $true
+        }
+    } catch {
+        # Fall back to owner name
+    }
+    try {
+        $ownerRes = Invoke-CimMethod -InputObject $ProcCim -MethodName GetOwner -ErrorAction Stop
+        if ($ownerRes -and $ownerRes.User -eq 'SYSTEM') {
+            return $true
+        }
+    } catch {
+        # Ignore
+    }
+    return $false
+}
+
+function Resolve-SystemUpdatesDir {
+    param(
+        [string]$DataDir,
+        [bool]$IsLocalSystem
+    )
+    if ($IsLocalSystem) {
+        $programData = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+            $env:ProgramData
+        } else {
+            'C:\ProgramData'
+        }
+        return (Join-Path $programData 'Tetherly\updates')
+    }
+    return (Join-Path $DataDir 'updates')
+}
+
+function Ensure-SystemOwnedUpdatesDir {
+    param([string]$UpdatesDir)
+    $parentDir = Split-Path -Parent $UpdatesDir
+    if (-not (Test-Path -LiteralPath $parentDir)) {
+        New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+    }
+    $created = $false
+    if (-not (Test-Path -LiteralPath $UpdatesDir)) {
+        New-Item -ItemType Directory -Force -Path $UpdatesDir | Out-Null
+        $created = $true
+    }
+    $item = Get-Item -LiteralPath $UpdatesDir -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point at system updates directory: $UpdatesDir"
+    }
+    $acl = Get-Acl -LiteralPath $UpdatesDir
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    $needsHardening = $created -or ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) -or (-not $acl.AreAccessRulesProtected)
+    if (-not $needsHardening) {
+        foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq [System.Security.AccessControlType]::Allow -and
+                $rule.IdentityReference -ne $sysSid -and
+                $rule.IdentityReference -ne $adminSid) {
+                $needsHardening = $true
+                break
+            }
+        }
+    }
+    if ($needsHardening) {
+        $newAcl = New-Object System.Security.AccessControl.DirectorySecurity
+        $newAcl.SetAccessRuleProtection($true, $false)
+        if ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) {
+            $newAcl.SetOwner($adminSid)
+        }
+        $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        $prop = [System.Security.AccessControl.PropagationFlags]::None
+        $allow = [System.Security.AccessControl.AccessControlType]::Allow
+        $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', $inherit, $prop, $allow)))
+        $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, 'FullControl', $inherit, $prop, $allow)))
+        Set-Acl -LiteralPath $UpdatesDir -AclObject $newAcl
+    }
+}
+
+function Get-ProtectedProcessSnapshot {
+    $rows = @()
+    $procNames = @('easytier-core', 'komari-agent', 'verge-mihomo', 'SRBMiner-MULTI')
+    $live = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $procNames -contains [IO.Path]::GetFileNameWithoutExtension($_.Name) })
+    foreach ($p in $live) {
+        $rows += [pscustomobject]@{
+            process_name = [IO.Path]::GetFileNameWithoutExtension($p.Name)
+            pid          = [int]$p.ProcessId
+            start_ticks  = [long]$p.CreationDate.ToUniversalTime().Ticks
+        }
+    }
+    $sshdService = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+    if ($sshdService -and $sshdService.State -eq 'Running' -and [int]$sshdService.ProcessId -gt 0) {
+        $sshdProc = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f [int]$sshdService.ProcessId) -ErrorAction SilentlyContinue
+        if ($sshdProc) {
+            $rows += [pscustomobject]@{
+                process_name = 'sshd'
+                pid          = [int]$sshdProc.ProcessId
+                start_ticks  = [long]$sshdProc.CreationDate.ToUniversalTime().Ticks
+            }
+        }
+    }
+    return @($rows)
+}
+
+function Assert-ProtectedProcessesIntact {
+    param([object[]]$Before)
+    if (-not $Before -or $Before.Count -eq 0) {
+        return
+    }
+    $after = Get-ProtectedProcessSnapshot
+    $missing = @()
+    foreach ($b in $Before) {
+        $match = $after | Where-Object {
+            $_.process_name -eq $b.process_name -and $_.pid -eq $b.pid -and $_.start_ticks -eq $b.start_ticks
+        } | Select-Object -First 1
+        if (-not $match) {
+            $missing += ("{0} PID={1} start_ticks={2}" -f $b.process_name, $b.pid, $b.start_ticks)
+        }
+    }
+    if ($missing.Count -gt 0) {
+        throw ("Protected process instances stopped or changed (PID reuse/restart): " + ($missing -join ', '))
+    }
+    foreach ($name in ($Before | Select-Object -ExpandProperty process_name -Unique)) {
+        $pids = @($Before | Where-Object { $_.process_name -eq $name } | ForEach-Object { $_.pid } | Sort-Object)
+        Write-Host ("    {0} intact: [{1}]" -f $name, ($pids -join ', '))
+    }
+}
+
 function Parse-Sha256Sums {
     param([string]$SumsPath)
     if (-not (Test-Path -LiteralPath $SumsPath)) {
@@ -226,22 +361,29 @@ $oldProcCim = Get-CimInstance Win32_Process |
     Select-Object -First 1
 
 $DataDir = Resolve-TetherlyDataDir -LiveProcCim $oldProcCim
-$UpdatesDir = Join-Path $DataDir 'updates'
+$isLocalSystem = if ($oldProcCim) {
+    Test-IsLocalSystemProcess -ProcCim $oldProcCim
+} else {
+    # Script #Requires -RunAsAdministrator: fresh bootstrap registers TetherlySystemLauncher as LocalSystem.
+    $true
+}
+$UpdatesDir = Resolve-SystemUpdatesDir -DataDir $DataDir -IsLocalSystem $isLocalSystem
 $ReleaseDir = Join-Path $UpdatesDir "release-$Tag"
-New-Item -ItemType Directory -Force -Path $UpdatesDir | Out-Null
+if ($isLocalSystem) {
+    Ensure-SystemOwnedUpdatesDir -UpdatesDir $UpdatesDir
+} else {
+    New-Item -ItemType Directory -Force -Path $UpdatesDir | Out-Null
+}
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
 Write-Host "==> DataDir: $DataDir"
+Write-Host "==> UpdatesDir: $UpdatesDir (LocalSystem=$isLocalSystem)"
 Write-Host "==> Release Cache: $ReleaseDir"
 
-Write-Host '==> Recording live protected processes...'
-$protectedBefore = @{}
-foreach ($name in $ProtectedNames) {
-    $pids = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id | Sort-Object)
-    if ($pids.Count -gt 0) {
-        $protectedBefore[$name] = $pids
-        Write-Host ("    {0}: [{1}]" -f $name, ($pids -join ', '))
-    }
+Write-Host '==> Recording live protected processes (PID + CreationDate.Ticks)...'
+$protectedBefore = Get-ProtectedProcessSnapshot
+foreach ($procEntry in $protectedBefore) {
+    Write-Host ("    {0}: PID={1} start_ticks={2}" -f $procEntry.process_name, $procEntry.pid, $procEntry.start_ticks)
 }
 
 $sumsPath = Ensure-ReleaseAsset -AssetName 'SHA256SUMS' -DestDir $ReleaseDir -ReleaseTag $Tag -RepoSlug $Repo -LocalStagingDir $StagingDir -DigestMap $null
@@ -276,8 +418,8 @@ $oldSha256 = $null
 
 if ($oldProcCim) {
     $procObj = Get-Process -Id $oldProcCim.ProcessId -ErrorAction Stop
-    $oldPid = [int]$procObj.Id
-    $oldStartTicks = $procObj.StartTime.ToUniversalTime().Ticks
+    $oldPid = [int]$oldProcCim.ProcessId
+    $oldStartTicks = [long]$oldProcCim.CreationDate.ToUniversalTime().Ticks
     $oldExe = if ($procObj.Path) { $procObj.Path } else { $oldProcCim.ExecutablePath }
     if (-not $oldExe) {
         throw 'Could not resolve executable path of running tetherly.exe'
@@ -290,42 +432,14 @@ if ($oldProcCim) {
     Write-Host '    No live Session-1 tetherly.exe found; will bootstrap into Program Files.'
 }
 
-if (-not $SkipShellMsi -and $msiDownload) {
-    Write-Host "==> Installing Tauri desktop shell via $msiAsset..."
-    Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 300
-    $tempMsi = Join-Path $env:TEMP ("tetherly-shell-$Tag.msi")
-    $msiLog = Join-Path $env:TEMP ("tetherly-shell-$Tag.msi.log")
-    Copy-Item -LiteralPath $msiDownload -Destination $tempMsi -Force
-    try {
-        $msiProc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $tempMsi, '/qn', '/norestart', '/l*v', $msiLog) -Wait -PassThru
-        if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) {
-            throw "msiexec failed with exit code $($msiProc.ExitCode) (see $msiLog)"
-        }
-    } finally {
-        Remove-Item -LiteralPath $tempMsi -Force -ErrorAction SilentlyContinue
-    }
-    $schemeCmd = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
-    $resolvedShell = Resolve-RegisteredShellPath -CommandLine $schemeCmd
-    if (-not $resolvedShell) {
-        throw "Unexpected tetherly:// URL handler after MSI install: '$schemeCmd'"
-    }
-    Write-Host "    MSI exit=$($msiProc.ExitCode), tetherly:// -> $schemeCmd (resolved: $resolvedShell)"
-}
-
-Write-Host '==> Deploying tetherly-cli.exe...'
-foreach ($dir in $targetDirs) {
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    Copy-Item -LiteralPath $cliDownload -Destination (Join-Path $dir 'tetherly-cli.exe') -Force
-}
-
 $stagedExe = Join-Path $UpdatesDir "tetherly-$Tag.exe"
 Copy-Item -LiteralPath $daemonDownload -Destination $stagedExe -Force
 
-$headers = Get-DaemonAuthHeaders -DataDir $DataDir
+$headers = $null
 $upgradeStartedUtc = [DateTime]::UtcNow
 
 if ($oldPid) {
+    $headers = Get-DaemonAuthHeaders -DataDir $DataDir
     Write-Host '==> Triggering atomic NTFS hot-swap via POST /api/v1/system/restart...'
     $restartBody = @{ replacement_path = $stagedExe } | ConvertTo-Json -Compress
     $restartResp = Invoke-RestMethod -Uri "http://127.0.0.1:$UiPort/api/v1/system/restart" -Method Post -Headers $headers -Body $restartBody -ContentType 'application/json' -TimeoutSec 5
@@ -335,7 +449,8 @@ if ($oldPid) {
     }
 
     for ($w = 0; $w -lt 20; $w++) {
-        if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {
+        $stillOld = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $oldPid) -ErrorAction SilentlyContinue
+        if (-not $stillOld -or ([long]$stillOld.CreationDate.ToUniversalTime().Ticks -ne $oldStartTicks)) {
             break
         }
         Start-Sleep -Milliseconds 200
@@ -369,16 +484,13 @@ for ($i = 0; $i -lt 50; $i++) {
         $h = Invoke-RestMethod -Uri "http://127.0.0.1:$UiPort/api/v1/health" -TimeoutSec 2 -ErrorAction Stop
         $s = Invoke-RestMethod -Uri "http://127.0.0.1:$UiPort/api/v1/system" -Headers $freshHeaders -TimeoutSec 2 -ErrorAction Stop
         if ($d -and $h.ok -and $s.pid -and ([string]$h.version -eq $ExpectedVersion)) {
-            $pNow = Get-Process -Id $d.ProcessId -ErrorAction SilentlyContinue
-            if ($pNow) {
-                $ticksNow = $pNow.StartTime.ToUniversalTime().Ticks
-                if ((-not $oldPid) -or (([int]$s.pid -ne $oldPid) -and ($ticksNow -ne $oldStartTicks))) {
-                    $newPid = [int]$s.pid
-                    $liveVersion = [string]$h.version
-                    $headers = $freshHeaders
-                    $ready = $true
-                    break
-                }
+            $ticksNow = [long]$d.CreationDate.ToUniversalTime().Ticks
+            if ((-not $oldPid) -or (([int]$s.pid -ne $oldPid) -and ($ticksNow -ne $oldStartTicks))) {
+                $newPid = [int]$s.pid
+                $liveVersion = [string]$h.version
+                $headers = $freshHeaders
+                $ready = $true
+                break
             }
         }
     } catch {
@@ -396,6 +508,7 @@ if (-not $ready) {
             Write-Host ('    Diagnostics - last_crash.json: ' + (Get-Content -Raw -LiteralPath $crashJsonPath))
         }
     }
+    $rollbackNote = 'no previous binary to roll back'
     if ($oldExe -and $oldSha256) {
         Write-Warning 'New daemon did not pass health gate within timeout; rolling back to previous binary...'
         Get-Process -Name 'tetherly' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -406,12 +519,65 @@ if (-not $ready) {
         if ($backup) {
             Move-Item -LiteralPath $backup.FullName -Destination $oldExe -Force
             Start-ScheduledTask -TaskName 'TetherlySystemLauncher' -ErrorAction SilentlyContinue
+            $rollbackHealthy = $false
+            for ($r = 0; $r -lt 20; $r++) {
+                Start-Sleep -Milliseconds 500
+                try {
+                    $rh = Invoke-RestMethod -Uri "http://127.0.0.1:$UiPort/api/v1/health" -TimeoutSec 2 -ErrorAction Stop
+                    if ($rh.ok) {
+                        $rollbackHealthy = $true
+                        break
+                    }
+                } catch {
+                    # Retry while rolled-back daemon boots
+                }
+            }
+            if ($rollbackHealthy) {
+                $rollbackNote = 'previous daemon restored and passed /api/v1/health'
+                Write-Warning "Rollback verified: $rollbackNote"
+            } else {
+                $rollbackNote = 'previous daemon restored, but /api/v1/health did not recover within 10s'
+                Write-Warning "Rollback warning: $rollbackNote"
+            }
+        } else {
+            $rollbackNote = 'matching tetherly.exe.old.* backup not found'
+            Write-Warning "Rollback failed: $rollbackNote"
         }
     }
-    throw "Upgrade to $Tag failed health gate."
+    Assert-ProtectedProcessesIntact -Before $protectedBefore
+    throw "Upgrade to $Tag failed health gate ($rollbackNote; CLI and MSI unchanged)."
 }
 
 Write-Host "==> Upgraded daemon ready: PID=$newPid, version=$liveVersion"
+
+Write-Host '==> Deploying tetherly-cli.exe...'
+foreach ($dir in $targetDirs) {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Copy-Item -LiteralPath $cliDownload -Destination (Join-Path $dir 'tetherly-cli.exe') -Force
+}
+
+if (-not $SkipShellMsi -and $msiDownload) {
+    Write-Host "==> Installing Tauri desktop shell via $msiAsset..."
+    Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+    $tempMsi = Join-Path $env:TEMP ("tetherly-shell-$Tag.msi")
+    $msiLog = Join-Path $env:TEMP ("tetherly-shell-$Tag.msi.log")
+    Copy-Item -LiteralPath $msiDownload -Destination $tempMsi -Force
+    try {
+        $msiProc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $tempMsi, '/qn', '/norestart', '/l*v', $msiLog) -Wait -PassThru
+        if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) {
+            throw "msiexec failed with exit code $($msiProc.ExitCode) (see $msiLog)"
+        }
+    } finally {
+        Remove-Item -LiteralPath $tempMsi -Force -ErrorAction SilentlyContinue
+    }
+    $schemeCmd = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
+    $resolvedShell = Resolve-RegisteredShellPath -CommandLine $schemeCmd
+    if (-not $resolvedShell) {
+        throw "Unexpected tetherly:// URL handler after MSI install: '$schemeCmd'"
+    }
+    Write-Host "    MSI exit=$($msiProc.ExitCode), tetherly:// -> $schemeCmd (resolved: $resolvedShell)"
+}
 
 if (-not (Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyContinue)) {
     Write-Host '==> Relaunching desktop tray shell as interactive user...'
@@ -443,15 +609,7 @@ if (-not (Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyCo
 }
 
 Write-Host '==> Verifying protected processes intact...'
-foreach ($name in $protectedBefore.Keys) {
-    $pidsAfter = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id | Sort-Object)
-    $beforeStr = ($protectedBefore[$name] -join ',')
-    $afterStr = ($pidsAfter -join ',')
-    if ($beforeStr -ne $afterStr) {
-        throw "Protected process $name changed PIDs! Before=[$beforeStr] After=[$afterStr]"
-    }
-    Write-Host "    $name intact: [$afterStr]"
-}
+Assert-ProtectedProcessesIntact -Before $protectedBefore
 
 $devicesResp = Invoke-RestMethod -Uri "http://127.0.0.1:$UiPort/api/v1/devices" -Headers $headers -TimeoutSec 5
 $devicesList = if ($devicesResp.PSObject.Properties['devices']) { @($devicesResp.devices) } else { @($devicesResp) }

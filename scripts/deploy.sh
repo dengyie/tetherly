@@ -48,22 +48,27 @@ usage() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --target)
+            [ $# -ge 2 ] || { echo "Error: $1 requires a value" >&2; exit 1; }
             TARGET="$2"
             shift 2
             ;;
         --tag)
+            [ $# -ge 2 ] || { echo "Error: $1 requires a value" >&2; exit 1; }
             TAG="$2"
             shift 2
             ;;
         --run-id)
+            [ $# -ge 2 ] || { echo "Error: $1 requires a value" >&2; exit 1; }
             RUN_ID="$2"
             shift 2
             ;;
         --remote-host)
+            [ $# -ge 2 ] || { echo "Error: $1 requires a value" >&2; exit 1; }
             REMOTE_HOST="$2"
             shift 2
             ;;
         --staging-dir)
+            [ $# -ge 2 ] || { echo "Error: $1 requires a value" >&2; exit 1; }
             STAGING_DIR="$2"
             shift 2
             ;;
@@ -153,15 +158,52 @@ install_client_mac() {
         pkill -x tetherly-shell 2>/dev/null || true
     fi
     # Never write over /Applications/Tetherly.app — that is the daemon bundle.
-    rm -rf "$dest.new"
+    local backup=""
+    rm -rf "$dest.new" "$dest.old.$$"
     ditto "$app" "$dest.new" || { hdiutil detach "$mnt" -quiet || true; return 1; }
     hdiutil detach "$mnt" -quiet || true
-    rm -rf "$dest" && mv "$dest.new" "$dest" || return 1
+    if [ -d "$dest" ]; then
+        backup="$dest.old.$$"
+        mv "$dest" "$backup" || { rm -rf "$dest.new"; return 1; }
+    fi
+    if ! mv "$dest.new" "$dest"; then
+        rm -rf "$dest.new"
+        [ -n "$backup" ] && [ -d "$backup" ] && mv "$backup" "$dest" || true
+        return 1
+    fi
     xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
     # Re-register so `tetherly://` resolves to the fresh bundle.
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$dest" >/dev/null 2>&1 || true
-    [ -n "$was_running" ] && open "$dest" || true
+    if [ -n "$was_running" ]; then
+        local launched=""
+        if open "$dest"; then
+            for _ in $(seq 1 20); do
+                if pgrep -x tetherly-shell >/dev/null 2>&1; then
+                    launched=1
+                    break
+                fi
+                sleep 0.25
+            done
+        fi
+        if [ -z "$launched" ]; then
+            echo "WARN: updated desktop client failed to launch; rolling back ${dest}..." >&2
+            if [ -n "$backup" ] && [ -d "$backup" ]; then
+                rm -rf "$dest"
+                mv "$backup" "$dest" || true
+                /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$dest" >/dev/null 2>&1 || true
+                open "$dest" >/dev/null 2>&1 || true
+            fi
+            return 1
+        fi
+    fi
+    [ -n "$backup" ] && [ -d "$backup" ] && rm -rf "$backup"
     echo "==> Desktop client installed: $(defaults read "$dest/Contents/Info" CFBundleShortVersionString)"
+}
+
+# Single-quote an arbitrary string as a PowerShell literal (escapes ' as '').
+ps_quote() {
+    local sq="'" dsq="''"
+    printf "'%s'" "${1//$sq/$dsq}"
 }
 
 win_ps() {
@@ -245,8 +287,68 @@ if (-not $dataDir) {
     }
 }
 if (-not $dataDir) { $dataDir = Join-Path $env:LOCALAPPDATA 'tetherly' }
-$updatesDir = Join-Path $dataDir 'updates'
-New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
+
+$isSystem = $false
+if ($d) {
+    try {
+        if ((Invoke-CimMethod -InputObject $d -MethodName GetOwnerSid -ErrorAction Stop).Sid -eq 'S-1-5-18') { $isSystem = $true }
+    } catch {}
+    if (-not $isSystem) {
+        try {
+            if ((Invoke-CimMethod -InputObject $d -MethodName GetOwner -ErrorAction Stop).User -eq 'SYSTEM') { $isSystem = $true }
+        } catch {}
+    }
+} elseif (Get-ScheduledTask -TaskName 'TetherlySystemLauncher' -ErrorAction SilentlyContinue) {
+    $isSystem = $true
+}
+
+if ($isSystem) {
+    $progData = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { $env:ProgramData } else { 'C:\ProgramData' }
+    $updatesDir = Join-Path $progData 'Tetherly\updates'
+    $parentDir = Split-Path -Parent $updatesDir
+    if (-not (Test-Path -LiteralPath $parentDir)) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null }
+    $created = $false
+    if (-not (Test-Path -LiteralPath $updatesDir)) {
+        New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
+        $created = $true
+    }
+    $item = Get-Item -LiteralPath $updatesDir -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point at system updates directory: $updatesDir"
+    }
+    $acl = Get-Acl -LiteralPath $updatesDir
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    $needsHardening = $created -or ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) -or (-not $acl.AreAccessRulesProtected)
+    if (-not $needsHardening) {
+        foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+                $rule.IdentityReference -ne $sysSid -and
+                $rule.IdentityReference -ne $adminSid) {
+                $needsHardening = $true
+                break
+            }
+        }
+    }
+    if ($needsHardening) {
+        $newAcl = New-Object System.Security.AccessControl.DirectorySecurity
+        $newAcl.SetAccessRuleProtection($true, $false)
+        if ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) {
+            $newAcl.SetOwner($adminSid)
+        }
+        $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        $prop = [System.Security.AccessControl.PropagationFlags]::None
+        $allow = [System.Security.AccessControl.AccessControlType]::Allow
+        $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', $inherit, $prop, $allow)))
+        $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, 'FullControl', $inherit, $prop, $allow)))
+        Set-Acl -LiteralPath $updatesDir -AclObject $newAcl
+    }
+} else {
+    $updatesDir = Join-Path $dataDir 'updates'
+    New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
+}
+
 $exePath = if ($d) { (Get-Process -Id $d.ProcessId -ErrorAction SilentlyContinue).Path } else { $null }
 if (-not $exePath) {
     $taskExe = (Get-ScheduledTask -TaskName TetherlySystemLauncher -ErrorAction SilentlyContinue).Actions | Select-Object -First 1 -ExpandProperty Execute
@@ -258,6 +360,7 @@ if (-not $exePath) { $exePath = Join-Path $env:ProgramFiles 'Tetherly\tetherly.e
     updates_dir = $updatesDir
     scp_updates_dir = ($updatesDir -replace '\\', '/')
     daemon_exe = $exePath
+    is_system = $isSystem
 } | ConvertTo-Json -Compress
 PS1
 )
@@ -267,6 +370,7 @@ PS1
 install_client_windows() {
     [ -n "$TAG" ] || { echo "==> Skipping desktop client install (no release tag)."; return 0; }
     local ver="${TAG#v}" msi msi_name ps out paths_json win_updates scp_updates win_daemon_exe
+    local ps_src ps_daemon_exe
     msi_name="Tetherly_${ver}_x64_en-US.msi"
     msi="$TMP_DIR/$msi_name"
     echo "==> Installing desktop client ${TAG} on ${REMOTE_HOST}..."
@@ -281,10 +385,12 @@ install_client_windows() {
     win_updates=$(printf '%s' "$paths_json" | jq -r '.updates_dir')
     scp_updates=$(printf '%s' "$paths_json" | jq -r '.scp_updates_dir')
     win_daemon_exe=$(printf '%s' "$paths_json" | jq -r '.daemon_exe')
+    [ -n "$win_updates" ] && [ -n "$scp_updates" ] || { echo "Error: failed to resolve Windows updates dir." >&2; return 1; }
     scp -q "$msi" "${REMOTE_HOST}:${scp_updates}/${msi_name}" || return 1
     # perMachine MSI: the elevated ssh session can install it silently.
     # Copy to a local Temp path before msiexec and clean up exact temp artifacts afterwards.
-    ps="\$ErrorActionPreference='Stop'; \$ProgressPreference='SilentlyContinue'; Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue | Where-Object { \$_.Path -and (Get-Item -LiteralPath \$_.Path).FullName -like '*\\tetherly-shell.exe' } | Stop-Process -Force; \$src='${win_updates}\\${msi_name}'; \$m=Join-Path \$env:TEMP 'tetherly-client-install.msi'; \$l=Join-Path \$env:TEMP 'tetherly-client-install.log'; Copy-Item -LiteralPath \$src -Destination \$m -Force; \$p=Start-Process msiexec.exe -ArgumentList @('/i',\$m,'/qn','/norestart','/l*v',\$l) -Wait -PassThru; Remove-Item -LiteralPath \$m,\$src -Force -ErrorAction SilentlyContinue; \$cmd=(Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\\tetherly\\shell\\open\\command' -ErrorAction SilentlyContinue).'(default)'; \$exe=if (\$cmd -match '^\"([^\"]+)\"') { \$Matches[1] } else { '' }; \$name=if (\$exe -and (Test-Path -LiteralPath \$exe)) { (Get-Item -LiteralPath \$exe).FullName } else { 'missing' }; Write-Output ('msi_exit=' + \$p.ExitCode + ' scheme=' + \$name)"
+    ps_src=$(ps_quote "${win_updates}\\${msi_name}")
+    ps="\$ErrorActionPreference='Stop'; \$ProgressPreference='SilentlyContinue'; Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue | Where-Object { \$_.Path -and (Get-Item -LiteralPath \$_.Path).FullName -like '*\\tetherly-shell.exe' } | Stop-Process -Force; \$src=${ps_src}; \$m=Join-Path \$env:TEMP 'tetherly-client-install.msi'; \$l=Join-Path \$env:TEMP 'tetherly-client-install.log'; Copy-Item -LiteralPath \$src -Destination \$m -Force; \$p=Start-Process msiexec.exe -ArgumentList @('/i',\$m,'/qn','/norestart','/l*v',\$l) -Wait -PassThru; Remove-Item -LiteralPath \$m,\$src -Force -ErrorAction SilentlyContinue; \$cmd=(Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\\tetherly\\shell\\open\\command' -ErrorAction SilentlyContinue).'(default)'; \$exe=if (\$cmd -match '^\"([^\"]+)\"') { \$Matches[1] } else { '' }; \$name=if (\$exe -and (Test-Path -LiteralPath \$exe)) { (Get-Item -LiteralPath \$exe).FullName } else { 'missing' }; Write-Output ('msi_exit=' + \$p.ExitCode + ' scheme=' + \$name)"
     out=$(win_ps "$ps") || return 1
     echo "$out"
     case "$out" in
@@ -316,7 +422,8 @@ PS1
 )
     out=$(win_ps "$ps") || out="relaunch=ssh-failed"
     echo "==> Client relaunch: $out"
-    ps="\$ProgressPreference='SilentlyContinue'; \$exe='${win_daemon_exe}'; \$o=Join-Path \$env:TEMP 'tetherly-svc.out'; \$e=Join-Path \$env:TEMP 'tetherly-svc.err'; \$p = Start-Process -FilePath \$exe -ArgumentList 'service','install','--json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput \$o -RedirectStandardError \$e; \$r = ((Get-Content \$o,\$e -ErrorAction SilentlyContinue) -join ' ').Trim(); Remove-Item -LiteralPath \$o,\$e -Force -ErrorAction SilentlyContinue; Write-Output \"exit=\$(\$p.ExitCode) \$r\""
+    ps_daemon_exe=$(ps_quote "${win_daemon_exe}")
+    ps="\$ProgressPreference='SilentlyContinue'; \$exe=${ps_daemon_exe}; \$o=Join-Path \$env:TEMP 'tetherly-svc.out'; \$e=Join-Path \$env:TEMP 'tetherly-svc.err'; \$p = Start-Process -FilePath \$exe -ArgumentList 'service','install','--json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput \$o -RedirectStandardError \$e; \$r = ((Get-Content \$o,\$e -ErrorAction SilentlyContinue) -join ' ').Trim(); Remove-Item -LiteralPath \$o,\$e -Force -ErrorAction SilentlyContinue; Write-Output \"exit=\$(\$p.ExitCode) \$r\""
     out=$(win_ps "$ps") || out="(service install ssh failed — verify autostart manually)"
     echo "==> Daemon autostart: $out"
 }
@@ -334,10 +441,10 @@ deploy_mac() {
     MAC_VIEWER="$TMP_DIR/tetherly-viewer-macos-arm64"
     if [ -n "$STAGING_DIR" ]; then
         echo "==> Using pre-staged macOS assets from ${STAGING_DIR}..."
-        cp "$STAGING_DIR"/tetherly-macos-arm64 "$MAC_BIN"
+        cp "$STAGING_DIR/tetherly-macos-arm64" "$MAC_BIN"
         [ -f "$STAGING_DIR/tetherly-viewer-macos-arm64" ] && \
-            cp "$STAGING_DIR"/tetherly-viewer-macos-arm64 "$MAC_VIEWER"
-        cp "$STAGING_DIR"/SHA256SUMS "$TMP_DIR/SHA256SUMS"
+            cp "$STAGING_DIR/tetherly-viewer-macos-arm64" "$MAC_VIEWER"
+        cp "$STAGING_DIR/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
     elif [ -n "$RUN_ID" ]; then
         echo "==> Fetching macOS binary from GitHub Actions run ${RUN_ID}..."
         gh run download "$RUN_ID" -n "tetherly-macos-arm64" -D "$TMP_DIR" --skip-existing
@@ -376,26 +483,84 @@ deploy_mac() {
 
     chmod +x "$MAC_BIN"
 
+    local mac_app="/Applications/Tetherly.app"
+    local mac_backup="$TMP_DIR/Tetherly.app.backup"
+    if [ -d "$mac_app" ]; then
+        echo "==> Backing up existing ${mac_app} before packaging..."
+        rm -rf "$mac_backup"
+        ditto "$mac_app" "$mac_backup"
+    fi
+
+    TAG_ARGS=()
+    if [ -n "$TAG" ]; then
+        TAG_ARGS=(--tag "$TAG")
+    fi
+
+    rollback_mac_app() {
+        local reason="$1"
+        echo "Error: ${reason}" >&2
+        if [ -d "$mac_backup" ]; then
+            echo "==> Rolling back ${mac_app} from backup..." >&2
+            launchctl bootout "gui/$(id -u)/dev.tetherly.tetherly" >/dev/null 2>&1 || true
+            pkill -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1 || true
+            for _ in $(seq 1 20); do
+                pgrep -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1 || break
+                sleep 0.25
+            done
+            pkill -KILL -f "Tetherly.app/Contents/MacOS/Tetherly" >/dev/null 2>&1 || true
+            local restore_stage="${mac_app}.restoring.$$" failed_stage="${mac_app}.failed.$$"
+            rm -rf "$restore_stage" "$failed_stage"
+            if ditto "$mac_backup" "$restore_stage"; then
+                if [ -d "$mac_app" ]; then
+                    mv "$mac_app" "$failed_stage" || true
+                fi
+                if mv "$restore_stage" "$mac_app"; then
+                    rm -rf "$failed_stage"
+                else
+                    [ -d "$failed_stage" ] && [ ! -d "$mac_app" ] && mv "$failed_stage" "$mac_app" || true
+                    rm -rf "$restore_stage"
+                fi
+            fi
+            "$mac_app/Contents/MacOS/Tetherly" service install >/dev/null 2>&1 || true
+            launchctl kickstart -k "gui/$(id -u)/dev.tetherly.tetherly" >/dev/null 2>&1 || open "$mac_app" || true
+            for _ in $(seq 1 20); do
+                if curl -fsS "http://127.0.0.1:${LOCAL_PORT}/api/v1/health" 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+                    echo "==> macOS rollback verified: previous daemon recovered /api/v1/health." >&2
+                    return 0
+                fi
+                sleep 0.5
+            done
+            echo "FATAL: macOS rollback restored ${mac_app}, but daemon health did not recover." >&2
+        fi
+    }
+
     echo "==> Packaging /Applications/Tetherly.app with stable Designated Requirement..."
-    "$SCRIPT_DIR/package-macos-app.sh" --binary "$MAC_BIN" "${VIEWER_ARGS[@]}" --restart
+    if ! "$SCRIPT_DIR/package-macos-app.sh" --binary "$MAC_BIN" "${VIEWER_ARGS[@]}" "${TAG_ARGS[@]}" --restart; then
+        if ! curl -fsS "http://127.0.0.1:${LOCAL_PORT}/api/v1/health" 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+            rollback_mac_app "package-macos-app.sh failed and local daemon is unhealthy."
+        fi
+        exit 1
+    fi
 
     echo "==> Verifying local macOS health (this is a gate, not a print)..."
     # §169: the legacy `/api/*` surface is gone as of v0.2.64 — the open
     # `GET /api/v1/health` is the health gate (no token needed by design).
     health_ok=""
+    expected_mac_ver="${TAG#v}"
     for _ in $(seq 1 20); do
-        if curl -fsS "http://127.0.0.1:${LOCAL_PORT}/api/v1/health" 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+        health_resp=$(curl -fsS "http://127.0.0.1:${LOCAL_PORT}/api/v1/health" 2>/dev/null || true)
+        if printf '%s' "$health_resp" | jq -e --arg ver "$expected_mac_ver" '.ok == true and ($ver == "" or .version == $ver)' >/dev/null 2>&1; then
             health_ok=1
             break
         fi
         sleep 0.5
     done
     if [ -z "$health_ok" ]; then
-        echo "Error: macOS daemon did not become healthy after package+restart." >&2
+        rollback_mac_app "macOS daemon did not pass health/version check after package+restart."
         echo "       The app bundle may have failed to launch (codesign/TCC). Aborting before Windows deploy." >&2
         exit 1
     fi
-    curl -s "http://127.0.0.1:${LOCAL_PORT}/api/v1/health" | jq .
+    curl -fsS "http://127.0.0.1:${LOCAL_PORT}/api/v1/health" | jq .
     install_client_mac || echo "WARN: desktop client install failed on macOS; daemon deploy is unaffected." >&2
     echo "==> macOS deployment complete."
 }
@@ -441,15 +606,22 @@ deploy_windows() {
     WIN_UPDATES_DIR=$(printf '%s' "$PATHS_JSON" | jq -r '.updates_dir')
     SCP_UPDATES_DIR=$(printf '%s' "$PATHS_JSON" | jq -r '.scp_updates_dir')
     WIN_DAEMON_EXE=$(printf '%s' "$PATHS_JSON" | jq -r '.daemon_exe')
+    if [ -z "$WIN_DATA_DIR" ] || [ -z "$WIN_UPDATES_DIR" ] || [ -z "$SCP_UPDATES_DIR" ]; then
+        echo "Error: failed to resolve remote Windows paths on ${REMOTE_HOST}." >&2
+        exit 1
+    fi
     echo "==> Resolved remote Windows data_dir: ${WIN_DATA_DIR}"
+    echo "==> Resolved remote Windows updates_dir: ${WIN_UPDATES_DIR}"
 
     # Pre-deploy memory cleanup (v0.2.42): kills only hung sshd command sessions
     # and trims working sets; never touches protected processes and exits 2 if
     # any of them is gone. Staged into the dynamic updates dir (never assumes E:).
     echo "==> Cleaning Windows memory before deploy (stale ssh sessions + working-set trim)..."
     scp -q "$SCRIPT_DIR/win_memory_cleanup.ps1" "${REMOTE_HOST}:${SCP_UPDATES_DIR}/tetherly_win_memory_cleanup.ps1"
+    PS_CLEANUP_PATH=$(ps_quote "${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1")
+    PS_ALIVE_BEFORE=$(ps_quote "${ALIVE_BEFORE:-NONE}")
     set +e
-    win_ps "& '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Require '${ALIVE_BEFORE:-NONE}'; \$rc=\$LASTEXITCODE; Remove-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly_win_memory_cleanup.ps1' -Force -ErrorAction SilentlyContinue; exit \$rc"
+    win_ps "& ${PS_CLEANUP_PATH} -Require ${PS_ALIVE_BEFORE}; \$rc=\$LASTEXITCODE; Remove-Item -LiteralPath ${PS_CLEANUP_PATH} -Force -ErrorAction SilentlyContinue; exit \$rc"
     CLEAN_RC=$?
     set -e
     if [ "$CLEAN_RC" -eq 2 ]; then
@@ -464,10 +636,10 @@ deploy_windows() {
 
     if [ -n "$STAGING_DIR" ]; then
         echo "==> Using pre-staged assets from ${STAGING_DIR}..."
-        cp "$STAGING_DIR"/tetherly-windows-x86_64.exe "$WIN_BIN"
+        cp "$STAGING_DIR/tetherly-windows-x86_64.exe" "$WIN_BIN"
         [ -f "$STAGING_DIR/tetherly-cli-windows-x86_64.exe" ] && \
-            cp "$STAGING_DIR"/tetherly-cli-windows-x86_64.exe "$WIN_CLI"
-        cp "$STAGING_DIR"/SHA256SUMS "$TMP_DIR/SHA256SUMS"
+            cp "$STAGING_DIR/tetherly-cli-windows-x86_64.exe" "$WIN_CLI"
+        cp "$STAGING_DIR/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
     elif [ -n "$RUN_ID" ]; then
         echo "==> Fetching Windows binaries from GitHub Actions run ${RUN_ID}..."
         gh run download "$RUN_ID" -n "tetherly-windows-x86_64" -D "$TMP_DIR" --skip-existing
@@ -510,21 +682,23 @@ deploy_windows() {
     OLD_PROCESS=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.SessionId -ne 0 -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; if (\$d) { \$p=Get-Process -Id \$d.ProcessId -ErrorAction Stop; [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; path=\$p.Path} | ConvertTo-Json -Compress }" || true)
     OLD_PID=$(printf '%s' "$OLD_PROCESS" | jq -r '.pid // empty' 2>/dev/null || true)
     EXPECTED_VERSION="${TAG#v}"
+    PS_TOKEN_FILE=$(ps_quote "${WIN_DATA_DIR}\\api.token")
+    PS_STAGED_BIN=$(ps_quote "${WIN_UPDATES_DIR}\\${REMOTE_STAGING_NAME}")
+    PS_STAGED_CLI=$(ps_quote "${WIN_UPDATES_DIR}\\tetherly-cli.exe")
 
     if [ -n "$OLD_PID" ]; then
         OLD_START_TICKS=$(printf '%s' "$OLD_PROCESS" | jq -r '.start_ticks // empty')
         OLD_EXE=$(printf '%s' "$OLD_PROCESS" | jq -r '.path // empty')
-        OLD_SHA256=$(win_ps "(Get-FileHash -Algorithm SHA256 -LiteralPath '${OLD_EXE}').Hash.ToLowerInvariant()" | tr -d '\r\n')
+        PS_OLD_EXE=$(ps_quote "${OLD_EXE}")
+        OLD_SHA256=$(win_ps "(Get-FileHash -Algorithm SHA256 -LiteralPath ${PS_OLD_EXE}).Hash.ToLowerInvariant()" | tr -d '\r\n')
         if [ -z "$OLD_START_TICKS" ] || [ -z "$OLD_EXE" ] || ! [[ "$OLD_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
             echo "Error: failed to capture old daemon start_ticks/sha256; refusing restart." >&2
             exit 1
         fi
-        if [ -f "$WIN_CLI" ]; then
-            win_ps "\$dir = Split-Path -Parent '${OLD_EXE}'; Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe' -Destination (Join-Path \$dir 'tetherly-cli.exe') -Force"
-        fi
+        PS_OLD_SHA256=$(ps_quote "${OLD_SHA256}")
 
         echo "==> Initiating NTFS in-use atomic hot-restart via /api/v1/system/restart..."
-        RESTART_RESP=$(win_ps "\$h=@{}; \$tf='${WIN_DATA_DIR}\\api.token'; if (Test-Path -LiteralPath \$tf) { \$h['X-Tetherly-Token']=(Get-Content -Raw -LiteralPath \$tf).Trim() }; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/system/restart -Method Post -Headers \$h -Body (ConvertTo-Json @{replacement_path='${WIN_UPDATES_DIR}\\${REMOTE_STAGING_NAME}'}) -ContentType 'application/json' | ConvertTo-Json -Compress")
+        RESTART_RESP=$(win_ps "\$h=@{}; \$tf=${PS_TOKEN_FILE}; if (Test-Path -LiteralPath \$tf) { \$h['X-Tetherly-Token']=(Get-Content -Raw -LiteralPath \$tf).Trim() }; Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/system/restart -Method Post -Headers \$h -Body (ConvertTo-Json @{replacement_path=${PS_STAGED_BIN}}) -ContentType 'application/json' | ConvertTo-Json -Compress")
         echo "Restart response: $RESTART_RESP"
         RESTART_OLD_PID=$(printf '%s' "$RESTART_RESP" | jq -r '.old_pid // empty')
         if [ "$RESTART_OLD_PID" != "$OLD_PID" ]; then
@@ -535,7 +709,7 @@ deploy_windows() {
         echo "==> Waiting for replacement readiness (new PID/version/start time)..."
         READY=false
         for _ in $(seq 1 30); do
-            PROBE=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.SessionId -ne 0 -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; \$p=if (\$d) { Get-Process -Id \$d.ProcessId -ErrorAction SilentlyContinue }; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; \$s=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/system -Headers @{'X-Tetherly-Token'=(Get-Content -Raw -LiteralPath '${WIN_DATA_DIR}\\api.token').Trim()} -ErrorAction Stop } catch { \$null }; if (\$p -and \$h -and \$s) { [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; health_pid=\$s.pid; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }" || true)
+            PROBE=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.SessionId -ne 0 -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; \$p=if (\$d) { Get-Process -Id \$d.ProcessId -ErrorAction SilentlyContinue }; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; \$s=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/system -Headers @{'X-Tetherly-Token'=(Get-Content -Raw -LiteralPath ${PS_TOKEN_FILE}).Trim()} -ErrorAction Stop } catch { \$null }; if (\$p -and \$h -and \$s) { [pscustomobject]@{pid=\$p.Id; start_ticks=\$p.StartTime.ToUniversalTime().Ticks; health_pid=\$s.pid; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }" || true)
             NEW_PID=$(printf '%s' "$PROBE" | jq -r '.pid // empty' 2>/dev/null || true)
             NEW_START_TICKS=$(printf '%s' "$PROBE" | jq -r '.start_ticks // empty' 2>/dev/null || true)
             HEALTH_PID=$(printf '%s' "$PROBE" | jq -r '.health_pid // empty' 2>/dev/null || true)
@@ -549,7 +723,7 @@ deploy_windows() {
         done
         if [ "$READY" != "true" ]; then
             echo "FATAL: replacement readiness failed; restoring old daemon binary." >&2
-            win_ps "\$exe='${OLD_EXE}'; Stop-Process -Name tetherly -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; \$old=Get-ChildItem (Split-Path \$exe) -Filter 'tetherly.exe.old.*' | Where-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath \$_.FullName).Hash.ToLowerInvariant() -eq '${OLD_SHA256}' } | Select-Object -First 1; if (-not \$old) { throw 'matching rollback binary backup not found' }; Move-Item -LiteralPath \$old.FullName -Destination \$exe -Force; Start-ScheduledTask -TaskName TetherlySystemLauncher" || {
+            win_ps "\$exe=${PS_OLD_EXE}; Stop-Process -Name tetherly -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; \$old=Get-ChildItem (Split-Path \$exe) -Filter 'tetherly.exe.old.*' | Where-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath \$_.FullName).Hash.ToLowerInvariant() -eq ${PS_OLD_SHA256} } | Select-Object -First 1; if (-not \$old) { throw 'matching rollback binary backup not found' }; Move-Item -LiteralPath \$old.FullName -Destination \$exe -Force; Start-ScheduledTask -TaskName TetherlySystemLauncher" || {
                 echo "FATAL: automatic rollback command failed; old binary backup may need operator restoration." >&2
                 exit 4
             }
@@ -569,9 +743,13 @@ deploy_windows() {
             echo "Rollback verified: previous daemon binary restored and healthy." >&2
             exit 3
         fi
+        if [ -f "$WIN_CLI" ]; then
+            win_ps "\$dir = Split-Path -Parent ${PS_OLD_EXE}; Copy-Item -LiteralPath ${PS_STAGED_CLI} -Destination (Join-Path \$dir 'tetherly-cli.exe') -Force"
+        fi
     else
         echo "==> No running daemon on ${REMOTE_HOST}; deploying into ${WIN_DAEMON_EXE}..."
-        win_ps "\$ErrorActionPreference='Stop'; \$targetExe='${WIN_DAEMON_EXE}'; if (-not \$targetExe) { \$taskExe=(Get-ScheduledTask -TaskName TetherlySystemLauncher -ErrorAction SilentlyContinue).Actions | Select-Object -First 1 -ExpandProperty Execute; if (\$taskExe) { \$targetExe=\$taskExe.Trim('\"') } else { \$targetExe=Join-Path \$env:ProgramFiles 'Tetherly\\tetherly.exe' } }; \$dir=Split-Path -Parent \$targetExe; New-Item -ItemType Directory -Force -Path \$dir | Out-Null; Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\${REMOTE_STAGING_NAME}' -Destination \$targetExe -Force; if (Test-Path -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe') { Copy-Item -LiteralPath '${WIN_UPDATES_DIR}\\tetherly-cli.exe' -Destination (Join-Path \$dir 'tetherly-cli.exe') -Force }; \$o=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.out'; \$e=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.err'; \$p=Start-Process -FilePath \$targetExe -ArgumentList 'service','install','--json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput \$o -RedirectStandardError \$e; \$r=((Get-Content \$o,\$e -ErrorAction SilentlyContinue) -join ' ').Trim(); Remove-Item -LiteralPath \$o,\$e -Force -ErrorAction SilentlyContinue; if (\$p.ExitCode -ne 0) { throw ('service install failed: ' + \$r) }; \$actualExe=((Get-ScheduledTask -TaskName TetherlySystemLauncher -ErrorAction Stop).Actions | Select-Object -First 1 -ExpandProperty Execute).Trim('\"'); if (\$actualExe.ToLowerInvariant() -ne \$targetExe.ToLowerInvariant()) { throw (\"TetherlySystemLauncher Execute mismatch: expected \$targetExe, got \$actualExe\") }; Start-ScheduledTask -TaskName TetherlySystemLauncher; Write-Output ('bootstrap_svc=' + \$r)"
+        PS_DAEMON_EXE=$(ps_quote "${WIN_DAEMON_EXE}")
+        win_ps "\$ErrorActionPreference='Stop'; \$targetExe=${PS_DAEMON_EXE}; if (-not \$targetExe) { \$taskExe=(Get-ScheduledTask -TaskName TetherlySystemLauncher -ErrorAction SilentlyContinue).Actions | Select-Object -First 1 -ExpandProperty Execute; if (\$taskExe) { \$targetExe=\$taskExe.Trim('\"') } else { \$targetExe=Join-Path \$env:ProgramFiles 'Tetherly\\tetherly.exe' } }; \$dir=Split-Path -Parent \$targetExe; New-Item -ItemType Directory -Force -Path \$dir | Out-Null; Copy-Item -LiteralPath ${PS_STAGED_BIN} -Destination \$targetExe -Force; if (Test-Path -LiteralPath ${PS_STAGED_CLI}) { Copy-Item -LiteralPath ${PS_STAGED_CLI} -Destination (Join-Path \$dir 'tetherly-cli.exe') -Force }; \$o=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.out'; \$e=Join-Path \$env:TEMP 'tetherly-bootstrap-svc.err'; \$p=Start-Process -FilePath \$targetExe -ArgumentList 'service','install','--json' -NoNewWindow -Wait -PassThru -RedirectStandardOutput \$o -RedirectStandardError \$e; \$r=((Get-Content \$o,\$e -ErrorAction SilentlyContinue) -join ' ').Trim(); Remove-Item -LiteralPath \$o,\$e -Force -ErrorAction SilentlyContinue; if (\$p.ExitCode -ne 0) { throw ('service install failed: ' + \$r) }; \$actualExe=((Get-ScheduledTask -TaskName TetherlySystemLauncher -ErrorAction Stop).Actions | Select-Object -First 1 -ExpandProperty Execute).Trim('\"'); if (\$actualExe.ToLowerInvariant() -ne \$targetExe.ToLowerInvariant()) { throw (\"TetherlySystemLauncher Execute mismatch: expected \$targetExe, got \$actualExe\") }; Start-ScheduledTask -TaskName TetherlySystemLauncher; Write-Output ('bootstrap_svc=' + \$r)"
         READY=false
         for _ in $(seq 1 30); do
             PROBE=$(win_ps "\$d=Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'tetherly.exe' -and \$_.SessionId -ne 0 -and \$_.CommandLine -match '(^|\s)run(\s|\$)' } | Select-Object -First 1; \$h=try { Invoke-RestMethod -Uri http://127.0.0.1:${REMOTE_PORT}/api/v1/health -ErrorAction Stop } catch { \$null }; if (\$d -and \$h) { [pscustomobject]@{pid=\$d.ProcessId; version=\$h.version; ok=\$h.ok} | ConvertTo-Json -Compress }" || true)
@@ -601,7 +779,7 @@ deploy_windows() {
         echo "WARN: could not determine tetherly.exe owner on ${REMOTE_HOST} (empty WIN_OWNER) — verify SYSTEM privilege manually." >&2
     else
         echo "WARN: tetherly daemon runs as ${WIN_OWNER}, not SYSTEM — UAC/elevated-window clicks will be dropped by UIPI." >&2
-        echo "WARN: restore with: ssh ${REMOTE_HOST} \"powershell -NoProfile -Command 'Start-ScheduledTask -TaskName TetherlySystemLauncher'\"" >&2
+        echo "WARN: restore with: ssh \"${REMOTE_HOST}\" \"powershell -NoProfile -Command 'Start-ScheduledTask -TaskName TetherlySystemLauncher'\"" >&2
     fi
     install_client_windows || echo "WARN: desktop client install failed on ${REMOTE_HOST}; daemon deploy is unaffected." >&2
     echo "==> Windows deployment complete."

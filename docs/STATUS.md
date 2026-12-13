@@ -1,8 +1,8 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 **2026-12-12**；下列 commit 和 CI 是注明日期的已核验快照，不承诺等于阅读时的 `main` HEAD。最新提交与检查请查 [main 提交](https://github.com/dengyie/tetherly/commits/main/) 和 [CI](https://github.com/dengyie/tetherly/actions/workflows/ci.yml?query=branch%3Amain)。不要为追逐文档合入产生的新 SHA 再开文档 PR；实现、验收结果或风险变化时再更新本页。
+> 这是仓库唯一的当前事实入口。维护于 **2026-12-13**；下列 commit 和 CI 是注明日期的已核验快照，不承诺等于阅读时的 `main` HEAD。最新提交与检查请查 [main 提交](https://github.com/dengyie/tetherly/commits/main/) 和 [CI](https://github.com/dengyie/tetherly/actions/workflows/ci.yml?query=branch%3Amain)。不要为追逐文档合入产生的新 SHA 再开文档 PR；实现、验收结果或风险变化时再更新本页。
 
-**已核验源码基线：** `f41383ddad34cfc5c9b93795f7f54afbdeed3861`，对应 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 七项成功。TLS server（PR #61）、Desktop/Android relay wiring（PR #63）、四通道 Noise 回归（PR #65）、Android Pro 释放协调器（PR #66）与 updater 并发取消修复（PR #67）均已合入。上述实现已随 `v0.6.14` 发布；PR #71–#75 由 `v0.6.15` 发布。staging 回滚及实体 Android 验收仍开放。
+**已核验源码基线：** `3fe344f4cdd7b86c2df914ef463777df4c40088`（PR #79，Wave 3，合入于 `2026-12-13T15:48:56Z`）。此前 PR #61/#63/#65/#66/#67（已随 `v0.6.14` 发布并完成 Wave 0 跨平台现场核验）、PR #71–#76、Wave 1（PR #77，`984c281`）与 Wave 2（PR #78，`cb2bb22`）均已合入 `main`；Wave 4（当前分支 `chore/ci-deploy-hardening-and-status`）待提 PR 与合入。工作区版本已同步至 `0.6.15`（PR #76），但 `v0.6.15` **未完成** Release/现场部署核验；当前线上与现场验证版本仍为 `v0.6.14`。Relay TLS staging 现场演练、实体 Android 硬件 smoke/APK sideload 与 CoreAudio/loopback 实时音频采样验证仍保持 **OPEN**。
 
 **未关闭的失败证据：** [main CI 48968240898，attempt 1](https://github.com/dengyie/tetherly/actions/runs/48968240898/attempts/1) 的 Windows `streamed_folder_resumes_from_a_kept_prefix` 在接收端返回 `File("sha256")`（566 passed / 1 failed）。重跑成功、本地 macOS 单项成功均不能证明根因消除；保留为 P2 调查项。
 
@@ -15,18 +15,19 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 | 项目 | 当前事实 |
 |---|---|
 | `main` workspace 版本 | `0.6.15`；`Cargo.toml`、`Cargo.lock`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致；Android `versionName` 从 workspace 版本注入 |
-| 已核验源码快照（2026-12-12） | `f41383d`；产品代码最近合入为 PR #67（`f78e74f`）。Relay TLS server `49330a3`、跨端接线 `2110bba`、四通道 Noise 回归 `371d993`、Android Pro `22ac151`；workspace 版本仍为 `0.6.13`，版本号相同不表示已部署相同代码 |
-| 最新发布构建 | `v0.6.15` 由版本提升 PR 合入后打 tag，包含 PR #71–#75；其 tag、Release 与资产见 [`releases/v0.6.15.md`](releases/v0.6.15.md)。上一版 `v0.6.14` 的发布构建 commit 为 `44759767c74c04bbd16f3fd3f6812d7ddbdf95b7` |
-| 上一 tag | `v0.6.14`，annotated tag object `dce6ebdc4590e84b56ee2a7a5d0a1c787fa729f9`，指向 `44759767c74c04bbd16f3fd3f6812d7ddbdf95b7` |
-| 上一 GitHub Release | [`v0.6.14`](https://github.com/dengyie/tetherly/releases/tag/v0.6.14)，于 `2026-12-12T19:40:43Z` 发布；release workflow `49014596408` 成功，共 15 项资产（14 个安装/运行产物 + `SHA256SUMS`） |
-| 已核验 CI（2026-12-12） | `f41383d` 的 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 在 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项成功。较早 run `48968240898` 首次 Windows SHA 失败仍待调查，重跑通过不作为修复证据 |
+| 已核验源码快照（2026-12-13） | `3fe344f4cdd7b86c2df914ef463777df4c40088`（PR #79，Wave 3 合入 `main`）；前置已合入 Wave 1 PR #77（`984c281be61ea2d724d49b0c4afe5ad24045ebd0`）、Wave 2 PR #78（`cb2bb2229576c5044ca9bcd34a8d18ddd35599ba`）与 PR #71–#76。Wave 4 分支 `chore/ci-deploy-hardening-and-status` 待 PR 与合入；`0.6.15` 版本号不表示已发布或已部署对应代码 |
+| 最新已核验 Release 构建 | `v0.6.14`，发布构建 commit `44759767c74c04bbd16f3fd3f6812d7ddbdf95b7`；详见 [`releases/v0.6.14.md`](releases/v0.6.14.md)。（注：仓库另含 PR #76 的 `0.6.15` 版本提升与 tag `v0.6.15`，尚未完成 Release/现场部署核验，不声明为已发布或已部署） |
+| 最新已核验 Release tag | `v0.6.14`，annotated tag object `dce6ebdc4590e84b56ee2a7a5d0a1c787fa729f9`，指向 `44759767c74c04bbd16f3fd3f6812d7ddbdf95b7` |
+| 最新已核验 GitHub Release | [`v0.6.14`](https://github.com/dengyie/tetherly/releases/tag/v0.6.14)，于 `2026-12-12T19:40:43Z` 发布；release workflow `49014596408` 成功，共 15 项资产（14 个安装/运行产物 + `SHA256SUMS`） |
+| 已核验 CI（2026-12-13） | Wave 1 PR #77（PR run `49113115685` & push run `49113109219`）、Wave 2 PR #78（PR run `49121828909` & push run `49121822608`）、Wave 3 PR #79（PR run `49127020513` & push run `49127008519`，其中 push `windows-latest` 因 `phase5.rs` 瞬时超时重跑后通过）全部 7 项作业（`frontend`、`ubuntu-latest`、`windows-latest`、`macos-latest`、`android`、`ios`、`deny`）+ GitGuardian 通过；Wave 3 本地验证亦通过（`pnpm check` 0 errors/0 warnings、`pnpm test` 22 files / 213 tests、`cargo clippy -p tetherly-shell` 0 warnings、`cargo test -p tetherly-shell` 110 tests）。较早 `f41383d` 的 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 全绿，run `48968240898` 首次 Windows SHA 失败仍待调查 |
 | CI 时序修复 | tag run `48646378523` 的 Linux `phase5` 中 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 input attach 前发送 action；PR #42 测试等待匹配 session 到 `controlling`。PR #42 旧 HEAD 的 push run `48656855577` 又在 `m6_5_remote_session_screen_failure_returns_to_idle` 观察到 `Remote` 座位；同 SHA 的 PR run `48656927983` 成功。根因是会话槽清空与输入泵恢复座位是两个异步步骤；测试现在分别等待 session slot 清空与座位返回 `Local`。本地 phase5 为 41/41，PR #42 两套 CI 和合入后的 main CI 全部成功；只改测试，无生产运行时代码变更 |
 | H.264 keyframe debounce 修复 | main CI `48674880272` 的 Windows `cargo test --workspace --locked` 暴露 `wait_screen_h264_chunk_packs_and_triggers_keyframe_request`：进程级裸地址去重表在 Node 地址复用时误抑制请求。PR #44 将时间戳移入 `Shared` 的原子字段，并以 CAS 保持每节点 500ms 去重；新增独立实例回归测试。PR #44 两套 CI 与 main CI `48683087888` 全绿；本地 node 583/583、phase5 41/41 |
 | OTP 日志隐私回归测试隔离 | PR #45 首次 Windows CI 的 `m1_6_logs_do_not_contain_otp_digits` 失败输出没有保留命中的日志行，因此无法据此判断是日志泄露还是测试捕获范围干扰。旧测试在并行的 `phase1` binary 中安装进程级全局 tracing subscriber，并扫描整个捕获缓冲；同进程其他用例的日志有机会进入断言范围。通知 ingest 当前只记录 `uid`、`app_id`、`has_otp` 等元数据。PR #46 将双节点回归移入独立 `notify_privacy` integration-test binary，在 subscriber 安装成功后经通知会话和 ingest 路径检查日志；push/PR run `48717411565`/`48717417000` 与合入后的 main CI `48719068003` 的全平台检查均通过。 |
 | 本轮配对功能 | PR #35 / `2a1e85c` 已合入：桌面二维码/PIN 配对、Tauri 深链接与托盘入口、Android CameraX + ZXing 离线扫码和一步自动配对 |
 | 本轮修复 | PR #41 将测试构建的普通 UI handler timeout 从 `100 ms` 提高到 `1 s`，避免双层 loopback HTTP 测试被本机调度抖动击穿；生产 timeout 仍为 `25 s`，既有 HTTP 504 超时测试保留 |
 | 本轮脚本改动 | `scripts/verify_cross_platform_smoke.sh` 的 PowerShell `EncodedCommand` 兼容性修复；已在三个 Windows 节点 smoke 验证 |
-| 当前发布与部署 | `v0.6.13` 已发布并部署到 Mac、`home-win`、`laptop-win`、`cucloud-win`；四端 daemon/client health 版本均为 `0.6.13`。Release digest、进程身份与 smoke 证据见 [`releases/v0.6.13.md`](releases/v0.6.13.md) |
+| 当前现场发布与部署 | `v0.6.14` 已发布并完成 Wave 0 跨平台现场验证：Windows `home-win`、`laptop-win`、`cucloud-win` 执行 `verify_cross_platform_smoke.sh --win` 均 `19/19 PASS`（daemon 为 `LocalSystem` / Session 1，tray 交互/服务检查通过，`easytier-core` & `komari-agent` 完整）；`mac-local` 实机 `tetherly` PID `88191`、RSS ~22–23 MB、辅助功能 TCC 已授权、3 对端在线，用户现场确认全屏 Chrome 上菜单栏 popover 直接渲染于全屏空间而不切回桌面。详见 [`releases/v0.6.14.md`](releases/v0.6.14.md) |
+| 上一轮归档发布与部署 | `v0.6.13` 曾完成四端部署与 `19/19` smoke 归档，Release digest 与进程身份见 [`releases/v0.6.13.md`](releases/v0.6.13.md) |
 
 ## 运行面与接口
 
@@ -36,9 +37,9 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 - 初次配对使用活节点的短期 8 位 PIN；PIN 只在 SPAKE2/Argon2id 流程中使用，不进入 SSE 事件。PIN 有效期为 180 秒，可通过 v1 pairing API 轮换或撤销。
 - 桌面生成的 `tetherly://pair?...` URI 包含地址、控制端口、PIN、设备名和可选 `device_id`。启用 self-hosted blind relay 时，URI 会附带 `relay` 与 `device_id`；只有桌面配置了非空 token 时才会附带 `relay_token`，即使同时有 LAN 地址也一样。Android 解析后把 token 保存到匹配的主机配置，重新扫码会按 `device_id` 更新已有主机。
-- Relay 是盲转发：服务端解析有界的明文 `TRLY1 REGISTER` / `DIAL` / `ACCEPT` / `PING` 控制行，再桥接 Noise 加密的会话数据。`v0.6.13` 线上路径和 legacy `host[:port]` listener 仍通过明文 TCP 发送控制行与共享 token；当前 main 的 `relay+tls://` listener/API 与 Desktop/Android wiring 已能保护这段传输，Control/Screen/Input/File 的 Noise IK 本地回归也已通过。仍缺 staging rollback、桌面/Android 实机互通验收。能监听 legacy 链路的攻击者可窃取长期共享 token，之后注册任意 device ID、替换相同 ID 的当前路由并造成路由劫持、拒绝服务或资源消耗；token 本身仍不能伪造 Noise 设备身份。token 配置可选，未配置时控制命令不做身份校验。强 token 不能抵御 legacy 链路监听；在 TLS 门禁完成前，relay 只应经受信任的加密网络/隧道访问，不能把裸 TCP 公网暴露视为安全部署。含 token 的二维码/链接也按敏感凭据传递；泄露后协调轮换服务端与所有客户端 token、撤销 PIN、重生成 QR 并重新配对。
+- Relay 是盲转发：服务端解析有界的明文 `TRLY1 REGISTER` / `DIAL` / `ACCEPT` / `PING` 控制行，再桥接 Noise 加密的会话数据。legacy `host[:port]` listener 仍通过明文 TCP 发送控制行与共享 token；`v0.6.14` 与当前 `main` 的 `relay+tls://` listener/API 与 Desktop/Android wiring 已能保护这段传输，Control/Screen/Input/File 的 Noise IK 本地回归也已通过。仍缺 staging live drill/rollback、桌面/Android 实机互通验收。能监听 legacy 链路的攻击者可窃取长期共享 token，之后注册任意 device ID、替换相同 ID 的当前路由并造成路由劫持、拒绝服务或资源消耗；token 本身仍不能伪造 Noise 设备身份。token 配置可选，未配置时控制命令不做身份校验。强 token 不能抵御 legacy 链路监听；在 TLS 门禁完成前，relay 只应经受信任的加密网络/隧道访问，不能把裸 TCP 公网暴露视为安全部署。含 token 的二维码/链接也按敏感凭据传递；泄露后协调轮换服务端与所有客户端 token、撤销 PIN、重生成 QR 并重新配对。
 - `relay_token` 目前不会从 `GET /api/v1/relay` 返回，UI 只显示是否已配置；日志、SSE 和错误响应不得包含 token 或 PIN。Relay metrics 也只报告计数，不报告凭据或载荷。
-- PR #58 已落地 TLS client primitive：`RelayStream` 同时承载 plain/TLS，并实现 `SessionIo`；`connect_relay_tls` 只接受显式 `relay+tls://`，TLS 1.3 client 使用 rustls 标准 DNS/IP SAN 校验和 Mozilla roots，证书错误不会回落明文。本轮进一步把 relay server 控制面和 bridge 泛化为异步 transport，新增 `run_relay_server_with_tls` 双 listener 入口、共享 host/pending/semaphore/metrics/shutdown 状态、TLS 1.3 server PEM loader，以及 `tetherly-relay --tls-listen/--tls-cert/--tls-key` 配置。`relay_tls` 集成测试现覆盖 TLS listener 登记、TLS↔TLS 双向二进制 bridge、TLS host↔legacy plaintext dialer 共享 rendezvous、TLS listener 拒绝明文、client no-downgrade，以及同一 TLS relay 上 Control/Screen/Input/File 四个真实 Noise IK session 的握手和 ping/pong（本地 `8/8` 通过）。`relay_register` / `relay_dial` / `relay_accept` 已统一返回 `RelayStream` 并按 endpoint 选择明文或 TLS；Desktop relay 注册/接收与 Android 控制、Screen、Input、File 子通道已接线，配对 URI、SavedHost 和桌面配置会保留并校验 `relay+tls://`。relay API 的 TLS register→dial→accept implementation path 二进制回归和四通道 Noise IK 本地回归已通过；staging rollback、桌面 relay pair 和 Android relay-only 实机验收仍未完成。这组改动尚未形成 Release，当前线上 relay 仍只能置于受信任加密网络/隧道后。
+- PR #58 已落地 TLS client primitive：`RelayStream` 同时承载 plain/TLS，并实现 `SessionIo`；`connect_relay_tls` 只接受显式 `relay+tls://`，TLS 1.3 client 使用 rustls 标准 DNS/IP SAN 校验和 Mozilla roots，证书错误不会回落明文。后续 PR #61 / #63 / #65（已随 `v0.6.14` 打包）与 Wave 2 PR #78 进一步完善了双 listener、`run_relay_server_with_tls`、TLS 1.3 server PEM loader、`tetherly-relay --tls-listen/--tls-cert/--tls-key`、Desktop/Android 接线及回归测试；`relay_tls` 集成测试覆盖 TLS listener 登记、TLS↔TLS 双向二进制 bridge、TLS host↔legacy plaintext dialer 共享 rendezvous、TLS listener 拒绝明文、client no-downgrade，以及同一 TLS relay 上 Control/Screen/Input/File 四个真实 Noise IK session 的握手和 ping/pong。staging live drill / rollback、桌面 relay pair 和 Android relay-only 实机验收仍未完成，当前线上 relay 仍只能置于受信任加密网络/隧道后。
 - Android 扫码器先做轻量前缀分类，最终由 Rust `parse_pair_uri` 严格校验 authority、端口、PIN、地址和 relay 字段；不支持的二维码会回退到手动输入。当前没有实体相机/真实配对设备证据，发布验收不能把 JVM parser/前端 E2E 当作实机证明。
 
 ## 代码与平台边界
@@ -49,6 +50,19 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 - `screen_stream.rs`、`store.rs`、`RemoteDesktop.svelte` 仍是大模块；没有清晰 ownership 边界时不做机械拆分。
 
 ## 已归档验证与现场证据（执行时快照）
+
+### 2026-12-13 Wave 0–4 执行与合入基线
+
+- **Wave 0（`v0.6.14` 跨平台现场验证）：**
+  - **Windows（`home-win`、`laptop-win`、`cucloud-win`）：** `verify_cross_platform_smoke.sh --win` 全部通过（每台 `19/19 PASS`），daemon 运行于 `LocalSystem` / Session 1，tray 交互/服务检查通过，`easytier-core` 与 `komari-agent` 保持完整。
+  - **macOS（`mac-local`）：** 实机运行 `tetherly` PID `88191`、RSS ~22–23 MB、辅助功能 TCC 已授权、3 个对端在线；用户现场确认菜单栏 popover 在全屏 Chrome 应用上方直接渲染于全屏空间，不再切回桌面。
+- **Wave 1（`fix/security-integrity-p0`，[PR #77](https://github.com/dengyie/tetherly/pull/77) — 已合入）：** squash SHA `984c281be61ea2d724d49b0c4afe5ad24045ebd0`，合入于 `2026-12-13T13:21:21Z`。加固 Windows `LocalSystem` AirPlay/updater、移动端 SHA-256/deep-link/iOS 密钥存储与 C-ABI 内存安全。GitHub CI runs `49113115685`（PR）与 `49113109219`（push）全部 7 项作业（`frontend`、`ubuntu-latest`、`windows-latest`、`macos-latest`、`android`、`ios`、`deny`）+ GitGuardian 通过。
+- **Wave 2（`fix/core-relay-mobile-stability-p1`，[PR #78](https://github.com/dengyie/tetherly/pull/78) — 已合入）：** squash SHA `cb2bb2229576c5044ca9bcd34a8d18ddd35599ba`，合入于 `2026-12-13T14:45:37Z`。加固 relay、pairing/block 竞态、`screen_stream`、`bundle`、Cargo 平台 gating 与 Android Pro/encoder/MainActivity 稳定性。GitHub CI runs `49121828909`（PR）与 `49121822608`（push）全部 7 项作业 + GitGuardian 通过。
+- **Wave 3（`fix/desktop-shell-frontend-p1`，[PR #79](https://github.com/dengyie/tetherly/pull/79) — 已合入）：** squash SHA `3fe344f4cdd7b86c2df914ef463777df4c40088`，合入于 `2026-12-13T15:48:56Z`。加固 Tauri IPC、SSE 重连与 Svelte 远程控制器。本地验证通过（`pnpm check` 0 errors/0 warnings、`pnpm test` 22 files / 213 tests、`cargo clippy -p tetherly-shell` 0 warnings、`cargo test -p tetherly-shell` 110 tests）；GitHub CI runs `49127020513`（PR）与 `49127008519`（push，其中失败的 `windows-latest` 在 `phase5.rs` 瞬时超时后重跑通过）全部 7 项作业 + GitGuardian 通过。
+- **Wave 4（`chore/ci-deploy-hardening-and-status`，当前分支）：** 补充 CI 权限/版本锁定/门禁、`.dockerignore`、Windows/macOS 部署脚本加固（`%ProgramData%\Tetherly\updates`、`Get-DaemonAuthHeaders`、`ps_quote()`、macOS 原子替换与 viewer 校验 fail-closed）以及状态/计划文档同步（待提交 PR 与合入；尚未分配 PR 编号）。
+- **运维备注：** `mac-local` 主机当前仍存在过期 `gh auth`（401）以及 5 个未推送的旧 `v0.6.4` 提交（保持未动）。
+
+### 历史快照（2026-12-11 至 2026-12-12）
 
 - PR #42 已于 `2026-12-10T22:43:25Z` 合入，merge commit `f7080791535f321cda5eb7fe8c3ea4309c15ed4f`；main CI `48665221310` 全部成功。PR #42 的 push/PR CI `48662872252` / `48662882479` 也全部成功。
 - PR #44 已合入，merge commit `5e364d4bf63da764c32bddfb532bfe5287325d51`；main CI `48683087888` 全部成功。PR #44 的 push/PR CI `48680591208` / `48680710329` 也全部成功。Windows CI 的原始失败已由节点级 H.264 debounce 修复清除。
@@ -71,12 +85,12 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 ## 当前队列
 
-1. **P1：relay TLS 迁移验收。** 本地 `relay_tls` 10/10（含 PR #73 的 TLS listener 回滚与 token 脱敏用例）与跨平台 CI 已通过；staging 取证可使用 [`scripts/verify_relay_tls_staging.sh`](../scripts/verify_relay_tls_staging.sh) 的 `--mode dual|rollback`。按 [runbook](../deploy/relay/README.md) 执行私有 staging 双监听、证书校验、旧客户端可信隧道兼容、TLS listener 回滚和重启恢复，再取得桌面与实体 Android relay-only 证据。产品客户端使用 Mozilla roots，staging 必须准备受信任证书。证据齐全前不发布此 TLS 变更或开放公网 listener；决策见 [ADR-141](adr/141-relay-transport-and-token-evolution.md)。
-2. **P2：Android 真机配对。** 需要有相机和无相机设备，覆盖相机权限拒绝、手动/深链 fallback、relay-only、保存、重启恢复、重扫更新和 token 持久化。Rust parser、JVM tests、Android CI 仅作为代码证据，不能代替设备验收。
-3. **P2：Android Pro 输入释放（代码修复已合入，设备验收仍开放）。** PR #66 已落地 `ProSessionCoordinator` 共享释放出口，覆盖 held key、mouse button、multi-touch、远端 Leave、Enter 收口、Binder death、session supersession、虚拟屏销毁前释放和重连清零；PR #66 的 Android CI 与 main CI `48960439034` 已通过。剩余工作只针对实体 Shizuku/Pro 设备：复现 Binder death/session supersession 的真实注入顺序、确认 seat 恢复与重连不继承旧状态，并保留日志或录屏索引；若发现失败，再补红测试和最小修复。
-4. **P3：Android updater 取消/断网。** PR #67 状态机修复和 Android CI 已通过；剩余为实体设备取消、断网、截断、重复点击、`.part` 清理、重试和安装前退出验收。保持 host allowlist、重定向和摘要校验规则。
-5. **P3：macOS CoreAudio 实时性取证（测量点已合入，现场采样开放）。** PR #74 已加入默认关闭的无锁回调遥测（callback 间隔、pending PCM 峰值、drop/underrun 计数，停止时汇总日志），以 `TETHERLY_AUDIO_TELEMETRY=1` 开启。剩余为已授权 Mac 上的稳定/高负载采样；没有可复核异常前不改回调热路径或启动音频重写。
-6. **P2：Windows 文件夹续传 SHA 失败调查（加固已合入，原始根因开放）。** PR #71 补齐了目录漂移检测与 live metadata 查询，并新增 3 个先红后绿的回归；摘要校验未放宽。原始 CI 失败在本地 80 次运行中未复现，若 main CI 再次出现 `File("sha256")`，保留日志并对照两次 scan 元数据继续调查。
+1. **P1：relay TLS 迁移验收（OPEN / 未执行 live drill）。** 本地 `relay_tls` 与跨平台 CI 已通过（Wave 2 PR #78 进一步加固 `relay.rs`/`relay_tls.rs`/`verify_relay_tls_staging.sh`）；[`scripts/verify_relay_tls_staging.sh`](../scripts/verify_relay_tls_staging.sh) 已在 `mac-local` 通过语法检查，但 **relay TLS staging 现场演练（live drill）尚未执行**。仍需按 [runbook](../deploy/relay/README.md) 执行私有 staging 双监听、证书校验、旧客户端可信隧道兼容、TLS listener 回滚和重启恢复，再取得桌面与实体 Android relay-only 证据。产品客户端使用 Mozilla roots，staging 必须准备受信任证书。证据齐全前不发布此 TLS 变更或开放公网 listener；决策见 [ADR-141](adr/141-relay-transport-and-token-evolution.md)。
+2. **P2：实体 Android 硬件 smoke / APK sideload 与真机配对（OPEN / 未执行）。** Wave 1 PR #77 与 Wave 2 PR #78 已加固移动端完整性/deep-link/Pro/encoder/MainActivity 并通过 Android CI，但 **实体 Android 设备硬件 smoke / APK sideload 测试尚未执行**；有相机/无相机真机的相机权限拒绝、手动/深链 fallback、relay-only、保存、重启恢复、重扫更新与 token 持久化仍缺设备证据。Rust parser、JVM tests、Android CI 不能代替实体设备验收。
+3. **P2：Android Pro 输入释放（代码修复与 CI 加固已合入，实体 Shizuku 设备验收仍 OPEN）。** PR #66 已落地 `ProSessionCoordinator` 共享释放出口（Wave 2 PR #78 进一步加固 Pro 与输入路径），覆盖 held key、mouse button、multi-touch、远端 Leave、Enter 收口、Binder death、session supersession、虚拟屏销毁前释放和重连清零。剩余工作只针对实体 Shizuku/Pro 设备：复现 Binder death/session supersession 的真实注入顺序、确认 seat 恢复与重连不继承旧状态，并保留日志或录屏索引；若发现失败，再补红测试和最小修复。
+4. **P3：Android updater 取消/断网（代码与 CI 加固已合入，实体设备验收仍 OPEN）。** PR #67（及 Wave 1/2 加固）与 Android CI 已通过；剩余为实体设备取消、断网、截断、重复点击、`.part` 清理、重试和安装前退出验收。保持 host allowlist、重定向和摘要校验规则。
+5. **P3：macOS CoreAudio / loopback 实时音频采样验证（OPEN / 未执行）。** PR #74 已加入默认关闭的无锁回调遥测（callback 间隔、pending PCM 峰值、drop/underrun 计数，停止时汇总日志），以 `TETHERLY_AUDIO_TELEMETRY=1` 开启；**CoreAudio / loopback 实时音频采样验证尚未执行**。没有可复核现场异常采样前不改回调热路径或启动音频重写。
+6. **P2：Windows 文件夹续传 SHA 失败调查（加固已合入，原始根因仍 OPEN）。** PR #71 与 Wave 2 PR #78 已加固 `bundle.rs` 目录漂移检测与元数据查询，摘要校验未放宽。原始 CI 失败在本地 80 次运行中未复现，若 main CI 再次出现 `File("sha256")`，保留日志并对照两次 scan 元数据继续调查。
 7. **维护性评估（已完成）：** 结论见 [ownership 审计](superpowers/specs/2026-12-12-large-module-ownership-audit.md)：`screen_stream.rs`、`store.rs` 保留现状；`RemoteDesktop.svelte` 只抽出偏好设置切片 `client/src/lib/remote/prefs.ts`（含 5 个单测），行为等价。
 
 长期执行顺序、每阶段的代码入口、失败证据、设备前置条件、停止条件和发布门禁见 [`superpowers/plans/2026-12-11-long-term-review-and-repair.md`](superpowers/plans/2026-12-11-long-term-review-and-repair.md)。Relay 的公网部署边界须先满足传输机密性要求，再评估 token 协议演进。
@@ -117,7 +131,8 @@ Windows、Android/iOS 真机、macOS 音频权限和现场部署必须保留对�
 - [`INDEX.md`](INDEX.md) 文档地图
 - [`DEVELOPMENT.md`](DEVELOPMENT.md) 开发与架构规则
 - [`adr/141-relay-transport-and-token-evolution.md`](adr/141-relay-transport-and-token-evolution.md) relay 传输机密性、TLS 迁移和 token 演进决策
-- [`releases/v0.6.13.md`](releases/v0.6.13.md) v0.6.13 tag、资产 digest 与四端部署状态
+- [`releases/v0.6.14.md`](releases/v0.6.14.md) v0.6.14 tag、Release 与 Wave 0 跨平台现场核验
+- [`releases/v0.6.13.md`](releases/v0.6.13.md) v0.6.13 tag、资产 digest 与四端部署归档
 - [`releases/v0.6.12.md`](releases/v0.6.12.md) v0.6.12 历史发布与部署记录
 - [`releases/v0.6.11.md`](releases/v0.6.11.md) v0.6.11 release 记录
 - [`superpowers/plans/2026-12-11-review-and-deployment-iteration.md`](superpowers/plans/2026-12-11-review-and-deployment-iteration.md) 本轮 review、smoke 和待验收边界

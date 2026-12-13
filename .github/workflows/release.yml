@@ -10,6 +10,9 @@ on:
         required: true
         default: ''
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.100.0"
@@ -23,6 +26,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
       version_code: ${{ steps.release.outputs.version_code }}
+      commit_sha: ${{ steps.release.outputs.commit_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,6 +54,7 @@ jobs:
           git fetch --force --tags origin "refs/tags/${tag}:refs/tags/${tag}"
           git checkout --detach "refs/tags/${tag}"
           [ "$(git describe --tags --exact-match HEAD)" = "${tag}" ]
+          commit_sha="$(git rev-parse HEAD)"
 
           version="${tag#v}"
           cargo_version="$(sed -n '/^\[workspace.package\]/,/^\[/{ s/^version = "\([0-9][^"]*\)".*/\1/p; }' Cargo.toml | head -n 1)"
@@ -75,6 +80,7 @@ jobs:
             printf 'tag=%s\n' "${tag}"
             printf 'version=%s\n' "${version}"
             printf 'version_code=%s\n' "${version_code}"
+            printf 'commit_sha=%s\n' "${commit_sha}"
           } >> "${GITHUB_OUTPUT}"
 
   frontend:
@@ -83,7 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -132,7 +138,13 @@ jobs:
             build-essential ca-certificates curl file git pkg-config binutils xz-utils
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+      - name: clean checked-out client/dist before restoring frontend artifact
+        run: rm -rf client/dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist-internal
+          path: client/dist
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -140,6 +152,10 @@ jobs:
       - name: report Rust toolchain
         run: rustc --version && cargo --version
       - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --exclude tetherly-shell --locked -- -D warnings
       - name: build release binaries
         run: cargo build --release --locked -p tetherly-node -p tetherly-cli
       - name: test workspace
@@ -199,7 +215,14 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+      - name: clean checked-out client/dist before restoring frontend artifact
+        shell: bash
+        run: rm -rf client/dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist-internal
+          path: client/dist
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -211,6 +234,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "${GITHUB_ENV}"
+      - name: fmt
+        shell: bash
+        run: cargo fmt --all -- --check
+      - name: clippy
+        shell: bash
+        run: cargo clippy --workspace --all-targets --exclude tetherly-shell --locked -- -D warnings
       - name: build release binaries
         run: cargo build --release --locked -p tetherly-node -p tetherly-cli
       - name: test workspace
@@ -331,7 +360,10 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+      - name: clean checked-out client/dist before restoring frontend artifact
+        shell: bash
+        run: rm -rf client/dist
       - uses: actions/download-artifact@v8
         with:
           name: frontend-dist-internal
@@ -352,6 +384,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "${GITHUB_ENV}"
+      - name: clippy tetherly-shell
+        shell: bash
+        run: cargo clippy --manifest-path client/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: build bundle (.dmg on macOS, .msi on Windows)
         working-directory: client/src-tauri
         run: cargo tauri build ${{ matrix.args }} --ci -- --locked
@@ -435,7 +470,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
       - name: import release signing key
         env:
           ANDROID_RELEASE_KEYSTORE_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}
@@ -526,8 +561,62 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  ios:
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-ios-sim
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@v2
+      - name: verify C-ABI header syntax
+        run: clang -fsyntax-only -x c -std=c11 -Wall -Wextra -Werror crates/tetherly-android/include/tetherly_mobile.h
+      - name: build iOS simulator staticlib and verify C-ABI symbols
+        run: |
+          rustup target add aarch64-apple-ios-sim
+          cargo rustc --target aarch64-apple-ios-sim -p tetherly-android --lib --locked -- --crate-type=staticlib
+          LIB_PATH="target/aarch64-apple-ios-sim/debug/libtetherly_android.a"
+          test -f "$LIB_PATH"
+          HEADER_SYMS="$(grep -oE '\btetherly_[a-z0-9_]+\(' crates/tetherly-android/include/tetherly_mobile.h | tr -d '(' | sort -u)"
+          HEADER_COUNT="$(echo "$HEADER_SYMS" | wc -l | tr -d ' ')"
+          test "$HEADER_COUNT" -eq 45
+          HOST_TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
+          LLVM_NM="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/llvm-nm"
+          EXPORTED_SYMS="$("$LLVM_NM" --extern-only --defined-only "$LIB_PATH")"
+          for sym in $HEADER_SYMS; do
+            echo "$EXPORTED_SYMS" | grep -qE "[[:space:]]_?${sym}$" || { echo "Missing C-ABI symbol: $sym"; exit 1; }
+          done
+      - name: run TetherlyIOSCore Swift unit tests
+        run: swift test --package-path ios/TetherlyIOSCore
+      - name: build TetherlyIOS Swift package for iOS Simulator
+        run: |
+          cd ios/TetherlyIOS
+          xcodebuild build -scheme TetherlyIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+      - name: typecheck BroadcastExtension SampleHandler
+        run: xcrun --sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios16.0-simulator ios/TetherlyIOS/BroadcastExtension/SampleHandler.swift
+
+  deny:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check advisories licenses bans sources
+
   publish:
-    needs: [prepare, frontend, build-linux, build-desktop, bundle-desktop, build-android]
+    needs: [prepare, frontend, build-linux, build-desktop, bundle-desktop, build-android, ios, deny]
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     permissions:
@@ -535,7 +624,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
       - uses: actions/download-artifact@v8
         with:
           pattern: tetherly-*
