@@ -51,6 +51,8 @@ struct ScanEntry {
     len: u64,
     mtime: (u64, u32),
     mode: u32,
+    #[cfg(unix)]
+    file_id: (u64, u64),
 }
 
 impl ScanEntry {
@@ -66,6 +68,18 @@ impl ScanEntry {
         h.set_uid(0);
         h.set_gid(0);
         h
+    }
+
+    fn file_id_mismatch(&self, meta: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            file_id_of(meta) != self.file_id
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            false
+        }
     }
 }
 
@@ -94,6 +108,12 @@ fn mode_of(meta: &std::fs::Metadata, kind: EntryKind) -> u32 {
     }
 }
 
+#[cfg(unix)]
+fn file_id_of(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
 /// Counts what a tar builder writes.
 struct Counter(u64);
 
@@ -117,7 +137,7 @@ pub(crate) struct DirScan {
     /// Exact tar size in bytes (headers, padding and trailer included).
     pub(crate) total: u64,
     /// SHA-256 (lower hex) over the folder name and every entry's relative
-    /// path, kind, length and mtime: equal for an unchanged folder, so a
+    /// path, kind, length, mtime and mode: equal for an unchanged folder, so a
     /// re-offer reuses the transfer id and resumes.
     pub(crate) fingerprint: String,
 }
@@ -203,6 +223,8 @@ fn scan_dir_limited(src: &Path, limit: u64) -> Result<DirScan, String> {
                 },
                 mtime: mtime_of(&child.meta),
                 mode: mode_of(&child.meta, child.kind),
+                #[cfg(unix)]
+                file_id: file_id_of(&child.meta),
             };
             if entries.len() >= MAX_ENTRIES {
                 return Err(format!("{} 文件过多（上限 {MAX_ENTRIES}）", src.display()));
@@ -220,6 +242,7 @@ fn scan_dir_limited(src: &Path, limit: u64) -> Result<DirScan, String> {
             fp.update(&entry.len.to_le_bytes());
             fp.update(&entry.mtime.0.to_le_bytes());
             fp.update(&entry.mtime.1.to_le_bytes());
+            fp.update(&entry.mode.to_le_bytes());
             if child.kind == EntryKind::Dir {
                 subdirs.push((entry.path.clone(), entry.rel.clone()));
             } else {
@@ -295,8 +318,31 @@ fn build_dir_children_map(
     map
 }
 
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        // Refuse to follow symlinks swapped in after the pre-open metadata check.
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn is_changed_open_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        err.kind() == std::io::ErrorKind::NotFound
+    }
+}
+
 /// Write the tar of `scan` into `out`: exactly `scan.total` bytes, or an
-/// error if an entry changed since the scan (type, length, or mtime).
+/// error if an entry changed since the scan (type, length, mtime, mode, or inode).
 fn write_tar<W: std::io::Write>(scan: &DirScan, out: W) -> std::io::Result<W> {
     let mut b = tar::Builder::new(out);
     let mut expected_children: Option<std::collections::HashMap<&Path, Vec<(&str, EntryKind)>>> =
@@ -305,7 +351,10 @@ fn write_tar<W: std::io::Write>(scan: &DirScan, out: W) -> std::io::Result<W> {
         match e.kind {
             EntryKind::Dir => {
                 let meta = symlink_metadata_or_changed(&e.path)?;
-                if !meta.file_type().is_dir() {
+                if !meta.file_type().is_dir()
+                    || mode_of(&meta, e.kind) != e.mode
+                    || e.file_id_mismatch(&meta)
+                {
                     return Err(changed(&e.path));
                 }
                 if mtime_of(&meta) != e.mtime {
@@ -341,15 +390,20 @@ fn write_tar<W: std::io::Write>(scan: &DirScan, out: W) -> std::io::Result<W> {
                 if !link_meta.file_type().is_file() {
                     return Err(changed(&e.path));
                 }
-                let f = std::fs::File::open(&e.path).map_err(|err| {
-                    if err.kind() == std::io::ErrorKind::NotFound {
+                let f = open_regular_file(&e.path).map_err(|err| {
+                    if is_changed_open_error(&err) {
                         changed(&e.path)
                     } else {
                         err
                     }
                 })?;
                 let meta = f.metadata()?;
-                if meta.len() != e.len || mtime_of(&meta) != e.mtime {
+                if !meta.file_type().is_file()
+                    || meta.len() != e.len
+                    || mtime_of(&meta) != e.mtime
+                    || mode_of(&meta, e.kind) != e.mode
+                    || e.file_id_mismatch(&meta)
+                {
                     return Err(changed(&e.path));
                 }
                 let reader = ExactReader {
@@ -1035,6 +1089,139 @@ mod tests {
         assert_eq!(folder_name("a.tar"), "a");
         assert_eq!(folder_name(".tar"), ".tar");
         assert_eq!(folder_name("plain"), "plain");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dir_scan_mode_mismatch_fails_write_tar() {
+        let root = temp("mode-mismatch");
+        let src = root.join("F");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub/a.txt"), b"hello").unwrap();
+
+        let mut file_scan = scan_dir(&src).unwrap();
+        let file_entry = file_scan
+            .entries
+            .iter_mut()
+            .find(|e| e.kind == EntryKind::File)
+            .unwrap();
+        file_entry.mode ^= 0o111;
+        let err = write_tar(&file_scan, Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("被修改"), "{err}");
+
+        let mut dir_scan = scan_dir(&src).unwrap();
+        let dir_entry = dir_scan
+            .entries
+            .iter_mut()
+            .find(|e| e.kind == EntryKind::Dir)
+            .unwrap();
+        dir_entry.mode ^= 0o111;
+        let err = write_tar(&dir_scan, Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("被修改"), "{err}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_mode_change_updates_fingerprint_and_fails_write_tar() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp("unix-mode");
+        let src = root.join("F");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("script.sh");
+        std::fs::write(&file, b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let orig_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let scan_before = scan_dir(&src).unwrap();
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+
+        let scan_after = scan_dir(&src).unwrap();
+        assert_ne!(
+            scan_after.fingerprint, scan_before.fingerprint,
+            "mode change must alter DirScan fingerprint even when size and mtime match"
+        );
+
+        let err = write_tar(&scan_before, Vec::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("被修改"),
+            "write_tar must detect TOCTOU mode swap: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_open_regular_file_rejects_symlink_with_o_nofollow() {
+        let root = temp("nofollow");
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let src = root.join("F");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("a.txt");
+        std::fs::write(&file, b"public").unwrap();
+        let scan = scan_dir(&src).unwrap();
+
+        let direct_link = root.join("direct-link.txt");
+        std::os::unix::fs::symlink(&outside, &direct_link).unwrap();
+        let open_err = open_regular_file(&direct_link).unwrap_err();
+        assert_eq!(
+            open_err.raw_os_error(),
+            Some(libc::ELOOP),
+            "O_NOFOLLOW must fail symlink open with ELOOP: {open_err}"
+        );
+        assert!(is_changed_open_error(&open_err));
+
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        let tar_err = write_tar(&scan, Vec::new()).unwrap_err();
+        assert!(tar_err.to_string().contains("被修改"), "{tar_err}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_inode_replacement_with_same_size_mtime_mode_fails_write_tar() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp("inode-swap");
+        let src = root.join("F");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("a.txt");
+        std::fs::write(&file, b"abcd").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let orig_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let scan = scan_dir(&src).unwrap();
+
+        let replacement = root.join("replacement.txt");
+        std::fs::write(&replacement, b"wxyz").unwrap();
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+
+        let err = write_tar(&scan, Vec::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("被修改"),
+            "write_tar must detect inode swap: {err}"
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

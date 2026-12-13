@@ -157,6 +157,169 @@ impl Node {
         }
     }
 
+    async fn handle_inbound_screen_audio(
+        node: &Node,
+        frame: &InnerFrame,
+        audio_player: &mut Option<crate::screen::audio::DesktopAudioPlayer>,
+    ) {
+        let Ok(audio) = tetherly_core::ScreenAudioFrame::from_frame(frame) else {
+            return;
+        };
+        let audio_st = node.shared.screen_audio();
+        audio_st.frames_rx.fetch_add(1, Ordering::Relaxed);
+        if !audio_st.enabled.load(Ordering::Relaxed) || audio_st.muted.load(Ordering::Relaxed) {
+            return;
+        }
+        if audio_player.is_none() {
+            match tokio::task::spawn_blocking(crate::screen::audio::DesktopAudioPlayer::start).await
+            {
+                Ok(player) => *audio_player = Some(player),
+                Err(e) => {
+                    tracing::warn!(%e, "screen audio player init task failed");
+                    return;
+                }
+            }
+        }
+        if let Some(player) = audio_player.as_ref() {
+            player.push(audio);
+        }
+    }
+
+    fn reset_receiver_tile_cache(rx: &mut Vec<Option<Vec<u8>>>, target_len: usize) {
+        let target_len = target_len.min(tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES as usize);
+        rx.fill(None);
+        rx.truncate(target_len);
+        if rx.len() < target_len {
+            rx.resize(target_len, None);
+        }
+        rx.shrink_to(target_len);
+    }
+
+    fn insert_receiver_tile_cache(
+        rx: &mut Vec<Option<Vec<u8>>>,
+        cache_id: u16,
+        max_entries: u16,
+        data: Vec<u8>,
+    ) -> bool {
+        let cap = max_entries.min(tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES) as usize;
+        let id = cache_id as usize;
+        if id >= cap {
+            return false;
+        }
+        if rx.len() > cap {
+            rx.truncate(cap);
+            rx.shrink_to(cap);
+        }
+        if id >= rx.len() {
+            rx.resize(id + 1, None);
+        }
+        rx[id] = Some(data);
+        true
+    }
+
+    fn apply_set_screen_tile_cache_mode(&self, enabled: bool, max_entries: u16) {
+        let mut cfg = self.shared.screen_tile_cache_config.write().unwrap();
+        cfg.enabled = enabled;
+        cfg.max_entries = max_entries.clamp(
+            tetherly_core::SCREEN_TILE_CACHE_MIN_ENTRIES,
+            tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES,
+        );
+        self.shared
+            .screen_tile_cache_dict
+            .lock()
+            .unwrap()
+            .resize(cfg.max_entries);
+        let target = cfg.max_entries as usize;
+        let mut rx = self.shared.screen_tile_cache_receiver.lock().unwrap();
+        if rx.len() != target {
+            rx.fill(None);
+        }
+        rx.truncate(target);
+        if rx.len() < target {
+            rx.resize(target, None);
+        }
+        rx.shrink_to(target);
+    }
+
+    fn apply_reset_screen_tile_cache_mode(&self) {
+        let mut cfg = self.shared.screen_tile_cache_config.write().unwrap();
+        *cfg = tetherly_core::ScreenTileCacheConfig::default();
+        let mut dict = self.shared.screen_tile_cache_dict.lock().unwrap();
+        dict.resize(cfg.max_entries);
+        dict.clear();
+        drop(dict);
+        let mut rx = self.shared.screen_tile_cache_receiver.lock().unwrap();
+        Self::reset_receiver_tile_cache(
+            &mut rx,
+            tetherly_core::SCREEN_TILE_CACHE_DEFAULT_MAX_ENTRIES as usize,
+        );
+        self.shared
+            .screen_tile_cache_hits
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.shared
+            .screen_tile_cache_misses
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.shared
+            .screen_tile_cache_saved_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn client_playout_tick_active(
+        incomplete_since: Option<(u64, bool)>,
+        buffered_frames: usize,
+        twcc_pending: bool,
+    ) -> bool {
+        incomplete_since.is_some() || buffered_frames > 0 || twcc_pending
+    }
+
+    fn sync_receiver_modes(node: &Node, receiver: &mut ScreenReceiver) {
+        let target_mode = *node
+            .shared
+            .screen_playout_mode
+            .lock()
+            .expect("playout mode");
+        if receiver.playout_mode() != target_mode {
+            receiver.set_playout_mode(target_mode);
+        }
+        let target_cursor_mode = *node.shared.screen_cursor_mode.lock().expect("cursor mode");
+        if receiver.cursor_mode() != target_cursor_mode {
+            receiver.set_cursor_mode(target_cursor_mode);
+        }
+        let target_harq_mode = *node.shared.screen_harq_mode.lock().expect("harq mode");
+        if receiver.harq_mode() != target_harq_mode {
+            receiver.set_harq_mode(target_harq_mode);
+        }
+        let target_twcc_mode = *node.shared.screen_twcc_mode.lock().expect("twcc mode");
+        if receiver.twcc_mode() != target_twcc_mode {
+            receiver.set_twcc_mode(target_twcc_mode);
+        }
+        let target_probe_mode = *node.shared.screen_probe_mode.lock().expect("probe mode");
+        if receiver.probe_mode() != target_probe_mode {
+            receiver.set_probe_mode(target_probe_mode);
+        }
+        let target_sync_mode = *node.shared.screen_sync_mode.lock().expect("sync mode");
+        if receiver.sync_mode() != target_sync_mode {
+            receiver.set_sync_mode(target_sync_mode);
+        }
+        let target_latency_mode = *node
+            .shared
+            .screen_latency_mode
+            .lock()
+            .expect("latency mode");
+        if receiver.latency_mode() != target_latency_mode {
+            receiver.set_latency_mode(target_latency_mode);
+        }
+        let target_tuning_mode = *node.shared.screen_tuning_mode.lock().expect("tuning mode");
+        if receiver.tuning_mode() != target_tuning_mode {
+            receiver.set_tuning_mode(target_tuning_mode);
+            *node
+                .shared
+                .screen_tuning_stats
+                .lock()
+                .expect("tuning stats") = receiver.tuning_report();
+        }
+    }
+
     /// Open the resume-only screen channel 45720 as the **visitor**: this node
     /// dials a trusted peer to view its screen. Pairing on 45720 is refused.
     /// Frames only start flowing after the host calls `allow()` locally and the
@@ -261,6 +424,67 @@ impl Node {
         Ok(())
     }
 
+    /// Immediately sever any attached host/client screen session owned by `peer_id`
+    /// under `screen_registration`, advancing `screen_session_gen` so the prior
+    /// task's teardown cannot overwrite a newer legitimate session.
+    pub(super) async fn disconnect_screen_if_peer(&self, peer_id: &DeviceId) {
+        let cleared = {
+            let _registration = self.shared.screen_registration.lock().await;
+            let is_target = self
+                .shared
+                .screen_peer
+                .lock()
+                .expect("screen_peer")
+                .as_ref()
+                == Some(peer_id);
+            if !is_target {
+                false
+            } else {
+                self.shared
+                    .screen_session_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                {
+                    let mut engine = self.shared.screen_engine.lock().expect("screen");
+                    engine.on_peer_gone();
+                }
+                *self.shared.screen_peer.lock().expect("screen_peer") = None;
+                *self.shared.screen_out.lock().await = None;
+                *self.shared.screen_ctl.lock().await = None;
+                *self.shared.screen_client_out.lock().await = None;
+                self.shared
+                    .screen_privacy_enabled
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.shared
+                    .screen_privacy_lock_input
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.shared
+                    .screen_peer_recording
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.shared
+                    .screen_peer_watermark_enforced
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                *self
+                    .shared
+                    .screen_active_display_rect
+                    .lock()
+                    .expect("active_display_rect") = None;
+                *self
+                    .shared
+                    .screen_remote_displays
+                    .lock()
+                    .expect("remote_displays") = None;
+                true
+            }
+        };
+        if cleared {
+            self.shared.screen_privacy_last_change_us.store(
+                self.shared.clock.unix_us(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.reset_screen_encoder_to_cfg();
+        }
+    }
+
     /// Host side of a 45720 session: this machine is being viewed. Consent is
     /// enforced here — the peer's `Start` is refused until `screen_allow()` has
     /// run locally. Frames are pushed by the app calling `screen_send_frame()`
@@ -282,6 +506,13 @@ impl Node {
         // check ownership, yield, and clear a replacement's state.
         let my_gen = {
             let _registration = self.shared.screen_registration.lock().await;
+            if self.is_blocked(peer_id.as_str()) {
+                tracing::warn!(
+                    peer = %peer_id,
+                    "screen host attach aborted: peer blocked during admission"
+                );
+                return;
+            }
             let gen = self
                 .shared
                 .screen_session_gen
@@ -360,7 +591,9 @@ impl Node {
         ));
         let mut stop = self.shared.shutdown.subscribe();
         let node = self.clone_handle();
-        let audio_tx_slot = tx.clone();
+        // Hold only a weak sender here so replacing or clearing `screen_out`
+        // closes `rx` immediately instead of retaining a self-reference cycle.
+        let audio_tx_slot = tx.downgrade();
         // Pipe outbound frames to the session and inbound controls into the
         // engine. The session's send/recv is the wire; the pump task below
         // produces frames on the timer.
@@ -368,7 +601,7 @@ impl Node {
             let (audio_tx, mut audio_rx) = mpsc::channel::<tetherly_core::ScreenAudioFrame>(32);
             let mut audio_capture_open =
                 peer_supports_audio && crate::screen::audio::DesktopAudioCapture::is_supported();
-            let _audio_capture = if audio_capture_open {
+            let audio_capture = if audio_capture_open {
                 Some(crate::screen::audio::DesktopAudioCapture::start(audio_tx))
             } else {
                 drop(audio_tx);
@@ -387,6 +620,10 @@ impl Node {
                     audio_chunk = audio_rx.recv(), if audio_capture_open => {
                         match audio_chunk {
                             Some(chunk) => {
+                                let Some(audio_out_tx) = audio_tx_slot.upgrade() else {
+                                    close_reason = "outbound_closed";
+                                    break;
+                                };
                                 let streaming = node
                                     .shared
                                     .screen_engine
@@ -399,7 +636,7 @@ impl Node {
                                     && !audio_st.muted.load(Ordering::Relaxed);
                                 if streaming && active {
                                     if let Ok(inner) = chunk.to_frame() {
-                                        if audio_tx_slot.try_send(inner).is_ok() {
+                                        if audio_out_tx.try_send(inner).is_ok() {
                                             audio_st.frames_tx.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
@@ -432,20 +669,12 @@ impl Node {
                                 let f_len = (frame.payload.len() + 12) as u64;
                                 node.shared.telemetry.record_screen_rx(f_len);
                                 if frame.ty == tetherly_core::TYPE_SCREEN_AUDIO {
-                                    if let Ok(audio) =
-                                        tetherly_core::ScreenAudioFrame::from_frame(&frame)
-                                    {
-                                        let audio_st = node.shared.screen_audio();
-                                        audio_st.frames_rx.fetch_add(1, Ordering::Relaxed);
-                                        if audio_st.enabled.load(Ordering::Relaxed)
-                                            && !audio_st.muted.load(Ordering::Relaxed)
-                                        {
-                                            let player = audio_player.get_or_insert_with(
-                                                crate::screen::audio::DesktopAudioPlayer::start,
-                                            );
-                                            player.push(audio);
-                                        }
-                                    }
+                                    Node::handle_inbound_screen_audio(
+                                        &node,
+                                        &frame,
+                                        &mut audio_player,
+                                    )
+                                    .await;
                                     continue;
                                 }
                                 if frame.ty == TYPE_SCREEN_NACK {
@@ -912,25 +1141,10 @@ impl Node {
                                             node.shared.screen_tile_dirty_tiles_sent.store(*tiles_sent, std::sync::atomic::Ordering::Relaxed);
                                         }
                                         ControlMsg::SetScreenTileCacheMode { enabled, max_entries } => {
-                                            let mut cfg = node.shared.screen_tile_cache_config.write().unwrap();
-                                            cfg.enabled = *enabled;
-                                            cfg.max_entries = (*max_entries).clamp(
-                                                tetherly_core::SCREEN_TILE_CACHE_MIN_ENTRIES,
-                                                tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES,
-                                            );
-                                            node.shared.screen_tile_cache_dict.lock().unwrap().resize(cfg.max_entries);
-                                            node.shared.screen_tile_cache_receiver.lock().unwrap().resize(cfg.max_entries as usize, None);
+                                            node.apply_set_screen_tile_cache_mode(*enabled, *max_entries);
                                         }
                                         ControlMsg::ResetScreenTileCacheMode => {
-                                            let mut cfg = node.shared.screen_tile_cache_config.write().unwrap();
-                                            *cfg = tetherly_core::ScreenTileCacheConfig::default();
-                                            node.shared.screen_tile_cache_dict.lock().unwrap().clear();
-                                            let mut rx = node.shared.screen_tile_cache_receiver.lock().unwrap();
-                                            rx.clear();
-                                            rx.resize(tetherly_core::SCREEN_TILE_CACHE_DEFAULT_MAX_ENTRIES as usize, None);
-                                            node.shared.screen_tile_cache_hits.store(0, std::sync::atomic::Ordering::Relaxed);
-                                            node.shared.screen_tile_cache_misses.store(0, std::sync::atomic::Ordering::Relaxed);
-                                            node.shared.screen_tile_cache_saved_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+                                            node.apply_reset_screen_tile_cache_mode();
                                         }
                                         ControlMsg::TileCacheSync { hits } => {
                                             node.shared.screen_tile_cache_hits.store(*hits, std::sync::atomic::Ordering::Relaxed);
@@ -1349,6 +1563,12 @@ impl Node {
                     false
                 }
             };
+            // Drop synchronous OS audio threads off async workers after releasing
+            // `screen_peer` ownership.
+            let _ = tokio::task::spawn_blocking(move || {
+                let _cleanup = (audio_capture, audio_player);
+            })
+            .await;
             if still_active {
                 node.shared.screen_privacy_last_change_us.store(
                     node.shared.clock.unix_us(),
@@ -1380,6 +1600,13 @@ impl Node {
         // This serializes replacement with both server and client teardown.
         let (my_client_gen, mut ctl_rx, mut client_frame_rx) = {
             let _registration = self.shared.screen_registration.lock().await;
+            if self.is_blocked(peer_id.as_str()) {
+                tracing::warn!(
+                    peer = %peer_id,
+                    "screen client attach aborted: peer blocked during admission"
+                );
+                return;
+            }
             let gen = self
                 .shared
                 .screen_session_gen
@@ -1447,13 +1674,25 @@ impl Node {
         let mut stop = self.shared.shutdown.subscribe();
         let node = self.clone_handle();
         let mut playout_ticker = tokio::time::interval(std::time::Duration::from_millis(5));
+        playout_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::spawn(async move {
             let mut first_frame_logged = false;
             let mut was_h264_fast_path = false;
             let mut awaiting_h264_idr = false;
             let mut audio_player: Option<crate::screen::audio::DesktopAudioPlayer> = None;
+            let mut twcc_pending_since_us: Option<u64> = None;
+            let mut was_playout_active = false;
             let close_reason: &'static str;
             loop {
+                let playout_active = Self::client_playout_tick_active(
+                    incomplete_since,
+                    receiver.playout_stats().buffered_frames,
+                    twcc_pending_since_us.is_some(),
+                );
+                if playout_active && !was_playout_active {
+                    playout_ticker.reset();
+                }
+                was_playout_active = playout_active;
                 tokio::select! {
                     _ = stop.changed() => {
                         if *stop.borrow() {
@@ -1461,40 +1700,8 @@ impl Node {
                             break;
                         }
                     }
-                    _ = playout_ticker.tick() => {
-                        let target_mode = *node.shared.screen_playout_mode.lock().expect("playout mode");
-                        if receiver.playout_mode() != target_mode {
-                            receiver.set_playout_mode(target_mode);
-                        }
-                        let target_cursor_mode = *node.shared.screen_cursor_mode.lock().expect("cursor mode");
-                        if receiver.cursor_mode() != target_cursor_mode {
-                            receiver.set_cursor_mode(target_cursor_mode);
-                        }
-                        let target_harq_mode = *node.shared.screen_harq_mode.lock().expect("harq mode");
-                        if receiver.harq_mode() != target_harq_mode {
-                            receiver.set_harq_mode(target_harq_mode);
-                        }
-                        let target_twcc_mode = *node.shared.screen_twcc_mode.lock().expect("twcc mode");
-                        if receiver.twcc_mode() != target_twcc_mode {
-                            receiver.set_twcc_mode(target_twcc_mode);
-                        }
-                        let target_probe_mode = *node.shared.screen_probe_mode.lock().expect("probe mode");
-                        if receiver.probe_mode() != target_probe_mode {
-                            receiver.set_probe_mode(target_probe_mode);
-                        }
-                        let target_sync_mode = *node.shared.screen_sync_mode.lock().expect("sync mode");
-                        if receiver.sync_mode() != target_sync_mode {
-                            receiver.set_sync_mode(target_sync_mode);
-                        }
-                        let target_latency_mode = *node.shared.screen_latency_mode.lock().expect("latency mode");
-                        if receiver.latency_mode() != target_latency_mode {
-                            receiver.set_latency_mode(target_latency_mode);
-                        }
-                        let target_tuning_mode = *node.shared.screen_tuning_mode.lock().expect("tuning mode");
-                        if receiver.tuning_mode() != target_tuning_mode {
-                            receiver.set_tuning_mode(target_tuning_mode);
-                        }
-                        *node.shared.screen_tuning_stats.lock().expect("tuning stats") = receiver.tuning_report();
+                    _ = playout_ticker.tick(), if playout_active => {
+                        Self::sync_receiver_modes(&node, &mut receiver);
                         let now_us = node.shared.clock.unix_us();
                         if let Some((since_us, is_fec)) = incomplete_since {
                             let rtt_estimate_us = node
@@ -1523,7 +1730,10 @@ impl Node {
                                 }
                             }
                         }
-                        if let Some(twcc_fb) = receiver.generate_twcc_feedback(now_us) {
+                        if receiver.twcc_mode() == tetherly_core::ScreenTwccMode::Disabled {
+                            twcc_pending_since_us = None;
+                        } else if let Some(twcc_fb) = receiver.generate_twcc_feedback(now_us) {
+                            twcc_pending_since_us = (twcc_fb.packet_count >= 256).then_some(now_us);
                             *node.shared.screen_rx_stats.lock().expect("screen rx") = receiver.stats();
                             *node.shared.screen_seq_trace.lock().expect("seq trace") = receiver.trace_pairs();
                             *node.shared.screen_twcc_stats.lock().expect("twcc stats") = receiver.twcc_stats();
@@ -1533,6 +1743,10 @@ impl Node {
                                     node.shared.telemetry.record_screen_tx(t_len);
                                 }
                             }
+                        } else if twcc_pending_since_us.is_some_and(|since| {
+                            now_us.saturating_sub(since) >= receiver.twcc_mode().interval_us()
+                        }) {
+                            twcc_pending_since_us = None;
                         }
                         let mut played = false;
                         while let ScreenPlayoutAction::Play(ready_frame) = receiver.pop_playout(now_us) {
@@ -1552,6 +1766,9 @@ impl Node {
                     ctl = ctl_rx.recv() => {
                         match ctl {
                             Some(msg) => {
+                                if matches!(msg, ControlMsg::Start) {
+                                    Self::sync_receiver_modes(&node, &mut receiver);
+                                }
                                 if matches!(msg, ControlMsg::ResetLatencyProfile) {
                                     receiver.reset_latency();
                                     *node.shared.screen_rx_stats.lock().expect("screen rx") = receiver.stats();
@@ -1911,25 +2128,10 @@ impl Node {
                                                 node.shared.screen_tile_dirty_tiles_sent.store(*tiles_sent, std::sync::atomic::Ordering::Relaxed);
                                             }
                                             ControlMsg::SetScreenTileCacheMode { enabled, max_entries } => {
-                                                let mut cfg = node.shared.screen_tile_cache_config.write().unwrap();
-                                                cfg.enabled = *enabled;
-                                                cfg.max_entries = (*max_entries).clamp(
-                                                    tetherly_core::SCREEN_TILE_CACHE_MIN_ENTRIES,
-                                                    tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES,
-                                                );
-                                                node.shared.screen_tile_cache_dict.lock().unwrap().resize(cfg.max_entries);
-                                                node.shared.screen_tile_cache_receiver.lock().unwrap().resize(cfg.max_entries as usize, None);
+                                                node.apply_set_screen_tile_cache_mode(*enabled, *max_entries);
                                             }
                                             ControlMsg::ResetScreenTileCacheMode => {
-                                                let mut cfg = node.shared.screen_tile_cache_config.write().unwrap();
-                                                *cfg = tetherly_core::ScreenTileCacheConfig::default();
-                                                node.shared.screen_tile_cache_dict.lock().unwrap().clear();
-                                                let mut rx = node.shared.screen_tile_cache_receiver.lock().unwrap();
-                                                rx.clear();
-                                                rx.resize(tetherly_core::SCREEN_TILE_CACHE_DEFAULT_MAX_ENTRIES as usize, None);
-                                                node.shared.screen_tile_cache_hits.store(0, std::sync::atomic::Ordering::Relaxed);
-                                                node.shared.screen_tile_cache_misses.store(0, std::sync::atomic::Ordering::Relaxed);
-                                                node.shared.screen_tile_cache_saved_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+                                                node.apply_reset_screen_tile_cache_mode();
                                             }
                                             ControlMsg::TileCacheSync { hits } => {
                                                 node.shared.screen_tile_cache_hits.store(*hits, std::sync::atomic::Ordering::Relaxed);
@@ -2191,6 +2393,7 @@ impl Node {
                                 }
                                 if frame.ty == tetherly_core::TYPE_SCREEN_CURSOR {
                                     if let Ok(update) = tetherly_core::ScreenCursorUpdate::from_frame(&frame) {
+                                        Self::sync_receiver_modes(&node, &mut receiver);
                                         receiver.on_cursor(update);
                                         *node.shared.screen_cursor_stats.lock().expect("cursor stats") = receiver.cursor_stats();
                                         *node.shared.screen_rx_stats.lock().expect("screen rx") = receiver.stats();
@@ -2199,11 +2402,20 @@ impl Node {
                                 }
                                 if frame.ty == TYPE_SCREEN_PROBE {
                                     if let Ok(probe) = ScreenProbePacket::decode(&frame.payload) {
+                                        Self::sync_receiver_modes(&node, &mut receiver);
                                         let now_us = node.shared.clock.unix_us();
+                                        let probe_seq = probe.transport_seq;
                                         receiver.on_probe_packet_with_time(probe, now_us);
+                                        if probe_seq > 0
+                                            && receiver.twcc_mode()
+                                                != tetherly_core::ScreenTwccMode::Disabled
+                                        {
+                                            twcc_pending_since_us.get_or_insert(now_us);
+                                        }
                                         *node.shared.screen_probe_stats.lock().expect("probe stats") = receiver.probe_stats();
                                         *node.shared.screen_rx_stats.lock().expect("screen rx") = receiver.stats();
                                         if let Some(twcc_fb) = receiver.generate_twcc_feedback(now_us) {
+                                            twcc_pending_since_us = (twcc_fb.packet_count >= 256).then_some(now_us);
                                             *node.shared.screen_twcc_stats.lock().expect("twcc stats") = receiver.twcc_stats();
                                             if let Ok(twcc_frame) = twcc_fb.to_inner() {
                                                 let t_len = (twcc_frame.payload.len() + 12) as u64;
@@ -2217,6 +2429,7 @@ impl Node {
                                 }
                                 if frame.ty == TYPE_SCREEN_SYNC {
                                     if let Ok(sync_beacon) = ScreenAudioSyncFrame::decode(&frame.payload) {
+                                        Self::sync_receiver_modes(&node, &mut receiver);
                                         let now_us = node.shared.clock.unix_us();
                                         receiver.on_sync_beacon_with_time(&sync_beacon, now_us);
                                         *node.shared.screen_sync_stats.lock().expect("sync stats") = receiver.sync_stats();
@@ -2248,6 +2461,7 @@ impl Node {
                                 }
                                 if frame.ty == TYPE_SCREEN_PROFILE {
                                     if let Ok(profile) = ScreenProfileFrame::decode(&frame.payload) {
+                                        Self::sync_receiver_modes(&node, &mut receiver);
                                         receiver.on_profile_frame(&profile);
                                         *node.shared.screen_latency_stats.lock().expect("latency stats") = receiver.latency_report();
                                         *node.shared.screen_tuning_stats.lock().expect("tuning stats") = receiver.tuning_report();
@@ -2256,20 +2470,12 @@ impl Node {
                                     continue;
                                 }
                                 if frame.ty == tetherly_core::TYPE_SCREEN_AUDIO {
-                                    if let Ok(audio) =
-                                        tetherly_core::ScreenAudioFrame::from_frame(&frame)
-                                    {
-                                        let audio_st = node.shared.screen_audio();
-                                        audio_st.frames_rx.fetch_add(1, Ordering::Relaxed);
-                                        if audio_st.enabled.load(Ordering::Relaxed)
-                                            && !audio_st.muted.load(Ordering::Relaxed)
-                                        {
-                                            let player = audio_player.get_or_insert_with(
-                                                crate::screen::audio::DesktopAudioPlayer::start,
-                                            );
-                                            player.push(audio);
-                                        }
-                                    }
+                                    Node::handle_inbound_screen_audio(
+                                        &node,
+                                        &frame,
+                                        &mut audio_player,
+                                    )
+                                    .await;
                                     continue;
                                 }
                                 if !tetherly_core::is_screen_type(frame.ty) {
@@ -2291,23 +2497,33 @@ impl Node {
                                     );
                                     continue;
                                 }
+                                Self::sync_receiver_modes(&node, &mut receiver);
                                 let assembled_opt = if frame.ty == TYPE_SCREEN_FEC {
                                     let now_us = node.shared.clock.unix_us();
                                     match ScreenFecShard::from_inner_frame(&frame) {
-                                        Ok(shard) => match receiver.on_fec_shard_with_time(shard, now_us) {
-                                            Ok(opt) => {
-                                                *node.shared.screen_rx_stats.lock().expect("screen rx") = receiver.stats();
-                                                opt
+                                        Ok(shard) => {
+                                            let shard_seq = shard.transport_seq;
+                                            match receiver.on_fec_shard_with_time(shard, now_us) {
+                                                Ok(opt) => {
+                                                    if shard_seq > 0
+                                                        && receiver.twcc_mode()
+                                                            != tetherly_core::ScreenTwccMode::Disabled
+                                                    {
+                                                        twcc_pending_since_us.get_or_insert(now_us);
+                                                    }
+                                                    *node.shared.screen_rx_stats.lock().expect("screen rx") = receiver.stats();
+                                                    opt
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!(%e, "screen fec assembler error; closing viewer");
+                                                    node.set_screen_last_error(format!(
+                                                        "screen FEC assembler error: {e}"
+                                                    ));
+                                                    close_reason = "fec_error";
+                                                    break;
+                                                }
                                             }
-                                            Err(e) => {
-                                                tracing::warn!(%e, "screen fec assembler error; closing viewer");
-                                                node.set_screen_last_error(format!(
-                                                    "screen FEC assembler error: {e}"
-                                                ));
-                                                close_reason = "fec_error";
-                                                break;
-                                            }
-                                        },
+                                        }
                                         Err(e) => {
                                             tracing::warn!(%e, "invalid screen fec shard frame");
                                             continue;
@@ -2328,6 +2544,7 @@ impl Node {
                                 };
                                 let now_us = node.shared.clock.unix_us();
                                 if let Some(twcc_fb) = receiver.generate_twcc_feedback(now_us) {
+                                    twcc_pending_since_us = (twcc_fb.packet_count >= 256).then_some(now_us);
                                     *node.shared.screen_rx_stats.lock().expect("screen rx") = receiver.stats();
                                     *node.shared.screen_twcc_stats.lock().expect("twcc stats") = receiver.twcc_stats();
                                     if let Ok(twcc_frame) = twcc_fb.to_inner() {
@@ -3090,11 +3307,18 @@ impl Node {
                                                             } else {
                                                                 None
                                                             };
+                                                            let tile_cache_max_entries = node
+                                                                .shared
+                                                                .screen_tile_cache_config
+                                                                .read()
+                                                                .unwrap()
+                                                                .max_entries
+                                                                .min(tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES);
                                                             let mut rx_guard = node.shared.screen_tile_cache_receiver.lock().unwrap();
                                                             for entry in &entries {
                                                                 if entry.cache_hit {
                                                                     let id = entry.cache_id as usize;
-                                                                    if id < rx_guard.len() {
+                                                                    if id < (tile_cache_max_entries as usize) && id < rx_guard.len() {
                                                                         if let Some(cached_data) = &rx_guard[id] {
                                                                             let res = if let Some(ref mut bg) = back_opt {
                                                                                 bg.as_mut().unwrap().apply_cached_tile(entry.x, entry.y, entry.w, entry.h, cached_data)
@@ -3112,11 +3336,20 @@ impl Node {
                                                                             break;
                                                                         }
                                                                     } else {
-                                                                        tracing::warn!(cache_id = entry.cache_id, "tile cache id exceeds dictionary size; requesting keyframe recovery");
+                                                                        tracing::warn!(cache_id = entry.cache_id, max_entries = tile_cache_max_entries, "tile cache id exceeds dictionary size; requesting keyframe recovery");
                                                                         apply_ok = false;
                                                                         break;
                                                                     }
                                                                 } else {
+                                                                    if entry.cache_id >= tile_cache_max_entries {
+                                                                        tracing::warn!(
+                                                                            cache_id = entry.cache_id,
+                                                                            max_entries = tile_cache_max_entries,
+                                                                            "tile cache id exceeds max entries; requesting keyframe recovery"
+                                                                        );
+                                                                        apply_ok = false;
+                                                                        break;
+                                                                    }
                                                                     let bpp = canvas.format.bpp();
                                                                     let raw_len = (entry.w as usize) * (entry.h as usize) * bpp;
                                                                     let raw_data = if entry.data.len() == raw_len {
@@ -3207,11 +3440,20 @@ impl Node {
                                                                             }
                                                                         }
                                                                     };
-                                                                    let id = entry.cache_id as usize;
-                                                                    if id >= rx_guard.len() {
-                                                                        rx_guard.resize(id + 1, None);
+                                                                    if !Node::insert_receiver_tile_cache(
+                                                                        &mut rx_guard,
+                                                                        entry.cache_id,
+                                                                        tile_cache_max_entries,
+                                                                        raw_data.clone(),
+                                                                    ) {
+                                                                        tracing::warn!(
+                                                                            cache_id = entry.cache_id,
+                                                                            max_entries = tile_cache_max_entries,
+                                                                            "tile cache id exceeds max entries; requesting keyframe recovery"
+                                                                        );
+                                                                        apply_ok = false;
+                                                                        break;
                                                                     }
-                                                                    rx_guard[id] = Some(raw_data.clone());
                                                                     let res = if let Some(ref mut bg) = back_opt {
                                                                         bg.as_mut().unwrap().apply_cached_tile(entry.x, entry.y, entry.w, entry.h, &raw_data)
                                                                     } else {
@@ -3608,6 +3850,10 @@ impl Node {
                     }
                 }
             }
+            let _ = tokio::task::spawn_blocking(move || {
+                let _cleanup = audio_player;
+            })
+            .await;
             receiver.on_peer_gone();
             let final_playout_stats = receiver.playout_stats();
             let final_cursor_stats = receiver.cursor_stats();
@@ -3770,11 +4016,10 @@ impl Node {
             .screen_last_rx_codec_tag
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.shared.screen_tile_cache_dict.lock().unwrap().clear();
-        self.shared
-            .screen_tile_cache_receiver
-            .lock()
-            .unwrap()
-            .fill(None);
+        {
+            let mut rx = self.shared.screen_tile_cache_receiver.lock().unwrap();
+            Self::reset_receiver_tile_cache(&mut rx, 0);
+        }
         self.shared
             .screen_tile_resend_buffer
             .write()
@@ -7492,6 +7737,350 @@ mod wave2_track1_tests {
             viewer.screen_channel_open().await,
             "unknown non-FLAG_MUST_UNDERSTAND frame must not close viewer channel"
         );
+
+        let _ = viewer.screen_stop_reported().await;
+        let _ = std::fs::remove_dir_all(&dir_h);
+        let _ = std::fs::remove_dir_all(&dir_v);
+    }
+
+    #[tokio::test]
+    async fn attach_screen_server_replacement_closes_previous_audio_slot_and_exits() {
+        let (host, dir_h) = start_test_node("srv-repl-host");
+        let (viewer1, dir_v1) = start_test_node("srv-repl-v1");
+        let (viewer2, dir_v2) = start_test_node("srv-repl-v2");
+
+        for (v, alias) in [(&viewer1, "v1"), (&viewer2, "v2")] {
+            host.shared
+                .trust
+                .lock()
+                .unwrap()
+                .put(TrustedPeer {
+                    device_id: v.identity().device_id().clone(),
+                    id_pk: *v.identity().id_pk(),
+                    n_pk: *v.identity().n_pk(),
+                    alias: alias.into(),
+                    paired_at: 1,
+                    revoked: false,
+                })
+                .unwrap();
+            v.shared
+                .trust
+                .lock()
+                .unwrap()
+                .put(TrustedPeer {
+                    device_id: host.identity().device_id().clone(),
+                    id_pk: *host.identity().id_pk(),
+                    n_pk: *host.identity().n_pk(),
+                    alias: "host".into(),
+                    paired_at: 1,
+                    revoked: false,
+                })
+                .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let dial_and_attach = |viewer: &Node| {
+            let mut cfg = viewer.session_config_inner(true);
+            cfg.pin = None;
+            cfg.screen_only = true;
+            async move {
+                let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let _ = s.set_nodelay(true);
+                dial_session(s, addr, &cfg).await.unwrap()
+            }
+        };
+
+        let host_h = host.clone_handle();
+        let accept1 = tokio::spawn(async move {
+            let (s, p) = listener.accept().await.unwrap();
+            host_h.accept_screen(s, p).await.unwrap();
+            listener
+        });
+        let mut sess1_client = dial_and_attach(&viewer1).await;
+        let listener = accept1.await.unwrap();
+
+        // Grab a weak handle to session 1's outbound channel without retaining a strong ref.
+        let weak_out1 = host
+            .shared
+            .screen_out
+            .lock()
+            .await
+            .as_ref()
+            .expect("session 1 screen_out")
+            .downgrade();
+        assert!(weak_out1.upgrade().is_some());
+
+        // Replace session 1 with session 2 while viewer1's TCP connection stays open and idle.
+        let host_h = host.clone_handle();
+        let accept2 = tokio::spawn(async move {
+            let (s, p) = listener.accept().await.unwrap();
+            host_h.accept_screen(s, p).await.unwrap();
+        });
+        let _sess2_client = dial_and_attach(&viewer2).await;
+        accept2.await.unwrap();
+
+        assert!(
+            weak_out1.upgrade().is_none(),
+            "replaced session's audio_tx_slot must not retain a strong mpsc::Sender"
+        );
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_secs(2), sess1_client.recv_inner())
+                .await
+                .expect("replaced server session must exit promptly when outbound channel closes");
+        assert!(
+            closed.is_err(),
+            "session 1 peer should observe EOF once session 1 exits: {closed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_h);
+        let _ = std::fs::remove_dir_all(&dir_v1);
+        let _ = std::fs::remove_dir_all(&dir_v2);
+    }
+
+    #[tokio::test]
+    async fn tile_cache_receiver_bounds_and_shrink_on_reset() {
+        let (node, dir) = start_test_node("tile-cache-bounds");
+
+        // Insert path rejects cache_id >= max_entries (and caps at SCREEN_TILE_CACHE_MAX_ENTRIES).
+        let mut vec_rx: Vec<Option<Vec<u8>>> = Vec::new();
+        assert!(Node::insert_receiver_tile_cache(
+            &mut vec_rx,
+            127,
+            128,
+            vec![1, 2, 3],
+        ));
+        assert_eq!(vec_rx.len(), 128);
+        assert!(!Node::insert_receiver_tile_cache(
+            &mut vec_rx,
+            128,
+            128,
+            vec![4, 5, 6],
+        ));
+        assert_eq!(vec_rx.len(), 128);
+        assert!(!Node::insert_receiver_tile_cache(
+            &mut vec_rx,
+            tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES,
+            u16::MAX,
+            vec![7],
+        ));
+        assert!(!Node::insert_receiver_tile_cache(
+            &mut vec_rx,
+            u16::MAX,
+            u16::MAX,
+            vec![8],
+        ));
+        assert!(vec_rx.len() <= tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES as usize);
+
+        // Peak allocation shrinks on apply_reset_screen_tile_cache_mode and reset_screen_frame_buffers.
+        node.apply_set_screen_tile_cache_mode(true, tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES);
+        let peak_cap = {
+            let rx = node.shared.screen_tile_cache_receiver.lock().unwrap();
+            assert_eq!(
+                rx.len(),
+                tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES as usize
+            );
+            rx.capacity()
+        };
+        assert!(peak_cap >= tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES as usize);
+
+        node.apply_reset_screen_tile_cache_mode();
+        {
+            let rx = node.shared.screen_tile_cache_receiver.lock().unwrap();
+            assert_eq!(
+                rx.len(),
+                tetherly_core::SCREEN_TILE_CACHE_DEFAULT_MAX_ENTRIES as usize
+            );
+            assert!(
+                rx.capacity() < peak_cap,
+                "capacity must shrink on ResetScreenTileCacheMode (peak={peak_cap}, after={})",
+                rx.capacity()
+            );
+            assert!(
+                rx.capacity() <= tetherly_core::SCREEN_TILE_CACHE_DEFAULT_MAX_ENTRIES as usize,
+                "capacity {} exceeded default bound",
+                rx.capacity()
+            );
+        }
+
+        node.apply_set_screen_tile_cache_mode(true, tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES);
+        node.reset_screen_frame_buffers();
+        {
+            let rx = node.shared.screen_tile_cache_receiver.lock().unwrap();
+            assert!(rx.is_empty());
+            assert_eq!(rx.capacity(), 0);
+        }
+
+        // Wire path: oversized cache_id on SCREEN_COMPRESS_TILE_CACHE requests recovery without growing cache.
+        let (host, dir_h, viewer, dir_v) = attach_loopback_host_viewer("tile-wire").await;
+
+        let rect = tetherly_core::ScreenRect::new(0, 0, 64, 64).unwrap();
+        let keyframe = ScreenFrame::raw(
+            1,
+            rect,
+            tetherly_core::PixelFormat::Rgba8,
+            vec![1u8; 64 * 64 * 4],
+        )
+        .unwrap();
+        for f in keyframe.to_frames().unwrap() {
+            host.send_screen_frame_raw(f).await.unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while viewer.screen_rx_stats().received < 1 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let malformed = ScreenFrame::encode_tile_cache(
+            2,
+            rect,
+            tetherly_core::PixelFormat::Rgba8,
+            64,
+            1,
+            &[tetherly_core::CachedTileEntry {
+                index: 0,
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+                cache_hit: false,
+                cache_id: tetherly_core::SCREEN_TILE_CACHE_MAX_ENTRIES,
+                data: vec![2u8; 64 * 64 * 4],
+            }],
+        );
+        for f in malformed.to_frames().unwrap() {
+            host.send_screen_frame_raw(f).await.unwrap();
+        }
+        let follow_up = ScreenFrame::raw(
+            3,
+            rect,
+            tetherly_core::PixelFormat::Rgba8,
+            vec![3u8; 64 * 64 * 4],
+        )
+        .unwrap();
+        for f in follow_up.to_frames().unwrap() {
+            host.send_screen_frame_raw(f).await.unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while viewer.screen_rx_stats().received < 2 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(viewer.screen_rx_stats().received, 2);
+        assert_eq!(
+            viewer
+                .shared
+                .screen_tile_cache_receiver
+                .lock()
+                .unwrap()
+                .len(),
+            tetherly_core::SCREEN_TILE_CACHE_DEFAULT_MAX_ENTRIES as usize
+        );
+
+        let _ = viewer.screen_stop_reported().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_h);
+        let _ = std::fs::remove_dir_all(&dir_v);
+    }
+
+    async fn attach_loopback_host_viewer(
+        tag: &str,
+    ) -> (Node, std::path::PathBuf, Node, std::path::PathBuf) {
+        let (host, dir_h) = start_test_node(&format!("{tag}-host"));
+        let (viewer, dir_v) = start_test_node(&format!("{tag}-viewer"));
+        host.shared
+            .trust
+            .lock()
+            .unwrap()
+            .put(TrustedPeer {
+                device_id: viewer.identity().device_id().clone(),
+                id_pk: *viewer.identity().id_pk(),
+                n_pk: *viewer.identity().n_pk(),
+                alias: "viewer".into(),
+                paired_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+        viewer
+            .shared
+            .trust
+            .lock()
+            .unwrap()
+            .put(TrustedPeer {
+                device_id: host.identity().device_id().clone(),
+                id_pk: *host.identity().id_pk(),
+                n_pk: *host.identity().n_pk(),
+                alias: "host".into(),
+                paired_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_h = host.clone_handle();
+        let accept_task = tokio::spawn(async move {
+            let (s, p) = listener.accept().await.unwrap();
+            host_h.accept_screen(s, p).await.unwrap();
+        });
+        let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = s.set_nodelay(true);
+        let mut cfg = viewer.session_config_inner(true);
+        cfg.pin = None;
+        cfg.screen_only = true;
+        let sess = dial_session(s, addr, &cfg).await.unwrap();
+        viewer.attach_screen_client(sess).await;
+        accept_task.await.unwrap();
+        (host, dir_h, viewer, dir_v)
+    }
+
+    #[tokio::test]
+    async fn idle_screen_client_avoids_polling_mode_mutexes_and_handles_audio_spawn_blocking() {
+        assert!(!Node::client_playout_tick_active(None, 0, false));
+        assert!(Node::client_playout_tick_active(
+            Some((1_000, false)),
+            0,
+            false
+        ));
+        assert!(Node::client_playout_tick_active(None, 1, false));
+        assert!(Node::client_playout_tick_active(None, 0, true));
+
+        let (_host, dir_h, viewer, dir_v) = attach_loopback_host_viewer("idle-tick").await;
+
+        // While idle (no stream/playout active), playout_ticker must not overwrite screen_tuning_stats.
+        viewer
+            .shared
+            .screen_tuning_stats
+            .lock()
+            .unwrap()
+            .actions_applied = 777;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            viewer
+                .shared
+                .screen_tuning_stats
+                .lock()
+                .unwrap()
+                .actions_applied,
+            777,
+            "idle attach_screen_client must not run tight 5ms polling across mode/stats mutexes"
+        );
+
+        // Audio player init uses spawn_blocking and accepts frames cleanly.
+        let mut player = None;
+        let audio_frame = tetherly_core::ScreenAudioFrame {
+            seq: 1,
+            pts_us: 20_000,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: tetherly_core::AUDIO_CODEC_PCM_S16LE,
+            pcm: vec![0u8; 3840],
+        }
+        .to_frame()
+        .unwrap();
+        Node::handle_inbound_screen_audio(&viewer, &audio_frame, &mut player).await;
+        assert!(player.is_some());
+        assert_eq!(viewer.remote_session_audio_status().frames_rx, 1);
 
         let _ = viewer.screen_stop_reported().await;
         let _ = std::fs::remove_dir_all(&dir_h);

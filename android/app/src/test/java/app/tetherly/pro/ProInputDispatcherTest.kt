@@ -10,6 +10,7 @@ import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -419,11 +420,175 @@ class ProInputDispatcherTest {
         )
     }
 
+    @Test
+    fun nonBinderDeathErrorDoesNotReplayBatchOrWipeHeldInputs() {
+        val motions = mutableListOf<InjectedMotion>()
+        val keys = mutableListOf<InjectedKey>()
+        val aliveFlag = AtomicBoolean(true)
+        var motionCount = 0
+        val service = createService(
+            motions = motions,
+            keys = keys,
+            binderAlive = aliveFlag,
+            onMotion = {
+                motionCount++
+                if (motionCount == 1) {
+                    throw IllegalStateException("window temporarily rejected injection")
+                }
+            },
+        )
+        val coordinator = ProSessionCoordinator()
+        coordinator.onConnected(service)
+        val binderDeadCalled = AtomicBoolean(false)
+
+        val handled = coordinator.dispatchInputs(
+            ctx = null,
+            events = listOf(
+                RemoteInputCmd.Button(mask = 1, down = true), // throws IllegalStateException
+                RemoteInputCmd.Key(code = 0x41, down = true, mods = 0),
+                RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 1000, y = 1000, pressure = 1000),
+                RemoteInputCmd.Key(code = 0x41, down = false, mods = 0),
+                RemoteInputCmd.Touch(pointerId = 0, action = 2, x = 1000, y = 1000, pressure = 0),
+            ),
+            displayId = 7,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            onScreenOffChanged = {},
+            onBinderDead = { binderDeadCalled.set(true) },
+        )
+
+        assertTrue("non-binder-death error must NOT replay entire batch via Accessibility", handled)
+        assertFalse("onBinderDead must NOT fire when binder is alive", binderDeadCalled.get())
+        assertTrue("coordinator must remain connected on non-binder-death error", coordinator.hasService())
+        assertEquals(
+            listOf(
+                InjectedKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A),
+                InjectedKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A),
+            ),
+            keys,
+        )
+        assertEquals(
+            listOf(
+                InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_MOUSE, 1, listOf(0), 7),
+                InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_TOUCHSCREEN, 1, listOf(0), 7),
+                InjectedMotion(MotionEvent.ACTION_UP, InputDevice.SOURCE_TOUCHSCREEN, 1, listOf(0), 7),
+            ),
+            motions,
+        )
+    }
+
+    @Test
+    fun onBinderDeadIsInvokedStrictlyOutsideCoordinatorLock() {
+        val aliveFlag = AtomicBoolean(true)
+        var calls = 0
+        val dyingService = createService(
+            motions = mutableListOf(),
+            keys = mutableListOf(),
+            binderAlive = aliveFlag,
+            onMotion = {
+                calls++
+                if (calls == 2) throw RuntimeException("DeadObjectException")
+            },
+        )
+        val coordinator = ProSessionCoordinator()
+        coordinator.onConnected(dyingService)
+
+        val callbackRan = AtomicBoolean(false)
+        val holdsCoordinatorLockInCallback = AtomicBoolean(true)
+        val crossThreadCheckCompleted = AtomicBoolean(false)
+
+        val ok = coordinator.dispatchInputs(
+            ctx = null,
+            events = listOf(
+                RemoteInputCmd.Button(mask = 1, down = true),
+                RemoteInputCmd.Touch(pointerId = 0, action = 0, x = 1000, y = 1000, pressure = 1000),
+            ),
+            displayId = 0,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            onScreenOffChanged = {},
+            onBinderDead = {
+                callbackRan.set(true)
+                holdsCoordinatorLockInCallback.set(Thread.holdsLock(coordinator))
+                val latch = CountDownLatch(1)
+                val probe = Thread {
+                    assertFalse(coordinator.hasService())
+                    crossThreadCheckCompleted.set(true)
+                    latch.countDown()
+                }
+                probe.start()
+                assertTrue(
+                    "coordinator lock must not be held while invoking onBinderDead",
+                    latch.await(2, TimeUnit.SECONDS),
+                )
+            },
+        )
+
+        assertFalse(ok)
+        assertTrue(callbackRan.get())
+        assertFalse("onBinderDead must run outside ProSessionCoordinator lock", holdsCoordinatorLockInCallback.get())
+        assertTrue(crossThreadCheckCompleted.get())
+    }
+
+    @Test
+    fun unicodePasteSerializationPreservesOrderAndSuppressesClipboardEcho() {
+        val trace = mutableListOf<String>()
+        val inPaste = AtomicBoolean(false)
+        val overlapCount = AtomicInteger(0)
+        val service = createService(
+            motions = mutableListOf(),
+            keys = mutableListOf(),
+            onInjectText = { text -> trace += "ascii:$text" },
+        )
+        val dispatcher = ProInputDispatcher(
+            clipboardPasteHandler = { _, _, displayId, text ->
+                if (!inPaste.compareAndSet(false, true)) {
+                    overlapCount.incrementAndGet()
+                }
+                try {
+                    trace += "paste:$displayId:$text"
+                } finally {
+                    inPaste.set(false)
+                }
+            },
+        )
+
+        val cmds = buildList {
+            add(RemoteInputCmd.Unicode('a'.code))
+            "中文".codePoints().forEach { add(RemoteInputCmd.Unicode(it)) }
+            add(RemoteInputCmd.Unicode('b'.code))
+            "测试".codePoints().forEach { add(RemoteInputCmd.Unicode(it)) }
+        }
+        assertTrue(
+            dispatcher.dispatch(
+                ctx = null,
+                svc = service,
+                events = cmds,
+                displayId = 9,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            ),
+        )
+
+        assertEquals(0, overlapCount.get())
+        assertEquals(
+            listOf("ascii:a", "paste:9:中文", "ascii:b", "paste:9:测试"),
+            trace,
+        )
+
+        ProEngineManager.markInjectedClipboardText("中文", nowMs = 1_000L)
+        assertTrue(ProEngineManager.shouldSuppressClipboardEcho("中文", nowMs = 1_500L))
+        assertFalse(ProEngineManager.shouldSuppressClipboardEcho("其他", nowMs = 1_500L))
+        assertFalse(ProEngineManager.shouldSuppressClipboardEcho("中文", nowMs = 5_000L))
+    }
+
     private fun createService(
         motions: MutableList<InjectedMotion>,
         keys: MutableList<InjectedKey>,
         acceptInjections: Boolean = true,
         onMotion: (Int) -> Unit = {},
+        onInjectText: (String) -> Unit = {},
         binderAlive: AtomicBoolean = AtomicBoolean(true),
         callLog: MutableList<String>? = null,
         createdDisplayId: Int = 0,
@@ -467,6 +632,11 @@ class ProInputDispatcherTest {
                     callLog?.add("motion:$displayId:$action")
                     motions += InjectedMotion(action, args[6] as Int, count, ids, displayId)
                     onMotion(action)
+                    acceptInjections
+                }
+                "injectText" -> {
+                    val text = args!![1] as String
+                    onInjectText(text)
                     acceptInjections
                 }
                 else -> when (method.returnType) {

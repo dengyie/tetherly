@@ -31,6 +31,7 @@ import app.tetherly.pro.ProEngineManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dedicated `foregroundServiceType="mediaProjection"` service for Android 14/15
@@ -70,24 +71,39 @@ class ProjectionService : Service() {
     @Volatile
     private var lastA11yWarnAtMs: Long = 0L
 
+    private var foregroundStarted: Boolean = false
+    private var stopping: Boolean = false
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == ACTION_STOP) {
+            stopping = true
+            if (!foregroundStarted) {
+                ensureMinimalForegroundForStop()
+            }
             stopCaptureAndForeground("投屏已停止")
             stopSelf()
             return START_NOT_STICKY
         }
         if (intent.action == ACTION_TOGGLE_SCREEN_OFF) {
-            if (_isRunning.value && !currentVirtualDisplay && ProEngineManager.isReady()) {
-                val nextOff = !ProEngineManager.state.value.screenPowerOff
-                ProEngineManager.setScreenPowerOff(nextOff)
-                val encW = encoder?.encodedWidth ?: 0
-                val encH = encoder?.encodedHeight ?: 0
-                if (encW > 0 && encH > 0) {
-                    _statusText.value = buildRunningStatusText(encW, encH)
+            if (stopping || stopRequested.get() || !_isRunning.value || !foregroundStarted) {
+                if (!foregroundStarted) {
+                    ensureMinimalForegroundForStop()
+                    try {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } catch (_: Throwable) {
+                    }
+                    stopSelf()
                 }
+                return START_NOT_STICKY
             }
+            performToggleScreenOff()
             return START_NOT_STICKY
         }
 
@@ -96,6 +112,7 @@ class ProjectionService : Service() {
         val screenOffOnMirror = intent.getBooleanExtra(EXTRA_SCREEN_OFF, false)
         val hasRecordAudio = Build.VERSION.SDK_INT < 29 ||
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        stopping = false
         val notif = buildNotification(isVirtualDisplay = virtualDisplayMode)
         try {
             if (Build.VERSION.SDK_INT >= 34) {
@@ -118,9 +135,18 @@ class ProjectionService : Service() {
             } else {
                 startForeground(NOTIF_ID, notif)
             }
+            foregroundStarted = true
+            activeInstance = this
         } catch (t: Throwable) {
+            foregroundStarted = false
             _statusText.value = "前台服务启动失败: ${t.message ?: "unknown"}"
             _isRunning.value = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (stopRequested.get()) {
+            stopCaptureAndForeground("投屏已停止")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -360,6 +386,7 @@ class ProjectionService : Service() {
     }
 
     override fun onDestroy() {
+        stopping = true
         stopCaptureAndForeground("投屏已停止")
         super.onDestroy()
     }
@@ -388,8 +415,41 @@ class ProjectionService : Service() {
         dm.registerDisplayListener(listener, mainHandler)
     }
 
+    private fun ensureMinimalForegroundForStop() {
+        val notif = buildNotification(isVirtualDisplay = true)
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            foregroundStarted = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun performToggleScreenOff() {
+        if (stopping || stopRequested.get() || !foregroundStarted || !_isRunning.value || currentVirtualDisplay) {
+            return
+        }
+        if (!ProEngineManager.isReady()) return
+        val nextOff = !ProEngineManager.state.value.screenPowerOff
+        if (ProEngineManager.setScreenPowerOff(nextOff)) {
+            val encW = encoder?.encodedWidth ?: 0
+            val encH = encoder?.encodedHeight ?: 0
+            if (encW > 0 && encH > 0) {
+                _statusText.value = buildRunningStatusText(encW, encH)
+            }
+        }
+    }
+
     private fun stopCaptureAndForeground(status: String) {
+        stopping = true
         teardownCapture(status)
+        foregroundStarted = false
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {
@@ -564,6 +624,11 @@ class ProjectionService : Service() {
         private val _statusText = MutableStateFlow("未投屏")
         val statusText: StateFlow<String> = _statusText.asStateFlow()
 
+        @Volatile
+        private var activeInstance: ProjectionService? = null
+
+        private val stopRequested = AtomicBoolean(false)
+
         fun start(
             ctx: Context,
             resultCode: Int,
@@ -576,6 +641,7 @@ class ProjectionService : Service() {
             mutePhoneSpeaker: Boolean = true,
             screenOffOnMirror: Boolean = false,
         ) {
+            stopRequested.set(false)
             val intent = Intent(ctx, ProjectionService::class.java).apply {
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_DATA, data)
@@ -604,6 +670,7 @@ class ProjectionService : Service() {
             pullSessionId: String = "",
             launchPackage: String = "",
         ) {
+            stopRequested.set(false)
             val intent = Intent(ctx, ProjectionService::class.java).apply {
                 putExtra(EXTRA_MAX_LONG_SIDE, maxLongSide)
                 putExtra(EXTRA_FPS, fps)
@@ -621,15 +688,13 @@ class ProjectionService : Service() {
         }
 
         fun toggleScreenOff(ctx: Context) {
-            val intent = Intent(ctx, ProjectionService::class.java).setAction(ACTION_TOGGLE_SCREEN_OFF)
-            if (Build.VERSION.SDK_INT >= 26) {
-                ctx.startForegroundService(intent)
-            } else {
-                ctx.startService(intent)
-            }
+            if (!_isRunning.value || stopRequested.get()) return
+            val svc = activeInstance ?: return
+            svc.mainHandler.post { svc.performToggleScreenOff() }
         }
 
         fun stop(ctx: Context) {
+            stopRequested.set(true)
             ctx.stopService(Intent(ctx, ProjectionService::class.java))
         }
     }

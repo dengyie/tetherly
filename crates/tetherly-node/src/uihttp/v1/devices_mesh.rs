@@ -320,16 +320,18 @@ pub(super) fn rotate_pin(node: &Node) -> Handled {
         .ok_or_else(|| error(ErrorCode::Internal, "PIN not active after generation"))
 }
 
-/// `POST /pairing/dial`: optionally prime the PIN, then dial one target by
-/// direct address or discovered name/id. §154 folds the legacy `/api/dial`
-/// reply (`{ok, addr}`) into the DialReport contract.
+/// `POST /pairing/dial`: dial one target by direct address or discovered
+/// name/id with an optional one-shot pairing PIN (without mutating or
+/// consuming the node's armed inbound pairing PIN). §154 folds the legacy
+/// `/api/dial` reply (`{ok, addr}`) into the DialReport contract.
 pub(super) async fn dial_peer(node: &Node, body: &[u8]) -> Handled {
     let req: DialRequest = parse_body(body)?;
-    if let Some(p) = req.pin.as_deref() {
-        let digits = tetherly_core::pin::parse_pin(p)
-            .map_err(|e| error(ErrorCode::BadRequest, format!("bad pin: {e}")))?;
-        node.set_pin(digits);
-    }
+    let pin: Option<[u8; 8]> = req
+        .pin
+        .as_deref()
+        .map(tetherly_core::pin::parse_pin)
+        .transpose()
+        .map_err(|e| error(ErrorCode::BadRequest, format!("bad pin: {e}")))?;
     let target = req
         .addr
         .as_deref()
@@ -337,7 +339,7 @@ pub(super) async fn dial_peer(node: &Node, body: &[u8]) -> Handled {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| error(ErrorCode::BadRequest, "missing addr or peer"))?;
     let resolved = node
-        .dial_peer(target)
+        .dial_peer_with_pin(target, pin)
         .await
         .map_err(|e| error(ErrorCode::BadRequest, e.to_string()))?;
     Ok(json(
@@ -909,5 +911,54 @@ mod tests {
             tls,
             "tetherly://pair?addrs=&port=45717&pin=12345678&name=Desk&relay=relay%2Btls%3A%2F%2Frelay.example.com%3A45722&device_id=tdev_tls"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dial_peer_handler_uses_one_shot_pin_without_mutating_inbound_pin() {
+        let (a, dir_a) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("ui-dial-one-shot-a");
+        let (b, dir_b) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("ui-dial-one-shot-b");
+        b.spawn_listeners().await.unwrap();
+
+        let inbound_pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+        let outbound_pin = tetherly_core::pin::parse_pin("49307152").unwrap();
+        a.set_pin(inbound_pin);
+        let inbound_before = a.pin_report();
+        b.set_pin(outbound_pin);
+
+        let body = serde_json::json!({
+            "addr": b.control_addr().to_string(),
+            "pin": tetherly_core::pin::format_pin(&outbound_pin),
+        });
+        let resp = super::dial_peer(&a, body.to_string().as_bytes())
+            .await
+            .expect("dial_peer handler succeeds");
+        assert_eq!(resp.code, 200);
+        let rep: DialReport = serde_json::from_slice(&resp.body).unwrap();
+        assert!(rep.ok);
+        assert_eq!(rep.addr, b.control_addr().to_string());
+
+        assert_eq!(
+            a.pin_report(),
+            inbound_before,
+            "POST /pairing/dial must not overwrite or consume armed inbound PIN"
+        );
+
+        // Invalid dial or bad PIN must also leave armed inbound PIN untouched.
+        let bad_body = serde_json::json!({
+            "addr": "127.0.0.1:1",
+            "pin": "not-a-pin",
+        });
+        let err_resp = super::dial_peer(&a, bad_body.to_string().as_bytes())
+            .await
+            .expect_err("bad pin returns 400");
+        assert_eq!(err_resp.code, 400);
+        assert_eq!(a.pin_report(), inbound_before);
+
+        a.shutdown();
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }

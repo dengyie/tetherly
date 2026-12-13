@@ -99,6 +99,14 @@ pub struct BlockedPeersReport {
     pub peers: Vec<crate::store::BlockedPeer>,
 }
 
+static TRUST_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static BLOCKED_PERSIST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+enum PinCommitMode {
+    InboundRequire(Option<([u8; 8], u64)>),
+    OutboundOptionalShared(Option<([u8; 8], u64)>),
+}
+
 impl Node {
     pub fn identity(&self) -> &Identity {
         &self.shared.identity
@@ -132,9 +140,56 @@ impl Node {
         }
     }
 
+    /// Build a per-handshake [`SessionConfig`] backed by an isolated snapshot
+    /// of `self.shared.trust` so an unvalidated/blocked handshake cannot
+    /// pollute the node's live trust store before final admission checks pass.
+    ///
+    /// When `one_shot_pin` is `Some`, it supplies the outbound PIN directly
+    /// without reading, mutating, or marking the node's inbound `shared.pin`
+    /// for consumption.
+    pub(super) fn session_config_snapshot_trust(
+        &self,
+        resume_only: bool,
+        one_shot_pin: Option<[u8; 8]>,
+    ) -> (SessionConfig, Option<([u8; 8], u64)>) {
+        let (pin, used_shared_pin) = match one_shot_pin {
+            Some(digits) => {
+                let now_ms = self.shared.clock.unix_ms();
+                (Some((digits, now_ms)), None)
+            }
+            None => {
+                let shared_pin = *self.shared.pin.lock().expect("pin");
+                (shared_pin, shared_pin)
+            }
+        };
+        let trusted_peers = self.shared.trust.lock().expect("trust").all();
+        let mut trust_snapshot = tetherly_core::MemoryTrustStore::default();
+        trust_snapshot.load(trusted_peers);
+        let cfg = SessionConfig {
+            identity: self.shared.identity.clone(),
+            name: self.name(),
+            platform: self.shared.cfg.platform.clone(),
+            trust: Arc::new(Mutex::new(trust_snapshot)),
+            lockout: self.shared.lockout.clone(),
+            tcp_limiter: self.shared.tcp_limiter.clone(),
+            pin: pin.map(|(p, _)| p),
+            pin_created_ms: pin.map(|(_, t)| t).unwrap_or(0),
+            clock: self.shared.clock.clone(),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_override: None,
+            resume_only,
+            screen_only: false,
+            caps: None,
+        };
+        (cfg, used_shared_pin)
+    }
+
     pub fn persist_trust(&self) {
-        let store = self.shared.trust.lock().expect("trust");
-        if let Err(e) = save_trust(&self.shared.cfg.data_dir, &store) {
+        let _persist_guard = TRUST_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let peers = self.shared.trust.lock().expect("trust").all();
+        let mut snapshot = tetherly_core::MemoryTrustStore::default();
+        snapshot.load(peers);
+        if let Err(e) = save_trust(&self.shared.cfg.data_dir, &snapshot) {
             warn!(%e, "trust persist failed");
         }
     }
@@ -245,6 +300,7 @@ impl Node {
 
     /// Consume the armed pairing PIN only if it still matches `(used_pin, used_created_ms)`
     /// from the completed pairing handshake so a concurrently rotated PIN stays intact.
+    #[cfg(test)]
     pub(super) fn consume_pin_matching(&self, used_pin: [u8; 8], used_created_ms: u64) -> bool {
         let mut guard = self.shared.pin.lock().expect("pin");
         let Some((current_pin, current_created_ms)) = *guard else {
@@ -270,17 +326,170 @@ impl Node {
         was_active
     }
 
-    /// Consume the one-time pairing PIN (if still matching) and emit `peer_paired`
-    /// log + security audit records after a fresh PIN pairing handshake commits.
-    pub(super) fn record_peer_paired(
+    /// Atomically validate blocklist + one-time PIN and commit inbound trust
+    /// before persisting to disk. Already-trusted resume handshakes do not
+    /// require or consume any active pairing PIN.
+    pub(super) fn commit_inbound_session(
+        &self,
+        sess: &tetherly_net::session::ActiveSession,
+        addr: SocketAddr,
+        used_pin: Option<([u8; 8], u64)>,
+    ) -> Result<(), tetherly_net::NetError> {
+        self.commit_session_trust(
+            sess,
+            super::SessionDirection::Inbound,
+            addr,
+            PinCommitMode::InboundRequire(used_pin),
+        )
+    }
+
+    /// Validate blocklist and commit outbound trust before persisting to disk.
+    /// Consumes `used_shared_pin` only when the dial used the node's armed
+    /// `shared.pin` (never when an explicit one-shot PIN was supplied).
+    pub(super) fn commit_outbound_session(
+        &self,
+        sess: &tetherly_net::session::ActiveSession,
+        addr: SocketAddr,
+        used_shared_pin: Option<([u8; 8], u64)>,
+    ) -> Result<(), tetherly_net::NetError> {
+        self.commit_session_trust(
+            sess,
+            super::SessionDirection::Outbound,
+            addr,
+            PinCommitMode::OutboundOptionalShared(used_shared_pin),
+        )
+    }
+
+    fn commit_session_trust(
         &self,
         sess: &tetherly_net::session::ActiveSession,
         direction: super::SessionDirection,
         addr: SocketAddr,
-        used_pin: Option<([u8; 8], u64)>,
+        pin_mode: PinCommitMode,
+    ) -> Result<(), tetherly_net::NetError> {
+        if sess.freshly_paired {
+            sess.peer_hello.validate()?;
+        }
+        let mut pin_consumed = false;
+        let mut persist_needed = false;
+        let result: Result<(), tetherly_net::NetError> = {
+            let blocked = self.shared.blocked.lock().expect("blocked");
+            if blocked
+                .peers
+                .iter()
+                .any(|p| p.device_id == sess.peer_id.as_str())
+            {
+                Err(CoreError::PeerBlocked(sess.peer_id.to_string()).into())
+            } else if !sess.freshly_paired {
+                let store = self.shared.trust.lock().expect("trust");
+                if store.peers.get(&sess.peer_id).is_some_and(|p| !p.revoked) {
+                    Ok(())
+                } else {
+                    Err(CoreError::Revoked.into())
+                }
+            } else {
+                let mut pin_guard = self.shared.pin.lock().expect("pin");
+                let mut store = self.shared.trust.lock().expect("trust");
+                if store.peers.get(&sess.peer_id).is_some_and(|p| p.revoked) {
+                    Err(CoreError::Revoked.into())
+                } else {
+                    let now_ms = self.shared.clock.unix_ms();
+                    let ttl_ms = PIN_TTL.as_millis() as u64;
+                    let pin_check = match pin_mode {
+                        PinCommitMode::InboundRequire(used_pin) => match used_pin {
+                            Some((used_digits, used_created_ms)) => match *pin_guard {
+                                Some((cur_digits, cur_created_ms))
+                                    if cur_digits == used_digits
+                                        && cur_created_ms == used_created_ms =>
+                                {
+                                    *pin_guard = None;
+                                    if now_ms.saturating_sub(cur_created_ms) > ttl_ms {
+                                        Err(tetherly_crypto::CryptoError::PinExpired.into())
+                                    } else {
+                                        pin_consumed = true;
+                                        Ok(())
+                                    }
+                                }
+                                _ => Err(tetherly_net::NetError::WrongPin),
+                            },
+                            None => Err(tetherly_net::NetError::WrongPin),
+                        },
+                        PinCommitMode::OutboundOptionalShared(used_shared_pin) => {
+                            if let Some((used_digits, used_created_ms)) = used_shared_pin {
+                                if matches!(
+                                    *pin_guard,
+                                    Some((cur_digits, cur_created_ms))
+                                        if cur_digits == used_digits
+                                            && cur_created_ms == used_created_ms
+                                ) {
+                                    *pin_guard = None;
+                                    pin_consumed = now_ms.saturating_sub(used_created_ms) <= ttl_ms;
+                                }
+                            }
+                            Ok(())
+                        }
+                    };
+                    pin_check.and_then(|()| {
+                        let existing_alias = store
+                            .peers
+                            .get(&sess.peer_id)
+                            .filter(|p| !p.revoked)
+                            .map(|p| p.alias.clone())
+                            .unwrap_or_default();
+                        tetherly_core::session::commit_trust(
+                            &mut *store,
+                            &sess.peer_hello,
+                            now_ms,
+                            existing_alias,
+                        )?;
+                        persist_needed = true;
+                        Ok(())
+                    })
+                }
+            }
+        };
+        if pin_consumed {
+            let _ = self
+                .shared
+                .events
+                .send(UiEvent::PinStateChanged { active: false });
+        }
+        if let Err(err) = result {
+            let dir_str = match direction {
+                super::SessionDirection::Inbound => "incoming",
+                super::SessionDirection::Outbound => "outbound",
+            };
+            match &err {
+                tetherly_net::NetError::Core(CoreError::PeerBlocked(_)) => {
+                    warn!(peer = %sess.peer_id, direction = dir_str, "session rejected: peer is blocked");
+                }
+                tetherly_net::NetError::WrongPin => {
+                    warn!(peer = %sess.peer_id, direction = dir_str, "pairing rejected: PIN already consumed or rotated");
+                }
+                tetherly_net::NetError::Crypto(tetherly_crypto::CryptoError::PinExpired) => {
+                    warn!(peer = %sess.peer_id, direction = dir_str, "pairing rejected: PIN expired");
+                }
+                tetherly_net::NetError::Core(CoreError::Revoked) => {
+                    warn!(peer = %sess.peer_id, direction = dir_str, "session rejected: peer trust revoked");
+                }
+                _ => {}
+            }
+            return Err(err);
+        }
+        if persist_needed {
+            self.persist_trust();
+            self.log_and_audit_peer_paired(sess, direction, addr, pin_consumed);
+        }
+        Ok(())
+    }
+
+    fn log_and_audit_peer_paired(
+        &self,
+        sess: &tetherly_net::session::ActiveSession,
+        direction: super::SessionDirection,
+        addr: SocketAddr,
+        pin_consumed: bool,
     ) {
-        let pin_consumed =
-            used_pin.is_some_and(|(pin, created_ms)| self.consume_pin_matching(pin, created_ms));
         let dir_str = match direction {
             super::SessionDirection::Inbound => "inbound",
             super::SessionDirection::Outbound => "outbound",
@@ -554,11 +763,32 @@ impl Node {
         }
     }
 
+    fn evict_peer_names_and_route(&self, device_id: &DeviceId) {
+        let updated_names = {
+            let mut names = self.shared.peer_names.lock().expect("peer_names");
+            names.remove(device_id.as_str()).map(|_| names.clone())
+        };
+        if let Some(names_snapshot) = updated_names {
+            if let Err(e) =
+                crate::store::save_peer_names(&self.shared.cfg.data_dir, &names_snapshot)
+            {
+                warn!(peer = %device_id, %e, "peer_names persist failed");
+            }
+        }
+        if let Err(e) = crate::store::forget_route(&self.shared.cfg.data_dir, device_id.as_str()) {
+            warn!(peer = %device_id, %e, "forget_route failed");
+        }
+    }
+
     pub fn forget(&self, device_id: &DeviceId) {
-        let mut store = self.shared.trust.lock().expect("trust");
-        let _ = store.forget(device_id);
-        drop(store);
+        {
+            let mut store = self.shared.trust.lock().expect("trust");
+            if let Err(e) = store.forget(device_id) {
+                warn!(peer = %device_id, %e, "trust forget failed");
+            }
+        }
         self.persist_trust();
+        self.evict_peer_names_and_route(device_id);
         self.shared
             .ping_waiters
             .lock()
@@ -637,7 +867,47 @@ impl Node {
         // sender closes the channel, which ends the session task and its TCP.
         let had_session = match self.shared.sessions.try_lock() {
             Ok(mut sessions) => sessions.remove(device_id).is_some(),
-            Err(_) => false,
+            Err(_) => {
+                if tokio::runtime::Handle::try_current().is_err() {
+                    self.shared
+                        .sessions
+                        .blocking_lock()
+                        .remove(device_id)
+                        .is_some()
+                } else {
+                    let rt = tokio::runtime::Handle::try_current()
+                        .ok()
+                        .or_else(|| self.shared.rt_handle.lock().expect("rt_handle").clone());
+                    if let Some(h) = rt {
+                        let node = self.clone_handle();
+                        let peer = device_id.clone();
+                        h.spawn(async move {
+                            let should_evict = {
+                                let store = node.shared.trust.lock().expect("trust");
+                                store.peers.get(&peer).is_none_or(|p| p.revoked)
+                            };
+                            if !should_evict {
+                                return;
+                            }
+                            let removed_sess =
+                                node.shared.sessions.lock().await.remove(&peer).is_some();
+                            let removed_live = node
+                                .shared
+                                .live
+                                .lock()
+                                .expect("live")
+                                .remove(&peer)
+                                .is_some();
+                            if removed_sess || removed_live {
+                                node.emit(UiEvent::PeerDown {
+                                    device_id: peer.to_string(),
+                                });
+                            }
+                        });
+                    }
+                    false
+                }
+            }
         };
         let had_live = self
             .shared
@@ -667,13 +937,7 @@ impl Node {
             store.peers.remove(device_id).is_some()
         };
         self.persist_trust();
-        {
-            let mut names = self.shared.peer_names.lock().expect("peer_names");
-            if names.remove(device_id.as_str()).is_some() {
-                let _ = crate::store::save_peer_names(&self.shared.cfg.data_dir, &names);
-            }
-        }
-        let _ = crate::store::forget_route(&self.shared.cfg.data_dir, device_id.as_str());
+        self.evict_peer_names_and_route(device_id);
 
         self.teardown_remote_session_for_peer(device_id, "peer untrusted or disconnected")
             .await;
@@ -947,6 +1211,41 @@ impl Node {
         }
     }
 
+    /// Persist a blocklist mutation before updating in-memory state so mutex
+    /// guards are never held across blocking filesystem I/O and failures do
+    /// not silently diverge memory from disk.
+    async fn persist_blocked_mutation<T>(
+        &self,
+        target_id: &DeviceId,
+        action: &'static str,
+        mutate: impl FnOnce(&mut crate::store::BlockedTable) -> (bool, T),
+    ) -> Result<T, CoreError> {
+        let _persist_guard = BLOCKED_PERSIST_LOCK.lock().await;
+        let (changed, out, next_blocked) = {
+            let blocked = self.shared.blocked.lock().expect("blocked");
+            let mut next = blocked.clone();
+            let (changed, out) = mutate(&mut next);
+            (changed, out, next)
+        };
+        if changed {
+            let persist_snapshot = next_blocked.clone();
+            let dir = self.shared.cfg.data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::store::save_blocked(&dir, &persist_snapshot)
+            })
+            .await
+            .map_err(|e| CoreError::File(format!("save_blocked task failed: {e}")))?
+            .map_err(|e| {
+                warn!(peer = %target_id, action, error = %e, "failed to persist blocklist");
+                CoreError::File(e.to_string())
+            })?;
+            let mut blocked = self.shared.blocked.lock().expect("blocked");
+            *blocked = next_blocked;
+            self.shared.blocked_version.fetch_add(1, Ordering::Release);
+        }
+        Ok(out)
+    }
+
     /// Block a peer device by device ID, friendly alias, or broadcast name.
     ///
     /// Persists the block entry into `blocked.json`, and if the peer has an active
@@ -1000,30 +1299,26 @@ impl Node {
         };
 
         let now_ms = self.shared.clock.unix_ms();
-        let already_blocked = {
-            let mut blocked = self.shared.blocked.lock().expect("blocked");
-            let is_already = blocked
-                .peers
-                .iter()
-                .any(|p| p.device_id == target_id.as_str());
-            if let Some(existing) = blocked
-                .peers
-                .iter_mut()
-                .find(|p| p.device_id == target_id.as_str())
-            {
-                existing.reason = sanitized_reason.clone();
-                existing.blocked_at = now_ms;
-            } else {
-                blocked.peers.push(crate::store::BlockedPeer {
-                    device_id: target_id.to_string(),
-                    reason: sanitized_reason.clone(),
-                    blocked_at: now_ms,
-                });
-            }
-            let _ = crate::store::save_blocked(&self.shared.cfg.data_dir, &blocked);
-            self.shared.blocked_version.fetch_add(1, Ordering::Release);
-            is_already
-        };
+        let already_blocked = self
+            .persist_blocked_mutation(&target_id, "block", |next| {
+                let is_already = next.peers.iter().any(|p| p.device_id == target_id.as_str());
+                if let Some(existing) = next
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.device_id == target_id.as_str())
+                {
+                    existing.reason = sanitized_reason.clone();
+                    existing.blocked_at = now_ms;
+                } else {
+                    next.peers.push(crate::store::BlockedPeer {
+                        device_id: target_id.to_string(),
+                        reason: sanitized_reason.clone(),
+                        blocked_at: now_ms,
+                    });
+                }
+                (true, is_already)
+            })
+            .await?;
 
         self.teardown_remote_session_for_peer(&target_id, "peer untrusted or disconnected")
             .await;
@@ -1076,16 +1371,7 @@ impl Node {
                 *rsi = None;
             }
         }
-        let screen_to_target = self
-            .shared
-            .screen_peer
-            .lock()
-            .expect("screen_peer")
-            .as_ref()
-            == Some(&target_id);
-        if screen_to_target {
-            *self.shared.screen_out.lock().await = None;
-        }
+        self.disconnect_screen_if_peer(&target_id).await;
 
         let alias = self.peer_alias(&target_id);
         let name = alias.clone().or_else(|| self.peer_last_name(&target_id));
@@ -1147,17 +1433,14 @@ impl Node {
             ));
         }
 
-        let was_blocked = {
-            let mut blocked = self.shared.blocked.lock().expect("blocked");
-            let initial_len = blocked.peers.len();
-            blocked.peers.retain(|p| p.device_id != target_id.as_str());
-            let removed = blocked.peers.len() < initial_len;
-            if removed {
-                let _ = crate::store::save_blocked(&self.shared.cfg.data_dir, &blocked);
-                self.shared.blocked_version.fetch_add(1, Ordering::Release);
-            }
-            removed
-        };
+        let was_blocked = self
+            .persist_blocked_mutation(&target_id, "unblock", |next| {
+                let initial_len = next.peers.len();
+                next.peers.retain(|p| p.device_id != target_id.as_str());
+                let removed = next.peers.len() < initial_len;
+                (removed, removed)
+            })
+            .await?;
 
         if was_blocked {
             self.emit(UiEvent::PeerUnblocked {
@@ -1194,5 +1477,127 @@ impl Node {
                 p.addr.ip() == addr.ip()
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tetherly_core::{DeviceId, TrustedPeer};
+
+    #[tokio::test]
+    async fn block_and_unblock_propagate_save_blocked_errors_and_preserve_consistency() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("trust-save-blocked-err");
+        let peer_id = DeviceId::from_id_pk(&[77u8; 32]);
+        let blocked_path = dir.join(crate::store::BLOCKED_FILE);
+
+        // Force save_blocked to fail by making blocked.json a directory.
+        std::fs::create_dir_all(&blocked_path).unwrap();
+        let err = node
+            .block_peer(peer_id.as_str(), Some("blocked"))
+            .await
+            .expect_err("block_peer must propagate save_blocked failure");
+        assert!(matches!(err, CoreError::File(_)));
+        assert!(
+            !node.is_blocked(peer_id.as_str()),
+            "in-memory blocklist must not diverge when persistence fails"
+        );
+
+        // Remove directory, block cleanly, then break blocked.json again before unblock.
+        std::fs::remove_dir_all(&blocked_path).unwrap();
+        let rep = node
+            .block_peer(peer_id.as_str(), Some("blocked"))
+            .await
+            .expect("block_peer succeeds once path is writable");
+        assert!(rep.blocked);
+        assert!(node.is_blocked(peer_id.as_str()));
+
+        std::fs::remove_file(&blocked_path).unwrap();
+        std::fs::create_dir_all(&blocked_path).unwrap();
+        let err = node
+            .unblock_peer(peer_id.as_str())
+            .await
+            .expect_err("unblock_peer must propagate save_blocked failure");
+        assert!(matches!(err, CoreError::File(_)));
+        assert!(
+            node.is_blocked(peer_id.as_str()),
+            "blocked peer must stay blocked fail-closed if save_blocked fails"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn forget_evicts_sessions_live_routes_and_trust_even_under_session_contention() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("trust-forget-evict");
+        let peer_id = DeviceId::from_id_pk(&[88u8; 32]);
+        node.put_trusted_peer_for_test(TrustedPeer {
+            device_id: peer_id.clone(),
+            id_pk: [88u8; 32],
+            n_pk: [89u8; 32],
+            alias: "peer-alias".into(),
+            paired_at: 100,
+            revoked: false,
+        });
+        node.persist_trust();
+        crate::store::remember_route(&dir, peer_id.as_str(), "127.0.0.1:45717").unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        node.register_session(
+            LivePeer {
+                device_id: peer_id.clone(),
+                name: "peer".into(),
+                platform: "linux".into(),
+                addr: "127.0.0.1:45717".parse().unwrap(),
+                handshake_hash: [0u8; 32],
+                file_port: None,
+                input_port: None,
+                screen_port: None,
+                caps: Vec::new(),
+                path: PathKind::Lan,
+                rtt_ms: None,
+                last_seen_ms: 100,
+            },
+            tx,
+        )
+        .await;
+
+        // Hold `sessions` lock to exercise the contention fallback in `Node::forget`.
+        let guard = node.shared.sessions.lock().await;
+        node.forget(&peer_id);
+        drop(guard);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let has_session = node.shared.sessions.lock().await.contains_key(&peer_id);
+            let has_live = node.shared.live.lock().unwrap().contains_key(&peer_id);
+            if !has_session && !has_live {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "forget did not evict contended session/live state"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(!node.is_trusted(&peer_id));
+        let persisted_trust = crate::store::load_trust(&dir).unwrap();
+        assert!(persisted_trust.peers.get(&peer_id).unwrap().revoked);
+        let routes = crate::store::load_routes(&dir);
+        assert!(
+            !routes
+                .routes
+                .iter()
+                .any(|r| r.device_id == peer_id.as_str()),
+            "forget must evict remembered route"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

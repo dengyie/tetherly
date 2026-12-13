@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.view.Display
 import android.view.Surface
 import app.tetherly.pro.ProEngineManager
@@ -87,100 +88,110 @@ class ScreenEncoder(
         synchronized(encoderLock) {
             if (running) return
             running = true
+            try {
+                val thread = HandlerThread("TetherlyScreenEncoder").apply { start() }
+                encoderThread = thread
+                val handler = Handler(thread.looper)
+                encoderHandler = handler
 
-            val thread = HandlerThread("TetherlyScreenEncoder").apply { start() }
-            encoderThread = thread
-            val handler = Handler(thread.looper)
-            encoderHandler = handler
+                val (encW, encH) = computeTargetSize(rawWidth, rawHeight)
+                encodedWidth = encW
+                encodedHeight = encH
 
-            val (encW, encH) = computeTargetSize(rawWidth, rawHeight)
-            encodedWidth = encW
-            encodedHeight = encH
-
-            val surface = configureCodecLocked(encW, encH, handler)
-            if (virtualDisplayMode) {
-                val vdId = ProEngineManager.createVirtualDisplay(
-                    name = "TetherlyVirtualDisplay",
-                    width = encW,
-                    height = encH,
-                    dpi = currentDpi.coerceAtLeast(120),
-                    surface = surface,
-                    launchPackage = virtualDisplayPackage,
-                )
-                if (vdId <= 0) {
-                    releaseCodecLocked()
-                    running = false
-                    thread.quitSafely()
-                    encoderThread = null
-                    encoderHandler = null
-                    throw IllegalStateException("Pro 独立虚拟副屏创建失败（请先授权并启动 Shizuku Pro 引擎）")
+                val surface = configureCodecLocked(encW, encH, handler)
+                if (virtualDisplayMode) {
+                    val vdId = ProEngineManager.createVirtualDisplay(
+                        name = "TetherlyVirtualDisplay",
+                        width = encW,
+                        height = encH,
+                        dpi = currentDpi.coerceAtLeast(120),
+                        surface = surface,
+                        launchPackage = virtualDisplayPackage,
+                    )
+                    if (vdId <= 0) {
+                        throw IllegalStateException("Pro 独立虚拟副屏创建失败（请先授权并启动 Shizuku Pro 引擎）")
+                    }
+                    proDisplayId = vdId
+                } else {
+                    val proj = projection
+                        ?: throw IllegalStateException("缺少 MediaProjection 实例")
+                    val vd = proj.createVirtualDisplay(
+                        "TetherlyMirror",
+                        encW,
+                        encH,
+                        currentDpi.coerceAtLeast(120),
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        surface,
+                        null,
+                        handler,
+                    ) ?: throw IllegalStateException("创建 VirtualDisplay 失败")
+                    virtualDisplay = vd
                 }
-                proDisplayId = vdId
-            } else {
-                val proj = projection
-                    ?: throw IllegalStateException("缺少 MediaProjection 实例")
-                virtualDisplay = proj.createVirtualDisplay(
-                    "TetherlyMirror",
-                    encW,
-                    encH,
-                    currentDpi.coerceAtLeast(120),
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    surface,
-                    null,
-                    handler,
-                )
-            }
-        }
 
-        directiveJob = scope.launch {
-            while (isActive && running) {
-                val dir = NativeBridge.mirrorTakeDirective()
-                if (dir != null) {
-                    applyDirective(dir)
+                directiveJob = scope.launch {
+                    while (isActive && running) {
+                        val dir = NativeBridge.mirrorTakeDirective()
+                        if (dir != null) {
+                            applyDirective(dir)
+                        }
+                        delay(DIRECTIVE_POLL_MS)
+                    }
                 }
-                delay(DIRECTIVE_POLL_MS)
-            }
-        }
 
-        if (allowControl) {
-            inputJob = scope.launch {
-                while (isActive && running) {
-                    val cmds = NativeBridge.mirrorTakeInputs()
-                    if (cmds.isNotEmpty()) {
-                        val activeDisplayId = if (virtualDisplayMode && proDisplayId > 0) proDisplayId else 0
-                        val targetW = if (virtualDisplayMode && encodedWidth > 0) encodedWidth else rawWidth
-                        val targetH = if (virtualDisplayMode && encodedHeight > 0) encodedHeight else rawHeight
-                        val handledByPro = ProEngineManager.isReady() &&
-                            ProEngineManager.dispatchInputs(
-                                events = cmds,
-                                displayId = activeDisplayId,
-                                screenWidth = targetW,
-                                screenHeight = targetH,
-                            )
-                        if (!handledByPro) {
-                            if (TetherlyInputService.isRunning.value) {
-                                TetherlyInputService.dispatch(cmds)
-                            } else {
-                                val neededA11y = TetherlyInputService.handleFallbackWithoutAccessibility(
-                                    appContext,
-                                    cmds,
-                                )
-                                if (neededA11y) {
-                                    onAccessibilityRequired()
+                if (allowControl) {
+                    inputJob = scope.launch {
+                        while (isActive && running) {
+                            val cmds = NativeBridge.mirrorTakeInputs()
+                            if (cmds.isNotEmpty()) {
+                                val (activeDisplayId, targetW, targetH) = synchronized(encoderLock) {
+                                    Triple(
+                                        if (virtualDisplayMode && proDisplayId > 0) proDisplayId else 0,
+                                        if (virtualDisplayMode && encodedWidth > 0) encodedWidth else rawWidth,
+                                        if (virtualDisplayMode && encodedHeight > 0) encodedHeight else rawHeight,
+                                    )
+                                }
+                                val handledByPro = ProEngineManager.isReady() &&
+                                    ProEngineManager.dispatchInputs(
+                                        events = cmds,
+                                        displayId = activeDisplayId,
+                                        screenWidth = targetW,
+                                        screenHeight = targetH,
+                                    )
+                                if (!handledByPro && !virtualDisplayMode) {
+                                    if (TetherlyInputService.isRunning.value) {
+                                        TetherlyInputService.dispatch(cmds)
+                                    } else {
+                                        val neededA11y = TetherlyInputService.handleFallbackWithoutAccessibility(
+                                            appContext,
+                                            cmds,
+                                        )
+                                        if (neededA11y) {
+                                            onAccessibilityRequired()
+                                        }
+                                    }
                                 }
                             }
+                            delay(INPUT_POLL_MS)
                         }
                     }
-                    delay(INPUT_POLL_MS)
                 }
+            } catch (t: Throwable) {
+                Log.w(TAG, "ScreenEncoder start failed: ${t.message}")
+                cleanupFailedEncoderLocked()
+                throw t
             }
         }
     }
 
     fun updateResolution(newRawW: Int, newRawH: Int, newDpi: Int) {
-        if (!running || newRawW <= 0 || newRawH <= 0) return
-        val handler = encoderHandler ?: return
+        if (newRawW <= 0 || newRawH <= 0) return
+        val handler = synchronized(encoderLock) {
+            if (!running) return
+            encoderHandler
+        } ?: return
         handler.post {
+            var updatedSize: Pair<Int, Int>? = null
+            var failed = false
             synchronized(encoderLock) {
                 if (!running) return@post
                 rawWidth = newRawW
@@ -188,14 +199,30 @@ class ScreenEncoder(
                 currentDpi = newDpi.coerceAtLeast(120)
                 val (targetW, targetH) = computeTargetSize(rawWidth, rawHeight)
                 if (targetW == encodedWidth && targetH == encodedHeight) return@post
-                reconfigureEncoderLocked(targetW, targetH, currentDpi, handler)
+                if (reconfigureEncoderLocked(targetW, targetH, currentDpi, handler)) {
+                    updatedSize = targetW to targetH
+                } else {
+                    failed = true
+                }
+            }
+            updatedSize?.let { (w, h) -> onResolutionUpdated(w, h) }
+            if (failed) {
+                onStopped()
             }
         }
     }
 
     fun stop() {
         synchronized(encoderLock) {
-            if (!running && codec == null && virtualDisplay == null) return
+            if (!running &&
+                codec == null &&
+                inputSurface == null &&
+                virtualDisplay == null &&
+                proDisplayId <= 0 &&
+                encoderThread == null
+            ) {
+                return
+            }
             running = false
             codecGen++
             directiveJob?.cancel()
@@ -208,23 +235,17 @@ class ScreenEncoder(
                 if (ProEngineManager.isReady()) {
                     ProEngineManager.releaseHeldInputs(activeDisplayId)
                 }
-                if (TetherlyInputService.isRunning.value) {
+                if (!virtualDisplayMode && TetherlyInputService.isRunning.value) {
                     TetherlyInputService.dispatch(listOf(RemoteInputCmd.Leave))
                 }
             }
 
+            // Always detach/release VirtualDisplay producer BEFORE releasing MediaCodec & Surface.
+            releaseVirtualDisplayLocked()
             releaseCodecLocked()
-            if (virtualDisplayMode) {
-                proDisplayId = Display.INVALID_DISPLAY
-                ProEngineManager.releaseVirtualDisplay()
-            } else {
-                try {
-                    virtualDisplay?.release()
-                } catch (_: Throwable) {
-                }
-                virtualDisplay = null
-            }
             spsPps = null
+            encodedWidth = 0
+            encodedHeight = 0
 
             encoderThread?.quitSafely()
             encoderThread = null
@@ -235,63 +256,89 @@ class ScreenEncoder(
 
     private fun applyDirective(dir: EncoderDirective) {
         if (dir.stop) {
-            onStopped()
+            val shouldStop = synchronized(encoderLock) { running }
+            if (shouldStop) {
+                onStopped()
+            }
             return
         }
-        val activeCodec = synchronized(encoderLock) { codec }
-        if (dir.requestIdr && activeCodec != null) {
-            try {
-                activeCodec.setParameters(
-                    Bundle().apply {
-                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                    },
-                )
-            } catch (_: Throwable) {
+        var scheduleReconfigure = false
+        var targetHandler: Handler? = null
+        synchronized(encoderLock) {
+            if (!running) return
+            val activeCodec = codec
+            if (dir.requestIdr && activeCodec != null) {
+                try {
+                    activeCodec.setParameters(
+                        Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        },
+                    )
+                } catch (_: Throwable) {
+                }
             }
-        }
-        if (dir.bitrateKbps != null && activeCodec != null) {
-            val clampedBps = dir.bitrateKbps.coerceIn(200, 30_000) * 1000
-            bitrateKbps = clampedBps / 1000
-            try {
-                activeCodec.setParameters(
-                    Bundle().apply {
-                        putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clampedBps)
-                    },
-                )
-            } catch (_: Throwable) {
-            }
-        }
-        if (dir.fps != null) {
-            val nextFps = dir.fps.coerceIn(5, 60)
-            if (nextFps != fps) {
-                fps = nextFps
-                if (dir.bitrateKbps == null && activeCodec != null) {
-                    val scaledBps = (bitrateKbps.coerceIn(200, 30_000)) * 1000
+            if (dir.bitrateKbps != null) {
+                val clampedBps = dir.bitrateKbps.coerceIn(200, 30_000) * 1000
+                bitrateKbps = clampedBps / 1000
+                if (activeCodec != null) {
                     try {
                         activeCodec.setParameters(
                             Bundle().apply {
-                                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, scaledBps)
+                                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clampedBps)
                             },
                         )
                     } catch (_: Throwable) {
                     }
                 }
-                val handler = encoderHandler
-                if (handler != null && running) {
-                    handler.post {
-                        synchronized(encoderLock) {
-                            if (!running || encodedWidth <= 0 || encodedHeight <= 0) return@post
-                            reconfigureEncoderLocked(encodedWidth, encodedHeight, currentDpi, handler)
+            }
+            if (dir.fps != null) {
+                val nextFps = dir.fps.coerceIn(5, 60)
+                if (nextFps != fps) {
+                    fps = nextFps
+                    if (dir.bitrateKbps == null && activeCodec != null) {
+                        val scaledBps = (bitrateKbps.coerceIn(200, 30_000)) * 1000
+                        try {
+                            activeCodec.setParameters(
+                                Bundle().apply {
+                                    putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, scaledBps)
+                                },
+                            )
+                        } catch (_: Throwable) {
                         }
+                    }
+                    if (encodedWidth > 0 && encodedHeight > 0) {
+                        scheduleReconfigure = true
                     }
                 }
             }
+            if (dir.scalePct != null) {
+                val nextScale = dir.scalePct.coerceIn(25, 100)
+                if (nextScale != scalePct) {
+                    scalePct = nextScale
+                    scheduleReconfigure = true
+                }
+            }
+            if (scheduleReconfigure) {
+                targetHandler = encoderHandler
+            }
         }
-        if (dir.scalePct != null) {
-            val nextScale = dir.scalePct.coerceIn(25, 100)
-            if (nextScale != scalePct) {
-                scalePct = nextScale
-                updateResolution(rawWidth, rawHeight, currentDpi)
+        val handler = targetHandler ?: return
+        handler.post {
+            var updatedSize: Pair<Int, Int>? = null
+            var failed = false
+            synchronized(encoderLock) {
+                if (!running) return@post
+                val (targetW, targetH) = computeTargetSize(rawWidth, rawHeight)
+                if (targetW <= 0 || targetH <= 0) return@post
+                if (reconfigureEncoderLocked(targetW, targetH, currentDpi.coerceAtLeast(120), handler)) {
+                    updatedSize = targetW to targetH
+                } else {
+                    failed = true
+                }
+            }
+            updatedSize?.let { (w, h) -> onResolutionUpdated(w, h) }
+            if (failed) {
+                onStopped()
             }
         }
     }
@@ -310,41 +357,55 @@ class ScreenEncoder(
         targetH: Int,
         dpi: Int,
         handler: Handler,
-    ) {
-        if (virtualDisplayMode) {
-            if (proDisplayId <= 0) return
-            ProEngineManager.setVirtualDisplaySurface(null)
-            codecGen++
-            releaseCodecLocked()
-            spsPps = null
-            encodedWidth = targetW
-            encodedHeight = targetH
-            ProEngineManager.resizeVirtualDisplay(targetW, targetH, dpi)
-            val newSurface = configureCodecLocked(targetW, targetH, handler)
-            ProEngineManager.setVirtualDisplaySurface(newSurface)
-            onResolutionUpdated(targetW, targetH)
-            return
+    ): Boolean {
+        return try {
+            if (virtualDisplayMode) {
+                if (proDisplayId <= 0) {
+                    cleanupFailedEncoderLocked()
+                    return false
+                }
+                ProEngineManager.setVirtualDisplaySurface(null)
+                codecGen++
+                releaseCodecLocked()
+                spsPps = null
+                encodedWidth = targetW
+                encodedHeight = targetH
+                if (!ProEngineManager.resizeVirtualDisplay(targetW, targetH, dpi)) {
+                    throw IllegalStateException("resizeVirtualDisplay failed")
+                }
+                val newSurface = configureCodecLocked(targetW, targetH, handler)
+                if (!ProEngineManager.setVirtualDisplaySurface(newSurface)) {
+                    throw IllegalStateException("setVirtualDisplaySurface failed")
+                }
+                true
+            } else {
+                val vd = virtualDisplay
+                if (vd == null || !vd.display.isValid) {
+                    cleanupFailedEncoderLocked()
+                    return false
+                }
+                try {
+                    vd.surface = null
+                } catch (_: Throwable) {
+                }
+                codecGen++
+                releaseCodecLocked()
+                spsPps = null
+                encodedWidth = targetW
+                encodedHeight = targetH
+
+                // Resize virtual display BEFORE attaching the replacement codec surface so
+                // SurfaceFlinger never delivers old-orientation frames into the new encoder.
+                vd.resize(targetW, targetH, dpi)
+                val newSurface = configureCodecLocked(targetW, targetH, handler)
+                vd.surface = newSurface
+                true
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "reconfigureEncoderLocked failed: ${t.message}")
+            cleanupFailedEncoderLocked()
+            false
         }
-
-        val vd = virtualDisplay ?: return
-        if (!vd.display.isValid) return
-
-        try {
-            vd.surface = null
-        } catch (_: Throwable) {
-        }
-        codecGen++
-        releaseCodecLocked()
-        spsPps = null
-        encodedWidth = targetW
-        encodedHeight = targetH
-
-        // Resize virtual display BEFORE attaching the replacement codec surface so
-        // SurfaceFlinger never delivers old-orientation frames into the new encoder.
-        vd.resize(targetW, targetH, dpi)
-        val newSurface = configureCodecLocked(targetW, targetH, handler)
-        vd.surface = newSurface
-        onResolutionUpdated(targetW, targetH)
     }
 
     private fun configureCodecLocked(width: Int, height: Int, handler: Handler): Surface {
@@ -370,94 +431,169 @@ class ScreenEncoder(
         }
 
         val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        mc.setCallback(
-            object : MediaCodec.Callback() {
-                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
+        var surface: Surface? = null
+        try {
+            mc.setCallback(
+                object : MediaCodec.Callback() {
+                    override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
 
-                override fun onOutputBufferAvailable(
-                    codec: MediaCodec,
-                    index: Int,
-                    info: MediaCodec.BufferInfo,
-                ) {
-                    if (!running || myGen != codecGen) {
-                        try {
-                            codec.releaseOutputBuffer(index, false)
-                        } catch (_: Throwable) {
-                        }
-                        return
-                    }
-                    val bytes = try {
-                        val buf = codec.getOutputBuffer(index)
-                        if (buf != null && info.size > 0 &&
-                            (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0
-                        ) {
-                            ByteArray(info.size).also { dst ->
-                                buf.position(info.offset)
-                                buf.limit(info.offset + info.size)
-                                buf.get(dst)
+                    override fun onOutputBufferAvailable(
+                        codec: MediaCodec,
+                        index: Int,
+                        info: MediaCodec.BufferInfo,
+                    ) {
+                        var bytes: ByteArray? = null
+                        var currentSpsPps: ByteArray? = null
+                        var isConfig = false
+                        synchronized(encoderLock) {
+                            if (!running || myGen != codecGen || this@ScreenEncoder.codec !== codec) {
+                                try {
+                                    codec.releaseOutputBuffer(index, false)
+                                } catch (_: Throwable) {
+                                }
+                                return
                             }
-                        } else {
-                            null
+                            bytes = try {
+                                val buf = codec.getOutputBuffer(index)
+                                if (buf != null && info.size > 0 &&
+                                    (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0
+                                ) {
+                                    ByteArray(info.size).also { dst ->
+                                        buf.position(info.offset)
+                                        buf.limit(info.offset + info.size)
+                                        buf.get(dst)
+                                    }
+                                } else {
+                                    null
+                                }
+                            } catch (_: Throwable) {
+                                null
+                            } finally {
+                                try {
+                                    codec.releaseOutputBuffer(index, false)
+                                } catch (_: Throwable) {
+                                }
+                            }
+
+                            val captured = bytes
+                            if (captured == null || captured.isEmpty()) return
+                            if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                                spsPps = captured
+                                isConfig = true
+                            } else {
+                                currentSpsPps = spsPps
+                            }
                         }
-                    } catch (_: Throwable) {
-                        null
-                    } finally {
-                        try {
-                            codec.releaseOutputBuffer(index, false)
-                        } catch (_: Throwable) {
+
+                        val frameBytes = bytes
+                        if (isConfig || frameBytes == null || frameBytes.isEmpty()) return
+
+                        val isIdr = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 ||
+                            VideoCodecUtil.isAnnexBIdr(frameBytes)
+                        val payload = VideoCodecUtil.prependSpsPpsIfNeeded(currentSpsPps, frameBytes, isIdr)
+                        NativeBridge.mirrorPushH264(myW, myH, isIdr, payload)
+                    }
+
+                    override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                        val shouldStop = synchronized(encoderLock) {
+                            running && myGen == codecGen && this@ScreenEncoder.codec === codec
+                        }
+                        if (shouldStop) {
+                            onStopped()
                         }
                     }
 
-                    if (bytes == null || bytes.isEmpty() || myGen != codecGen) return
+                    override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
+                },
+                handler,
+            )
 
-                    if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                        spsPps = bytes
-                        return
-                    }
+            mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            surface = mc.createInputSurface()
+            mc.start()
+            codec = mc
+            inputSurface = surface
+            return surface
+        } catch (t: Throwable) {
+            try {
+                surface?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                mc.release()
+            } catch (_: Throwable) {
+            }
+            throw t
+        }
+    }
 
-                    val isIdr = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 ||
-                        VideoCodecUtil.isAnnexBIdr(bytes)
-                    val payload = VideoCodecUtil.prependSpsPpsIfNeeded(spsPps, bytes, isIdr)
-                    NativeBridge.mirrorPushH264(myW, myH, isIdr, payload)
+    private fun releaseVirtualDisplayLocked() {
+        if (virtualDisplayMode) {
+            if (proDisplayId > 0) {
+                proDisplayId = Display.INVALID_DISPLAY
+                try {
+                    ProEngineManager.setVirtualDisplaySurface(null)
+                } catch (_: Throwable) {
                 }
-
-                override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                    if (running && myGen == codecGen) {
-                        onStopped()
-                    }
+                try {
+                    ProEngineManager.releaseVirtualDisplay()
+                } catch (_: Throwable) {
                 }
+            }
+        } else {
+            val vd = virtualDisplay
+            virtualDisplay = null
+            if (vd != null) {
+                try {
+                    vd.surface = null
+                } catch (_: Throwable) {
+                }
+                try {
+                    vd.release()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
 
-                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
-            },
-            handler,
-        )
-
-        mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = mc.createInputSurface()
-        mc.start()
-        codec = mc
-        inputSurface = surface
-        return surface
+    private fun cleanupFailedEncoderLocked() {
+        running = false
+        codecGen++
+        directiveJob?.cancel()
+        inputJob?.cancel()
+        directiveJob = null
+        inputJob = null
+        releaseVirtualDisplayLocked()
+        releaseCodecLocked()
+        spsPps = null
+        encodedWidth = 0
+        encodedHeight = 0
+        encoderThread?.quitSafely()
+        encoderThread = null
+        encoderHandler = null
     }
 
     private fun releaseCodecLocked() {
-        try {
-            codec?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            codec?.release()
-        } catch (_: Throwable) {
-        }
+        val activeCodec = codec
         codec = null
         try {
-            inputSurface?.release()
+            activeCodec?.stop()
         } catch (_: Throwable) {
         }
+        try {
+            activeCodec?.release()
+        } catch (_: Throwable) {
+        }
+        val activeSurface = inputSurface
         inputSurface = null
+        try {
+            activeSurface?.release()
+        } catch (_: Throwable) {
+        }
     }
 
     companion object {
+        private const val TAG = "TetherlyScreenEncoder"
         private const val REPEAT_PREVIOUS_FRAME_US = 100_000L
         private const val DIRECTIVE_POLL_MS = 30L
         private const val INPUT_POLL_MS = 8L

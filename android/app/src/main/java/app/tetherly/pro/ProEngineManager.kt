@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -17,11 +18,19 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import app.tetherly.RemoteInputCmd
+import app.tetherly.TetherlyApp
 import app.tetherly.TetherlyInputService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import rikka.shizuku.Shizuku
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 data class ProEngineState(
     val shizukuRunning: Boolean = false,
@@ -40,6 +49,7 @@ data class ProEngineState(
 object ProEngineManager {
     private const val TAG = "ProEngineManager"
     private const val REQ_CODE_SHIZUKU = 9104
+    private const val CLIP_ECHO_SUPPRESS_WINDOW_MS = 3_000L
 
     private val _state = MutableStateFlow(ProEngineState())
     val state: StateFlow<ProEngineState> = _state.asStateFlow()
@@ -55,6 +65,13 @@ object ProEngineManager {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val coordinator = ProSessionCoordinator()
+    private val pasteExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "TetherlyProPaste").apply { isDaemon = true }
+    }
+    private val clipEchoLock = Any()
+    private var hasInjectedClip: Boolean = false
+    private var lastInjectedClipText: String = ""
+    private var lastInjectedClipAtMs: Long = 0L
 
     private var activeUserServiceArgs: Shizuku.UserServiceArgs? = null
 
@@ -103,12 +120,19 @@ object ProEngineManager {
                 } catch (_: Throwable) {
                 }
             }
-            _state.value = _state.value.copy(
-                shizukuRunning = true,
-                shizukuGranted = true,
-                serviceBound = true,
-                lastMessage = "Pro 引擎已连接 ($pingRes)",
-            )
+            synchronized(this@ProEngineManager) {
+                if (coordinator.currentService() !== iface || !coordinator.isReady()) {
+                    return
+                }
+                _state.update {
+                    it.copy(
+                        shizukuRunning = true,
+                        shizukuGranted = true,
+                        serviceBound = true,
+                        lastMessage = "Pro 引擎已连接 ($pingRes)",
+                    )
+                }
+            }
             Log.i(TAG, "Connected TetherlyProService: $pingRes")
         }
 
@@ -143,14 +167,16 @@ object ProEngineManager {
             clearBoundState(note ?: "Pro 服务已断开")
             return
         }
-        _state.value = _state.value.copy(
-            shizukuRunning = running,
-            shizukuGranted = granted,
-            serviceBound = bound,
-            screenPowerOff = if (bound) _state.value.screenPowerOff else false,
-            virtualDisplayId = if (bound) _state.value.virtualDisplayId else Display.INVALID_DISPLAY,
-            lastMessage = note ?: _state.value.lastMessage,
-        )
+        _state.update {
+            it.copy(
+                shizukuRunning = running,
+                shizukuGranted = granted,
+                serviceBound = bound,
+                screenPowerOff = if (bound) it.screenPowerOff else false,
+                virtualDisplayId = if (bound) it.virtualDisplayId else Display.INVALID_DISPLAY,
+                lastMessage = note ?: it.lastMessage,
+            )
+        }
     }
 
     fun isReady(): Boolean = coordinator.isReady()
@@ -233,10 +259,12 @@ object ProEngineManager {
         return try {
             val ok = svc.setScreenPowerOff(off)
             if (ok) {
-                _state.value = _state.value.copy(
-                    screenPowerOff = off,
-                    lastMessage = if (off) "已开启熄屏挂机" else "已恢复屏幕点亮",
-                )
+                _state.update {
+                    it.copy(
+                        screenPowerOff = off,
+                        lastMessage = if (off) "已开启熄屏挂机" else "已恢复屏幕点亮",
+                    )
+                }
             }
             ok
         } catch (_: Throwable) {
@@ -255,7 +283,7 @@ object ProEngineManager {
         return try {
             val id = coordinator.createVirtualDisplay(name, width, height, dpi, surface, launchPackage)
             if (id > 0) {
-                _state.value = _state.value.copy(virtualDisplayId = id)
+                _state.update { it.copy(virtualDisplayId = id) }
             }
             id
         } catch (t: Throwable) {
@@ -286,7 +314,7 @@ object ProEngineManager {
         coordinator.releaseHeldInputs(displayId)
 
     fun releaseVirtualDisplay() {
-        _state.value = _state.value.copy(virtualDisplayId = Display.INVALID_DISPLAY)
+        _state.update { it.copy(virtualDisplayId = Display.INVALID_DISPLAY) }
         coordinator.releaseVirtualDisplay()
     }
 
@@ -307,10 +335,10 @@ object ProEngineManager {
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             onScreenOffChanged = { off ->
-                _state.value = _state.value.copy(screenPowerOff = off)
+                _state.update { it.copy(screenPowerOff = off) }
             },
             onBinderDead = {
-                clearBoundState("Pro 服务已断开")
+                onCoordinatorBinderDead("Pro 服务已断开")
             },
         )
     }
@@ -328,17 +356,162 @@ object ProEngineManager {
     }
 
     @Synchronized
+    private fun onCoordinatorBinderDead(message: String) {
+        // If a newer connection already bound while dispatchInputs released its lock, preserve it.
+        if (coordinator.hasService()) return
+        val running = isBinderAlive()
+        val granted = running && hasShizukuPermission()
+        _state.update {
+            it.copy(
+                shizukuRunning = running,
+                shizukuGranted = granted,
+                serviceBound = false,
+                screenPowerOff = false,
+                virtualDisplayId = Display.INVALID_DISPLAY,
+                lastMessage = message,
+            )
+        }
+    }
+
+    @Synchronized
     private fun clearBoundState(message: String) {
         bindingInProgress = false
         coordinator.clearBoundState()
-        _state.value = _state.value.copy(
-            shizukuRunning = isBinderAlive(),
-            shizukuGranted = isBinderAlive() && hasShizukuPermission(),
-            serviceBound = false,
-            screenPowerOff = false,
-            virtualDisplayId = Display.INVALID_DISPLAY,
-            lastMessage = message,
-        )
+        val running = isBinderAlive()
+        val granted = running && hasShizukuPermission()
+        _state.update {
+            it.copy(
+                shizukuRunning = running,
+                shizukuGranted = granted,
+                serviceBound = false,
+                screenPowerOff = false,
+                virtualDisplayId = Display.INVALID_DISPLAY,
+                lastMessage = message,
+            )
+        }
+    }
+
+    internal fun markInjectedClipboardText(text: String, nowMs: Long = SystemClock.uptimeMillis()) {
+        if (text.isEmpty()) return
+        synchronized(clipEchoLock) {
+            hasInjectedClip = true
+            lastInjectedClipText = text
+            lastInjectedClipAtMs = nowMs
+        }
+    }
+
+    fun shouldSuppressClipboardEcho(text: String, nowMs: Long = SystemClock.uptimeMillis()): Boolean {
+        if (text.isEmpty()) return false
+        synchronized(clipEchoLock) {
+            return hasInjectedClip &&
+                text == lastInjectedClipText &&
+                (nowMs - lastInjectedClipAtMs) <= CLIP_ECHO_SUPPRESS_WINDOW_MS
+        }
+    }
+
+    internal fun pasteTextViaClipboard(
+        ctx: Context?,
+        svc: ITetherlyProService,
+        displayId: Int,
+        text: String,
+    ) {
+        val appCtx = ctx?.applicationContext ?: ctx ?: return
+        if (text.isEmpty()) return
+        val task = Callable {
+            performSerializedClipboardPaste(appCtx, svc, displayId, text)
+        }
+        val mainLooper = try {
+            Looper.getMainLooper()
+        } catch (_: Throwable) {
+            null
+        }
+        if (mainLooper != null && Looper.myLooper() == mainLooper) {
+            pasteExecutor.execute {
+                try {
+                    task.call()
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
+        val future = pasteExecutor.submit(task)
+        try {
+            future.get(1_500L, TimeUnit.MILLISECONDS)
+        } catch (e: ExecutionException) {
+            val cause = e.cause
+            if (cause != null) throw cause
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (_: TimeoutException) {
+            Log.w(TAG, "serialized clipboard paste timed out")
+        }
+    }
+
+    private fun performSerializedClipboardPaste(
+        appCtx: Context,
+        svc: ITetherlyProService,
+        displayId: Int,
+        text: String,
+    ) {
+        suppressClipboardEcho(text)
+        if (!setClipboardTextOnMain(appCtx, text)) return
+        Thread.sleep(25)
+        val now = SystemClock.uptimeMillis()
+        svc.injectKey(displayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0, 0, now, now)
+        svc.injectKey(displayId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, 0, 0, now, now)
+        Thread.sleep(30)
+    }
+
+    private fun suppressClipboardEcho(text: String) {
+        markInjectedClipboardText(text)
+        try {
+            TetherlyApp.instance.session.lastRemoteClipText = text
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun setClipboardTextOnMain(appCtx: Context, text: String): Boolean {
+        val mainLooper = try {
+            Looper.getMainLooper()
+        } catch (_: Throwable) {
+            null
+        }
+        if (mainLooper == null || Looper.myLooper() == mainLooper) {
+            return try {
+                suppressClipboardEcho(text)
+                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("Tetherly", text))
+                    true
+                } else {
+                    false
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        val latch = CountDownLatch(1)
+        var ok = false
+        val posted = mainHandler.post {
+            try {
+                suppressClipboardEcho(text)
+                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("Tetherly", text))
+                    ok = true
+                }
+            } catch (_: Throwable) {
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!posted) return false
+        try {
+            latch.await(500L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return ok
     }
 
     fun postMain(runnable: Runnable) {
@@ -389,7 +562,6 @@ internal class ProSessionCoordinator(
         return id
     }
 
-    @Synchronized
     fun dispatchInputs(
         ctx: Context?,
         events: List<RemoteInputCmd>,
@@ -399,37 +571,38 @@ internal class ProSessionCoordinator(
         onScreenOffChanged: (Boolean) -> Unit,
         onBinderDead: (() -> Unit)? = null,
     ): Boolean {
-        val svc = service ?: return false
-        val alive = try {
-            svc.asBinder().isBinderAlive
-        } catch (_: Throwable) {
-            false
-        }
-        if (!alive) {
-            clearBoundState()
-            onBinderDead?.invoke()
-            return false
-        }
-        if (events.isEmpty()) return true
-        val handled = dispatcher.dispatch(
-            ctx = ctx,
-            svc = svc,
-            events = events,
-            displayId = displayId,
-            screenWidth = screenWidth,
-            screenHeight = screenHeight,
-            onScreenOffChanged = onScreenOffChanged,
-        )
-        if (!handled) {
-            val stillAlive = try {
+        var binderDied = false
+        val handled = synchronized(this) {
+            val svc = service ?: return false
+            val alive = try {
                 svc.asBinder().isBinderAlive
             } catch (_: Throwable) {
                 false
             }
-            if (!stillAlive) {
+            if (!alive) {
                 clearBoundState()
-                onBinderDead?.invoke()
+                binderDied = true
+                return@synchronized false
             }
+            if (events.isEmpty()) return@synchronized true
+            val ok = dispatcher.dispatch(
+                ctx = ctx,
+                svc = svc,
+                events = events,
+                displayId = displayId,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                onScreenOffChanged = onScreenOffChanged,
+            )
+            if (!ok) {
+                clearBoundState()
+                binderDied = true
+            }
+            ok
+        }
+        // Strictly invoke outside ProSessionCoordinator's monitor to avoid AB-BA deadlock with ProEngineManager.
+        if (binderDied) {
+            onBinderDead?.invoke()
         }
         return handled
     }
@@ -478,7 +651,14 @@ internal class ProSessionCoordinator(
     }
 }
 
-internal class ProInputDispatcher {
+internal class ProInputDispatcher(
+    private val clipboardPasteHandler: (Context?, ITetherlyProService, Int, String) -> Unit =
+        ProEngineManager::pasteTextViaClipboard,
+) {
+    private companion object {
+        private const val TAG = "ProInputDispatcher"
+    }
+
     private var cursorX: Float = 0f
     private var cursorY: Float = 0f
     private var leftDown: Boolean = false
@@ -529,7 +709,15 @@ internal class ProInputDispatcher {
 
         for (cmd in events) {
             if (cmd !is RemoteInputCmd.Unicode) {
-                flushUnicodeBatch()
+                try {
+                    flushUnicodeBatch()
+                } catch (t: Throwable) {
+                    if (isBinderDeath(svc, t)) {
+                        reset()
+                        return false
+                    }
+                    Log.w(TAG, "flushUnicodeBatch failed (binder alive): ${t.javaClass.simpleName}")
+                }
             }
             val now = SystemClock.uptimeMillis()
             try {
@@ -556,8 +744,6 @@ internal class ProInputDispatcher {
                         when (cmd.mask) {
                             1 -> {
                                 if (cmd.down && !leftDown) {
-                                    leftDown = true
-                                    leftDownTimeMs = now
                                     svc.injectMotion(
                                         displayId,
                                         MotionEvent.ACTION_DOWN,
@@ -567,10 +753,13 @@ internal class ProInputDispatcher {
                                         floatArrayOf(cursorY),
                                         InputDevice.SOURCE_MOUSE,
                                         MotionEvent.BUTTON_PRIMARY,
-                                        leftDownTimeMs,
+                                        now,
                                         now,
                                     )
+                                    leftDown = true
+                                    leftDownTimeMs = now
                                 } else if (!cmd.down && leftDown) {
+                                    val downAt = leftDownTimeMs
                                     leftDown = false
                                     svc.injectMotion(
                                         displayId,
@@ -581,7 +770,7 @@ internal class ProInputDispatcher {
                                         floatArrayOf(cursorY),
                                         InputDevice.SOURCE_MOUSE,
                                         0,
-                                        leftDownTimeMs,
+                                        downAt,
                                         now,
                                     )
                                 }
@@ -602,20 +791,28 @@ internal class ProInputDispatcher {
                         val keyCode = ProInputKeyMapper.vkToKeyCode(cmd.code)
                         if (keyCode != KeyEvent.KEYCODE_UNKNOWN) {
                             val action = if (cmd.down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+                            val wasDown = keyDownTimes.containsKey(keyCode)
                             val downAt = if (cmd.down) {
                                 keyDownTimes.getOrPut(keyCode) { now }
                             } else {
                                 keyDownTimes.remove(keyCode) ?: now
                             }
-                            svc.injectKey(
-                                displayId,
-                                action,
-                                keyCode,
-                                ProInputKeyMapper.mapModifiers(cmd.mods),
-                                0,
-                                downAt,
-                                now,
-                            )
+                            try {
+                                svc.injectKey(
+                                    displayId,
+                                    action,
+                                    keyCode,
+                                    ProInputKeyMapper.mapModifiers(cmd.mods),
+                                    0,
+                                    downAt,
+                                    now,
+                                )
+                            } catch (t: Throwable) {
+                                if (cmd.down && !wasDown) {
+                                    keyDownTimes.remove(keyCode)
+                                }
+                                throw t
+                            }
                         }
                     }
                     is RemoteInputCmd.Unicode -> {
@@ -645,13 +842,45 @@ internal class ProInputDispatcher {
                         releaseHeldInputs(svc, displayId, now)
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (isBinderDeath(svc, t)) {
+                    reset()
+                    return false
+                }
+                Log.w(TAG, "dispatch cmd failed (binder alive): ${t.javaClass.simpleName}")
+            }
+        }
+        try {
+            flushUnicodeBatch()
+        } catch (t: Throwable) {
+            if (isBinderDeath(svc, t)) {
                 reset()
                 return false
             }
+            Log.w(TAG, "trailing flushUnicodeBatch failed (binder alive): ${t.javaClass.simpleName}")
         }
-        flushUnicodeBatch()
         return true
+    }
+
+    private fun isBinderDeath(svc: ITetherlyProService, error: Throwable): Boolean {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is DeadObjectException ||
+                cur.javaClass.simpleName == "DeadObjectException" ||
+                cur.message?.contains("DeadObjectException", ignoreCase = true) == true
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        val alive = try {
+            svc.asBinder().isBinderAlive
+        } catch (_: Throwable) {
+            false
+        }
+        return !alive
     }
 
     @Synchronized
@@ -746,7 +975,15 @@ internal class ProInputDispatcher {
                 } else {
                     MotionEvent.ACTION_POINTER_DOWN or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
                 }
-                sendTouchSnapshot(svc, displayId, motionAction, downTime, now)
+                try {
+                    sendTouchSnapshot(svc, displayId, motionAction, downTime, now)
+                } catch (t: Throwable) {
+                    activeTouches.remove(cmd.pointerId)
+                    if (isFirst && activeTouches.isEmpty()) {
+                        touchDownTimes.clear()
+                    }
+                    throw t
+                }
             }
             1 -> {
                 if (activeTouches.containsKey(cmd.pointerId)) {
@@ -765,14 +1002,17 @@ internal class ProInputDispatcher {
                     activeTouches.size <= 1 -> MotionEvent.ACTION_UP
                     else -> MotionEvent.ACTION_POINTER_UP or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
                 }
-                sendTouchSnapshot(svc, displayId, motionAction, downTime, now)
-                if (cmd.action == 3) {
-                    activeTouches.clear()
-                    touchDownTimes.clear()
-                } else {
-                    activeTouches.remove(cmd.pointerId)
-                    if (activeTouches.isEmpty()) {
+                try {
+                    sendTouchSnapshot(svc, displayId, motionAction, downTime, now)
+                } finally {
+                    if (cmd.action == 3) {
+                        activeTouches.clear()
                         touchDownTimes.clear()
+                    } else {
+                        activeTouches.remove(cmd.pointerId)
+                        if (activeTouches.isEmpty()) {
+                            touchDownTimes.clear()
+                        }
                     }
                 }
             }
@@ -823,23 +1063,7 @@ internal class ProInputDispatcher {
             TetherlyInputService.dispatch(cmds)
             return
         }
-        // 2. Fallback for virtual displays or disabled Accessibility: clipboard + KEYCODE_PASTE.
-        val appCtx = ctx ?: return
-        ProEngineManager.postMain {
-            try {
-                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("Tetherly", text))
-            } catch (_: Throwable) {
-            }
-        }
-        Thread {
-            try {
-                Thread.sleep(25)
-                val now = SystemClock.uptimeMillis()
-                svc.injectKey(displayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0, 0, now, now)
-                svc.injectKey(displayId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, 0, 0, now, now)
-            } catch (_: Throwable) {
-            }
-        }.start()
+        // 2. Fallback for virtual displays or disabled Accessibility: serialized clipboard + KEYCODE_PASTE.
+        clipboardPasteHandler(ctx, svc, displayId, text)
     }
 }

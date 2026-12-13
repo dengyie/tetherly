@@ -203,13 +203,16 @@ fun QrScannerOverlay(
         val mainExecutor = ContextCompat.getMainExecutor(context)
         val analyzerExecutor = Executors.newSingleThreadExecutor()
         val providerFuture = ProcessCameraProvider.getInstance(context)
+        val disposed = AtomicBoolean(false)
         val settled = AtomicBoolean(false)
         var provider: ProcessCameraProvider? = null
 
         providerFuture.addListener(
             {
+                if (disposed.get()) return@addListener
                 try {
                     val camProvider = providerFuture.get()
+                    if (disposed.get()) return@addListener
                     provider = camProvider
                     val preview = Preview.Builder().build().apply {
                         setSurfaceProvider(previewView.surfaceProvider)
@@ -221,7 +224,7 @@ fun QrScannerOverlay(
 
                     analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
                         try {
-                            if (settled.get()) return@setAnalyzer
+                            if (disposed.get() || settled.get()) return@setAnalyzer
                             val yPlane = imageProxy.planes.firstOrNull() ?: return@setAnalyzer
                             val tightY = QrPayloadDecoder.extractTightYPlane(
                                 planeBuffer = yPlane.buffer,
@@ -235,20 +238,25 @@ fun QrScannerOverlay(
                                 width = imageProxy.width,
                                 height = imageProxy.height,
                             ) ?: return@setAnalyzer
+                            if (disposed.get() || settled.get()) return@setAnalyzer
 
                             when (val action = QrPayloadDecoder.classify(decoded)) {
                                 is ScannedQrAction.PairUri -> {
-                                    if (settled.compareAndSet(false, true)) {
+                                    if (!disposed.get() && settled.compareAndSet(false, true)) {
                                         Log.i(TAG, "QR scanner decoded tetherly pair URI (len=${action.uri.length})")
                                         mainExecutor.execute {
-                                            latestOnScanned(action.uri)
+                                            if (!disposed.get()) {
+                                                latestOnScanned(action.uri)
+                                            }
                                         }
                                     }
                                 }
                                 is ScannedQrAction.Unsupported -> {
                                     Log.d(TAG, "QR scanner ignored non-tetherly QR payload (len=${action.raw.length})")
                                     mainExecutor.execute {
-                                        unsupportedHint = "识别到非 Tetherly 二维码，请扫描电脑端「配对设备」中的二维码"
+                                        if (!disposed.get() && !settled.get()) {
+                                            unsupportedHint = "识别到非 Tetherly 二维码，请扫描电脑端「配对设备」中的二维码"
+                                        }
                                     }
                                 }
                             }
@@ -257,6 +265,7 @@ fun QrScannerOverlay(
                         }
                     }
 
+                    if (disposed.get()) return@addListener
                     camProvider.unbindAll()
                     val cam = camProvider.bindToLifecycle(
                         lifecycleOwner,
@@ -264,11 +273,19 @@ fun QrScannerOverlay(
                         preview,
                         analysis,
                     )
+                    if (disposed.get()) {
+                        try {
+                            camProvider.unbindAll()
+                        } catch (_: Throwable) {
+                        }
+                        return@addListener
+                    }
                     boundCamera = cam
                     hasFlash = cam.cameraInfo.hasFlashUnit()
                     cameraError = null
                     Log.i(TAG, "QR scanner camera bound (hasFlash=$hasFlash)")
                 } catch (t: Throwable) {
+                    if (disposed.get()) return@addListener
                     Log.w(TAG, "QR scanner camera bind failed: ${t.message}")
                     cameraError = t.message?.takeIf { it.isNotBlank() } ?: "无法打开设备相机（可能缺少物理摄像头）"
                 }
@@ -277,6 +294,8 @@ fun QrScannerOverlay(
         )
 
         onDispose {
+            disposed.set(true)
+            settled.set(true)
             try {
                 provider?.unbindAll()
             } catch (_: Throwable) {
