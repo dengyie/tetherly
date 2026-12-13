@@ -43,13 +43,14 @@
     if (!targetPeer && onlinePeers.length > 0) targetPeer = onlinePeers[0].id;
   });
 
+  let disposed = false;
   let secondaryBusy = false;
   let secondaryQueued = false;
   let dirtyWhileHidden = false;
   let secondaryTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function refreshSecondary() {
-    if (!api || tab === "all") return;
+    if (disposed || !api || tab === "all") return;
     if (secondaryBusy) {
       secondaryQueued = true;
       return;
@@ -62,20 +63,23 @@
           api.clip().catch(() => null),
           api.clipHistory().catch(() => null),
         ]);
+        if (disposed) return;
         if (cs) clipStatus = cs;
         if (cc) clipContent = cc;
         if (ch) clipHistory = ch;
       } else if (tab === "comms") {
         const [mh, hi] = await Promise.all([api.messages().catch(() => null), api.handoffInbox().catch(() => null)]);
+        if (disposed) return;
         if (mh) msgHistory = mh;
         if (hi) handoffInbox = hi;
       } else if (tab === "notify") {
         const nc = await api.notifyCandidates().catch(() => null);
+        if (disposed) return;
         if (nc) notifyCandidates = nc;
       }
     } finally {
       secondaryBusy = false;
-      if (secondaryQueued) {
+      if (!disposed && secondaryQueued) {
         secondaryQueued = false;
         scheduleSecondary();
       }
@@ -83,7 +87,7 @@
   }
 
   function scheduleSecondary() {
-    if (!api || tab === "all") return;
+    if (disposed || !api || tab === "all") return;
     if (typeof document !== "undefined" && document.hidden) {
       dirtyWhileHidden = true;
       return;
@@ -91,7 +95,7 @@
     if (secondaryTimer) clearTimeout(secondaryTimer);
     secondaryTimer = setTimeout(() => {
       secondaryTimer = null;
-      void refreshSecondary();
+      if (!disposed) void refreshSecondary();
     }, 250);
   }
 
@@ -102,16 +106,21 @@
   });
 
   $effect(() => {
-    if (typeof document === "undefined") return;
     const onVis = () => {
-      if (!document.hidden && dirtyWhileHidden) {
+      if (typeof document !== "undefined" && !document.hidden && dirtyWhileHidden) {
         dirtyWhileHidden = false;
         scheduleSecondary();
       }
     };
-    document.addEventListener("visibilitychange", onVis);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
+    }
     return () => {
-      document.removeEventListener("visibilitychange", onVis);
+      disposed = true;
+      secondaryQueued = false;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
       if (secondaryTimer) {
         clearTimeout(secondaryTimer);
         secondaryTimer = null;

@@ -37,12 +37,18 @@
   import {
     TauriTransport,
     isTauri,
-    listenNavigate,
+    listenNavigateAsync,
     listenSyncClip,
     listenTrayShown,
     listenWindowVisibility,
   } from "./lib/transport/tauri";
-  import { openPhoneMirrorWindow, reconnectDaemon, restartDaemonService } from "./lib/shell/bridge";
+  import {
+    openPhoneMirrorWindow,
+    parseNavTarget,
+    reconnectDaemon,
+    restartDaemonService,
+    takePendingNav,
+  } from "./lib/shell/bridge";
   import { parsePhoneMirrorHash } from "./lib/remote/phoneMirror";
   import { formatOfflineReason, lastSeq, linkDetail, linkState, subscribeLinkDetail } from "./lib/stores/link";
   import { applyEvent, applySnapshot, deviceDisplayName, initialDevices, type DevicesState } from "./lib/stores/devices";
@@ -54,8 +60,16 @@
   import { applyEvent as layoutEvent, initialLayout, type LayoutState } from "./lib/stores/layout";
   import { applyEvent as settingsEvent, initialSettings, type SettingsState } from "./lib/stores/settings";
   import { applyEvent as activityEvent, initialActivity, type ActivityState } from "./lib/stores/activity";
-  import { HYDRATED_SECTIONS, hydrateCoreSnapshot, hydrateSections, sectionOf, type HydratedSection } from "./lib/stores/hydrate";
-  import type { HotkeysConfigDto, Snapshot, UpdateStatus } from "./lib/api/gen/api";
+  import {
+    CORE_SLICES,
+    HYDRATED_SECTIONS,
+    hydrateCoreSnapshot,
+    hydrateSections,
+    sectionOf,
+    type CoreSlice,
+    type HydratedSection,
+  } from "./lib/stores/hydrate";
+  import type { Device, HotkeysConfigDto, Snapshot, UpdateStatus } from "./lib/api/gen/api";
   import { Api } from "./lib/api/client";
   import type { Transport } from "./lib/transport/transport";
   import { formatChordForDisplay } from "./lib/ui/hotkeys";
@@ -150,6 +164,22 @@
   let pairModalOpen = $state(false);
   let pairModalTab = $state<"scan" | "dial">("scan");
   let hotkeysData = $state<HotkeysConfigDto | null>(null);
+  const coreChanged: Record<CoreSlice, number> = { system: 0, devices: 0, pairing: 0, input: 0 };
+
+  function applySystemRenamed(name: string) {
+    if (system.system) {
+      coreChanged.system += 1;
+      system = { ...system, system: { ...system.system, name } };
+    }
+  }
+
+  function applyDeviceUpdated(dev: Device) {
+    const next = applyEvent(devices, { id: 0, type: "device.updated", data: dev });
+    if (next !== devices) {
+      coreChanged.devices += 1;
+      devices = next;
+    }
+  }
 
   function openPairing(tab: "scan" | "dial" = "scan") {
     pairModalTab = tab;
@@ -321,6 +351,20 @@
     page = "devices";
     mobileNavOpen = false;
   }
+  function handleNavRoute(raw: string | { route?: unknown; peer?: unknown } | null | undefined) {
+    const target = parseNavTarget(raw);
+    if (!target) return;
+    if (target.route === "remote") {
+      openRemote(target.peer);
+    } else if (target.route === "pair") {
+      openPairing("scan");
+    } else if (target.route === "pair-dial") {
+      openPairing("dial");
+    } else if (nav.some((n) => n.id === target.route)) {
+      page = target.route as Page;
+      mobileNavOpen = false;
+    }
+  }
   let refreshImpl: (() => void) | null = null;
   const refreshTray = () => refreshImpl?.();
 
@@ -403,20 +447,12 @@
       return;
     }
 
-    let d = initialDevices();
-    let s = initialSystem();
-    let p = initialPairing();
-    let i = initialInput();
-    let tr = initialTransfers();
-    let ib = initialInbox();
-    let la = initialLayout();
-    let se = initialSettings();
-    let ac = initialActivity();
     const changed: Record<HydratedSection, number> = { layout: 0, settings: 0, transfers: 0, inbox: 0, activity: 0 };
 
     let currentLinkState: LinkState = "connecting";
     let lastSyncMs = 0;
     let hydrationInFlight = 0;
+    let coreHydrateSeq = 0;
     const loadedSections = new Set<HydratedSection>();
 
     const apply = (ev: { id: number; type: string; data: unknown }) => {
@@ -425,30 +461,30 @@
       lastSyncMs = currentLinkState === "live" ? Date.now() : 0;
       if (ev.type === "snapshot") {
         const snap = ev.data as Snapshot;
-        d = applySnapshot(d, snap);
-        s = sysSnapshot(s, snap);
-        p = pairSnapshot(p, snap);
-        i = inputSnapshot(i, snap);
-      } else {
-        d = applyEvent(d, ev);
-        s = sysEvent(s, ev);
-        p = pairEvent(p, ev);
-        i = inputEvent(i, ev);
-        tr = transfersEvent(tr, ev);
-        ib = inboxEvent(ib, ev);
-        la = layoutEvent(la, ev);
-        se = settingsEvent(se, ev);
-        ac = activityEvent(ac, ev);
+        devices = applySnapshot(devices, snap);
+        system = sysSnapshot(system, snap);
+        pairing = pairSnapshot(pairing, snap);
+        input = inputSnapshot(input, snap);
+        return;
       }
-      devices = d;
-      system = s;
-      pairing = p;
-      input = i;
-      transfers = tr;
-      inbox = ib;
-      layout = la;
-      settings = se;
-      activity = ac;
+      const nextDevices = applyEvent(devices, ev);
+      if (nextDevices !== devices) devices = nextDevices;
+      const nextSystem = sysEvent(system, ev);
+      if (nextSystem !== system) system = nextSystem;
+      const nextPairing = pairEvent(pairing, ev);
+      if (nextPairing !== pairing) pairing = nextPairing;
+      const nextInput = inputEvent(input, ev);
+      if (nextInput !== input) input = nextInput;
+      const nextTransfers = transfersEvent(transfers, ev);
+      if (nextTransfers !== transfers) transfers = nextTransfers;
+      const nextInbox = inboxEvent(inbox, ev);
+      if (nextInbox !== inbox) inbox = nextInbox;
+      const nextLayout = layoutEvent(layout, ev);
+      if (nextLayout !== layout) layout = nextLayout;
+      const nextSettings = settingsEvent(settings, ev);
+      if (nextSettings !== settings) settings = nextSettings;
+      const nextActivity = activityEvent(activity, ev);
+      if (nextActivity !== activity) activity = nextActivity;
     };
 
     let stopped = false;
@@ -470,6 +506,8 @@
       if (needCore && coreHydrateTimer === null) {
         const runCore = () => {
           if (!stopped && (!sawRealSnapshot || force)) {
+            const myCoreSeq = ++coreHydrateSeq;
+            const beforeCore = { ...coreChanged };
             hydrationInFlight += 1;
             if (!isTrayPanel) {
               void client
@@ -481,7 +519,16 @@
                 })
                 .catch(() => {});
             }
-            void hydrateCoreSnapshot(client, () => stopped || (sawRealSnapshot && !force), apply, seq)
+            void hydrateCoreSnapshot(
+              client,
+              (slice) =>
+                stopped ||
+                myCoreSeq !== coreHydrateSeq ||
+                (sawRealSnapshot && !force) ||
+                (slice !== undefined && coreChanged[slice] !== beforeCore[slice]),
+              apply,
+              seq,
+            )
               .then((ok) => {
                 if (!stopped && !ok && !sawRealSnapshot) {
                   lastSyncMs = 0;
@@ -558,13 +605,24 @@
         lastSeq.set(ev.id);
         const sec = sectionOf(ev.type);
         if (sec) changed[sec] += 1;
+        if (ev.type === "snapshot") {
+          for (const slice of CORE_SLICES) coreChanged[slice] += 1;
+        } else if (ev.type === "system.changed") {
+          coreChanged.system += 1;
+        } else if (ev.type === "device.updated" || ev.type === "device.removed") {
+          coreChanged.devices += 1;
+        } else if (ev.type === "pairing.changed") {
+          coreChanged.pairing += 1;
+        } else if (ev.type === "input.changed") {
+          coreChanged.input += 1;
+        }
 
         let deviceTopoChanged = false;
         if (ev.type === "device.updated" && ev.data && typeof ev.data === "object") {
           const raw = ev.data as Record<string, unknown>;
           const dev = (raw.device as Record<string, unknown> | undefined) ?? raw;
           const devId = typeof dev.id === "string" ? dev.id : "";
-          const prev = devId ? d.byId.get(devId) : undefined;
+          const prev = devId ? devices.byId.get(devId) : undefined;
           deviceTopoChanged =
             !prev ||
             prev.online !== Boolean(dev.online) ||
@@ -593,16 +651,18 @@
               typeof payload.screen_height === "number" && payload.screen_height > 0 ? payload.screen_height : undefined;
             if (peerId && (!sessionId || !handledMirrorSessionIds.has(sessionId))) {
               if (sessionId) rememberMirrorSession(sessionId);
-              const matched = d.byId.get(peerId);
+              const matched = devices.byId.get(peerId);
               const peerName = rawName || (matched ? deviceDisplayName(matched) : peerId);
               pushToast(`收到手机投屏：${peerName}`, "info");
-              void openPhoneMirrorWindow({
-                peerId,
-                peerName,
-                width: screenW,
-                height: screenH,
-                autoAttach: true,
-              });
+              if (!isTauri()) {
+                void openPhoneMirrorWindow({
+                  peerId,
+                  peerName,
+                  width: screenW,
+                  height: screenH,
+                  autoAttach: true,
+                });
+              }
             }
           } else if (diag.kind === "relay_status") {
             relayTick += 1;
@@ -658,8 +718,8 @@
         if (isShelfInvalidation(ev)) shelfTick += 1;
         if (ev.type === "snapshot" || sec === "transfers" || ev.type === "transfers.changed") {
           if (ev.type === "transfers.changed") {
-            const list = tr.transfers?.transfers ?? [];
-            const sig = `${tr.transfers?.active_count ?? 0}:${tr.transfers?.terminal_count ?? 0}:${list.map((x) => `${x.transfer_id}:${x.phase}`).join(",")}`;
+            const list = transfers.transfers?.transfers ?? [];
+            const sig = `${transfers.transfers?.active_count ?? 0}:${transfers.transfers?.terminal_count ?? 0}:${list.map((x) => `${x.transfer_id}:${x.phase}`).join(",")}`;
             if (sig !== lastTransferSig) {
               lastTransferSig = sig;
               transfersTick += 1;
@@ -795,20 +855,26 @@
           })
         : null;
     const unsubLinkDetail = isTauri() ? subscribeLinkDetail() : null;
-    const unsubNav = isTauri()
-      ? listenNavigate((navPayload) => {
-          if (navPayload.route === "remote" && navPayload.peer) {
-            openRemote(navPayload.peer);
-          } else if (navPayload.route === "pair") {
-            openPairing("scan");
-          } else if (navPayload.route === "pair-dial") {
-            openPairing("dial");
-          } else if (nav.some((n) => n.id === navPayload.route)) {
-            page = navPayload.route as Page;
-            mobileNavOpen = false;
+    let unsubNav: (() => void) | null = null;
+    if (isTauri() && !isTrayPanel) {
+      void listenNavigateAsync((navPayload) => {
+        if (!stopped) handleNavRoute(navPayload);
+      })
+        .then((u) => {
+          if (stopped) {
+            u();
+            return null;
+          }
+          unsubNav = u;
+          return takePendingNav();
+        })
+        .then((pending) => {
+          if (!stopped && pending) {
+            handleNavRoute(pending);
           }
         })
-      : null;
+        .catch(() => {});
+    }
 
     return () => {
       stopped = true;
@@ -906,12 +972,8 @@
       onRefresh={refreshTray}
       onReconnect={handleReconnect}
       onRestartDaemon={handleRestartDaemon}
-      onSystemRenamed={(name) => {
-        if (system.system) system = { ...system, system: { ...system.system, name } };
-      }}
-      onDeviceUpdated={(dev) => {
-        devices = applyEvent(devices, { id: 0, type: "device.updated", data: dev });
-      }}
+      onSystemRenamed={applySystemRenamed}
+      onDeviceUpdated={applyDeviceUpdated}
     />
   </div>
 {:else}
@@ -1074,9 +1136,7 @@
               }}
               onReconnect={() => void handleReconnect()}
               onRestartDaemon={() => void handleRestartDaemon()}
-              onSystemRenamed={(name) => {
-                if (system.system) system = { ...system, system: { ...system.system, name } };
-              }}
+              onSystemRenamed={applySystemRenamed}
             />
           {:else if page === "devices" && api}
             <Devices

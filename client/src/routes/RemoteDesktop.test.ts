@@ -5,6 +5,7 @@ import { Api } from "../lib/api/client";
 import type { Device, RemoteSessionStatus, ScreenDisplays, ScreenStatus } from "../lib/api/gen/api";
 import { H264_FLAG_H264, H264_FLAG_IDR, H264_HEADER_BYTES, WebCodecsH264Player } from "../lib/remote/webcodecs";
 import { MockTransport } from "../lib/transport/mock";
+import type { TauriBridge } from "../lib/transport/tauri";
 import { ApiError, type Transport } from "../lib/transport/transport";
 
 const peerDevice: Device = {
@@ -110,6 +111,7 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
   const origEncodedVideoChunk = globalThis.EncodedVideoChunk;
 
   afterEach(() => {
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = undefined;
     globalThis.VideoDecoder = origVideoDecoder;
     globalThis.EncodedVideoChunk = origEncodedVideoChunk;
     vi.restoreAllMocks();
@@ -724,5 +726,236 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
     await waitFor(() => expect(setFullscreenSpy).toHaveBeenCalledWith(true));
     unmount();
     await waitFor(() => expect(setFullscreenSpy).toHaveBeenCalledWith(false));
+  });
+
+  it("F1: skips frame pump polling when linkState is not live or canvas is unmounted", async () => {
+    stubCanvas2D();
+    const session = makeSession();
+    const transport = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/remote/session") return session;
+      if (method === "GET" && path === "/api/v1/screen/displays") return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+      return { ok: true };
+    });
+    let rgbaPolls = 0;
+    let h264Polls = 0;
+    transport.fetchFrame = (_a, _t, signal) => {
+      rgbaPolls += 1;
+      return new Promise((resolve) => {
+        signal?.addEventListener("abort", () => resolve(null), { once: true });
+      });
+    };
+    (transport as Transport).fetchH264Frame = (_a, _t, signal) => {
+      h264Polls += 1;
+      return new Promise((resolve) => {
+        signal?.addEventListener("abort", () => resolve(null), { once: true });
+      });
+    };
+
+    const view = render(RemoteDesktop, {
+      props: { devices: [peerDevice], api: new Api(transport), linkState: "offline" },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(rgbaPolls).toBe(0);
+    expect(h264Polls).toBe(0);
+
+    await view.rerender({ devices: [peerDevice], api: new Api(transport), linkState: "live" });
+    await waitFor(() => expect(rgbaPolls).toBeGreaterThanOrEqual(1));
+    view.unmount();
+  });
+
+  it("F5: reconciles isFullscreen with native tetherly://fullscreen and get_fullscreen on visibility restore", async () => {
+    stubCanvas2D();
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    let nativeFs = false;
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "get_fullscreen") return nativeFs as T;
+          if (cmd === "set_fullscreen") {
+            nativeFs = Boolean(args?.fullscreen);
+            return undefined as T;
+          }
+          return {} as T;
+        },
+      },
+      event: {
+        listen(event, handler) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+
+    const session = makeSession();
+    const transport = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/remote/session") return session;
+      if (method === "GET" && path === "/api/v1/screen/displays") return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+      return { ok: true, sent: 1 };
+    });
+
+    const { unmount } = render(RemoteDesktop, {
+      props: { devices: [peerDevice], api: new Api(transport), transport },
+    });
+    await waitFor(() => expect(listeners.has("tetherly://fullscreen")).toBe(true));
+    await waitFor(() => expect(listeners.has("tetherly://window-visibility")).toBe(true));
+
+    nativeFs = true;
+    for (const h of listeners.get("tetherly://fullscreen") ?? []) h({ payload: true });
+    await waitFor(() => expect(screen.getByTestId("fullscreen-hud")).toBeTruthy());
+
+    // Browser DOM fullscreenchange is ignored when native fullscreen is active
+    document.dispatchEvent(new Event("fullscreenchange"));
+    await Promise.resolve();
+    expect(screen.getByTestId("fullscreen-hud")).toBeTruthy();
+
+    // Native fullscreen exited while hidden -> window-visibility(true) queries get_fullscreen and reconciles
+    nativeFs = false;
+    for (const h of listeners.get("tetherly://window-visibility") ?? []) h({ payload: { visible: true } });
+    await waitFor(() => expect(screen.queryByTestId("fullscreen-hud")).toBeNull());
+    unmount();
+  });
+
+  it("F6: handles Space keyup with modifiers held, ignores keyup when spaceHeld is false, and clears spaceHeld on blur", async () => {
+    stubCanvas2D();
+    const session = makeSession();
+    const transport = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/remote/session") return session;
+      if (method === "GET" && path === "/api/v1/screen/displays") return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+      return { ok: true, sent: 1 };
+    });
+
+    const { container, unmount } = render(RemoteDesktop, {
+      props: { devices: [peerDevice], api: new Api(transport) },
+    });
+    await waitFor(() => expect(container.querySelector('[data-remote-canvas="1"]')).toBeTruthy());
+
+    await fireEvent.click(screen.getByRole("button", { name: "放大画布" }));
+    const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+
+    await fireEvent.keyDown(canvas, { code: "Space", key: " " });
+    expect(canvas.className).toContain("cursor-grab");
+
+    // Holding Ctrl before releasing Space MUST still exit spaceHeld and synthesize Space tap cleanly
+    const beforeModRelease = transport.calls.length;
+    await fireEvent.keyUp(canvas, { code: "Space", key: " ", ctrlKey: true });
+    expect(canvas.className).not.toContain("cursor-grab");
+    await waitFor(() =>
+      expect(
+        transport.calls.slice(beforeModRelease).some(
+          (c) => c.path === "/api/v1/remote/session/input" && JSON.stringify(c.body).includes('"code":32'),
+        ),
+      ).toBe(true),
+    );
+
+    // Blur resets spaceHeld so subsequent Space keyup does NOT synthesize a spurious Space tap
+    await fireEvent.keyDown(canvas, { code: "Space", key: " " });
+    expect(canvas.className).toContain("cursor-grab");
+    await fireEvent(window, new Event("blur"));
+    expect(canvas.className).not.toContain("cursor-grab");
+
+    const beforeSpuriousKeyup = transport.calls.length;
+    await fireEvent.keyUp(canvas, { code: "Space", key: " " });
+    await Promise.resolve();
+    const spuriousSpaceInputs = transport.calls
+      .slice(beforeSpuriousKeyup)
+      .filter((c) => c.path === "/api/v1/remote/session/input" && JSON.stringify(c.body).includes('"code":32'));
+    expect(spuriousSpaceInputs).toHaveLength(0);
+    unmount();
+  });
+
+  it("F7: fences stale preset/keymap polls via mutationSeq, locks busy before reconnectDaemon, and aborts start after unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      stubCanvas2D();
+      let pollCount = 0;
+      let resolveStalePoll!: (s: RemoteSessionStatus) => void;
+      let session = makeSession({ preset: "smooth", keymap: "auto" });
+
+      const transport = new MockTransport((method, path, body) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          pollCount += 1;
+          if (pollCount === 1) return session;
+          return new Promise((res) => {
+            resolveStalePoll = res;
+          });
+        }
+        if (method === "GET" && path === "/api/v1/screen/displays") {
+          return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+        }
+        if (method === "PATCH" && path === "/api/v1/remote/session/preset") {
+          const req = body as { preset?: string; keymap?: string };
+          session = { ...session, preset: req.preset ?? session.preset, keymap: req.keymap ?? session.keymap };
+          return session;
+        }
+        return { ok: true, sent: 1 };
+      });
+
+      const view = render(RemoteDesktop, {
+        props: { devices: [peerDevice], api: new Api(transport) },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pollCount).toBe(1);
+
+      // Advance 1500ms to put poll #2 in-flight
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(pollCount).toBe(2);
+
+      // Edit preset and keymap while poll #2 is in-flight
+      await fireEvent.click(screen.getByRole("radio", { name: "无损" }));
+      const kmSelect = screen.getByLabelText("键位映射") as HTMLSelectElement;
+      await fireEvent.change(kmSelect, { target: { value: "mac_to_windows" } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(kmSelect.value).toBe("mac_to_windows");
+
+      // Stale poll #2 resolves with old preset/keymap -> MUST NOT revert UI
+      resolveStalePoll(makeSession({ preset: "smooth", keymap: "auto" }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(kmSelect.value).toBe("mac_to_windows");
+      expect(screen.getByRole("radio", { name: "无损" }).getAttribute("aria-checked")).toBe("true");
+      view.unmount();
+
+      // Part 2: reconnectSession sets busy before reconnectDaemon() and drops post-unmount startRemoteSession
+      let reconnectCalls = 0;
+      let resolveReconnect!: () => void;
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+        core: {
+          invoke: async <T,>(cmd: string) => {
+            if (cmd === "reconnect_daemon") {
+              reconnectCalls += 1;
+              return new Promise<T>((res) => {
+                resolveReconnect = () => res(null as T);
+              });
+            }
+            return {} as T;
+          },
+        },
+        event: { listen: async () => () => {} },
+      };
+
+      const t2 = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return { ok: true, active: false, phase: "idle", rx_frames: 0, rx_bytes: 0, message: "", timestamp_ms: 0 };
+        }
+        return { ok: true };
+      });
+      const view2 = render(RemoteDesktop, {
+        props: { devices: [peerDevice], api: new Api(t2), linkState: "offline" },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+
+      const retryBtn = screen.getByRole("button", { name: "重新连接" });
+      await fireEvent.click(retryBtn);
+      await fireEvent.click(retryBtn);
+      expect(reconnectCalls).toBe(1);
+
+      view2.unmount();
+      resolveReconnect();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t2.calls.some((c) => c.path === "/api/v1/remote/session/start")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -278,3 +278,124 @@ export async function listenMirrorPeer(fn: (payload: MirrorPeerEvent) => void): 
     return () => {};
   }
 }
+
+export type ParsedNavTarget = {
+  route: string;
+  peer?: string;
+};
+
+/**
+ * Parse a pending navigation route or `tetherly://` deep link returned by
+ * `takePendingNav()` or `tetherly://navigate` into a normalized `{ route, peer }`
+ * target, returning `null` for empty or unrecognized inputs.
+ */
+export function parseNavTarget(raw: string | { route?: unknown; peer?: unknown } | null | undefined): ParsedNavTarget | null {
+  if (!raw) return null;
+  if (typeof raw === "object") {
+    if (typeof raw.route !== "string" || !raw.route.trim()) return null;
+    const peer = typeof raw.peer === "string" && raw.peer.trim() ? raw.peer.trim() : undefined;
+    const nested = parseNavTarget(raw.route.trim());
+    if (!nested) return null;
+    return peer && !nested.peer ? { route: nested.route, peer } : nested;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      return parseNavTarget(JSON.parse(trimmed) as { route?: unknown; peer?: unknown });
+    } catch {
+      return null;
+    }
+  }
+  if (/^tetherly:\/\//i.test(trimmed)) {
+    const withoutScheme = trimmed.replace(/^tetherly:\/\//i, "");
+    const qIdx = withoutScheme.indexOf("?");
+    const pathPart = (qIdx >= 0 ? withoutScheme.slice(0, qIdx) : withoutScheme).replace(/^\/+/, "");
+    const queryPart = qIdx >= 0 ? withoutScheme.slice(qIdx + 1) : "";
+    const params = new URLSearchParams(queryPart);
+    const segments = pathPart.split("/").filter(Boolean);
+    const first = (segments[0] ?? "").toLowerCase();
+    if (!first) return null;
+    if (first === "navigate" && params.get("route")) {
+      const r = params.get("route")!.trim();
+      const p = params.get("peer")?.trim();
+      return parseNavTarget(p ? { route: r, peer: p } : { route: r });
+    }
+    const route = first === "dial" ? "pair-dial" : first;
+    const peerParam = params.get("peer")?.trim();
+    const peerSeg = segments[1] ? decodeURIComponent(segments[1]).trim() : "";
+    const peer = peerParam || peerSeg || undefined;
+    return peer ? { route, peer } : { route };
+  }
+  const qIdx = trimmed.indexOf("?");
+  if (qIdx >= 0) {
+    const route = trimmed.slice(0, qIdx).trim();
+    if (!route) return null;
+    const peer = new URLSearchParams(trimmed.slice(qIdx + 1)).get("peer")?.trim();
+    return peer ? { route, peer } : { route };
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0) {
+    const route = trimmed.slice(0, colonIdx).trim();
+    const peer = trimmed.slice(colonIdx + 1).trim();
+    return peer ? { route, peer } : { route };
+  }
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx > 0) {
+    const route = trimmed.slice(0, slashIdx).trim();
+    const peer = trimmed.slice(slashIdx + 1).trim();
+    return peer ? { route, peer } : { route };
+  }
+  return { route: trimmed };
+}
+
+export async function takePendingNav(): Promise<string | null> {
+  const bridge = getTauriBridge();
+  if (!bridge) return null;
+  try {
+    const res = await bridge.core.invoke<unknown>("take_pending_nav");
+    if (typeof res === "string") {
+      const trimmed = res.trim();
+      return trimmed ? trimmed : null;
+    }
+    if (res && typeof res === "object") {
+      const obj = res as { route?: unknown; peer?: unknown };
+      if (typeof obj.route === "string" && obj.route.trim()) {
+        const route = obj.route.trim();
+        const peer = typeof obj.peer === "string" && obj.peer.trim() ? obj.peer.trim() : "";
+        return peer ? `${route}?peer=${encodeURIComponent(peer)}` : route;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getNativeFullscreen(): Promise<boolean> {
+  const bridge = getTauriBridge();
+  if (!bridge) return false;
+  try {
+    const res = await bridge.core.invoke<unknown>("get_fullscreen");
+    return res === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function listenNativeFullscreen(cb: (fullscreen: boolean) => void): Promise<() => void> {
+  const bridge = getTauriBridge();
+  if (!bridge?.event?.listen) return () => {};
+  try {
+    return await bridge.event.listen("tetherly://fullscreen", (e) => {
+      const raw = e.payload;
+      if (typeof raw === "boolean") {
+        cb(raw);
+      } else if (raw && typeof raw === "object" && typeof (raw as { fullscreen?: unknown }).fullscreen === "boolean") {
+        cb((raw as { fullscreen: boolean }).fullscreen);
+      }
+    });
+  } catch {
+    return () => {};
+  }
+}

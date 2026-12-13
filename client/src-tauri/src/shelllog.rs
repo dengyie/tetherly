@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// Rotate once the log passes this size (keeps one `.1` generation).
 pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
+const ROTATE_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Per-platform log file: macOS `~/Library/Logs/Tetherly/shell.log`,
 /// Windows `%LOCALAPPDATA%\Tetherly\logs\shell.log`, else
@@ -36,6 +37,8 @@ pub struct RotatingLogFile {
     file: Option<std::fs::File>,
     written: u64,
     max_bytes: u64,
+    rotate_retry_after: Option<std::time::Instant>,
+    rotate_backoff: std::time::Duration,
 }
 
 impl RotatingLogFile {
@@ -58,7 +61,36 @@ impl RotatingLogFile {
             file: Some(file),
             written,
             max_bytes,
+            rotate_retry_after: None,
+            rotate_backoff: ROTATE_FAILURE_BACKOFF,
         })
+    }
+
+    fn rotation_allowed(&mut self) -> bool {
+        if let Some(until) = self.rotate_retry_after {
+            if std::time::Instant::now() < until {
+                return false;
+            }
+            self.rotate_retry_after = None;
+        }
+        true
+    }
+
+    fn reopen_append(&mut self) -> bool {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            self.written = f.metadata().map(|m| m.len()).unwrap_or(self.written);
+            self.file = Some(f);
+            true
+        } else {
+            false
+        }
     }
 
     fn rotate(&mut self) {
@@ -66,18 +98,27 @@ impl RotatingLogFile {
             let _ = f.flush();
         }
         let backup = self.path.with_extension("log.1");
-        if std::fs::rename(&self.path, &backup).is_err() {
+        let renamed = if std::fs::rename(&self.path, &backup).is_ok() {
+            true
+        } else {
             let _ = std::fs::remove_file(&backup);
-            let _ = std::fs::rename(&self.path, &backup);
-        }
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.path)
-        {
-            self.file = Some(f);
-            self.written = 0;
+            std::fs::rename(&self.path, &backup).is_ok()
+        };
+        if renamed {
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)
+            {
+                self.file = Some(f);
+                self.written = 0;
+            }
+            self.rotate_retry_after = None;
+        } else {
+            // Preserve the active log instead of truncating it when backup rename fails.
+            let _ = self.reopen_append();
+            self.rotate_retry_after = Some(std::time::Instant::now() + self.rotate_backoff);
         }
     }
 }
@@ -85,6 +126,7 @@ impl RotatingLogFile {
 impl Write for RotatingLogFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.written > 0
+            && self.rotation_allowed()
             && needs_rotation_with_limit(
                 self.written.saturating_add(buf.len() as u64),
                 self.max_bytes,
@@ -92,12 +134,15 @@ impl Write for RotatingLogFile {
         {
             self.rotate();
         }
+        if self.file.is_none() {
+            let _ = self.reopen_append();
+        }
         let Some(f) = self.file.as_mut() else {
             return Err(std::io::Error::other("shell log handle unavailable"));
         };
         let n = f.write(buf)?;
         self.written = self.written.saturating_add(n as u64);
-        if needs_rotation_with_limit(self.written, self.max_bytes) {
+        if self.rotation_allowed() && needs_rotation_with_limit(self.written, self.max_bytes) {
             self.rotate();
         }
         Ok(n)
@@ -182,6 +227,108 @@ mod tests {
             b"01234567890123456789"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"abcdefghijklmnopqrst");
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_failure_preserves_active_log_and_respects_backoff() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-shelllog-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("shell.log");
+        let backup = path.with_extension("log.1");
+        let mut writer = RotatingLogFile::open_at_with_limit(path.clone(), 32).unwrap();
+        writer.rotate_backoff = std::time::Duration::from_millis(40);
+        writer.write_all(b"01234567890123456789").unwrap(); // 20 bytes
+        writer.flush().unwrap();
+
+        // Non-empty directory at `.1` causes rename & remove_file to fail on all platforms.
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("lock"), b"busy").unwrap();
+
+        // Exceeding limit must NOT truncate the active log when rename fails.
+        writer.write_all(b"abcdefghijklmnopqrst").unwrap();
+        writer.flush().unwrap();
+        assert!(writer.rotate_retry_after.is_some());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"01234567890123456789abcdefghijklmnopqrst"
+        );
+
+        // Removing blocker inside backoff window does not immediately rotate yet.
+        std::fs::remove_dir_all(&backup).unwrap();
+        writer.write_all(b"12345").unwrap();
+        writer.flush().unwrap();
+        assert!(!backup.exists());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"01234567890123456789abcdefghijklmnopqrst12345"
+        );
+
+        // Once backoff expires, rotation succeeds normally.
+        std::thread::sleep(std::time::Duration::from_millis(55));
+        writer.write_all(b"Z").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            b"01234567890123456789abcdefghijklmnopqrst12345"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"Z");
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_lazily_reopens_unavailable_log_handle() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-shelllog-reopen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("logs");
+        // Regular file at parent directory blocks creating `logs/shell.log`.
+        std::fs::write(&blocker, b"not-a-dir").unwrap();
+        let path = blocker.join("shell.log");
+        let mut writer = RotatingLogFile {
+            path: path.clone(),
+            file: None,
+            written: 0,
+            max_bytes: 1024,
+            rotate_retry_after: None,
+            rotate_backoff: ROTATE_FAILURE_BACKOFF,
+        };
+
+        let err = writer.write_all(b"blocked").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(writer.file.is_none());
+
+        // Clear blocker: subsequent write lazily reopens in append mode and recovers.
+        std::fs::remove_file(&blocker).unwrap();
+        writer.write_all(b"recovered-line\n").unwrap();
+        writer.flush().unwrap();
+        assert!(writer.file.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"recovered-line\n");
+
+        // Drop handle manually and verify lazy reopen appends rather than truncating.
+        writer.file = None;
+        writer.write_all(b"second-line\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"recovered-line\nsecond-line\n"
+        );
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);

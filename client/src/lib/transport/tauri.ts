@@ -87,16 +87,38 @@ export function listenSyncClip(cb: () => void): () => void {
   );
 }
 
+function parseNavigatePayload(raw: unknown): NavigatePayload | null {
+  const p = raw as { route?: unknown; peer?: unknown } | null;
+  if (!p || typeof p !== "object" || typeof p.route !== "string" || !p.route) return null;
+  return typeof p.peer === "string" ? { route: p.route, peer: p.peer } : { route: p.route };
+}
+
 export function listenNavigate(cb: (nav: NavigatePayload) => void): () => void {
-  return listenChannel(
-    "tetherly://navigate",
-    (raw) => {
-      const p = raw as { route?: unknown; peer?: unknown } | null;
-      if (!p || typeof p !== "object" || typeof p.route !== "string" || !p.route) return null;
-      return typeof p.peer === "string" ? { route: p.route, peer: p.peer } : { route: p.route };
-    },
-    cb,
-  );
+  return listenChannel("tetherly://navigate", parseNavigatePayload, cb);
+}
+
+/**
+ * Subscribe to `"tetherly://navigate"` and resolve only once Tauri's event listener
+ * registration completes, so callers can safely drain `takePendingNav()` immediately
+ * afterward without missing events emitted right around mount.
+ */
+export async function listenNavigateAsync(cb: (nav: NavigatePayload) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  let active = true;
+  try {
+    const unlisten = await tauri().event.listen("tetherly://navigate", (e) => {
+      if (!active) return;
+      const parsed = parseNavigatePayload(e.payload);
+      if (parsed !== null) cb(parsed);
+    });
+    return () => {
+      if (!active) return;
+      active = false;
+      unlisten();
+    };
+  } catch {
+    return () => {};
+  }
 }
 
 export async function getShellPrefs(): Promise<ShellPrefs> {

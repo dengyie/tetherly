@@ -1,0 +1,271 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createPeerFileDrop } from "./fileDrop.svelte";
+import { createRemoteVideoStream } from "./videoStream.svelte";
+import { H264_FLAG_H264, H264_FLAG_IDR, H264_HEADER_BYTES } from "./webcodecs";
+import type { TauriBridge } from "../transport/tauri";
+import { clearToasts } from "../ui/toast";
+
+function makeRgbaPacket(seq: number, width = 4, height = 2): Uint8Array {
+  const pkt = new Uint8Array(16 + width * height * 4);
+  const view = new DataView(pkt.buffer);
+  view.setUint32(0, seq, true);
+  view.setUint32(8, width, true);
+  view.setUint32(12, height, true);
+  return pkt;
+}
+
+function makeH264Packet(gen: number, seq: number): ArrayBuffer {
+  const payload = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1f, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88]);
+  const buf = new Uint8Array(H264_HEADER_BYTES + payload.byteLength);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, gen, true);
+  view.setUint32(8, seq, true);
+  view.setUint32(16, 1280, true);
+  view.setUint32(20, 720, true);
+  view.setUint32(24, H264_FLAG_IDR | H264_FLAG_H264, true);
+  view.setUint32(28, gen * 16_666, true);
+  buf.set(payload, H264_HEADER_BYTES);
+  return buf.buffer;
+}
+
+describe("remote shared controllers (fileDrop & videoStream)", () => {
+  const origVideoDecoder = globalThis.VideoDecoder;
+  const origEncodedVideoChunk = globalThis.EncodedVideoChunk;
+
+  afterEach(() => {
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = undefined;
+    globalThis.VideoDecoder = origVideoDecoder;
+    globalThis.EncodedVideoChunk = origEncodedVideoChunk;
+    clearToasts();
+    vi.restoreAllMocks();
+  });
+
+  it("createPeerFileDrop tracks drag depth, enforces oversized limit, and handles Tauri stage_send_files", async () => {
+    const sendClientFile = vi.fn(async () => ({ ok: true }) as never);
+    const sendFile = vi.fn(async () => ({ ok: true }) as never);
+    const onSent = vi.fn();
+    let enabled = true;
+
+    const dropCtrl = createPeerFileDrop({
+      getApi: () => ({ sendClientFile, sendFile }),
+      getPeerId: () => "peer-1",
+      isEnabled: () => enabled,
+      onSent,
+    });
+
+    const preventDefault = vi.fn();
+    dropCtrl.onDragEnter({ preventDefault } as unknown as DragEvent);
+    dropCtrl.onDragEnter({ preventDefault } as unknown as DragEvent);
+    expect(dropCtrl.dragOver).toBe(true);
+    expect(dropCtrl.htmlDragDepth).toBe(2);
+
+    dropCtrl.onDragLeave();
+    expect(dropCtrl.dragOver).toBe(true);
+    dropCtrl.onDragLeave();
+    expect(dropCtrl.dragOver).toBe(false);
+
+    // HTML5 drop uploads small files and skips > 16 MiB before reading arrayBuffer
+    const smallFile = new File(["ok"], "demo.apk", { type: "application/vnd.android.package-archive" });
+    Object.defineProperty(smallFile, "arrayBuffer", {
+      value: async () => new TextEncoder().encode("ok").buffer,
+    });
+    const bigSpy = vi.fn();
+    const bigFile = { name: "big.bin", size: 17 * 1024 * 1024, arrayBuffer: bigSpy } as unknown as File;
+    await dropCtrl.onDrop({
+      preventDefault,
+      dataTransfer: { files: [bigFile, smallFile] },
+    } as unknown as DragEvent);
+    expect(bigSpy).not.toHaveBeenCalled();
+    expect(sendClientFile).toHaveBeenCalledWith({
+      peer: "peer-1",
+      name: "demo.apk",
+      data_base64: btoa("ok"),
+    });
+    expect(onSent).toHaveBeenCalledWith(["demo.apk"]);
+
+    // Disabled state clears hover and ignores drops
+    dropCtrl.onDragEnter({ preventDefault } as unknown as DragEvent);
+    enabled = false;
+    const unlisten = dropCtrl.bindTauriDrops();
+    expect(dropCtrl.dragOver).toBe(false);
+    unlisten();
+
+    // Tauri native drop invokes stage_send_files and sendClientFile
+    enabled = true;
+    let dragHandler: ((e: { payload: { type: string; paths?: string[] } }) => void) | null = null;
+    const invokeSpy = vi.fn(async (cmd: string) => {
+      if (cmd === "stage_send_files") return [{ name: "a.txt", staged_rel: "staged/a.txt", size: 2 }];
+      return {};
+    });
+    (globalThis as { __TAURI__?: TauriBridge & { webview?: unknown } }).__TAURI__ = {
+      core: { invoke: invokeSpy as never },
+      event: { listen: async () => () => {} },
+      webview: {
+        getCurrentWebview: () => ({
+          onDragDropEvent: async (cb: (e: { payload: { type: string; paths?: string[] } }) => void) => {
+            dragHandler = cb;
+            return () => {};
+          },
+        }),
+      },
+    };
+
+    const stopNative = dropCtrl.bindTauriDrops();
+    await vi.waitFor(() => expect(dragHandler).not.toBeNull());
+    dragHandler!({ payload: { type: "drop", paths: ["C:\\temp\\a.txt"] } });
+    await vi.waitFor(() =>
+      expect(sendClientFile).toHaveBeenCalledWith({
+        peer: "peer-1",
+        name: "a.txt",
+        staged_rel: "staged/a.txt",
+      }),
+    );
+    expect(invokeSpy).toHaveBeenCalledWith("stage_send_files", { paths: ["C:\\temp\\a.txt"] });
+    stopNative();
+  });
+
+  it("createRemoteVideoStream paints RGBA frames, manages WebCodecs fallback, and exports snapshots", async () => {
+    const createImageData = vi.fn((w: number, h: number) => ({
+      width: w,
+      height: h,
+      data: new Uint8ClampedArray(w * h * 4),
+    }));
+    const putImageData = vi.fn();
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+      () =>
+        ({
+          createImageData,
+          putImageData,
+          drawImage,
+          clearRect: vi.fn(),
+        }) as unknown as CanvasRenderingContext2D,
+    );
+    const toDataUrlSpy = vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,AA==");
+
+    let outputCb: ((f: VideoFrame) => void) | null = null;
+    let errorCb: ((e: Error) => void) | null = null;
+    class MockDecoder {
+      state: CodecState = "unconfigured";
+      constructor(init: { output: (f: VideoFrame) => void; error: (e: Error) => void }) {
+        outputCb = init.output;
+        errorCb = init.error;
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode() {}
+      reset() {
+        this.state = "unconfigured";
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+    class MockChunk {
+      constructor(_init: unknown) {}
+    }
+    globalThis.VideoDecoder = MockDecoder as unknown as typeof VideoDecoder;
+    globalThis.EncodedVideoChunk = MockChunk as unknown as typeof EncodedVideoChunk;
+
+    const screenKeyframe = vi.fn(async () => ({ ok: true }) as never);
+    const screenSnapshot = vi.fn(async () => ({ data_base64: btoa("png"), format: "png" }) as never);
+    let sentRgba = false;
+    let sentH264 = false;
+
+    const stream = createRemoteVideoStream({
+      getApi: () => ({
+        fetchScreenFrame: async (_seq, _timeout, signal) => {
+          if (!sentRgba) {
+            sentRgba = true;
+            return makeRgbaPacket(7, 10, 6);
+          }
+          return new Promise((resolve) => {
+            signal?.addEventListener("abort", () => resolve(null), { once: true });
+          });
+        },
+        fetchScreenH264Frame: async (_seq, _timeout, signal) => {
+          if (!sentH264) {
+            sentH264 = true;
+            return makeH264Packet(3, 9);
+          }
+          return new Promise((resolve) => {
+            signal?.addEventListener("abort", () => resolve(null), { once: true });
+          });
+        },
+        screenKeyframe,
+        screenSnapshot,
+      }),
+    });
+
+    const canvas = document.createElement("canvas");
+    // Direct paintFrame caches ImageData across matching sizes and reallocates on resize
+    expect(stream.paintFrame(canvas, 4, 2, new Uint8ClampedArray(4 * 2 * 4))).toBe(true);
+    expect(stream.paintFrame(canvas, 4, 2, new Uint8ClampedArray(4 * 2 * 4))).toBe(true);
+    expect(createImageData).toHaveBeenCalledTimes(1);
+    expect(stream.paintFrame(canvas, 6, 3, new Uint8ClampedArray(6 * 3 * 4))).toBe(true);
+    expect(createImageData).toHaveBeenCalledTimes(2);
+
+    // WebCodecs pump path
+    const onTeardown = vi.fn();
+    const stopH264 = stream.startPump({
+      canvas,
+      peerId: "peer-1",
+      useH264: true,
+      isActive: () => true,
+      onTeardown,
+    });
+    await vi.waitFor(() => expect(outputCb).not.toBeNull());
+    outputCb!({
+      codedWidth: 1280,
+      codedHeight: 720,
+      displayWidth: 1280,
+      displayHeight: 720,
+      timestamp: 1000,
+      close: vi.fn(),
+    } as unknown as VideoFrame);
+    expect(stream.decoderMode).toBe("HW/WebCodecs");
+    expect(stream.frameSeq).toBe(9);
+    expect(stream.frameWidth).toBe(1280);
+    expect(stream.frameHeight).toBe(720);
+    expect(stream.lastFrameAtMs).toBeGreaterThan(0);
+
+    await stream.requestKeyframe();
+    expect(screenKeyframe).toHaveBeenCalledTimes(1);
+
+    expect(
+      await stream.captureSnapshot({
+        canvas,
+        peerId: "peer-1",
+        active: true,
+        canvasFirst: "webcodecs",
+      }),
+    ).toBe(true);
+    expect(toDataUrlSpy).toHaveBeenCalledTimes(1);
+    expect(screenSnapshot).not.toHaveBeenCalled();
+
+    errorCb!(new Error("decoder failed"));
+    expect(stream.webcodecsFallback).toBe(true);
+    expect(stream.decoderMode).toBe("RGBA");
+
+    stopH264();
+    expect(onTeardown).toHaveBeenCalledTimes(1);
+    expect(stream.activeWcPlayer).toBeNull();
+
+    // RGBA pump path
+    const stopRgba = stream.startPump({
+      canvas,
+      peerId: "peer-1",
+      useH264: false,
+      isActive: () => true,
+    });
+    await vi.waitFor(() => expect(stream.frameSeq).toBe(7));
+    expect(stream.frameWidth).toBe(10);
+    expect(stream.frameHeight).toBe(6);
+    stopRgba();
+
+    stream.resetMetrics({ resetWebcodecsFallback: true });
+    expect(stream.frameSeq).toBe(0);
+    expect(stream.webcodecsFallback).toBe(false);
+  });
+});

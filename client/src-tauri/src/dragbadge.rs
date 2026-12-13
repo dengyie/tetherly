@@ -174,6 +174,37 @@ pub fn post_build_transition(
     }
 }
 
+/// Pure gate for whether the main-thread initial show should present the badge.
+pub fn should_show_on_main(state: &BadgeCoordState, generation: u64) -> bool {
+    state.generation == generation && matches!(state.desired, Some(Carry::Active { .. }))
+}
+
+/// Pure state transition when an idle reclaim timer fires on the main thread.
+pub fn reclaim_transition(state: &mut BadgeCoordState, generation: u64, is_visible: bool) -> bool {
+    if is_visible
+        || state.creating
+        || state.generation != generation
+        || matches!(state.desired, Some(Carry::Active { .. }))
+    {
+        return false;
+    }
+    state.desired = None;
+    true
+}
+
+/// Pure state transition when the follow-loop safety timeout fires.
+pub fn safety_timeout_transition(state: &mut BadgeCoordState, generation: u64) -> Option<u64> {
+    if state.creating
+        || state.generation != generation
+        || !matches!(state.desired, Some(Carry::Active { .. }))
+    {
+        return None;
+    }
+    state.generation += 1;
+    state.desired = Some(Carry::Inactive);
+    Some(state.generation)
+}
+
 fn schedule_badge_reclaim<R: Runtime>(app: AppHandle<R>, generation: u64) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(BADGE_IDLE_RECLAIM).await;
@@ -185,13 +216,32 @@ fn schedule_badge_reclaim<R: Runtime>(app: AppHandle<R>, generation: u64) {
             if GENERATION.load(Ordering::SeqCst) != generation {
                 return;
             }
-            if let Some(w) = inner.get_webview_window(LABEL) {
-                if !w.is_visible().unwrap_or(false) {
-                    tracing::info!("drag badge: idle reclaim -> destroy");
-                    let _ = w.destroy();
-                }
+            let Some(w) = inner.get_webview_window(LABEL) else {
+                return;
+            };
+            let visible = w.is_visible().unwrap_or(false);
+            let should_destroy = {
+                let mut state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim_transition(&mut state, generation, visible)
+            };
+            if should_destroy && GENERATION.load(Ordering::SeqCst) == generation {
+                tracing::info!("drag badge: idle reclaim -> destroy");
+                let _ = w.destroy();
             }
         });
+    });
+}
+
+fn hide_and_schedule_reclaim<R: Runtime>(app: &AppHandle<R>, generation: u64) {
+    let app_m = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if let Some(w) = app_m.get_webview_window(LABEL) {
+            let _ = w.hide();
+            schedule_badge_reclaim(app_m, generation);
+        }
     });
 }
 
@@ -200,26 +250,118 @@ fn set_badge_label<R: Runtime>(w: &tauri::WebviewWindow<R>, label: &str) {
     let _ = w.eval(format!("window.__setBadge && window.__setBadge({text})"));
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowExit {
+    Done,
+    MissingWindow,
+}
+
+enum InitialShowOutcome {
+    Shown(Option<(i32, i32)>),
+    Aborted,
+    MissingWindow,
+}
+
 async fn run_follow_loop<R: Runtime>(
     app_h: AppHandle<R>,
     w: tauri::WebviewWindow<R>,
     generation: u64,
-) {
+) -> FollowExit {
     if GENERATION.load(Ordering::SeqCst) != generation {
-        return;
+        return FollowExit::Done;
     }
-    let mut last = place(&app_h, &w, None);
-    let _ = w.show();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let app_m = app_h.clone();
+    let w_m = w.clone();
+    if app_h
+        .run_on_main_thread(move || {
+            let can_show = {
+                let state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                GENERATION.load(Ordering::SeqCst) == generation
+                    && should_show_on_main(&state, generation)
+            };
+            if !can_show {
+                let _ = tx.send(InitialShowOutcome::Aborted);
+                return;
+            }
+            if app_m.get_webview_window(LABEL).is_none() {
+                let _ = tx.send(InitialShowOutcome::MissingWindow);
+                return;
+            }
+            let pos = place(&app_m, &w_m, None);
+            let show_res = w_m.show();
+            if show_res.is_err() && app_m.get_webview_window(LABEL).is_none() {
+                let _ = tx.send(InitialShowOutcome::MissingWindow);
+                return;
+            }
+            if GENERATION.load(Ordering::SeqCst) != generation {
+                let keep_visible = {
+                    let state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    should_show_on_main(&state, state.generation)
+                };
+                if !keep_visible {
+                    let _ = w_m.hide();
+                }
+                let _ = tx.send(InitialShowOutcome::Aborted);
+                return;
+            }
+            let _ = tx.send(InitialShowOutcome::Shown(pos));
+        })
+        .is_err()
+    {
+        return FollowExit::Done;
+    }
+    let mut last = match rx.await {
+        Ok(InitialShowOutcome::Shown(pos)) => pos,
+        Ok(InitialShowOutcome::MissingWindow) => return FollowExit::MissingWindow,
+        Ok(InitialShowOutcome::Aborted) | Err(_) => return FollowExit::Done,
+    };
     let started = std::time::Instant::now();
     while GENERATION.load(Ordering::SeqCst) == generation {
         if started.elapsed() >= MAX_SHOWN {
             tracing::info!("drag badge: safety timeout -> hide");
-            let _ = w.hide();
-            schedule_badge_reclaim(app_h.clone(), generation);
+            let timed_out_gen = {
+                let mut state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let next_gen = safety_timeout_transition(&mut state, generation);
+                if let Some(g) = next_gen {
+                    GENERATION.store(g, Ordering::SeqCst);
+                }
+                next_gen
+            };
+            if let Some(g) = timed_out_gen {
+                hide_and_schedule_reclaim(&app_h, g);
+            }
             break;
         }
         last = place(&app_h, &w, last);
         tokio::time::sleep(FOLLOW_EVERY).await;
+    }
+    FollowExit::Done
+}
+
+async fn finish_badge_build<R: Runtime>(app_h: AppHandle<R>, initial_label: String) {
+    let built = build_badge_window(&app_h, &initial_label);
+    let post = {
+        let mut state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let post = post_build_transition(&mut state, built.is_some());
+        BADGE_CREATING.store(state.creating, Ordering::SeqCst);
+        post
+    };
+    if let (Some(w), Some(post)) = (built, post) {
+        match post {
+            PostBuildAction::HideAndReclaim { generation: gen_id } => {
+                hide_and_schedule_reclaim(&app_h, gen_id);
+            }
+            PostBuildAction::ShowAndFollow {
+                generation: gen_id,
+                label: latest_label,
+            } => {
+                if latest_label != initial_label {
+                    set_badge_label(&w, &latest_label);
+                }
+                let _ = run_follow_loop(app_h, w, gen_id).await;
+            }
+        }
     }
 }
 
@@ -237,25 +379,34 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, carry: Carry) {
     match action {
         ApplyAction::DeferredToInflightBuild => {}
         ApplyAction::HideAndReclaim { generation } => {
-            tauri::async_runtime::spawn(async move {
-                let app_m = app_h.clone();
-                let _ = app_h.run_on_main_thread(move || {
-                    if GENERATION.load(Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    if let Some(w) = app_m.get_webview_window(LABEL) {
-                        let _ = w.hide();
-                        schedule_badge_reclaim(app_m, generation);
-                    }
-                });
-            });
+            hide_and_schedule_reclaim(&app_h, generation);
         }
         ApplyAction::ShowOrFollow { generation, label } => {
             if window_exists {
                 tauri::async_runtime::spawn(async move {
-                    if let Some(w) = app_h.get_webview_window(LABEL) {
+                    let exit = if let Some(w) = app_h.get_webview_window(LABEL) {
+                        if GENERATION.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
                         set_badge_label(&w, &label);
-                        run_follow_loop(app_h, w, generation).await;
+                        run_follow_loop(app_h.clone(), w, generation).await
+                    } else {
+                        FollowExit::MissingWindow
+                    };
+                    if exit == FollowExit::MissingWindow {
+                        let should_build = {
+                            let mut state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                            if should_show_on_main(&state, generation) && !state.creating {
+                                state.creating = true;
+                                BADGE_CREATING.store(true, Ordering::SeqCst);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_build {
+                            finish_badge_build(app_h, label).await;
+                        }
                     }
                 });
             } else {
@@ -270,36 +421,7 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, carry: Carry) {
                             _ => label,
                         }
                     };
-                    let built = build_badge_window(&app_h, &initial_label);
-                    let post = {
-                        let mut state = COORD_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                        let post = post_build_transition(&mut state, built.is_some());
-                        BADGE_CREATING.store(state.creating, Ordering::SeqCst);
-                        post
-                    };
-                    if let (Some(w), Some(post)) = (built, post) {
-                        match post {
-                            PostBuildAction::HideAndReclaim { generation: gen_id } => {
-                                let app_m = app_h.clone();
-                                let _ = app_h.run_on_main_thread(move || {
-                                    if GENERATION.load(Ordering::SeqCst) != gen_id {
-                                        return;
-                                    }
-                                    let _ = w.hide();
-                                    schedule_badge_reclaim(app_m, gen_id);
-                                });
-                            }
-                            PostBuildAction::ShowAndFollow {
-                                generation: gen_id,
-                                label: latest_label,
-                            } => {
-                                if latest_label != initial_label {
-                                    set_badge_label(&w, &latest_label);
-                                }
-                                run_follow_loop(app_h, w, gen_id).await;
-                            }
-                        }
-                    }
+                    finish_badge_build(app_h, initial_label).await;
                 });
             }
         }
@@ -491,5 +613,84 @@ mod tests {
                 label: "latest.pdf 等 3 个文件".into(),
             })
         );
+    }
+
+    #[test]
+    fn generation_gating_rejects_stale_or_inactive_show() {
+        let mut state = BadgeCoordState::default();
+        let a1 = apply_transition(
+            &mut state,
+            Carry::Active {
+                file_count: 1,
+                first_file_name: "a.txt".into(),
+            },
+            true,
+        );
+        let gen1 = match a1 {
+            ApplyAction::ShowOrFollow { generation, .. } => generation,
+            other => panic!("expected ShowOrFollow, got {other:?}"),
+        };
+        assert!(should_show_on_main(&state, gen1));
+        assert!(!should_show_on_main(&state, gen1 + 1));
+
+        // Carry::Inactive advances generation so queued gen1 main-thread show aborts.
+        let a2 = apply_transition(&mut state, Carry::Inactive, true);
+        let gen2 = match a2 {
+            ApplyAction::HideAndReclaim { generation } => generation,
+            other => panic!("expected HideAndReclaim, got {other:?}"),
+        };
+        assert!(!should_show_on_main(&state, gen1));
+        assert!(!should_show_on_main(&state, gen2));
+
+        // Subsequent Active allows only its own generation.
+        let a3 = apply_transition(
+            &mut state,
+            Carry::Active {
+                file_count: 2,
+                first_file_name: "b.txt".into(),
+            },
+            true,
+        );
+        let gen3 = match a3 {
+            ApplyAction::ShowOrFollow { generation, .. } => generation,
+            other => panic!("expected ShowOrFollow, got {other:?}"),
+        };
+        assert!(!should_show_on_main(&state, gen1));
+        assert!(should_show_on_main(&state, gen3));
+    }
+
+    #[test]
+    fn reclaim_transition_coordinates_coord_state_and_safety_timeout() {
+        let mut state = BadgeCoordState::default();
+        let _ = apply_transition(
+            &mut state,
+            Carry::Active {
+                file_count: 1,
+                first_file_name: "a.txt".into(),
+            },
+            true,
+        );
+        let active_gen = state.generation;
+        // Never reclaim while Active or visible or generation mismatches.
+        assert!(!reclaim_transition(&mut state, active_gen, false));
+        assert!(!reclaim_transition(&mut state, active_gen, true));
+
+        // Safety timeout bumps generation and transitions desired -> Inactive.
+        assert_eq!(safety_timeout_transition(&mut state, active_gen + 1), None);
+        let timeout_gen = safety_timeout_transition(&mut state, active_gen).unwrap();
+        assert_eq!(timeout_gen, active_gen + 1);
+        assert_eq!(state.desired, Some(Carry::Inactive));
+        assert!(!should_show_on_main(&state, active_gen));
+
+        // Reclaim refuses visible window, creating state, or wrong generation.
+        assert!(!reclaim_transition(&mut state, timeout_gen, true));
+        assert!(!reclaim_transition(&mut state, active_gen, false));
+        state.creating = true;
+        assert!(!reclaim_transition(&mut state, timeout_gen, false));
+        state.creating = false;
+
+        // Hidden + matching generation + non-active desired -> reclaim succeeds once.
+        assert!(reclaim_transition(&mut state, timeout_gen, false));
+        assert_eq!(state.desired, None);
     }
 }

@@ -623,15 +623,51 @@ pub fn hide_instead_of_close(label: &str) -> bool {
     label == MAIN_LABEL || label == TRAY_PANEL_LABEL
 }
 
+fn encode_pending_nav(nav: PendingNav) -> Option<String> {
+    serde_json::to_string(&nav).ok()
+}
+
+fn queue_pending_nav_in(pending: &Mutex<Option<PendingNav>>, nav: Option<PendingNav>) {
+    if let Some(n) = nav {
+        if let Ok(mut slot) = pending.lock() {
+            *slot = Some(n);
+        }
+    }
+}
+
+fn take_pending_nav_in(loaded: &AtomicBool, pending: &Mutex<Option<PendingNav>>) -> Option<String> {
+    let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+    loaded.store(true, Ordering::Release);
+    slot.take().and_then(encode_pending_nav)
+}
+
+fn take_warm_nav_in(
+    loaded: &AtomicBool,
+    pending: &Mutex<Option<PendingNav>>,
+) -> Option<PendingNav> {
+    let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if !loaded.load(Ordering::Acquire) {
+        return None;
+    }
+    slot.take()
+}
+
+fn reset_nav_loaded_in(loaded: &AtomicBool, pending: &Mutex<Option<PendingNav>>) {
+    let _slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+    loaded.store(false, Ordering::Release);
+}
+
+/// Atomically mark `"main"` loaded and pull any queued cold-start navigation
+/// directive so `App.svelte` never misses a startup route due to mount races.
+pub fn take_pending_nav() -> Option<String> {
+    take_pending_nav_in(&MAIN_LOADED, &PENDING_MAIN_NAV)
+}
+
 /// Queue navigation payload and surface `"main"`. Window creation is always
 /// spawned asynchronously off tray/menu callbacks so WebView2 `wait_with_pump`
 /// never blocks the event loop (`wry#583`).
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>, nav: Option<PendingNav>) {
-    if let Some(n) = nav {
-        if let Ok(mut slot) = PENDING_MAIN_NAV.lock() {
-            *slot = Some(n);
-        }
-    }
+    queue_pending_nav_in(&PENDING_MAIN_NAV, nav);
     if let Some(w) = app.get_webview_window(MAIN_LABEL) {
         let app_c = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -656,11 +692,7 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>, nav: Option<PendingNav>)
 }
 
 fn deliver_pending_nav<R: Runtime>(app: &AppHandle<R>) {
-    let nav = PENDING_MAIN_NAV
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(nav) = nav {
+    if let Some(nav) = take_warm_nav_in(&MAIN_LOADED, &PENDING_MAIN_NAV) {
         let _ = app.emit_to(MAIN_LABEL, NAVIGATE_CHANNEL, nav);
     }
 }
@@ -678,16 +710,14 @@ fn present_existing_main<R: Runtime>(app: &AppHandle<R>, w: &tauri::WebviewWindo
         let _ = w.set_focus();
     }
     set_window_visible_cached(app, MAIN_LABEL, true);
-    if MAIN_LOADED.load(Ordering::Acquire) {
-        deliver_pending_nav(app);
-    }
+    deliver_pending_nav(app);
 }
 
 fn build_main_window_off_handler<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Option<tauri::WebviewWindow<R>> {
     tracing::info!("main window: creating from config");
-    MAIN_LOADED.store(false, Ordering::Release);
+    reset_nav_loaded_in(&MAIN_LOADED, &PENDING_MAIN_NAV);
     let Some(cfg) = app
         .config()
         .app
@@ -714,17 +744,10 @@ fn build_main_window_off_handler<R: Runtime>(
     }
     let app_for_load = app.clone();
     builder = builder.on_page_load(move |_, payload| {
-        if matches!(payload.event(), PageLoadEvent::Finished) {
-            let app_d = app_for_load.clone();
-            tauri::async_runtime::spawn(async move {
-                // Allow Svelte `onMount` event listener registration to finish.
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                MAIN_LOADED.store(true, Ordering::Release);
-                if MAIN_VISIBLE.load(Ordering::Acquire) {
-                    set_window_visible_cached(&app_d, MAIN_LABEL, true);
-                }
-                deliver_pending_nav(&app_d);
-            });
+        if matches!(payload.event(), PageLoadEvent::Finished)
+            && MAIN_VISIBLE.load(Ordering::Acquire)
+        {
+            set_window_visible_cached(&app_for_load, MAIN_LABEL, true);
         }
     });
     match builder.build() {
@@ -1474,5 +1497,62 @@ mod tests {
         assert!(!menu.sync_clip_enabled);
         assert!(menu.reconnect_enabled);
         assert!(menu.restart_daemon_enabled);
+    }
+
+    #[test]
+    fn cold_start_pending_nav_survives_present_until_pulled_then_allows_warm_emit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        let loaded = AtomicBool::new(false);
+        let pending = Mutex::new(None);
+
+        // Cold boot queues `pair`, followed by a plain show (`None`) while loading.
+        super::queue_pending_nav_in(
+            &pending,
+            Some(super::PendingNav {
+                route: "pair".into(),
+                peer: None,
+            }),
+        );
+        super::queue_pending_nav_in(&pending, None);
+
+        // Pre-mount present must NOT consume or drop cold-start pending nav.
+        assert_eq!(super::take_warm_nav_in(&loaded, &pending), None);
+        assert!(!loaded.load(Ordering::Acquire));
+
+        // Mount pulls `take_pending_nav`, atomically marking loaded and draining once.
+        let pulled = super::take_pending_nav_in(&loaded, &pending).expect("cold-start nav");
+        let decoded: super::PendingNav = serde_json::from_str(&pulled).unwrap();
+        assert_eq!(
+            decoded,
+            super::PendingNav {
+                route: "pair".into(),
+                peer: None,
+            }
+        );
+        assert!(loaded.load(Ordering::Acquire));
+        assert_eq!(super::take_pending_nav_in(&loaded, &pending), None);
+
+        // Once loaded, warm navigation delivers via warm emit helper.
+        super::queue_pending_nav_in(
+            &pending,
+            Some(super::PendingNav {
+                route: "remote".into(),
+                peer: Some("d1".into()),
+            }),
+        );
+        assert_eq!(
+            super::take_warm_nav_in(&loaded, &pending),
+            Some(super::PendingNav {
+                route: "remote".into(),
+                peer: Some("d1".into()),
+            })
+        );
+        assert_eq!(super::take_pending_nav_in(&loaded, &pending), None);
+
+        // Rebuilding the main window resets `loaded = false` cleanly.
+        super::reset_nav_loaded_in(&loaded, &pending);
+        assert!(!loaded.load(Ordering::Acquire));
     }
 }

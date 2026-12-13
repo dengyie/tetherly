@@ -55,6 +55,13 @@ export function applyEvent(state: DevicesState, ev: ServerEvent): DevicesState {
   switch (ev.type) {
     case "snapshot":
       return applySnapshot(state, ev.data as Snapshot);
+    case "devices.changed": {
+      const list = Array.isArray(ev.data) ? (ev.data as Device[]) : null;
+      if (!list) return state;
+      const byId = new Map<string, Device>();
+      for (const d of list) byId.set(d.id, d);
+      return { byId, loaded: true };
+    }
     case "device.updated": {
       const payload = ev.data as Device | { device?: Device };
       const d = (payload && "device" in payload && payload.device ? payload.device : payload) as Device;

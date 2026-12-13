@@ -583,4 +583,110 @@ describe("WebCodecs H.264 parser and player", () => {
     expect(freshClose).toHaveBeenCalledTimes(1);
     expect(onFrame).toHaveBeenCalledWith({ width: 1920, height: 864, timestampUs: 3000 });
   });
+
+  it("ignores stale errors from replaced decoders, handles synchronous dispose in onFrame, and passes codedWidth/codedHeight to isConfigSupported", async () => {
+    const errorCbs: Array<(err: Error) => void> = [];
+    const outputCbs: Array<(f: VideoFrame) => void> = [];
+    const isConfigSupported = vi.fn(async () => ({ supported: false }));
+
+    class FencedDecoder {
+      state: CodecState = "unconfigured";
+      decodeQueueSize = 0;
+      static isConfigSupported = isConfigSupported;
+      constructor(init: { output: (f: VideoFrame) => void; error: (err: Error) => void }) {
+        outputCbs.push(init.output);
+        errorCbs.push(init.error);
+      }
+      configure() {
+        this.state = "configured";
+      }
+      decode() {}
+      reset() {
+        this.state = "unconfigured";
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+    class FakeChunk {
+      constructor(_init: unknown) {}
+    }
+
+    globalThis.VideoDecoder = FencedDecoder as unknown as typeof VideoDecoder;
+    globalThis.EncodedVideoChunk = FakeChunk as unknown as typeof EncodedVideoChunk;
+
+    const canvas = document.createElement("canvas");
+    vi.spyOn(canvas, "getContext").mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+
+    const onError = vi.fn();
+    const onFrame = vi.fn();
+    const player = new WebCodecsH264Player({ canvas, onError, onFrame });
+
+    const pkt1 = parseH264Packet(
+      buildH264Packet({
+        gen: 1,
+        seq: 1,
+        width: 800,
+        height: 600,
+        flags: H264_FLAG_IDR | H264_FLAG_H264,
+        tsUs: 1000,
+        payload: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1e, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88]),
+      }),
+    )!;
+    const pkt2 = parseH264Packet(
+      buildH264Packet({
+        gen: 2,
+        seq: 2,
+        width: 1280,
+        height: 720,
+        flags: H264_FLAG_IDR | H264_FLAG_H264,
+        tsUs: 2000,
+        payload: new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1f, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88]),
+      }),
+    )!;
+
+    expect(player.submitPacket(pkt1)).toBe(true);
+    expect(player.submitPacket(pkt2)).toBe(true);
+    expect(errorCbs).toHaveLength(2);
+
+    // Late error from replaced decoder #1 MUST NOT affect active decoder #2 or trigger isConfigSupported!
+    errorCbs[0]!(new Error("stale decoder #1 failure"));
+    expect(isConfigSupported).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+
+    // If onFrame synchronously disposes the player and closes active frames, double-close in finally is caught cleanly.
+    let closedOnce = false;
+    onFrame.mockImplementationOnce(() => {
+      player.dispose();
+    });
+    const doubleCloseThrows = vi.fn(() => {
+      if (closedOnce) throw new Error("already closed");
+      closedOnce = true;
+    });
+    expect(() =>
+      outputCbs[1]!({
+        codedWidth: 1280,
+        codedHeight: 720,
+        displayWidth: 1280,
+        displayHeight: 720,
+        timestamp: 2000,
+        close: doubleCloseThrows,
+      } as unknown as VideoFrame),
+    ).not.toThrow();
+    expect(doubleCloseThrows).toHaveBeenCalledTimes(2);
+
+    // Second player verifies codedWidth/codedHeight are passed into VideoDecoder.isConfigSupported
+    const onError2 = vi.fn();
+    const player2 = new WebCodecsH264Player({ canvas, onError: onError2 });
+    expect(player2.submitPacket(pkt2)).toBe(true);
+    errorCbs[errorCbs.length - 1]!(new Error("hw decode fatal"));
+    await vi.waitFor(() => expect(onError2).toHaveBeenCalledTimes(1));
+    expect(isConfigSupported).toHaveBeenCalledWith({
+      codec: "avc1.42E01F",
+      codedWidth: 1280,
+      codedHeight: 720,
+      hardwareAcceleration: "prefer-software",
+      optimizeForLatency: true,
+    });
+  });
 });

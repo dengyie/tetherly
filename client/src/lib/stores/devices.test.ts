@@ -67,6 +67,14 @@ describe("devices reducer", () => {
     expect([...viaEvents.byId]).toEqual([...viaSnapshot.byId]);
   });
 
+  it("devices.changed replaces the device map", () => {
+    let s = applySnapshot(initialDevices(), snap([dev("a")]));
+    s = applyEvent(s, { id: 4, type: "devices.changed", data: [dev("b", false), dev("c", true)] });
+    expect(s.byId.has("a")).toBe(false);
+    expect(s.byId.get("b")?.online).toBe(false);
+    expect(s.byId.get("c")?.online).toBe(true);
+  });
+
   it("unknown events are ignored (forward compatibility)", () => {
     const s = applySnapshot(initialDevices(), snap([dev("a")]));
     expect(applyEvent(s, { id: 9, type: "op.progress", data: {} })).toBe(s);

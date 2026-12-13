@@ -8,6 +8,7 @@ import {
   getShellPrefs,
   isTauri,
   listenNavigate,
+  listenNavigateAsync,
   listenSyncClip,
   listenWindowVisibility,
   setShellPrefs,
@@ -138,6 +139,18 @@ describe("TauriTransport", () => {
     await Promise.resolve();
     emit("tetherly://navigate", { route: "devices" });
     expect(seen).toEqual([{ route: "remote", peer: "d1" }, { route: "settings" }]);
+  });
+
+  it("listenNavigateAsync resolves after listener registration and unlistens cleanly", async () => {
+    const emit = installBridge(() => ({}));
+    const seen: unknown[] = [];
+    const unsub = await listenNavigateAsync((nav) => seen.push(nav));
+    emit("tetherly://navigate", { route: "pair" });
+    emit("tetherly://navigate", { route: "remote", peer: "p2" });
+    expect(seen).toEqual([{ route: "pair" }, { route: "remote", peer: "p2" }]);
+    unsub();
+    emit("tetherly://navigate", { route: "settings" });
+    expect(seen).toEqual([{ route: "pair" }, { route: "remote", peer: "p2" }]);
   });
 
   it("getShellPrefs and setShellPrefs invoke the corresponding Tauri commands", async () => {
