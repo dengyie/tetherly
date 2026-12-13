@@ -2,7 +2,7 @@
 
 > 这是仓库唯一的当前事实入口。维护于 **2026-12-12**；下列 commit 和 CI 是注明日期的已核验快照，不承诺等于阅读时的 `main` HEAD。最新提交与检查请查 [main 提交](https://github.com/dengyie/tetherly/commits/main/) 和 [CI](https://github.com/dengyie/tetherly/actions/workflows/ci.yml?query=branch%3Amain)。不要为追逐文档合入产生的新 SHA 再开文档 PR；实现、验收结果或风险变化时再更新本页。
 
-**已核验源码基线：** `f41383ddad34cfc5c9b93795f7f54afbdeed3861`，对应 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 七项成功。TLS server（PR #61）、Desktop/Android relay wiring（PR #63）、四通道 Noise 回归（PR #65）、Android Pro 释放协调器（PR #66）与 updater 并发取消修复（PR #67）均已合入。发布和部署记录仍为 `v0.6.13`；上述实现尚未发布，staging 回滚及实体 Android 验收仍开放。
+**已核验源码基线：** `f41383ddad34cfc5c9b93795f7f54afbdeed3861`，对应 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 七项成功。TLS server（PR #61）、Desktop/Android relay wiring（PR #63）、四通道 Noise 回归（PR #65）、Android Pro 释放协调器（PR #66）与 updater 并发取消修复（PR #67）均已合入。上述实现已随 `v0.6.14` 发布；PR #71–#75 由 `v0.6.15` 发布。staging 回滚及实体 Android 验收仍开放。
 
 **未关闭的失败证据：** [main CI 48968240898，attempt 1](https://github.com/dengyie/tetherly/actions/runs/48968240898/attempts/1) 的 Windows `streamed_folder_resumes_from_a_kept_prefix` 在接收端返回 `File("sha256")`（566 passed / 1 failed）。重跑成功、本地 macOS 单项成功均不能证明根因消除；保留为 P2 调查项。
 
@@ -14,11 +14,11 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 | 项目 | 当前事实 |
 |---|---|
-| `main` workspace 版本 | `0.6.13`；`Cargo.toml`、`Cargo.lock`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致；Android `versionName` 从 workspace 版本注入 |
+| `main` workspace 版本 | `0.6.15`；`Cargo.toml`、`Cargo.lock`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致；Android `versionName` 从 workspace 版本注入 |
 | 已核验源码快照（2026-12-12） | `f41383d`；产品代码最近合入为 PR #67（`f78e74f`）。Relay TLS server `49330a3`、跨端接线 `2110bba`、四通道 Noise 回归 `371d993`、Android Pro `22ac151`；workspace 版本仍为 `0.6.13`，版本号相同不表示已部署相同代码 |
-| 最新发布构建 | `v0.6.13` 的发布构建 commit `1a2155fac7c16618993fbc8c1fd6eff9652753a1`；PR #45 同步 Cargo、Tauri、Android 与客户端版本并补齐发布文档；此前 PR #39、#41、#42、#44 的可靠性与安全修复均已合入 |
-| 最新 tag | `v0.6.13`，annotated tag object `bba8274360d57cc14eb4172326ec41fbf4373128`，指向发布构建 commit `1a2155fac7c16618993fbc8c1fd6eff9652753a1` |
-| 最新 GitHub Release | [`v0.6.13`](https://github.com/dengyie/tetherly/releases/tag/v0.6.13)，于 `2026-12-11T02:29:51Z` 发布；release workflow `48695176695` 与 tag CI `48695176646` 全部成功，共 15 项资产（14 个安装/运行产物 + `SHA256SUMS`） |
+| 最新发布构建 | `v0.6.15` 由版本提升 PR 合入后打 tag，包含 PR #71–#75；其 tag、Release 与资产见 [`releases/v0.6.15.md`](releases/v0.6.15.md)。上一版 `v0.6.14` 的发布构建 commit 为 `44759767c74c04bbd16f3fd3f6812d7ddbdf95b7` |
+| 上一 tag | `v0.6.14`，annotated tag object `dce6ebdc4590e84b56ee2a7a5d0a1c787fa729f9`，指向 `44759767c74c04bbd16f3fd3f6812d7ddbdf95b7` |
+| 上一 GitHub Release | [`v0.6.14`](https://github.com/dengyie/tetherly/releases/tag/v0.6.14)，于 `2026-12-12T19:40:43Z` 发布；release workflow `49014596408` 成功，共 15 项资产（14 个安装/运行产物 + `SHA256SUMS`） |
 | 已核验 CI（2026-12-12） | `f41383d` 的 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 在 Ubuntu、macOS、Windows、Android、iOS、frontend、deny 七项成功。较早 run `48968240898` 首次 Windows SHA 失败仍待调查，重跑通过不作为修复证据 |
 | CI 时序修复 | tag run `48646378523` 的 Linux `phase5` 中 `m8_1_relay_full_duplex_mobile_mirror_and_remote_control` 在 input attach 前发送 action；PR #42 测试等待匹配 session 到 `controlling`。PR #42 旧 HEAD 的 push run `48656855577` 又在 `m6_5_remote_session_screen_failure_returns_to_idle` 观察到 `Remote` 座位；同 SHA 的 PR run `48656927983` 成功。根因是会话槽清空与输入泵恢复座位是两个异步步骤；测试现在分别等待 session slot 清空与座位返回 `Local`。本地 phase5 为 41/41，PR #42 两套 CI 和合入后的 main CI 全部成功；只改测试，无生产运行时代码变更 |
 | H.264 keyframe debounce 修复 | main CI `48674880272` 的 Windows `cargo test --workspace --locked` 暴露 `wait_screen_h264_chunk_packs_and_triggers_keyframe_request`：进程级裸地址去重表在 Node 地址复用时误抑制请求。PR #44 将时间戳移入 `Shared` 的原子字段，并以 CAS 保持每节点 500ms 去重；新增独立实例回归测试。PR #44 两套 CI 与 main CI `48683087888` 全绿；本地 node 583/583、phase5 41/41 |

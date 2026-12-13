@@ -127,6 +127,50 @@ pub(crate) fn scan_dir(src: &Path) -> Result<DirScan, String> {
     scan_dir_limited(src, tetherly_core::FILE_MAX)
 }
 
+struct FilteredChild {
+    name: String,
+    path: PathBuf,
+    kind: EntryKind,
+    meta: std::fs::Metadata,
+}
+
+fn read_filtered_children(dir: &Path) -> std::io::Result<Vec<FilteredChild>> {
+    let mut children: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
+    children.sort_by_key(|e| e.file_name());
+    let mut out = Vec::with_capacity(children.len());
+    for child in children {
+        let name = child.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue; // not representable on the peer
+        };
+        if is_litter(name_str) {
+            continue;
+        }
+        // Query the entry's own metadata without following symlinks instead of
+        // DirEntry::metadata() / file_type(), which on Windows read cached
+        // parent-directory index entries that can lag behind MFT updates.
+        let path = child.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        let kind = if ft.is_dir() {
+            EntryKind::Dir
+        } else if ft.is_file() {
+            EntryKind::File
+        } else {
+            continue; // symlinks and special files are skipped
+        };
+        out.push(FilteredChild {
+            name: name_str.to_owned(),
+            path,
+            kind,
+            meta,
+        });
+    }
+    Ok(out)
+}
+
 /// [`scan_dir`] with the cap as a parameter. The cap applies to the tar
 /// itself, since that is what is offered. Header sizes come from a dry run
 /// of the same builder [`write_tar`] uses (GNU long names included), so
@@ -143,47 +187,22 @@ fn scan_dir_limited(src: &Path, limit: u64) -> Result<DirScan, String> {
     let mut data = 0u64;
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), PathBuf::new())];
     while let Some((dir, rel)) = stack.pop() {
-        let mut children: Vec<_> = std::fs::read_dir(&dir)
-            .map_err(|e| format!("无法读取 {}：{e}", dir.display()))?
-            .flatten()
-            .collect();
-        children.sort_by_key(|e| e.file_name());
         // Pushed in reverse so the walk pops them in sorted order.
         let mut subdirs = Vec::new();
-        for child in children {
-            let name = child.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue; // not representable on the peer
-            };
-            if is_litter(name_str) {
-                continue;
-            }
-            // Query the entry's own metadata without following symlinks instead of
-            // DirEntry::metadata() / file_type(), which on Windows read cached
-            // parent-directory index entries that can lag behind MFT updates.
-            let path = child.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            let kind = if ft.is_dir() {
-                EntryKind::Dir
-            } else if ft.is_file() {
-                EntryKind::File
-            } else {
-                continue; // symlinks and special files are skipped
-            };
+        for child in
+            read_filtered_children(&dir).map_err(|e| format!("无法读取 {}：{e}", dir.display()))?
+        {
             let entry = ScanEntry {
-                path,
-                rel: rel.join(&name),
-                kind,
-                len: if kind == EntryKind::File {
-                    meta.len()
+                path: child.path,
+                rel: rel.join(&child.name),
+                kind: child.kind,
+                len: if child.kind == EntryKind::File {
+                    child.meta.len()
                 } else {
                     0
                 },
-                mtime: mtime_of(&meta),
-                mode: mode_of(&meta, kind),
+                mtime: mtime_of(&child.meta),
+                mode: mode_of(&child.meta, child.kind),
             };
             if entries.len() >= MAX_ENTRIES {
                 return Err(format!("{} 文件过多（上限 {MAX_ENTRIES}）", src.display()));
@@ -197,11 +216,11 @@ fn scan_dir_limited(src: &Path, limit: u64) -> Result<DirScan, String> {
                 return Err(format!("{} 超过单次传输上限", src.display()));
             }
             fp.update(entry.rel.to_string_lossy().as_bytes());
-            fp.update(&[0, kind as u8]);
+            fp.update(&[0, child.kind as u8]);
             fp.update(&entry.len.to_le_bytes());
             fp.update(&entry.mtime.0.to_le_bytes());
             fp.update(&entry.mtime.1.to_le_bytes());
-            if kind == EntryKind::Dir {
+            if child.kind == EntryKind::Dir {
                 subdirs.push((entry.path.clone(), entry.rel.clone()));
             } else {
                 files += 1;
@@ -248,25 +267,87 @@ fn changed(path: &Path) -> std::io::Error {
     std::io::Error::other(format!("{} 在发送过程中被修改", path.display()))
 }
 
+fn symlink_metadata_or_changed(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            changed(path)
+        } else {
+            e
+        }
+    })
+}
+
+fn build_dir_children_map(
+    entries: &[ScanEntry],
+) -> std::collections::HashMap<&Path, Vec<(&str, EntryKind)>> {
+    let mut map: std::collections::HashMap<&Path, Vec<(&str, EntryKind)>> =
+        std::collections::HashMap::new();
+    for e in entries {
+        if let (Some(parent), Some(name)) =
+            (e.rel.parent(), e.rel.file_name().and_then(|n| n.to_str()))
+        {
+            map.entry(parent).or_default().push((name, e.kind));
+        }
+    }
+    for list in map.values_mut() {
+        list.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    }
+    map
+}
+
 /// Write the tar of `scan` into `out`: exactly `scan.total` bytes, or an
 /// error if an entry changed since the scan (type, length, or mtime).
 fn write_tar<W: std::io::Write>(scan: &DirScan, out: W) -> std::io::Result<W> {
     let mut b = tar::Builder::new(out);
+    let mut expected_children: Option<std::collections::HashMap<&Path, Vec<(&str, EntryKind)>>> =
+        None;
     for e in &scan.entries {
         match e.kind {
             EntryKind::Dir => {
-                let meta = std::fs::symlink_metadata(&e.path)?;
-                if !meta.file_type().is_dir() || mtime_of(&meta) != e.mtime {
+                let meta = symlink_metadata_or_changed(&e.path)?;
+                if !meta.file_type().is_dir() {
                     return Err(changed(&e.path));
+                }
+                if mtime_of(&meta) != e.mtime {
+                    // Dir mtime drifts when skipped litter (e.g. .DS_Store) or
+                    // transient lock files touch the dir without changing tar
+                    // bytes; only fail if the filtered child listing changed.
+                    let children_map = expected_children
+                        .get_or_insert_with(|| build_dir_children_map(&scan.entries));
+                    let expected = children_map
+                        .get(e.rel.as_path())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let actual = read_filtered_children(&e.path).map_err(|err| {
+                        if err.kind() == std::io::ErrorKind::NotFound {
+                            changed(&e.path)
+                        } else {
+                            err
+                        }
+                    })?;
+                    if actual.len() != expected.len()
+                        || actual
+                            .iter()
+                            .zip(expected.iter())
+                            .any(|(a, (en, ek))| a.name != *en || a.kind != *ek)
+                    {
+                        return Err(changed(&e.path));
+                    }
                 }
                 b.append_data(&mut e.header(0), &e.rel, std::io::empty())?;
             }
             EntryKind::File => {
-                let link_meta = std::fs::symlink_metadata(&e.path)?;
+                let link_meta = symlink_metadata_or_changed(&e.path)?;
                 if !link_meta.file_type().is_file() {
                     return Err(changed(&e.path));
                 }
-                let f = std::fs::File::open(&e.path)?;
+                let f = std::fs::File::open(&e.path).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        changed(&e.path)
+                    } else {
+                        err
+                    }
+                })?;
                 let meta = f.metadata()?;
                 if meta.len() != e.len || mtime_of(&meta) != e.mtime {
                     return Err(changed(&e.path));
@@ -821,14 +902,73 @@ mod tests {
         assert!(err.to_string().contains("被修改"), "{err}");
     }
 
-    /// A directory whose mtime changes after the scan fails the stream
-    /// instead of emitting stale tar headers that disagree with another scan.
+    /// A directory whose filtered child listing changes after the scan fails
+    /// the stream instead of emitting stale tar headers.
     #[tokio::test]
     async fn dir_changed_after_scan_fails_the_stream() {
         let src = sample_folder("dir-changed");
         let scan = std::sync::Arc::new(scan_dir(&src).unwrap());
+        std::fs::write(src.join("sub/added.txt"), b"new file").unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         set_dir_modified(&src.join("sub"), later);
+        let (reader, gen) = spawn_dir_stream(scan, 0);
+        let _ = collect(reader).await;
+        let err = gen.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("被修改"), "{err}");
+        let _ = std::fs::remove_dir_all(src.parent().unwrap());
+    }
+
+    /// Creating skipped litter (`.DS_Store`, `._x`) inside a scanned subdir
+    /// and bumping its mtime leaves the tar stream and digest identical to
+    /// the no-change baseline.
+    #[tokio::test]
+    async fn dir_litter_after_scan_still_streams_with_same_digest() {
+        let src = sample_folder("dir-litter");
+        let scan = std::sync::Arc::new(scan_dir(&src).unwrap());
+        let (base_reader, base_gen) = spawn_dir_stream(scan.clone(), 0);
+        let base_bytes = collect(base_reader).await;
+        let base_digest = base_gen.await.unwrap().unwrap();
+
+        std::fs::write(src.join("sub/.DS_Store"), b"finder").unwrap();
+        std::fs::write(src.join("sub/._x"), b"appledouble").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        set_dir_modified(&src.join("sub"), later);
+
+        let (reader, gen) = spawn_dir_stream(scan, 0);
+        assert_eq!(collect(reader).await, base_bytes);
+        assert_eq!(gen.await.unwrap().unwrap(), base_digest);
+        let _ = std::fs::remove_dir_all(src.parent().unwrap());
+    }
+
+    /// Creating and deleting a transient lock file inside a scanned subdir
+    /// (net listing unchanged, mtime bumped) still streams successfully.
+    #[tokio::test]
+    async fn dir_transient_lock_after_scan_still_succeeds() {
+        let src = sample_folder("dir-lock");
+        let scan = std::sync::Arc::new(scan_dir(&src).unwrap());
+        let (base_reader, base_gen) = spawn_dir_stream(scan.clone(), 0);
+        let _ = collect(base_reader).await;
+        let base_digest = base_gen.await.unwrap().unwrap();
+
+        let lock = src.join("sub/index.lock");
+        std::fs::write(&lock, b"lock").unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        set_dir_modified(&src.join("sub"), later);
+
+        let (reader, gen) = spawn_dir_stream(scan, 0);
+        let _ = collect(reader).await;
+        assert_eq!(gen.await.unwrap().unwrap(), base_digest);
+        let _ = std::fs::remove_dir_all(src.parent().unwrap());
+    }
+
+    /// Deleting a scanned file after the scan fails with `changed()` rather
+    /// than surfacing a bare `NotFound` I/O error.
+    #[tokio::test]
+    async fn deleted_file_after_scan_fails_with_changed() {
+        let src = sample_folder("file-deleted");
+        let scan = std::sync::Arc::new(scan_dir(&src).unwrap());
+        std::fs::remove_file(src.join("big.bin")).unwrap();
         let (reader, gen) = spawn_dir_stream(scan, 0);
         let _ = collect(reader).await;
         let err = gen.await.unwrap().unwrap_err();

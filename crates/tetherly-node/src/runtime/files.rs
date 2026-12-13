@@ -4102,6 +4102,7 @@ mod stream_folder_tests {
         std::fs::create_dir_all(&inbox).unwrap();
         std::fs::write(inbox.join(format!(".{tid}.part")), &bytes[..start as usize]).unwrap();
 
+        std::fs::write(src.join("deep/er/added.txt"), b"new file").unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         crate::runtime::bundle::set_dir_modified(&src.join("deep/er"), later);
 
