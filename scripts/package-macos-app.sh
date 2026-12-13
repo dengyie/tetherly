@@ -92,6 +92,11 @@ trap cleanup EXIT
 echo "==> [1/4] Acquiring release binary..."
 cd "$REPO_ROOT"
 
+if [ -n "$VIEWER_PATH" ] && [ ! -f "$VIEWER_PATH" ]; then
+    echo "Error: specified viewer binary not found at $VIEWER_PATH" >&2
+    exit 1
+fi
+
 if [ -n "$BINARY_PATH" ]; then
     if [ ! -f "$BINARY_PATH" ]; then
         echo "Error: specified binary not found at $BINARY_PATH" >&2
@@ -158,28 +163,58 @@ if [ -n "$TMP_CLEANUP" ]; then
         fi
     else
         expected=$(awk -v name="$(basename "$BINARY_PATH")" '$2 == name || $2 == "./" name || $2 == "*" name {print $1; exit}' "$TMP_CLEANUP/SHA256SUMS")
-        actual=$(shasum -a 256 "$BINARY_PATH" | awk '{print $1}')
-        if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
-            echo "Error: digest mismatch for $(basename "$BINARY_PATH"); refusing install." >&2
+        if [ -z "$expected" ]; then
+            echo "Error: missing SHA256SUMS digest for $(basename "$BINARY_PATH"); refusing install." >&2
             exit 1
         fi
-        if [ -n "$VIEWER_PATH" ] && [ -f "$VIEWER_PATH" ]; then
+        actual=$(shasum -a 256 "$BINARY_PATH" | awk '{print $1}')
+        if [ "$actual" != "$expected" ]; then
+            echo "Error: checksum mismatch for $(basename "$BINARY_PATH") (expected $expected, got $actual); refusing install." >&2
+            exit 1
+        fi
+        viewer_manifest_digest=$(awk '$2 == "tetherly-viewer-macos-arm64" || $2 == "./tetherly-viewer-macos-arm64" || $2 == "*tetherly-viewer-macos-arm64" {print $1; exit}' "$TMP_CLEANUP/SHA256SUMS")
+        if [ -n "$viewer_manifest_digest" ] && { [ -z "$VIEWER_PATH" ] || [ ! -f "$VIEWER_PATH" ]; }; then
+            echo "Error: SHA256SUMS requires tetherly-viewer-macos-arm64, but the viewer binary is missing (download failed); refusing install." >&2
+            exit 1
+        fi
+        if [ -n "$VIEWER_PATH" ]; then
+            if [ ! -f "$VIEWER_PATH" ]; then
+                echo "Error: viewer binary not found at $VIEWER_PATH; refusing install." >&2
+                exit 1
+            fi
             expected_v=$(awk -v name="$(basename "$VIEWER_PATH")" '$2 == name || $2 == "./" name || $2 == "*" name {print $1; exit}' "$TMP_CLEANUP/SHA256SUMS")
+            if [ -z "$expected_v" ]; then
+                echo "Error: missing SHA256SUMS digest for $(basename "$VIEWER_PATH"); refusing install." >&2
+                exit 1
+            fi
             actual_v=$(shasum -a 256 "$VIEWER_PATH" | awk '{print $1}')
-            if [ -z "$expected_v" ] || [ "$actual_v" != "$expected_v" ]; then
-                echo "Error: digest mismatch for $(basename "$VIEWER_PATH"); refusing install." >&2
+            if [ "$actual_v" != "$expected_v" ]; then
+                echo "Error: checksum mismatch for $(basename "$VIEWER_PATH") (expected $expected_v, got $actual_v); refusing install." >&2
                 exit 1
             fi
         fi
     fi
 fi
 
-# Keep the bundle version in sync with the workspace version instead of a
-# hardcoded string that drifts every release.
-WORKSPACE_VERSION=$(cargo metadata --no-deps --format-version 1 2>/dev/null \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])' \
-    2>/dev/null || grep -m1 '^version' "$REPO_ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')
-echo "==> Workspace version: ${WORKSPACE_VERSION}"
+# Populate CFBundleShortVersionString from --tag (stripping leading 'v'),
+# falling back cleanly to the workspace version in Cargo.toml.
+BUNDLE_VERSION=""
+VERSION_TAG="${FROM_TAG:-${LATEST_TAG:-}}"
+if [ -n "$VERSION_TAG" ]; then
+    BUNDLE_VERSION="${VERSION_TAG#v}"
+fi
+if [ -z "$BUNDLE_VERSION" ]; then
+    BUNDLE_VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/{ s/^version = "\([0-9][^"]*\)".*/\1/p; }' "$REPO_ROOT/Cargo.toml" | head -n 1 || true)
+fi
+if [ -z "$BUNDLE_VERSION" ]; then
+    BUNDLE_VERSION=$(cargo metadata --no-deps --format-version 1 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])' \
+        2>/dev/null || grep -m1 '^version' "$REPO_ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/' || true)
+fi
+if [ -z "$BUNDLE_VERSION" ]; then
+    BUNDLE_VERSION="0.0.0"
+fi
+echo "==> Bundle version: ${BUNDLE_VERSION}"
 
 # Assemble and sign a STAGED bundle first, then swap it in atomically: any
 # failure before the swap leaves the previous (working) install untouched —
@@ -227,7 +262,7 @@ cat << EOF > "$STAGED_APP/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>${WORKSPACE_VERSION}</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -264,12 +299,32 @@ codesign -f -s - \
 echo "==> Verifying signature and DR of the staged bundle:"
 codesign -d -r- "$STAGED_APP"
 
+LAUNCHD_LABEL="dev.tetherly.tetherly"
+restart_restored_app() {
+    echo "==> Restarting restored $APP_DIR..." >&2
+    "$APP_DIR/Contents/MacOS/Tetherly" service install >/dev/null 2>&1 || true
+    launchctl kickstart -k "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || open "$APP_DIR"
+    local rollback_health=""
+    for _ in $(seq 1 40); do
+        if curl -fsS http://127.0.0.1:45716/api/v1/health 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+            rollback_health=1
+            break
+        fi
+        sleep 0.25
+    done
+    if [ -n "$rollback_health" ]; then
+        echo "==> Rollback verified: previous daemon recovered /api/v1/health." >&2
+        return 0
+    fi
+    echo "Error: rollback completed, but previous daemon did not pass /api/v1/health within 10s!" >&2
+    return 1
+}
+
 if [ "$RESTART" = true ]; then
     # Shut the previous daemon down ONLY AFTER building, staging, and signing
     # succeed, and BEFORE replacing the live bundle: overwriting a running
     # signed image can get the live process SIGKILLed by code-signing validation.
     echo "==> Stopping previous daemon before swapping bundle..."
-    LAUNCHD_LABEL="dev.tetherly.tetherly"
     launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
     API_TOKEN_FILE="${TETHERLY_DATA_DIR:-$HOME/.local/share/tetherly}/api.token"
     API_TOKEN=""
@@ -301,10 +356,19 @@ OLD_APP=""
 # until /api/v1/health proves the new bundle came up cleanly, rolling back if not.
 if [ -d "$APP_DIR" ]; then
     OLD_APP="$APP_DIR.old.$$"
-    mv "$APP_DIR" "$OLD_APP"
+    if ! mv "$APP_DIR" "$OLD_APP"; then
+        echo "Error: failed to move previous bundle aside." >&2
+        if [ "$RESTART" = true ]; then
+            restart_restored_app || true
+        fi
+        exit 1
+    fi
     if ! mv "$STAGED_APP" "$APP_DIR"; then
-        mv "$OLD_APP" "$APP_DIR"
+        mv "$OLD_APP" "$APP_DIR" || true
         echo "Error: failed to move staged bundle into place; previous install restored." >&2
+        if [ "$RESTART" = true ]; then
+            restart_restored_app || true
+        fi
         exit 1
     fi
 else
@@ -315,14 +379,14 @@ if [ "$RESTART" = true ]; then
     echo "==> [4/4] Restarting the daemon..."
     echo "==> Ensuring daemon autostart (tetherly service install)..."
     if "$APP_DIR/Contents/MacOS/Tetherly" service install; then
-        launchctl kickstart "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+        launchctl kickstart "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || open "$APP_DIR"
     else
         echo "WARN: service install failed — starting via LaunchServices" >&2
         open "$APP_DIR"
     fi
     health_ready=""
     for _ in $(seq 1 40); do
-        if curl -fs http://127.0.0.1:45716/api/v1/health >/dev/null 2>&1; then
+        if curl -fsS http://127.0.0.1:45716/api/v1/health 2>/dev/null | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
             health_ready=1
             break
         fi
@@ -349,21 +413,7 @@ if [ "$RESTART" = true ]; then
             fi
             rm -rf "$APP_DIR"
             mv "$OLD_APP" "$APP_DIR"
-            "$APP_DIR/Contents/MacOS/Tetherly" service install >/dev/null 2>&1 || true
-            launchctl kickstart "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || open "$APP_DIR"
-            rollback_health=""
-            for _ in $(seq 1 40); do
-                if curl -fs http://127.0.0.1:45716/api/v1/health >/dev/null 2>&1; then
-                    rollback_health=1
-                    break
-                fi
-                sleep 0.25
-            done
-            if [ -n "$rollback_health" ]; then
-                echo "==> Rollback verified: previous daemon recovered /api/v1/health." >&2
-            else
-                echo "Error: rollback completed, but previous daemon did not pass /api/v1/health within 10s!" >&2
-            fi
+            restart_restored_app || true
         fi
         exit 1
     fi

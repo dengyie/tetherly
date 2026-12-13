@@ -1,0 +1,44 @@
+# VCS & local build/IDE artifacts
+.git
+.github
+.idea
+.vscode
+__pycache__
+target
+**/target
+dist
+!client/dist
+!client/dist/**
+/tmp-test
+.tmp-apk-test
+
+# Frontend sources & dependencies (keep client/dist and client/src-tauri for Cargo workspace + embeds)
+client/node_modules
+client/src
+client/tests
+client/e2e
+
+# Mobile build artifacts (keep crates/tetherly-android for Cargo workspace)
+android/app/build
+android/build
+android/.gradle
+android/app/src/main/jniLibs
+android/.idea
+ios/.build
+ios/TetherlyIOSCore/.build
+ios/TetherlyIOS/Frameworks/TetherlyMobile.xcframework
+ios/App/*.xcodeproj
+
+# Documentation, scripts, logs, OS metadata, secrets
+docs
+scripts
+*.log
+**/*.log
+.DS_Store
+**/.DS_Store
+Thumbs.db
+**/Thumbs.db
+.env
+.env.*
+**/.env
+**/.env.*
