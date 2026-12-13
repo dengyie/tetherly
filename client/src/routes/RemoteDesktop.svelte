@@ -27,25 +27,21 @@
     domEventMods,
     isModifierDomCode,
     mapClientPointToRemote,
-    parseBinaryFrame,
     REMOTE_SHORTCUTS,
     type RemoteShortcut,
     WheelAccumulator,
   } from "../lib/remote/keymap";
-  import {
-    deriveRemoteErrorBanner,
-    runH264FramePump,
-    runScreenFramePump,
-    STREAM_STALL_MS,
-  } from "../lib/remote/pump";
+  import { deriveRemoteErrorBanner, STREAM_STALL_MS } from "../lib/remote/pump";
+  import { createPeerFileDrop } from "../lib/remote/fileDrop.svelte";
+  import { createRemoteVideoStream } from "../lib/remote/videoStream.svelte";
   import { DEVICE_ACTION } from "../lib/remote/phoneMirror";
   import { loadRdPrefs, resolveRdPrefs, saveRdPrefs } from "../lib/remote/prefs";
   import { WebCodecsH264Player } from "../lib/remote/webcodecs";
-  import { listenFileDrops } from "../lib/shelf";
-  import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
-  import { isTauri, type TauriBridge } from "../lib/transport/tauri";
+  import { isTauri, listenWindowVisibility, type TauriBridge } from "../lib/transport/tauri";
   import type { LinkState, Transport } from "../lib/transport/transport";
   import {
+    getNativeFullscreen,
+    listenNativeFullscreen,
     openPhoneMirrorWindow,
     reconnectDaemon,
     restartDaemonService,
@@ -146,25 +142,20 @@
   let fsHudVisible = $state(true);
   let fsHudHover = $state(false);
   let pageHidden = $state(typeof document !== "undefined" ? document.hidden : false);
+  let disposed = false;
   let sessionEpoch = 0;
+  let mutationSeq = 0;
   let sessionGen = $state(0);
   let userStopped = false;
   let autoReconnectAttempts = $state(0);
   let autoReconnectWaiting = $state(false);
   let autoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let consecutiveTransportErrors = $state(0);
-  let lastFrameAtMs = 0;
   let frameFreezeRecovering = $state(false);
   let freezeKeyframeRequested = false;
   let prevTargetPeerOnline: boolean | null = null;
 
-  let frameSeq = $state(0);
-  let frameWidth = $state(0);
-  let frameHeight = $state(0);
-  let measuredFps = $state(0);
   let measuredKbps = $state(0);
-  let decoderMode = $state<"HW/WebCodecs" | "RGBA">("RGBA");
-  let webcodecsFallback = $state(false);
   let streamStalled = $state(false);
   let unexpectedDisconnect = $state(false);
   let lastStreamError = $state<string | null>(null);
@@ -179,13 +170,11 @@
   let tuneProfile = $state("motion");
   let textDraft = $state("");
   let sendingTextDraft = $state(false);
-  let dragOver = $state(false);
-  let htmlDragDepth = 0;
-  let sendingDropFiles = $state(false);
   let handledInitialPeer = false;
   let displayRefreshInFlight = false;
   let firstFrameDisplaysChecked = false;
   let suppressEscapeKeyup = false;
+  let suppressSpaceKeyup = false;
   let isImeComposing = false;
   let imeCommitSuppressUntil = 0;
   const IME_COMMIT_SUPPRESS_CODES = new Set<string>(["Space", "Enter", "NumpadEnter"]);
@@ -194,8 +183,6 @@
   let stageEl = $state<HTMLDivElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let imeInputEl = $state<HTMLTextAreaElement | null>(null);
-  let imageDataCache: { w: number; h: number; img: ImageData } | null = null;
-  let activeWcPlayer: WebCodecsH264Player | null = null;
   let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
   let fsHudHideTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -220,7 +207,10 @@
   });
   const activePeerId = $derived(status?.active ? status.peer_id || selectedPeer : "");
   const activeSessionId = $derived(status?.active ? status.session_id ?? "" : "");
-  const hasFirstFrame = $derived(frameSeq > 0);
+  const stream = createRemoteVideoStream({
+    getApi: () => api,
+  });
+  const hasFirstFrame = $derived(stream.frameSeq > 0);
   const isMobileMirrorSession = $derived(
     active &&
       (status?.peer_platform === "android" ||
@@ -230,18 +220,18 @@
   );
   const zoomBaseWidth = $derived(
     isMobileMirrorSession
-      ? (frameWidth > 0 ? frameWidth : (status?.screen_width ?? 0))
-      : (status?.screen_width && status.screen_width > 0 ? status.screen_width : frameWidth),
+      ? (stream.frameWidth > 0 ? stream.frameWidth : (status?.screen_width ?? 0))
+      : (status?.screen_width && status.screen_width > 0 ? status.screen_width : stream.frameWidth),
   );
   const zoomBaseHeight = $derived(
     isMobileMirrorSession
-      ? (frameHeight > 0 ? frameHeight : (status?.screen_height ?? 0))
-      : (status?.screen_height && status.screen_height > 0 ? status.screen_height : frameHeight),
+      ? (stream.frameHeight > 0 ? stream.frameHeight : (status?.screen_height ?? 0))
+      : (status?.screen_height && status.screen_height > 0 ? status.screen_height : stream.frameHeight),
   );
   const canPanZoomed = $derived(!fitToContainer && zoomPct > 100);
   const preferH264 = $derived(
     WebCodecsH264Player.isSupported() &&
-      !webcodecsFallback &&
+      !stream.webcodecsFallback &&
       preset !== "lossless" &&
       status?.codec !== "zstd",
   );
@@ -262,8 +252,8 @@
     if (active) {
       if (status?.stream_error?.trim() || lastStreamError?.trim()) return { tone: "error", label: "画面流异常" };
       if (streamStalled && !hasFirstFrame) return { tone: "error", label: "画面响应超时" };
-      if (viewOnly && frameWidth > 0) return { tone: "online", label: "仅观看模式" };
-      return frameWidth > 0 ? { tone: "online", label: "实时控制中" } : { tone: "connecting", label: "等待首帧…" };
+      if (viewOnly && stream.frameWidth > 0) return { tone: "online", label: "仅观看模式" };
+      return stream.frameWidth > 0 ? { tone: "online", label: "实时控制中" } : { tone: "connecting", label: "等待首帧…" };
     }
     if (errorBanner) return { tone: "error", label: "连接异常" };
     return { tone: "offline", label: "未连接" };
@@ -273,6 +263,14 @@
     const pid = status?.peer_id || lastErrorPeer || selectedPeer;
     const match = devices.find((d) => d.id === pid);
     return match ? deviceDisplayName(match) : pid || "远端主机";
+  });
+
+  const fileDrop = createPeerFileDrop({
+    getApi: () => api,
+    getPeerId: () => activePeerId,
+    isEnabled: () => active,
+    formatSent: (names) => `已向 ${activeDeviceName} 发送 ${names.length} 个文件`,
+    oversizedHint: "，请在「传输」页使用路径发送或共享架",
   });
 
   // Notify parent whenever active session state changes.
@@ -288,6 +286,7 @@
     if (!canPanZoomed) {
       spaceHeld = false;
       panState = null;
+      panDidDrag = false;
     }
   });
 
@@ -432,7 +431,7 @@
     const sid = activeSessionId;
     void sid;
     if (!isActive || !peerId) {
-      measuredFps = 0;
+      stream.clearFps();
       measuredKbps = 0;
       return;
     }
@@ -441,12 +440,13 @@
     let prevTime = performance.now();
 
     const id = setInterval(() => {
-      if (stopped) return;
+      if (stopped || disposed) return;
       const epoch = sessionEpoch;
+      const pollMut = mutationSeq;
       void api
         .remoteSession()
         .then((next) => {
-          if (stopped || epoch !== sessionEpoch) return;
+          if (stopped || disposed || epoch !== sessionEpoch) return;
           consecutiveTransportErrors = 0;
           const now = performance.now();
           const dt = (now - prevTime) / 1000;
@@ -455,14 +455,15 @@
           }
           prevBytes = next.rx_bytes;
           prevTime = now;
-          status = next;
-          if (next.preset) preset = next.preset;
-          if (next.keymap) keymap = next.keymap;
+          if (pollMut === mutationSeq || !next.active) {
+            status = next;
+          }
+          if (pollMut === mutationSeq) {
+            if (next.preset) preset = next.preset;
+            if (next.keymap) keymap = next.keymap;
+          }
           if (!next.active) {
-            frameSeq = 0;
-            frameWidth = 0;
-            frameHeight = 0;
-            lastFrameAtMs = 0;
+            stream.resetMetrics();
             frameFreezeRecovering = false;
             freezeKeyframeRequested = false;
             streamStalled = false;
@@ -473,7 +474,7 @@
           }
         })
         .catch(() => {
-          if (stopped || epoch !== sessionEpoch) return;
+          if (stopped || disposed || epoch !== sessionEpoch) return;
           consecutiveTransportErrors += 1;
         });
     }, 1500);
@@ -494,8 +495,8 @@
       return;
     }
     const id = setInterval(() => {
-      if (lastFrameAtMs > 0 && Date.now() - lastFrameAtMs > 4000) {
-        measuredFps = 0;
+      if (stream.lastFrameAtMs > 0 && Date.now() - stream.lastFrameAtMs > 4000) {
+        stream.clearFps();
         frameFreezeRecovering = true;
         if (!freezeKeyframeRequested) {
           freezeKeyframeRequested = true;
@@ -602,152 +603,48 @@
     const gen = sessionGen;
     const hidden = pageHidden;
     const useH264 = preferH264;
-    if (!isActive || !peerId || hidden) return;
+    const live = linkState === "live";
+    const el = canvasEl;
     void sid;
     void gen;
+    if (!isActive || !peerId || hidden || !live || !el) return;
 
-    const ctrl = new AbortController();
-    let cancelled = false;
-
-    if (useH264 && canvasEl) {
-      decoderMode = "HW/WebCodecs";
-      let latestSeq = 0;
-      let wcCount = 0;
-      let wcWindowStart = performance.now();
-      let lastKeyframeReqAt = -Infinity;
-
-      const triggerDebouncedKeyframe = () => {
-        if (cancelled || !active) return;
-        const t = performance.now();
-        if (t - lastKeyframeReqAt < 500) return;
-        lastKeyframeReqAt = t;
-        void api.screenKeyframe().catch(() => {});
-      };
-
-      const player = new WebCodecsH264Player({
-        canvas: canvasEl,
-        onFrame: (info) => {
-          if (cancelled) return;
-          frameSeq = Math.max(frameSeq, latestSeq || 1);
-          frameWidth = info.width;
-          frameHeight = info.height;
-          lastFrameAtMs = Date.now();
-          frameFreezeRecovering = false;
-          freezeKeyframeRequested = false;
-          consecutiveTransportErrors = 0;
-          streamStalled = false;
-          decoderMode = "HW/WebCodecs";
-          handleFirstFrameArrival();
-          wcCount += 1;
-          const t = performance.now();
-          if (t - wcWindowStart >= 1000) {
-            measuredFps = Math.round((wcCount * 1000) / (t - wcWindowStart));
-            wcCount = 0;
-            wcWindowStart = t;
-          }
-        },
-        onError: () => {
-          if (cancelled) return;
-          webcodecsFallback = true;
-          decoderMode = "RGBA";
-        },
-        onNeedKeyframe: triggerDebouncedKeyframe,
-      });
-      activeWcPlayer = player;
-
-      void runH264FramePump({
-        initialGen: 0,
-        fetchH264Frame: (afterSeq, timeoutMs, signal) => api.fetchScreenH264Frame(afterSeq, timeoutMs, signal),
-        player,
-        onPacketSubmitted: (pkt) => {
-          latestSeq = pkt.seq || pkt.gen;
-        },
-        onNeedKeyframe: triggerDebouncedKeyframe,
-        onFallback: () => {
-          if (cancelled) return;
-          webcodecsFallback = true;
-          decoderMode = "RGBA";
-        },
-        onError: (err) => {
-          if (cancelled) return;
-          lastErrorPeer = peerId;
-          lastStreamError = err instanceof Error ? err.message : String(err);
-        },
-        onTransportError: (err) => {
-          if (cancelled) return;
-          consecutiveTransportErrors += 1;
-          if (consecutiveTransportErrors >= 3) {
-            lastErrorPeer = peerId;
-            lastStreamError = err instanceof Error ? err.message : String(err);
-          }
-        },
-        isCancelled: () => cancelled,
-        signal: ctrl.signal,
-      });
-
-      return () => {
-        cancelled = true;
-        ctrl.abort();
-        if (activeWcPlayer === player) activeWcPlayer = null;
-        player.dispose();
-        clearInputQueueState();
-        imageDataCache = null;
-        void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
-      };
-    }
-
-    decoderMode = "RGBA";
-    void runScreenFramePump({
-      initialSeq: 0,
-      fetchFrame: (afterSeq, timeoutMs, signal) => api.fetchScreenFrame(afterSeq, timeoutMs, signal),
-      parseFrame: parseBinaryFrame,
-      paintFrame: (decoded) => paintFrame(decoded.width, decoded.height, decoded.rgba),
-      onPainted: (decoded, fps) => {
-        frameSeq = decoded.seq;
-        frameWidth = decoded.width;
-        frameHeight = decoded.height;
-        lastFrameAtMs = Date.now();
+    return stream.startPump({
+      canvas: el,
+      peerId,
+      useH264,
+      isActive: () => active,
+      onFrame: () => {
         frameFreezeRecovering = false;
         freezeKeyframeRequested = false;
         consecutiveTransportErrors = 0;
         streamStalled = false;
         handleFirstFrameArrival();
-        if (fps !== null) {
-          measuredFps = fps;
-        }
       },
       onError: (err) => {
-        if (cancelled) return;
         lastErrorPeer = peerId;
         lastStreamError = err instanceof Error ? err.message : String(err);
       },
       onTransportError: (err) => {
-        if (cancelled) return;
         consecutiveTransportErrors += 1;
         if (consecutiveTransportErrors >= 3) {
           lastErrorPeer = peerId;
           lastStreamError = err instanceof Error ? err.message : String(err);
         }
       },
-      isCancelled: () => cancelled,
-      signal: ctrl.signal,
+      onTeardown: () => {
+        clearInputQueueState();
+        void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
+      },
     });
-
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-      clearInputQueueState();
-      imageDataCache = null;
-      void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
-    };
   });
 
   // Cache canvas bounding rect with ResizeObserver & scroll invalidation to avoid pointermove layout reflows.
   $effect(() => {
     const el = canvasEl;
     void fitToContainer;
-    void frameWidth;
-    void frameHeight;
+    void stream.frameWidth;
+    void stream.frameHeight;
     void zoomPct;
     void isFullscreen;
     void displays.length;
@@ -779,18 +676,7 @@
   });
 
   // Tauri native file drag-and-drop onto remote desktop while session is active.
-  $effect(() => {
-    const isActive = active;
-    const peerId = activePeerId;
-    if (!isActive || !peerId) {
-      dragOver = false;
-      return;
-    }
-    return listenFileDrops(
-      (paths) => void sendDroppedPaths(paths, peerId),
-      (over) => (dragOver = over),
-    );
-  });
+  $effect(() => fileDrop.bindTauriDrops());
 
   // Fullscreen auto-hiding HUD timer.
   $effect(() => {
@@ -803,9 +689,11 @@
     return () => clearFsHudTimer();
   });
 
-  // Exit fullscreen cleanly if component unmounts while in fullscreen.
+  // Exit fullscreen cleanly and invalidate in-flight session ops on unmount.
   $effect(() => {
     return () => {
+      disposed = true;
+      sessionEpoch += 1;
       if (untrack(() => isFullscreen)) {
         void exitFullscreen();
       }
@@ -815,28 +703,34 @@
   // Track browser / Tauri fullscreen changes cleanly + capture Shift+Escape + release stuck keys on hide/blur.
   $effect(() => {
     if (typeof document === "undefined") return;
+    let alive = true;
     const onFs = () => {
+      if (hasNativeFullscreen()) return;
       const fsActive = Boolean(document.fullscreenElement);
       if (!fsActive && isFullscreen) {
-        isFullscreen = false;
-        clearFsHudTimer();
-        void setNativeFullscreen(false).catch(() => {});
-        if (active && !viewOnly) {
-          sendImmediate([{ kind: "release_all" }]);
-        }
+        applyFullscreenState(false);
       } else if (fsActive) {
-        isFullscreen = true;
+        applyFullscreenState(true);
       }
     };
     const onVis = () => {
       pageHidden = document.hidden;
-      if (document.hidden && active) {
-        sendImmediate([{ kind: "release_all" }]);
+      if (document.hidden) {
+        if (spaceHeld) suppressSpaceKeyup = true;
+        spaceHeld = false;
+        panState = null;
+        panDidDrag = false;
+        wheelAcc.reset();
+        if (active) {
+          sendImmediate([{ kind: "release_all" }]);
+        }
       }
     };
     const onWindowBlur = () => {
+      if (spaceHeld) suppressSpaceKeyup = true;
       spaceHeld = false;
       panState = null;
+      panDidDrag = false;
       wheelAcc.reset();
       if (active) {
         sendImmediate([{ kind: "release_all" }]);
@@ -857,12 +751,32 @@
         e.stopPropagation();
       }
     };
+    let unsubNativeFs: (() => void) | null = null;
+    if (isTauri()) {
+      void listenNativeFullscreen((fs) => {
+        if (alive) applyFullscreenState(fs);
+      }).then((u) => {
+        if (!alive) u();
+        else unsubNativeFs = u;
+      });
+    }
+    const unsubVis = isTauri()
+      ? listenWindowVisibility((visible) => {
+          if (!alive || !visible) return;
+          void getNativeFullscreen().then((fs) => {
+            if (alive) applyFullscreenState(fs);
+          });
+        })
+      : null;
     document.addEventListener("fullscreenchange", onFs);
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("blur", onWindowBlur);
     window.addEventListener("keydown", onWindowKeyDownCapture, true);
     window.addEventListener("keyup", onWindowKeyUpCapture, true);
     return () => {
+      alive = false;
+      unsubNativeFs?.();
+      unsubVis?.();
       document.removeEventListener("fullscreenchange", onFs);
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("blur", onWindowBlur);
@@ -895,24 +809,6 @@
     if (displays.length === 0 && active) {
       void refreshDisplays();
     }
-  }
-
-  function paintFrame(width: number, height: number, rgba: Uint8ClampedArray<ArrayBuffer>): boolean {
-    const el = canvasEl;
-    if (!el) return false;
-    if (el.width !== width || el.height !== height) {
-      el.width = width;
-      el.height = height;
-      imageDataCache = null;
-    }
-    const ctx = el.getContext("2d", { alpha: false });
-    if (!ctx) return false;
-    if (!imageDataCache || imageDataCache.w !== width || imageDataCache.h !== height) {
-      imageDataCache = { w: width, h: height, img: ctx.createImageData(width, height) };
-    }
-    imageDataCache.img.data.set(rgba);
-    ctx.putImageData(imageDataCache.img, 0, 0);
-    return true;
   }
 
   function cancelPendingMove() {
@@ -958,8 +854,8 @@
       const r = canvasEl.getBoundingClientRect();
       cachedCanvasBox = r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : r;
     }
-    if (fitToContainer && frameWidth > 0 && frameHeight > 0) {
-      return computeContainRect(cachedCanvasBox, frameWidth, frameHeight);
+    if (fitToContainer && stream.frameWidth > 0 && stream.frameHeight > 0) {
+      return computeContainRect(cachedCanvasBox, stream.frameWidth, stream.frameHeight);
     }
     return cachedCanvasBox;
   }
@@ -1116,23 +1012,40 @@
       return;
     }
 
-    if (canPanZoomed && e.code === "Space" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (!down && suppressSpaceKeyup && e.code === "Space") {
       e.preventDefault();
       e.stopPropagation();
-      if (down) {
-        if (!e.repeat) {
-          spaceHeld = true;
-          panDidDrag = false;
-        }
-      } else {
-        spaceHeld = false;
-        if (!panDidDrag) {
-          const mods = domEventMods(e);
-          sendImmediate([
-            { kind: "key", code: 0x20, down: true, mods },
-            { kind: "key", code: 0x20, down: false, mods },
-          ]);
-        }
+      suppressSpaceKeyup = false;
+      spaceHeld = false;
+      panDidDrag = false;
+      return;
+    }
+    if (down && e.code === "Space") {
+      suppressSpaceKeyup = false;
+    }
+
+    if (!down && spaceHeld && e.code === "Space") {
+      e.preventDefault();
+      e.stopPropagation();
+      spaceHeld = false;
+      const didDrag = panDidDrag;
+      panDidDrag = false;
+      if (!didDrag) {
+        const mods = domEventMods(e);
+        sendImmediate([
+          { kind: "key", code: 0x20, down: true, mods },
+          { kind: "key", code: 0x20, down: false, mods },
+        ]);
+      }
+      return;
+    }
+
+    if (down && canPanZoomed && e.code === "Space" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) {
+        spaceHeld = true;
+        panDidDrag = false;
       }
       return;
     }
@@ -1168,6 +1081,7 @@
     canvasFocused = false;
     spaceHeld = false;
     panState = null;
+    panDidDrag = false;
     wheelAcc.reset();
     if (active && !viewOnly) {
       sendImmediate([{ kind: "release_all" }]);
@@ -1232,82 +1146,26 @@
 
   async function requestKeyframe() {
     if (!active) return;
-    const ok = await withToast(async () => {
-      activeWcPlayer?.reset();
-      await api.screenKeyframe();
-    }, "已请求刷新关键帧");
+    const ok = await withToast(() => stream.requestKeyframe(), "已请求刷新关键帧");
     if (ok) focusStageInput();
   }
 
-  function triggerDownloadUrl(url: string, filename: string) {
-    if (typeof document === "undefined") return;
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  }
-
-  function base64ToBlob(b64: string, mime: string): Blob {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return new Blob([bytes], { type: mime });
-  }
-
   async function captureSnapshot() {
-    if (!active) return;
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    if (decoderMode === "HW/WebCodecs" && canvasEl && frameWidth > 0) {
-      try {
-        const dataUrl = canvasEl.toDataURL("image/png");
-        triggerDownloadUrl(dataUrl, `tetherly-${activePeerId || "remote"}-${stamp}.png`);
-        pushToast("已保存画布截图 (PNG)", "success");
-        return;
-      } catch {
-        pushToast("当前画布暂不支持导出截图", "warning");
-        return;
-      }
-    }
-    try {
-      const snap = await api.screenSnapshot("png");
-      if (snap?.data_base64) {
-        const isBmp = snap.format?.toLowerCase().includes("bmp");
-        const ext = isBmp ? "bmp" : "png";
-        const mime = isBmp ? "image/bmp" : "image/png";
-        const blob = base64ToBlob(snap.data_base64, mime);
-        const url = URL.createObjectURL(blob);
-        try {
-          triggerDownloadUrl(url, `tetherly-${activePeerId || "remote"}-${stamp}.${ext}`);
-        } finally {
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }
-        pushToast(`已保存截图 (${ext.toUpperCase()})`, "success");
-        return;
-      }
-    } catch {
-      // Fall back to direct canvas capture when daemon snapshot fails.
-    }
-    if (canvasEl && frameWidth > 0) {
-      try {
-        const dataUrl = canvasEl.toDataURL("image/png");
-        triggerDownloadUrl(dataUrl, `tetherly-${activePeerId || "remote"}-${stamp}.png`);
-        pushToast("已保存画布截图 (PNG)", "success");
-        return;
-      } catch {
-        // ignore canvas export error
-      }
-    }
-    pushToast("当前暂无可导出的画面帧", "warning");
+    await stream.captureSnapshot({
+      canvas: canvasEl,
+      peerId: activePeerId,
+      active,
+      filenamePrefix: "tetherly",
+      canvasFirst: "webcodecs",
+      canvasToast: "已保存画布截图 (PNG)",
+      emptyWarning: "当前暂无可导出的画面帧",
+    });
   }
 
   async function switchDisplay(displayId: number) {
     if (!active || displayId === activeDisplayId) return;
     await withToast(async () => {
-      activeWcPlayer?.reset();
+      stream.resetDecoder();
       const res = await api.screenSwitchDisplay(displayId);
       displays = Array.isArray(res.displays) ? res.displays : displays;
       activeDisplayId = res.active_display_id ?? displayId;
@@ -1334,84 +1192,45 @@
       activePopover = null;
       return;
     }
+    const mut = ++mutationSeq;
     await withToast(async () => {
-      status = await api.patchRemotePreset({
+      const nextStatus = await api.patchRemotePreset({
         preset,
         fps: tuneFps,
         scale_pct: tuneScale,
         bitrate_kbps: tuneBitrateKbps,
         profile: tuneProfile,
       });
+      if (disposed) return;
+      if (mut === mutationSeq) status = nextStatus;
       activePopover = null;
     }, "已应用画质微调");
   }
 
   async function onKeymapChange(nextKeymap: string) {
+    const mut = ++mutationSeq;
     keymap = nextKeymap;
     if (!active) return;
     await withToast(async () => {
       await api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
-      status = await api.patchRemotePreset({ keymap: nextKeymap });
-      if (status?.keymap) keymap = status.keymap;
+      if (disposed || mut !== mutationSeq) return;
+      const nextStatus = await api.patchRemotePreset({ keymap: nextKeymap });
+      if (disposed) return;
+      status = nextStatus;
+      if (mut === mutationSeq && nextStatus?.keymap) keymap = nextStatus.keymap;
     }, "键位映射已更新");
   }
 
-  async function sendDroppedPaths(paths: string[], peerId: string) {
-    if (paths.length === 0 || sendingDropFiles) return;
-    sendingDropFiles = true;
-    try {
-      const tauriBridge = isTauri() ? (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ : undefined;
-      if (tauriBridge?.core?.invoke) {
-        const staged = await tauriBridge.core.invoke<Array<{ name: string; staged_rel: string; size: number }>>(
-          "stage_send_files",
-          { paths },
-        );
-        for (const item of staged) {
-          await api.sendClientFile({
-            peer: peerId,
-            name: item.name,
-            staged_rel: item.staged_rel,
-          });
-        }
-        pushToast(`已向 ${activeDeviceName} 发送 ${staged.length} 个文件`, "success");
-        return;
+  function applyFullscreenState(fsActive: boolean) {
+    if (fsActive === isFullscreen) return;
+    isFullscreen = fsActive;
+    if (fsActive) {
+      showFsHud();
+    } else {
+      clearFsHudTimer();
+      if (active && !viewOnly) {
+        sendImmediate([{ kind: "release_all" }]);
       }
-      for (const path of paths) {
-        await api.sendFile({ peer: peerId, path });
-      }
-      pushToast(`已向 ${activeDeviceName} 发送 ${paths.length} 个文件`, "success");
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error", 5000);
-    } finally {
-      sendingDropFiles = false;
-    }
-  }
-
-  async function onStageDrop(e: DragEvent) {
-    e.preventDefault();
-    htmlDragDepth = 0;
-    dragOver = false;
-    if (!active || !activePeerId || sendingDropFiles) return;
-    const files = Array.from(e.dataTransfer?.files ?? []);
-    if (files.length === 0) return;
-    sendingDropFiles = true;
-    try {
-      const res = await uploadInlineClientFiles(api, files, activePeerId);
-      for (const file of res.oversized) {
-        pushToast(
-          `${file.name} 超过 ${MAX_INLINE_TRANSFER_MB} MiB 浏览器直传限制，请在「传输」页使用路径发送或共享架`,
-          "warning",
-          5000,
-        );
-      }
-      if (res.sent.length > 0) {
-        pushToast(`已向 ${activeDeviceName} 发送 ${res.sent.length} 个文件`, "success");
-      }
-      for (const item of res.failed.slice(0, 3)) {
-        pushToast(`${item.file.name} 发送失败：${item.error}`, "error", 6000);
-      }
-    } finally {
-      sendingDropFiles = false;
     }
   }
 
@@ -1541,11 +1360,11 @@
   }
 
   async function initWithPeer(peer: string) {
-    if (busy) return;
+    if (busy || disposed) return;
     const epoch = sessionEpoch;
     try {
       const existing = await api.remoteSession();
-      if (epoch !== sessionEpoch) return;
+      if (disposed || epoch !== sessionEpoch) return;
       if (existing.active && existing.peer_id === peer) {
         attachToSession(existing, false, true);
         return;
@@ -1553,21 +1372,18 @@
     } catch {
       // Fall through to startSession if querying existing session fails.
     }
-    if (!active && !busy) {
+    if (!disposed && epoch === sessionEpoch && !active && !busy) {
       await doStartSession(peer);
     }
   }
 
   async function doStartSession(peer: string) {
+    if (disposed) return;
     busy = true;
     userStopped = false;
-    sessionEpoch += 1;
+    const epoch = ++sessionEpoch;
     clearInputQueueState();
-    webcodecsFallback = false;
-    frameSeq = 0;
-    frameWidth = 0;
-    frameHeight = 0;
-    lastFrameAtMs = 0;
+    stream.resetMetrics({ resetWebcodecsFallback: true });
     frameFreezeRecovering = false;
     freezeKeyframeRequested = false;
     consecutiveTransportErrors = 0;
@@ -1577,15 +1393,16 @@
     lastStreamError = null;
     try {
       const next = await api.startRemoteSession({ peer, preset, embedded_viewer: true });
-      sessionEpoch += 1;
+      if (disposed || epoch !== sessionEpoch) return;
       attachToSession(next, next.active);
     } catch (err) {
+      if (disposed || epoch !== sessionEpoch) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (/already active/i.test(msg)) {
         try {
           const existing = await api.remoteSession();
+          if (disposed || epoch !== sessionEpoch) return;
           if (existing.active && existing.peer_id === peer) {
-            sessionEpoch += 1;
             attachToSession(existing, true);
             return;
           }
@@ -1593,6 +1410,7 @@
           // fall through to standard error handling
         }
       }
+      if (disposed || epoch !== sessionEpoch) return;
       status = null;
       lastErrorPeer = peer;
       lastStreamError = msg;
@@ -1601,33 +1419,44 @@
       }
       pushToast(lastStreamError, "error", 6000);
     } finally {
-      busy = false;
+      if (epoch === sessionEpoch) {
+        busy = false;
+      }
     }
   }
 
   async function startSession(peerOverride?: string) {
     const peer = peerOverride || selectedPeer;
-    if (!peer || busy) return;
+    if (!peer || busy || disposed) return;
     await doStartSession(peer);
   }
 
   async function reconnectSession() {
-    if (linkState !== "live" && isTauri()) {
-      await reconnectDaemon();
-    }
-    const peer = errorBanner?.peerId || status?.peer_id || lastErrorPeer || selectedPeer;
-    if (!peer || busy) return;
+    if (busy || disposed) return;
     busy = true;
-    sessionEpoch += 1;
-    if (active) {
-      try {
-        await api.stopRemoteSession({ reason: "user reconnect" });
-      } catch {
-        // best-effort teardown before re-establishing the stream
+    const epoch = ++sessionEpoch;
+    try {
+      if (linkState !== "live" && isTauri()) {
+        await reconnectDaemon();
+        if (disposed || epoch !== sessionEpoch) return;
+      }
+      const peer = errorBanner?.peerId || status?.peer_id || lastErrorPeer || selectedPeer;
+      if (!peer) return;
+      if (active) {
+        try {
+          await api.stopRemoteSession({ reason: "user reconnect" });
+        } catch {
+          // best-effort teardown before re-establishing the stream
+        }
+        if (disposed || epoch !== sessionEpoch) return;
+      }
+      status = null;
+      await doStartSession(peer);
+    } finally {
+      if (epoch === sessionEpoch) {
+        busy = false;
       }
     }
-    status = null;
-    await doStartSession(peer);
   }
 
   async function handleRestartDaemon() {
@@ -1672,7 +1501,7 @@
   }
 
   async function stopSession() {
-    if (busy) return;
+    if (busy || disposed) return;
     busy = true;
     userStopped = true;
     autoReconnectAttempts = 0;
@@ -1681,10 +1510,10 @@
       clearTimeout(autoReconnectTimer);
       autoReconnectTimer = null;
     }
-    sessionEpoch += 1;
+    const epoch = ++sessionEpoch;
     sessionGen += 1;
     clearInputQueueState();
-    lastFrameAtMs = 0;
+    stream.resetMetrics();
     frameFreezeRecovering = false;
     freezeKeyframeRequested = false;
     consecutiveTransportErrors = 0;
@@ -1693,32 +1522,38 @@
     lastStreamError = null;
     try {
       const next = await api.stopRemoteSession({ reason: "user disconnected" });
-      sessionEpoch += 1;
+      if (disposed || epoch !== sessionEpoch) return;
       status = next;
-      frameSeq = 0;
-      frameWidth = 0;
-      frameHeight = 0;
       firstFrameDisplaysChecked = false;
       displays = [];
       pushToast("已断开远程桌面", "info");
     } catch (err) {
+      if (disposed || epoch !== sessionEpoch) return;
       pushToast(err instanceof Error ? err.message : String(err), "error", 5000);
     } finally {
-      busy = false;
+      if (epoch === sessionEpoch) {
+        busy = false;
+      }
     }
   }
 
   async function onPresetChange(nextPreset: string) {
+    const mut = ++mutationSeq;
     preset = nextPreset;
     if (!active) {
-      if (nextPreset !== "lossless") webcodecsFallback = false;
+      if (nextPreset !== "lossless") stream.clearFallback();
       return;
     }
     const ok = await withToast(async () => {
-      status = await api.patchRemotePreset({ preset: nextPreset });
+      const nextStatus = await api.patchRemotePreset({ preset: nextPreset });
+      if (disposed) return;
+      if (mut === mutationSeq) {
+        status = nextStatus;
+        if (nextStatus?.preset) preset = nextStatus.preset;
+      }
     }, "画质预设已切换");
-    if (ok && nextPreset !== "lossless") {
-      webcodecsFallback = false;
+    if (ok && !disposed && nextPreset !== "lossless") {
+      stream.clearFallback();
       sessionGen += 1;
     }
   }
@@ -2168,8 +2003,8 @@
               void openPhoneMirrorWindow({
                 peerId: activePeerId,
                 peerName: activeDeviceName,
-                width: frameWidth || undefined,
-                height: frameHeight || undefined,
+                width: stream.frameWidth || undefined,
+                height: stream.frameHeight || undefined,
                 autoAttach: true,
               })}
           >
@@ -2181,7 +2016,7 @@
       <div class="flex flex-wrap items-center gap-3 border-t border-[var(--line-2)] pt-2 text-[11.5px] text-[var(--muted)]">
         <StatusIndicator status={sessionIndicator.tone} label={sessionIndicator.label} pingMs={status?.rtt_ms ?? null} />
         {#if active}
-          <span class="badge badge-accent" data-testid="decoder-badge">{decoderMode}</span>
+          <span class="badge badge-accent" data-testid="decoder-badge">{stream.decoderMode}</span>
         {/if}
         {#if status?.codec}
           <span class="badge uppercase">{status.codec}</span>
@@ -2194,14 +2029,14 @@
         {#if frameFreezeRecovering}
           <span class="badge badge-warn" data-testid="frame-freeze-indicator">画面流暂停 — 正在尝试恢复关键帧</span>
         {/if}
-        {#if frameWidth > 0 && frameHeight > 0}
-          <span class="mono">传输 {frameWidth}×{frameHeight}</span>
+        {#if stream.frameWidth > 0 && stream.frameHeight > 0}
+          <span class="mono">传输 {stream.frameWidth}×{stream.frameHeight}</span>
         {/if}
         {#if status?.screen_width && status?.screen_height}
           <span class="mono">桌面 {status.screen_width}×{status.screen_height}</span>
         {/if}
         {#if active}
-          <span class="mono">{measuredFps} FPS</span>
+          <span class="mono">{stream.measuredFps} FPS</span>
           <span class="mono">{measuredKbps} KB/s</span>
 
           <div class="relative" data-popover-root="1">
@@ -2224,7 +2059,7 @@
               >
                 <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
                   <span class="text-[var(--muted)]">解码通路</span>
-                  <span class="mono text-right font-medium text-[var(--fg)]">{decoderMode}</span>
+                  <span class="mono text-right font-medium text-[var(--fg)]">{stream.decoderMode}</span>
 
                   <span class="text-[var(--muted)]">网络健康度</span>
                   <span class="text-right font-medium text-[var(--fg)]">
@@ -2300,11 +2135,11 @@
           }}
         >
           <span class="font-semibold">{activeDeviceName}</span>
-          <span class="mono text-[11px] text-white/75">{measuredFps} FPS</span>
+          <span class="mono text-[11px] text-white/75">{stream.measuredFps} FPS</span>
           {#if status?.rtt_ms !== undefined && status?.rtt_ms !== null}
             <span class="mono text-[11px] text-white/75">{status.rtt_ms}ms</span>
           {/if}
-          <span class="rounded-full bg-white/10 px-2 py-0.5 text-[10.5px] font-medium">{decoderMode}</span>
+          <span class="rounded-full bg-white/10 px-2 py-0.5 text-[10.5px] font-medium">{stream.decoderMode}</span>
 
           {@render displaySwitcher(true)}
           <select
@@ -2477,23 +2312,10 @@
       : 'min-h-[440px] h-[clamp(440px,calc(100vh-220px),100vh)]'} {canvasFocused
       ? 'ring-2 ring-[var(--accent)]'
       : ''}"
-    ondragenter={(e) => {
-      if (!active) return;
-      e.preventDefault();
-      htmlDragDepth += 1;
-      dragOver = true;
-    }}
-    ondragover={(e) => {
-      if (!active) return;
-      e.preventDefault();
-      dragOver = true;
-    }}
-    ondragleave={() => {
-      if (!active) return;
-      htmlDragDepth = Math.max(0, htmlDragDepth - 1);
-      if (htmlDragDepth === 0) dragOver = false;
-    }}
-    ondrop={(e) => void onStageDrop(e)}
+    ondragenter={(e) => fileDrop.onDragEnter(e)}
+    ondragover={(e) => fileDrop.onDragOver(e)}
+    ondragleave={() => fileDrop.onDragLeave()}
+    ondrop={(e) => void fileDrop.onDrop(e)}
   >
     {#if linkState !== "live" || consecutiveTransportErrors >= 3}
       <div data-testid="remote-fatal-recovery" class="mx-auto my-auto w-full max-w-[540px] z-30">
@@ -2620,7 +2442,7 @@
         onblur={onCanvasFocusOut}
       ></textarea>
 
-      {#if dragOver}
+      {#if fileDrop.dragOver}
         <div
           data-testid="remote-drop-overlay"
           class="pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[var(--accent)] bg-black/70 text-sm font-medium text-white backdrop-blur-xs"
@@ -2630,7 +2452,7 @@
         </div>
       {/if}
 
-      {#if frameSeq === 0 && !errorBanner}
+      {#if stream.frameSeq === 0 && !errorBanner}
         <div class="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55 text-xs text-white/80">
           正在请求 {activeDeviceName} 的画面流…
         </div>

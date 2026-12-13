@@ -169,6 +169,9 @@ export class WebCodecsH264Player {
   private lastCodedH = 0;
   private lastDisplayW = 0;
   private lastDisplayH = 0;
+  private lastAttemptedCodec: string | null = null;
+  private lastAttemptedW = 0;
+  private lastAttemptedH = 0;
 
   static isSupported(): boolean {
     return typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
@@ -250,7 +253,7 @@ export class WebCodecsH264Player {
       this.waitingForKeyframe = false;
       return true;
     } catch (err) {
-      this.handleFailure(err);
+      this.handleFailure(err, this.decoderInstanceSeq);
       return false;
     }
   }
@@ -279,12 +282,15 @@ export class WebCodecsH264Player {
       const instanceSeq = (this.decoderInstanceSeq += 1);
       this.decoder = new VideoDecoder({
         output: (frame) => this.handleOutput(frame, instanceSeq),
-        error: (err) => this.handleFailure(err),
+        error: (err) => this.handleFailure(err, instanceSeq),
       });
     }
 
     const dimsDiffer = width > 0 && height > 0 && (this.configuredW !== width || this.configuredH !== height);
     if (this.configuredCodec !== codec || dimsDiffer || this.decoder.state !== "configured") {
+      this.lastAttemptedCodec = codec;
+      this.lastAttemptedW = width;
+      this.lastAttemptedH = height;
       this.decoder.configure({
         codec,
         ...(width > 0 && height > 0 ? { codedWidth: width, codedHeight: height } : {}),
@@ -339,12 +345,16 @@ export class WebCodecsH264Player {
       });
     } finally {
       this.activeFrames.delete(frame);
-      frame.close();
+      try {
+        frame.close();
+      } catch {
+        // ignore close errors if onFrame synchronously disposed the player
+      }
     }
   }
 
-  private handleFailure(err: unknown): void {
-    if (this.disposed || this.failed) return;
+  private handleFailure(err: unknown, instanceSeq = this.decoderInstanceSeq): void {
+    if (this.disposed || this.failed || instanceSeq !== this.decoderInstanceSeq) return;
     const error = err instanceof Error ? err : new Error(String(err));
 
     if (
@@ -355,16 +365,30 @@ export class WebCodecsH264Player {
     ) {
       this.swFallbackAttempted = true;
       this.swProbeInFlight = true;
-      const codec = this.configuredCodec ?? this.defaultCodec;
+      const codec = this.configuredCodec ?? this.lastAttemptedCodec ?? this.defaultCodec;
+      const codedW =
+        this.configuredW > 0
+          ? this.configuredW
+          : this.lastAttemptedW > 0
+            ? this.lastAttemptedW
+            : this.lastCodedW;
+      const codedH =
+        this.configuredH > 0
+          ? this.configuredH
+          : this.lastAttemptedH > 0
+            ? this.lastAttemptedH
+            : this.lastCodedH;
       this.closeDecoder();
+      const probeSeq = this.decoderInstanceSeq;
       void VideoDecoder.isConfigSupported({
         codec,
+        ...(codedW > 0 && codedH > 0 ? { codedWidth: codedW, codedHeight: codedH } : {}),
         hardwareAcceleration: "prefer-software",
         optimizeForLatency: true,
       })
         .then((res) => {
           this.swProbeInFlight = false;
-          if (this.disposed || this.failed) return;
+          if (this.disposed || this.failed || probeSeq !== this.decoderInstanceSeq) return;
           if (res?.supported) {
             this.hardwareAcceleration = "prefer-software";
             this.waitingForKeyframe = true;
@@ -377,7 +401,7 @@ export class WebCodecsH264Player {
         })
         .catch(() => {
           this.swProbeInFlight = false;
-          if (this.disposed || this.failed) return;
+          if (this.disposed || this.failed || probeSeq !== this.decoderInstanceSeq) return;
           this.failed = true;
           this.closeDecoder();
           this.onError?.(error);

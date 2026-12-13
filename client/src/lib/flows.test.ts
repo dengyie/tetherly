@@ -9,6 +9,8 @@ import Devices from "../routes/Devices.svelte";
 import Diagnostics from "../routes/Diagnostics.svelte";
 import Overview from "../routes/Overview.svelte";
 import PhoneMirror from "../routes/PhoneMirror.svelte";
+import Transfers from "../routes/Transfers.svelte";
+import Activity from "../routes/Activity.svelte";
 import { Api } from "./api/client";
 import { MockTransport } from "../lib/transport/mock";
 import type { TauriBridge } from "./transport/tauri";
@@ -17,6 +19,7 @@ import { initialDevices } from "./stores/devices";
 import { initialInput, peerName } from "./stores/input";
 import { initialPairing } from "./stores/pairing";
 import { initialSystem } from "./stores/system";
+import { TOUCH_ACTION } from "./remote/phoneMirror";
 import { clearToasts } from "./ui/toast";
 
 afterEach(() => {
@@ -1396,7 +1399,73 @@ describe("app flows over MockTransport", () => {
     }
   });
 
-  it("App: dedupes active handledMirrorSessionIds and evicts on AirPlay teardown", async () => {
+  it("App: dedupes handledMirrorSessionIds in browser mode, evicts on AirPlay teardown, and skips duplicate open_phone_mirror in Tauri mode", async () => {
+    // 1) Browser mode (!isTauri()): uses window.open and dedupes active mirror sessions
+    const openCalls: string[] = [];
+    const openSpy = vi.spyOn(window, "open").mockImplementation((url) => {
+      openCalls.push(String(url));
+      return { focus: vi.fn() } as unknown as Window;
+    });
+    const tBrowser = new MockTransport();
+    const browserView = render(App, { transport: tBrowser });
+    tBrowser.setLinkState("live");
+    tBrowser.emit({ id: 1, type: "snapshot", data: snapshot([]) });
+
+    tBrowser.emit({
+      id: 2,
+      type: "diagnostic",
+      data: {
+        kind: "remote_mirror_requested",
+        payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
+      },
+    });
+    await waitFor(() => expect(openCalls).toHaveLength(1));
+
+    // Same active session_id is deduped.
+    tBrowser.emit({
+      id: 3,
+      type: "diagnostic",
+      data: {
+        kind: "remote_mirror_requested",
+        payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
+      },
+    });
+    await Promise.resolve();
+    expect(openCalls).toHaveLength(1);
+
+    // Distinct sequence opens normally.
+    tBrowser.emit({
+      id: 4,
+      type: "diagnostic",
+      data: {
+        kind: "remote_mirror_requested",
+        payload: { session_id: "rs_airplay_2", peer_id: "airplay", peer_name: "LivingRoom" },
+      },
+    });
+    await waitFor(() => expect(openCalls).toHaveLength(2));
+
+    // Teardown evicts rs_airplay_* so a future session can open cleanly.
+    tBrowser.emit({
+      id: 5,
+      type: "diagnostic",
+      data: {
+        kind: "airplay_status",
+        payload: { running: false },
+      },
+    });
+    tBrowser.emit({
+      id: 6,
+      type: "diagnostic",
+      data: {
+        kind: "remote_mirror_requested",
+        payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
+      },
+    });
+    await waitFor(() => expect(openCalls).toHaveLength(3));
+    browserView.unmount();
+    openSpy.mockRestore();
+
+    // 2) Tauri mode (isTauri()): Rust owns mirror window spawn -> App shows toast but NEVER invokes open_phone_mirror
     const mirrorOpens: Array<Record<string, unknown>> = [];
     (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
       core: {
@@ -1411,62 +1480,21 @@ describe("app flows over MockTransport", () => {
         listen: () => Promise.resolve(() => {}),
       },
     };
-    const t = new MockTransport();
-    render(App, { transport: t });
-    t.setLinkState("live");
-    t.emit({ id: 1, type: "snapshot", data: snapshot([]) });
-
-    t.emit({
+    const tTauri = new MockTransport();
+    const tauriView = render(App, { transport: tTauri });
+    tTauri.setLinkState("live");
+    tTauri.emit({ id: 1, type: "snapshot", data: snapshot([]) });
+    tTauri.emit({
       id: 2,
       type: "diagnostic",
       data: {
         kind: "remote_mirror_requested",
-        payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
+        payload: { session_id: "rs_android_1", peer_id: "android-1", peer_name: "Pixel" },
       },
     });
-    await waitFor(() => expect(mirrorOpens).toHaveLength(1));
-
-    // Same active session_id is deduped.
-    t.emit({
-      id: 3,
-      type: "diagnostic",
-      data: {
-        kind: "remote_mirror_requested",
-        payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
-      },
-    });
-    await Promise.resolve();
-    expect(mirrorOpens).toHaveLength(1);
-
-    // Distinct sequence opens normally.
-    t.emit({
-      id: 4,
-      type: "diagnostic",
-      data: {
-        kind: "remote_mirror_requested",
-        payload: { session_id: "rs_airplay_2", peer_id: "airplay", peer_name: "LivingRoom" },
-      },
-    });
-    await waitFor(() => expect(mirrorOpens).toHaveLength(2));
-
-    // Teardown evicts rs_airplay_* so a future session can open cleanly.
-    t.emit({
-      id: 5,
-      type: "diagnostic",
-      data: {
-        kind: "airplay_status",
-        payload: { running: false },
-      },
-    });
-    t.emit({
-      id: 6,
-      type: "diagnostic",
-      data: {
-        kind: "remote_mirror_requested",
-        payload: { session_id: "rs_airplay_1", peer_id: "airplay", peer_name: "LivingRoom" },
-      },
-    });
-    await waitFor(() => expect(mirrorOpens).toHaveLength(3));
+    await waitFor(() => expect(screen.getByText("收到手机投屏：Pixel")).toBeTruthy());
+    expect(mirrorOpens).toHaveLength(0);
+    tauriView.unmount();
   });
 
   it("PhoneMirror: auto-closes mirror window and releases resources when phone stops mirroring", async () => {
@@ -1650,6 +1678,334 @@ describe("app flows over MockTransport", () => {
       view.unmount();
     } finally {
       (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
+
+  it("F2: PhoneMirror ignores transient remoteSession RPC failure in verifyRemoteMirrorEnded", async () => {
+    const prevHash = location.hash;
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    let closeCalls = 0;
+    let failSessionQuery = false;
+    let sessionActive = true;
+    location.hash = "#phone-mirror&peer=dev-phone-1&name=HD1900&attach=1";
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string) => {
+          if (cmd === "close_phone_mirror") closeCalls += 1;
+          return {} as T;
+        },
+      },
+      event: { listen: () => Promise.resolve(() => {}) },
+    };
+    try {
+      const t = new MockTransport(async (method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          if (failSessionQuery) throw new Error("transient rpc timeout");
+          return sessionActive
+            ? {
+                active: true,
+                session_id: "mirror_1",
+                peer_id: "dev-phone-1",
+                direction: "push_mirror",
+                allow_control: true,
+                phase: "streaming",
+              }
+            : { active: false, phase: "idle" };
+        }
+        if (method === "GET" && path === "/api/v1/remote/session/audio") {
+          return { enabled: true, muted: false, available: true, backend: "wasapi", frames_tx: 0, frames_rx: 5 };
+        }
+        if (method === "POST" && path === "/api/v1/screen/keyframe") return { ok: true };
+        return {};
+      });
+
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      await waitFor(() =>
+        expect(t.calls.some((c) => c.method === "GET" && c.path === "/api/v1/remote/session/audio")).toBe(true),
+      );
+
+      // Transient RPC failure must NOT close live mirror window
+      failSessionQuery = true;
+      t.emit({
+        id: 1,
+        type: "diagnostic",
+        data: { kind: "screen_state_changed", payload: { state: "idle" } },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(closeCalls).toBe(0);
+
+      // Real idle response closes cleanly
+      failSessionQuery = false;
+      sessionActive = false;
+      t.emit({
+        id: 2,
+        type: "diagnostic",
+        data: { kind: "screen_state_changed", payload: { state: "idle" } },
+      });
+      await waitFor(() => expect(closeCalls).toBe(1));
+      view.unmount();
+    } finally {
+      location.hash = prevHash;
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
+
+  it("F4: App drains takePendingNav after listenNavigateAsync and preserves optimistic rename across in-flight hydration and SSE", async () => {
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    const snap = snapshot([device("d1", "DESKTOP")]);
+    let systemCalls = 0;
+    let resolveStaleSystem!: (val: unknown) => void;
+    let pendingNav: string | null = "tetherly://pair?addrs=10.0.0.1&pin=1234";
+
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "link_state") return "live" as T;
+          if (cmd === "take_pending_nav") {
+            const out = pendingNav;
+            pendingNav = null;
+            return out as T;
+          }
+          if (cmd === "api") {
+            const method = String(args?.method ?? "GET");
+            const path = String(args?.path ?? "");
+            if (method === "GET" && path === "/api/v1/system") {
+              systemCalls += 1;
+              if (systemCalls === 1) return { status: 200, body: snap.system } as T;
+              return new Promise<T>((res) => {
+                resolveStaleSystem = res as (val: unknown) => void;
+              });
+            }
+            if (path === "/api/v1/devices") return { status: 200, body: snap.devices } as T;
+            if (path === "/api/v1/pairing") return { status: 200, body: snap.pairing } as T;
+            if (path === "/api/v1/input") return { status: 200, body: snap.input } as T;
+            if (path === "/api/v1/layout") {
+              return { status: 200, body: { display: { width: 1920, height: 1080 }, edges: [], config: {}, policy: {} } } as T;
+            }
+            if (path === "/api/v1/settings") {
+              return {
+                status: 200,
+                body: {
+                  general: { name: "mac", advertise: true, reconnect: true, loopback_only: true, overlay_enabled: true, tray_owner: "daemon" },
+                  transfer: { auto_accept: false },
+                },
+              } as T;
+            }
+            if (path === "/api/v1/transfers") return { status: 200, body: { active_count: 0, terminal_count: 0, transfers: [], stats: {} } } as T;
+            if (path === "/api/v1/inbox") return { status: 200, body: { count: 0, files: [] } } as T;
+            if (path === "/api/v1/activity") return { status: 200, body: { candidates: [], replies: [], messages: [], handoffs: [] } } as T;
+            if (path === "/api/v1/remote/session") return { status: 200, body: { active: false } } as T;
+            if (method === "POST" && path === "/api/v1/pairing/pin/rotate") {
+              return { status: 201, body: { pin: "11223344", expires_in_secs: 180, pair_uri: "tetherly://pair?pin=11223344" } } as T;
+            }
+            return { status: 200, body: {} } as T;
+          }
+          return {} as T;
+        },
+      },
+      event: {
+        listen(event, handler) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    location.hash = "";
+    const view = render(App);
+
+    // Pending deep-link nav opens PairingModal on mount
+    await waitFor(() => expect(screen.getByTestId("pairing-modal")).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "关闭配对窗口" }));
+    await waitFor(() => expect(screen.queryByTestId("pairing-modal")).toBeNull());
+    await waitFor(() => expect(screen.getByText("mac")).toBeTruthy());
+
+    // Trigger wake hydration so systemCalls=2 is in-flight while user renames local machine
+    for (const h of listeners.get("tetherly://window-visibility") ?? []) h({ payload: { visible: false } });
+    await new Promise((r) => setTimeout(r, 260));
+    for (const h of listeners.get("tetherly://window-visibility") ?? []) h({ payload: { visible: true } });
+    await waitFor(() => expect(systemCalls).toBe(2));
+
+    await fireEvent.click(screen.getByRole("button", { name: "重命名本机名称" }));
+    const renameInput = (await screen.findByLabelText("重命名本机名称")) as HTMLInputElement;
+    await fireEvent.input(renameInput, { target: { value: "renamed-mac" } });
+    await fireEvent.keyDown(renameInput, { key: "Enter" });
+    await waitFor(() => expect(screen.getByText("renamed-mac")).toBeTruthy());
+
+    // Stale REST /api/v1/system resolves with "mac" -> slice fencing MUST drop it
+    resolveStaleSystem({ status: 200, body: { ...snap.system, name: "mac" } });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByText("renamed-mac")).toBeTruthy();
+
+    // Subsequent unrelated SSE event MUST NOT snap back to "mac"
+    for (const h of listeners.get("tetherly://event") ?? []) {
+      h({
+        payload: {
+          seq: 2,
+          type: "input.changed",
+          data: { seat: "local", channel_open: false, peer: null, role: null, cursor_here: true },
+        },
+      });
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByText("renamed-mac")).toBeTruthy();
+    view.unmount();
+  });
+
+  it("F6: PhoneMirror emits TOUCH_ACTION.CANCEL before release_all on blur while touchMode pointer is active", async () => {
+    const prevHash = location.hash;
+    location.hash = "#phone-mirror&peer=android-1&name=Pixel&attach=1";
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_android_touch",
+            peer_id: "android-1",
+            allow_control: true,
+            codec: "zstd",
+            rx_frames: 1,
+            rx_bytes: 100,
+            message: "streaming",
+            timestamp_ms: 1,
+          };
+        }
+        if (method === "GET" && path === "/api/v1/remote/session/audio") {
+          return { enabled: true, muted: false, available: true, backend: "wasapi", frames_tx: 0, frames_rx: 0 };
+        }
+        return { ok: true, sent: 1 };
+      });
+
+      const { container, unmount } = render(PhoneMirror, { api: new Api(t), transport: t });
+      await waitFor(() =>
+        expect(t.calls.some((c) => c.method === "GET" && c.path === "/api/v1/remote/session/audio")).toBe(true),
+      );
+
+      await fireEvent.click(screen.getByRole("button", { name: "切换触控/鼠标模式" }));
+      const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 400,
+        height: 800,
+        right: 400,
+        bottom: 800,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect);
+
+      await fireEvent.pointerDown(canvas, { pointerId: 7, clientX: 200, clientY: 400, button: 0 });
+      await waitFor(() =>
+        expect(
+          t.calls.some(
+            (c) =>
+              c.path === "/api/v1/remote/session/input" &&
+              JSON.stringify(c.body).includes(`"action":${TOUCH_ACTION.DOWN}`),
+          ),
+        ).toBe(true),
+      );
+
+      const preBlur = t.calls.length;
+      await fireEvent(window, new Event("blur"));
+      await waitFor(() => {
+        const postBlur = t.calls.slice(preBlur).filter((c) => c.path === "/api/v1/remote/session/input");
+        expect(postBlur.length).toBeGreaterThanOrEqual(1);
+        const flat = postBlur.flatMap((c) => ((c.body as { events?: Array<{ kind: string; action?: number }> })?.events ?? []));
+        const cancelIdx = flat.findIndex((ev) => ev.kind === "touch" && ev.action === TOUCH_ACTION.CANCEL);
+        const releaseIdx = flat.findIndex((ev) => ev.kind === "release_all");
+        expect(cancelIdx).toBeGreaterThanOrEqual(0);
+        expect(releaseIdx).toBeGreaterThan(cancelIdx);
+      });
+      unmount();
+    } finally {
+      location.hash = prevHash;
+    }
+  });
+
+  it("F8: Transfers and Activity do not re-arm 250ms reload timers or mutate state after unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      let shelfCalls = 0;
+      let resolveShelf!: (v: unknown) => void;
+      const tTransfers = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/shelf") {
+          shelfCalls += 1;
+          if (shelfCalls === 1) {
+            return new Promise((res) => {
+              resolveShelf = res;
+            });
+          }
+          return { mine: [], peers: [] };
+        }
+        if (method === "GET" && path === "/api/v1/offers") return { offers: [] };
+        if (method === "GET" && path === "/api/v1/outbox") return { entries: [] };
+        if (method === "GET" && path === "/api/v1/policy/auto-accept") return { enabled: false };
+        return {};
+      });
+
+      const transfersView = render(Transfers, {
+        props: { data: null, devices: [], api: new Api(tTransfers), shelfTick: 0, domainTick: 0 },
+      });
+      await vi.advanceTimersByTimeAsync(260);
+      expect(shelfCalls).toBe(1);
+
+      // Trigger queued reload while in-flight, advance 260ms so queued=true, then unmount before shelf resolves
+      await transfersView.rerender({
+        data: null,
+        devices: [],
+        api: new Api(tTransfers),
+        shelfTick: 1,
+        domainTick: 0,
+      });
+      await vi.advanceTimersByTimeAsync(260);
+      transfersView.unmount();
+      resolveShelf({ mine: [], peers: [] });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(shelfCalls).toBe(1);
+
+      let clipStatusCalls = 0;
+      let resolveClipStatus!: (v: unknown) => void;
+      const tActivity = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/clip/status") {
+          clipStatusCalls += 1;
+          if (clipStatusCalls === 1) {
+            return new Promise((res) => {
+              resolveClipStatus = res;
+            });
+          }
+          return { inbound_count: 0, outbound_count: 0, bytes: 0 };
+        }
+        if (method === "GET" && path === "/api/v1/clip") return { has_text: false, text: null };
+        if (method === "GET" && path === "/api/v1/clip/history") return { total: 0, entries: [] };
+        return {};
+      });
+
+      const activityView = render(Activity, {
+        props: { data: null, devices: [], api: new Api(tActivity), domainTick: 0 },
+      });
+      await fireEvent.click(screen.getByRole("tab", { name: "剪贴板同步" }));
+      await vi.advanceTimersByTimeAsync(260);
+      expect(clipStatusCalls).toBe(1);
+
+      await activityView.rerender({
+        data: null,
+        devices: [],
+        api: new Api(tActivity),
+        domainTick: 1,
+      });
+      await vi.advanceTimersByTimeAsync(260);
+      activityView.unmount();
+      resolveClipStatus({ inbound_count: 0, outbound_count: 0, bytes: 0 });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(clipStatusCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

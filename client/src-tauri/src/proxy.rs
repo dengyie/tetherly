@@ -198,6 +198,20 @@ fn is_stale_conn_error(err: &std::io::Error) -> bool {
     )
 }
 
+fn finish_read_outcome(
+    outcome: HttpReadOutcome,
+    stream: TcpStream,
+) -> Result<(Vec<u8>, TcpStream, bool), ProxyError> {
+    if !outcome.headers_complete && outcome.raw.is_empty() {
+        Err(ProxyError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "daemon closed connection before response headers",
+        )))
+    } else {
+        Ok((outcome.raw, stream, outcome.can_reuse))
+    }
+}
+
 async fn raw_request_with_timeouts(
     port: u16,
     token: &str,
@@ -260,11 +274,11 @@ async fn raw_request_with_timeouts(
                 if from_pool && is_get {
                     let mut fresh = dial_conn(port, connect_timeout).await?;
                     match send_and_read(&mut fresh, head.as_bytes(), body_bytes).await {
-                        Ok(o) => Ok((o.raw, fresh, o.can_reuse)),
+                        Ok(o) => finish_read_outcome(o, fresh),
                         Err((e, _)) => Err(ProxyError::Io(e)),
                     }
                 } else {
-                    Ok((outcome.raw, stream, false))
+                    finish_read_outcome(outcome, stream)
                 }
             }
             Err((e, headers_complete)) => {
@@ -274,7 +288,7 @@ async fn raw_request_with_timeouts(
                 if from_pool && !headers_complete && is_get && is_stale_conn_error(&e) {
                     let mut fresh = dial_conn(port, connect_timeout).await?;
                     match send_and_read(&mut fresh, head.as_bytes(), body_bytes).await {
-                        Ok(o) => Ok((o.raw, fresh, o.can_reuse)),
+                        Ok(o) => finish_read_outcome(o, fresh),
                         Err((e, _)) => Err(ProxyError::Io(e)),
                     }
                 } else {
@@ -949,5 +963,58 @@ mod tests {
 
         let err2 = request(port, "tok", "GET", "/api/v1/health", None).await;
         assert!(matches!(err2, Err(ProxyError::Io(_))), "{err2:?}");
+    }
+
+    #[tokio::test]
+    async fn non_get_empty_eof_before_headers_returns_unexpected_eof_without_retry() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_count_srv = accept_count.clone();
+
+        let server = tokio::spawn(async move {
+            // Warm up keep-alive pool with a 200 GET, then EOF cleanly after reading POST.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accept_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).await.unwrap();
+            let b1 = br#"{"ok":true}"#;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                b1.len()
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            s1.write_all(b1).await.unwrap();
+            s1.flush().await.unwrap();
+
+            // Wait for POST head+body to arrive, then drop cleanly with 0 response bytes.
+            let _ = s1.read(&mut buf).await;
+            drop(s1);
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        });
+
+        let ok = request(port, "tok", "GET", "/api/v1/health", None)
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+
+        let err = request(
+            port,
+            "tok",
+            "POST",
+            "/api/v1/settings",
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        match err {
+            Err(ProxyError::Io(ref e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof, "{e}");
+            }
+            other => panic!("expected ProxyError::Io(UnexpectedEof), got {other:?}"),
+        }
+        server.await.unwrap();
+        assert_eq!(accept_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

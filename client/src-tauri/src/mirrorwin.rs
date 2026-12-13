@@ -69,32 +69,88 @@ pub fn build_mirror_hash(peer_id: &str, peer_name: Option<&str>, auto_attach: bo
     )
 }
 
+/// Physical pixel rectangle for monitor bounds clamping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Compute the new top-left physical position when resizing a window to
+/// logical `(target_w, target_h)` at `scale` while keeping its center anchored
+/// and clamping directly against monitor physical bounds (only clamping `>= 0`
+/// when no monitor is returned).
+pub fn centered_resize_origin_px(
+    old_pos_px: (i32, i32),
+    old_size_px: (u32, u32),
+    target_logical_size: (f64, f64),
+    scale: f64,
+    monitor_bounds_px: Option<PhysicalBounds>,
+) -> (i32, i32) {
+    let scale = if scale.is_finite() {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    let target_w_px = target_logical_size.0 * scale;
+    let target_h_px = target_logical_size.1 * scale;
+    let center_x = f64::from(old_pos_px.0) + f64::from(old_size_px.0) * 0.5;
+    let center_y = f64::from(old_pos_px.1) + f64::from(old_size_px.1) * 0.5;
+    let raw_x = center_x - target_w_px * 0.5;
+    let raw_y = center_y - target_h_px * 0.5;
+    let (clamped_x, clamped_y) = match monitor_bounds_px {
+        Some(mon) => {
+            let mx = f64::from(mon.x);
+            let my = f64::from(mon.y);
+            let mw = f64::from(mon.width).max(target_w_px);
+            let mh = f64::from(mon.height).max(target_h_px);
+            (
+                raw_x.clamp(mx, (mx + mw - target_w_px).max(mx)),
+                raw_y.clamp(my, (my + mh - target_h_px).max(my)),
+            )
+        }
+        None => (raw_x.max(0.0), raw_y.max(0.0)),
+    };
+    (clamped_x.round() as i32, clamped_y.round() as i32)
+}
+
 fn resize_keeping_center<R: Runtime>(
     w: &tauri::WebviewWindow<R>,
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    let scale = w.scale_factor().unwrap_or(1.0).max(0.5);
+    let mon = w
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| w.primary_monitor().ok().flatten());
+    let scale = w
+        .scale_factor()
+        .ok()
+        .or_else(|| mon.as_ref().map(|m| m.scale_factor()))
+        .unwrap_or(1.0)
+        .max(0.5);
     if let (Ok(pos), Ok(size)) = (w.outer_position(), w.inner_size()) {
-        let old_x = f64::from(pos.x) / scale;
-        let old_y = f64::from(pos.y) / scale;
-        let old_w = f64::from(size.width) / scale;
-        let old_h = f64::from(size.height) / scale;
-        let center_x = old_x + old_w * 0.5;
-        let center_y = old_y + old_h * 0.5;
-        let mut new_x = (center_x - width * 0.5).round();
-        let mut new_y = (center_y - height * 0.5).max(0.0).round();
-        if let Ok(Some(mon)) = w.current_monitor().or_else(|_| w.primary_monitor()) {
-            let mon_pos = mon.position();
-            let mon_size = mon.size();
-            let mx = f64::from(mon_pos.x) / scale;
-            let my = f64::from(mon_pos.y) / scale;
-            let mw = (f64::from(mon_size.width) / scale).max(width);
-            let mh = (f64::from(mon_size.height) / scale).max(height);
-            new_x = new_x.clamp(mx, (mx + mw - width).max(mx)).round();
-            new_y = new_y.clamp(my, (my + mh - height).max(my)).round();
-        }
-        let _ = w.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
+        let bounds = mon.as_ref().map(|m| {
+            let mp = m.position();
+            let ms = m.size();
+            PhysicalBounds {
+                x: mp.x,
+                y: mp.y,
+                width: ms.width,
+                height: ms.height,
+            }
+        });
+        let (new_x, new_y) = centered_resize_origin_px(
+            (pos.x, pos.y),
+            (size.width, size.height),
+            (width, height),
+            scale,
+            bounds,
+        );
+        let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
             new_x, new_y,
         )));
     }
@@ -267,6 +323,66 @@ mod tests {
         assert_eq!(
             build_mirror_hash("id/1", None, false),
             "#phone-mirror&peer=id%2F1&name=&attach=0"
+        );
+    }
+
+    #[test]
+    fn centered_resize_preserves_negative_top_monitor_coordinates() {
+        let top_monitor = Some(PhysicalBounds {
+            x: 0,
+            y: -1080,
+            width: 1920,
+            height: 1080,
+        });
+        // Centered on top monitor: (500, -900) 360x700 -> center (680, -550) -> 400x800 => (480, -950)
+        assert_eq!(
+            centered_resize_origin_px((500, -900), (360, 700), (400.0, 800.0), 1.0, top_monitor),
+            (480, -950)
+        );
+        // Near top edge of negative-origin monitor clamps to -1080 (not 0).
+        assert_eq!(
+            centered_resize_origin_px((500, -1070), (360, 400), (400.0, 800.0), 1.0, top_monitor),
+            (480, -1080)
+        );
+        // Near bottom edge of top monitor clamps so bottom stays <= 0.
+        assert_eq!(
+            centered_resize_origin_px((500, -480), (360, 400), (400.0, 800.0), 1.0, top_monitor),
+            (480, -800)
+        );
+    }
+
+    #[test]
+    fn centered_resize_handles_mixed_dpi_and_missing_monitor_fallback() {
+        // 2x HiDPI monitor positioned above a 1x primary monitor.
+        let hidpi_top = Some(PhysicalBounds {
+            x: 0,
+            y: -2160,
+            width: 3840,
+            height: 2160,
+        });
+        // Window (1000, -1500), size (720, 1480) px -> center (1360, -760); resize 400x500 logical @ 2.0 => 800x1000 px
+        assert_eq!(
+            centered_resize_origin_px((1000, -1500), (720, 1480), (400.0, 500.0), 2.0, hidpi_top),
+            (960, -1260)
+        );
+
+        // Fractional 1.5x scaling on primary monitor.
+        let scaled_mon = Some(PhysicalBounds {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        });
+        // Window (300, 200), size (540, 1110) px -> center (570, 755); resize 400x600 logical @ 1.5 => 600x900 px
+        assert_eq!(
+            centered_resize_origin_px((300, 200), (540, 1110), (400.0, 600.0), 1.5, scaled_mon),
+            (270, 305)
+        );
+
+        // No monitor bounds returned -> clamps >= 0.
+        assert_eq!(
+            centered_resize_origin_px((20, 10), (200, 200), (400.0, 400.0), 1.0, None),
+            (0, 0)
         );
     }
 }

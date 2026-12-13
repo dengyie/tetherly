@@ -9,6 +9,8 @@ import type { ServerEvent } from "../transport/transport";
 
 export const HYDRATED_SECTIONS = ["layout", "settings", "transfers", "inbox", "activity"] as const;
 export type HydratedSection = (typeof HYDRATED_SECTIONS)[number];
+export const CORE_SLICES = ["system", "devices", "pairing", "input"] as const;
+export type CoreSlice = (typeof CORE_SLICES)[number];
 
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object";
 
@@ -45,41 +47,68 @@ export function normalizeRestInput(raw: unknown, tunnel: InputTunnelStatus | nul
 /**
  * Fetch the four Snapshot sections (`system`, `devices`, `pairing`, `input`) over
  * REST when a window missed the initial SSE Snapshot frame (Tauri main or lazy `#tray`).
- * Never throws; drops result if a real Snapshot arrived while fetching.
+ * Never throws; drops slices whose local mutation counter advanced while in flight,
+ * or drops everything if a real SSE Snapshot arrived first.
  */
 export async function hydrateCoreSnapshot(
   api: CoreSnapshotApi,
-  isStale: () => boolean,
+  isStale: (slice?: CoreSlice) => boolean,
   apply: (ev: ServerEvent) => void,
   seq: number,
 ): Promise<boolean> {
   try {
     const [system, devices, pairing, rawInput, tunnel] = await Promise.all([
-      api.system(),
-      api.devices(),
-      api.pairing(),
-      api.input(),
+      api.system().catch(() => null),
+      api.devices().catch(() => null),
+      api.pairing().catch(() => null),
+      api.input().catch(() => null),
       api.inputTunnel ? api.inputTunnel().catch(() => null) : Promise.resolve(null),
     ]);
     if (isStale()) return false;
-    if (
-      !isObj(system) ||
-      typeof system.device_id !== "string" ||
-      !Array.isArray(devices) ||
-      !isObj(pairing) ||
-      typeof pairing.pin_active !== "boolean"
-    ) {
-      return false;
+
+    const systemOk = isObj(system) && typeof system.device_id === "string";
+    const devicesOk = Array.isArray(devices);
+    const pairingOk = isObj(pairing) && typeof pairing.pin_active === "boolean";
+    const rawInputVal: unknown = rawInput;
+    const inputOk =
+      isObj(rawInputVal) &&
+      (typeof rawInputVal.cursor_here === "boolean" || typeof rawInputVal.seat === "string");
+
+    const freshSystem = systemOk && !isStale("system");
+    const freshDevices = devicesOk && !isStale("devices");
+    const freshPairing = pairingOk && !isStale("pairing");
+    const freshInput = inputOk && !isStale("input");
+
+    if (freshSystem && freshDevices && freshPairing && freshInput) {
+      const input = normalizeRestInput(rawInput, tunnel);
+      const snap: Snapshot = {
+        system: system as Snapshot["system"],
+        devices: devices as Snapshot["devices"],
+        pairing: pairing as Snapshot["pairing"],
+        input,
+      };
+      apply({ id: seq, type: "snapshot", data: snap });
+      return true;
     }
-    const input = normalizeRestInput(rawInput, tunnel);
-    const snap: Snapshot = {
-      system: system as Snapshot["system"],
-      devices: devices as Snapshot["devices"],
-      pairing: pairing as Snapshot["pairing"],
-      input,
-    };
-    apply({ id: seq, type: "snapshot", data: snap });
-    return true;
+
+    let applied = false;
+    if (freshSystem) {
+      apply({ id: seq, type: "system.changed", data: system });
+      applied = true;
+    }
+    if (freshDevices) {
+      apply({ id: seq, type: "devices.changed", data: devices });
+      applied = true;
+    }
+    if (freshPairing) {
+      apply({ id: seq, type: "pairing.changed", data: pairing });
+      applied = true;
+    }
+    if (freshInput) {
+      apply({ id: seq, type: "input.changed", data: normalizeRestInput(rawInput, tunnel) });
+      applied = true;
+    }
+    return applied;
   } catch (err) {
     console.warn("[hydrate] core snapshot:", err);
     return false;

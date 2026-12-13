@@ -11,9 +11,10 @@
     domEventMods,
     isModifierDomCode,
     mapClientPointToRemote,
-    parseBinaryFrame,
     WheelAccumulator,
   } from "../lib/remote/keymap";
+  import { createPeerFileDrop } from "../lib/remote/fileDrop.svelte";
+  import { createRemoteVideoStream } from "../lib/remote/videoStream.svelte";
   import {
     buildPinchTouchEvents,
     computeAspectLockedWindowSize,
@@ -32,17 +33,13 @@
     scalePhoneWheelDeltas,
     TOUCH_ACTION,
   } from "../lib/remote/phoneMirror";
-  import { runH264FramePump, runScreenFramePump } from "../lib/remote/pump";
   import { WebCodecsH264Player } from "../lib/remote/webcodecs";
-  import { listenFileDrops } from "../lib/shelf";
   import {
     closePhoneMirrorWindow,
     listenMirrorPeer,
     resizePhoneMirrorWindow,
     setPhoneMirrorAlwaysOnTop,
   } from "../lib/shell/bridge";
-  import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
-  import { isTauri, type TauriBridge } from "../lib/transport/tauri";
   import type { LinkState, Transport } from "../lib/transport/transport";
   import Icon from "../lib/ui/Icon.svelte";
   import SegmentedControl from "../lib/ui/SegmentedControl.svelte";
@@ -67,13 +64,6 @@
   let airplayStopNote = $state<string | null>(null);
   let pageHidden = $state(typeof document !== "undefined" ? document.hidden : false);
 
-  let frameSeq = $state(0);
-  let frameWidth = $state(0);
-  let frameHeight = $state(0);
-  let measuredFps = $state(0);
-  let decoderMode = $state<"HW/WebCodecs" | "RGBA">("RGBA");
-  let webcodecsFallback = $state(false);
-
   let alwaysOnTop = $state(true);
   let scrcpyShortcuts = $state(true);
   let touchMode = $state(false);
@@ -84,9 +74,6 @@
   let audioMuted = $state(false);
   let audioBusy = $state(false);
   let canvasFocused = $state(false);
-  let dragOver = $state(false);
-  let sendingDropFiles = $state(false);
-  let htmlDragDepth = 0;
 
   let topBarEl = $state<HTMLElement | null>(null);
   let bottomBarEl = $state<HTMLElement | null>(null);
@@ -95,8 +82,6 @@
 
   let sessionEpoch = 0;
   let autoClosing = false;
-  let activeWcPlayer: WebCodecsH264Player | null = null;
-  let imageDataCache: { w: number; h: number; img: ImageData } | null = null;
   let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
   let activeTouchPointerId: number | null = null;
   let dragAnchor: { x: number; y: number } | null = null;
@@ -140,12 +125,23 @@
     if (dev) return deviceDisplayName(dev);
     return targetPeerName || (isAirPlay ? "AirPlay 2" : activePeerId) || "手机投屏";
   });
+  const stream = createRemoteVideoStream({
+    getApi: () => api,
+  });
+
+  const fileDrop = createPeerFileDrop({
+    getApi: () => api,
+    getPeerId: () => activePeerId,
+    isEnabled: () => Boolean(activePeerId) && !isAirPlay,
+    onSent: notifySentToPhone,
+  });
+
   const preferH264 = $derived(
-    WebCodecsH264Player.isSupported() && !webcodecsFallback && status?.codec !== "zstd",
+    WebCodecsH264Player.isSupported() && !stream.webcodecsFallback && status?.codec !== "zstd",
   );
   const statusDotState = $derived.by(() => {
     if (linkState === "offline" || streamError) return "error";
-    if (active && frameSeq > 0) return "online";
+    if (active && stream.frameSeq > 0) return "online";
     if (airplayStopped) return "offline";
     return "connecting";
   });
@@ -230,28 +226,10 @@
       const r = canvasEl.getBoundingClientRect();
       cachedCanvasBox = r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : r;
     }
-    if (frameWidth > 0 && frameHeight > 0) {
-      return computeContainRect(cachedCanvasBox, frameWidth, frameHeight);
+    if (stream.frameWidth > 0 && stream.frameHeight > 0) {
+      return computeContainRect(cachedCanvasBox, stream.frameWidth, stream.frameHeight);
     }
     return cachedCanvasBox;
-  }
-
-  function paintFrame(width: number, height: number, rgba: Uint8ClampedArray<ArrayBuffer>): boolean {
-    const el = canvasEl;
-    if (!el) return false;
-    if (el.width !== width || el.height !== height) {
-      el.width = width;
-      el.height = height;
-      imageDataCache = null;
-    }
-    const ctx = el.getContext("2d", { alpha: false });
-    if (!ctx) return false;
-    if (!imageDataCache || imageDataCache.w !== width || imageDataCache.h !== height) {
-      imageDataCache = { w: width, h: height, img: ctx.createImageData(width, height) };
-    }
-    imageDataCache.img.data.set(rgba);
-    ctx.putImageData(imageDataCache.img, 0, 0);
-    return true;
   }
 
   function applyVideoAspectResize(videoW: number, videoH: number) {
@@ -297,18 +275,10 @@
     clearInputQueueState();
     status = null;
     streamError = null;
-    frameSeq = 0;
-    frameWidth = 0;
-    frameHeight = 0;
-    measuredFps = 0;
+    stream.resetMetrics({ resetWebcodecsFallback: true });
     lastVideoW = 0;
     lastVideoH = 0;
-    webcodecsFallback = false;
-    imageDataCache = null;
-    if (canvasEl) {
-      const ctx = canvasEl.getContext("2d", { alpha: false });
-      ctx?.clearRect(0, 0, canvasEl.width, canvasEl.height);
-    }
+    stream.release(canvasEl, "clear");
     airplayStopped = true;
     airplayStopNote = note?.trim() || null;
   }
@@ -334,17 +304,9 @@
       clearTimeout(resizeTimer);
       resizeTimer = null;
     }
-    if (activeWcPlayer) {
-      activeWcPlayer.dispose();
-      activeWcPlayer = null;
-    }
-    imageDataCache = null;
+    stream.release(canvasEl, "zero");
     cachedCanvasBox = null;
     clearInputQueueState();
-    if (canvasEl) {
-      canvasEl.width = 0;
-      canvasEl.height = 0;
-    }
   }
 
   async function handleRemoteMirrorEnded() {
@@ -353,10 +315,7 @@
     sessionEpoch += 1;
     releaseCanvasAndDecoder();
     status = null;
-    frameSeq = 0;
-    frameWidth = 0;
-    frameHeight = 0;
-    measuredFps = 0;
+    stream.resetMetrics();
     lastVideoW = 0;
     lastVideoH = 0;
     streamError = null;
@@ -367,9 +326,8 @@
   async function verifyRemoteMirrorEnded(expectedPeerId: string) {
     if (autoClosing || isAirPlay || busy || !active) return;
     const rs = await api.remoteSession().catch(() => null);
-    if (autoClosing || isAirPlay || busy || !active) return;
+    if (autoClosing || isAirPlay || busy || !active || !rs) return;
     if (
-      !rs ||
       !rs.active ||
       rs.phase === "idle" ||
       (expectedPeerId && rs.peer_id && rs.peer_id !== expectedPeerId) ||
@@ -413,12 +371,9 @@
     autoClosing = false;
     busy = true;
     clearInputQueueState();
-    frameSeq = 0;
-    frameWidth = 0;
-    frameHeight = 0;
+    stream.resetMetrics({ resetWebcodecsFallback: true });
     lastVideoW = 0;
     lastVideoH = 0;
-    webcodecsFallback = false;
     streamError = null;
     airplayStopped = false;
     airplayStopNote = null;
@@ -697,17 +652,27 @@
     focusStageInput();
   }
 
+  function releaseInputOnFocusLoss() {
+    wheelAcc.reset();
+    dragAnchor = null;
+    dragLastMapped = null;
+    const hadTouch = activeTouchPointerId !== null;
+    activeTouchPointerId = null;
+    if (!canControl) return;
+    const batch: RemoteInputItem[] = [];
+    if (touchMode && hadTouch) {
+      batch.push({ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.CANCEL, x: 5000, y: 5000, pressure: 0 });
+    }
+    batch.push({ kind: "release_all" });
+    sendImmediate(batch);
+  }
+
   function onCanvasFocusOut(e: FocusEvent) {
     const next = e.relatedTarget as Node | null;
     if (next && (next === canvasEl || next === imeInputEl)) return;
     isImeComposing = false;
     canvasFocused = false;
-    wheelAcc.reset();
-    dragAnchor = null;
-    dragLastMapped = null;
-    if (canControl) {
-      sendImmediate([{ kind: "release_all" }]);
-    }
+    releaseInputOnFocusLoss();
   }
 
   async function toggleAlwaysOnTop() {
@@ -731,48 +696,16 @@
   }
 
   async function captureSnapshot() {
-    if (!active) return;
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    if (canvasEl && frameWidth > 0) {
-      try {
-        const dataUrl = canvasEl.toDataURL("image/png");
-        const a = document.createElement("a");
-        a.href = dataUrl;
-        a.download = `tetherly-phone-${activePeerId || "mirror"}-${stamp}.png`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        pushToast("已保存手机截屏 (PNG)", "success");
-        return;
-      } catch {
-        // fallback to server snapshot below
-      }
-    }
-    try {
-      const snap = await api.screenSnapshot("png");
-      if (snap?.data_base64) {
-        const bin = atob(snap.data_base64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-        const blob = new Blob([bytes], { type: "image/png" });
-        const url = URL.createObjectURL(blob);
-        try {
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = `tetherly-phone-${activePeerId || "mirror"}-${stamp}.png`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-        } finally {
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }
-        pushToast("已保存手机截屏 (PNG)", "success");
-        return;
-      }
-    } catch {
-      // ignore
-    }
-    pushToast("当前暂无可保存的画面帧", "warning");
+    await stream.captureSnapshot({
+      canvas: canvasEl,
+      peerId: activePeerId,
+      active,
+      filenamePrefix: "tetherly-phone",
+      canvasFirst: "always",
+      canvasToast: "已保存手机截屏 (PNG)",
+      serverToast: "已保存手机截屏 (PNG)",
+      emptyWarning: "当前暂无可保存的画面帧",
+    });
   }
 
   function notifySentToPhone(names: string[]) {
@@ -782,62 +715,6 @@
       pushToast(`已发送到手机（${names.length} 个文件，含 APK 安装包，可在手机端点击安装）`, "success", 5000);
     } else {
       pushToast(`已发送到手机：${names.length === 1 ? names[0] : `${names.length} 个文件`}`, "success");
-    }
-  }
-
-  async function sendDroppedPaths(paths: string[], peerId: string) {
-    if (paths.length === 0 || !peerId || peerId === "airplay" || sendingDropFiles) return;
-    sendingDropFiles = true;
-    try {
-      const tauriBridge = isTauri() ? (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ : undefined;
-      if (tauriBridge?.core?.invoke) {
-        const staged = await tauriBridge.core.invoke<Array<{ name: string; staged_rel: string; size: number }>>(
-          "stage_send_files",
-          { paths },
-        );
-        for (const item of staged) {
-          await api.sendClientFile({
-            peer: peerId,
-            name: item.name,
-            staged_rel: item.staged_rel,
-          });
-        }
-        notifySentToPhone(staged.map((s) => s.name));
-        return;
-      }
-      for (const p of paths) {
-        await api.sendFile({ peer: peerId, path: p });
-      }
-      notifySentToPhone(paths);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error", 5000);
-    } finally {
-      sendingDropFiles = false;
-    }
-  }
-
-  async function onShellDrop(e: DragEvent) {
-    e.preventDefault();
-    htmlDragDepth = 0;
-    dragOver = false;
-    const peerId = activePeerId;
-    if (!peerId || isAirPlay || sendingDropFiles) return;
-    const files = Array.from(e.dataTransfer?.files ?? []);
-    if (files.length === 0) return;
-    sendingDropFiles = true;
-    try {
-      const res = await uploadInlineClientFiles(api, files, peerId);
-      for (const file of res.oversized) {
-        pushToast(`${file.name} 超过 ${MAX_INLINE_TRANSFER_MB} MiB 浏览器直传限制`, "warning", 5000);
-      }
-      if (res.sent.length > 0) {
-        notifySentToPhone(res.sent);
-      }
-      for (const item of res.failed.slice(0, 3)) {
-        pushToast(`${item.file.name} 发送失败：${item.error}`, "error", 6000);
-      }
-    } finally {
-      sendingDropFiles = false;
     }
   }
 
@@ -889,127 +766,38 @@
     const gen = sessionGen;
     const hidden = pageHidden;
     const useH264 = preferH264;
-    if (!isActive || !peerId || hidden) return;
+    const live = linkState === "live";
+    const el = canvasEl;
     void sid;
     void gen;
+    if (!isActive || !peerId || hidden || !live || !el) return;
 
-    const ctrl = new AbortController();
-    let cancelled = false;
-
-    if (useH264 && canvasEl) {
-      decoderMode = "HW/WebCodecs";
-      let latestSeq = 0;
-      let wcCount = 0;
-      let wcWindowStart = performance.now();
-      let lastKeyframeReqAt = -Infinity;
-
-      const triggerDebouncedKeyframe = () => {
-        if (cancelled || !active) return;
-        const t = performance.now();
-        if (t - lastKeyframeReqAt < 500) return;
-        lastKeyframeReqAt = t;
-        void api.screenKeyframe().catch(() => {});
-      };
-
-      const player = new WebCodecsH264Player({
-        canvas: canvasEl,
-        onFrame: (info) => {
-          if (cancelled) return;
-          frameSeq = Math.max(frameSeq, latestSeq || 1);
-          frameWidth = info.width;
-          frameHeight = info.height;
-          streamError = null;
-          decoderMode = "HW/WebCodecs";
-          applyVideoAspectResize(info.width, info.height);
-          wcCount += 1;
-          const t = performance.now();
-          if (t - wcWindowStart >= 1000) {
-            measuredFps = Math.round((wcCount * 1000) / (t - wcWindowStart));
-            wcCount = 0;
-            wcWindowStart = t;
-          }
-        },
-        onError: () => {
-          if (cancelled) return;
-          webcodecsFallback = true;
-          decoderMode = "RGBA";
-        },
-        onNeedKeyframe: triggerDebouncedKeyframe,
-      });
-      activeWcPlayer = player;
-
-      void runH264FramePump({
-        initialGen: 0,
-        fetchH264Frame: (afterSeq, timeoutMs, signal) => api.fetchScreenH264Frame(afterSeq, timeoutMs, signal),
-        player,
-        onPacketSubmitted: (pkt) => {
-          latestSeq = pkt.seq || pkt.gen;
-        },
-        onNeedKeyframe: triggerDebouncedKeyframe,
-        onFallback: () => {
-          if (cancelled) return;
-          webcodecsFallback = true;
-          decoderMode = "RGBA";
-        },
-        onError: (err) => {
-          if (cancelled) return;
-          streamError = err instanceof Error ? err.message : String(err);
-        },
-        isCancelled: () => cancelled,
-        signal: ctrl.signal,
-      });
-
-      return () => {
-        cancelled = true;
-        ctrl.abort();
-        if (activeWcPlayer === player) activeWcPlayer = null;
-        player.dispose();
+    return stream.startPump({
+      canvas: el,
+      peerId,
+      useH264,
+      isActive: () => active,
+      onFrame: (info) => {
+        streamError = null;
+        applyVideoAspectResize(info.width, info.height);
+      },
+      onError: (err) => {
+        streamError = err instanceof Error ? err.message : String(err);
+      },
+      onTeardown: () => {
         clearInputQueueState();
-        imageDataCache = null;
         if (status?.allow_control !== false) {
           void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
         }
-      };
-    }
-
-    decoderMode = "RGBA";
-    void runScreenFramePump({
-      initialSeq: 0,
-      fetchFrame: (afterSeq, timeoutMs, signal) => api.fetchScreenFrame(afterSeq, timeoutMs, signal),
-      parseFrame: parseBinaryFrame,
-      paintFrame: (decoded) => paintFrame(decoded.width, decoded.height, decoded.rgba),
-      onPainted: (decoded, fps) => {
-        frameSeq = decoded.seq;
-        frameWidth = decoded.width;
-        frameHeight = decoded.height;
-        streamError = null;
-        applyVideoAspectResize(decoded.width, decoded.height);
-        if (fps !== null) measuredFps = fps;
       },
-      onError: (err) => {
-        if (cancelled) return;
-        streamError = err instanceof Error ? err.message : String(err);
-      },
-      isCancelled: () => cancelled,
-      signal: ctrl.signal,
     });
-
-    return () => {
-      cancelled = true;
-      ctrl.abort();
-      clearInputQueueState();
-      imageDataCache = null;
-      if (status?.allow_control !== false) {
-        void api.sendRemoteInput({ events: [{ kind: "release_all" }] }).catch(() => {});
-      }
-    };
   });
 
   // Track canvas bounding box for crisp pointer coordinate projection.
   $effect(() => {
     const el = canvasEl;
-    void frameWidth;
-    void frameHeight;
+    void stream.frameWidth;
+    void stream.frameHeight;
     cachedCanvasBox = null;
     if (!el) return;
     const refreshBox = () => {
@@ -1028,17 +816,7 @@
   });
 
   // Tauri native drag-and-drop directly onto the mirrored phone (disabled for AirPlay).
-  $effect(() => {
-    const peerId = activePeerId;
-    if (!peerId || isAirPlay) {
-      dragOver = false;
-      return;
-    }
-    return listenFileDrops(
-      (paths) => void sendDroppedPaths(paths, peerId),
-      (over) => (dragOver = over),
-    );
-  });
+  $effect(() => fileDrop.bindTauriDrops());
 
   // Watch AirPlay receiver & synthetic session lifecycle for clean attach and teardown.
   $effect(() => {
@@ -1190,19 +968,23 @@
     const onHashChange = () => {
       const parsed = parsePhoneMirrorHash(location.hash);
       if (parsed.isMirror && parsed.peerId) {
+        const peerChanged =
+          parsed.peerId !== targetPeerId || parsed.autoAttach !== targetAutoAttach;
         targetPeerId = parsed.peerId;
         if (parsed.peerName) targetPeerName = parsed.peerName;
         targetAutoAttach = parsed.autoAttach;
-        peerSwitchSeq += 1;
+        if (peerChanged) {
+          peerSwitchSeq += 1;
+        }
       }
     };
 
     const onWinResize = () => {
-      if (Date.now() < selfResizeUntilMs || frameWidth <= 0 || frameHeight <= 0) return;
+      if (Date.now() < selfResizeUntilMs || stream.frameWidth <= 0 || stream.frameHeight <= 0) return;
       if (resizeTimer !== null) clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         resizeTimer = null;
-        if (Date.now() < selfResizeUntilMs || frameWidth <= 0 || frameHeight <= 0) return;
+        if (Date.now() < selfResizeUntilMs || stream.frameWidth <= 0 || stream.frameHeight <= 0) return;
         const curW = window.innerWidth;
         const curH = window.innerHeight;
         const dw = Math.abs(curW - lastKnownWinW);
@@ -1210,8 +992,8 @@
         if (dw <= 12 && dh <= 12) return;
         const basis: "width" | "height" = dw >= dh ? "width" : "height";
         const next = computeAspectLockedWindowSize(
-          frameWidth,
-          frameHeight,
+          stream.frameWidth,
+          stream.frameHeight,
           curW,
           curH,
           currentChromeHeight(),
@@ -1231,16 +1013,16 @@
 
     const onVis = () => {
       pageHidden = document.hidden;
-      if (document.hidden && canControl) {
-        sendImmediate([{ kind: "release_all" }]);
+      if (document.hidden) {
+        isImeComposing = false;
+        releaseInputOnFocusLoss();
       }
     };
 
     const onBlur = () => {
+      isImeComposing = false;
       canvasFocused = false;
-      dragAnchor = null;
-      dragLastMapped = null;
-      if (canControl) sendImmediate([{ kind: "release_all" }]);
+      releaseInputOnFocusLoss();
     };
 
     const onDocPointerDown = (e: PointerEvent) => {
@@ -1284,23 +1066,10 @@
   class="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)] select-none"
   role="region"
   aria-label="手机投屏小窗"
-  ondragenter={(e) => {
-    if (!activePeerId || isAirPlay) return;
-    e.preventDefault();
-    htmlDragDepth += 1;
-    dragOver = true;
-  }}
-  ondragover={(e) => {
-    if (!activePeerId || isAirPlay) return;
-    e.preventDefault();
-    dragOver = true;
-  }}
-  ondragleave={() => {
-    if (!activePeerId || isAirPlay) return;
-    htmlDragDepth = Math.max(0, htmlDragDepth - 1);
-    if (htmlDragDepth === 0) dragOver = false;
-  }}
-  ondrop={(e) => void onShellDrop(e)}
+  ondragenter={(e) => fileDrop.onDragEnter(e)}
+  ondragover={(e) => fileDrop.onDragOver(e)}
+  ondragleave={() => fileDrop.onDragLeave()}
+  ondrop={(e) => void fileDrop.onDrop(e)}
 >
   <header
     bind:this={topBarEl}
@@ -1310,14 +1079,14 @@
     <div class="flex min-w-0 flex-1 items-center gap-1.5" data-tauri-drag-region>
       <span class="dot" data-state={statusDotState}></span>
       <span class="truncate text-[12px] font-semibold" data-tauri-drag-region>{displayPeerName}</span>
-      {#if frameWidth > 0 && frameHeight > 0}
+      {#if stream.frameWidth > 0 && stream.frameHeight > 0}
         <span class="mono rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] border border-[var(--line-2)]">
-          {frameWidth}×{frameHeight}
+          {stream.frameWidth}×{stream.frameHeight}
         </span>
       {/if}
       {#if active}
         <span class="mono rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--fg-2)] border border-[var(--line-2)]">
-          {measuredFps} FPS · {decoderMode === "HW/WebCodecs" ? "H264" : "RGBA"}
+          {stream.measuredFps} FPS · {stream.decoderMode === "HW/WebCodecs" ? "H264" : "RGBA"}
         </span>
       {/if}
       {#if readOnly}
@@ -1588,7 +1357,7 @@
       </div>
     {/if}
 
-    {#if dragOver && !isAirPlay}
+    {#if fileDrop.dragOver && !isAirPlay}
       <div
         data-testid="mirror-drop-overlay"
         class="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[var(--accent)] bg-black/75 px-4 text-center text-xs font-medium text-white backdrop-blur-xs"
@@ -1631,7 +1400,7 @@
           <Icon name="refresh" size={12} />重新连接
         </button>
       </div>
-    {:else if frameSeq === 0}
+    {:else if stream.frameSeq === 0}
       <div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/60 text-xs text-white/80">
         <Icon name="smartphone" size={20} />
         <span>{isAirPlay ? `正在等待 ${displayPeerName} 屏幕镜像连接…` : `正在连接 ${displayPeerName} 画面…`}</span>

@@ -246,6 +246,8 @@ pub fn should_forward_event_to_window(label: &str, visible: bool, event_type: &s
                 | "device.updated"
                 | "device.removed"
                 | "input.changed"
+                | "system.changed"
+                | "pairing.changed"
                 | "transfers.changed"
                 | "settings.changed"
         );
@@ -270,6 +272,51 @@ fn emit_to_all_windows<S: Serialize + Clone>(app: &AppHandle, channel: &str, pay
     }
 }
 
+/// Monotonic generation signal used to interrupt an active SSE connection or
+/// backoff sleep immediately on explicit reconnect without leaving stale permits.
+#[derive(Debug)]
+pub struct ReconnectSignal {
+    tx: tokio::sync::watch::Sender<u64>,
+    _keepalive: tokio::sync::watch::Receiver<u64>,
+}
+
+impl Default for ReconnectSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReconnectSignal {
+    pub fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        Self { tx, _keepalive: rx }
+    }
+
+    pub fn trigger(&self) -> u64 {
+        let mut next = 0;
+        self.tx.send_modify(|v| {
+            *v = v.wrapping_add(1);
+            next = *v;
+        });
+        next
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+}
+
+async fn wait_for_reconnect(rx: &mut tokio::sync::watch::Receiver<u64>, since_gen: u64) {
+    loop {
+        if *rx.borrow_and_update() != since_gen {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Run the single connection for the life of the app. `on_link` and `on_frame`
 /// dispatch directly in Rust (tray state, notifications, drag badge) without
 /// double-JSON round-trips; events are only forwarded to currently visible
@@ -279,7 +326,7 @@ pub async fn run<T, L, F>(
     port: u16,
     mut get_token: T,
     cell: std::sync::Arc<LinkStateCell>,
-    reconnect_notify: std::sync::Arc<tokio::sync::Notify>,
+    reconnect: std::sync::Arc<ReconnectSignal>,
     mut on_link: L,
     mut on_frame: F,
 ) where
@@ -289,7 +336,9 @@ pub async fn run<T, L, F>(
 {
     let mut last_seq: Option<u64> = None;
     let mut attempt: usize = 0;
+    let mut reconnect_rx = reconnect.subscribe();
     loop {
+        let seen_gen = *reconnect_rx.borrow_and_update();
         // Re-read token BEFORE signaling Resyncing/Connecting so any consumer
         // reacting to the state transition sees the updated daemon token.
         let token = get_token();
@@ -310,12 +359,17 @@ pub async fn run<T, L, F>(
             &mut last_seq,
             &mut attempt,
             &cell,
+            &mut reconnect_rx,
+            seen_gen,
             &mut on_link,
             &mut on_frame,
         )
         .await
         {
-            // Ok is Infallible: connect only returns via Err(StreamEnd).
+            Ok(()) => {
+                attempt = 0;
+                tracing::info!("SSE active connection interrupted by reconnect trigger");
+            }
             Err(end) => {
                 if matches!(end, StreamEnd::AuthFailed(_)) {
                     // Daemon may have rotated its token on restart; refresh immediately.
@@ -330,7 +384,7 @@ pub async fn run<T, L, F>(
                 emit_to_all_windows(&app, LINK_DETAIL_CHANNEL, &cell.detail());
                 let delay = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
                 attempt += 1;
-                if wait_backoff_or_notify(delay, &reconnect_notify).await {
+                if wait_backoff_or_reconnect(delay, &mut reconnect_rx, seen_gen).await {
                     attempt = 0;
                     tracing::info!("SSE reconnect woken immediately by notify");
                 }
@@ -339,10 +393,14 @@ pub async fn run<T, L, F>(
     }
 }
 
-async fn wait_backoff_or_notify(delay_ms: u64, reconnect_notify: &tokio::sync::Notify) -> bool {
+async fn wait_backoff_or_reconnect(
+    delay_ms: u64,
+    rx: &mut tokio::sync::watch::Receiver<u64>,
+    since_gen: u64,
+) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
-        _ = reconnect_notify.notified() => true,
+        _ = wait_for_reconnect(rx, since_gen) => true,
     }
 }
 
@@ -498,6 +556,7 @@ where
     }
 }
 
+#[cfg(test)]
 async fn connect_with<S>(
     port: u16,
     token: &str,
@@ -507,18 +566,61 @@ async fn connect_with<S>(
 where
     S: FnMut(SinkEvent),
 {
-    connect_with_deadlines(
+    match connect_with_deadlines(
         port,
         token,
         last_seq,
         SSE_HANDSHAKE_TIMEOUT,
         SSE_IDLE_TIMEOUT,
+        None,
         frame_sink,
     )
     .await
+    {
+        Err(end) => Err(end),
+        Ok(()) => unreachable!("connect_with has no reconnect signal"),
+    }
 }
 
 async fn connect_with_deadlines<S>(
+    port: u16,
+    token: &str,
+    last_seq: &mut Option<u64>,
+    handshake_timeout: Duration,
+    idle_timeout: Duration,
+    reconnect: Option<(&mut tokio::sync::watch::Receiver<u64>, u64)>,
+    frame_sink: S,
+) -> Result<(), StreamEnd>
+where
+    S: FnMut(SinkEvent),
+{
+    let fut = connect_inner(
+        port,
+        token,
+        last_seq,
+        handshake_timeout,
+        idle_timeout,
+        frame_sink,
+    );
+    match reconnect {
+        Some((rx, since_gen)) => {
+            tokio::select! {
+                biased;
+                _ = wait_for_reconnect(rx, since_gen) => Ok(()),
+                res = fut => match res {
+                    Ok(inf) => match inf {},
+                    Err(end) => Err(end),
+                },
+            }
+        }
+        None => match fut.await {
+            Ok(inf) => match inf {},
+            Err(end) => Err(end),
+        },
+    }
+}
+
+async fn connect_inner<S>(
     port: u16,
     token: &str,
     last_seq: &mut Option<u64>,
@@ -614,27 +716,37 @@ async fn connect<L, F>(
     last_seq: &mut Option<u64>,
     attempt: &mut usize,
     cell: &std::sync::Arc<LinkStateCell>,
+    reconnect_rx: &mut tokio::sync::watch::Receiver<u64>,
+    since_gen: u64,
     on_link: &mut L,
     on_frame: &mut F,
-) -> Result<std::convert::Infallible, StreamEnd>
+) -> Result<(), StreamEnd>
 where
     L: FnMut(&AppHandle, LinkState),
     F: FnMut(&AppHandle, &WireEvent) -> bool,
 {
-    connect_with(port, token, last_seq, |ev| match ev {
-        SinkEvent::Established => {
-            *attempt = 0;
-            cell.set(LinkState::Live);
-            on_link(app, LinkState::Live);
-            emit_to_all_windows(app, LINK_CHANNEL, &LinkState::Live);
-            emit_to_all_windows(app, LINK_DETAIL_CHANNEL, &cell.detail());
-        }
-        SinkEvent::Frame(ev) => {
-            if on_frame(app, &ev) {
-                emit_to_visible(app, EVENT_CHANNEL, &ev);
+    connect_with_deadlines(
+        port,
+        token,
+        last_seq,
+        SSE_HANDSHAKE_TIMEOUT,
+        SSE_IDLE_TIMEOUT,
+        Some((reconnect_rx, since_gen)),
+        |ev| match ev {
+            SinkEvent::Established => {
+                *attempt = 0;
+                cell.set(LinkState::Live);
+                on_link(app, LinkState::Live);
+                emit_to_all_windows(app, LINK_CHANNEL, &LinkState::Live);
+                emit_to_all_windows(app, LINK_DETAIL_CHANNEL, &cell.detail());
             }
-        }
-    })
+            SinkEvent::Frame(ev) => {
+                if on_frame(app, &ev) {
+                    emit_to_visible(app, EVENT_CHANNEL, &ev);
+                }
+            }
+        },
+    )
     .await
 }
 
@@ -740,6 +852,8 @@ mod tests {
             "device.updated",
             "device.removed",
             "input.changed",
+            "system.changed",
+            "pairing.changed",
             "transfers.changed",
             "settings.changed",
         ] {
@@ -753,8 +867,6 @@ mod tests {
             "activity.changed",
             "inbox.changed",
             "layout.changed",
-            "pairing.changed",
-            "system.changed",
         ] {
             assert!(
                 !should_forward_event_to_window(panel, false, filtered),
@@ -1005,6 +1117,7 @@ mod established_tests {
             &mut last_seq,
             Duration::from_millis(25),
             Duration::from_secs(1),
+            None,
             |_| {},
         )
         .await
@@ -1057,6 +1170,7 @@ mod established_tests {
             &mut last_seq,
             Duration::from_secs(1),
             Duration::from_millis(25),
+            None,
             |ev| events.push(ev),
         )
         .await;
@@ -1172,14 +1286,16 @@ mod established_tests {
 
     #[tokio::test]
     async fn reconnect_notify_wakes_backoff_immediately() {
-        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
-        let trigger = notify.clone();
+        let signal = std::sync::Arc::new(ReconnectSignal::new());
+        let mut rx = signal.subscribe();
+        let since_gen = *rx.borrow_and_update();
+        let trigger = signal.clone();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(15)).await;
-            trigger.notify_one();
+            trigger.trigger();
         });
         let started = std::time::Instant::now();
-        let woken = wait_backoff_or_notify(10_000, &notify).await;
+        let woken = wait_backoff_or_reconnect(10_000, &mut rx, since_gen).await;
         assert!(woken, "notify must wake backoff sleep before 10s elapses");
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -1187,5 +1303,67 @@ mod established_tests {
             started.elapsed()
         );
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_connect_is_interrupted_promptly_without_stale_backoff_permit() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Accept connection and stall indefinitely before sending HTTP status.
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let signal = std::sync::Arc::new(ReconnectSignal::new());
+        let mut rx = signal.subscribe();
+        let since_gen = *rx.borrow_and_update();
+        let trigger = signal.clone();
+        let trigger_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            trigger.trigger();
+        });
+
+        let mut last_seq = None;
+        let started = std::time::Instant::now();
+        let res = connect_with_deadlines(
+            port,
+            "tok",
+            &mut last_seq,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Some((&mut rx, since_gen)),
+            |_| {},
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "stalled connect must exit via reconnect trigger, got {res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled connect interrupt took {:?}",
+            started.elapsed()
+        );
+        trigger_task.await.unwrap();
+        server.abort();
+
+        // Advance generation snapshot as `events::run` does at the start of the
+        // next iteration; subsequent backoff must NOT consume a stale permit.
+        let next_gen = *rx.borrow_and_update();
+        assert_eq!(next_gen, since_gen + 1);
+        let backoff_started = std::time::Instant::now();
+        let woken = wait_backoff_or_reconnect(70, &mut rx, next_gen).await;
+        assert!(
+            !woken,
+            "stale reconnect trigger must not skip subsequent backoff"
+        );
+        assert!(
+            backoff_started.elapsed() >= Duration::from_millis(40),
+            "backoff elapsed too quickly: {:?}",
+            backoff_started.elapsed()
+        );
     }
 }

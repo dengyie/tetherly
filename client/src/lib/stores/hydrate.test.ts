@@ -129,4 +129,32 @@ describe("hydrateCoreSnapshot", () => {
     expect(events).toHaveLength(0);
     expect(normalizeRestInput({ seat: "remote", channel_open: true, active_peer: "p1" }, null).cursor_here).toBe(false);
   });
+
+  it("applies only non-stale core slices when a slice mutated while REST hydration was in flight", async () => {
+    const events: ServerEvent[] = [];
+    const devList = [{ id: "d1", name: "PEER" }];
+    const inp = { seat: "local", channel_open: false, peer: null, role: null, cursor_here: true };
+    const coreApi: CoreSnapshotApi = {
+      system: async () => sys,
+      devices: async () => devList as never,
+      pairing: async () => pairing,
+      input: async () => inp,
+    };
+
+    const ok = await hydrateCoreSnapshot(
+      coreApi,
+      (slice) => slice === "system" || slice === "devices",
+      (e) => events.push(e),
+      77,
+    );
+    expect(ok).toBe(true);
+    expect(events.map((e) => e.type)).toEqual(["pairing.changed", "input.changed"]);
+    expect(events[0]?.data).toBe(pairing);
+
+    // When every slice mutated in flight, emits nothing and returns false
+    const events2: ServerEvent[] = [];
+    const ok2 = await hydrateCoreSnapshot(coreApi, (slice) => slice !== undefined, (e) => events2.push(e), 78);
+    expect(ok2).toBe(false);
+    expect(events2).toHaveLength(0);
+  });
 });

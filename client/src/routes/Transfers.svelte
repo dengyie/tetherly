@@ -45,12 +45,14 @@
     if (!sendPeer && onlinePeers.length > 0) sendPeer = onlinePeers[0].id;
   });
 
+  let disposed = false;
   let loading = false;
   let queued = false;
   let dirtyWhileHidden = false;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function loadAll() {
+    if (disposed) return;
     if (loading) {
       queued = true;
       return;
@@ -63,13 +65,14 @@
         api.outbox().catch(() => null),
         api.autoAcceptPolicy().catch(() => null),
       ]);
+      if (disposed) return;
       if (sh && Array.isArray(sh.mine)) shelf = sh;
       if (of && Array.isArray(of.offers)) offers = of;
       if (ob && Array.isArray(ob.entries)) outbox = ob;
       if (aa && typeof aa.enabled === "boolean") autoAccept = aa;
     } finally {
       loading = false;
-      if (queued) {
+      if (!disposed && queued) {
         queued = false;
         scheduleLoad();
       }
@@ -77,6 +80,7 @@
   }
 
   function scheduleLoad() {
+    if (disposed) return;
     if (typeof document !== "undefined" && document.hidden) {
       dirtyWhileHidden = true;
       return;
@@ -84,7 +88,7 @@
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
-      void loadAll();
+      if (!disposed) void loadAll();
     }, 250);
   }
 
@@ -95,16 +99,21 @@
   });
 
   $effect(() => {
-    if (typeof document === "undefined") return;
     const onVis = () => {
-      if (!document.hidden && dirtyWhileHidden) {
+      if (typeof document !== "undefined" && !document.hidden && dirtyWhileHidden) {
         dirtyWhileHidden = false;
         scheduleLoad();
       }
     };
-    document.addEventListener("visibilitychange", onVis);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
+    }
     return () => {
-      document.removeEventListener("visibilitychange", onVis);
+      disposed = true;
+      queued = false;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
       if (debounceTimer) {
         clearTimeout(debounceTimer);
         debounceTimer = null;
@@ -115,18 +124,19 @@
   async function addPaths(paths: string[]) {
     try {
       const r = await api.addShelf(paths);
+      if (disposed) return;
       if (r.added.length > 0) pushToast(`已加入共享架 ${r.added.length} 个文件`, "success");
       for (const e of r.errors.slice(0, 3)) pushToast(e, "error", 6000);
       await loadAll();
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : String(e), "error");
+      if (!disposed) pushToast(e instanceof Error ? e.message : String(e), "error");
     }
   }
   $effect(() => listenFileDrops((p) => void addPaths(p), (o) => (dropOver = o)));
 
   async function submitDirectSend() {
     const path = sendPath.trim();
-    if (!path || sending) return;
+    if (disposed || !path || sending) return;
     sending = true;
     await withToast(async () => {
       if (isTauri()) {
@@ -136,12 +146,14 @@
             "stage_send_files",
             { paths: [path] },
           );
+          if (disposed) return;
           if (staged.length > 0) {
             await api.sendClientFile({
               name: staged[0].name,
               staged_rel: staged[0].staged_rel,
               peer: sendPeer || undefined,
             });
+            if (disposed) return;
             sendPath = "";
             await loadAll();
             return;
@@ -149,6 +161,7 @@
         }
       }
       await api.sendFile({ path, peer: sendPeer || undefined });
+      if (disposed) return;
       sendPath = "";
       await loadAll();
     }, "已发起文件发送");
@@ -156,10 +169,11 @@
   }
 
   async function sendClientFiles(files: File[]) {
-    if (files.length === 0 || sending) return;
+    if (disposed || files.length === 0 || sending) return;
     sending = true;
     try {
       const res = await uploadInlineClientFiles(api, files, sendPeer || undefined);
+      if (disposed) return;
       for (const file of res.oversized) {
         pushToast(`${file.name} 超过 ${MAX_INLINE_TRANSFER_MB} MiB 浏览器直传限制，请填写本地路径或拖入共享架`, "warning", 5000);
       }
@@ -171,7 +185,9 @@
       }
     } finally {
       sending = false;
-      await loadAll();
+      if (!disposed) {
+        await loadAll();
+      }
     }
   }
 

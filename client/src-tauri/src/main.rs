@@ -23,9 +23,17 @@ pub mod trayui;
 #[cfg(windows)]
 mod traywin;
 
-use tauri::{AppHandle, Listener, Manager, State};
+use tauri::{AppHandle, Emitter, Listener, Manager, State};
 
 use crate::trayui::TrayUi;
+
+pub const FULLSCREEN_CHANNEL: &str = "tetherly://fullscreen";
+
+static MAIN_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sync_fullscreen_flag(flag: &std::sync::atomic::AtomicBool, next: bool) -> bool {
+    flag.swap(next, std::sync::atomic::Ordering::SeqCst) != next
+}
 
 /// Wire constant shared with the SPA (client/src/lib/transport/traybridge.ts):
 /// the tray panel window emits its actions on this channel.
@@ -326,10 +334,10 @@ fn link_state(
 fn trigger_reconnect(
     daemon: &Daemon,
     events: &events::LinkStateCell,
-    notify: &tokio::sync::Notify,
+    reconnect: &events::ReconnectSignal,
 ) -> events::LinkDetail {
     let _ = daemon.refresh_token();
-    notify.notify_one();
+    reconnect.trigger();
     events.detail()
 }
 
@@ -344,9 +352,9 @@ fn daemon_link_detail(
 fn reconnect_daemon(
     daemon: State<'_, Daemon>,
     events: State<'_, std::sync::Arc<events::LinkStateCell>>,
-    notify: State<'_, std::sync::Arc<tokio::sync::Notify>>,
+    reconnect: State<'_, std::sync::Arc<events::ReconnectSignal>>,
 ) -> events::LinkDetail {
-    trigger_reconnect(&daemon, &events, &notify)
+    trigger_reconnect(&daemon, &events, &reconnect)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -595,7 +603,7 @@ fn restart_daemon_os_blocking() -> RestartOutcome {
 async fn restart_daemon_service_inner(
     daemon: &Daemon,
     events: &events::LinkStateCell,
-    notify: &tokio::sync::Notify,
+    reconnect: &events::ReconnectSignal,
 ) -> serde_json::Value {
     let outcome = tokio::task::spawn_blocking(restart_daemon_os_blocking)
         .await
@@ -607,7 +615,7 @@ async fn restart_daemon_service_inner(
     if outcome.ok {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
-    let _ = trigger_reconnect(daemon, events, notify);
+    let _ = trigger_reconnect(daemon, events, reconnect);
     serde_json::json!({
         "ok": outcome.ok,
         "method": outcome.method,
@@ -619,9 +627,9 @@ async fn restart_daemon_service_inner(
 async fn restart_daemon_service(
     daemon: State<'_, Daemon>,
     events: State<'_, std::sync::Arc<events::LinkStateCell>>,
-    notify: State<'_, std::sync::Arc<tokio::sync::Notify>>,
+    reconnect: State<'_, std::sync::Arc<events::ReconnectSignal>>,
 ) -> Result<serde_json::Value, String> {
-    Ok(restart_daemon_service_inner(&daemon, &events, &notify).await)
+    Ok(restart_daemon_service_inner(&daemon, &events, &reconnect).await)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -848,9 +856,23 @@ async fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn take_pending_nav() -> Option<String> {
+    trayui::take_pending_nav()
+}
+
+#[tauri::command]
+fn get_fullscreen(app: AppHandle) -> bool {
+    app.get_webview_window(trayui::MAIN_LABEL)
+        .and_then(|w| w.is_fullscreen().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
 fn set_fullscreen(app: AppHandle, fullscreen: bool) -> Result<(), String> {
     if let Some(w) = app.get_webview_window(trayui::MAIN_LABEL) {
         w.set_fullscreen(fullscreen).map_err(|e| e.to_string())?;
+        MAIN_FULLSCREEN.store(fullscreen, std::sync::atomic::Ordering::SeqCst);
+        let _ = app.emit_to(trayui::MAIN_LABEL, FULLSCREEN_CHANNEL, fullscreen);
     }
     Ok(())
 }
@@ -929,39 +951,74 @@ fn remember_mirror_launch(
     true
 }
 
+fn clear_mirror_sessions(seen: &std::sync::Mutex<std::collections::VecDeque<String>>) {
+    if let Ok(mut guard) = seen.lock() {
+        guard.clear();
+    }
+}
+
 fn forget_mirror_sessions_on_idle(
     seen: &std::sync::Mutex<std::collections::VecDeque<String>>,
     ty: &str,
     data: &serde_json::Value,
 ) {
-    if ty != "diagnostic" || data.get("kind").and_then(|v| v.as_str()) != Some("remote_session") {
+    if ty == "snapshot" {
+        clear_mirror_sessions(seen);
         return;
     }
-    let Some(payload) = data.get("payload").and_then(|v| v.as_object()) else {
-        return;
-    };
-    let is_idle = payload.get("active").and_then(|v| v.as_bool()) == Some(false)
-        || matches!(payload.get("phase").and_then(|v| v.as_str()), Some("idle"))
-        || matches!(payload.get("state").and_then(|v| v.as_str()), Some("idle"));
-    if !is_idle {
+    if ty != "diagnostic" {
         return;
     }
-    let sid = payload
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let is_airplay = payload.get("peer_id").and_then(|v| v.as_str()) == Some("airplay");
-    if let Ok(mut guard) = seen.lock() {
-        guard.retain(|s| {
-            if sid.is_some_and(|id| s == id) {
-                return false;
+    let kind = data.get("kind").and_then(|v| v.as_str());
+    let payload = data.get("payload").unwrap_or(data).as_object();
+    match kind {
+        Some("airplay_status") => {
+            if payload
+                .and_then(|p| p.get("running"))
+                .and_then(|v| v.as_bool())
+                == Some(false)
+            {
+                clear_mirror_sessions(seen);
             }
-            if is_airplay && s.starts_with("rs_airplay") {
-                return false;
+        }
+        Some("screen_state_changed") => {
+            if payload
+                .and_then(|p| p.get("state"))
+                .and_then(|v| v.as_str())
+                == Some("idle")
+            {
+                clear_mirror_sessions(seen);
             }
-            true
-        });
+        }
+        Some("remote_session") => {
+            let Some(payload) = payload else {
+                return;
+            };
+            let is_idle = payload.get("active").and_then(|v| v.as_bool()) == Some(false)
+                || matches!(payload.get("phase").and_then(|v| v.as_str()), Some("idle"))
+                || matches!(payload.get("state").and_then(|v| v.as_str()), Some("idle"));
+            if !is_idle {
+                return;
+            }
+            let sid = payload
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_airplay = payload.get("peer_id").and_then(|v| v.as_str()) == Some("airplay");
+            if let Ok(mut guard) = seen.lock() {
+                guard.retain(|s| {
+                    if sid.is_some_and(|id| s == id) {
+                        return false;
+                    }
+                    if is_airplay && s.starts_with("rs_airplay") {
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1005,39 +1062,55 @@ fn run() {
             }
         }))
         // Closing "main" or "tray-panel" hides cleanly while keeping WebViews warm.
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if trayui::hide_instead_of_close(window.label()) {
-                    api.prevent_close();
-                    if window.label() == trayui::TRAY_PANEL_LABEL {
-                        trayui::hide_tray_panel(window.app_handle());
-                    } else {
-                        let app = window.app_handle();
-                        if window.is_fullscreen().unwrap_or(false) {
-                            let _ = window.set_fullscreen(false);
-                        }
-                        trayui::set_window_visible_cached(app, trayui::MAIN_LABEL, false);
-                        #[cfg(windows)]
-                        if let Some(wv) = app.get_webview_window(trayui::MAIN_LABEL) {
-                            traywin::hide_windows_window(&wv);
-                        } else {
-                            let _ = window.hide();
-                        }
-                        #[cfg(not(windows))]
-                        let _ = window.hide();
-                        #[cfg(target_os = "macos")]
-                        traymac::set_policy_if_needed(app, true);
-                        tracing::info!("main window: close -> hide");
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Resized(_) if window.label() == trayui::MAIN_LABEL => {
+                if let Ok(fs) = window.is_fullscreen() {
+                    if sync_fullscreen_flag(&MAIN_FULLSCREEN, fs) {
+                        let _ =
+                            window
+                                .app_handle()
+                                .emit_to(trayui::MAIN_LABEL, FULLSCREEN_CHANNEL, fs);
                     }
                 }
             }
+            tauri::WindowEvent::CloseRequested { api, .. }
+                if trayui::hide_instead_of_close(window.label()) =>
+            {
+                api.prevent_close();
+                if window.label() == trayui::TRAY_PANEL_LABEL {
+                    trayui::hide_tray_panel(window.app_handle());
+                } else {
+                    let app = window.app_handle();
+                    let was_fs = window.is_fullscreen().unwrap_or(false);
+                    if was_fs {
+                        let _ = window.set_fullscreen(false);
+                    }
+                    if was_fs || sync_fullscreen_flag(&MAIN_FULLSCREEN, false) {
+                        MAIN_FULLSCREEN.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let _ = app.emit_to(trayui::MAIN_LABEL, FULLSCREEN_CHANNEL, false);
+                    }
+                    trayui::set_window_visible_cached(app, trayui::MAIN_LABEL, false);
+                    #[cfg(windows)]
+                    if let Some(wv) = app.get_webview_window(trayui::MAIN_LABEL) {
+                        traywin::hide_windows_window(&wv);
+                    } else {
+                        let _ = window.hide();
+                    }
+                    #[cfg(not(windows))]
+                    let _ = window.hide();
+                    #[cfg(target_os = "macos")]
+                    traymac::set_policy_if_needed(app, true);
+                    tracing::info!("main window: close -> hide");
+                }
+            }
+            _ => {}
         })
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_deep_link::init())
         .manage(daemon)
         .manage(std::sync::Arc::new(events::LinkStateCell::default()))
-        .manage(std::sync::Arc::new(tokio::sync::Notify::new()))
+        .manage(std::sync::Arc::new(events::ReconnectSignal::new()))
         .manage(trayowner::Claimed(std::sync::atomic::AtomicBool::new(
             false,
         )))
@@ -1054,7 +1127,9 @@ fn run() {
             daemon_info,
             autostart_status,
             set_autostart,
+            get_fullscreen,
             set_fullscreen,
+            take_pending_nav,
             stage_send_files,
             get_shell_prefs,
             set_shell_prefs,
@@ -1114,13 +1189,15 @@ fn run() {
                 .state::<std::sync::Arc<events::LinkStateCell>>()
                 .inner()
                 .clone();
-            let reconnect_notify = handle
-                .state::<std::sync::Arc<tokio::sync::Notify>>()
+            let reconnect_signal = handle
+                .state::<std::sync::Arc<events::ReconnectSignal>>()
                 .inner()
                 .clone();
             let sse_app = handle.clone();
-            let seen_mirror_sessions =
-                std::sync::Mutex::new(std::collections::VecDeque::<String>::new());
+            let seen_mirror_sessions = std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::<String>::new(),
+            ));
+            let seen_mirror_sessions_link = seen_mirror_sessions.clone();
             tauri::async_runtime::spawn(events::run(
                 sse_app.clone(),
                 port,
@@ -1129,11 +1206,12 @@ fn run() {
                     move || tok_app.state::<Daemon>().refresh_token()
                 },
                 cell,
-                reconnect_notify,
+                reconnect_signal,
                 move |app, link| {
                     let up = matches!(link, events::LinkState::Live | events::LinkState::Resyncing);
                     if matches!(link, events::LinkState::Offline) {
                         dragbadge::apply(app, dragbadge::Carry::Inactive);
+                        clear_mirror_sessions(&seen_mirror_sessions_link);
                     }
                     let reason = app
                         .state::<std::sync::Arc<events::LinkStateCell>>()
@@ -1402,7 +1480,7 @@ fn run() {
             handle.listen(trayui::RECONNECT_REQUEST, move |_| {
                 let d = reconnect_act.state::<Daemon>();
                 let ev = reconnect_act.state::<std::sync::Arc<events::LinkStateCell>>();
-                let n = reconnect_act.state::<std::sync::Arc<tokio::sync::Notify>>();
+                let n = reconnect_act.state::<std::sync::Arc<events::ReconnectSignal>>();
                 let detail = trigger_reconnect(&d, &ev, &n);
                 tracing::info!(state = %detail.state, "tray menu: reconnect daemon triggered");
             });
@@ -1412,7 +1490,7 @@ fn run() {
                 tauri::async_runtime::spawn(async move {
                     let d = app.state::<Daemon>();
                     let ev = app.state::<std::sync::Arc<events::LinkStateCell>>();
-                    let n = app.state::<std::sync::Arc<tokio::sync::Notify>>();
+                    let n = app.state::<std::sync::Arc<events::ReconnectSignal>>();
                     let res = restart_daemon_service_inner(&d, &ev, &n).await;
                     if res["ok"].as_bool() == Some(true) {
                         tracing::info!(
@@ -1766,6 +1844,43 @@ mod tests {
         });
         forget_mirror_sessions_on_idle(&seen, "diagnostic", &idle);
         assert!(remember_mirror_launch(&seen, "rs_airplay_7"));
+
+        // snapshot clears all seen mirror sessions
+        assert!(!remember_mirror_launch(&seen, "rs_airplay_7"));
+        forget_mirror_sessions_on_idle(&seen, "snapshot", &serde_json::json!({}));
+        assert!(remember_mirror_launch(&seen, "rs_airplay_7"));
+
+        // airplay_status(running: false) clears seen mirror sessions
+        assert!(!remember_mirror_launch(&seen, "rs_airplay_7"));
+        forget_mirror_sessions_on_idle(
+            &seen,
+            "diagnostic",
+            &serde_json::json!({"kind": "airplay_status", "payload": {"running": false}}),
+        );
+        assert!(remember_mirror_launch(&seen, "rs_airplay_7"));
+
+        // screen_state_changed(state: "idle") clears seen mirror sessions
+        assert!(!remember_mirror_launch(&seen, "rs_airplay_7"));
+        forget_mirror_sessions_on_idle(
+            &seen,
+            "diagnostic",
+            &serde_json::json!({"kind": "screen_state_changed", "payload": {"state": "idle"}}),
+        );
+        assert!(remember_mirror_launch(&seen, "rs_airplay_7"));
+
+        // Offline link state helper clears seen mirror sessions
+        assert!(!remember_mirror_launch(&seen, "rs_airplay_7"));
+        clear_mirror_sessions(&seen);
+        assert!(remember_mirror_launch(&seen, "rs_airplay_7"));
+    }
+
+    #[test]
+    fn sync_fullscreen_flag_reports_transitions_only() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(!sync_fullscreen_flag(&flag, false));
+        assert!(sync_fullscreen_flag(&flag, true));
+        assert!(!sync_fullscreen_flag(&flag, true));
+        assert!(sync_fullscreen_flag(&flag, false));
     }
 
     #[test]
