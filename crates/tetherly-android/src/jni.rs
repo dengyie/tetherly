@@ -91,13 +91,29 @@ fn new_jbyte_array<'local>(env: &JNIEnv<'local>, bytes: &[u8]) -> JByteArray<'lo
     }
 }
 
+fn take_and_stop<T>(slot: &Mutex<Option<T>>, stop: impl FnOnce(T)) {
+    let old = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(h) = old {
+        stop(h);
+    }
+}
+
+fn replace_handle<T>(slot: &Mutex<Option<T>>, next: T, stop: impl FnOnce(T)) {
+    let prev = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(next)
+    };
+    if let Some(old) = prev {
+        stop(old);
+    }
+}
+
 fn stop_all_subchannels() {
-    if let Some(rd) = RD_VIEWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        rd.stop();
-    }
-    if let Some(mirror) = MIRROR_HOST.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        mirror.stop();
-    }
+    take_and_stop(&RD_VIEWER, |rd| rd.stop());
+    take_and_stop(&MIRROR_HOST, |mirror| mirror.stop());
 }
 
 fn clean_device_name(device_name: &str) -> &str {
@@ -141,14 +157,9 @@ fn attach_multi_inner(
     let device_id = client.device_id().as_str().to_string();
     let id_pk = client.id_pk();
     stop_all_subchannels();
-    if let Some(old) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        old.stop();
-    }
+    take_and_stop(&SESSION, |old| old.stop());
     let handle = client.start_multi(addrs, pin_digits, false);
-    {
-        let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(handle);
-    }
+    replace_handle(&SESSION, handle, |old| old.stop());
     {
         let mut id = LOCAL_ID.lock().unwrap_or_else(|e| e.into_inner());
         *id = Some((device_id.clone(), id_pk));
@@ -181,14 +192,9 @@ fn attach_host_inner(
     let device_id = client.device_id().as_str().to_string();
     let id_pk = client.id_pk();
     stop_all_subchannels();
-    if let Some(old) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        old.stop();
-    }
+    take_and_stop(&SESSION, |old| old.stop());
     let handle = client.start_multi_with_relay(addrs, relay, pin_digits, false);
-    {
-        let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(handle);
-    }
+    replace_handle(&SESSION, handle, |old| old.stop());
     {
         let mut id = LOCAL_ID.lock().unwrap_or_else(|e| e.into_inner());
         *id = Some((device_id.clone(), id_pk));
@@ -657,9 +663,7 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeStop(
 ) {
     jni_guard((), || {
         stop_all_subchannels();
-        if let Some(handle) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            handle.stop();
-        }
+        take_and_stop(&SESSION, |handle| handle.stop());
     });
 }
 
@@ -698,12 +702,10 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRdStart<'local>(
         let msg = match clone_session() {
             None => "no active control session".to_string(),
             Some(sess) => {
-                if let Some(old) = RD_VIEWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    old.stop();
-                }
+                take_and_stop(&RD_VIEWER, |old| old.stop());
                 match RemoteViewerHandle::start(&sess, preset) {
                     Ok(handle) => {
-                        *RD_VIEWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                        replace_handle(&RD_VIEWER, handle, |old| old.stop());
                         String::new()
                     }
                     Err(e) => e,
@@ -720,9 +722,7 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRdStop(
     _class: JClass<'_>,
 ) {
     jni_guard((), || {
-        if let Some(rd) = RD_VIEWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            rd.stop();
-        }
+        take_and_stop(&RD_VIEWER, |rd| rd.stop());
     });
 }
 
@@ -956,12 +956,10 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeMirrorStart<'local>(
         let msg = match clone_session() {
             None => "no active control session".to_string(),
             Some(sess) => {
-                if let Some(old) = MIRROR_HOST.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    old.stop();
-                }
+                take_and_stop(&MIRROR_HOST, |old| old.stop());
                 match MirrorHostHandle::start(&sess, cfg) {
                     Ok(handle) => {
-                        *MIRROR_HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                        replace_handle(&MIRROR_HOST, handle, |old| old.stop());
                         String::new()
                     }
                     Err(e) => e,
@@ -978,9 +976,7 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeMirrorStop(
     _class: JClass<'_>,
 ) {
     jni_guard((), || {
-        if let Some(mirror) = MIRROR_HOST.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            mirror.stop();
-        }
+        take_and_stop(&MIRROR_HOST, |mirror| mirror.stop());
     });
 }
 

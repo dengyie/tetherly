@@ -150,8 +150,7 @@ impl RemoteViewerHandle {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.stop_notify.notify_waiters();
         self.shared.input_notify.notify_waiters();
-        self.shared.h264_cv.notify_all();
-        self.shared.audio_cv.notify_all();
+        notify_media_waiters(&self.shared);
     }
 
     pub fn state_code(&self) -> i32 {
@@ -226,7 +225,8 @@ impl RemoteViewerHandle {
             if let Some(unit) = guard.frames.pop_front() {
                 return pack_h264_unit(&unit);
             }
-            if self.shared.stop.load(Ordering::Acquire) {
+            let state = self.shared.state.load(Ordering::Acquire);
+            if self.shared.stop.load(Ordering::Acquire) || state == RD_ERROR || state == RD_IDLE {
                 return Vec::new();
             }
             let now = Instant::now();
@@ -261,7 +261,8 @@ impl RemoteViewerHandle {
             if let Some(unit) = guard.chunks.pop_front() {
                 return Some(pack_audio_unit(&unit));
             }
-            if self.shared.stop.load(Ordering::Acquire) {
+            let state = self.shared.state.load(Ordering::Acquire);
+            if self.shared.stop.load(Ordering::Acquire) || state == RD_ERROR || state == RD_IDLE {
                 return None;
             }
             let now = Instant::now();
@@ -449,11 +450,17 @@ fn h264_annex_b_is_idr(data: &[u8]) -> bool {
     false
 }
 
+fn notify_media_waiters(shared: &ViewerShared) {
+    drop(shared.h264.lock().unwrap_or_else(|e| e.into_inner()));
+    shared.h264_cv.notify_all();
+    drop(shared.audio.lock().unwrap_or_else(|e| e.into_inner()));
+    shared.audio_cv.notify_all();
+}
+
 fn set_viewer_error(shared: &ViewerShared, msg: impl Into<String>) {
     *shared.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.into());
     shared.state.store(RD_ERROR, Ordering::Release);
-    shared.h264_cv.notify_all();
-    shared.audio_cv.notify_all();
+    notify_media_waiters(shared);
 }
 
 async fn dial_subchannel(
@@ -801,8 +808,7 @@ async fn run_viewer(
         }
     }
     shared.state.store(RD_IDLE, Ordering::Release);
-    shared.h264_cv.notify_all();
-    shared.audio_cv.notify_all();
+    notify_media_waiters(&shared);
 }
 
 async fn deliver_screen_frame(
@@ -960,4 +966,89 @@ async fn teardown(
         }
     }
     send_close(session, session_id, "viewer stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_viewer(initial_state: i32) -> RemoteViewerHandle {
+        let (ctl_tx, _ctl_rx) = mpsc::channel(1);
+        RemoteViewerHandle {
+            shared: Arc::new(ViewerShared {
+                state: AtomicI32::new(initial_state),
+                last_error: Mutex::new(None),
+                screen_size: Mutex::new((0, 0)),
+                displays: Mutex::new(None),
+                h264: Mutex::new(H264Queue::default()),
+                h264_cv: Condvar::new(),
+                audio: Mutex::new(AudioQueue::default()),
+                audio_cv: Condvar::new(),
+                ctl_tx,
+                input_queue: Mutex::new(VecDeque::new()),
+                input_notify: tokio::sync::Notify::new(),
+                stop: AtomicBool::new(false),
+                stop_notify: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn poll_exits_promptly_when_already_in_error_or_idle() {
+        for state in [RD_ERROR, RD_IDLE] {
+            let viewer = make_test_viewer(state);
+            let t0 = Instant::now();
+            assert!(viewer
+                .poll_h264_packed(0, Duration::from_secs(5))
+                .is_empty());
+            assert!(viewer.poll_audio(0, 5_000).is_none());
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "poll in state {state} slept instead of returning immediately"
+            );
+        }
+    }
+
+    #[test]
+    fn set_viewer_error_wakes_blocked_h264_and_audio_pollers() {
+        let viewer = make_test_viewer(RD_STREAMING);
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            let h264_t = s.spawn(|| viewer.poll_h264_packed(0, Duration::from_secs(5)));
+            let audio_t = s.spawn(|| viewer.poll_audio(0, 5_000));
+            std::thread::sleep(Duration::from_millis(20));
+            set_viewer_error(&viewer.shared, "screen channel failed");
+            assert!(h264_t.join().unwrap().is_empty());
+            assert!(audio_t.join().unwrap().is_none());
+        });
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(viewer.state_code(), RD_ERROR);
+    }
+
+    #[test]
+    fn stop_and_error_never_lose_condvar_wakeups_under_concurrency() {
+        for _ in 0..30 {
+            let viewer_stop = make_test_viewer(RD_CONTROLLING);
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                let h264_t = s.spawn(|| viewer_stop.poll_h264_packed(0, Duration::from_secs(5)));
+                let audio_t = s.spawn(|| viewer_stop.poll_audio(0, 5_000));
+                viewer_stop.stop();
+                assert!(h264_t.join().unwrap().is_empty());
+                assert!(audio_t.join().unwrap().is_none());
+            });
+            assert!(t0.elapsed() < Duration::from_secs(1));
+
+            let viewer_err = make_test_viewer(RD_CONTROLLING);
+            let t1 = Instant::now();
+            std::thread::scope(|s| {
+                let h264_t = s.spawn(|| viewer_err.poll_h264_packed(0, Duration::from_secs(5)));
+                let audio_t = s.spawn(|| viewer_err.poll_audio(0, 5_000));
+                set_viewer_error(&viewer_err.shared, "fatal");
+                assert!(h264_t.join().unwrap().is_empty());
+                assert!(audio_t.join().unwrap().is_none());
+            });
+            assert!(t1.elapsed() < Duration::from_secs(1));
+        }
+    }
 }

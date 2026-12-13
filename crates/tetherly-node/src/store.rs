@@ -94,6 +94,13 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<PathBuf> {
             "private directory must be a real directory",
         ));
     }
+    #[cfg(windows)]
+    if is_windows_reparse_point(dir)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "private directory must not be a reparse point",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -101,6 +108,563 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<PathBuf> {
     }
     #[cfg(windows)]
     set_private_directory_acl(dir)?;
+    fs::canonicalize(dir)
+}
+
+/// Resolve the daemon's update staging directory.
+///
+/// On Windows when running as `NT AUTHORITY\SYSTEM` (`LocalSystem`), self-update
+/// assets must never be staged inside a user-owned `%LOCALAPPDATA%\tetherly\updates`
+/// tree; stage under `%ProgramData%\Tetherly\updates` instead. Elsewhere, use
+/// `<data_dir>/updates`.
+pub fn resolve_system_updates_dir(data_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var_os("ProgramData").map(PathBuf::from);
+        resolve_system_updates_dir_with(
+            data_dir,
+            program_data.as_deref(),
+            crate::cred::process_runs_as_local_system(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_system_updates_dir_with(data_dir, None, false)
+    }
+}
+
+pub(crate) fn resolve_system_updates_dir_with(
+    data_dir: &Path,
+    program_data: Option<&Path>,
+    as_local_system: bool,
+) -> PathBuf {
+    if as_local_system {
+        let base = program_data
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("Tetherly").join("updates")
+    } else {
+        data_dir.join("updates")
+    }
+}
+
+/// Ensure the update staging root exists with strict ownership/DACL guarantees.
+/// When running as `LocalSystem` on Windows, creates/verifies
+/// `%ProgramData%\Tetherly\updates` with `SYSTEM` + `Administrators` ownership
+/// and protected DACL (rejecting reparse points or user-owned trees).
+pub fn ensure_updates_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = resolve_system_updates_dir(data_dir);
+    #[cfg(windows)]
+    if crate::cred::process_runs_as_local_system() {
+        return ensure_system_owned_updates_dir(&dir);
+    }
+    ensure_private_dir(&dir)
+}
+
+/// Ensure a subdirectory inside the update staging root exists with SYSTEM-only
+/// protection when running as `LocalSystem` on Windows, or private owner-only
+/// permissions otherwise.
+pub fn ensure_system_or_private_dir(dir: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    if crate::cred::process_runs_as_local_system() {
+        ensure_system_owned_dir(dir)?;
+        return fs::canonicalize(dir);
+    }
+    ensure_private_dir(dir)
+}
+
+/// Verify directory/file security when running as `LocalSystem` on Windows.
+/// No-op (apart from rejecting symlinks on existing paths) when not running as
+/// `LocalSystem` on Windows.
+pub fn verify_system_security_if_needed(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if crate::cred::process_runs_as_local_system() {
+        return verify_windows_system_security(path);
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "privileged path must not be a symlink",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::symlink_metadata(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+const SYSTEM_ONLY_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+#[cfg(windows)]
+const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+#[cfg(windows)]
+struct OwnedWinHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct LocalAllocSd(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl Drop for LocalAllocSd {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::LocalFree(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_nul(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    if wide
+        .iter()
+        .take(wide.len().saturating_sub(1))
+        .any(|&w| w == 0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains embedded NUL",
+        ));
+    }
+    Ok(wide)
+}
+
+/// Return true if `path` itself has `FILE_ATTRIBUTE_REPARSE_POINT` (without
+/// following junctions or symlinks).
+#[cfg(windows)]
+pub fn is_windows_reparse_point(path: &Path) -> std::io::Result<bool> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    };
+    let wide = to_wide_nul(path)?;
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+}
+
+/// Reject `..` components and confirm no existing component along `path` from
+/// its root down is a Windows reparse point / junction / symlink.
+#[cfg(windows)]
+pub fn verify_windows_no_reparse_ancestors(path: &Path) -> std::io::Result<()> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "path traversal '..' is not permitted in privileged path",
+                ));
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if is_windows_reparse_point(&cur)? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("refusing reparse point/junction at {}", cur.display()),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum WindowsDaclPolicy {
+    /// No non-privileged SID may hold any write/modify/delete/DAC/owner right.
+    StrictNoUnprivilegedWrite,
+    /// Allow `BUILTIN\Users` container-inherit (`(CI)(WD,AD,...)`) inherited from
+    /// `%ProgramData%` on the `%ProgramData%\Tetherly` parent (created by
+    /// `tetherly service install`), while still forbidding `DELETE`,
+    /// `FILE_DELETE_CHILD`, `WRITE_DAC`, `WRITE_OWNER`, or object-inherit writes.
+    ProgramDataTetherlyParent,
+}
+
+/// Verify on Windows that `path` (directory or regular file) has no reparse
+/// point/junction in its path chain, is owned by `LocalSystem` (`S-1-5-18`) or
+/// `BUILTIN\Administrators` (`S-1-5-32-544`), and grants no unprivileged write
+/// permissions in its DACL.
+#[cfg(windows)]
+pub fn verify_windows_system_security(path: &Path) -> std::io::Result<()> {
+    verify_windows_security_with_policy(path, false, WindowsDaclPolicy::StrictNoUnprivilegedWrite)
+}
+
+/// Verify a Windows trusted install root such as `%ProgramFiles%`, allowing
+/// `NT SERVICE\TrustedInstaller` ownership alongside `SYSTEM`/`Administrators`,
+/// while still rejecting reparse points and any unprivileged write ACEs.
+#[cfg(windows)]
+pub fn verify_windows_trusted_root_security(path: &Path) -> std::io::Result<()> {
+    verify_windows_security_with_policy(path, true, WindowsDaclPolicy::StrictNoUnprivilegedWrite)
+}
+
+#[cfg(windows)]
+fn verify_windows_security_with_policy(
+    path: &Path,
+    allow_trusted_installer_owner: bool,
+    dacl_policy: WindowsDaclPolicy,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, EqualSid, GetAce, GetAclInformation, IsValidSid, ACCESS_ALLOWED_ACE,
+        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+        OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+        FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const SYSTEM_AUDIT_ACE_TYPE: u8 = 2;
+    const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
+    const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
+    const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 12;
+
+    verify_windows_no_reparse_ancestors(path)?;
+
+    let wide = to_wide_nul(path)?;
+    // Open with FILE_FLAG_OPEN_REPARSE_POINT so we inspect the target object
+    // directly without traversing any late-swapped symlink/junction.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _handle_guard = OwnedWinHandle(handle);
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing reparse point at {}", path.display()),
+        ));
+    }
+
+    let mut owner_sid: PSID = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let _sd_guard = LocalAllocSd(sd);
+    if rc != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(rc as i32));
+    }
+
+    let mut system_sid = sid_from_string("S-1-5-18");
+    let mut admins_sid = sid_from_string("S-1-5-32-544");
+    let mut ti_sid = sid_from_string(TRUSTED_INSTALLER_SID);
+    let mut owner_rights_sid = sid_from_string("S-1-3-4");
+    if system_sid.is_empty()
+        || admins_sid.is_empty()
+        || ti_sid.is_empty()
+        || owner_rights_sid.is_empty()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid builtin SID",
+        ));
+    }
+
+    if owner_sid.is_null() || unsafe { IsValidSid(owner_sid) } == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "missing or invalid NTFS owner SID",
+        ));
+    }
+    let owner_ok = unsafe {
+        EqualSid(owner_sid, system_sid.as_mut_ptr() as PSID) != 0
+            || EqualSid(owner_sid, admins_sid.as_mut_ptr() as PSID) != 0
+            || (allow_trusted_installer_owner
+                && EqualSid(owner_sid, ti_sid.as_mut_ptr() as PSID) != 0)
+    };
+    if !owner_ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "untrusted NTFS owner on {} (expected SYSTEM or Administrators)",
+                path.display()
+            ),
+        ));
+    }
+
+    if dacl.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing null DACL on {}", path.display()),
+        ));
+    }
+
+    let mut acl_size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut acl_size as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let write_bits = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_DELETE_CHILD
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_WRITE
+        | GENERIC_ALL;
+    let critical_parent_bits =
+        DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+
+    for idx in 0..acl_size.AceCount {
+        let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let header = unsafe { *(ace_ptr as *const ACE_HEADER) };
+        if (header.AceFlags & INHERIT_ONLY_ACE as u8) != 0 {
+            continue;
+        }
+        match header.AceType {
+            ACCESS_DENIED_ACE_TYPE
+            | SYSTEM_AUDIT_ACE_TYPE
+            | ACCESS_DENIED_OBJECT_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => continue,
+            ACCESS_ALLOWED_ACE_TYPE => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "unsupported ACE type {} in DACL on {}",
+                        header.AceType,
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+        if (ace.Mask & write_bits) == 0 {
+            continue;
+        }
+        let ace_sid = (&ace.SidStart as *const u32) as PSID;
+        if unsafe { IsValidSid(ace_sid) } == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("invalid SID in DACL on {}", path.display()),
+            ));
+        }
+        let privileged_sid = unsafe {
+            EqualSid(ace_sid, system_sid.as_mut_ptr() as PSID) != 0
+                || EqualSid(ace_sid, admins_sid.as_mut_ptr() as PSID) != 0
+                || EqualSid(ace_sid, ti_sid.as_mut_ptr() as PSID) != 0
+                || EqualSid(ace_sid, owner_rights_sid.as_mut_ptr() as PSID) != 0
+        };
+        if privileged_sid {
+            continue;
+        }
+        match dacl_policy {
+            WindowsDaclPolicy::StrictNoUnprivilegedWrite => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "unprivileged write ACE present in DACL on {}",
+                        path.display()
+                    ),
+                ));
+            }
+            WindowsDaclPolicy::ProgramDataTetherlyParent => {
+                // Allow only non-object-inheriting container creation rights from %ProgramData%
+                // when %ProgramData%\Tetherly was created by `tetherly service install`.
+                if (ace.Mask & critical_parent_bits) != 0
+                    || (header.AceFlags & OBJECT_INHERIT_ACE as u8) != 0
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "unprivileged control/inherit write ACE on {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_system_dir_with_dacl(path: &Path, sddl: &str) -> std::io::Result<bool> {
+    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sd_guard = LocalAllocSd(sd);
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let path_w = to_wide_nul(path)?;
+    let created = unsafe { CreateDirectoryW(path_w.as_ptr(), &sa) };
+    if created != 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(windows)]
+fn ensure_system_owned_dir(dir: &Path) -> std::io::Result<()> {
+    let created = create_system_dir_with_dacl(dir, SYSTEM_ONLY_DIR_SDDL)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "system directory {} must be a real directory",
+                dir.display()
+            ),
+        ));
+    }
+    verify_windows_system_security(dir)?;
+    let _ = created;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_system_owned_updates_dir(dir: &Path) -> std::io::Result<PathBuf> {
+    let Some(tetherly_dir) = dir.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid system updates directory path",
+        ));
+    };
+    let Some(program_data_dir) = tetherly_dir.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid ProgramData parent for system updates directory",
+        ));
+    };
+
+    verify_windows_no_reparse_ancestors(program_data_dir)?;
+    let pd_meta = fs::symlink_metadata(program_data_dir)?;
+    if !pd_meta.is_dir() || pd_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "ProgramData root must be a real directory",
+        ));
+    }
+
+    let _ = create_system_dir_with_dacl(tetherly_dir, SYSTEM_ONLY_DIR_SDDL)?;
+    let parent_meta = fs::symlink_metadata(tetherly_dir)?;
+    if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "system parent directory {} must be a real directory",
+                tetherly_dir.display()
+            ),
+        ));
+    }
+    verify_windows_security_with_policy(
+        tetherly_dir,
+        false,
+        WindowsDaclPolicy::ProgramDataTetherlyParent,
+    )?;
+
+    ensure_system_owned_dir(dir)?;
     fs::canonicalize(dir)
 }
 
@@ -125,9 +689,9 @@ fn set_private_directory_acl(path: &Path) -> std::io::Result<()> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let mut current_sid = current_user_sid()?;
-    let mut system_sid = sid_from_string("S-1-5-18");
-    let mut admins_sid = sid_from_string("S-1-5-32-544");
+    let current_sid = current_user_sid()?;
+    let system_sid = sid_from_string("S-1-5-18");
+    let admins_sid = sid_from_string("S-1-5-32-544");
     if std::mem::size_of_val(system_sid.as_slice()) < 8
         || std::mem::size_of_val(admins_sid.as_slice()) < 8
     {
@@ -136,8 +700,12 @@ fn set_private_directory_acl(path: &Path) -> std::io::Result<()> {
             "invalid builtin SID",
         ));
     }
-    let mut entries = Vec::new();
-    for sid in [&mut current_sid, &mut system_sid, &mut admins_sid] {
+    let mut sids: Vec<Vec<u64>> = vec![system_sid, admins_sid];
+    if !sids.iter().any(|existing| existing == &current_sid) {
+        sids.push(current_sid);
+    }
+    let mut entries = Vec::with_capacity(sids.len());
+    for sid in &mut sids {
         entries.push(EXPLICIT_ACCESS_W {
             grfAccessPermissions: FILE_ALL_ACCESS,
             grfAccessMode: SET_ACCESS,
@@ -289,7 +857,9 @@ fn restrict_file(path: &Path) {
         }
     }
     #[cfg(windows)]
-    grant_identity_file_system_read(path);
+    if path.file_name().and_then(|n| n.to_str()) == Some(IDENTITY_FILE) {
+        grant_identity_file_system_read(path);
+    }
     let _ = path;
 }
 
@@ -513,7 +1083,20 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        // Explicitly close the write handle before renaming so Windows never
+        // keeps an open handle across the rename.
+        drop(f);
         fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            let sync_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Ok(dir_file) = fs::File::open(sync_dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -5247,6 +5830,116 @@ mod tests {
         };
         save_relay_config(&dir, &cfg).unwrap();
         assert_eq!(load_relay_config(&dir), cfg);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_system_updates_dir_routes_local_system_to_program_data() {
+        let data_dir = Path::new(r"C:\Users\alice\AppData\Local\tetherly");
+        assert_eq!(
+            resolve_system_updates_dir_with(data_dir, Some(Path::new(r"D:\ProgramData")), false),
+            data_dir.join("updates")
+        );
+        assert_eq!(
+            resolve_system_updates_dir_with(data_dir, Some(Path::new(r"D:\ProgramData")), true),
+            PathBuf::from(r"D:\ProgramData")
+                .join("Tetherly")
+                .join("updates")
+        );
+        assert_eq!(
+            resolve_system_updates_dir_with(data_dir, Some(Path::new("")), true),
+            PathBuf::from(r"C:\ProgramData")
+                .join("Tetherly")
+                .join("updates")
+        );
+    }
+
+    #[test]
+    fn atomic_write_overwrites_non_identity_state_files_without_leaking_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-atomic-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_dir(&dir).unwrap();
+
+        let state_path = dir.join(NODE_NAME_FILE);
+        atomic_write(&state_path, br#"{"name":"first"}"#).unwrap();
+        atomic_write(&state_path, br#"{"name":"second"}"#).unwrap();
+        assert_eq!(fs::read(&state_path).unwrap(), br#"{"name":"second"}"#);
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leaked temp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verify_windows_system_security_rejects_unprivileged_user_owned_paths() {
+        if crate::cred::process_runs_as_local_system() || crate::cred::is_process_elevated() {
+            // Test specifically validates rejection of non-SYSTEM / non-Admin-owned paths.
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-win-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("payload.exe");
+        fs::write(&f, b"mz").unwrap();
+
+        let dir_err = verify_windows_system_security(&dir).unwrap_err();
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::PermissionDenied);
+        let file_err = verify_windows_system_security(&f).unwrap_err();
+        assert_eq!(file_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Reparse point (NTFS junction) must be flagged and rejected cleanly.
+        let target = dir.join("real_sub");
+        let junction = dir.join("link_sub");
+        fs::create_dir_all(&target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        if status.success() {
+            assert!(is_windows_reparse_point(&junction).unwrap());
+            assert_eq!(
+                verify_windows_no_reparse_ancestors(&junction)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                verify_windows_system_security(&junction)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                ensure_private_dir(&junction).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            let _ = fs::remove_dir(&junction);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

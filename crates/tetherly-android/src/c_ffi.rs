@@ -40,8 +40,8 @@ pub struct TetherlyBytes {
     pub len: usize,
 }
 
-fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+fn ffi_guard<T>(fallback: impl FnOnce() -> T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| fallback())
 }
 
 fn string_to_c(s: &str) -> *mut c_char {
@@ -121,38 +121,60 @@ fn clone_mirror_host() -> Option<MirrorHostHandle> {
         .cloned()
 }
 
+fn take_and_stop<T>(slot: &Mutex<Option<T>>, stop: impl FnOnce(T)) {
+    let old = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(h) = old {
+        stop(h);
+    }
+}
+
+fn replace_handle<T>(slot: &Mutex<Option<T>>, next: T, stop: impl FnOnce(T)) {
+    let prev = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(next)
+    };
+    if let Some(old) = prev {
+        stop(old);
+    }
+}
+
 fn stop_all_subchannels() {
-    if let Some(rd) = RD_VIEWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        rd.stop();
-    }
-    if let Some(mirror) = MIRROR_HOST.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        mirror.stop();
-    }
+    take_and_stop(&RD_VIEWER, |rd| rd.stop());
+    take_and_stop(&MIRROR_HOST, |mirror| mirror.stop());
 }
 
 /// Free a NUL-terminated UTF-8 string returned by any `tetherly_*` function. Safe on NULL.
 #[no_mangle]
 pub extern "C" fn tetherly_string_free(s: *mut c_char) {
-    ffi_guard((), || {
-        if !s.is_null() {
-            unsafe {
-                drop(CString::from_raw(s));
+    ffi_guard(
+        || (),
+        || {
+            if !s.is_null() {
+                unsafe {
+                    drop(CString::from_raw(s));
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 /// Free a `TetherlyBytes` buffer returned by `tetherly_rd_poll_h264()`. Safe when `ptr` is NULL.
 #[no_mangle]
 pub extern "C" fn tetherly_bytes_free(bytes: TetherlyBytes) {
-    ffi_guard((), || {
-        if !bytes.ptr.is_null() {
-            unsafe {
-                let slice_ptr = ptr::slice_from_raw_parts_mut(bytes.ptr, bytes.len);
-                drop(Box::from_raw(slice_ptr));
+    ffi_guard(
+        || (),
+        || {
+            if !bytes.ptr.is_null() {
+                unsafe {
+                    let slice_ptr = ptr::slice_from_raw_parts_mut(bytes.ptr, bytes.len);
+                    drop(Box::from_raw(slice_ptr));
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 /// Initialize mobile client persistence and identity metadata.
@@ -163,60 +185,66 @@ pub extern "C" fn tetherly_init(
     device_name: *const c_char,
     platform: *const c_char,
 ) -> *mut c_char {
-    ffi_guard(string_to_c("internal panic in tetherly_init"), || {
-        let dir_str = match read_cstr_required(data_dir, "data_dir") {
-            Ok(s) => s.trim().to_string(),
-            Err(e) => return string_to_c(&e),
-        };
-        if dir_str.is_empty() {
-            return string_to_c("data_dir must not be empty");
-        }
-        let dev_raw = read_cstr_opt(device_name);
-        let device_name = if dev_raw.trim().is_empty() {
-            "Mobile".to_string()
-        } else {
-            dev_raw.trim().to_string()
-        };
-        let plat_raw = read_cstr_opt(platform);
-        let platform = if plat_raw.trim().is_empty() {
-            "ios".to_string()
-        } else {
-            plat_raw.trim().to_string()
-        };
+    ffi_guard(
+        || string_to_c("internal panic in tetherly_init"),
+        || {
+            let dir_str = match read_cstr_required(data_dir, "data_dir") {
+                Ok(s) => s.trim().to_string(),
+                Err(e) => return string_to_c(&e),
+            };
+            if dir_str.is_empty() {
+                return string_to_c("data_dir must not be empty");
+            }
+            let dev_raw = read_cstr_opt(device_name);
+            let device_name = if dev_raw.trim().is_empty() {
+                "Mobile".to_string()
+            } else {
+                dev_raw.trim().to_string()
+            };
+            let plat_raw = read_cstr_opt(platform);
+            let platform = if plat_raw.trim().is_empty() {
+                "ios".to_string()
+            } else {
+                plat_raw.trim().to_string()
+            };
 
-        let dir_path = PathBuf::from(&dir_str);
-        if let Err(e) =
-            AndroidClient::load_or_create_with_platform(&dir_path, &device_name, &platform)
-        {
-            return string_to_c(&e.to_string());
-        }
+            let dir_path = PathBuf::from(&dir_str);
+            if let Err(e) =
+                AndroidClient::load_or_create_with_platform(&dir_path, &device_name, &platform)
+            {
+                return string_to_c(&e.to_string());
+            }
 
-        *INIT_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(InitConfig {
-            data_dir: dir_path,
-            device_name,
-            platform,
-        });
-        string_to_c("")
-    })
+            *INIT_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(InitConfig {
+                data_dir: dir_path,
+                device_name,
+                platform,
+            });
+            string_to_c("")
+        },
+    )
 }
 
 /// Return the persisted local mobile device ID (`tdev_...`), or `""` before `tetherly_init()`.
 #[no_mangle]
 pub extern "C" fn tetherly_local_device_id() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let id = clone_init_cfg()
-            .ok()
-            .and_then(|cfg| load_or_create_device_id(&cfg.data_dir).ok())
-            .unwrap_or_default();
-        string_to_c(&id)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let id = clone_init_cfg()
+                .ok()
+                .and_then(|cfg| load_or_create_device_id(&cfg.data_dir).ok())
+                .unwrap_or_default();
+            string_to_c(&id)
+        },
+    )
 }
 
 /// Parse a pairing URI (`tetherly://pair?...`) into JSON.
 #[no_mangle]
 pub extern "C" fn tetherly_parse_pair_uri(uri: *const c_char) -> *mut c_char {
     ffi_guard(
-        string_to_c(&PairUri::error_json("internal panic").to_string()),
+        || string_to_c(&PairUri::error_json("internal panic").to_string()),
         || {
             let json = match read_cstr_required(uri, "uri") {
                 Ok(raw) => match parse_pair_uri(&raw) {
@@ -233,39 +261,45 @@ pub extern "C" fn tetherly_parse_pair_uri(uri: *const c_char) -> *mut c_char {
 /// Return persisted hosts as a JSON array of `SavedHost` objects.
 #[no_mangle]
 pub extern "C" fn tetherly_list_hosts() -> *mut c_char {
-    ffi_guard(string_to_c("[]"), || {
-        let Ok(cfg) = clone_init_cfg() else {
-            return string_to_c("[]");
-        };
-        let hosts = load_hosts(&cfg.data_dir);
-        let json = SavedHost::hosts_to_json_string(&hosts);
-        string_to_c(&json)
-    })
+    ffi_guard(
+        || string_to_c("[]"),
+        || {
+            let Ok(cfg) = clone_init_cfg() else {
+                return string_to_c("[]");
+            };
+            let hosts = load_hosts(&cfg.data_dir);
+            let json = SavedHost::hosts_to_json_string(&hosts);
+            string_to_c(&json)
+        },
+    )
 }
 
 /// Upsert one `SavedHost` serialized as JSON. Returns `""` on success, or an error string.
 #[no_mangle]
 pub extern "C" fn tetherly_save_host(host_json: *const c_char) -> *mut c_char {
-    ffi_guard(string_to_c("internal panic in tetherly_save_host"), || {
-        let msg = (|| -> Result<(), String> {
-            let cfg = clone_init_cfg()?;
-            let raw = read_cstr_required(host_json, "host_json")?;
-            let host = SavedHost::from_json_str(&raw)?;
-            upsert_host(&cfg.data_dir, host).map_err(|e| e.to_string())?;
-            Ok(())
-        })();
-        match msg {
-            Ok(()) => string_to_c(""),
-            Err(e) => string_to_c(&e),
-        }
-    })
+    ffi_guard(
+        || string_to_c("internal panic in tetherly_save_host"),
+        || {
+            let msg = (|| -> Result<(), String> {
+                let cfg = clone_init_cfg()?;
+                let raw = read_cstr_required(host_json, "host_json")?;
+                let host = SavedHost::from_json_str(&raw)?;
+                upsert_host(&cfg.data_dir, host).map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            match msg {
+                Ok(()) => string_to_c(""),
+                Err(e) => string_to_c(&e),
+            }
+        },
+    )
 }
 
 /// Delete a persisted host by ID. Returns `""` on success, or an error string.
 #[no_mangle]
 pub extern "C" fn tetherly_delete_host(host_id: *const c_char) -> *mut c_char {
     ffi_guard(
-        string_to_c("internal panic in tetherly_delete_host"),
+        || string_to_c("internal panic in tetherly_delete_host"),
         || {
             let msg = (|| -> Result<(), String> {
                 let cfg = clone_init_cfg()?;
@@ -288,7 +322,7 @@ pub extern "C" fn tetherly_attach_host(
     pin: *const c_char,
 ) -> *mut c_char {
     ffi_guard(
-        string_to_c("internal panic in tetherly_attach_host"),
+        || string_to_c("internal panic in tetherly_attach_host"),
         || {
             let res = (|| -> Result<(), String> {
                 let cfg = clone_init_cfg()?;
@@ -319,11 +353,9 @@ pub extern "C" fn tetherly_attach_host(
                 )
                 .map_err(|e| e.to_string())?;
                 stop_all_subchannels();
-                if let Some(old) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    old.stop();
-                }
+                take_and_stop(&SESSION, |old| old.stop());
                 let handle = client.start_multi_with_relay(addrs, relay, pin_digits, false);
-                *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                replace_handle(&SESSION, handle, |old| old.stop());
                 Ok(())
             })();
             match res {
@@ -337,139 +369,170 @@ pub extern "C" fn tetherly_attach_host(
 /// Stop the active session and any active remote-desktop / mirror subchannels.
 #[no_mangle]
 pub extern "C" fn tetherly_detach() {
-    ffi_guard((), || {
-        stop_all_subchannels();
-        if let Some(sess) = SESSION.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            sess.stop();
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            stop_all_subchannels();
+            take_and_stop(&SESSION, |sess| sess.stop());
+        },
+    );
 }
 
 /// Current connection state (`TETHERLY_STATE_*`).
 #[no_mangle]
 pub extern "C" fn tetherly_state() -> i32 {
-    ffi_guard(STATE_ERROR, || {
-        clone_session()
-            .map(|h| h.state_code())
-            .unwrap_or(STATE_IDLE)
-    })
+    ffi_guard(
+        || STATE_ERROR,
+        || {
+            clone_session()
+                .map(|h| h.state_code())
+                .unwrap_or(STATE_IDLE)
+        },
+    )
 }
 
 /// Connected peer identifier, or `""` when disconnected.
 #[no_mangle]
 pub extern "C" fn tetherly_connected_peer() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let peer = clone_session()
-            .and_then(|h| h.connected_peer())
-            .map(|d| d.as_str().to_string())
-            .unwrap_or_default();
-        string_to_c(&peer)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let peer = clone_session()
+                .and_then(|h| h.connected_peer())
+                .map(|d| d.as_str().to_string())
+                .unwrap_or_default();
+            string_to_c(&peer)
+        },
+    )
 }
 
 /// Last session error message, or `""`. Never contains secrets.
 #[no_mangle]
 pub extern "C" fn tetherly_last_error() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let err = clone_session()
-            .and_then(|h| h.last_error())
-            .unwrap_or_default();
-        string_to_c(&err)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let err = clone_session()
+                .and_then(|h| h.last_error())
+                .unwrap_or_default();
+            string_to_c(&err)
+        },
+    )
 }
 
 /// Active connected socket/relay address, or `""`.
 #[no_mangle]
 pub extern "C" fn tetherly_active_addr() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let addr = clone_session()
-            .map(|h| h.active_endpoint())
-            .unwrap_or_default();
-        string_to_c(&addr)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let addr = clone_session()
+                .map(|h| h.active_endpoint())
+                .unwrap_or_default();
+            string_to_c(&addr)
+        },
+    )
 }
 
 /// Active route kind (`"LAN"`, `"EasyTier"`, `"Relay"`, or `""`).
 #[no_mangle]
 pub extern "C" fn tetherly_route_kind() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let kind = clone_session().map(|h| h.route_kind()).unwrap_or_default();
-        string_to_c(&kind)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let kind = clone_session().map(|h| h.route_kind()).unwrap_or_default();
+            string_to_c(&kind)
+        },
+    )
 }
 
 /// Connected peer platform (`"windows"`, `"macos"`, `"linux"`, or `""`).
 #[no_mangle]
 pub extern "C" fn tetherly_peer_platform() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let plat = clone_session()
-            .and_then(|h| h.peer_platform())
-            .unwrap_or_default();
-        string_to_c(&plat)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let plat = clone_session()
+                .and_then(|h| h.peer_platform())
+                .unwrap_or_default();
+            string_to_c(&plat)
+        },
+    )
 }
 
 /// Queue a clipboard text update to the connected peer. Returns `true` if queued.
 #[no_mangle]
 pub extern "C" fn tetherly_send_clip(text: *const c_char) -> bool {
-    ffi_guard(false, || {
-        let Ok(txt) = read_cstr_required(text, "text") else {
-            return false;
-        };
-        clone_session().is_some_and(|h| h.send_clip(txt))
-    })
+    ffi_guard(
+        || false,
+        || {
+            let Ok(txt) = read_cstr_required(text, "text") else {
+                return false;
+            };
+            clone_session().is_some_and(|h| h.send_clip(txt))
+        },
+    )
 }
 
 /// Drain inbound clipboard text items as a JSON string array, or `""` when empty.
 #[no_mangle]
 pub extern "C" fn tetherly_take_clips_json() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let clips = clone_session().map(|h| h.take_clips()).unwrap_or_default();
-        let json = if clips.is_empty() {
-            String::new()
-        } else {
-            serde_json::to_string(&clips).unwrap_or_default()
-        };
-        string_to_c(&json)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let clips = clone_session().map(|h| h.take_clips()).unwrap_or_default();
+            let json = if clips.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&clips).unwrap_or_default()
+            };
+            string_to_c(&json)
+        },
+    )
 }
 
 /// Drain desktop-initiated `PullMirror` requests as a JSON array, or `""` when empty.
 #[no_mangle]
 pub extern "C" fn tetherly_take_pull_mirror_requests_json() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let reqs = clone_session()
-            .map(|h| h.take_pull_mirror_requests())
-            .unwrap_or_default();
-        let json = if reqs.is_empty() {
-            String::new()
-        } else {
-            let arr: Vec<serde_json::Value> = reqs
-                .into_iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "session_id": r.session_id,
-                        "client_device_id": r.client_device_id,
-                        "allow_control": r.allow_control.unwrap_or(false),
-                        "timestamp_ms": r.timestamp_ms,
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let reqs = clone_session()
+                .map(|h| h.take_pull_mirror_requests())
+                .unwrap_or_default();
+            let json = if reqs.is_empty() {
+                String::new()
+            } else {
+                let arr: Vec<serde_json::Value> = reqs
+                    .into_iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "session_id": r.session_id,
+                            "client_device_id": r.client_device_id,
+                            "allow_control": r.allow_control.unwrap_or(false),
+                            "timestamp_ms": r.timestamp_ms,
+                        })
                     })
-                })
-                .collect();
-            serde_json::to_string(&arr).unwrap_or_default()
-        };
-        string_to_c(&json)
-    })
+                    .collect();
+                serde_json::to_string(&arr).unwrap_or_default()
+            };
+            string_to_c(&json)
+        },
+    )
 }
 
 /// Drain completed inbound files/APKs as JSON, or `""` when empty.
 #[no_mangle]
 pub extern "C" fn tetherly_take_received_files_json() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let json = clone_session()
-            .map(|h| h.take_received_files_json())
-            .unwrap_or_default();
-        string_to_c(&json)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let json = clone_session()
+                .map(|h| h.take_received_files_json())
+                .unwrap_or_default();
+            string_to_c(&json)
+        },
+    )
 }
 
 /// Reject a desktop-initiated `PullMirror` request (`accepted = false`).
@@ -478,126 +541,150 @@ pub extern "C" fn tetherly_reject_pull_mirror(
     session_id: *const c_char,
     reason: *const c_char,
 ) -> bool {
-    ffi_guard(false, || {
-        let Ok(sid) = read_cstr_required(session_id, "session_id") else {
-            return false;
-        };
-        let reason_str = read_cstr_opt(reason);
-        clone_session().is_some_and(|h| h.reject_pull_mirror(&sid, &reason_str))
-    })
+    ffi_guard(
+        || false,
+        || {
+            let Ok(sid) = read_cstr_required(session_id, "session_id") else {
+                return false;
+            };
+            let reason_str = read_cstr_opt(reason);
+            clone_session().is_some_and(|h| h.reject_pull_mirror(&sid, &reason_str))
+        },
+    )
 }
 
 /// Start the Phone -> Desktop remote desktop viewer using the given preset.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_start(preset: *const c_char) -> *mut c_char {
-    ffi_guard(string_to_c("internal panic in tetherly_rd_start"), || {
-        let preset_str = read_cstr_opt(preset);
-        let msg = match clone_session() {
-            None => "no active control session".to_string(),
-            Some(sess) => {
-                if let Some(old) = RD_VIEWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    old.stop();
-                }
-                match RemoteViewerHandle::start(&sess, preset_str) {
-                    Ok(handle) => {
-                        *RD_VIEWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-                        String::new()
+    ffi_guard(
+        || string_to_c("internal panic in tetherly_rd_start"),
+        || {
+            let preset_str = read_cstr_opt(preset);
+            let msg = match clone_session() {
+                None => "no active control session".to_string(),
+                Some(sess) => {
+                    take_and_stop(&RD_VIEWER, |old| old.stop());
+                    match RemoteViewerHandle::start(&sess, preset_str) {
+                        Ok(handle) => {
+                            replace_handle(&RD_VIEWER, handle, |old| old.stop());
+                            String::new()
+                        }
+                        Err(e) => e,
                     }
-                    Err(e) => e,
                 }
-            }
-        };
-        string_to_c(&msg)
-    })
+            };
+            string_to_c(&msg)
+        },
+    )
 }
 
 /// Stop the active remote desktop viewer.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_stop() {
-    ffi_guard((), || {
-        if let Some(rd) = RD_VIEWER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            rd.stop();
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            take_and_stop(&RD_VIEWER, |rd| rd.stop());
+        },
+    );
 }
 
 /// Current remote desktop viewer state (`TETHERLY_RD_*`).
 #[no_mangle]
 pub extern "C" fn tetherly_rd_state() -> i32 {
-    ffi_guard(RD_IDLE, || {
-        clone_rd_viewer().map(|h| h.state_code()).unwrap_or(RD_IDLE)
-    })
+    ffi_guard(
+        || RD_IDLE,
+        || clone_rd_viewer().map(|h| h.state_code()).unwrap_or(RD_IDLE),
+    )
 }
 
 /// Last remote desktop error, or `""`.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_last_error() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let err = clone_rd_viewer()
-            .and_then(|h| h.last_error())
-            .unwrap_or_default();
-        string_to_c(&err)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let err = clone_rd_viewer()
+                .and_then(|h| h.last_error())
+                .unwrap_or_default();
+            string_to_c(&err)
+        },
+    )
 }
 
 /// Packed remote desktop resolution: high 32 bits = width, low 32 bits = height.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_screen_size() -> u64 {
-    ffi_guard(0, || {
-        let (w, h) = clone_rd_viewer()
-            .map(|rd| rd.screen_size())
-            .unwrap_or((0, 0));
-        ((w as u64) << 32) | (h as u64 & 0xFFFF_FFFF)
-    })
+    ffi_guard(
+        || 0,
+        || {
+            let (w, h) = clone_rd_viewer()
+                .map(|rd| rd.screen_size())
+                .unwrap_or((0, 0));
+            ((w as u64) << 32) | (h as u64 & 0xFFFF_FFFF)
+        },
+    )
 }
 
 /// Remote display list snapshot JSON, or `""` before received.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_displays_json() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let json = clone_rd_viewer()
-            .map(|rd| rd.displays_json())
-            .unwrap_or_default();
-        string_to_c(&json)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let json = clone_rd_viewer()
+                .map(|rd| rd.displays_json())
+                .unwrap_or_default();
+            string_to_c(&json)
+        },
+    )
 }
 
 /// Switch active remote display by ID.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_switch_display(display_id: u8) {
-    ffi_guard((), || {
-        if let Some(rd) = clone_rd_viewer() {
-            rd.switch_display(display_id);
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            if let Some(rd) = clone_rd_viewer() {
+                rd.switch_display(display_id);
+            }
+        },
+    );
 }
 
 /// Update streaming quality preset on the fly.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_set_preset(preset: *const c_char) {
-    ffi_guard((), || {
-        let preset_str = read_cstr_opt(preset);
-        if let Some(rd) = clone_rd_viewer() {
-            rd.set_preset(&preset_str);
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            let preset_str = read_cstr_opt(preset);
+            if let Some(rd) = clone_rd_viewer() {
+                rd.set_preset(&preset_str);
+            }
+        },
+    );
 }
 
 /// Request an immediate H.264 IDR keyframe from the remote desktop.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_request_keyframe() {
-    ffi_guard((), || {
-        if let Some(rd) = clone_rd_viewer() {
-            rd.request_keyframe();
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            if let Some(rd) = clone_rd_viewer() {
+                rd.request_keyframe();
+            }
+        },
+    );
 }
 
 /// Block up to `timeout_ms` for the next H.264 Annex-B access unit with `gen > after_gen`.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_poll_h264(after_gen: u64, timeout_ms: u32) -> TetherlyBytes {
     ffi_guard(
-        TetherlyBytes {
+        || TetherlyBytes {
             ptr: ptr::null_mut(),
             len: 0,
         },
@@ -617,53 +704,68 @@ pub extern "C" fn tetherly_rd_poll_h264(after_gen: u64, timeout_ms: u32) -> Teth
 /// Send normalized pointer position in `0..=10000` coordinates.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_send_move(x: i32, y: i32) {
-    ffi_guard((), || {
-        if let Some(rd) = clone_rd_viewer() {
-            rd.send_move(x, y);
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            if let Some(rd) = clone_rd_viewer() {
+                rd.send_move(x, y);
+            }
+        },
+    );
 }
 
 /// Send mouse button press/release (`TETHERLY_BTN_*`).
 #[no_mangle]
 pub extern "C" fn tetherly_rd_send_button(mask: u8, down: bool) {
-    ffi_guard((), || {
-        if let Some(rd) = clone_rd_viewer() {
-            rd.send_button(mask, down);
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            if let Some(rd) = clone_rd_viewer() {
+                rd.send_button(mask, down);
+            }
+        },
+    );
 }
 
 /// Send mouse scroll wheel deltas.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_send_wheel(dx: i16, dy: i16) {
-    ffi_guard((), || {
-        if let Some(rd) = clone_rd_viewer() {
-            rd.send_wheel(dx, dy);
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            if let Some(rd) = clone_rd_viewer() {
+                rd.send_wheel(dx, dy);
+            }
+        },
+    );
 }
 
 /// Send virtual key event with `TETHERLY_MOD_*` bitmask.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_send_key(vk_code: u16, down: bool, mods: u8) {
-    ffi_guard((), || {
-        if let Some(rd) = clone_rd_viewer() {
-            rd.send_key(vk_code, down, mods);
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            if let Some(rd) = clone_rd_viewer() {
+                rd.send_key(vk_code, down, mods);
+            }
+        },
+    );
 }
 
 /// Forward UTF-8 Unicode text to the remote desktop.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_send_text(text: *const c_char) {
-    ffi_guard((), || {
-        if let Ok(s) = read_cstr_required(text, "text") {
-            if let Some(rd) = clone_rd_viewer() {
-                rd.send_text(&s);
+    ffi_guard(
+        || (),
+        || {
+            if let Ok(s) = read_cstr_required(text, "text") {
+                if let Some(rd) = clone_rd_viewer() {
+                    rd.send_text(&s);
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 /// Start Phone -> Desktop reverse screen mirror host.
@@ -675,7 +777,7 @@ pub extern "C" fn tetherly_mirror_start(
     pull_session_id: *const c_char,
 ) -> *mut c_char {
     ffi_guard(
-        string_to_c("internal panic in tetherly_mirror_start"),
+        || string_to_c("internal panic in tetherly_mirror_start"),
         || {
             let pull_raw = read_cstr_opt(pull_session_id);
             let pull_session_id = if pull_raw.trim().is_empty() {
@@ -692,13 +794,10 @@ pub extern "C" fn tetherly_mirror_start(
             let msg = match clone_session() {
                 None => "no active control session".to_string(),
                 Some(sess) => {
-                    if let Some(old) = MIRROR_HOST.lock().unwrap_or_else(|e| e.into_inner()).take()
-                    {
-                        old.stop();
-                    }
+                    take_and_stop(&MIRROR_HOST, |old| old.stop());
                     match MirrorHostHandle::start(&sess, cfg) {
                         Ok(handle) => {
-                            *MIRROR_HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                            replace_handle(&MIRROR_HOST, handle, |old| old.stop());
                             String::new()
                         }
                         Err(e) => e,
@@ -713,32 +812,39 @@ pub extern "C" fn tetherly_mirror_start(
 /// Stop the active reverse screen mirror host.
 #[no_mangle]
 pub extern "C" fn tetherly_mirror_stop() {
-    ffi_guard((), || {
-        if let Some(mirror) = MIRROR_HOST.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            mirror.stop();
-        }
-    });
+    ffi_guard(
+        || (),
+        || {
+            take_and_stop(&MIRROR_HOST, |mirror| mirror.stop());
+        },
+    );
 }
 
 /// Current reverse screen mirror state (`TETHERLY_MIRROR_*`).
 #[no_mangle]
 pub extern "C" fn tetherly_mirror_state() -> i32 {
-    ffi_guard(MIRROR_IDLE, || {
-        clone_mirror_host()
-            .map(|h| h.state_code())
-            .unwrap_or(MIRROR_IDLE)
-    })
+    ffi_guard(
+        || MIRROR_IDLE,
+        || {
+            clone_mirror_host()
+                .map(|h| h.state_code())
+                .unwrap_or(MIRROR_IDLE)
+        },
+    )
 }
 
 /// Last reverse screen mirror error, or `""`.
 #[no_mangle]
 pub extern "C" fn tetherly_mirror_last_error() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let err = clone_mirror_host()
-            .and_then(|h| h.last_error())
-            .unwrap_or_default();
-        string_to_c(&err)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let err = clone_mirror_host()
+                .and_then(|h| h.last_error())
+                .unwrap_or_default();
+            string_to_c(&err)
+        },
+    )
 }
 
 /// Push one H.264 Annex-B frame from ReplayKit/VideoToolbox to the connected desktop.
@@ -750,42 +856,51 @@ pub extern "C" fn tetherly_mirror_push_h264(
     annex_b_ptr: *const u8,
     annex_b_len: usize,
 ) -> bool {
-    ffi_guard(false, || {
-        if annex_b_ptr.is_null() || annex_b_len == 0 || annex_b_len > MAX_MIRROR_ANNEX_B_BYTES {
-            return false;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(annex_b_ptr, annex_b_len) }.to_vec();
-        clone_mirror_host().is_some_and(|m| m.push_h264_frame(width, height, is_idr, bytes))
-    })
+    ffi_guard(
+        || false,
+        || {
+            if annex_b_ptr.is_null() || annex_b_len == 0 || annex_b_len > MAX_MIRROR_ANNEX_B_BYTES {
+                return false;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(annex_b_ptr, annex_b_len) }.to_vec();
+            clone_mirror_host().is_some_and(|m| m.push_h264_frame(width, height, is_idr, bytes))
+        },
+    )
 }
 
 /// Drain pending encoder directive JSON, or `""` when none are pending.
 #[no_mangle]
 pub extern "C" fn tetherly_mirror_take_directive_json() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let json = clone_mirror_host()
-            .map(|m| m.take_directive_json())
-            .unwrap_or_default();
-        string_to_c(&json)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let json = clone_mirror_host()
+                .map(|m| m.take_directive_json())
+                .unwrap_or_default();
+            string_to_c(&json)
+        },
+    )
 }
 
 /// Drain inbound reverse-control input events as a JSON array, or `""` when empty.
 #[no_mangle]
 pub extern "C" fn tetherly_mirror_take_inputs_json() -> *mut c_char {
-    ffi_guard(string_to_c(""), || {
-        let json = clone_mirror_host()
-            .map(|m| m.take_inputs_json())
-            .unwrap_or_default();
-        string_to_c(&json)
-    })
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let json = clone_mirror_host()
+                .map(|m| m.take_inputs_json())
+                .unwrap_or_default();
+            string_to_c(&json)
+        },
+    )
 }
 
 /// Block up to `timeout_ms` for the next PCM S16LE audio chunk with `gen > after_gen`.
 #[no_mangle]
 pub extern "C" fn tetherly_rd_poll_audio(after_gen: u64, timeout_ms: u64) -> TetherlyBytes {
     ffi_guard(
-        TetherlyBytes {
+        || TetherlyBytes {
             ptr: ptr::null_mut(),
             len: 0,
         },
@@ -816,13 +931,16 @@ pub extern "C" fn tetherly_mirror_push_audio(
     pcm_ptr: *const u8,
     pcm_len: usize,
 ) -> bool {
-    ffi_guard(false, || {
-        if pcm_ptr.is_null() || pcm_len == 0 || pcm_len > MAX_MIRROR_AUDIO_BYTES {
-            return false;
-        }
-        let pcm = unsafe { std::slice::from_raw_parts(pcm_ptr, pcm_len) };
-        clone_mirror_host().is_some_and(|m| m.push_audio(pts_us, sample_rate, channels, pcm))
-    })
+    ffi_guard(
+        || false,
+        || {
+            if pcm_ptr.is_null() || pcm_len == 0 || pcm_len > MAX_MIRROR_AUDIO_BYTES {
+                return false;
+            }
+            let pcm = unsafe { std::slice::from_raw_parts(pcm_ptr, pcm_len) };
+            clone_mirror_host().is_some_and(|m| m.push_audio(pts_us, sample_rate, channels, pcm))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -976,5 +1094,70 @@ mod tests {
 
         *INIT_CFG.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_guard_evaluates_fallback_only_on_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fallback_calls = AtomicUsize::new(0);
+        let ok = ffi_guard(
+            || {
+                fallback_calls.fetch_add(1, Ordering::SeqCst);
+                string_to_c("panic-fallback")
+            },
+            || string_to_c("normal-ok"),
+        );
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(take_c_str(ok), "normal-ok");
+
+        let panicked = ffi_guard(
+            || {
+                fallback_calls.fetch_add(1, Ordering::SeqCst);
+                string_to_c("panic-fallback")
+            },
+            || -> *mut c_char { panic!("boom in ffi_guard test") },
+        );
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(take_c_str(panicked), "panic-fallback");
+    }
+
+    #[test]
+    fn replace_handle_stops_displaced_handle_outside_slot_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let slot: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+
+        replace_handle(&slot, first.clone(), |old| {
+            assert!(
+                slot.try_lock().is_ok(),
+                "slot lock must be released before stop"
+            );
+            old.store(true, Ordering::SeqCst);
+        });
+        assert!(!first.load(Ordering::SeqCst));
+
+        replace_handle(&slot, second.clone(), |old| {
+            assert!(
+                slot.try_lock().is_ok(),
+                "slot lock must be released before stop"
+            );
+            old.store(true, Ordering::SeqCst);
+        });
+        assert!(first.load(Ordering::SeqCst));
+        assert!(!second.load(Ordering::SeqCst));
+
+        take_and_stop(&slot, |old| {
+            assert!(
+                slot.try_lock().is_ok(),
+                "slot lock must be released before stop"
+            );
+            old.store(true, Ordering::SeqCst);
+        });
+        assert!(second.load(Ordering::SeqCst));
+        assert!(slot.lock().unwrap().is_none());
     }
 }

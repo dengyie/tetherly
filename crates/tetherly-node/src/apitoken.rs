@@ -67,6 +67,10 @@ const V1_ADMIN_PATHS: &[&str] = &[
     // Screen recording/playback start accept arbitrary output/input paths.
     "/api/v1/screen/recording/start",
     "/api/v1/screen/playback/start",
+    // On Windows the daemon runs as LocalSystem: AirPlay sidecar start/stop
+    // launches/stops an external OS process (and accepts `binary_path`).
+    "/api/v1/airplay/start",
+    "/api/v1/airplay/stop",
 ];
 
 /// Tier a `/api/v1` request needs, or `None` when it is open. Only
@@ -579,6 +583,8 @@ mod tests {
         assert!(t("POST", "/api/v1/system/update/check").unwrap() == Tier::Write);
         assert!(t("POST", "/api/v1/system/update/apply").unwrap() == Tier::Write);
         assert!(t("POST", "/api/v1/system/restart").unwrap() > Tier::Write);
+        assert!(t("POST", "/api/v1/airplay/start").unwrap() > Tier::Write);
+        assert!(t("POST", "/api/v1/airplay/stop").unwrap() > Tier::Write);
     }
 
     /// Pin `V1_ADMIN_PATHS` to routes the v1 router actually answers. The
@@ -666,8 +672,17 @@ mod tests {
             v1_required_tier("PATCH", "/api/v1/remote/session/preset"),
             Some(Tier::Write)
         );
+        assert_eq!(v1_required_tier("GET", "/api/v1/airplay"), Some(Tier::Read));
+        assert_eq!(
+            v1_required_tier("POST", "/api/v1/airplay/start"),
+            Some(Tier::Admin)
+        );
+        assert_eq!(
+            v1_required_tier("POST", "/api/v1/airplay/stop"),
+            Some(Tier::Admin)
+        );
         assert_eq!(v1_required_tier("GET", "/api/v1/doctor"), Some(Tier::Read));
-        assert_eq!(V1_ADMIN_PATHS.len(), 12, "new admin paths extend this pin");
+        assert_eq!(V1_ADMIN_PATHS.len(), 14, "new admin paths extend this pin");
         // Security hardening: duplicate path=, Windows rooted/drive-relative paths,
         // and /api/v1/screen/recording/snapshot require Admin tier.
         assert_eq!(
@@ -696,6 +711,28 @@ mod tests {
             v1_required_tier("GET", "/api/v1/screen/recording/snapshot?path=ok.mp4"),
             Some(Tier::Read)
         );
+    }
+
+    #[test]
+    fn airplay_start_and_stop_require_admin_tier_and_refuse_client_token() {
+        use super::{granted_tier, v1_required_tier, Tier};
+        let (daemon, client) = ("a".repeat(64), "c".repeat(64));
+        let client_grant = granted_tier(&daemon, Some(&client), &client);
+        let daemon_grant = granted_tier(&daemon, Some(&client), &daemon);
+
+        assert!(client_grant >= v1_required_tier("GET", "/api/v1/airplay"));
+        for path in ["/api/v1/airplay/start", "/api/v1/airplay/stop"] {
+            let need = v1_required_tier("POST", path);
+            assert_eq!(need, Some(Tier::Admin), "{path} must require Admin");
+            assert!(
+                client_grant < need,
+                "client.token (Tier::Write) must be refused on {path}"
+            );
+            assert!(
+                daemon_grant >= need,
+                "api.token (Tier::Admin) must be accepted on {path}"
+            );
+        }
     }
 
     #[test]

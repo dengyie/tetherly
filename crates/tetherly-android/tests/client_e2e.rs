@@ -2185,3 +2185,258 @@ async fn android_relay_tflr_reverse_pull_receives_file_into_inbox() {
     let _ = relay_task.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn android_rejects_streamed_trailer_sha256_mismatch_and_unsupported_bundles() {
+    use tetherly_core::frame::{
+        FileDecision, FileDone, FileMeta, FileOffer, BUNDLE_DIR_TAR, SHA256_TRAILER_PLACEHOLDER,
+        TYPE_FILE_ACCEPT, TYPE_FILE_DONE, TYPE_FILE_REJECT,
+    };
+    use tetherly_core::{hex_sha256, IncrementalSha256};
+    use tetherly_crypto::file_token;
+    use tetherly_net::filechan::{send_chunks_from, send_digest_trailer};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    let shared_cfg = server_cfg();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let bad_bytes = b"corrupted streamed payload bytes".to_vec();
+    let good_bytes = b"verified streamed payload bytes".to_vec();
+    let good_sha = hex_sha256(&good_bytes);
+    let mut hasher = IncrementalSha256::new();
+    hasher.update(&good_bytes);
+    let good_digest_bytes = hasher.finalize_bytes();
+
+    let bad_bytes_srv = bad_bytes.clone();
+    let good_bytes_srv = good_bytes.clone();
+    let good_sha_srv = good_sha.clone();
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, addr) = listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
+        let file_port: u16 = sess
+            .peer_hello
+            .caps
+            .iter()
+            .find_map(|c| c.strip_prefix("fileport=").and_then(|s| s.parse().ok()))
+            .expect("phone must advertise bound fileport=<port> in Hello.caps");
+        let hh = *sess.handshake_hash();
+
+        // 1) Bundled tar folder offer must be rejected cleanly on mobile.
+        let bundle_offer = FileOffer {
+            transfer_id: "tr_bundle_rej".into(),
+            files: vec![FileMeta {
+                name: "folder.tar".into(),
+                size: 128,
+                sha256: SHA256_TRAILER_PLACEHOLDER.into(),
+                bundle: Some(BUNDLE_DIR_TAR.into()),
+                sha256_trailer: true,
+            }],
+        };
+        sess.send_inner(bundle_offer.to_frame().unwrap())
+            .await
+            .unwrap();
+        let (bundle_ty, bundle_dec) = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT || f.ty == TYPE_FILE_REJECT {
+                break (f.ty, FileDecision::from_payload(&f.payload).unwrap());
+            }
+        };
+        assert_eq!(bundle_ty, TYPE_FILE_REJECT);
+        assert_eq!(bundle_dec.transfer_id, "tr_bundle_rej");
+
+        // 2) Multi-file offer must be rejected cleanly on mobile.
+        let multi_offer = FileOffer {
+            transfer_id: "tr_multi_rej".into(),
+            files: vec![
+                FileMeta {
+                    name: "a.txt".into(),
+                    size: 4,
+                    sha256: hex_sha256(b"abcd"),
+                    bundle: None,
+                    sha256_trailer: false,
+                },
+                FileMeta {
+                    name: "b.txt".into(),
+                    size: 4,
+                    sha256: hex_sha256(b"efgh"),
+                    bundle: None,
+                    sha256_trailer: false,
+                },
+            ],
+        };
+        sess.send_inner(multi_offer.to_frame().unwrap())
+            .await
+            .unwrap();
+        let (multi_ty, multi_dec) = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT || f.ty == TYPE_FILE_REJECT {
+                break (f.ty, FileDecision::from_payload(&f.payload).unwrap());
+            }
+        };
+        assert_eq!(multi_ty, TYPE_FILE_REJECT);
+        assert_eq!(multi_dec.transfer_id, "tr_multi_rej");
+
+        // 3) Streamed offer (sha256_trailer=true) with mismatched trailer digest
+        //    must be rejected and cleaned up from inbox_dir.
+        let tid_bad = "tr_trailer_bad".to_string();
+        let offer_bad = FileOffer {
+            transfer_id: tid_bad.clone(),
+            files: vec![FileMeta {
+                name: "evil-stream.bin".into(),
+                size: bad_bytes_srv.len() as u64,
+                sha256: SHA256_TRAILER_PLACEHOLDER.into(),
+                bundle: None,
+                sha256_trailer: true,
+            }],
+        };
+        sess.send_inner(offer_bad.to_frame().unwrap())
+            .await
+            .unwrap();
+        let (bad_ty, bad_dec) = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT || f.ty == TYPE_FILE_REJECT {
+                break (f.ty, FileDecision::from_payload(&f.payload).unwrap());
+            }
+        };
+        assert_eq!(bad_ty, TYPE_FILE_ACCEPT);
+        assert_eq!(bad_dec.transfer_id, tid_bad);
+
+        let mut data_conn = TcpStream::connect(format!("127.0.0.1:{file_port}"))
+            .await
+            .unwrap();
+        let tok_bad = file_token(&hh, tid_bad.as_bytes());
+        send_chunks_from(
+            &mut data_conn,
+            &tok_bad,
+            &tid_bad,
+            bad_bytes_srv.len() as u64,
+            0,
+            &bad_bytes_srv,
+        )
+        .await
+        .unwrap();
+        send_digest_trailer(&mut data_conn, &tok_bad, &tid_bad, &[0xAAu8; 32])
+            .await
+            .unwrap();
+        let mut eof = [0u8; 1];
+        match tokio::time::timeout(SUBCHANNEL_WAIT, data_conn.read(&mut eof))
+            .await
+            .expect("mismatched trailer data_conn close timed out")
+        {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("unexpected {n} bytes on rejected file stream"),
+        }
+        drop(data_conn);
+
+        // 4) Follow with a valid streamed transfer (sha256_trailer=true) to confirm
+        //    matching trailers succeed and no FileDone arrived for `tr_trailer_bad`.
+        let tid_ok = "tr_trailer_ok".to_string();
+        let offer_ok = FileOffer {
+            transfer_id: tid_ok.clone(),
+            files: vec![FileMeta {
+                name: "good-stream.bin".into(),
+                size: good_bytes_srv.len() as u64,
+                sha256: SHA256_TRAILER_PLACEHOLDER.into(),
+                bundle: None,
+                sha256_trailer: true,
+            }],
+        };
+        sess.send_inner(offer_ok.to_frame().unwrap()).await.unwrap();
+        let (ok_ty, ok_dec) = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT || f.ty == TYPE_FILE_REJECT {
+                break (f.ty, FileDecision::from_payload(&f.payload).unwrap());
+            }
+        };
+        assert_eq!(ok_ty, TYPE_FILE_ACCEPT);
+        assert_eq!(ok_dec.transfer_id, tid_ok);
+
+        let mut data_conn2 = TcpStream::connect(format!("127.0.0.1:{file_port}"))
+            .await
+            .unwrap();
+        let tok_ok = file_token(&hh, tid_ok.as_bytes());
+        send_chunks_from(
+            &mut data_conn2,
+            &tok_ok,
+            &tid_ok,
+            good_bytes_srv.len() as u64,
+            0,
+            &good_bytes_srv,
+        )
+        .await
+        .unwrap();
+        send_digest_trailer(&mut data_conn2, &tok_ok, &tid_ok, &good_digest_bytes)
+            .await
+            .unwrap();
+        drop(data_conn2);
+
+        let done = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_DONE {
+                break FileDone::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(done.transfer_id, tid_ok);
+        assert_eq!(done.sha256, good_sha_srv);
+
+        let _ = tokio::time::timeout(Duration::from_secs(30), done_rx).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "tetherly-android-trailer-e2e-{}-{port}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
+    let client = AndroidClient::load_or_create(dir.clone(), "android-trailer-test").unwrap();
+    let handle = client.start(
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        Some(pin()),
+        false,
+    );
+
+    wait_connected(&handle, "trailer_verify").await;
+    drop(pair_permit);
+
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
+    let mut received: Vec<serde_json::Value> = Vec::new();
+    while received.is_empty() && Instant::now() < deadline {
+        let json = handle.take_received_files_json();
+        if !json.is_empty() {
+            received = serde_json::from_str(&json).unwrap();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        received.len(),
+        1,
+        "only matching trailer transfer should complete (state={}, err={:?}): {received:?}",
+        handle.state_code(),
+        handle.last_error()
+    );
+    assert_eq!(received[0]["id"], "tr_trailer_ok");
+    assert_eq!(received[0]["name"], "good-stream.bin");
+
+    let inbox_entries: Vec<String> = std::fs::read_dir(dir.join("inbox"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(inbox_entries, vec!["good-stream.bin".to_string()]);
+    assert_eq!(
+        std::fs::read(dir.join("inbox").join("good-stream.bin")).unwrap(),
+        good_bytes
+    );
+
+    let _ = done_tx.send(());
+    handle.stop();
+    tokio::time::timeout(SUBCHANNEL_WAIT, server)
+        .await
+        .expect("trailer_verify server timed out")
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

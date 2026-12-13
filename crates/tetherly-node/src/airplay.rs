@@ -563,28 +563,41 @@ fn candidate_binary_names() -> &'static [&'static str] {
     }
 }
 
-fn find_in_dir(dir: &Path) -> Option<PathBuf> {
-    for name in candidate_binary_names() {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
+fn running_as_local_system() -> bool {
+    #[cfg(windows)]
+    {
+        crate::cred::process_runs_as_local_system()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
     }
     #[cfg(windows)]
     {
-        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".to_string());
-        for stem in ["uxplay-mini", "uxplay"] {
-            for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
-                let suffix = if ext.starts_with('.') {
-                    ext.to_string()
-                } else {
-                    format!(".{ext}")
-                };
-                let p = dir.join(format!("{stem}{suffix}"));
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
+        if crate::store::is_windows_reparse_point(path).unwrap_or(true) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_in_dir(dir: &Path) -> Option<PathBuf> {
+    if is_symlink_or_reparse(dir) {
+        return None;
+    }
+    for name in candidate_binary_names() {
+        let p = dir.join(name);
+        if is_valid_airplay_binary_path(&p) && !is_symlink_or_reparse(&p) && p.is_file() {
+            return Some(p);
         }
     }
     None
@@ -602,18 +615,215 @@ pub fn is_valid_airplay_binary_path(path: &Path) -> bool {
     matches!(stem, "uxplay" | "uxplay-mini")
 }
 
-/// Locate a user-installed external AirPlay 2 sidecar binary (`uxplay-mini`
-/// or `uxplay`). Never auto-downloads or embeds GPL-3.0 binaries.
-pub fn detect_airplay_binary(override_path: Option<&str>, data_dir: &Path) -> Option<PathBuf> {
+#[derive(Debug, Clone, Default)]
+struct TrustedAirPlayRoots {
+    program_files_roots: Vec<PathBuf>,
+    program_data_tetherly: Option<PathBuf>,
+    exe_dir: Option<PathBuf>,
+}
+
+impl TrustedAirPlayRoots {
+    fn from_env() -> Self {
+        let env_dir = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let mut pf = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Some(p) = env_dir(key) {
+                if !pf.iter().any(|existing| existing == &p) {
+                    pf.push(p);
+                }
+            }
+        }
+        let pd = env_dir("ProgramData")
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("Tetherly");
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        Self {
+            program_files_roots: pf,
+            program_data_tetherly: Some(pd),
+            exe_dir,
+        }
+    }
+
+    fn all_roots(&self) -> Vec<PathBuf> {
+        let mut out = self.program_files_roots.clone();
+        if let Some(pd) = &self.program_data_tetherly {
+            if !out.iter().any(|p| p == pd) {
+                out.push(pd.clone());
+            }
+        }
+        if let Some(ed) = &self.exe_dir {
+            if !out.iter().any(|p| p == ed) {
+                out.push(ed.clone());
+            }
+        }
+        out
+    }
+
+    fn candidate_scan_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if !dirs.iter().any(|existing| existing == &p) {
+                dirs.push(p);
+            }
+        };
+        if let Some(ed) = &self.exe_dir {
+            push_unique(ed.clone());
+        }
+        for pf in &self.program_files_roots {
+            push_unique(pf.join("Tetherly"));
+            push_unique(pf.join("Tetherly").join("bin"));
+            push_unique(pf.join("uxplay"));
+            push_unique(pf.join("uxplay-mini"));
+            push_unique(pf.clone());
+        }
+        if let Some(pd) = &self.program_data_tetherly {
+            push_unique(pd.join("bin"));
+            push_unique(pd.clone());
+        }
+        dirs
+    }
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_under_any_trusted_root(candidate_canon: &Path, roots: &TrustedAirPlayRoots) -> bool {
+    roots.all_roots().into_iter().any(|root| {
+        let root_canon = canonical_or_raw(&root);
+        candidate_canon.starts_with(&root_canon) && candidate_canon != root_canon
+    })
+}
+
+fn verify_airplay_binary_with_policy(
+    path: &Path,
+    as_local_system: bool,
+    verify_ntfs: bool,
+    roots: &TrustedAirPlayRoots,
+) -> Result<PathBuf, String> {
+    if !is_valid_airplay_binary_path(path) {
+        return Err(
+            "invalid AirPlay binary override: basename must be uxplay or uxplay-mini".to_string(),
+        );
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("invalid AirPlay binary path: '..' components are not permitted".to_string());
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| "AirPlay sidecar binary (uxplay-mini or uxplay) not found".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(
+            "AirPlay binary must be a regular non-symlink executable (uxplay or uxplay-mini)"
+                .to_string(),
+        );
+    }
+
+    if !as_local_system {
+        return Ok(path.to_path_buf());
+    }
+
+    #[cfg(windows)]
+    crate::store::verify_windows_no_reparse_ancestors(path)
+        .map_err(|e| format!("refusing reparse-point AirPlay binary path: {e}"))?;
+
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| format!("cannot resolve AirPlay binary path: {e}"))?;
+    if !is_under_any_trusted_root(&canon, roots) {
+        return Err(
+            "refusing AirPlay binary outside trusted SYSTEM/Administrator directories".to_string(),
+        );
+    }
+
+    if verify_ntfs {
+        #[cfg(windows)]
+        {
+            crate::store::verify_windows_system_security(&canon)
+                .map_err(|e| format!("refusing untrusted AirPlay binary ownership/ACL: {e}"))?;
+            let matched_root = roots
+                .all_roots()
+                .into_iter()
+                .map(|r| canonical_or_raw(&r))
+                .find(|rc| canon.starts_with(rc) && canon != *rc);
+            if let Some(root_canon) = matched_root {
+                let mut cur = canon.parent();
+                while let Some(dir) = cur {
+                    let is_pf_root = roots
+                        .program_files_roots
+                        .iter()
+                        .any(|pf| canonical_or_raw(pf) == dir);
+                    if is_pf_root {
+                        crate::store::verify_windows_trusted_root_security(dir).map_err(|e| {
+                            format!("refusing untrusted ProgramFiles AirPlay root ACL: {e}")
+                        })?;
+                    } else {
+                        crate::store::verify_windows_system_security(dir).map_err(|e| {
+                            format!("refusing untrusted AirPlay binary parent directory: {e}")
+                        })?;
+                    }
+                    if dir == root_canon {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+            }
+        }
+    }
+
+    Ok(canon)
+}
+
+fn detect_airplay_binary_with_policy(
+    override_path: Option<&str>,
+    data_dir: &Path,
+    as_local_system: bool,
+    verify_ntfs: bool,
+    roots: &TrustedAirPlayRoots,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     if let Some(raw) = override_path {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if is_valid_airplay_binary_path(&p) && p.is_file() {
-                return Some(p);
-            }
-            return None;
+            return verify_airplay_binary_with_policy(
+                Path::new(trimmed),
+                as_local_system,
+                verify_ntfs,
+                roots,
+            )
+            .ok();
         }
+    }
+
+    if as_local_system {
+        for dir in roots.candidate_scan_dirs() {
+            if let Some(found) = find_in_dir(&dir) {
+                if let Ok(verified) =
+                    verify_airplay_binary_with_policy(&found, true, verify_ntfs, roots)
+                {
+                    return Some(verified);
+                }
+            }
+        }
+        if let Some(path_var) = path_env {
+            for dir in std::env::split_paths(path_var) {
+                if let Some(found) = find_in_dir(&dir) {
+                    if let Ok(verified) =
+                        verify_airplay_binary_with_policy(&found, true, verify_ntfs, roots)
+                    {
+                        return Some(verified);
+                    }
+                }
+            }
+        }
+        return None;
     }
 
     let bin_dir = data_dir.join("bin");
@@ -621,8 +831,8 @@ pub fn detect_airplay_binary(override_path: Option<&str>, data_dir: &Path) -> Op
         return Some(found);
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = path_env {
+        for dir in std::env::split_paths(path_var) {
             if let Some(found) = find_in_dir(&dir) {
                 return Some(found);
             }
@@ -630,6 +840,27 @@ pub fn detect_airplay_binary(override_path: Option<&str>, data_dir: &Path) -> Op
     }
 
     None
+}
+
+/// Locate a user-installed external AirPlay 2 sidecar binary (`uxplay-mini`
+/// or `uxplay`). Never auto-downloads or embeds GPL-3.0 binaries.
+///
+/// When running on Windows as `NT AUTHORITY\SYSTEM` (`LocalSystem`), skips
+/// user-writable `<data_dir>/bin` and untrusted `PATH` directories and requires
+/// binaries/overrides to live inside trusted SYSTEM/Administrator-owned
+/// locations without reparse points.
+pub fn detect_airplay_binary(override_path: Option<&str>, data_dir: &Path) -> Option<PathBuf> {
+    let roots = TrustedAirPlayRoots::from_env();
+    let path_env = std::env::var_os("PATH");
+    let as_system = running_as_local_system();
+    detect_airplay_binary_with_policy(
+        override_path,
+        data_dir,
+        as_system,
+        cfg!(windows),
+        &roots,
+        path_env.as_deref(),
+    )
 }
 
 /// Snapshot of the AirPlay 2 sidecar availability and runtime status.
@@ -730,14 +961,16 @@ impl AirPlayManager {
         binary_override: Option<String>,
         on_frame: Arc<dyn Fn(DepacketizedAu) + Send + Sync>,
     ) -> Result<AirPlayRuntimeStatus, CoreError> {
+        let as_system = running_as_local_system();
+        let roots = TrustedAirPlayRoots::from_env();
         if let Some(raw) = binary_override
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if !is_valid_airplay_binary_path(Path::new(raw)) {
-                let msg = "invalid AirPlay binary override: basename must be uxplay or uxplay-mini"
-                    .to_string();
+            if let Err(msg) =
+                verify_airplay_binary_with_policy(Path::new(raw), as_system, cfg!(windows), &roots)
+            {
                 if let Ok(mut st) = self.state.lock() {
                     st.last_error = Some(msg.clone());
                 }
@@ -752,6 +985,14 @@ impl AirPlayManager {
             }
             CoreError::InvalidConfig(msg)
         })?;
+        if as_system {
+            if let Err(msg) = verify_airplay_binary_with_policy(&bin, true, cfg!(windows), &roots) {
+                if let Ok(mut st) = self.state.lock() {
+                    st.last_error = Some(msg.clone());
+                }
+                return Err(CoreError::InvalidConfig(msg));
+            }
+        }
 
         self.stop();
 
@@ -1246,5 +1487,154 @@ mod tests {
             slot.lock().unwrap().as_deref(),
             Some("error: mdns bind failed")
         );
+    }
+
+    #[test]
+    fn local_system_policy_rejects_unprivileged_overrides_data_dir_and_untrusted_path() {
+        let base = std::env::temp_dir().join(format!(
+            "tetherly-airplay-sys-pol-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("user_appdata");
+        let data_bin = data_dir.join("bin");
+        let user_path_dir = base.join("user_path");
+        let prog_files = base.join("ProgramFiles");
+        let pf_tetherly = prog_files.join("Tetherly");
+        let pd_tetherly = base.join("ProgramData").join("Tetherly");
+        let pd_evil = base.join("ProgramData").join("Evil");
+
+        for d in [
+            &data_bin,
+            &user_path_dir,
+            &pf_tetherly,
+            &pd_tetherly,
+            &pd_evil,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let user_override = data_dir.join("uxplay.exe");
+        let data_bin_exe = data_bin.join("uxplay-mini.exe");
+        let user_path_exe = user_path_dir.join("uxplay.exe");
+        let pd_evil_exe = pd_evil.join("uxplay.exe");
+        let pf_exe = pf_tetherly.join("uxplay-mini.exe");
+        let pd_tetherly_exe = pd_tetherly.join("uxplay.exe");
+        for f in [
+            &user_override,
+            &data_bin_exe,
+            &user_path_exe,
+            &pd_evil_exe,
+            &pf_exe,
+            &pd_tetherly_exe,
+        ] {
+            std::fs::write(f, b"stub").unwrap();
+        }
+
+        let roots = TrustedAirPlayRoots {
+            program_files_roots: vec![prog_files.clone()],
+            program_data_tetherly: Some(pd_tetherly.clone()),
+            exe_dir: None,
+        };
+        let path_env = std::env::join_paths([&user_path_dir]).unwrap();
+
+        // 1. User-profile override & %ProgramData%\Evil & '..' traversal are rejected under LocalSystem.
+        assert!(verify_airplay_binary_with_policy(&user_override, true, false, &roots).is_err());
+        assert!(verify_airplay_binary_with_policy(&pd_evil_exe, true, false, &roots).is_err());
+        let traversal = pf_tetherly
+            .join("..")
+            .join("..")
+            .join("user_appdata")
+            .join("uxplay.exe");
+        assert!(verify_airplay_binary_with_policy(&traversal, true, false, &roots).is_err());
+        assert!(detect_airplay_binary_with_policy(
+            Some(user_override.to_str().unwrap()),
+            &data_dir,
+            true,
+            false,
+            &roots,
+            Some(path_env.as_os_str()),
+        )
+        .is_none());
+
+        // 2. Trusted ProgramFiles and ProgramData\Tetherly overrides are accepted by root policy.
+        assert_eq!(
+            verify_airplay_binary_with_policy(&pf_exe, true, false, &roots).unwrap(),
+            std::fs::canonicalize(&pf_exe).unwrap()
+        );
+        assert_eq!(
+            verify_airplay_binary_with_policy(&pd_tetherly_exe, true, false, &roots).unwrap(),
+            std::fs::canonicalize(&pd_tetherly_exe).unwrap()
+        );
+
+        // 3. Under LocalSystem, <data_dir>/bin and untrusted PATH entries are skipped when no
+        // trusted install exists (remove trusted binaries temporarily to isolate discovery).
+        std::fs::remove_file(&pf_exe).unwrap();
+        std::fs::remove_file(&pd_tetherly_exe).unwrap();
+        assert_eq!(
+            detect_airplay_binary_with_policy(
+                None,
+                &data_dir,
+                true,
+                false,
+                &roots,
+                Some(path_env.as_os_str()),
+            ),
+            None
+        );
+
+        // 4. Trusted binary in PATH under ProgramFiles is discovered when LocalSystem runs.
+        std::fs::write(&pf_exe, b"stub").unwrap();
+        let combined_path = std::env::join_paths([&user_path_dir, &pf_tetherly]).unwrap();
+        assert_eq!(
+            detect_airplay_binary_with_policy(
+                None,
+                &data_dir,
+                true,
+                false,
+                &roots,
+                Some(combined_path.as_os_str()),
+            ),
+            Some(std::fs::canonicalize(&pf_exe).unwrap())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_system_ntfs_check_rejects_user_owned_file_even_if_in_trusted_root() {
+        if crate::cred::process_runs_as_local_system() || crate::cred::is_process_elevated() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "tetherly-airplay-ntfs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("Tetherly");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("uxplay.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+
+        let roots = TrustedAirPlayRoots {
+            program_files_roots: vec![],
+            program_data_tetherly: Some(dir.clone()),
+            exe_dir: Some(dir.clone()),
+        };
+        let err = verify_airplay_binary_with_policy(&exe, true, true, &roots).unwrap_err();
+        assert!(
+            err.contains("untrusted AirPlay binary"),
+            "expected NTFS owner/ACL rejection, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
