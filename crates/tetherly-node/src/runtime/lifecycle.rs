@@ -99,7 +99,7 @@ impl Node {
         // File-send sources are daemon-owned inputs. Create and permission the
         // staging root before serving any UI or file listener.
         crate::store::ensure_private_dir(&crate::store::send_staging_dir(&cfg.data_dir))?;
-        crate::store::ensure_private_dir(&cfg.data_dir.join("updates"))?;
+        crate::store::ensure_updates_dir(&cfg.data_dir)?;
         let trust = load_trust(&cfg.data_dir)?;
         let (events, _) = broadcast::channel(64);
         let (shutdown, _) = watch::channel(false);
@@ -1329,15 +1329,8 @@ impl Node {
         // Single-flight gate: two concurrent restarts would interleave the
         // rename/copy sequence and can leave a corrupt or missing daemon
         // binary. The second caller fails fast instead.
-        if RESTART_IN_PROGRESS
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err("restart already in progress".to_string());
-        }
-        let result = self.restart_daemon_inner(replacement_path, delay_ms);
-        RESTART_IN_PROGRESS.store(false, Ordering::SeqCst);
-        result
+        let _restart_guard = acquire_restart_guard(&RESTART_IN_PROGRESS)?;
+        self.restart_daemon_inner(replacement_path, delay_ms)
     }
 
     fn restart_daemon_inner(
@@ -1349,31 +1342,15 @@ impl Node {
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("cannot determine current executable path: {e}"))?;
 
-        let replacement_canon = if let Some(rep) = replacement_path {
-            let rep_path = std::path::PathBuf::from(rep);
-            if !rep_path.is_file() {
-                return Err(format!("replacement binary not found at {:?}", rep_path));
-            }
-            // Security gate: the replacement must live inside the daemon's
-            // own update staging directory. A loopback HTTP caller must never
-            // be able to point the daemon at an arbitrary executable on disk
-            // and have it replace (and run as) the daemon binary.
-            let staging = update_staging_dir(&self.shared.cfg.data_dir)?;
-            let canonical = rep_path
-                .canonicalize()
-                .map_err(|e| format!("cannot resolve replacement path {rep_path:?}: {e}"))?;
-            if !canonical.starts_with(&staging) {
-                return Err(format!(
-                    "replacement binary must be placed inside the update staging directory {:?}",
-                    staging
-                ));
-            }
+        let replacement_info = if let Some(rep) = replacement_path {
+            let canonical = validate_replacement_binary(&self.shared.cfg.data_dir, rep)?;
 
             // On Windows, running binaries are write-locked, but NTFS allows
-            // renaming a running binary. Sequence: rename the running binary
-            // aside, atomically rename the replacement into place, and roll
-            // back to the backup on any failure so a half-updated state can
-            // never persist.
+            // renaming a running binary. Sequence: stage & fsync `.new.tmp`
+            // first, rename the running binary aside, atomically rename the
+            // replacement into place, and roll back to the backup on any
+            // failure (including preflight or spawn) so a half-updated state
+            // can never persist.
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1383,31 +1360,36 @@ impl Node {
             #[cfg(not(windows))]
             let old_backup = current_exe.with_extension(format!("old.{timestamp}"));
 
-            std::fs::rename(&current_exe, &old_backup).map_err(|e| {
-                format!("failed to rename current running binary to {old_backup:?}: {e}")
-            })?;
-
             let staging_tmp = current_exe.with_extension("new.tmp");
-            let placed = std::fs::copy(&canonical, &staging_tmp)
-                .map_err(|e| format!("failed to stage replacement binary: {e}"))
-                .and_then(|_| {
-                    if let Ok(f) = std::fs::File::open(&staging_tmp) {
-                        let _ = f.sync_all();
-                    }
-                    std::fs::rename(&staging_tmp, &current_exe).map_err(|e| {
-                        format!("failed to place replacement binary at {current_exe:?}: {e}")
-                    })
-                });
-            if let Err(e) = placed {
-                rollback_binary(&old_backup, &current_exe);
-                return Err(e);
+            let _ = std::fs::remove_file(&staging_tmp);
+            std::fs::copy(&canonical, &staging_tmp).map_err(|e| {
+                let _ = std::fs::remove_file(&staging_tmp);
+                format!("failed to stage replacement binary: {e}")
+            })?;
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&staging_tmp) {
+                let _ = f.sync_all();
+                drop(f);
             }
-
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ =
-                    std::fs::set_permissions(&current_exe, std::fs::Permissions::from_mode(0o755));
+                    std::fs::set_permissions(&staging_tmp, std::fs::Permissions::from_mode(0o755));
+            }
+
+            if let Err(e) = std::fs::rename(&current_exe, &old_backup) {
+                let _ = std::fs::remove_file(&staging_tmp);
+                return Err(format!(
+                    "failed to rename current running binary to {old_backup:?}: {e}"
+                ));
+            }
+
+            if let Err(e) = std::fs::rename(&staging_tmp, &current_exe) {
+                let _ = std::fs::remove_file(&staging_tmp);
+                rollback_binary(&old_backup, &current_exe);
+                return Err(format!(
+                    "failed to place replacement binary at {current_exe:?}: {e}"
+                ));
             }
 
             // Readiness preflight: run the new binary in a cheap `--help`
@@ -1419,15 +1401,15 @@ impl Node {
                 return Err(format!("replacement binary failed preflight: {e}"));
             }
 
-            Some(canonical.display().to_string())
+            Some((canonical.display().to_string(), old_backup))
         } else {
             None
         };
 
         let supervised = crate::platform::is_supervised_windows();
         let (action, new_pid, message, exit_code) = if supervised {
-            let act = match replacement_canon {
-                Some(src) => format!("replaced_and_restarting_supervised (from {src})"),
+            let act = match &replacement_info {
+                Some((src, _)) => format!("replaced_and_restarting_supervised (from {src})"),
                 None => "restarting_supervised".to_string(),
             };
             let code = crate::platform::EXIT_HOT_RESTART;
@@ -1438,8 +1420,8 @@ impl Node {
                 code,
             )
         } else {
-            let act = match replacement_canon {
-                Some(src) => format!("replaced_and_restarted (from {src})"),
+            let act = match &replacement_info {
+                Some((src, _)) => format!("replaced_and_restarted (from {src})"),
                 None => "restarted".to_string(),
             };
             let mut cmd = std::process::Command::new(&current_exe);
@@ -1467,9 +1449,18 @@ impl Node {
                 }
             }
 
-            let child = cmd.spawn().map_err(|e| {
-                format!("failed to spawn new daemon process {:?}: {e}", current_exe)
-            })?;
+            let child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some((_, ref old_backup)) = replacement_info {
+                        rollback_binary(old_backup, &current_exe);
+                    }
+                    return Err(format!(
+                        "failed to spawn new daemon process {:?}: {e}",
+                        current_exe
+                    ));
+                }
+            };
             let pid = child.id();
             (
                 act,
@@ -2834,14 +2825,114 @@ impl Node {
 static RESTART_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The only directory a replacement binary may be staged into. It lives
-/// under the daemon's data dir, so planting a file there requires the same
-/// privilege the daemon already has — a loopback HTTP caller (browser
-/// context) can name the path but cannot create the file.
+struct RestartInProgressGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for RestartInProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn acquire_restart_guard(
+    flag: &std::sync::atomic::AtomicBool,
+) -> Result<RestartInProgressGuard<'_>, String> {
+    if flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("restart already in progress".to_string());
+    }
+    Ok(RestartInProgressGuard(flag))
+}
+
+/// The primary directory a replacement binary may be staged into. On Windows
+/// under `LocalSystem`, this is `%ProgramData%\Tetherly\updates` (SYSTEM/Admin
+/// owned); elsewhere it lives under the daemon's data dir.
 fn update_staging_dir(data_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let dir = data_dir.join("updates");
-    crate::store::ensure_private_dir(&dir)
-        .map_err(|e| format!("cannot secure update staging directory {dir:?}: {e}"))
+    crate::store::ensure_updates_dir(data_dir).map_err(|e| {
+        let dir = crate::store::resolve_system_updates_dir(data_dir);
+        format!("cannot secure update staging directory {dir:?}: {e}")
+    })
+}
+
+fn verify_tree_within_root(root: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    crate::store::verify_system_security_if_needed(root)
+        .map_err(|e| format!("staging root failed security verification: {e}"))?;
+    let mut cur = target.parent();
+    while let Some(dir) = cur {
+        if dir == root {
+            break;
+        }
+        crate::store::verify_system_security_if_needed(dir)
+            .map_err(|e| format!("staging subdirectory failed security verification: {e}"))?;
+        cur = dir.parent();
+    }
+    crate::store::verify_system_security_if_needed(target)
+        .map_err(|e| format!("replacement binary failed security verification: {e}"))
+}
+
+fn validate_replacement_binary(
+    data_dir: &std::path::Path,
+    rep: &str,
+) -> Result<std::path::PathBuf, String> {
+    let rep_path = std::path::PathBuf::from(rep);
+    if rep_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir) || c.as_os_str() == "..")
+    {
+        return Err("replacement binary path must not contain '..' components".to_string());
+    }
+    let sym = std::fs::symlink_metadata(&rep_path)
+        .map_err(|_| format!("replacement binary not found at {:?}", rep_path))?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err(format!(
+            "replacement binary must be a regular non-symlink file at {:?}",
+            rep_path
+        ));
+    }
+    #[cfg(windows)]
+    if crate::store::is_windows_reparse_point(&rep_path).unwrap_or(true) {
+        return Err(format!(
+            "replacement binary must not be a reparse point at {:?}",
+            rep_path
+        ));
+    }
+
+    // Security gate: the replacement must live inside the daemon's own
+    // update staging directory (or, for legacy deploy.sh/PowerShell operators,
+    // an already-hardened SYSTEM/Admin-owned `<data_dir>\updates`).
+    let staging = update_staging_dir(data_dir)?;
+    let canonical = rep_path
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve replacement path {rep_path:?}: {e}"))?;
+    if canonical.starts_with(&staging) && canonical != staging {
+        verify_tree_within_root(&staging, &canonical)?;
+        return Ok(canonical);
+    }
+
+    #[cfg(windows)]
+    if crate::cred::process_runs_as_local_system() {
+        let legacy_dir = data_dir.join("updates");
+        if legacy_dir.is_dir() {
+            crate::store::verify_windows_system_security(&legacy_dir).map_err(|e| {
+                format!(
+                    "replacement binary in legacy update staging directory {legacy_dir:?} failed security verification: {e}"
+                )
+            })?;
+            let legacy_canon = legacy_dir.canonicalize().map_err(|e| {
+                format!("cannot resolve legacy update staging directory {legacy_dir:?}: {e}")
+            })?;
+            if canonical.starts_with(&legacy_canon) && canonical != legacy_canon {
+                verify_tree_within_root(&legacy_canon, &canonical)?;
+                return Ok(canonical);
+            }
+        }
+    }
+
+    Err(format!(
+        "replacement binary must be placed inside the update staging directory {:?}",
+        staging
+    ))
 }
 
 /// Restore the previous binary after a failed hot replacement: drop the
@@ -3532,6 +3623,82 @@ mod tests {
             err.contains("update staging directory"),
             "unexpected error: {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_guard_releases_gate_even_on_panic() {
+        let gate = std::sync::atomic::AtomicBool::new(false);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::acquire_restart_guard(&gate).expect("acquire restart guard");
+            assert!(super::acquire_restart_guard(&gate).is_err());
+            panic!("simulated panic during restart");
+        }));
+        assert!(res.is_err());
+        let reacquired = super::acquire_restart_guard(&gate)
+            .expect("RAII Drop guard must release restart gate after panic");
+        drop(reacquired);
+    }
+
+    #[test]
+    fn rollback_binary_restores_backup_over_broken_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-rollback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let live = dir.join("tetherly.exe");
+        let backup = dir.join("tetherly.exe.old.12345");
+        std::fs::write(&live, b"broken-new-binary").unwrap();
+        std::fs::write(&backup, b"healthy-old-binary").unwrap();
+
+        super::rollback_binary(&backup, &live);
+        assert_eq!(std::fs::read(&live).unwrap(), b"healthy-old-binary");
+        assert!(!backup.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_replacement_binary_enforces_staging_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-rep-val-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let outside = dir.join("outside.exe");
+        std::fs::write(&outside, b"bad").unwrap();
+        let err_out =
+            super::validate_replacement_binary(&dir, outside.to_str().unwrap()).unwrap_err();
+        assert!(err_out.contains("update staging directory"), "{err_out}");
+
+        let staging = super::update_staging_dir(&dir).unwrap();
+        let staged = staging.join("tetherly-v9.9.9.exe");
+        std::fs::write(&staged, b"good").unwrap();
+        let sep = std::path::MAIN_SEPARATOR;
+        let trav_raw = format!("{}{sep}..{sep}outside.exe", staging.display());
+        let err_trav = super::validate_replacement_binary(&dir, &trav_raw).unwrap_err();
+        assert!(err_trav.contains(".."), "{err_trav}");
+
+        let trav_plain = format!("{}{sep}updates{sep}..{sep}outside.exe", dir.display());
+        let err_trav_p = super::validate_replacement_binary(&dir, &trav_plain).unwrap_err();
+        assert!(err_trav_p.contains(".."), "{err_trav_p}");
+
+        let resolved = super::validate_replacement_binary(&dir, staged.to_str().unwrap()).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&staged).unwrap());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

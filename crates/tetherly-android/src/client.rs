@@ -1234,21 +1234,21 @@ impl Worker {
         is_relayed: bool,
     ) -> Result<(), NetError> {
         let tid = offer.transfer_id.trim().to_string();
-        let total_size: u64 = offer.files.iter().map(|f| f.size).sum();
-        let Some(first) = offer.files.first() else {
-            if !tid.is_empty() {
-                if let Ok(rej) = (FileDecision {
-                    transfer_id: tid,
-                    resume_from: None,
-                    reverse_pull: false,
-                })
-                .reject_frame()
-                {
-                    sess.send_bounded(rej).await?;
-                }
-            }
+        if offer.files.len() != 1 {
+            send_file_reject(sess, &tid).await?;
             return Ok(());
-        };
+        }
+        let first = &offer.files[0];
+        if first.bundle.is_some() {
+            warn!(
+                transfer = %tid,
+                bundle = ?first.bundle,
+                "rejecting unsupported bundled offer on mobile"
+            );
+            send_file_reject(sess, &tid).await?;
+            return Ok(());
+        }
+        let total_size = first.size;
 
         let bound_port = *self
             .bound_file_port
@@ -1269,32 +1269,14 @@ impl Worker {
             || total_size > FILE_MAX
             || (use_reverse_pull && pull_route.is_none())
         {
-            if !tid.is_empty() {
-                if let Ok(rej) = (FileDecision {
-                    transfer_id: tid,
-                    resume_from: None,
-                    reverse_pull: false,
-                })
-                .reject_frame()
-                {
-                    sess.send_bounded(rej).await?;
-                }
-            }
+            send_file_reject(sess, &tid).await?;
             return Ok(());
         }
 
         let inbox_dir = self.data_dir.join("inbox");
         if let Err(e) = std::fs::create_dir_all(&inbox_dir) {
             warn!(%e, "failed to create inbox directory");
-            if let Ok(rej) = (FileDecision {
-                transfer_id: tid,
-                resume_from: None,
-                reverse_pull: false,
-            })
-            .reject_frame()
-            {
-                sess.send_bounded(rej).await?;
-            }
+            send_file_reject(sess, &tid).await?;
             return Ok(());
         }
 
@@ -1567,6 +1549,21 @@ impl Worker {
     }
 }
 
+async fn send_file_reject(sess: &mut ActiveSession, tid: &str) -> Result<(), NetError> {
+    if !tid.is_empty() {
+        if let Ok(rej) = (FileDecision {
+            transfer_id: tid.to_string(),
+            resume_from: None,
+            reverse_pull: false,
+        })
+        .reject_frame()
+        {
+            sess.send_bounded(rej).await?;
+        }
+    }
+    Ok(())
+}
+
 fn spawn_file_listener(
     listener: TcpListener,
     pending_files: Arc<Mutex<HashMap<String, PendingFileOffer>>>,
@@ -1745,7 +1742,7 @@ where
     let mut part_file = tokio::fs::File::create(&part_path).await?;
 
     let recv_res = async {
-        let digest = recv_chunks_to_sink(
+        let computed_digest = recv_chunks_to_sink(
             &mut stream,
             &mut part_file,
             &offer.token,
@@ -1757,21 +1754,21 @@ where
             |_, _| Ok(()),
         )
         .await?;
-        let final_digest = if offer.sha256_trailer {
-            recv_digest_trailer(&mut stream, &offer.token, &transfer_id).await?
+        let expected_trailer = if offer.sha256_trailer {
+            Some(recv_digest_trailer(&mut stream, &offer.token, &transfer_id).await?)
         } else {
-            digest
+            None
         };
         part_file.flush().await?;
         let _ = part_file.sync_data().await;
-        Ok(final_digest)
+        Ok::<_, NetError>((computed_digest, expected_trailer))
     }
     .await;
 
     drop(part_file);
 
-    let digest = match recv_res {
-        Ok(d) => d,
+    let (digest, expected_trailer) = match recv_res {
+        Ok(res) => res,
         Err(e) => {
             let _ = std::fs::remove_file(&part_path);
             return Err(e);
@@ -1779,7 +1776,12 @@ where
     };
 
     let computed_hex = hex_lower(&digest);
-    if !offer.sha256_trailer && computed_hex != offer.expected_sha256 {
+    if let Some(expected_bytes) = expected_trailer {
+        if digest != expected_bytes {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(NetError::File("sha256 mismatch".into()));
+        }
+    } else if computed_hex != offer.expected_sha256 {
         let _ = std::fs::remove_file(&part_path);
         return Err(NetError::File("sha256 mismatch".into()));
     }
@@ -1972,5 +1974,123 @@ mod tests {
             guard.last().unwrap().uid,
             format!("uid-{}", INBOX_MAX_LEN + 9)
         );
+    }
+
+    #[tokio::test]
+    async fn streamed_receive_verifies_sha256_trailer_and_cleans_up_on_mismatch() {
+        use tetherly_core::frame::TYPE_FILE_DONE;
+        use tetherly_core::SHA256_TRAILER_PLACEHOLDER;
+        use tetherly_net::filechan::{send_chunks_from, send_digest_trailer};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-android-trailer-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inbox_dir = dir.join("inbox");
+        let payload = b"streamed trailer payload bytes".to_vec();
+        let mut h = IncrementalSha256::new();
+        h.update(&payload);
+        let real_digest = h.finalize_bytes();
+        let wrong_digest = [0xAAu8; 32];
+        let token = [0x42u8; 32];
+
+        // 1) Mismatched trailer must reject and leave inbox_dir empty.
+        let received_files = Arc::new(Mutex::new(VecDeque::new()));
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(8);
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let payload_bad = payload.clone();
+        let sender_bad = tokio::spawn(async move {
+            send_chunks_from(
+                &mut writer,
+                &token,
+                "tr_bad_trailer",
+                payload_bad.len() as u64,
+                0,
+                &payload_bad,
+            )
+            .await
+            .unwrap();
+            send_digest_trailer(&mut writer, &token, "tr_bad_trailer", &wrong_digest)
+                .await
+                .unwrap();
+        });
+        let offer_bad = PendingFileOffer {
+            file_name: "bad.bin".into(),
+            size: payload.len() as u64,
+            expected_sha256: SHA256_TRAILER_PLACEHOLDER.to_string(),
+            token,
+            inbox_dir: inbox_dir.clone(),
+            sha256_trailer: true,
+            created_at: Instant::now(),
+        };
+        let err = receive_file_from_stream(
+            reader,
+            "tr_bad_trailer".into(),
+            offer_bad,
+            received_files.clone(),
+            outbound_tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        sender_bad.await.unwrap();
+        assert!(
+            matches!(err, NetError::File(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(received_files.lock().unwrap().is_empty());
+        assert!(outbound_rx.try_recv().is_err());
+        assert_eq!(std::fs::read_dir(&inbox_dir).unwrap().count(), 0);
+
+        // 2) Matching trailer succeeds and emits computed SHA-256 in FileDone.
+        let (mut writer_ok, reader_ok) = tokio::io::duplex(64 * 1024);
+        let payload_ok = payload.clone();
+        let sender_ok = tokio::spawn(async move {
+            send_chunks_from(
+                &mut writer_ok,
+                &token,
+                "tr_ok_trailer",
+                payload_ok.len() as u64,
+                0,
+                &payload_ok,
+            )
+            .await
+            .unwrap();
+            send_digest_trailer(&mut writer_ok, &token, "tr_ok_trailer", &real_digest)
+                .await
+                .unwrap();
+        });
+        let offer_ok = PendingFileOffer {
+            file_name: "good.bin".into(),
+            size: payload.len() as u64,
+            expected_sha256: SHA256_TRAILER_PLACEHOLDER.to_string(),
+            token,
+            inbox_dir: inbox_dir.clone(),
+            sha256_trailer: true,
+            created_at: Instant::now(),
+        };
+        receive_file_from_stream(
+            reader_ok,
+            "tr_ok_trailer".into(),
+            offer_ok,
+            received_files.clone(),
+            outbound_tx,
+        )
+        .await
+        .unwrap();
+        sender_ok.await.unwrap();
+
+        let rec = received_files.lock().unwrap().pop_front().unwrap();
+        assert_eq!(rec.id, "tr_ok_trailer");
+        assert_eq!(rec.name, "good.bin");
+        assert_eq!(std::fs::read(&rec.path).unwrap(), payload);
+
+        let frame = outbound_rx.try_recv().unwrap();
+        assert_eq!(frame.ty, TYPE_FILE_DONE);
+        let done = FileDone::from_payload(&frame.payload).unwrap();
+        assert_eq!(done.transfer_id, "tr_ok_trailer");
+        assert_eq!(done.sha256, hex_lower(&real_digest));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -362,7 +362,9 @@ private fun TetherlyMainScreen(
         val uri = incomingPairUri
         if (!uri.isNullOrBlank()) {
             onConsumeIncomingPairUri()
-            autoPairFromUri(uri)
+            showQrScanner = false
+            prefillPairUri = uri
+            showAddHostDialog = true
         }
     }
 
@@ -576,7 +578,10 @@ private fun TetherlyMainScreen(
                         Text("扫码配对", fontSize = 13.sp)
                     }
                     FilledTonalButton(
-                        onClick = { showAddHostDialog = true },
+                        onClick = {
+                            prefillPairUri = ""
+                            showAddHostDialog = true
+                        },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text("手动添加", fontSize = 13.sp)
@@ -812,7 +817,10 @@ private fun TetherlyMainScreen(
                             Button(onClick = { openQrScanner() }) {
                                 Text("扫码配对")
                             }
-                            OutlinedButton(onClick = { showAddHostDialog = true }) {
+                            OutlinedButton(onClick = {
+                                prefillPairUri = ""
+                                showAddHostDialog = true
+                            }) {
                                 Text("局域网 / 手动配对")
                             }
                         }
@@ -1469,11 +1477,12 @@ private fun AddPairHostDialog(
         onDispose { lanDiscovery.stop() }
     }
 
-    val initialHost = remember {
-        NativeBridge.splitAddr(prefs.desktopAddr)?.first ?: ""
+    val hasPrefillPairUri = initialPairUri.isNotBlank()
+    val initialHost = remember(initialPairUri) {
+        if (hasPrefillPairUri) "" else NativeBridge.splitAddr(prefs.desktopAddr)?.first ?: ""
     }
-    val initialPort = remember {
-        NativeBridge.splitAddr(prefs.desktopAddr)?.second?.toString() ?: "45717"
+    val initialPort = remember(initialPairUri) {
+        if (hasPrefillPairUri) "45717" else NativeBridge.splitAddr(prefs.desktopAddr)?.second?.toString() ?: "45717"
     }
 
     var name by remember { mutableStateOf("") }
@@ -1489,15 +1498,22 @@ private fun AddPairHostDialog(
         if (initialPairUri.isNotBlank()) {
             val parsed = session.parsePairUri(initialPairUri)
             if (parsed.ok) {
-                if (parsed.name.isNotBlank()) name = parsed.name
+                name = parsed.name
                 addrsText = parsed.addrs.joinToString(", ")
-                if (parsed.port in 1..65535) portText = parsed.port.toString()
-                if (parsed.pin.isNotBlank()) pin = parsed.pin
-                if (!parsed.relayServer.isNullOrBlank()) relayServer = parsed.relayServer
-                if (!parsed.relayToken.isNullOrBlank()) relayToken = parsed.relayToken
-                if (!parsed.deviceId.isNullOrBlank()) deviceId = parsed.deviceId
+                portText = if (parsed.port in 1..65535) parsed.port.toString() else "45717"
+                pin = parsed.pin
+                relayServer = parsed.relayServer.orEmpty()
+                relayToken = parsed.relayToken.orEmpty()
+                deviceId = parsed.deviceId.orEmpty()
                 dialogError = null
             } else {
+                name = ""
+                addrsText = ""
+                portText = "45717"
+                pin = ""
+                relayServer = ""
+                relayToken = ""
+                deviceId = ""
                 dialogError = parsed.error.ifBlank { "无法解析配对 URI" }
             }
         }
@@ -1505,7 +1521,7 @@ private fun AddPairHostDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("添加 / 配对电脑") },
+        title = { Text(if (hasPrefillPairUri) "确认配对电脑" else "添加 / 配对电脑") },
         text = {
             Column(
                 modifier = Modifier
@@ -1513,6 +1529,51 @@ private fun AddPairHostDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (hasPrefillPairUri) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "来自外部配对链接，请核对目标主机后确认连接",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Text(
+                                text = "主机名称: ${name.ifBlank { "未指定" }}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Text(
+                                text = "直连地址: ${if (addrsText.isNotBlank()) "$addrsText : $portText" else "无"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Text(
+                                text = "中继 Relay: ${relayServer.ifBlank { "无" }}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            if (deviceId.isNotBlank()) {
+                                Text(
+                                    text = "设备 ID: $deviceId",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Button(
                     onClick = onOpenScanner,
                     modifier = Modifier.fillMaxWidth(),

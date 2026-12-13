@@ -237,7 +237,10 @@ public final class TetherlyBridge: ObservableObject {
 
     @Published public var clipboardSyncEnabled = true
 
+    private static let sensitiveStateFiles = ["identity.bin", "trusted.json", "hosts.json"]
+
     private var lastSyncedClipboard: String = ""
+    private var dataDirectoryURL: URL?
     private var inboxDirectoryURL: URL?
     private let cleanup = BridgeCleanup()
 
@@ -344,12 +347,20 @@ public final class TetherlyBridge: ObservableObject {
     public func initialize() {
         guard !initialized else { return }
 
-        let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dataDir = docsURL.appendingPathComponent("tetherly", isDirectory: true)
+        let fm = FileManager.default
+        let appSupportURL = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dataDir = appSupportURL.appendingPathComponent("tetherly", isDirectory: true)
         let inboxDir = dataDir.appendingPathComponent("inbox", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        let dirAttrs: [FileAttributeKey: Any] = [
+            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+            .posixPermissions: NSNumber(value: Int16(0o700))
+        ]
+        try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true, attributes: dirAttrs)
+        try? fm.createDirectory(at: inboxDir, withIntermediateDirectories: true, attributes: dirAttrs)
+        Self.applyStorageProtection(to: dataDir, isDirectory: true)
+        Self.applyStorageProtection(to: inboxDir, isDirectory: true)
+        Self.migrateLegacyDataIfNeeded(to: dataDir, inboxDir: inboxDir)
 
         let deviceName = UIDevice.current.name.isEmpty ? "iPhone" : UIDevice.current.name
         let err = dataDir.path.withCString { dirPtr in
@@ -361,7 +372,9 @@ public final class TetherlyBridge: ObservableObject {
         }
 
         if err.isEmpty {
+            dataDirectoryURL = dataDir
             inboxDirectoryURL = inboxDir
+            Self.protectSensitiveStateFiles(in: dataDir)
             initialized = true
             initError = nil
             localDeviceId = Self.consumeCString(tetherly_local_device_id())
@@ -375,16 +388,124 @@ public final class TetherlyBridge: ObservableObject {
         }
     }
 
+    private nonisolated static func applyStorageProtection(to url: URL, isDirectory: Bool) {
+        var targetURL = url
+        let attrs: [FileAttributeKey: Any] = [
+            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+            .posixPermissions: NSNumber(value: Int16(isDirectory ? 0o700 : 0o600))
+        ]
+        try? FileManager.default.setAttributes(attrs, ofItemAtPath: targetURL.path)
+
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? targetURL.setResourceValues(resourceValues)
+    }
+
+    private nonisolated static func protectSensitiveStateFiles(in dataDir: URL) {
+        let fm = FileManager.default
+        applyStorageProtection(to: dataDir, isDirectory: true)
+        for name in sensitiveStateFiles {
+            let fileURL = dataDir.appendingPathComponent(name, isDirectory: false)
+            if fm.fileExists(atPath: fileURL.path) {
+                applyStorageProtection(to: fileURL, isDirectory: false)
+            }
+        }
+    }
+
+    private nonisolated static func migrateLegacyDataIfNeeded(to dataDir: URL, inboxDir: URL) {
+        let fm = FileManager.default
+        guard let docsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let legacyDataDir = docsURL.appendingPathComponent("tetherly", isDirectory: true)
+        guard fm.fileExists(atPath: legacyDataDir.path) else {
+            return
+        }
+
+        for name in sensitiveStateFiles {
+            let src = legacyDataDir.appendingPathComponent(name, isDirectory: false)
+            let dst = dataDir.appendingPathComponent(name, isDirectory: false)
+            guard fm.fileExists(atPath: src.path) else { continue }
+
+            if !fm.fileExists(atPath: dst.path) {
+                do {
+                    try fm.moveItem(at: src, to: dst)
+                } catch {
+                    try? fm.copyItem(at: src, to: dst)
+                }
+            }
+            if fm.fileExists(atPath: dst.path) {
+                applyStorageProtection(to: dst, isDirectory: false)
+                if fm.fileExists(atPath: src.path) {
+                    try? fm.removeItem(at: src)
+                }
+            }
+        }
+
+        if let legacyEntries = try? fm.contentsOfDirectory(
+            at: legacyDataDir,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) {
+            for entry in legacyEntries {
+                let name = entry.lastPathComponent
+                if sensitiveStateFiles.contains(where: { name.hasPrefix("\($0).tmp.") }) {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+        }
+
+        let legacyInboxDir = legacyDataDir.appendingPathComponent("inbox", isDirectory: true)
+        if fm.fileExists(atPath: legacyInboxDir.path),
+           let legacyFiles = try? fm.contentsOfDirectory(
+               at: legacyInboxDir,
+               includingPropertiesForKeys: [.isRegularFileKey],
+               options: []
+           ) {
+            for srcFile in legacyFiles {
+                let fileName = srcFile.lastPathComponent
+                if fileName.hasSuffix(".part") {
+                    try? fm.removeItem(at: srcFile)
+                    continue
+                }
+                let values = try? srcFile.resourceValues(forKeys: [.isRegularFileKey])
+                guard values?.isRegularFile == true else { continue }
+                let dstFile = inboxDir.appendingPathComponent(fileName, isDirectory: false)
+                if !fm.fileExists(atPath: dstFile.path) {
+                    try? fm.moveItem(at: srcFile, to: dstFile)
+                    if fm.fileExists(atPath: dstFile.path) {
+                        applyStorageProtection(to: dstFile, isDirectory: false)
+                    }
+                }
+            }
+            if let remainingInbox = try? fm.contentsOfDirectory(atPath: legacyInboxDir.path),
+               remainingInbox.isEmpty {
+                try? fm.removeItem(at: legacyInboxDir)
+            }
+        }
+
+        if let remainingRoot = try? fm.contentsOfDirectory(atPath: legacyDataDir.path),
+           remainingRoot.isEmpty {
+            try? fm.removeItem(at: legacyDataDir)
+        }
+    }
+
     public func reloadHosts() {
         let json = Self.consumeCString(tetherly_list_hosts())
         guard let data = json.data(using: .utf8), !json.isEmpty else {
-            hosts = []
+            if !hosts.isEmpty { hosts = [] }
             return
         }
         do {
-            hosts = try JSONDecoder().decode([SavedHost].self, from: data)
+            let decoded = try JSONDecoder().decode([SavedHost].self, from: data)
+            if hosts != decoded {
+                hosts = decoded
+            }
         } catch {
-            lastError = "解析主机列表失败: \(error.localizedDescription)"
+            let nextErr = "解析主机列表失败: \(error.localizedDescription)"
+            if lastError != nextErr {
+                lastError = nextErr
+            }
         }
     }
 
@@ -406,6 +527,9 @@ public final class TetherlyBridge: ObservableObject {
             Self.consumeCString(tetherly_save_host(ptr))
         }
         if err.isEmpty {
+            if let dataDir = dataDirectoryURL {
+                Self.protectSensitiveStateFiles(in: dataDir)
+            }
             reloadHosts()
         }
         return err
@@ -417,6 +541,9 @@ public final class TetherlyBridge: ObservableObject {
             Self.consumeCString(tetherly_delete_host(ptr))
         }
         if err.isEmpty {
+            if let dataDir = dataDirectoryURL {
+                Self.protectSensitiveStateFiles(in: dataDir)
+            }
             reloadHosts()
         }
         return err
@@ -435,6 +562,9 @@ public final class TetherlyBridge: ObservableObject {
             cleanPin.withCString { pinPtr in
                 Self.consumeCString(tetherly_attach_host(hostPtr, pinPtr))
             }
+        }
+        if err.isEmpty, let dataDir = dataDirectoryURL {
+            Self.protectSensitiveStateFiles(in: dataDir)
         }
         refreshStatus()
         return err
@@ -668,20 +798,23 @@ public final class TetherlyBridge: ObservableObject {
             },
             onFrameCount: { [weak self] frameCount in
                 Task { @MainActor [weak self] in
-                    self?.mirrorFrameCount = frameCount
+                    guard let self, self.mirrorFrameCount != frameCount else { return }
+                    self.mirrorFrameCount = frameCount
                 }
             },
             onAudioFrameCount: { [weak self] audioCount in
                 Task { @MainActor [weak self] in
-                    self?.mirrorAudioFrameCount = audioCount
+                    guard let self, self.mirrorAudioFrameCount != audioCount else { return }
+                    self.mirrorAudioFrameCount = audioCount
                 }
             },
             onStateChange: { [weak self] errMsg in
                 Task { @MainActor [weak self] in
-                    if let errMsg, !errMsg.isEmpty {
-                        self?.mirrorLastError = errMsg
+                    guard let self else { return }
+                    if let errMsg, !errMsg.isEmpty, self.mirrorLastError != errMsg {
+                        self.mirrorLastError = errMsg
                     }
-                    self?.refreshStatus()
+                    self.refreshStatus()
                 }
             }
         )
@@ -724,35 +857,63 @@ public final class TetherlyBridge: ObservableObject {
     }
 
     public func refreshStatus() {
-        connectionState = TetherlyConnectionState(rawValue: tetherly_state()) ?? .error
-        connectedPeer = Self.consumeCString(tetherly_connected_peer())
-        lastError = Self.consumeCString(tetherly_last_error())
-        activeAddr = Self.consumeCString(tetherly_active_addr())
-        routeKind = Self.consumeCString(tetherly_route_kind())
-        peerPlatform = Self.consumeCString(tetherly_peer_platform())
+        let prevConnectionState = connectionState
+        let nextConnectionState = TetherlyConnectionState(rawValue: tetherly_state()) ?? .error
+        if connectionState != nextConnectionState { connectionState = nextConnectionState }
+        if prevConnectionState != .connected && nextConnectionState == .connected,
+           let dataDir = dataDirectoryURL {
+            Self.protectSensitiveStateFiles(in: dataDir)
+        }
 
-        rdState = TetherlyRDState(rawValue: tetherly_rd_state()) ?? .error
-        rdLastError = Self.consumeCString(tetherly_rd_last_error())
+        let nextConnectedPeer = Self.consumeCString(tetherly_connected_peer())
+        if connectedPeer != nextConnectedPeer { connectedPeer = nextConnectedPeer }
+
+        let nextLastError = Self.consumeCString(tetherly_last_error())
+        if lastError != nextLastError { lastError = nextLastError }
+
+        let nextActiveAddr = Self.consumeCString(tetherly_active_addr())
+        if activeAddr != nextActiveAddr { activeAddr = nextActiveAddr }
+
+        let nextRouteKind = Self.consumeCString(tetherly_route_kind())
+        if routeKind != nextRouteKind { routeKind = nextRouteKind }
+
+        let nextPeerPlatform = Self.consumeCString(tetherly_peer_platform())
+        if peerPlatform != nextPeerPlatform { peerPlatform = nextPeerPlatform }
+
+        let nextRdState = TetherlyRDState(rawValue: tetherly_rd_state()) ?? .error
+        if rdState != nextRdState { rdState = nextRdState }
+
+        let nextRdLastError = Self.consumeCString(tetherly_rd_last_error())
+        if rdLastError != nextRdLastError { rdLastError = nextRdLastError }
+
         let packedSize = tetherly_rd_screen_size()
-        rdScreenWidth = UInt32(truncatingIfNeeded: packedSize >> 32)
-        rdScreenHeight = UInt32(truncatingIfNeeded: packedSize & 0xFFFF_FFFF)
+        let nextRdScreenWidth = UInt32(truncatingIfNeeded: packedSize >> 32)
+        if rdScreenWidth != nextRdScreenWidth { rdScreenWidth = nextRdScreenWidth }
+
+        let nextRdScreenHeight = UInt32(truncatingIfNeeded: packedSize & 0xFFFF_FFFF)
+        if rdScreenHeight != nextRdScreenHeight { rdScreenHeight = nextRdScreenHeight }
 
         let displaysJson = Self.consumeCString(tetherly_rd_displays_json())
         if !displaysJson.isEmpty, let data = displaysJson.data(using: .utf8) {
-            displaysSnapshot = try? JSONDecoder().decode(DisplaysSnapshot.self, from: data)
-        } else if rdState == .idle {
+            let nextDisplays = try? JSONDecoder().decode(DisplaysSnapshot.self, from: data)
+            if displaysSnapshot != nextDisplays {
+                displaysSnapshot = nextDisplays
+            }
+        } else if nextRdState == .idle, displaysSnapshot != nil {
             displaysSnapshot = nil
         }
 
-        mirrorState = TetherlyMirrorState(rawValue: tetherly_mirror_state()) ?? .error
+        let nextMirrorState = TetherlyMirrorState(rawValue: tetherly_mirror_state()) ?? .error
+        if mirrorState != nextMirrorState { mirrorState = nextMirrorState }
+
         let mErr = Self.consumeCString(tetherly_mirror_last_error())
         if !mErr.isEmpty {
-            mirrorLastError = mErr
-        } else if mirrorState != .error {
+            if mirrorLastError != mErr { mirrorLastError = mErr }
+        } else if nextMirrorState != .error && !mirrorLastError.isEmpty {
             mirrorLastError = ""
         }
 
-        if connectionState == .connected {
+        if nextConnectionState == .connected {
             pollInboundClipboard()
             pollPullMirrorRequests()
         }
@@ -914,13 +1075,14 @@ private final class MirrorSocketServer: @unchecked Sendable {
     private let onAudioFrameCount: @Sendable (UInt64) -> Void
     private let onStateChange: @Sendable (String?) -> Void
 
-    private let clientLock = NSLock()
+    private let stateLock = NSLock()
     private let writeLock = NSLock()
     private let keepalive = MirrorBackgroundKeepalive()
 
     private var serverFd: Int32 = -1
     private var activeClientFd: Int32 = -1
     private var running = false
+    private var stopped = false
 
     init(
         socketPath: String,
@@ -936,22 +1098,44 @@ private final class MirrorSocketServer: @unchecked Sendable {
         self.onStateChange = onStateChange
     }
 
+    private func isRunning() -> Bool {
+        stateLock.lock()
+        let active = running && !stopped
+        stateLock.unlock()
+        return active
+    }
+
+    private func isStopped() -> Bool {
+        stateLock.lock()
+        let value = stopped
+        stateLock.unlock()
+        return value
+    }
+
     func start() {
+        stateLock.lock()
+        let shouldStart = !stopped
+        stateLock.unlock()
+        guard shouldStart else { return }
+
         queue.async { [weak self] in
             self?.runAcceptLoop()
         }
     }
 
     func stop() {
+        stateLock.lock()
+        stopped = true
         running = false
         let fd = serverFd
         serverFd = -1
+        let clientFd = activeClientFd
+        stateLock.unlock()
+
         if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
         }
-        clientLock.lock()
-        let clientFd = activeClientFd
-        clientLock.unlock()
         if clientFd >= 0 {
             Darwin.shutdown(clientFd, SHUT_RDWR)
         }
@@ -960,15 +1144,16 @@ private final class MirrorSocketServer: @unchecked Sendable {
     }
 
     func requestStopActiveBroadcast() {
-        clientLock.lock()
+        stateLock.lock()
         let fd = activeClientFd
-        clientLock.unlock()
+        stateLock.unlock()
         guard fd >= 0 else { return }
         let cmdBytes = MirrorSocketCodec.encodeDirectiveCommand(.stop, arg: 0)
         _ = writeExact(fd: fd, bytes: cmdBytes)
     }
 
     private func runAcceptLoop() {
+        guard !isStopped() else { return }
         Darwin.signal(SIGPIPE, SIG_IGN)
         Darwin.unlink(socketPath)
 
@@ -1016,13 +1201,44 @@ private final class MirrorSocketServer: @unchecked Sendable {
             return
         }
 
+        stateLock.lock()
+        if stopped {
+            stateLock.unlock()
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+            Darwin.unlink(socketPath)
+            return
+        }
         serverFd = fd
         running = true
+        stateLock.unlock()
 
-        while running {
-            let clientFd = Darwin.accept(fd, nil, nil)
+        defer {
+            stateLock.lock()
+            running = false
+            let remainingFd: Int32
+            if serverFd == fd {
+                remainingFd = serverFd
+                serverFd = -1
+            } else {
+                remainingFd = -1
+            }
+            stateLock.unlock()
+            if remainingFd >= 0 {
+                Darwin.shutdown(remainingFd, SHUT_RDWR)
+                Darwin.close(remainingFd)
+            }
+        }
+
+        while true {
+            stateLock.lock()
+            let listenFd = (running && !stopped && serverFd == fd) ? serverFd : -1
+            stateLock.unlock()
+            guard listenFd >= 0 else { break }
+
+            let clientFd = Darwin.accept(listenFd, nil, nil)
             if clientFd < 0 {
-                if errno == EINTR { continue }
+                if errno == EINTR && isRunning() { continue }
                 break
             }
             var noSigPipe: Int32 = 1
@@ -1045,19 +1261,23 @@ private final class MirrorSocketServer: @unchecked Sendable {
         var frames: UInt64 = 0
         var audioFrames: UInt64 = 0
 
-        clientLock.lock()
+        stateLock.lock()
+        if !running || stopped {
+            stateLock.unlock()
+            return
+        }
         activeClientFd = clientFd
-        clientLock.unlock()
+        stateLock.unlock()
         keepalive.start()
         onFrameCount(0)
         onAudioFrameCount(0)
 
         defer {
-            clientLock.lock()
+            stateLock.lock()
             if activeClientFd == clientFd {
                 activeClientFd = -1
             }
-            clientLock.unlock()
+            stateLock.unlock()
             keepalive.stop()
             if mirrorStarted {
                 tetherly_mirror_stop()
@@ -1065,7 +1285,7 @@ private final class MirrorSocketServer: @unchecked Sendable {
             }
         }
 
-        while running {
+        while isRunning() {
             guard readExact(fd: clientFd, into: &header, count: MirrorSocketCodec.headerSize),
                   let parsed = MirrorSocketCodec.parsePacketHeader(header) else {
                 break

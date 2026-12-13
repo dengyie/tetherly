@@ -248,6 +248,14 @@ pub(crate) fn parse_sha256sums(raw: &str) -> Result<HashMap<String, String>, Str
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
+    let sym = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("stat {} for sha256: {e}", path.display()))?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err(format!(
+            "refusing non-regular file {} for sha256",
+            path.display()
+        ));
+    }
     let mut file = std::fs::File::open(path)
         .map_err(|e| format!("open {} for sha256: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -268,6 +276,12 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
         let _ = write!(&mut hex, "{b:02x}");
     }
     Ok(hex)
+}
+
+async fn sha256_file_async(path: PathBuf) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || sha256_file(&path))
+        .await
+        .map_err(|e| format!("sha256 worker failed: {e}"))?
 }
 
 /// Normalize Windows WinINET `ProxyServer` strings into a curl `--proxy` URL.
@@ -483,6 +497,34 @@ async fn curl_fetch_text(
     }
 }
 
+struct TempFilesGuard(Vec<PathBuf>);
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn random_temp_nonce() -> String {
+    let mut raw = [0u8; 16];
+    if getrandom::getrandom(&mut raw).is_ok() {
+        let mut s = String::with_capacity(32);
+        for b in raw {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    } else {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_string()
+    }
+}
+
 async fn curl_fetch_text_once(
     url: &str,
     if_none_match: Option<&str>,
@@ -490,10 +532,7 @@ async fn curl_fetch_text_once(
     allow_http_loopback: bool,
     proxy: Option<&str>,
 ) -> Result<CurlTextResponse, (Option<i32>, String)> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+    let nonce = random_temp_nonce();
     let temp_dir = std::env::temp_dir();
     let header_path = temp_dir.join(format!(
         "tetherly-upd-hdr-{}-{nonce}.txt",
@@ -503,8 +542,16 @@ async fn curl_fetch_text_once(
         "tetherly-upd-body-{}-{nonce}.txt",
         std::process::id()
     ));
+    let _temp_guard = TempFilesGuard(vec![header_path.clone(), body_path.clone()]);
+    for p in [&header_path, &body_path] {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p);
+    }
 
     let mut cmd = Command::new(system_curl_path());
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -550,26 +597,13 @@ async fn curl_fetch_text_once(
         .arg("--")
         .arg(url);
 
-    let out = cmd
+    let output = cmd
         .output()
         .await
-        .map_err(|e| (None, format!("spawn curl: {e}")));
-    let cleanup = || {
-        let _ = std::fs::remove_file(&header_path);
-        let _ = std::fs::remove_file(&body_path);
-    };
-
-    let output = match out {
-        Ok(o) => o,
-        Err(e) => {
-            cleanup();
-            return Err(e);
-        }
-    };
+        .map_err(|e| (None, format!("spawn curl: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let code = output.status.code();
-        cleanup();
         return Err((
             code,
             if stderr.is_empty() {
@@ -588,7 +622,6 @@ async fn curl_fetch_text_once(
     } else {
         std::fs::read_to_string(&body_path).unwrap_or_default()
     };
-    cleanup();
 
     let etag = extract_last_etag(&headers_raw);
     Ok(CurlTextResponse { status, etag, body })
@@ -695,9 +728,15 @@ fn cleanup_old_update_caches_in(updates_dir: &Path, keep: usize) {
     };
     let mut dirs: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         let path = entry.path();
+        if crate::store::verify_system_security_if_needed(&path).is_err() {
+            continue;
+        }
         if path.is_dir() && name_str.starts_with("release-") {
             let modified = entry
                 .metadata()
@@ -831,8 +870,10 @@ impl Node {
     }
 
     pub(super) fn cleanup_old_update_caches(&self) {
-        let updates_dir = self.shared.cfg.data_dir.join("updates");
-        if updates_dir.is_dir() {
+        let updates_dir = crate::store::resolve_system_updates_dir(&self.shared.cfg.data_dir);
+        if updates_dir.is_dir()
+            && crate::store::verify_system_security_if_needed(&updates_dir).is_ok()
+        {
             cleanup_old_update_caches_in(&updates_dir, RELEASE_CACHE_KEEP_COUNT);
         }
     }
@@ -1129,17 +1170,27 @@ impl Node {
             st.last_checked_ms = Some(self.shared.clock.unix_ms());
         }
 
-        let updates_dir =
-            match crate::store::ensure_private_dir(&self.shared.cfg.data_dir.join("updates")) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.set_update_phase_error(format!("cannot prepare updates staging dir: {e}"));
-                    return;
-                }
-            };
+        let updates_dir = match crate::store::ensure_updates_dir(&self.shared.cfg.data_dir) {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_update_phase_error(format!("cannot prepare updates staging dir: {e}"));
+                return;
+            }
+        };
         let release_dir = updates_dir.join(format!("release-{}", meta.tag_name));
-        if let Err(e) = crate::store::ensure_private_dir(&release_dir) {
-            self.set_update_phase_error(format!("cannot create release dir: {e}"));
+        let release_dir = match crate::store::ensure_system_or_private_dir(&release_dir) {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_update_phase_error(format!("cannot create release dir: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = crate::store::verify_system_security_if_needed(&updates_dir)
+            .and_then(|()| crate::store::verify_system_security_if_needed(&release_dir))
+        {
+            self.set_update_phase_error(format!(
+                "update staging security verification failed: {e}"
+            ));
             return;
         }
 
@@ -1252,9 +1303,17 @@ impl Node {
             }
 
             let dest = release_dir.join(&asset_name);
+            if let Err(e) = crate::store::verify_system_security_if_needed(&updates_dir)
+                .and_then(|()| crate::store::verify_system_security_if_needed(&release_dir))
+            {
+                self.set_update_phase_error(format!(
+                    "update staging security check failed before {asset_name}: {e}"
+                ));
+                return;
+            }
             let mut reused = false;
-            if dest.is_file() {
-                if let Ok(existing_sha) = sha256_file(&dest) {
+            if dest.is_file() && crate::store::verify_system_security_if_needed(&dest).is_ok() {
+                if let Ok(existing_sha) = sha256_file_async(dest.clone()).await {
                     if existing_sha == expected_sha {
                         reused = true;
                     }
@@ -1289,7 +1348,15 @@ impl Node {
                 }
                 self.emit_update_status_changed();
 
-                let actual_sha = match sha256_file(&dest) {
+                if let Err(e) = crate::store::verify_system_security_if_needed(&dest) {
+                    let _ = std::fs::remove_file(&dest);
+                    self.set_update_phase_error(format!(
+                        "downloaded asset {asset_name} failed security verification: {e}"
+                    ));
+                    return;
+                }
+
+                let actual_sha = match sha256_file_async(dest.clone()).await {
                     Ok(h) => h,
                     Err(e) => {
                         let _ = std::fs::remove_file(&dest);
@@ -1329,13 +1396,33 @@ impl Node {
         self.emit_update_status_changed();
 
         if let Some(cli_src) = downloaded_paths.get("cli") {
+            if let Err(e) = crate::store::verify_system_security_if_needed(cli_src) {
+                self.set_update_phase_error(format!(
+                    "cli binary failed staging security verification: {e}"
+                ));
+                return;
+            }
             deploy_companion_binary(cli_src, "tetherly-cli");
         }
         if let Some(viewer_src) = downloaded_paths.get("viewer") {
+            if let Err(e) = crate::store::verify_system_security_if_needed(viewer_src) {
+                self.set_update_phase_error(format!(
+                    "viewer binary failed staging security verification: {e}"
+                ));
+                return;
+            }
             deploy_companion_binary(viewer_src, "tetherly-viewer");
         }
 
         if let Some(shell_src) = downloaded_paths.get("shell") {
+            if let Err(e) = crate::store::verify_system_security_if_needed(&updates_dir)
+                .and_then(|()| crate::store::verify_system_security_if_needed(shell_src))
+            {
+                self.set_update_phase_error(format!(
+                    "desktop installer failed staging security verification: {e}"
+                ));
+                return;
+            }
             if let Err(e) = install_desktop_shell_bundle(
                 shell_src,
                 spec.shell_ext,
@@ -1350,17 +1437,43 @@ impl Node {
         }
 
         // Stage the verified daemon binary directly inside `updates_dir` (canonical root required by restart_daemon).
+        if let Err(e) = crate::store::verify_system_security_if_needed(&updates_dir)
+            .and_then(|()| crate::store::verify_system_security_if_needed(&daemon_download))
+        {
+            self.set_update_phase_error(format!(
+                "daemon staging security verification failed: {e}"
+            ));
+            return;
+        }
         let ext = if cfg!(windows) { ".exe" } else { "" };
         let staged_daemon = updates_dir.join(format!("tetherly-{}{}", meta.tag_name, ext));
-        if let Err(e) = std::fs::copy(&daemon_download, &staged_daemon) {
+        let staged_tmp = updates_dir.join(format!("tetherly-{}.staged.tmp", meta.tag_name));
+        let _ = std::fs::remove_file(&staged_tmp);
+        if let Err(e) = std::fs::copy(&daemon_download, &staged_tmp) {
+            let _ = std::fs::remove_file(&staged_tmp);
             self.set_update_phase_error(format!("failed staging daemon binary: {e}"));
             return;
+        }
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&staged_tmp) {
+            let _ = f.sync_all();
+            drop(f);
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&staged_daemon, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&staged_tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        if let Err(e) = std::fs::rename(&staged_tmp, &staged_daemon) {
+            let _ = std::fs::remove_file(&staged_tmp);
+            self.set_update_phase_error(format!("failed finalizing staged daemon binary: {e}"));
+            return;
+        }
+        if let Err(e) = crate::store::verify_system_security_if_needed(&staged_daemon) {
+            let _ = std::fs::remove_file(&staged_daemon);
+            self.set_update_phase_error(format!(
+                "staged daemon binary failed security verification: {e}"
+            ));
+            return;
         }
 
         {
@@ -1417,9 +1530,13 @@ impl Node {
         proxy: Option<&str>,
     ) -> Result<(), (Option<i32>, String)> {
         let part_path = dest.with_extension("part");
+        if std::fs::symlink_metadata(&part_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err((None, "refusing symlinked download part file".to_string()));
+        }
         let _ = std::fs::remove_file(&part_path);
 
         let mut cmd = Command::new(system_curl_path());
+        cmd.kill_on_drop(true);
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1639,31 +1756,96 @@ fn deploy_companion_binary(src: &Path, base_name: &str) {
     }
 
     for dir in target_dirs {
-        let dest = dir.join(&exe_name);
-        if dest.is_file() {
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            let backup = dir.join(format!("{exe_name}.old.{ts}"));
-            let _ = std::fs::rename(&dest, &backup);
-        }
-        let tmp = dir.join(format!("{exe_name}.new.tmp"));
-        if let Err(e) = std::fs::copy(src, &tmp) {
-            warn!(dir = %dir.display(), %exe_name, %e, "failed copying companion binary");
-            let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = crate::store::verify_system_security_if_needed(&dir) {
+            warn!(
+                dir = %dir.display(),
+                %exe_name,
+                %e,
+                "skipping companion binary deploy in untrusted directory"
+            );
             continue;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-        }
-        if let Err(e) = std::fs::rename(&tmp, &dest) {
-            warn!(dir = %dir.display(), %exe_name, %e, "failed placing companion binary");
-            let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = deploy_companion_to_dir(src, &dir, &exe_name) {
+            warn!(dir = %dir.display(), %exe_name, %e, "companion binary deploy failed");
         }
     }
+}
+
+fn deploy_companion_to_dir(src: &Path, dir: &Path, exe_name: &str) -> Result<(), String> {
+    deploy_companion_to_dir_with_rename(src, dir, exe_name, |from, to| std::fs::rename(from, to))
+}
+
+fn deploy_companion_to_dir_with_rename<F>(
+    src: &Path,
+    dir: &Path,
+    exe_name: &str,
+    mut rename_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let dest = dir.join(exe_name);
+    let tmp = dir.join(format!("{exe_name}.new.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+
+    // 1. Copy and fsync into `.new.tmp` BEFORE moving the live binary aside.
+    std::fs::copy(src, &tmp).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("copy companion binary to {}: {e}", tmp.display())
+    })?;
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
+        let _ = f.sync_all();
+        drop(f);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+
+    // 2. Move the existing live binary to `.old.<ts>` only after staging succeeded.
+    let backup = if dest.is_file() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let backup_path = dir.join(format!("{exe_name}.old.{ts}"));
+        if let Err(e) = rename_fn(&dest, &backup_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("backup existing {exe_name}: {e}"));
+        }
+        Some(backup_path)
+    } else {
+        None
+    };
+
+    // 3. Place `.new.tmp` into `dest`, rolling back `.old.<ts>` on failure.
+    if let Err(e) = rename_fn(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(ref backup_path) = backup {
+            let _ = std::fs::rename(backup_path, &dest);
+        }
+        return Err(format!("place companion binary {exe_name}: {e}"));
+    }
+
+    // 4. Prune prior `.old.*` backups after successful placement.
+    let backup_prefix = format!("{exe_name}.old.");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if backup.as_ref().is_some_and(|cur| cur == &entry_path) {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&backup_prefix) {
+                let _ = std::fs::remove_file(entry_path);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn can_install_desktop_shell(kind: Option<ShellInstallerKind>) -> bool {
@@ -1807,15 +1989,29 @@ async fn install_windows_shell_msi(
                 .join("taskkill.exe");
         for image_name in running_images {
             let mut kill_cmd = Command::new(&taskkill);
-            kill_cmd.creation_flags(CREATE_NO_WINDOW);
+            kill_cmd.kill_on_drop(true).creation_flags(CREATE_NO_WINDOW);
             let _ = kill_cmd.args(["/IM", image_name, "/F"]).output().await;
         }
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
+    crate::store::verify_system_security_if_needed(updates_dir)
+        .and_then(|()| crate::store::verify_system_security_if_needed(msi_src))
+        .map_err(|e| format!("msi staging security check failed: {e}"))?;
+
     let staged_msi = updates_dir.join(format!("tetherly-shell-{tag}.msi"));
     let log_path = updates_dir.join(format!("tetherly-shell-{tag}.msi.log"));
+    for p in [&staged_msi, &log_path] {
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlinked msi path {}", p.display()));
+            }
+            let _ = std::fs::remove_file(p);
+        }
+    }
     std::fs::copy(msi_src, &staged_msi).map_err(|e| format!("copy staged msi failed: {e}"))?;
+    crate::store::verify_system_security_if_needed(&staged_msi)
+        .map_err(|e| format!("staged msi security check failed: {e}"))?;
 
     let staged_msi_arg = strip_win_verbatim_prefix(&staged_msi.to_string_lossy());
     let log_path_arg = strip_win_verbatim_prefix(&log_path.to_string_lossy());
@@ -1824,7 +2020,7 @@ async fn install_windows_shell_msi(
             .join("System32")
             .join("msiexec.exe");
     let mut cmd = Command::new(msiexec);
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.kill_on_drop(true).creation_flags(CREATE_NO_WINDOW);
     cmd.arg("/i")
         .arg(&staged_msi_arg)
         .arg("/qn")
@@ -1885,7 +2081,7 @@ async fn is_windows_process_running(image_name: &str) -> bool {
             .join("System32")
             .join("tasklist.exe");
     let mut cmd = Command::new(tasklist);
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.kill_on_drop(true).creation_flags(CREATE_NO_WINDOW);
     cmd.args([
         "/FI",
         &format!("IMAGENAME eq {image_name}"),
@@ -2461,5 +2657,86 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ../escape.exe\
             strip_win_verbatim_prefix(r"C:\Program Files\Tetherly\tetherly-shell.exe"),
             r"C:\Program Files\Tetherly\tetherly-shell.exe"
         );
+    }
+
+    #[test]
+    fn deploy_companion_stages_before_swap_rolls_back_on_rename_fail_and_prunes_old() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-companion-deploy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exe_name = "tetherly-cli.exe";
+        let live = dir.join(exe_name);
+        let prior_old = dir.join(format!("{exe_name}.old.1000"));
+        let unrelated = dir.join("keep.txt");
+        let missing_src = dir.join("does-not-exist.exe");
+        let new_src = dir.join("new-cli.exe");
+
+        std::fs::write(&live, b"v1-live").unwrap();
+        std::fs::write(&prior_old, b"v0-old").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        std::fs::write(&new_src, b"v2-new").unwrap();
+
+        // 1. Copy failure must leave live binary untouched (no premature .old move).
+        assert!(deploy_companion_to_dir(&missing_src, &dir, exe_name).is_err());
+        assert_eq!(std::fs::read(&live).unwrap(), b"v1-live");
+        assert!(!dir.join(format!("{exe_name}.new.tmp")).exists());
+
+        // 2. Final rename failure rolls `.old.<ts>` back to `live` and cleans `.new.tmp`.
+        let mut rename_step = 0usize;
+        let err = deploy_companion_to_dir_with_rename(&new_src, &dir, exe_name, |from, to| {
+            rename_step += 1;
+            if rename_step == 1 {
+                std::fs::rename(from, to)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated final rename failure",
+                ))
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated final rename failure"), "{err}");
+        assert_eq!(std::fs::read(&live).unwrap(), b"v1-live");
+        assert!(!dir.join(format!("{exe_name}.new.tmp")).exists());
+
+        // 3. Successful deploy updates `live` and prunes prior `.old.*` backups.
+        deploy_companion_to_dir(&new_src, &dir, exe_name).unwrap();
+        assert_eq!(std::fs::read(&live).unwrap(), b"v2-new");
+        assert!(!prior_old.exists(), "prior .old.* backup must be pruned");
+        assert!(unrelated.exists(), "unrelated files must survive");
+        assert!(!dir.join(format!("{exe_name}.new.tmp")).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sha256_file_async_computes_digest_off_worker_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-sha-async-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("payload.bin");
+        std::fs::write(&path, b"abc").unwrap();
+
+        let digest = sha256_file_async(path).await.unwrap();
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
