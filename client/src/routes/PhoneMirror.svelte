@@ -84,6 +84,10 @@
   let autoClosing = false;
   let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
   let activeTouchPointerId: number | null = null;
+  // Mouse-mode pointer whose left-button `button down` was sent to the phone
+  // and still awaits its matching `button up`.
+  let mouseLeftPointerId: number | null = null;
+  let releasingCaptureOnUp = false;
   let dragAnchor: { x: number; y: number } | null = null;
   let dragLastMapped: { x: number; y: number } | null = null;
   let isImeComposing = false;
@@ -171,6 +175,7 @@
     inputQueue.clear();
     wheelAcc.reset();
     activeTouchPointerId = null;
+    mouseLeftPointerId = null;
     dragAnchor = null;
     dragLastMapped = null;
   }
@@ -205,10 +210,60 @@
     }
   }
 
-  function sendDeviceAction(action: number) {
+  function focusCanvasForPress() {
+    if (!canControl || !canvasEl) return;
+    try {
+      canvasEl.focus({ preventScroll: true });
+    } catch {
+      canvasEl.focus();
+    }
+  }
+
+  function isPressHeld(pointerId?: number): boolean {
+    if (pointerId === undefined) return mouseLeftPointerId !== null || activeTouchPointerId !== null;
+    return mouseLeftPointerId === pointerId || activeTouchPointerId === pointerId;
+  }
+
+  /**
+   * Close a press whose `pointerup` the WebView never delivered (observed as
+   * WKWebView on macOS): send the matching left `button up` / touch `UP` at
+   * the last mapped point so the phone never keeps a finger held down, and
+   * drop any pointer capture so later clicks hit-test normally again.
+   */
+  function releaseStalePress() {
+    const heldId = mouseLeftPointerId ?? activeTouchPointerId;
+    if (heldId === null) return;
+    const lastPt = dragLastMapped;
+    const wasTouch = activeTouchPointerId !== null;
+    mouseLeftPointerId = null;
+    activeTouchPointerId = null;
+    dragAnchor = null;
+    dragLastMapped = null;
+    inputQueue.cancelPendingMove();
+    try {
+      if (canvasEl?.hasPointerCapture(heldId)) {
+        canvasEl.releasePointerCapture(heldId);
+      }
+    } catch {
+      // ignore
+    }
+    if (wasTouch) {
+      sendImmediate([
+        { kind: "touch", pointer_id: 0, action: TOUCH_ACTION.UP, x: lastPt?.x ?? 5000, y: lastPt?.y ?? 5000, pressure: 0 },
+      ]);
+      return;
+    }
+    const batch: RemoteInputItem[] = [];
+    if (lastPt) batch.push({ kind: "move", x: lastPt.x, y: lastPt.y });
+    batch.push({ kind: "button", mask: 1, down: false });
+    sendImmediate(batch);
+  }
+
+  function sendDeviceAction(action: number, refocusStage = true) {
     if (!canControl) return;
+    releaseStalePress();
     sendImmediate([{ kind: "device_action", action }]);
-    focusStageInput();
+    if (refocusStage) focusStageInput();
   }
 
   function buttonMaskOf(btn: number): number | null {
@@ -448,6 +503,14 @@
 
   function onPointerMove(e: PointerEvent) {
     if (!canControl || !canvasEl) return;
+    // A move reporting no pressed left button while we still hold a press means
+    // the release was lost; close it before treating the move as hover.
+    if (
+      (mouseLeftPointerId !== null && (e.buttons & 1) === 0) ||
+      (activeTouchPointerId === e.pointerId && e.buttons === 0)
+    ) {
+      releaseStalePress();
+    }
     const rect = canvasContentRect();
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
     if (!pt) return;
@@ -470,28 +533,35 @@
 
   function onPointerDown(e: PointerEvent) {
     if (!canControl || !canvasEl) return;
-    focusStageInput();
+    // Never stack a second press on top of one whose release was lost.
+    if (isPressHeld()) {
+      releaseStalePress();
+    }
+    // Keep the editable IME bridge unfocused while the press is in flight:
+    // macOS WKWebView routes mouse events through the active input method
+    // while an editable element has focus, which can swallow the mouseup.
+    // The IME bridge is re-focused once the press completes.
+    focusCanvasForPress();
     if (scrcpyShortcuts && e.button === 2) {
       e.preventDefault();
-      sendDeviceAction(DEVICE_ACTION.BACK);
+      sendDeviceAction(DEVICE_ACTION.BACK, false);
       return;
     }
     if (scrcpyShortcuts && e.button === 1) {
       e.preventDefault();
-      sendDeviceAction(DEVICE_ACTION.HOME);
+      sendDeviceAction(DEVICE_ACTION.HOME, false);
       return;
     }
 
     inputQueue.cancelPendingMove();
+    const rect = canvasContentRect(true);
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    if (!pt) return;
     try {
       canvasEl.setPointerCapture(e.pointerId);
     } catch {
       // ignore synthetic events
     }
-
-    const rect = canvasContentRect(true);
-    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
-    if (!pt) return;
 
     if (touchMode) {
       e.preventDefault();
@@ -507,6 +577,7 @@
     if (mask !== null) {
       e.preventDefault();
       if (mask === 1) {
+        mouseLeftPointerId = e.pointerId;
         dragAnchor = { x: pt.x, y: pt.y };
         dragLastMapped = { x: pt.x, y: pt.y };
       }
@@ -519,26 +590,38 @@
     if (!canControl || !canvasEl) return;
     if (scrcpyShortcuts && (e.button === 2 || e.button === 1)) {
       e.preventDefault();
+      focusStageInput();
       return;
     }
+    focusStageInput();
     inputQueue.cancelPendingMove();
+    const hadMouseLeft = mouseLeftPointerId !== null && (mouseLeftPointerId === e.pointerId || e.button === 0);
+    const hadTouch = touchMode && activeTouchPointerId === e.pointerId;
+    if (hadMouseLeft) {
+      mouseLeftPointerId = null;
+    }
+    if (hadTouch) {
+      activeTouchPointerId = null;
+    }
     try {
       if (canvasEl.hasPointerCapture(e.pointerId)) {
+        releasingCaptureOnUp = true;
         canvasEl.releasePointerCapture(e.pointerId);
       }
     } catch {
       // ignore
+    } finally {
+      releasingCaptureOnUp = false;
     }
 
     const rect = canvasContentRect();
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
 
     if (touchMode) {
-      if (activeTouchPointerId === e.pointerId) {
+      if (hadTouch) {
         const finalPt = pt
           ? (dragAnchor ? scalePhoneDragPoint(dragAnchor, pt, dragSensitivity) : pt)
           : dragLastMapped;
-        activeTouchPointerId = null;
         dragAnchor = null;
         dragLastMapped = null;
         e.preventDefault();
@@ -559,10 +642,12 @@
       dragLastMapped = null;
       if (finalPt) batch.push({ kind: "move", x: finalPt.x, y: finalPt.y });
       e.preventDefault();
-      batch.push({ kind: "button", mask, down: false });
+      if (hadMouseLeft) {
+        batch.push({ kind: "button", mask, down: false });
+      }
     } else {
       if (pt) batch.push({ kind: "move", x: pt.x, y: pt.y });
-      if (mask !== null) {
+      if (mask !== null && (mask !== 1 || hadMouseLeft)) {
         e.preventDefault();
         batch.push({ kind: "button", mask, down: false });
       }
@@ -570,21 +655,35 @@
     if (batch.length > 0) sendImmediate(batch);
   }
 
+  function onLostPointerCapture(e: PointerEvent) {
+    // A capture loss while the press is still held (outside our own release
+    // in onPointerUp) means the WebView dropped the release.
+    if (releasingCaptureOnUp || !canControl || !isPressHeld(e.pointerId)) return;
+    releaseStalePress();
+  }
+
   function onPointerCancel(e: PointerEvent) {
     if (!canvasEl) return;
     inputQueue.cancelPendingMove();
+    mouseLeftPointerId = null;
     dragAnchor = null;
     dragLastMapped = null;
+    const wasTouchCancel = touchMode && activeTouchPointerId === e.pointerId;
+    if (wasTouchCancel) {
+      activeTouchPointerId = null;
+    }
     try {
       if (canvasEl.hasPointerCapture(e.pointerId)) {
+        releasingCaptureOnUp = true;
         canvasEl.releasePointerCapture(e.pointerId);
       }
     } catch {
       // ignore
+    } finally {
+      releasingCaptureOnUp = false;
     }
     if (!canControl) return;
-    if (touchMode && activeTouchPointerId === e.pointerId) {
-      activeTouchPointerId = null;
+    if (wasTouchCancel) {
       sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.CANCEL, x: 5000, y: 5000, pressure: 0 }]);
       return;
     }
@@ -654,6 +753,7 @@
 
   function releaseInputOnFocusLoss() {
     wheelAcc.reset();
+    mouseLeftPointerId = null;
     dragAnchor = null;
     dragLastMapped = null;
     const hadTouch = activeTouchPointerId !== null;
@@ -669,7 +769,7 @@
 
   function onCanvasFocusOut(e: FocusEvent) {
     const next = e.relatedTarget as Node | null;
-    if (next && (next === canvasEl || next === imeInputEl)) return;
+    if (next && (next === canvasEl || next === imeInputEl || bottomBarEl?.contains(next))) return;
     isImeComposing = false;
     canvasFocused = false;
     releaseInputOnFocusLoss();
@@ -1025,6 +1125,15 @@
       releaseInputOnFocusLoss();
     };
 
+    const onWinRelease = (e: Event) => {
+      if (!canControl || !isPressHeld()) return;
+      releaseStalePress();
+      const target = e.target;
+      if (!(target instanceof Element && target.closest("button, input, textarea, select, a, [role='button']"))) {
+        focusStageInput();
+      }
+    };
+
     const onDocPointerDown = (e: PointerEvent) => {
       if (!sensitivityOpen) return;
       if (e.target instanceof Element && e.target.closest('[data-mirror-sensitivity-root="1"]')) {
@@ -1043,6 +1152,8 @@
     window.addEventListener("hashchange", onHashChange);
     window.addEventListener("resize", onWinResize);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("pointerup", onWinRelease);
+    window.addEventListener("mouseup", onWinRelease);
     document.addEventListener("visibilitychange", onVis);
     document.addEventListener("pointerdown", onDocPointerDown);
     document.addEventListener("keydown", onDocKeyDown);
@@ -1055,6 +1166,8 @@
       window.removeEventListener("hashchange", onHashChange);
       window.removeEventListener("resize", onWinResize);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pointerup", onWinRelease);
+      window.removeEventListener("mouseup", onWinRelease);
       document.removeEventListener("visibilitychange", onVis);
       document.removeEventListener("pointerdown", onDocPointerDown);
       document.removeEventListener("keydown", onDocKeyDown);
@@ -1313,6 +1426,7 @@
       onpointerdown={onPointerDown}
       onpointerup={onPointerUp}
       onpointercancel={onPointerCancel}
+      onlostpointercapture={onLostPointerCapture}
       onwheel={onWheel}
       oncontextmenu={(e) => e.preventDefault()}
       onkeydown={(e) => onKeyEvent(e, true)}
@@ -1415,7 +1529,6 @@
     tabindex="-1"
     aria-label="手机硬件与导航按键"
     aria-disabled={readOnly}
-    onmousedown={(e) => e.preventDefault()}
   >
     <button type="button" class="icon" title="返回" aria-label="返回" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.BACK)}>
       <Icon name="chevron-left" size={15} />

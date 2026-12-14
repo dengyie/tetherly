@@ -173,6 +173,10 @@ fn build_mirror_window(
         .resizable(true)
         .always_on_top(true)
         .decorations(false)
+        // macOS only (wry ignores it elsewhere): the always-on-top mirror is
+        // usually clicked while another app is key, so let that first click
+        // reach the phone/nav bar instead of being eaten by window activation.
+        .accept_first_mouse(true)
         .visible(true);
 
     #[cfg(windows)]

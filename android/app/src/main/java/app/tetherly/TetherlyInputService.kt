@@ -219,6 +219,9 @@ class TetherlyInputService : AccessibilityService() {
                     handleUnicode(cmd.codepoint)
                 }
                 is RemoteInputCmd.DeviceAction -> {
+                    if (leftDown || liveDragStroke != null || touchTracks.isNotEmpty() || touchLivePointerId != null) {
+                        handleLeave(closedTouchBatch)
+                    }
                     handleDeviceAction(cmd.action)
                 }
                 is RemoteInputCmd.Key -> {

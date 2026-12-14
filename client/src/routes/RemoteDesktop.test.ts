@@ -958,4 +958,131 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       vi.useRealTimers();
     }
   });
+
+  it("defers IME bridge focus during mouse press, recovers lost pointerup, ignores letterbox capture, and releases before mobile actions", async () => {
+    localStorage.removeItem("tetherly-rd-prefs");
+    try {
+      stubCanvas2D();
+    const mobileSession = makeSession({
+      peer_id: "android-1",
+      peer_platform: "android",
+      direction: "push_mirror",
+      screen_width: 1080,
+      screen_height: 1920,
+    });
+    const transport = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/remote/session") return mobileSession;
+      if (method === "GET" && path === "/api/v1/screen/displays") {
+        return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+      }
+      return { ok: true, sent: 1 };
+    });
+    transport.fetchFrame = (() => {
+      let sentFirst = false;
+      return (_a: number, _t: number, signal?: AbortSignal) => {
+        if (!sentFirst) {
+          sentFirst = true;
+          return Promise.resolve(makeRgbaPacket(1, 1280, 720));
+        }
+        return new Promise((resolve) => {
+          signal?.addEventListener("abort", () => resolve(null), { once: true });
+        });
+      };
+    })();
+
+    type Ev = { kind: string; mask?: number; down?: boolean; action?: number; x?: number; y?: number };
+    const sent = (): Ev[] =>
+      transport.calls
+        .filter((c) => c.path === "/api/v1/remote/session/input")
+        .flatMap((c) => (c.body as { events?: Ev[] })?.events ?? []);
+    const buttonsSent = () => sent().filter((e) => e.kind === "button");
+
+    const { container, unmount } = render(RemoteDesktop, {
+      props: { devices: [{ ...peerDevice, id: "android-1", platform: "android", device_type: "phone" }], api: new Api(transport) },
+    });
+    await waitFor(() => expect(screen.getByText("传输 1280×720")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("mobile-quick-actions")).toBeTruthy());
+
+    const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+    const ime = container.querySelector('[data-ime-bridge="1"]') as HTMLTextAreaElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 1000,
+      height: 1000,
+      right: 1000,
+      bottom: 1000,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const capturedIds = new Set<number>();
+    const setCaptureSpy = vi.fn((id: number) => {
+      capturedIds.add(id);
+    });
+    canvas.setPointerCapture = setCaptureSpy;
+    canvas.hasPointerCapture = (id: number) => capturedIds.has(id);
+    canvas.releasePointerCapture = vi.fn((id: number) => {
+      capturedIds.delete(id);
+    });
+
+    // 1) Letterbox click does not leak pointer capture or start a button press.
+    await fireEvent.pointerDown(canvas, { pointerId: 10, pointerType: "mouse", clientX: 500, clientY: 10, button: 0, buttons: 1 });
+    expect(setCaptureSpy).not.toHaveBeenCalled();
+    expect(capturedIds.size).toBe(0);
+    expect(buttonsSent()).toHaveLength(0);
+
+    // 2) Normal press focuses canvas (not editable IME textarea) and pointerUp hands focus back to IME bridge.
+    await fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 500, button: 0, buttons: 1 });
+    await waitFor(() => expect(buttonsSent()).toEqual([{ kind: "button", mask: 1, down: true }]));
+    expect(document.activeElement).toBe(canvas);
+    await fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 500, button: 0, buttons: 0 });
+    await waitFor(() => expect(buttonsSent()).toHaveLength(2));
+    expect(document.activeElement).toBe(ime);
+
+    // 3) Lost pointerup recovered on next hover move (buttons=0).
+    await fireEvent.pointerDown(canvas, { pointerId: 2, pointerType: "mouse", clientX: 500, clientY: 500, button: 0, buttons: 1 });
+    await waitFor(() => expect(buttonsSent()).toHaveLength(3));
+    await fireEvent.pointerMove(canvas, { pointerId: 2, pointerType: "mouse", clientX: 550, clientY: 550, buttons: 0 });
+    await waitFor(() => expect(buttonsSent()).toHaveLength(4));
+    expect(buttonsSent()[3]).toEqual({ kind: "button", mask: 1, down: false });
+
+    // 4) Lost pointerup recovered on lostpointercapture.
+    await fireEvent.pointerDown(canvas, { pointerId: 3, pointerType: "mouse", clientX: 500, clientY: 500, button: 0, buttons: 1 });
+    await waitFor(() => expect(buttonsSent()).toHaveLength(5));
+    fireEvent(canvas, new PointerEvent("lostpointercapture", { pointerId: 3, bubbles: true }));
+    await waitFor(() => expect(buttonsSent()).toHaveLength(6));
+    expect(buttonsSent()[5]).toEqual({ kind: "button", mask: 1, down: false });
+
+    // 5) Lost pointerup recovered on window mouseup.
+    await fireEvent.pointerDown(canvas, { pointerId: 4, pointerType: "mouse", clientX: 500, clientY: 500, button: 0, buttons: 1 });
+    await waitFor(() => expect(buttonsSent()).toHaveLength(7));
+    await fireEvent.mouseUp(window, { button: 0, buttons: 0 });
+    await waitFor(() => expect(buttonsSent()).toHaveLength(8));
+    expect(buttonsSent()[7]).toEqual({ kind: "button", mask: 1, down: false });
+
+    // 6) Mobile quick-action buttons release a held mouse press BEFORE sending device_action.
+    await fireEvent.pointerDown(canvas, { pointerId: 5, pointerType: "mouse", clientX: 500, clientY: 500, button: 0, buttons: 1 });
+    await waitFor(() => expect(buttonsSent()).toHaveLength(9));
+    const beforeQuick = sent().length;
+    await fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    await waitFor(() => expect(sent().filter((e) => e.kind === "device_action")).toEqual([{ kind: "device_action", action: 1 }]));
+    const afterQuick = sent().slice(beforeQuick);
+    const releaseIdx = afterQuick.findIndex((e) => e.kind === "button" && e.down === false);
+    const actionIdx = afterQuick.findIndex((e) => e.kind === "device_action" && e.action === 1);
+    expect(releaseIdx).toBeGreaterThanOrEqual(0);
+    expect(actionIdx).toBeGreaterThan(releaseIdx);
+
+    await fireEvent.click(screen.getByRole("button", { name: "主页" }));
+      await waitFor(() =>
+        expect(sent().filter((e) => e.kind === "device_action")).toEqual([
+          { kind: "device_action", action: 1 },
+          { kind: "device_action", action: 2 },
+        ]),
+      );
+      unmount();
+    } finally {
+      localStorage.removeItem("tetherly-rd-prefs");
+    }
+  });
 });

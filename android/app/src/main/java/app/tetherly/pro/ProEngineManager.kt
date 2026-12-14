@@ -828,6 +828,9 @@ internal class ProInputDispatcher(
                         dispatchTouch(svc, cmd, displayId, w, h, now)
                     }
                     is RemoteInputCmd.DeviceAction -> {
+                        if (leftDown || activeTouches.isNotEmpty()) {
+                            releaseHeldInputs(svc, displayId, now)
+                        }
                         val ok = svc.performDeviceAction(displayId, cmd.action)
                         if (cmd.action == 6 && ok) {
                             onScreenOffChanged(svc.isScreenPowerOff)

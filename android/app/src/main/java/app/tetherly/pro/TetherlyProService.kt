@@ -287,7 +287,15 @@ class TetherlyProService : ITetherlyProService.Stub {
             MotionEvent.PointerCoords().apply {
                 x = xs[idx]
                 y = ys[idx]
-                pressure = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0f else 1f
+                pressure = when (action and MotionEvent.ACTION_MASK) {
+                    MotionEvent.ACTION_UP,
+                    MotionEvent.ACTION_POINTER_UP,
+                    MotionEvent.ACTION_CANCEL,
+                    MotionEvent.ACTION_HOVER_MOVE,
+                    MotionEvent.ACTION_HOVER_ENTER,
+                    MotionEvent.ACTION_HOVER_EXIT -> 0f
+                    else -> 1f
+                }
                 size = 1f
             }
         }

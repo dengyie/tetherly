@@ -583,6 +583,52 @@ class ProInputDispatcherTest {
         assertFalse(ProEngineManager.shouldSuppressClipboardEcho("中文", nowMs = 5_000L))
     }
 
+    @Test
+    fun deviceActionReleasesHeldMousePressBeforePerformingAction() {
+        val motions = mutableListOf<InjectedMotion>()
+        val keys = mutableListOf<InjectedKey>()
+        val callLog = mutableListOf<String>()
+        val service = createService(
+            motions = motions,
+            keys = keys,
+            callLog = callLog,
+        )
+        val dispatcher = ProInputDispatcher()
+
+        val handled = dispatcher.dispatch(
+            ctx = null,
+            svc = service,
+            events = listOf(
+                RemoteInputCmd.Button(mask = 1, down = true),
+                RemoteInputCmd.DeviceAction(action = 1),
+                RemoteInputCmd.Move(x = 5000, y = 5000),
+            ),
+            displayId = 7,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            onScreenOffChanged = {},
+        )
+
+        assertTrue(handled)
+        assertEquals(
+            listOf(
+                InjectedMotion(MotionEvent.ACTION_DOWN, InputDevice.SOURCE_MOUSE, 1, listOf(0), 7),
+                InjectedMotion(MotionEvent.ACTION_CANCEL, InputDevice.SOURCE_MOUSE, 1, listOf(0), 7),
+                InjectedMotion(MotionEvent.ACTION_HOVER_MOVE, InputDevice.SOURCE_MOUSE, 1, listOf(0), 7),
+            ),
+            motions,
+        )
+        assertEquals(
+            listOf(
+                "motion:7:${MotionEvent.ACTION_DOWN}",
+                "motion:7:${MotionEvent.ACTION_CANCEL}",
+                "deviceAction:7:1",
+                "motion:7:${MotionEvent.ACTION_HOVER_MOVE}",
+            ),
+            callLog,
+        )
+    }
+
     private fun createService(
         motions: MutableList<InjectedMotion>,
         keys: MutableList<InjectedKey>,
@@ -638,6 +684,12 @@ class ProInputDispatcherTest {
                     val text = args!![1] as String
                     onInjectText(text)
                     acceptInjections
+                }
+                "performDeviceAction" -> {
+                    val did = args!![0] as Int
+                    val action = args[1] as Int
+                    callLog?.add("deviceAction:$did:$action")
+                    true
                 }
                 else -> when (method.returnType) {
                     java.lang.Boolean.TYPE -> true
