@@ -72,6 +72,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -282,7 +283,9 @@ private fun TetherlyMainScreen(
     var selectedResolution by rememberSaveable { mutableStateOf(MirrorResolution.P1080) }
     var remoteDesktopPreset by rememberSaveable { mutableStateOf("smooth") }
     var recordAudioPromptedThisSession by rememberSaveable { mutableStateOf(false) }
-    var pendingProjectionAfterAudioPerm by rememberSaveable { mutableStateOf(false) }
+    var pendingProjectionConsent by rememberSaveable(stateSaver = PendingProjectionConsentSaver) {
+        mutableStateOf(PendingProjectionConsent())
+    }
 
     var showAddHostDialog by rememberSaveable { mutableStateOf(false) }
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
@@ -292,6 +295,7 @@ private fun TetherlyMainScreen(
     var pendingPullReqAllowCtrl by rememberSaveable { mutableStateOf(true) }
     var pendingPullReqTimestampMs by rememberSaveable { mutableLongStateOf(0L) }
     var pendingPullReqOriginAddr by rememberSaveable { mutableStateOf("") }
+    var pendingPullReqOriginHostId by rememberSaveable { mutableStateOf("") }
     val pendingPullRequest = remember(
         pendingPullReqId,
         pendingPullReqClientId,
@@ -309,19 +313,25 @@ private fun TetherlyMainScreen(
             )
         }
     }
-    fun setPendingPullRequest(req: PullMirrorRequest?, originAddr: String = "") {
+    fun setPendingPullRequest(
+        req: PullMirrorRequest?,
+        originAddr: String = "",
+        originHostId: String = "",
+    ) {
         if (req == null) {
             pendingPullReqId = ""
             pendingPullReqClientId = ""
             pendingPullReqAllowCtrl = true
             pendingPullReqTimestampMs = 0L
             pendingPullReqOriginAddr = ""
+            pendingPullReqOriginHostId = ""
         } else {
             pendingPullReqId = req.sessionId
             pendingPullReqClientId = req.clientDeviceId
             pendingPullReqAllowCtrl = req.allowControl
             pendingPullReqTimestampMs = req.timestampMs
             pendingPullReqOriginAddr = originAddr
+            pendingPullReqOriginHostId = originHostId
         }
     }
 
@@ -358,11 +368,6 @@ private fun TetherlyMainScreen(
 
     var showAccessibilityGuideDialog by rememberSaveable { mutableStateOf(false) }
 
-    // Pending MediaProjection trigger params (user-initiated or PullMirror).
-    var pendingPullSessionId by rememberSaveable { mutableStateOf("") }
-    var pendingPullOriginAddr by rememberSaveable { mutableStateOf("") }
-    var pendingAllowControl by rememberSaveable { mutableStateOf(true) }
-
     fun invalidatePendingPullMirror(reason: String, notifyPeerOnIo: Boolean = true) {
         val openReqId = pendingPullReqId
         if (openReqId.isNotEmpty()) {
@@ -372,13 +377,15 @@ private fun TetherlyMainScreen(
                 scope.launch(Dispatchers.IO) { session.rejectPullMirror(openReqId, reason) }
             }
         }
-        val inflightSid = pendingPullSessionId
-        if (inflightSid.isNotEmpty()) {
-            PullMirrorTracker.markRejectedOrSuperseded(inflightSid)
-            pendingPullSessionId = ""
-            pendingPullOriginAddr = ""
-            if (notifyPeerOnIo) {
-                scope.launch(Dispatchers.IO) { session.rejectPullMirror(inflightSid, reason) }
+        val inflightConsent = pendingProjectionConsent
+        if (inflightConsent.mode == PendingProjectionMode.PULL) {
+            val inflightSid = inflightConsent.pullSessionId
+            pendingProjectionConsent = ProjectionConsentPolicy.invalidatePull(inflightConsent)
+            if (inflightSid.isNotEmpty()) {
+                PullMirrorTracker.markRejectedOrSuperseded(inflightSid)
+                if (notifyPeerOnIo) {
+                    scope.launch(Dispatchers.IO) { session.rejectPullMirror(inflightSid, reason) }
+                }
             }
         }
     }
@@ -497,65 +504,92 @@ private fun TetherlyMainScreen(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         val data = result.data
-        val pullSid = pendingPullSessionId
-        val originAddr = pendingPullOriginAddr
-        val allowCtrl = pendingAllowControl
-        pendingPullSessionId = ""
-        pendingPullOriginAddr = ""
+        val resultOk = result.resultCode == Activity.RESULT_OK && data != null
+        val consentSnapshot = pendingProjectionConsent
+        pendingProjectionConsent = PendingProjectionConsent()
 
-        if (result.resultCode == Activity.RESULT_OK && data != null) {
-            if (pullSid.isNotEmpty()) {
-                scope.launch {
-                    val (curState, curAddr) = withContext(Dispatchers.IO) {
-                        session.state() to session.activeAddr()
-                    }
-                    val validTarget = curState == 2 &&
-                        (originAddr.isEmpty() || curAddr == originAddr) &&
-                        !PullMirrorTracker.isRejectedOrSuperseded(pullSid)
-                    if (!validTarget) {
-                        PullMirrorTracker.markRejectedOrSuperseded(pullSid)
-                        if (curState == 2) {
-                            withContext(Dispatchers.IO) { session.rejectPullMirror(pullSid, "superseded") }
-                        }
-                        snackbarHostState.showSnackbar("投屏请求已取消或目标电脑已切换")
-                        return@launch
-                    }
-                    PullMirrorTracker.markRejectedOrSuperseded(pullSid)
-                    ProjectionService.start(
-                        ctx = context,
-                        resultCode = result.resultCode,
-                        data = data,
-                        maxLongSide = selectedResolution.maxLongSide,
-                        fps = 30,
-                        bitrateKbps = selectedResolution.bitrateKbps,
-                        allowControl = allowCtrl,
-                        pullSessionId = pullSid,
-                        mutePhoneSpeaker = mutePhoneOnMirror,
-                        screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
-                    )
-                    snackbarHostState.showSnackbar("已开始屏幕投屏")
-                }
-            } else {
-                ProjectionService.start(
-                    ctx = context,
-                    resultCode = result.resultCode,
-                    data = data,
-                    maxLongSide = selectedResolution.maxLongSide,
-                    fps = 30,
-                    bitrateKbps = selectedResolution.bitrateKbps,
-                    allowControl = allowCtrl,
-                    pullSessionId = "",
-                    mutePhoneSpeaker = mutePhoneOnMirror,
-                    screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
+        scope.launch {
+            val (curState, curAddr, curHosts) = withContext(Dispatchers.IO) {
+                Triple(session.state(), session.activeAddr(), session.listHosts())
+            }
+            val curHostId = MainScreenHostMatcher.resolveActiveHostId(
+                activeAddr = curAddr,
+                activeHostId = activeAttachedHostId,
+                allHosts = curHosts,
+            )
+            val isPullSuperseded = consentSnapshot.pullSessionId.isNotEmpty() &&
+                PullMirrorTracker.isRejectedOrSuperseded(consentSnapshot.pullSessionId)
+
+            when (
+                val decision = ProjectionConsentPolicy.resolveMediaProjectionResult(
+                    state = consentSnapshot,
+                    resultOk = resultOk,
+                    curState = curState,
+                    curAddr = curAddr,
+                    curHostId = curHostId,
+                    isPullSuperseded = isPullSuperseded,
                 )
-                scope.launch { snackbarHostState.showSnackbar("已开始屏幕投屏") }
+            ) {
+                is PendingProjectionDecision.DropInvalidated -> {
+                    val sid = decision.rejectPullSid
+                    if (!sid.isNullOrEmpty()) {
+                        val alreadyRejected = PullMirrorTracker.isRejectedOrSuperseded(sid)
+                        PullMirrorTracker.markRejectedOrSuperseded(sid)
+                        if (!alreadyRejected && curState == 2) {
+                            withContext(Dispatchers.IO) { session.rejectPullMirror(sid, "superseded") }
+                        }
+                    }
+                    if (consentSnapshot.mode != PendingProjectionMode.NONE) {
+                        snackbarHostState.showSnackbar("投屏请求已取消或目标电脑已切换")
+                    }
+                }
+                is PendingProjectionDecision.Cancelled -> {
+                    val sid = decision.rejectPullSid
+                    if (!sid.isNullOrEmpty()) {
+                        val alreadyRejected = PullMirrorTracker.isRejectedOrSuperseded(sid)
+                        PullMirrorTracker.markRejectedOrSuperseded(sid)
+                        if (!alreadyRejected) {
+                            withContext(Dispatchers.IO) { session.rejectPullMirror(sid, "cancelled") }
+                        }
+                    }
+                    snackbarHostState.showSnackbar("已取消屏幕投屏授权")
+                }
+                is PendingProjectionDecision.StartPush -> {
+                    if (data != null) {
+                        ProjectionService.start(
+                            ctx = context,
+                            resultCode = result.resultCode,
+                            data = data,
+                            maxLongSide = selectedResolution.maxLongSide,
+                            fps = 30,
+                            bitrateKbps = selectedResolution.bitrateKbps,
+                            allowControl = decision.allowControl,
+                            pullSessionId = "",
+                            mutePhoneSpeaker = mutePhoneOnMirror,
+                            screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
+                        )
+                        snackbarHostState.showSnackbar("已开始屏幕投屏")
+                    }
+                }
+                is PendingProjectionDecision.StartPull -> {
+                    if (data != null) {
+                        PullMirrorTracker.markRejectedOrSuperseded(decision.pullSessionId)
+                        ProjectionService.start(
+                            ctx = context,
+                            resultCode = result.resultCode,
+                            data = data,
+                            maxLongSide = selectedResolution.maxLongSide,
+                            fps = 30,
+                            bitrateKbps = selectedResolution.bitrateKbps,
+                            allowControl = decision.allowControl,
+                            pullSessionId = decision.pullSessionId,
+                            mutePhoneSpeaker = mutePhoneOnMirror,
+                            screenOffOnMirror = proScreenOffOnMirror && proEngineState.serviceBound,
+                        )
+                        snackbarHostState.showSnackbar("已开始屏幕投屏")
+                    }
+                }
             }
-        } else {
-            if (pullSid.isNotEmpty()) {
-                PullMirrorTracker.markRejectedOrSuperseded(pullSid)
-                scope.launch(Dispatchers.IO) { session.rejectPullMirror(pullSid, "cancelled") }
-            }
-            scope.launch { snackbarHostState.showSnackbar("已取消屏幕投屏授权") }
         }
     }
 
@@ -569,8 +603,10 @@ private fun TetherlyMainScreen(
     ) { granted ->
         val hasAudio = granted || hasRecordAudioPermission(context)
         recordAudioGranted = hasAudio
-        if (pendingProjectionAfterAudioPerm) {
-            pendingProjectionAfterAudioPerm = false
+        val (shouldLaunchProjection, nextConsent) =
+            ProjectionConsentPolicy.consumeAudioPermReady(pendingProjectionConsent)
+        pendingProjectionConsent = nextConsent
+        if (shouldLaunchProjection) {
             launchMediaProjectionSystemPrompt()
         } else {
             scope.launch {
@@ -589,6 +625,11 @@ private fun TetherlyMainScreen(
         pullSessionId: String,
         allowCtrl: Boolean,
         originAddr: String = activeAddr,
+        originHostId: String = MainScreenHostMatcher.resolveActiveHostId(
+            activeAddr = activeAddr,
+            activeHostId = activeAttachedHostId,
+            allHosts = savedHosts,
+        ),
     ) {
         if (pullSessionId.isEmpty()) {
             // User-initiated PushMirror supersedes any stale pending PullMirror request.
@@ -613,15 +654,18 @@ private fun TetherlyMainScreen(
             scope.launch { snackbarHostState.showSnackbar("已启动 Pro 独立虚拟副屏投屏") }
             return
         }
-        pendingPullSessionId = pullSessionId
-        pendingPullOriginAddr = if (pullSessionId.isNotEmpty()) originAddr else ""
-        pendingAllowControl = allowCtrl
-        if (Build.VERSION.SDK_INT >= 29 &&
+        val willAskAudioPerm = Build.VERSION.SDK_INT >= 29 &&
             !hasRecordAudioPermission(context) &&
             !recordAudioPromptedThisSession
-        ) {
+        pendingProjectionConsent = ProjectionConsentPolicy.startRequest(
+            pullSessionId = pullSessionId,
+            originAddr = originAddr,
+            originHostId = originHostId,
+            allowControl = allowCtrl,
+            waitingForAudioPerm = willAskAudioPerm,
+        )
+        if (willAskAudioPerm) {
             recordAudioPromptedThisSession = true
-            pendingProjectionAfterAudioPerm = true
             recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
         } else {
             launchMediaProjectionSystemPrompt()
@@ -670,6 +714,11 @@ private fun TetherlyMainScreen(
     LaunchedEffect(isForeground) {
         if (!isForeground) return@LaunchedEffect
         var prevActiveTargetAddr = activeAddr
+        var prevActiveTargetHostId = MainScreenHostMatcher.resolveActiveHostId(
+            activeAddr = activeAddr,
+            activeHostId = activeAttachedHostId,
+            allHosts = savedHosts,
+        )
         while (isActive) {
             val poll = withContext(Dispatchers.IO) {
                 val st = session.state()
@@ -699,17 +748,28 @@ private fun TetherlyMainScreen(
                     Log.i(TAG, "session state: $connState -> ${poll.state} addr=${poll.addr.ifBlank { "-" }} route=${poll.route.ifBlank { "-" }}")
                 }
             }
+            val currentMatchedHostId = MainScreenHostMatcher.resolveActiveHostId(
+                activeAddr = poll.addr,
+                activeHostId = activeAttachedHostId,
+                allHosts = poll.hosts,
+            )
+            val consentSnap = pendingProjectionConsent
             val targetChanged = poll.state != 2 ||
                 (prevActiveTargetAddr.isNotEmpty() && poll.addr != prevActiveTargetAddr) ||
+                (prevActiveTargetHostId.isNotEmpty() && currentMatchedHostId.isNotEmpty() && currentMatchedHostId != prevActiveTargetHostId) ||
                 (pendingPullReqId.isNotEmpty() && pendingPullReqOriginAddr.isNotEmpty() && poll.addr != pendingPullReqOriginAddr) ||
-                (pendingPullSessionId.isNotEmpty() && pendingPullOriginAddr.isNotEmpty() && poll.addr != pendingPullOriginAddr)
+                (pendingPullReqId.isNotEmpty() && pendingPullReqOriginHostId.isNotEmpty() && currentMatchedHostId != pendingPullReqOriginHostId) ||
+                (consentSnap.mode == PendingProjectionMode.PULL && consentSnap.originAddr.isNotEmpty() && poll.addr != consentSnap.originAddr) ||
+                (consentSnap.mode == PendingProjectionMode.PULL && consentSnap.originHostId.isNotEmpty() && currentMatchedHostId != consentSnap.originHostId)
             if (targetChanged) {
                 invalidatePendingPullMirror("superseded", notifyPeerOnIo = poll.state == 2)
             }
             if (poll.state == 2 && poll.addr.isNotEmpty()) {
                 prevActiveTargetAddr = poll.addr
+                prevActiveTargetHostId = currentMatchedHostId
             } else if (poll.state != 2) {
                 prevActiveTargetAddr = ""
+                prevActiveTargetHostId = ""
             }
 
             connState = poll.state
@@ -720,12 +780,14 @@ private fun TetherlyMainScreen(
             recordAudioGranted = hasRecordAudioPermission(context)
             savedHosts = poll.hosts
 
+            val consentInFlight = pendingProjectionConsent.mode == PendingProjectionMode.PULL ||
+                pendingProjectionConsent.mode == PendingProjectionMode.PUSH
             if (poll.pullRequests.isNotEmpty()) {
                 if (poll.state != 2) {
                     for (stale in poll.pullRequests) {
                         PullMirrorTracker.markRejectedOrSuperseded(stale.sessionId)
                     }
-                } else if (projectionRunning || pendingPullSessionId.isNotEmpty()) {
+                } else if (projectionRunning || consentInFlight) {
                     val busyIds = poll.pullRequests.map { it.sessionId }.filter { it.isNotBlank() }
                     for (sid in busyIds) {
                         PullMirrorTracker.markRejectedOrSuperseded(sid)
@@ -759,7 +821,7 @@ private fun TetherlyMainScreen(
                             }
                         }
                         PullMirrorTracker.markSeen(latest.sessionId)
-                        setPendingPullRequest(latest, poll.addr)
+                        setPendingPullRequest(latest, poll.addr, currentMatchedHostId)
                     }
                 }
             }
@@ -1429,12 +1491,18 @@ private fun TetherlyMainScreen(
                 },
                 onRequestAndBindShizuku = {
                     ProEngineManager.requestPermissionAndBind()
-                    proStatus = AndroidProHelper.inspect(context)
+                    scope.launch {
+                        proStatus = withContext(Dispatchers.IO) { AndroidProHelper.inspect(context) }
+                    }
                 },
                 onGrantProjectMedia = {
-                    val ok = ProEngineManager.grantProjectMedia()
-                    proStatus = AndroidProHelper.inspect(context)
                     scope.launch {
+                        val (ok, inspected) = withContext(Dispatchers.IO) {
+                            val granted = ProEngineManager.grantProjectMedia()
+                            val status = AndroidProHelper.inspect(context)
+                            granted to status
+                        }
+                        proStatus = inspected
                         snackbarHostState.showSnackbar(
                             if (ok) "已通过 Shizuku 授予 PROJECT_MEDIA" else "授予失败：请先绑定 Pro 引擎",
                         )
@@ -1442,7 +1510,9 @@ private fun TetherlyMainScreen(
                 },
                 onRefresh = {
                     ProEngineManager.refreshStatus()
-                    proStatus = AndroidProHelper.inspect(context)
+                    scope.launch {
+                        proStatus = withContext(Dispatchers.IO) { AndroidProHelper.inspect(context) }
+                    }
                 },
                 onCopyAdb = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1617,6 +1687,8 @@ private fun TetherlyMainScreen(
             confirmButton = {
                 Button(onClick = {
                     val accepted = req
+                    val acceptedOriginAddr = pendingPullReqOriginAddr
+                    val acceptedOriginHostId = pendingPullReqOriginHostId
                     setPendingPullRequest(null)
                     if (PullMirrorTracker.isRejectedOrSuperseded(accepted.sessionId)) {
                         scope.launch { snackbarHostState.showSnackbar("投屏请求已失效") }
@@ -1625,7 +1697,14 @@ private fun TetherlyMainScreen(
                     requestMediaProjection(
                         pullSessionId = accepted.sessionId,
                         allowCtrl = accepted.allowControl && allowControl,
-                        originAddr = activeAddr,
+                        originAddr = acceptedOriginAddr.ifEmpty { activeAddr },
+                        originHostId = acceptedOriginHostId.ifEmpty {
+                            MainScreenHostMatcher.resolveActiveHostId(
+                                activeAddr = activeAddr,
+                                activeHostId = activeAttachedHostId,
+                                allHosts = savedHosts,
+                            )
+                        },
                     )
                 }) {
                     Text("同意投屏")
@@ -2524,6 +2603,176 @@ internal object MainScreenHostMatcher {
             return host.id == owner.id
         }
         return true
+    }
+
+    fun resolveActiveHostId(
+        activeAddr: String,
+        activeHostId: String?,
+        allHosts: List<SavedHost>,
+    ): String {
+        if (activeAddr.isBlank()) return activeHostId?.trim().orEmpty()
+        val matched = allHosts.firstOrNull {
+            hostMatchesActive(it, activeAddr, activeHostId, allHosts)
+        }
+        return matched?.id ?: activeHostId?.trim().orEmpty()
+    }
+}
+
+internal enum class PendingProjectionMode {
+    NONE,
+    PUSH,
+    PULL,
+    INVALIDATED,
+}
+
+internal data class PendingProjectionConsent(
+    val mode: PendingProjectionMode = PendingProjectionMode.NONE,
+    val pullSessionId: String = "",
+    val originAddr: String = "",
+    val originHostId: String = "",
+    val allowControl: Boolean = false,
+    val waitingForAudioPerm: Boolean = false,
+)
+
+internal sealed class PendingProjectionDecision {
+    data class DropInvalidated(val rejectPullSid: String? = null) : PendingProjectionDecision()
+    data class Cancelled(val rejectPullSid: String?) : PendingProjectionDecision()
+    data class StartPush(val allowControl: Boolean) : PendingProjectionDecision()
+    data class StartPull(val pullSessionId: String, val allowControl: Boolean) : PendingProjectionDecision()
+}
+
+private val PendingProjectionConsentSaver = listSaver<PendingProjectionConsent, Any>(
+    save = {
+        listOf(
+            it.mode.name,
+            it.pullSessionId,
+            it.originAddr,
+            it.originHostId,
+            it.allowControl,
+            it.waitingForAudioPerm,
+        )
+    },
+    restore = { raw ->
+        PendingProjectionConsent(
+            mode = runCatching { PendingProjectionMode.valueOf(raw[0] as String) }
+                .getOrDefault(PendingProjectionMode.NONE),
+            pullSessionId = raw[1] as String,
+            originAddr = raw[2] as String,
+            originHostId = raw[3] as String,
+            allowControl = raw[4] as Boolean,
+            waitingForAudioPerm = raw[5] as Boolean,
+        )
+    },
+)
+
+internal object ProjectionConsentPolicy {
+    fun startRequest(
+        pullSessionId: String,
+        originAddr: String,
+        originHostId: String,
+        allowControl: Boolean,
+        waitingForAudioPerm: Boolean,
+    ): PendingProjectionConsent {
+        val cleanPullSid = pullSessionId.trim()
+        val cleanAddr = originAddr.trim()
+        val cleanHostId = originHostId.trim()
+        return if (cleanPullSid.isNotEmpty()) {
+            PendingProjectionConsent(
+                mode = PendingProjectionMode.PULL,
+                pullSessionId = cleanPullSid,
+                originAddr = cleanAddr,
+                originHostId = cleanHostId,
+                allowControl = allowControl,
+                waitingForAudioPerm = waitingForAudioPerm,
+            )
+        } else {
+            PendingProjectionConsent(
+                mode = PendingProjectionMode.PUSH,
+                pullSessionId = "",
+                originAddr = cleanAddr,
+                originHostId = cleanHostId,
+                allowControl = allowControl,
+                waitingForAudioPerm = waitingForAudioPerm,
+            )
+        }
+    }
+
+    fun invalidatePull(state: PendingProjectionConsent): PendingProjectionConsent =
+        when (state.mode) {
+            PendingProjectionMode.PULL -> state.copy(
+                mode = PendingProjectionMode.INVALIDATED,
+                waitingForAudioPerm = false,
+            )
+            PendingProjectionMode.INVALIDATED -> state.copy(waitingForAudioPerm = false)
+            PendingProjectionMode.NONE, PendingProjectionMode.PUSH -> state
+        }
+
+    fun consumeAudioPermReady(
+        state: PendingProjectionConsent,
+    ): Pair<Boolean, PendingProjectionConsent> {
+        val shouldLaunch =
+            (state.mode == PendingProjectionMode.PUSH || state.mode == PendingProjectionMode.PULL) &&
+                state.waitingForAudioPerm
+        val next = if (state.waitingForAudioPerm) {
+            state.copy(waitingForAudioPerm = false)
+        } else {
+            state
+        }
+        return shouldLaunch to next
+    }
+
+    fun resolveMediaProjectionResult(
+        state: PendingProjectionConsent,
+        resultOk: Boolean,
+        curState: Int,
+        curAddr: String,
+        curHostId: String,
+        isPullSuperseded: Boolean,
+    ): PendingProjectionDecision {
+        if (state.mode == PendingProjectionMode.NONE) {
+            return PendingProjectionDecision.DropInvalidated(null)
+        }
+        if (state.mode == PendingProjectionMode.INVALIDATED) {
+            val unrejectedSid = state.pullSessionId.takeIf { it.isNotEmpty() && !isPullSuperseded }
+            return PendingProjectionDecision.DropInvalidated(unrejectedSid)
+        }
+        if (!resultOk) {
+            val rejectSid = if (state.mode == PendingProjectionMode.PULL) {
+                state.pullSessionId.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            return PendingProjectionDecision.Cancelled(rejectSid)
+        }
+        val cleanCurAddr = curAddr.trim()
+        val cleanCurHostId = curHostId.trim()
+        return when (state.mode) {
+            PendingProjectionMode.PULL -> {
+                val valid = curState == 2 &&
+                    !isPullSuperseded &&
+                    (state.originAddr.isEmpty() || cleanCurAddr == state.originAddr) &&
+                    (state.originHostId.isEmpty() || cleanCurHostId == state.originHostId)
+                if (valid) {
+                    PendingProjectionDecision.StartPull(
+                        pullSessionId = state.pullSessionId,
+                        allowControl = state.allowControl,
+                    )
+                } else {
+                    PendingProjectionDecision.DropInvalidated(state.pullSessionId.takeIf { it.isNotEmpty() })
+                }
+            }
+            PendingProjectionMode.PUSH -> {
+                val valid = curState == 2 &&
+                    (state.originHostId.isEmpty() || cleanCurHostId == state.originHostId)
+                if (valid) {
+                    PendingProjectionDecision.StartPush(allowControl = state.allowControl)
+                } else {
+                    PendingProjectionDecision.DropInvalidated(null)
+                }
+            }
+            PendingProjectionMode.NONE, PendingProjectionMode.INVALIDATED ->
+                PendingProjectionDecision.DropInvalidated(null)
+        }
     }
 }
 

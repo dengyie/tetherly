@@ -6,11 +6,11 @@ All Control, Screen, Input, and File channels remain end-to-end encrypted with N
 
 The shared access token is optional for compatibility. When it is unset, relay control commands are unauthenticated. The legacy `TRLY1` client sends this long-lived shared token in plaintext TCP control lines; Noise protects the relayed session data but does not protect the token in transit. The default `45721` listener therefore remains behind a trusted encrypted network or tunnel. An explicit TLS 1.3 listener is available on `45722` when configured with a certificate chain and private key; it protects the same `TRLY1` control and bridge bytes without changing Noise semantics. A configured token is also included in pairing QR codes and links, so treat them as credentials.
 
-**Release boundary (2026-12-12):** the latest public release is still `v0.6.13`; it does not contain the TLS listener flags or the current Desktop/Android transport wiring. The TLS examples below require a source build from a reviewed commit containing the TLS server (`49330a3`) and Desktop/Android wiring (`2110bba`) or a later release that explicitly includes it. The relay API and channel transport wiring are implemented and locally regression-tested, but staging rollback and physical-device acceptance are still open; the four-channel Noise IK path has local regression coverage, so do not expose a new public TLS relay or create a release from this document alone.
+**Release boundary (2026-12-14):** `v0.6.14` (`4475976`, the latest verified & deployed release) and current `main` already include the TLS 1.3 listener (`--tls-listen`, `--tls-cert`, `--tls-key`) and Desktop/Android transport wiring (with Wave 2 PR #78 hardening `relay.rs`/`relay_tls.rs`/`verify_relay_tls_staging.sh`). Legacy `v0.6.13` binaries did not include those TLS flags. However, the staging live drill/rollback and physical-device acceptance gates in [`docs/STATUS.md`](../../docs/STATUS.md) remain **OPEN**, so do not expose a new public TLS relay on `45722` or create a release from this document alone; keep production relays restricted behind a trusted encrypted network or tunnel until those gates pass.
 
 ## 1. Quick Start (Binary)
 
-For the legacy listener, download `tetherly-relay-<platform>` from the current GitHub Release. For the TLS listener, build from a reviewed commit containing the TLS server baseline `49330a3` with `cargo build --release --locked -p tetherly-node --bin tetherly-relay`; the current `v0.6.13` binaries do not accept `--tls-listen`, `--tls-cert`, or `--tls-key`.
+For the legacy listener, download `tetherly-relay-<platform>` from `v0.6.14`+ GitHub Releases. The `v0.6.14+` release binaries accept `--tls-listen`, `--tls-cert`, and `--tls-key` (whereas legacy `v0.6.13` binaries did not); to include post-`v0.6.14` PR #73/#78 relay hardening during staging validation, build from a reviewed `main` commit with `cargo build --release --locked -p tetherly-node --bin tetherly-relay`.
 
 ```bash
 export TETHERLY_RELAY_TOKEN="replace-with-a-strong-random-token"
@@ -76,7 +76,7 @@ The systemd procedure below is the canonical staging runbook. Run it on a dispos
 
 ### 4.1 Prepare an auditable staging artifact
 
-Build the relay from a reviewed `main` commit that contains the TLS flags. `v0.6.13` binaries do not contain them. Record the commit and digest before copying the binary to the staging host:
+Use a `v0.6.14+` release binary or build the relay from a reviewed `main` commit that contains the TLS flags and PR #73/#78 hardening (legacy `v0.6.13` binaries did not contain them). Record the commit and digest before copying the binary to the staging host:
 
 ```bash
 git rev-parse HEAD
@@ -179,7 +179,7 @@ Run the existing-client row again through the trusted tunnel, confirm the TLS cl
 
 ### 4.5 Release and production stop conditions
 
-Do not create a Release, publish a `relay+tls://` production endpoint, or expose `45722` until the evidence bundle contains the reviewed commit and SHA-256 digest, certificate SAN/expiry, both listener states, metrics and health output, desktop and physical Android results, wrong-certificate/no-downgrade result, legacy trusted-tunnel result, rollback and reboot result, and the exact rollback asset. A missing row, an unexplained connection drop, a token in any captured output, or any plaintext exposure of `45721` is a stop condition. Keep production on the current `v0.6.13` legacy trusted-tunnel boundary while any gate is open.
+Do not create a Release, publish a `relay+tls://` production endpoint, or expose `45722` until the evidence bundle contains the reviewed commit and SHA-256 digest, certificate SAN/expiry, both listener states, metrics and health output, desktop and physical Android results, wrong-certificate/no-downgrade result, legacy trusted-tunnel result, rollback and reboot result, and the exact rollback asset. A missing row, an unexplained connection drop, a token in any captured output, or any plaintext exposure of `45721` is a stop condition. Keep production on the current `v0.6.14` legacy trusted-tunnel boundary (behind a trusted encrypted network or tunnel) while any gate is open.
 
 ## 5. Firewall & Client Setup
 

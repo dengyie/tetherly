@@ -40,6 +40,15 @@ internal fun planLiveDragLeave(hasLiveStroke: Boolean, gestureInFlight: Boolean)
         else -> LiveDragLeavePlan.CLOSE_NOW
     }
 
+internal fun resolveLeaveCloseCoordinates(
+    touchActive: Boolean,
+    dragLastX: Float,
+    dragLastY: Float,
+    cursorX: Float,
+    cursorY: Float,
+): Pair<Float, Float> =
+    if (touchActive) dragLastX to dragLastY else cursorX to cursorY
+
 /**
  * AccessibilityService providing reverse remote-control injection for
  * standard (non-ADB) phone mirroring:
@@ -259,6 +268,13 @@ class TetherlyInputService : AccessibilityService() {
         // already ended. Drop it instead of replaying stale touch paths after
         // the peer leaves.
         gestureQueue.clear()
+        val closeCoords = resolveLeaveCloseCoordinates(
+            touchActive = touchLivePointerId != null,
+            dragLastX = dragLastX,
+            dragLastY = dragLastY,
+            cursorX = cursorPxX,
+            cursorY = cursorPxY,
+        )
         when (planLiveDragLeave(liveDragStroke != null, gestureInFlight)) {
             LiveDragLeavePlan.NONE -> {
                 pendingDragPoint = null
@@ -267,14 +283,10 @@ class TetherlyInputService : AccessibilityService() {
             LiveDragLeavePlan.CLOSE_NOW -> {
                 pendingDragPoint = null
                 pendingDragClose = false
-                finishLiveDrag(cursorPxX, cursorPxY)
+                finishLiveDrag(closeCoords.first, closeCoords.second)
             }
             LiveDragLeavePlan.CLOSE_AFTER_CURRENT_GESTURE -> {
-                pendingDragPoint = pendingDragPoint ?: if (touchLivePointerId != null) {
-                    dragLastX to dragLastY
-                } else {
-                    cursorPxX to cursorPxY
-                }
+                pendingDragPoint = pendingDragPoint ?: closeCoords
                 pendingDragClose = true
             }
         }
@@ -295,8 +307,10 @@ class TetherlyInputService : AccessibilityService() {
                         leftDownY = cursorPxY
                         leftPoints.clear()
                         leftPoints.add(PointPx(cursorPxX, cursorPxY))
-                        pendingDragPoint = null
-                        pendingDragClose = false
+                        if (!(liveDragStroke != null && pendingDragClose)) {
+                            pendingDragPoint = null
+                            pendingDragClose = false
+                        }
                         mainHandler.removeCallbacks(holdPromoteRunnable)
                         mainHandler.postDelayed(holdPromoteRunnable, ReverseGesturePlanner.LONG_PRESS_MS)
                     }

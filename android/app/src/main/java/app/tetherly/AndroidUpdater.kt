@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -353,7 +354,12 @@ internal class AndroidUpdateEngine(
             try {
                 ensureCurrent(gen)
                 val updatesDir = updatesDirProvider().apply { mkdirs() }
-                cleanupPartFiles(updatesDir)
+                synchronized(opLock) {
+                    if (activeGen != gen) {
+                        throw CancellationException("update operation cancelled or superseded")
+                    }
+                    cleanupPartFilesLocked(updatesDir, activeGen)
+                }
                 val headers = LinkedHashMap<String, String>().apply {
                     put("Accept", "application/vnd.github+json")
                     put("User-Agent", "Tetherly-Android/$currentVer")
@@ -475,12 +481,18 @@ internal class AndroidUpdateEngine(
         }
         val job = scope.launch {
             val updatesDir = updatesDirProvider().apply { mkdirs() }
-            cleanupPartFiles(updatesDir)
             val finalApk = cachedApkFile(updatesDir, release.tag)
             val partFile = File(updatesDir, "${finalApk.name}.$gen.part")
+            val sidecarFile = digestSidecarFile(finalApk)
+            val sidecarPart = File(updatesDir, "${finalApk.name}.sha256.$gen.part")
             try {
-                // Checkpoint 1: before SHA256SUMS fetch / APK download.
-                ensureCurrent(gen)
+                // Checkpoint 1: prune stale .part files under opLock after verifying generation, then fetch SHA256SUMS.
+                synchronized(opLock) {
+                    if (activeGen != gen) {
+                        throw CancellationException("update operation cancelled or superseded")
+                    }
+                    cleanupPartFilesLocked(updatesDir, activeGen)
+                }
                 val sumsText = downloadSmallText(shaAsset.downloadUrl, currentVer, gen)
                 val expectedDigest = AndroidUpdateLogic.parseSha256Sums(sumsText)[apkAsset.name]
                     ?: throw IllegalStateException("SHA256SUMS 中缺少 ${apkAsset.name}")
@@ -542,17 +554,27 @@ internal class AndroidUpdateEngine(
                     throw IllegalStateException("APK SHA-256 校验失败，已中止安装")
                 }
 
-                // Checkpoint 4: atomic promote check & rename inside opLock.
+                // Checkpoint 4: write digest sidecar temp, atomic promote check & rename inside opLock.
+                FileOutputStream(sidecarPart).use { out ->
+                    out.write((actualDigest.lowercase() + "\n").toByteArray(Charsets.UTF_8))
+                    out.fd.sync()
+                }
                 val promoted = synchronized(opLock) {
                     if (activeGen != gen) {
                         false
                     } else {
                         if (finalApk.exists()) finalApk.delete()
+                        if (sidecarFile.exists()) sidecarFile.delete()
                         if (!partFile.renameTo(finalApk)) {
                             throw IllegalStateException("保存更新 APK 失败")
                         }
+                        if (!sidecarPart.renameTo(sidecarFile)) {
+                            finalApk.delete()
+                            throw IllegalStateException("保存更新校验摘要失败")
+                        }
                         updatesDir.listFiles()?.forEach { f ->
-                            if (f.name.endsWith(".apk") && f.name != finalApk.name) {
+                            val isApkOrSidecar = f.name.endsWith(".apk") || f.name.endsWith(".apk.sha256")
+                            if (isApkOrSidecar && f.name != finalApk.name && f.name != sidecarFile.name) {
                                 f.delete()
                             }
                         }
@@ -567,9 +589,11 @@ internal class AndroidUpdateEngine(
                 }
             } catch (e: CancellationException) {
                 partFile.delete()
+                sidecarPart.delete()
                 throw e
             } catch (t: Throwable) {
                 partFile.delete()
+                sidecarPart.delete()
                 ensureCurrent(gen)
                 updateStateIfCurrent(gen) { state ->
                     state.copy(
@@ -578,6 +602,7 @@ internal class AndroidUpdateEngine(
                 }
             } finally {
                 partFile.delete()
+                sidecarPart.delete()
                 clearActiveOnFinish(gen)
             }
         }
@@ -641,12 +666,16 @@ internal class AndroidUpdateEngine(
             return AndroidUpdatePhase.UpToDate(meta.tag)
         }
         val cached = cachedApkFile(updatesDir, meta.tag)
+        val sidecar = digestSidecarFile(cached)
         if (AndroidUpdateLogic.validateInstallableApkFile(cached) == null &&
             meta.apkAsset != null &&
-            cached.length() == meta.apkAsset.size
+            cached.length() == meta.apkAsset.size &&
+            verifyCachedApkWithSidecar(cached, sidecar)
         ) {
             return AndroidUpdatePhase.ReadyToInstall(meta, cached)
         }
+        if (cached.exists()) cached.delete()
+        if (sidecar.exists()) sidecar.delete()
         return AndroidUpdatePhase.Available(meta)
     }
 
@@ -655,9 +684,47 @@ internal class AndroidUpdateEngine(
         return File(updatesDir, "tetherly-$safeTag.apk")
     }
 
-    private fun cleanupPartFiles(updatesDir: File) {
+    private fun digestSidecarFile(apkFile: File): File =
+        File(apkFile.parentFile, "${apkFile.name}.sha256")
+
+    private fun verifyCachedApkWithSidecar(apkFile: File, sidecarFile: File): Boolean {
+        if (!sidecarFile.exists() || !sidecarFile.isFile) return false
+        val expected = try {
+            sidecarFile.readText(Charsets.UTF_8).trim().lowercase()
+        } catch (_: Throwable) {
+            return false
+        }
+        if (expected.length != 64 || !expected.all { it in '0'..'9' || it in 'a'..'f' }) {
+            return false
+        }
+        val actual = try {
+            computeFileSha256Hex(apkFile)
+        } catch (_: Throwable) {
+            return false
+        }
+        return actual.equals(expected, ignoreCase = true)
+    }
+
+    private fun computeFileSha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(32 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                if (read > 0) digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun cleanupPartFilesLocked(updatesDir: File, currentActiveGen: Long) {
+        val activeSuffix = ".$currentActiveGen.part"
         updatesDir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.endsWith(".part", ignoreCase = true)) {
+            if (f.isFile &&
+                f.name.endsWith(".part", ignoreCase = true) &&
+                !f.name.endsWith(activeSuffix, ignoreCase = true)
+            ) {
                 f.delete()
             }
         }

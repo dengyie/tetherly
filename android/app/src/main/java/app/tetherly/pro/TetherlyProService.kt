@@ -22,6 +22,20 @@ import java.lang.reflect.Method
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
+internal fun computeMotionPointerPressure(action: Int, pointerIndex: Int): Float =
+    when (action and MotionEvent.ACTION_MASK) {
+        MotionEvent.ACTION_POINTER_UP -> {
+            val upIndex = (action and MotionEvent.ACTION_POINTER_INDEX_MASK) ushr MotionEvent.ACTION_POINTER_INDEX_SHIFT
+            if (pointerIndex == upIndex) 0f else 1f
+        }
+        MotionEvent.ACTION_UP,
+        MotionEvent.ACTION_CANCEL,
+        MotionEvent.ACTION_HOVER_MOVE,
+        MotionEvent.ACTION_HOVER_ENTER,
+        MotionEvent.ACTION_HOVER_EXIT -> 0f
+        else -> 1f
+    }
+
 /**
  * Privileged Shizuku `UserService` running under `uid=2000` (`shell`) or `root`.
  * Provides scrcpy-class Pro capabilities:
@@ -287,15 +301,7 @@ class TetherlyProService : ITetherlyProService.Stub {
             MotionEvent.PointerCoords().apply {
                 x = xs[idx]
                 y = ys[idx]
-                pressure = when (action and MotionEvent.ACTION_MASK) {
-                    MotionEvent.ACTION_UP,
-                    MotionEvent.ACTION_POINTER_UP,
-                    MotionEvent.ACTION_CANCEL,
-                    MotionEvent.ACTION_HOVER_MOVE,
-                    MotionEvent.ACTION_HOVER_ENTER,
-                    MotionEvent.ACTION_HOVER_EXIT -> 0f
-                    else -> 1f
-                }
+                pressure = computeMotionPointerPressure(action, idx)
                 size = 1f
             }
         }

@@ -64,6 +64,8 @@ class ScreenEncoder(
     @Volatile
     private var running = false
 
+    private var stopped = false
+
     @Volatile
     private var spsPps: ByteArray? = null
 
@@ -86,7 +88,7 @@ class ScreenEncoder(
 
     fun start() {
         synchronized(encoderLock) {
-            if (running) return
+            if (running || stopped) return
             running = true
             try {
                 val thread = HandlerThread("TetherlyScreenEncoder").apply { start() }
@@ -214,15 +216,10 @@ class ScreenEncoder(
 
     fun stop() {
         synchronized(encoderLock) {
-            if (!running &&
-                codec == null &&
-                inputSurface == null &&
-                virtualDisplay == null &&
-                proDisplayId <= 0 &&
-                encoderThread == null
-            ) {
+            if (stopped) {
                 return
             }
+            stopped = true
             running = false
             codecGen++
             directiveJob?.cancel()
@@ -230,15 +227,7 @@ class ScreenEncoder(
             directiveJob = null
             inputJob = null
 
-            if (allowControl) {
-                val activeDisplayId = if (virtualDisplayMode && proDisplayId > 0) proDisplayId else 0
-                if (ProEngineManager.isReady()) {
-                    ProEngineManager.releaseHeldInputs(activeDisplayId)
-                }
-                if (!virtualDisplayMode && TetherlyInputService.isRunning.value) {
-                    TetherlyInputService.dispatch(listOf(RemoteInputCmd.Leave))
-                }
-            }
+            releaseHeldInputsLocked()
 
             // Always detach/release VirtualDisplay producer BEFORE releasing MediaCodec & Surface.
             releaseVirtualDisplayLocked()
@@ -556,6 +545,23 @@ class ScreenEncoder(
         }
     }
 
+    private fun releaseHeldInputsLocked() {
+        if (!allowControl) return
+        val activeDisplayId = if (virtualDisplayMode && proDisplayId > 0) proDisplayId else 0
+        if (ProEngineManager.isReady()) {
+            try {
+                ProEngineManager.releaseHeldInputs(activeDisplayId)
+            } catch (_: Throwable) {
+            }
+        }
+        if (!virtualDisplayMode && TetherlyInputService.isRunning.value) {
+            try {
+                TetherlyInputService.dispatch(listOf(RemoteInputCmd.Leave))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun cleanupFailedEncoderLocked() {
         running = false
         codecGen++
@@ -563,6 +569,7 @@ class ScreenEncoder(
         inputJob?.cancel()
         directiveJob = null
         inputJob = null
+        releaseHeldInputsLocked()
         releaseVirtualDisplayLocked()
         releaseCodecLocked()
         spsPps = null
