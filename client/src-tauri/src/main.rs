@@ -1103,6 +1103,9 @@ fn run() {
                     tracing::info!("main window: close -> hide");
                 }
             }
+            tauri::WindowEvent::Destroyed if window.label() == mirrorwin::MIRROR_LABEL => {
+                mirrorwin::reset_mirror_loaded();
+            }
             _ => {}
         })
         .plugin(tauri_plugin_notification::init())
@@ -1134,6 +1137,7 @@ fn run() {
             get_shell_prefs,
             set_shell_prefs,
             mirrorwin::open_phone_mirror,
+            mirrorwin::take_pending_mirror_peer,
             mirrorwin::resize_phone_mirror,
             mirrorwin::set_phone_mirror_always_on_top,
             mirrorwin::close_phone_mirror

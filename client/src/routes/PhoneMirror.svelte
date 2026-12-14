@@ -40,6 +40,7 @@
     resizePhoneMirrorWindow,
     setPhoneMirrorAlwaysOnTop,
   } from "../lib/shell/bridge";
+  import { takePendingMirrorPeer } from "../lib/transport/tauri";
   import type { LinkState, Transport } from "../lib/transport/transport";
   import Icon from "../lib/ui/Icon.svelte";
   import SegmentedControl from "../lib/ui/SegmentedControl.svelte";
@@ -80,13 +81,15 @@
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let imeInputEl = $state<HTMLTextAreaElement | null>(null);
 
+  const MOUSE_BUTTON_MASKS = [1, 2, 4, 8, 16] as const;
   let sessionEpoch = 0;
   let autoClosing = false;
   let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
   let activeTouchPointerId: number | null = null;
-  // Mouse-mode pointer whose left-button `button down` was sent to the phone
-  // and still awaits its matching `button up`.
-  let mouseLeftPointerId: number | null = null;
+  // Bitmask of held mouse buttons (`1 | 2 | 4 | 8 | 16`) whose matching
+  // `button up` is still in flight on `heldMousePointerId`.
+  let heldMouseButtons = 0;
+  let heldMousePointerId: number | null = null;
   let releasingCaptureOnUp = false;
   let dragAnchor: { x: number; y: number } | null = null;
   let dragLastMapped: { x: number; y: number } | null = null;
@@ -175,7 +178,8 @@
     inputQueue.clear();
     wheelAcc.reset();
     activeTouchPointerId = null;
-    mouseLeftPointerId = null;
+    heldMouseButtons = 0;
+    heldMousePointerId = null;
     dragAnchor = null;
     dragLastMapped = null;
   }
@@ -220,48 +224,107 @@
   }
 
   function isPressHeld(pointerId?: number): boolean {
-    if (pointerId === undefined) return mouseLeftPointerId !== null || activeTouchPointerId !== null;
-    return mouseLeftPointerId === pointerId || activeTouchPointerId === pointerId;
+    if (pointerId === undefined) return heldMouseButtons !== 0 || activeTouchPointerId !== null;
+    return (heldMouseButtons !== 0 && heldMousePointerId === pointerId) || activeTouchPointerId === pointerId;
+  }
+
+  function releaseMouseButtons(
+    dropMask: number,
+    pt: { x: number; y: number } | null,
+    allowRefocus = true,
+  ) {
+    const toRelease = heldMouseButtons & dropMask;
+    if (toRelease === 0) return;
+    heldMouseButtons &= ~toRelease;
+
+    const batch: RemoteInputItem[] = [];
+    if ((toRelease & 1) !== 0 && dragAnchor !== null) {
+      const finalPt = pt ? scalePhoneDragPoint(dragAnchor, pt, dragSensitivity) : dragLastMapped;
+      dragAnchor = null;
+      dragLastMapped = null;
+      if (finalPt) batch.push({ kind: "move", x: finalPt.x, y: finalPt.y });
+    } else if (pt) {
+      const movePt = dragAnchor !== null ? scalePhoneDragPoint(dragAnchor, pt, dragSensitivity) : pt;
+      if (dragAnchor !== null) dragLastMapped = movePt;
+      batch.push({ kind: "move", x: movePt.x, y: movePt.y });
+    }
+
+    for (const mask of MOUSE_BUTTON_MASKS) {
+      if ((toRelease & mask) !== 0) {
+        batch.push({ kind: "button", mask, down: false });
+      }
+    }
+    sendImmediate(batch);
+
+    if (heldMouseButtons === 0) {
+      const ptrId = heldMousePointerId;
+      heldMousePointerId = null;
+      if (ptrId !== null && activeTouchPointerId === null) {
+        try {
+          if (canvasEl?.hasPointerCapture(ptrId)) {
+            releasingCaptureOnUp = true;
+            canvasEl.releasePointerCapture(ptrId);
+          }
+        } catch {
+          // ignore
+        } finally {
+          releasingCaptureOnUp = false;
+        }
+      }
+      if (
+        allowRefocus &&
+        activeTouchPointerId === null &&
+        typeof document !== "undefined" &&
+        document.activeElement === canvasEl
+      ) {
+        focusStageInput();
+      }
+    }
   }
 
   /**
    * Close a press whose `pointerup` the WebView never delivered (observed as
-   * WKWebView on macOS): send the matching left `button up` / touch `UP` at
-   * the last mapped point so the phone never keeps a finger held down, and
-   * drop any pointer capture so later clicks hit-test normally again.
+   * WKWebView on macOS): send matching `button up` / touch `UP` at the last
+   * mapped point so the phone never keeps a finger/button held down, and
+   * drop pointer capture so later clicks hit-test normally again.
    */
-  function releaseStalePress() {
-    const heldId = mouseLeftPointerId ?? activeTouchPointerId;
-    if (heldId === null) return;
-    const lastPt = dragLastMapped;
-    const wasTouch = activeTouchPointerId !== null;
-    mouseLeftPointerId = null;
-    activeTouchPointerId = null;
-    dragAnchor = null;
-    dragLastMapped = null;
+  function releaseStalePress(allowRefocus = true) {
+    if (heldMouseButtons === 0 && activeTouchPointerId === null) return;
     inputQueue.cancelPendingMove();
-    try {
-      if (canvasEl?.hasPointerCapture(heldId)) {
-        canvasEl.releasePointerCapture(heldId);
-      }
-    } catch {
-      // ignore
+
+    if (heldMouseButtons !== 0) {
+      releaseMouseButtons(heldMouseButtons, null, false);
     }
-    if (wasTouch) {
+
+    if (activeTouchPointerId !== null) {
+      const touchId = activeTouchPointerId;
+      const lastPt = dragLastMapped;
+      activeTouchPointerId = null;
+      dragAnchor = null;
+      dragLastMapped = null;
+      try {
+        if (canvasEl?.hasPointerCapture(touchId)) {
+          releasingCaptureOnUp = true;
+          canvasEl.releasePointerCapture(touchId);
+        }
+      } catch {
+        // ignore
+      } finally {
+        releasingCaptureOnUp = false;
+      }
       sendImmediate([
         { kind: "touch", pointer_id: 0, action: TOUCH_ACTION.UP, x: lastPt?.x ?? 5000, y: lastPt?.y ?? 5000, pressure: 0 },
       ]);
-      return;
     }
-    const batch: RemoteInputItem[] = [];
-    if (lastPt) batch.push({ kind: "move", x: lastPt.x, y: lastPt.y });
-    batch.push({ kind: "button", mask: 1, down: false });
-    sendImmediate(batch);
+
+    if (allowRefocus && typeof document !== "undefined" && document.activeElement === canvasEl) {
+      focusStageInput();
+    }
   }
 
   function sendDeviceAction(action: number, refocusStage = true) {
     if (!canControl) return;
-    releaseStalePress();
+    releaseStalePress(false);
     sendImmediate([{ kind: "device_action", action }]);
     if (refocusStage) focusStageInput();
   }
@@ -501,18 +564,65 @@
     }
   }
 
+  function pressChordedMouseButtons(
+    addMask: number,
+    pt: { x: number; y: number } | null,
+  ) {
+    if (!canControl || touchMode || heldMouseButtons === 0) return;
+    const allowedMask = scrcpyShortcuts ? (1 | 8 | 16) : (1 | 2 | 4 | 8 | 16);
+    const toPress = addMask & ~heldMouseButtons & allowedMask;
+    if (toPress === 0) return;
+    const batch: RemoteInputItem[] = [];
+    if (pt) {
+      const movePt = dragAnchor !== null ? scalePhoneDragPoint(dragAnchor, pt, dragSensitivity) : pt;
+      if ((toPress & 1) !== 0 && dragAnchor === null) {
+        dragAnchor = { x: pt.x, y: pt.y };
+        dragLastMapped = { x: pt.x, y: pt.y };
+      } else if (dragAnchor !== null) {
+        dragLastMapped = movePt;
+      }
+      batch.push({ kind: "move", x: movePt.x, y: movePt.y });
+    }
+    for (const mask of MOUSE_BUTTON_MASKS) {
+      if ((toPress & mask) !== 0) {
+        heldMouseButtons |= mask;
+        batch.push({ kind: "button", mask, down: true });
+      }
+    }
+    sendImmediate(batch);
+  }
+
+  function onMouseDown(e: MouseEvent) {
+    if (!canControl || !canvasEl || touchMode || heldMouseButtons === 0) return;
+    const mask = buttonMaskOf(e.button);
+    if (mask === null || (e.buttons & mask) === 0 || (heldMouseButtons & mask) !== 0) return;
+    e.preventDefault();
+    const rect = canvasContentRect();
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    pressChordedMouseButtons(mask, pt);
+  }
+
   function onPointerMove(e: PointerEvent) {
     if (!canControl || !canvasEl) return;
-    // A move reporting no pressed left button while we still hold a press means
-    // the release was lost; close it before treating the move as hover.
-    if (
-      (mouseLeftPointerId !== null && (e.buttons & 1) === 0) ||
-      (activeTouchPointerId === e.pointerId && e.buttons === 0)
-    ) {
-      releaseStalePress();
+    // A move reporting a held button no longer pressed means its release was
+    // lost; close only the dropped button(s) before treating the move as hover.
+    if (heldMouseButtons !== 0 && (e.pointerType !== "touch" || heldMousePointerId === e.pointerId)) {
+      const dropped = heldMouseButtons & ~e.buttons;
+      if (dropped !== 0) {
+        releaseMouseButtons(dropped, null, true);
+      }
+    }
+    if (activeTouchPointerId === e.pointerId && e.buttons === 0) {
+      releaseStalePress(true);
     }
     const rect = canvasContentRect();
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    if (!touchMode && heldMouseButtons !== 0 && (e.pointerType !== "touch" || heldMousePointerId === e.pointerId)) {
+      const added = e.buttons & ~heldMouseButtons;
+      if (added !== 0) {
+        pressChordedMouseButtons(added, pt);
+      }
+    }
     if (!pt) return;
     if (touchMode) {
       if (activeTouchPointerId === e.pointerId) {
@@ -533,30 +643,48 @@
 
   function onPointerDown(e: PointerEvent) {
     if (!canControl || !canvasEl) return;
-    // Never stack a second press on top of one whose release was lost.
-    if (isPressHeld()) {
-      releaseStalePress();
+    if (scrcpyShortcuts && e.button === 2) {
+      e.preventDefault();
+      sendDeviceAction(DEVICE_ACTION.BACK, true);
+      return;
     }
+    if (scrcpyShortcuts && e.button === 1) {
+      e.preventDefault();
+      sendDeviceAction(DEVICE_ACTION.HOME, true);
+      return;
+    }
+
+    const rect = canvasContentRect(true);
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    if (!pt) return;
+
+    const mask = buttonMaskOf(e.button);
+    // Never stack a second press on top of one whose release was lost, while
+    // allowing chorded multi-button mouse presses on the same pointerId.
+    if (touchMode) {
+      if (isPressHeld()) {
+        releaseStalePress(false);
+      }
+    } else {
+      if (activeTouchPointerId !== null || (heldMousePointerId !== null && heldMousePointerId !== e.pointerId)) {
+        releaseStalePress(false);
+      } else if (heldMouseButtons !== 0) {
+        if (mask !== null && (heldMouseButtons & mask) !== 0) {
+          releaseMouseButtons(mask, null, false);
+        }
+        if (e.buttons !== 0) {
+          const dropped = heldMouseButtons & ~e.buttons & ~(mask ?? 0);
+          if (dropped !== 0) releaseMouseButtons(dropped, null, false);
+        }
+      }
+    }
+
     // Keep the editable IME bridge unfocused while the press is in flight:
     // macOS WKWebView routes mouse events through the active input method
     // while an editable element has focus, which can swallow the mouseup.
     // The IME bridge is re-focused once the press completes.
     focusCanvasForPress();
-    if (scrcpyShortcuts && e.button === 2) {
-      e.preventDefault();
-      sendDeviceAction(DEVICE_ACTION.BACK, false);
-      return;
-    }
-    if (scrcpyShortcuts && e.button === 1) {
-      e.preventDefault();
-      sendDeviceAction(DEVICE_ACTION.HOME, false);
-      return;
-    }
-
     inputQueue.cancelPendingMove();
-    const rect = canvasContentRect(true);
-    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
-    if (!pt) return;
     try {
       canvasEl.setPointerCapture(e.pointerId);
     } catch {
@@ -572,12 +700,12 @@
       return;
     }
 
-    const mask = buttonMaskOf(e.button);
     const batch: RemoteInputItem[] = [{ kind: "move", x: pt.x, y: pt.y }];
     if (mask !== null) {
       e.preventDefault();
+      heldMousePointerId = e.pointerId;
+      heldMouseButtons |= mask;
       if (mask === 1) {
-        mouseLeftPointerId = e.pointerId;
         dragAnchor = { x: pt.x, y: pt.y };
         dragLastMapped = { x: pt.x, y: pt.y };
       }
@@ -588,84 +716,85 @@
 
   function onPointerUp(e: PointerEvent) {
     if (!canControl || !canvasEl) return;
-    if (scrcpyShortcuts && (e.button === 2 || e.button === 1)) {
+    const mask = buttonMaskOf(e.button);
+    if (scrcpyShortcuts && (e.button === 2 || e.button === 1) && (mask === null || (heldMouseButtons & mask) === 0)) {
       e.preventDefault();
-      focusStageInput();
+      if (!isPressHeld()) {
+        focusStageInput();
+      }
       return;
     }
-    focusStageInput();
     inputQueue.cancelPendingMove();
-    const hadMouseLeft = mouseLeftPointerId !== null && (mouseLeftPointerId === e.pointerId || e.button === 0);
-    const hadTouch = touchMode && activeTouchPointerId === e.pointerId;
-    if (hadMouseLeft) {
-      mouseLeftPointerId = null;
-    }
-    if (hadTouch) {
-      activeTouchPointerId = null;
-    }
-    try {
-      if (canvasEl.hasPointerCapture(e.pointerId)) {
-        releasingCaptureOnUp = true;
-        canvasEl.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // ignore
-    } finally {
-      releasingCaptureOnUp = false;
-    }
-
     const rect = canvasContentRect();
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
 
     if (touchMode) {
-      if (hadTouch) {
+      if (activeTouchPointerId === e.pointerId) {
         const finalPt = pt
           ? (dragAnchor ? scalePhoneDragPoint(dragAnchor, pt, dragSensitivity) : pt)
           : dragLastMapped;
+        activeTouchPointerId = null;
         dragAnchor = null;
         dragLastMapped = null;
         e.preventDefault();
+        if (heldMouseButtons === 0) {
+          try {
+            if (canvasEl.hasPointerCapture(e.pointerId)) {
+              releasingCaptureOnUp = true;
+              canvasEl.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // ignore
+          } finally {
+            releasingCaptureOnUp = false;
+          }
+        }
         const tx = finalPt?.x ?? 5000;
         const ty = finalPt?.y ?? 5000;
         sendImmediate([{ kind: "touch", pointer_id: 0, action: TOUCH_ACTION.UP, x: tx, y: ty, pressure: 0 }]);
+        if (heldMouseButtons === 0) {
+          focusStageInput();
+        }
+      } else if (heldMouseButtons === 0 && activeTouchPointerId === null) {
+        focusStageInput();
       }
       return;
     }
 
-    const mask = buttonMaskOf(e.button);
-    const batch: RemoteInputItem[] = [];
-    if (mask === 1 && dragAnchor !== null) {
-      const finalPt = pt
-        ? scalePhoneDragPoint(dragAnchor, pt, dragSensitivity)
-        : dragLastMapped;
-      dragAnchor = null;
-      dragLastMapped = null;
-      if (finalPt) batch.push({ kind: "move", x: finalPt.x, y: finalPt.y });
+    if (mask !== null && (heldMouseButtons & mask) !== 0) {
       e.preventDefault();
-      if (hadMouseLeft) {
-        batch.push({ kind: "button", mask, down: false });
-      }
-    } else {
-      if (pt) batch.push({ kind: "move", x: pt.x, y: pt.y });
-      if (mask !== null && (mask !== 1 || hadMouseLeft)) {
-        e.preventDefault();
-        batch.push({ kind: "button", mask, down: false });
-      }
+      releaseMouseButtons(mask, pt, true);
+      return;
     }
-    if (batch.length > 0) sendImmediate(batch);
+
+    if (heldMouseButtons === 0 && activeTouchPointerId === null) {
+      try {
+        if (canvasEl.hasPointerCapture(e.pointerId)) {
+          releasingCaptureOnUp = true;
+          canvasEl.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      } finally {
+        releasingCaptureOnUp = false;
+      }
+      if (pt) sendImmediate([{ kind: "move", x: pt.x, y: pt.y }]);
+      focusStageInput();
+    }
   }
 
   function onLostPointerCapture(e: PointerEvent) {
     // A capture loss while the press is still held (outside our own release
     // in onPointerUp) means the WebView dropped the release.
     if (releasingCaptureOnUp || !canControl || !isPressHeld(e.pointerId)) return;
-    releaseStalePress();
+    releaseStalePress(true);
   }
 
   function onPointerCancel(e: PointerEvent) {
     if (!canvasEl) return;
     inputQueue.cancelPendingMove();
-    mouseLeftPointerId = null;
+    heldMouseButtons = 0;
+    heldMousePointerId = null;
     dragAnchor = null;
     dragLastMapped = null;
     const wasTouchCancel = touchMode && activeTouchPointerId === e.pointerId;
@@ -748,12 +877,18 @@
     if (text && canControl) {
       sendImmediate([{ kind: "text", text }]);
     }
-    focusStageInput();
+    if (
+      !isPressHeld() &&
+      (typeof document === "undefined" || document.activeElement === imeInputEl || document.activeElement === canvasEl)
+    ) {
+      focusStageInput();
+    }
   }
 
   function releaseInputOnFocusLoss() {
     wheelAcc.reset();
-    mouseLeftPointerId = null;
+    heldMouseButtons = 0;
+    heldMousePointerId = null;
     dragAnchor = null;
     dragLastMapped = null;
     const hadTouch = activeTouchPointerId !== null;
@@ -769,7 +904,14 @@
 
   function onCanvasFocusOut(e: FocusEvent) {
     const next = e.relatedTarget as Node | null;
-    if (next && (next === canvasEl || next === imeInputEl || bottomBarEl?.contains(next))) return;
+    if (
+      next &&
+      (next === canvasEl ||
+        next === imeInputEl ||
+        (next instanceof HTMLButtonElement && bottomBarEl?.contains(next)))
+    ) {
+      return;
+    }
     isImeComposing = false;
     canvasFocused = false;
     releaseInputOnFocusLoss();
@@ -975,20 +1117,38 @@
     };
   });
 
+  function applyMirrorPeerPayload(payload: {
+    peer_id: string;
+    peer_name?: string | null;
+    auto_attach: boolean;
+  }) {
+    targetPeerId = payload.peer_id;
+    if (payload.peer_name) targetPeerName = payload.peer_name;
+    targetAutoAttach = payload.auto_attach;
+    peerSwitchSeq += 1;
+  }
+
   onMount(() => {
     let unlistenMirrorPeer: (() => void) | null = null;
     let disposed = false;
 
     void listenMirrorPeer((payload) => {
       if (disposed) return;
-      targetPeerId = payload.peer_id;
-      if (payload.peer_name) targetPeerName = payload.peer_name;
-      targetAutoAttach = payload.auto_attach;
-      peerSwitchSeq += 1;
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlistenMirrorPeer = fn;
-    });
+      applyMirrorPeerPayload(payload);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return null;
+        }
+        unlistenMirrorPeer = fn;
+        return takePendingMirrorPeer();
+      })
+      .then((pending) => {
+        if (disposed || !pending) return;
+        applyMirrorPeerPayload(pending);
+      })
+      .catch(() => {});
 
     const unsubTransport = transport.subscribe(
       null,
@@ -1126,10 +1286,44 @@
     };
 
     const onWinRelease = (e: Event) => {
-      if (!canControl || !isPressHeld()) return;
-      releaseStalePress();
+      if (!canControl) return;
+      const isPtr = typeof PointerEvent !== "undefined" && e instanceof PointerEvent;
+      if (activeTouchPointerId !== null && isPtr && e.pointerId === activeTouchPointerId) {
+        releaseStalePress(false);
+        const target = e.target;
+        if (
+          heldMouseButtons === 0 &&
+          activeTouchPointerId === null &&
+          !(target instanceof Element && target.closest("button, input, textarea, select, a, [role='button']"))
+        ) {
+          focusStageInput();
+        }
+        return;
+      }
+      if (heldMouseButtons === 0) return;
+      if (
+        isPtr &&
+        e.pointerType !== "mouse" &&
+        e.pointerType !== "" &&
+        heldMousePointerId !== null &&
+        e.pointerId !== heldMousePointerId
+      ) {
+        return;
+      }
+      if (!(e instanceof MouseEvent)) return;
+      const m = buttonMaskOf(e.button);
+      let dropped = heldMouseButtons & ~e.buttons;
+      if (dropped === 0 && m !== null && (e.buttons & m) === 0 && (heldMouseButtons & m) !== 0) {
+        dropped |= m;
+      }
+      if (dropped === 0) return;
+      releaseMouseButtons(dropped, null, false);
       const target = e.target;
-      if (!(target instanceof Element && target.closest("button, input, textarea, select, a, [role='button']"))) {
+      if (
+        heldMouseButtons === 0 &&
+        activeTouchPointerId === null &&
+        !(target instanceof Element && target.closest("button, input, textarea, select, a, [role='button']"))
+      ) {
         focusStageInput();
       }
     };
@@ -1423,6 +1617,7 @@
       class="block max-h-full max-w-full object-contain outline-none {readOnly ? 'cursor-default' : ''} {canvasFocused && !readOnly ? 'ring-1 ring-[var(--accent)]' : ''}"
       style="width: 100%; height: 100%; object-fit: contain;"
       onpointermove={onPointerMove}
+      onmousedown={onMouseDown}
       onpointerdown={onPointerDown}
       onpointerup={onPointerUp}
       onpointercancel={onPointerCancel}
@@ -1526,7 +1721,6 @@
     bind:this={bottomBarEl}
     class="flex h-10 shrink-0 items-center justify-around gap-0.5 border-t border-[var(--line)] bg-[var(--card-2)] px-1.5 {readOnly ? 'opacity-50' : ''}"
     role="toolbar"
-    tabindex="-1"
     aria-label="手机硬件与导航按键"
     aria-disabled={readOnly}
   >

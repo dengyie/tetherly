@@ -3,6 +3,8 @@
 //! always-on-top secondary WebView window management and geometry helpers.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use tauri::{Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
@@ -11,12 +13,55 @@ const DEFAULT_CHROME_HEIGHT_PX: f64 = 84.0;
 const MIRROR_PEER_CHANNEL: &str = "tetherly://mirror-peer";
 
 static OPEN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static MIRROR_LOADED: AtomicBool = AtomicBool::new(false);
+static PENDING_MIRROR_PEER: Mutex<Option<MirrorPeerPayload>> = Mutex::new(None);
 
-#[derive(Clone, serde::Serialize)]
-struct MirrorPeerPayload {
-    peer_id: String,
-    peer_name: Option<String>,
-    auto_attach: bool,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MirrorPeerPayload {
+    pub peer_id: String,
+    pub peer_name: Option<String>,
+    pub auto_attach: bool,
+}
+
+fn reset_mirror_loaded_in(loaded: &AtomicBool, pending: &Mutex<Option<MirrorPeerPayload>>) {
+    let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+    loaded.store(false, Ordering::SeqCst);
+    *slot = None;
+}
+
+/// Reset phone mirror WebView load state (on fresh spawn or window destruction).
+pub fn reset_mirror_loaded() {
+    reset_mirror_loaded_in(&MIRROR_LOADED, &PENDING_MIRROR_PEER);
+}
+
+fn deliver_or_queue_mirror_peer_in(
+    loaded: &AtomicBool,
+    pending: &Mutex<Option<MirrorPeerPayload>>,
+    payload: MirrorPeerPayload,
+) -> Option<MirrorPeerPayload> {
+    let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if loaded.load(Ordering::SeqCst) {
+        Some(payload)
+    } else {
+        *slot = Some(payload);
+        None
+    }
+}
+
+fn take_pending_mirror_peer_in(
+    loaded: &AtomicBool,
+    pending: &Mutex<Option<MirrorPeerPayload>>,
+) -> Option<MirrorPeerPayload> {
+    let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+    loaded.store(true, Ordering::SeqCst);
+    slot.take()
+}
+
+/// Atomically mark `"phone-mirror"` loaded and drain any peer-switch payload
+/// queued before the WebView listener attached.
+#[tauri::command]
+pub fn take_pending_mirror_peer() -> Option<MirrorPeerPayload> {
+    take_pending_mirror_peer_in(&MIRROR_LOADED, &PENDING_MIRROR_PEER)
 }
 
 /// Compute the initial logical `(width, height)` for the floating phone mirror
@@ -230,18 +275,20 @@ pub async fn open_phone_mirror(
             let _ = resize_keeping_center(&existing, win_w, win_h);
         }
         let _ = existing.set_focus();
-        let _ = app.emit_to(
-            MIRROR_LABEL,
-            MIRROR_PEER_CHANNEL,
-            MirrorPeerPayload {
-                peer_id,
-                peer_name: clean_name,
-                auto_attach: attach,
-            },
-        );
+        let payload = MirrorPeerPayload {
+            peer_id,
+            peer_name: clean_name,
+            auto_attach: attach,
+        };
+        if let Some(emit_payload) =
+            deliver_or_queue_mirror_peer_in(&MIRROR_LOADED, &PENDING_MIRROR_PEER, payload)
+        {
+            let _ = app.emit_to(MIRROR_LABEL, MIRROR_PEER_CHANNEL, emit_payload);
+        }
         return Ok(());
     }
 
+    reset_mirror_loaded();
     let hash = build_mirror_hash(&peer_id, clean_name.as_deref(), attach);
     let app_handle = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -388,5 +435,64 @@ mod tests {
             centered_resize_origin_px((20, 10), (200, 200), (400.0, 400.0), 1.0, None),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn pending_mirror_peer_queues_until_loaded_then_emits_without_double_delivery() {
+        let loaded = AtomicBool::new(false);
+        let pending = Mutex::new(None);
+        let p1 = MirrorPeerPayload {
+            peer_id: "peer-1".into(),
+            peer_name: Some("Phone 1".into()),
+            auto_attach: false,
+        };
+        let p2 = MirrorPeerPayload {
+            peer_id: "peer-2".into(),
+            peer_name: Some("Phone 2".into()),
+            auto_attach: true,
+        };
+
+        // Before PhoneMirror attaches listeners, open_phone_mirror queues instead of emitting.
+        assert_eq!(deliver_or_queue_mirror_peer_in(&loaded, &pending, p1), None);
+        assert_eq!(
+            deliver_or_queue_mirror_peer_in(&loaded, &pending, p2.clone()),
+            None
+        );
+        assert!(!loaded.load(Ordering::SeqCst));
+
+        // Mount invokes take_pending_mirror_peer: marks loaded and drains latest queued peer once.
+        assert_eq!(take_pending_mirror_peer_in(&loaded, &pending), Some(p2));
+        assert!(loaded.load(Ordering::SeqCst));
+        assert_eq!(take_pending_mirror_peer_in(&loaded, &pending), None);
+
+        // Once loaded, subsequent switches return Some(payload) for immediate emit and do not queue.
+        let p3 = MirrorPeerPayload {
+            peer_id: "peer-3".into(),
+            peer_name: None,
+            auto_attach: false,
+        };
+        assert_eq!(
+            deliver_or_queue_mirror_peer_in(&loaded, &pending, p3.clone()),
+            Some(p3)
+        );
+        assert_eq!(take_pending_mirror_peer_in(&loaded, &pending), None);
+
+        // Window destruction / fresh spawn resets loaded=false and clears any pending payload.
+        reset_mirror_loaded_in(&loaded, &pending);
+        assert!(!loaded.load(Ordering::SeqCst));
+        assert_eq!(
+            deliver_or_queue_mirror_peer_in(
+                &loaded,
+                &pending,
+                MirrorPeerPayload {
+                    peer_id: "peer-4".into(),
+                    peer_name: None,
+                    auto_attach: true,
+                }
+            ),
+            None
+        );
+        reset_mirror_loaded_in(&loaded, &pending);
+        assert_eq!(take_pending_mirror_peer_in(&loaded, &pending), None);
     }
 }
