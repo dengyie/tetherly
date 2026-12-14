@@ -1928,6 +1928,146 @@ describe("app flows over MockTransport", () => {
     }
   });
 
+  it("F6b: PhoneMirror closes a press whose pointerup was lost (WKWebView) instead of leaving the phone button held", async () => {
+    const prevHash = location.hash;
+    location.hash = "#phone-mirror&peer=android-1&name=Pixel&attach=1";
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_android_lost_up",
+            peer_id: "android-1",
+            allow_control: true,
+            codec: "zstd",
+            rx_frames: 1,
+            rx_bytes: 100,
+            message: "streaming",
+            timestamp_ms: 1,
+          };
+        }
+        if (method === "GET" && path === "/api/v1/remote/session/audio") {
+          return { enabled: true, muted: false, available: true, backend: "wasapi", frames_tx: 0, frames_rx: 0 };
+        }
+        return { ok: true, sent: 1 };
+      });
+      type Ev = { kind: string; mask?: number; down?: boolean; action?: number; x?: number; y?: number };
+      const sent = (): Ev[] =>
+        t.calls
+          .filter((c) => c.path === "/api/v1/remote/session/input")
+          .flatMap((c) => (c.body as { events?: Ev[] })?.events ?? []);
+      const buttonsSent = () => sent().filter((e) => e.kind === "button");
+
+      const { container, unmount } = render(PhoneMirror, { api: new Api(t), transport: t });
+      await waitFor(() =>
+        expect(t.calls.some((c) => c.method === "GET" && c.path === "/api/v1/remote/session/audio")).toBe(true),
+      );
+      const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      const ime = container.querySelector('[data-ime-bridge="1"]') as HTMLTextAreaElement;
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 400,
+        height: 800,
+        right: 400,
+        bottom: 800,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect);
+
+      // 1) Press: the editable IME bridge must not own focus while the press
+      // is in flight (macOS routes mouse events through the input method).
+      await fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", clientX: 200, clientY: 400, button: 0, buttons: 1 });
+      await waitFor(() => expect(buttonsSent()).toEqual([{ kind: "button", mask: 1, down: true }]));
+      expect.soft(document.activeElement).toBe(canvas);
+
+      // 2) The pointerup is lost; the next hover reports no pressed buttons and
+      // must close the press at the last point before any hover move.
+      await fireEvent.pointerMove(canvas, { pointerId: 1, pointerType: "mouse", clientX: 260, clientY: 460, buttons: 0 });
+      await waitFor(() =>
+        expect(buttonsSent()).toEqual([
+          { kind: "button", mask: 1, down: true },
+          { kind: "button", mask: 1, down: false },
+        ]),
+      );
+      const flat = sent();
+      const upIdx = flat.findIndex((e) => e.kind === "button" && e.down === false);
+      expect(flat[upIdx - 1]).toEqual({ kind: "move", x: 5000, y: 5000 });
+
+      // 3) A pressed move (buttons=1) after a fresh press never triggers it.
+      await fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", clientX: 100, clientY: 200, button: 0, buttons: 1 });
+      await fireEvent.pointerMove(canvas, { pointerId: 1, pointerType: "mouse", clientX: 120, clientY: 240, buttons: 1 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(3));
+      expect(buttonsSent()[2]).toEqual({ kind: "button", mask: 1, down: true });
+
+      // 4) A second pointerdown on top of a still-held (lost) press releases it first.
+      await fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", clientX: 300, clientY: 600, button: 0, buttons: 1 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(5));
+      expect(buttonsSent().slice(3)).toEqual([
+        { kind: "button", mask: 1, down: false },
+        { kind: "button", mask: 1, down: true },
+      ]);
+
+      // 5) Losing pointer capture while still held also releases the press.
+      fireEvent(canvas, new PointerEvent("lostpointercapture", { pointerId: 1, bubbles: true }));
+      await waitFor(() => expect(buttonsSent()).toHaveLength(6));
+      expect(buttonsSent()[5]).toEqual({ kind: "button", mask: 1, down: false });
+
+      // 6) A normal click stays a single pair and hands focus back to the IME bridge.
+      await fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", clientX: 200, clientY: 400, button: 0, buttons: 1 });
+      await fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", clientX: 200, clientY: 400, button: 0, buttons: 0 });
+      fireEvent(canvas, new PointerEvent("lostpointercapture", { pointerId: 1, bubbles: true }));
+      await waitFor(() => expect(buttonsSent()).toHaveLength(8));
+      expect(buttonsSent().slice(6)).toEqual([
+        { kind: "button", mask: 1, down: true },
+        { kind: "button", mask: 1, down: false },
+      ]);
+      expect(document.activeElement).toBe(ime);
+
+      // 7) Window-level mouseup releases a held press when canvas misses pointerup.
+      await fireEvent.pointerDown(canvas, { pointerId: 2, pointerType: "mouse", clientX: 200, clientY: 400, button: 0, buttons: 1 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(9));
+      await fireEvent.mouseUp(window, { button: 0, buttons: 0 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(10));
+      expect(buttonsSent()[9]).toEqual({ kind: "button", mask: 1, down: false });
+
+      // 8) Clicking a bottom toolbar button while a press is still held releases
+      //    left button BEFORE sending device_action.
+      await fireEvent.pointerDown(canvas, { pointerId: 3, pointerType: "mouse", clientX: 200, clientY: 400, button: 0, buttons: 1 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(11));
+      const beforeToolbar = sent().length;
+      await fireEvent.click(screen.getByRole("button", { name: "主页" }));
+      await waitFor(() => expect(sent().filter((e) => e.kind === "device_action")).toEqual([{ kind: "device_action", action: 2 }]));
+      const afterToolbar = sent().slice(beforeToolbar);
+      const toolbarReleaseIdx = afterToolbar.findIndex((e) => e.kind === "button" && e.down === false);
+      const actionIdx = afterToolbar.findIndex((e) => e.kind === "device_action" && e.action === 2);
+      expect(toolbarReleaseIdx).toBeGreaterThanOrEqual(0);
+      expect(actionIdx).toBeGreaterThan(toolbarReleaseIdx);
+      expect(buttonsSent()).toHaveLength(12);
+
+      // 9) Clicking a letterbox/outside margin does not leave a press held or capture active.
+      const capturedIds = new Set<number>();
+      const setCaptureSpy = vi.fn((id: number) => {
+        capturedIds.add(id);
+      });
+      canvas.setPointerCapture = setCaptureSpy;
+      canvas.hasPointerCapture = (id: number) => capturedIds.has(id);
+      canvas.releasePointerCapture = vi.fn((id: number) => {
+        capturedIds.delete(id);
+      });
+      await fireEvent.pointerDown(canvas, { pointerId: 4, pointerType: "mouse", clientX: -10, clientY: 400, button: 0, buttons: 1 });
+      expect(setCaptureSpy).not.toHaveBeenCalled();
+      expect(capturedIds.size).toBe(0);
+      expect(buttonsSent()).toHaveLength(12);
+      unmount();
+    } finally {
+      location.hash = prevHash;
+    }
+  });
+
   it("F8: Transfers and Activity do not re-arm 250ms reload timers or mutate state after unmount", async () => {
     vi.useFakeTimers();
     try {

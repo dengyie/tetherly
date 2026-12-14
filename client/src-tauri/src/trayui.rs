@@ -730,7 +730,7 @@ fn build_main_window_off_handler<R: Runtime>(
         return None;
     };
     let mut builder = match tauri::WebviewWindowBuilder::from_config(app, &cfg) {
-        Ok(b) => b.visible(false),
+        Ok(b) => b.visible(false).accept_first_mouse(true),
         Err(e) => {
             tracing::warn!("main window config parse failed: {e}");
             return None;

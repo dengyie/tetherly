@@ -185,6 +185,10 @@
   let imeInputEl = $state<HTMLTextAreaElement | null>(null);
   let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
   let fsHudHideTimer: ReturnType<typeof setTimeout> | null = null;
+  // Track in-flight left-button press so missed pointerup (WKWebView) can be closed safely.
+  let mouseLeftPointerId: number | null = null;
+  let lastMappedPt: { x: number; y: number } | null = null;
+  let releasingCaptureOnUp = false;
 
   // Space+Drag pan when zoomed > 100%
   let spaceHeld = $state(false);
@@ -721,6 +725,8 @@
         panState = null;
         panDidDrag = false;
         wheelAcc.reset();
+        mouseLeftPointerId = null;
+        lastMappedPt = null;
         if (active) {
           sendImmediate([{ kind: "release_all" }]);
         }
@@ -732,8 +738,18 @@
       panState = null;
       panDidDrag = false;
       wheelAcc.reset();
+      mouseLeftPointerId = null;
+      lastMappedPt = null;
       if (active) {
         sendImmediate([{ kind: "release_all" }]);
+      }
+    };
+    const onWindowRelease = (e: Event) => {
+      if (!active || viewOnly || mouseLeftPointerId === null) return;
+      releaseStalePress();
+      const target = e.target;
+      if (!(target instanceof Element && target.closest("button, input, textarea, select, a, [role='button']"))) {
+        focusStageInput();
       }
     };
     const onWindowKeyDownCapture = (e: KeyboardEvent) => {
@@ -771,6 +787,8 @@
     document.addEventListener("fullscreenchange", onFs);
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("pointerup", onWindowRelease);
+    window.addEventListener("mouseup", onWindowRelease);
     window.addEventListener("keydown", onWindowKeyDownCapture, true);
     window.addEventListener("keyup", onWindowKeyUpCapture, true);
     return () => {
@@ -780,6 +798,8 @@
       document.removeEventListener("fullscreenchange", onFs);
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("pointerup", onWindowRelease);
+      window.removeEventListener("mouseup", onWindowRelease);
       window.removeEventListener("keydown", onWindowKeyDownCapture, true);
       window.removeEventListener("keyup", onWindowKeyUpCapture, true);
     };
@@ -818,6 +838,8 @@
   function clearInputQueueState() {
     inputQueue.clear();
     wheelAcc.reset();
+    mouseLeftPointerId = null;
+    lastMappedPt = null;
   }
 
   function sendImmediate(events: RemoteInputItem[]) {
@@ -837,6 +859,45 @@
     } catch {
       target.focus();
     }
+  }
+
+  function focusCanvasForPress() {
+    if (!active || !canvasEl) return;
+    try {
+      canvasEl.focus({ preventScroll: true });
+    } catch {
+      canvasEl.focus();
+    }
+  }
+
+  function releaseStalePress() {
+    const heldId = mouseLeftPointerId;
+    if (heldId === null) return;
+    const lastPt = lastMappedPt;
+    mouseLeftPointerId = null;
+    lastMappedPt = null;
+    cancelPendingMove();
+    try {
+      if (canvasEl?.hasPointerCapture(heldId)) {
+        releasingCaptureOnUp = true;
+        canvasEl.releasePointerCapture(heldId);
+      }
+    } catch {
+      // ignore
+    } finally {
+      releasingCaptureOnUp = false;
+    }
+    const batch: RemoteInputItem[] = [];
+    if (lastPt) batch.push({ kind: "move", x: lastPt.x, y: lastPt.y });
+    batch.push({ kind: "button", mask: 1, down: false });
+    sendImmediate(batch);
+  }
+
+  function sendMobileDeviceAction(action: number) {
+    if (!active || viewOnly) return;
+    releaseStalePress();
+    sendImmediate([{ kind: "device_action", action }]);
+    focusStageInput();
   }
 
   function buttonMaskOf(btn: number): number | null {
@@ -872,15 +933,23 @@
       return;
     }
     if (!active || viewOnly || !canvasEl) return;
+    if (mouseLeftPointerId !== null && (e.buttons & 1) === 0) {
+      releaseStalePress();
+    }
     const rect = canvasContentRect();
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
-    if (pt) scheduleMove(pt.x, pt.y);
+    if (pt) {
+      if (mouseLeftPointerId !== null) {
+        lastMappedPt = pt;
+      }
+      scheduleMove(pt.x, pt.y);
+    }
   }
 
   function onPointerDown(e: PointerEvent) {
     if (!active || !canvasEl) return;
-    focusStageInput();
     if (spaceHeld && canPanZoomed && e.button === 0 && stageEl) {
+      focusStageInput();
       e.preventDefault();
       panDidDrag = false;
       cachedCanvasBox = null;
@@ -898,20 +967,33 @@
       }
       return;
     }
-    if (viewOnly) return;
+    if (viewOnly) {
+      focusStageInput();
+      return;
+    }
+    if (mouseLeftPointerId !== null) {
+      releaseStalePress();
+    }
+    // Keep the editable IME bridge unfocused while the press is in flight so
+    // macOS WKWebView does not route mouseup into the input method.
+    focusCanvasForPress();
     cancelPendingMove();
+    const rect = canvasContentRect(true);
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    if (!pt) return;
     try {
       canvasEl.setPointerCapture(e.pointerId);
     } catch {
       // ignore synthetic events without active pointer capture
     }
-    const rect = canvasContentRect(true);
-    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
-    if (!pt) return;
     const mask = buttonMaskOf(e.button);
     const batch: RemoteInputItem[] = [{ kind: "move", x: pt.x, y: pt.y }];
     if (mask !== null) {
       e.preventDefault();
+      if (mask === 1) {
+        mouseLeftPointerId = e.pointerId;
+        lastMappedPt = pt;
+      }
       batch.push({ kind: "button", mask, down: true });
     }
     sendImmediate(batch);
@@ -923,32 +1005,49 @@
       cachedCanvasBox = null;
       try {
         if (canvasEl?.hasPointerCapture(e.pointerId)) {
+          releasingCaptureOnUp = true;
           canvasEl.releasePointerCapture(e.pointerId);
         }
       } catch {
         // ignore
+      } finally {
+        releasingCaptureOnUp = false;
       }
       return;
     }
     if (!active || viewOnly || !canvasEl) return;
+    focusStageInput();
     cancelPendingMove();
+    const mask = buttonMaskOf(e.button);
+    const hadMouseLeft = mouseLeftPointerId !== null && (mouseLeftPointerId === e.pointerId || e.button === 0);
+    if (hadMouseLeft) {
+      mouseLeftPointerId = null;
+      lastMappedPt = null;
+    }
     try {
       if (canvasEl.hasPointerCapture(e.pointerId)) {
+        releasingCaptureOnUp = true;
         canvasEl.releasePointerCapture(e.pointerId);
       }
     } catch {
       // ignore
+    } finally {
+      releasingCaptureOnUp = false;
     }
-    const mask = buttonMaskOf(e.button);
     const rect = canvasContentRect();
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
     const batch: RemoteInputItem[] = [];
     if (pt) batch.push({ kind: "move", x: pt.x, y: pt.y });
-    if (mask !== null) {
+    if (mask !== null && (mask !== 1 || hadMouseLeft)) {
       e.preventDefault();
       batch.push({ kind: "button", mask, down: false });
     }
-    sendImmediate(batch);
+    if (batch.length > 0) sendImmediate(batch);
+  }
+
+  function onLostPointerCapture(e: PointerEvent) {
+    if (releasingCaptureOnUp || !active || viewOnly || mouseLeftPointerId !== e.pointerId) return;
+    releaseStalePress();
   }
 
   function onPointerCancel(e: PointerEvent) {
@@ -958,12 +1057,17 @@
     }
     if (!canvasEl) return;
     cancelPendingMove();
+    mouseLeftPointerId = null;
+    lastMappedPt = null;
     try {
       if (canvasEl.hasPointerCapture(e.pointerId)) {
+        releasingCaptureOnUp = true;
         canvasEl.releasePointerCapture(e.pointerId);
       }
     } catch {
       // ignore
+    } finally {
+      releasingCaptureOnUp = false;
     }
     if (active && !viewOnly) {
       sendImmediate([{ kind: "release_all" }]);
@@ -1083,6 +1187,8 @@
     panState = null;
     panDidDrag = false;
     wheelAcc.reset();
+    mouseLeftPointerId = null;
+    lastMappedPt = null;
     if (active && !viewOnly) {
       sendImmediate([{ kind: "release_all" }]);
     }
@@ -1090,8 +1196,12 @@
 
   function toggleViewOnly(next: boolean) {
     viewOnly = next;
-    if (next && active) {
-      sendImmediate([{ kind: "release_all" }]);
+    if (next) {
+      mouseLeftPointerId = null;
+      lastMappedPt = null;
+      if (active) {
+        sendImmediate([{ kind: "release_all" }]);
+      }
     }
   }
 
@@ -1952,7 +2062,7 @@
             type="button"
             class="btn btn-sm"
             disabled={viewOnly}
-            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.BACK }])}
+            onclick={() => sendMobileDeviceAction(DEVICE_ACTION.BACK)}
           >
             <Icon name="chevron-left" size={12} />返回
           </button>
@@ -1960,7 +2070,7 @@
             type="button"
             class="btn btn-sm"
             disabled={viewOnly}
-            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.HOME }])}
+            onclick={() => sendMobileDeviceAction(DEVICE_ACTION.HOME)}
           >
             <Icon name="home" size={12} />主页
           </button>
@@ -1968,7 +2078,7 @@
             type="button"
             class="btn btn-sm"
             disabled={viewOnly}
-            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.RECENTS }])}
+            onclick={() => sendMobileDeviceAction(DEVICE_ACTION.RECENTS)}
           >
             <Icon name="layers" size={12} />最近应用
           </button>
@@ -1976,7 +2086,7 @@
             type="button"
             class="btn btn-sm"
             disabled={viewOnly}
-            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.ROTATE }])}
+            onclick={() => sendMobileDeviceAction(DEVICE_ACTION.ROTATE)}
           >
             <Icon name="rotate-cw" size={12} />旋转
           </button>
@@ -1984,7 +2094,7 @@
             type="button"
             class="btn btn-sm"
             disabled={viewOnly}
-            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.VOLUME_DOWN }])}
+            onclick={() => sendMobileDeviceAction(DEVICE_ACTION.VOLUME_DOWN)}
           >
             <Icon name="volume-down" size={12} />音量-
           </button>
@@ -1992,7 +2102,7 @@
             type="button"
             class="btn btn-sm"
             disabled={viewOnly}
-            onclick={() => sendImmediate([{ kind: "device_action", action: DEVICE_ACTION.VOLUME_UP }])}
+            onclick={() => sendMobileDeviceAction(DEVICE_ACTION.VOLUME_UP)}
           >
             <Icon name="volume-up" size={12} />音量+
           </button>
@@ -2410,6 +2520,7 @@
         onpointerdown={onPointerDown}
         onpointerup={onPointerUp}
         onpointercancel={onPointerCancel}
+        onlostpointercapture={onLostPointerCapture}
         onwheel={onWheel}
         oncontextmenu={(e) => e.preventDefault()}
         onkeydown={(e) => onKeyEvent(e, true)}
