@@ -21,6 +21,82 @@ $ProgressPreference = 'SilentlyContinue'
 
 $ProtectedNames = @('easytier-core', 'komari-agent', 'sshd', 'verge-mihomo', 'SRBMiner-MULTI')
 
+function Get-RegisteredTetherlyCommand {
+    $item = Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command' -ErrorAction SilentlyContinue
+    if ($null -ne $item -and $item.PSObject.Properties['(default)']) {
+        return [string]$item.'(default)'
+    }
+    return $null
+}
+
+function Get-LiveDaemonVersion {
+    param([int]$Port)
+    try {
+        $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/v1/health" -TimeoutSec 3 -ErrorAction Stop
+        if ($h -and $h.PSObject.Properties['version'] -and -not [string]::IsNullOrWhiteSpace([string]$h.version)) {
+            return ([string]$h.version).Trim()
+        }
+    } catch {
+        # Fallback below
+    }
+    return $null
+}
+
+function Test-SupportsProgramDataUpdates {
+    param([string]$Version)
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        return $true
+    }
+    $clean = (($Version.Trim() -replace '^v', '') -split '[-+]', 2)[0]
+    $parts = $clean -split '\.'
+    if ($parts.Count -lt 3) {
+        return $true
+    }
+    $maj = 0; $min = 0; $pat = 0
+    if (-not ([int]::TryParse($parts[0], [ref]$maj) -and [int]::TryParse($parts[1], [ref]$min) -and [int]::TryParse($parts[2], [ref]$pat))) {
+        return $true
+    }
+    if ($maj -ne 0) { return ($maj -gt 0) }
+    if ($min -ne 6) { return ($min -gt 6) }
+    return ($pat -ge 16)
+}
+
+function Set-ProtectedSystemAdminAcl {
+    param(
+        [string]$DirPath,
+        [System.Security.Principal.SecurityIdentifier]$SysSid,
+        [System.Security.Principal.SecurityIdentifier]$AdminSid,
+        [System.Security.Principal.IdentityReference]$CurrentOwner
+    )
+    $newAcl = New-Object System.Security.AccessControl.DirectorySecurity
+    $newAcl.SetAccessRuleProtection($true, $false)
+    if ($CurrentOwner -ne $SysSid -and $CurrentOwner -ne $AdminSid) {
+        $newAcl.SetOwner($AdminSid)
+    }
+    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($SysSid, 'FullControl', $inherit, $prop, $allow)))
+    $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($AdminSid, 'FullControl', $inherit, $prop, $allow)))
+    Set-Acl -LiteralPath $DirPath -AclObject $newAcl
+}
+
+function Assert-NoReparseChain {
+    param([string]$Path)
+    $cur = $Path
+    while (-not [string]::IsNullOrWhiteSpace($cur)) {
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing reparse point/junction at: $cur"
+            }
+        }
+        $parent = Split-Path -Parent $cur
+        if ($parent -eq $cur) { break }
+        $cur = $parent
+    }
+}
+
 function Resolve-RegisteredShellPath {
     param([string]$CommandLine)
     if ([string]::IsNullOrWhiteSpace($CommandLine)) {
@@ -156,8 +232,36 @@ function Resolve-SystemUpdatesDir {
 function Ensure-SystemOwnedUpdatesDir {
     param([string]$UpdatesDir)
     $parentDir = Split-Path -Parent $UpdatesDir
+    Assert-NoReparseChain -Path $parentDir
+    $parentCreated = $false
     if (-not (Test-Path -LiteralPath $parentDir)) {
         New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+        $parentCreated = $true
+    }
+    $parentItem = Get-Item -LiteralPath $parentDir -Force
+    if ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point at system parent directory: $parentDir"
+    }
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $parentAcl = Get-Acl -LiteralPath $parentDir
+    $parentOwner = $parentAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    $parentNeedsHardening = $parentCreated -or ($parentOwner -ne $sysSid -and $parentOwner -ne $adminSid)
+    if (-not $parentNeedsHardening) {
+        foreach ($rule in $parentAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+                $rule.IdentityReference -ne $sysSid -and
+                $rule.IdentityReference -ne $adminSid) {
+                if (($rule.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership')) -ne 0 -or
+                    ($rule.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0) {
+                    $parentNeedsHardening = $true
+                    break
+                }
+            }
+        }
+    }
+    if ($parentNeedsHardening) {
+        Set-ProtectedSystemAdminAcl -DirPath $parentDir -SysSid $sysSid -AdminSid $adminSid -CurrentOwner $parentOwner
     }
     $created = $false
     if (-not (Test-Path -LiteralPath $UpdatesDir)) {
@@ -184,17 +288,7 @@ function Ensure-SystemOwnedUpdatesDir {
         }
     }
     if ($needsHardening) {
-        $newAcl = New-Object System.Security.AccessControl.DirectorySecurity
-        $newAcl.SetAccessRuleProtection($true, $false)
-        if ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) {
-            $newAcl.SetOwner($adminSid)
-        }
-        $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-        $prop = [System.Security.AccessControl.PropagationFlags]::None
-        $allow = [System.Security.AccessControl.AccessControlType]::Allow
-        $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', $inherit, $prop, $allow)))
-        $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, 'FullControl', $inherit, $prop, $allow)))
-        Set-Acl -LiteralPath $UpdatesDir -AclObject $newAcl
+        Set-ProtectedSystemAdminAcl -DirPath $UpdatesDir -SysSid $sysSid -AdminSid $adminSid -CurrentOwner $ownerSid
     }
 }
 
@@ -432,7 +526,29 @@ if ($oldProcCim) {
     Write-Host '    No live Session-1 tetherly.exe found; will bootstrap into Program Files.'
 }
 
-$stagedExe = Join-Path $UpdatesDir "tetherly-$Tag.exe"
+$liveBeforeVersion = if ($oldProcCim) { Get-LiveDaemonVersion -Port $UiPort } else { $null }
+if (-not $liveBeforeVersion -and $oldProcCim -and $oldProcCim.ExecutablePath -and (Test-Path -LiteralPath $oldProcCim.ExecutablePath)) {
+    try {
+        $pv = (Get-Item -LiteralPath $oldProcCim.ExecutablePath).VersionInfo.ProductVersion
+        if (-not [string]::IsNullOrWhiteSpace($pv)) { $liveBeforeVersion = $pv.Trim() }
+    } catch { }
+}
+$useLegacyRestartStaging = ($null -ne $oldProcCim) -and $isLocalSystem -and (-not (Test-SupportsProgramDataUpdates -Version $liveBeforeVersion))
+$StagingUpdatesDir = if ($useLegacyRestartStaging) {
+    $legacyDir = Join-Path $DataDir 'updates'
+    Assert-NoReparseChain -Path $legacyDir
+    if (-not (Test-Path -LiteralPath $legacyDir)) { New-Item -ItemType Directory -Force -Path $legacyDir | Out-Null }
+    $legacyItem = Get-Item -LiteralPath $legacyDir -Force
+    if ($legacyItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point at legacy updates directory: $legacyDir"
+    }
+    Write-Host "==> Live daemon is v$liveBeforeVersion (< 0.6.16): staging one-hop replacement under $legacyDir"
+    $legacyDir
+} else {
+    $UpdatesDir
+}
+
+$stagedExe = Join-Path $StagingUpdatesDir "tetherly-$Tag.exe"
 Copy-Item -LiteralPath $daemonDownload -Destination $stagedExe -Force
 
 $headers = $null
@@ -571,7 +687,7 @@ if (-not $SkipShellMsi -and $msiDownload) {
     } finally {
         Remove-Item -LiteralPath $tempMsi -Force -ErrorAction SilentlyContinue
     }
-    $schemeCmd = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
+    $schemeCmd = Get-RegisteredTetherlyCommand
     $resolvedShell = Resolve-RegisteredShellPath -CommandLine $schemeCmd
     if (-not $resolvedShell) {
         throw "Unexpected tetherly:// URL handler after MSI install: '$schemeCmd'"
@@ -582,7 +698,7 @@ if (-not $SkipShellMsi -and $msiDownload) {
 if (-not (Get-Process -Name 'tetherly-shell', 'TETHER~1' -ErrorAction SilentlyContinue)) {
     Write-Host '==> Relaunching desktop tray shell as interactive user...'
     try {
-        $schemeCmd = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
+        $schemeCmd = Get-RegisteredTetherlyCommand
         $resolvedShell = Resolve-RegisteredShellPath -CommandLine $schemeCmd
         $pfShell = Join-Path $pfDir 'tetherly-shell.exe'
         $shellExe = if (Test-Path -LiteralPath $pfShell -PathType Leaf) {
@@ -612,7 +728,7 @@ Write-Host '==> Verifying protected processes intact...'
 Assert-ProtectedProcessesIntact -Before $protectedBefore
 
 $devicesResp = Invoke-RestMethod -Uri "http://127.0.0.1:$UiPort/api/v1/devices" -Headers $headers -TimeoutSec 5
-$devicesList = if ($devicesResp.PSObject.Properties['devices']) { @($devicesResp.devices) } else { @($devicesResp) }
+$devicesList = @(if ($null -ne $devicesResp -and $devicesResp.PSObject.Properties['devices']) { $devicesResp.devices } elseif ($null -ne $devicesResp) { $devicesResp })
 $audioStatus = Invoke-RestMethod -Uri "http://127.0.0.1:$UiPort/api/v1/remote/session/audio" -Headers $headers -TimeoutSec 5
 
 Write-Host ''

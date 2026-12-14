@@ -134,7 +134,48 @@ Remove-NetFirewallRule -DisplayName 'Tetherly P2P TCP' -ErrorAction SilentlyCont
 New-NetFirewallRule -DisplayName 'Tetherly P2P TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort '45717-45720' -RemoteAddress @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16','100.64.0.0/10') -Profile Any | Out-Null
 Remove-NetFirewallRule -DisplayName 'Tetherly mDNS UDP' -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName 'Tetherly mDNS UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -RemoteAddress @('LocalSubnet','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16') -Profile Any | Out-Null
-$dumpDir = Join-Path $env:ProgramData 'Tetherly\crashes'
+$sysRoot = Join-Path $env:ProgramData 'Tetherly'
+if (-not (Test-Path -LiteralPath $sysRoot)) {{ New-Item -ItemType Directory -Force -Path $sysRoot | Out-Null }}
+if ((Get-Item -LiteralPath $sysRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw "Refusing reparse point at $sysRoot" }}
+$sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+$adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+$rootAcl = Get-Acl -LiteralPath $sysRoot
+$rootOwner = $rootAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
+$rootDirty = ($rootOwner -ne $sysSid -and $rootOwner -ne $adminSid)
+if (-not $rootDirty) {{
+  foreach ($r in $rootAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {{
+    if ($r.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and $r.IdentityReference -ne $sysSid -and $r.IdentityReference -ne $adminSid) {{
+      if (($r.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership')) -ne 0 -or ($r.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0) {{
+        $rootDirty = $true; break
+      }}
+    }}
+  }}
+}}
+if ($rootDirty) {{
+  $newRootAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $newRootAcl.SetAccessRuleProtection($true, $false)
+  if ($rootOwner -ne $sysSid -and $rootOwner -ne $adminSid) {{ $newRootAcl.SetOwner($adminSid) }}
+  $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+  $prop = [System.Security.AccessControl.PropagationFlags]::None
+  $alw = [System.Security.AccessControl.AccessControlType]::Allow
+  $newRootAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', $inh, $prop, $alw)))
+  $newRootAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, 'FullControl', $inh, $prop, $alw)))
+  Set-Acl -LiteralPath $sysRoot -AclObject $newRootAcl
+}}
+$updatesDir = Join-Path $sysRoot 'updates'
+if (-not (Test-Path -LiteralPath $updatesDir)) {{ New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null }}
+if ((Get-Item -LiteralPath $updatesDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw "Refusing reparse point at $updatesDir" }}
+$updAcl = New-Object System.Security.AccessControl.DirectorySecurity
+$updAcl.SetAccessRuleProtection($true, $false)
+$updOwner = (Get-Acl -LiteralPath $updatesDir).GetOwner([System.Security.Principal.SecurityIdentifier])
+if ($updOwner -ne $sysSid -and $updOwner -ne $adminSid) {{ $updAcl.SetOwner($adminSid) }}
+$inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+$prop = [System.Security.AccessControl.PropagationFlags]::None
+$alw = [System.Security.AccessControl.AccessControlType]::Allow
+$updAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', $inh, $prop, $alw)))
+$updAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, 'FullControl', $inh, $prop, $alw)))
+Set-Acl -LiteralPath $updatesDir -AclObject $updAcl
+$dumpDir = Join-Path $sysRoot 'crashes'
 New-Item -ItemType Directory -Force -Path $dumpDir | Out-Null
 $werKey = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\tetherly.exe'
 New-Item -Path $werKey -Force | Out-Null
@@ -182,6 +223,8 @@ mod windows_script_tests {
         assert!(ps.contains(r"LocalDumps\tetherly.exe"));
         assert!(ps.contains("DumpType"));
         assert!(ps.contains("DumpCount"));
+        assert!(ps.contains("Join-Path $sysRoot 'updates'"));
+        assert!(ps.contains("ReparsePoint"));
     }
 
     #[test]

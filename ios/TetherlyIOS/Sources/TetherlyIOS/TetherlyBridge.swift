@@ -1076,10 +1076,14 @@ private final class MirrorSocketServer: @unchecked Sendable {
     private let onStateChange: @Sendable (String?) -> Void
 
     private let stateLock = NSLock()
+    private let clientFdLock = NSLock()
     private let writeLock = NSLock()
+    private let stopBroadcastQueue = DispatchQueue(label: "app.tetherly.ios.mirror-stop", qos: .userInitiated)
     private let keepalive = MirrorBackgroundKeepalive()
 
     private var serverFd: Int32 = -1
+    private var wakeReadFd: Int32 = -1
+    private var wakeWriteFd: Int32 = -1
     private var activeClientFd: Int32 = -1
     private var running = false
     private var stopped = false
@@ -1127,29 +1131,34 @@ private final class MirrorSocketServer: @unchecked Sendable {
         stateLock.lock()
         stopped = true
         running = false
-        let fd = serverFd
-        serverFd = -1
-        let clientFd = activeClientFd
+        if wakeWriteFd >= 0 {
+            var wakeByte: UInt8 = 1
+            _ = Darwin.write(wakeWriteFd, &wakeByte, 1)
+        }
         stateLock.unlock()
 
-        if fd >= 0 {
-            Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
-        }
+        clientFdLock.lock()
+        let clientFd = activeClientFd
         if clientFd >= 0 {
             Darwin.shutdown(clientFd, SHUT_RDWR)
         }
+        clientFdLock.unlock()
+
         keepalive.stop()
         Darwin.unlink(socketPath)
     }
 
     func requestStopActiveBroadcast() {
-        stateLock.lock()
-        let fd = activeClientFd
-        stateLock.unlock()
-        guard fd >= 0 else { return }
-        let cmdBytes = MirrorSocketCodec.encodeDirectiveCommand(.stop, arg: 0)
-        _ = writeExact(fd: fd, bytes: cmdBytes)
+        stopBroadcastQueue.async { [weak self] in
+            guard let self else { return }
+            self.clientFdLock.lock()
+            let fd = self.activeClientFd
+            if fd >= 0 {
+                let cmdBytes = MirrorSocketCodec.encodeDirectiveCommand(.stop, arg: 0)
+                _ = self.writeExact(fd: fd, bytes: cmdBytes, nonBlocking: true)
+            }
+            self.clientFdLock.unlock()
+        }
     }
 
     private func runAcceptLoop() {
@@ -1201,45 +1210,89 @@ private final class MirrorSocketServer: @unchecked Sendable {
             return
         }
 
+        _ = Darwin.fcntl(fd, F_SETFL, O_NONBLOCK)
+
+        var pipeFds: [Int32] = [-1, -1]
+        guard Darwin.pipe(&pipeFds) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            onStateChange("创建 mirror.sock 唤醒管道失败: errno=\(err)")
+            return
+        }
+        let pipeR = pipeFds[0]
+        let pipeW = pipeFds[1]
+        _ = Darwin.fcntl(pipeR, F_SETFL, O_NONBLOCK)
+        _ = Darwin.fcntl(pipeW, F_SETFL, O_NONBLOCK)
+
         stateLock.lock()
         if stopped {
             stateLock.unlock()
-            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(pipeR)
+            Darwin.close(pipeW)
             Darwin.close(fd)
             Darwin.unlink(socketPath)
             return
         }
         serverFd = fd
+        wakeReadFd = pipeR
+        wakeWriteFd = pipeW
         running = true
         stateLock.unlock()
 
         defer {
             stateLock.lock()
             running = false
-            let remainingFd: Int32
-            if serverFd == fd {
-                remainingFd = serverFd
-                serverFd = -1
-            } else {
-                remainingFd = -1
-            }
+            let remainingFd = (serverFd == fd) ? serverFd : -1
+            let remainingPipeR = (wakeReadFd == pipeR) ? wakeReadFd : -1
+            let remainingPipeW = (wakeWriteFd == pipeW) ? wakeWriteFd : -1
+            serverFd = -1
+            wakeReadFd = -1
+            wakeWriteFd = -1
             stateLock.unlock()
+            if remainingPipeW >= 0 {
+                Darwin.close(remainingPipeW)
+            }
+            if remainingPipeR >= 0 {
+                Darwin.close(remainingPipeR)
+            }
             if remainingFd >= 0 {
                 Darwin.shutdown(remainingFd, SHUT_RDWR)
                 Darwin.close(remainingFd)
             }
         }
 
-        while true {
-            stateLock.lock()
-            let listenFd = (running && !stopped && serverFd == fd) ? serverFd : -1
-            stateLock.unlock()
-            guard listenFd >= 0 else { break }
-
-            let clientFd = Darwin.accept(listenFd, nil, nil)
-            if clientFd < 0 {
+        while isRunning() {
+            var pollFds = [
+                pollfd(fd: fd, events: Int16(truncatingIfNeeded: POLLIN), revents: 0),
+                pollfd(fd: pipeR, events: Int16(truncatingIfNeeded: POLLIN), revents: 0),
+            ]
+            let pollRes = pollFds.withUnsafeMutableBufferPointer { buf in
+                Darwin.poll(buf.baseAddress, nfds_t(buf.count), -1)
+            }
+            if pollRes < 0 {
                 if errno == EINTR && isRunning() { continue }
                 break
+            }
+            if pollFds[1].revents != 0 || !isRunning() {
+                break
+            }
+            if (Int32(pollFds[0].revents) & (POLLERR | POLLNVAL | POLLHUP)) != 0 {
+                break
+            }
+            if (Int32(pollFds[0].revents) & POLLIN) == 0 {
+                continue
+            }
+
+            let clientFd = Darwin.accept(fd, nil, nil)
+            if clientFd < 0 {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) && isRunning() {
+                    continue
+                }
+                break
+            }
+            let clientFlags = Darwin.fcntl(clientFd, F_GETFL, 0)
+            if clientFlags >= 0 && (clientFlags & O_NONBLOCK) != 0 {
+                _ = Darwin.fcntl(clientFd, F_SETFL, clientFlags & ~O_NONBLOCK)
             }
             var noSigPipe: Int32 = 1
             Darwin.setsockopt(
@@ -1250,7 +1303,6 @@ private final class MirrorSocketServer: @unchecked Sendable {
                 socklen_t(MemoryLayout<Int32>.size)
             )
             handleClient(clientFd)
-            Darwin.close(clientFd)
         }
     }
 
@@ -1261,23 +1313,27 @@ private final class MirrorSocketServer: @unchecked Sendable {
         var frames: UInt64 = 0
         var audioFrames: UInt64 = 0
 
-        stateLock.lock()
-        if !running || stopped {
-            stateLock.unlock()
-            return
+        clientFdLock.lock()
+        let activeNow = isRunning()
+        if activeNow {
+            activeClientFd = clientFd
+        } else {
+            Darwin.close(clientFd)
         }
-        activeClientFd = clientFd
-        stateLock.unlock()
+        clientFdLock.unlock()
+        guard activeNow else { return }
+
         keepalive.start()
         onFrameCount(0)
         onAudioFrameCount(0)
 
         defer {
-            stateLock.lock()
+            clientFdLock.lock()
             if activeClientFd == clientFd {
                 activeClientFd = -1
             }
-            stateLock.unlock()
+            Darwin.close(clientFd)
+            clientFdLock.unlock()
             keepalive.stop()
             if mirrorStarted {
                 tetherly_mirror_stop()
@@ -1404,16 +1460,17 @@ private final class MirrorSocketServer: @unchecked Sendable {
         return shouldStop
     }
 
-    private func writeExact(fd: Int32, bytes: [UInt8]) -> Bool {
+    private func writeExact(fd: Int32, bytes: [UInt8], nonBlocking: Bool = false) -> Bool {
         writeLock.lock()
         defer { writeLock.unlock() }
 
         let total = bytes.count
         var offset = 0
+        let flags: Int32 = nonBlocking ? MSG_DONTWAIT : 0
         return bytes.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return false }
             while offset < total {
-                let n = Darwin.send(fd, base.advanced(by: offset), total - offset, 0)
+                let n = Darwin.send(fd, base.advanced(by: offset), total - offset, flags)
                 if n > 0 {
                     offset += n
                 } else if n < 0 && errno == EINTR {

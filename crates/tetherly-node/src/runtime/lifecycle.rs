@@ -99,7 +99,12 @@ impl Node {
         // File-send sources are daemon-owned inputs. Create and permission the
         // staging root before serving any UI or file listener.
         crate::store::ensure_private_dir(&crate::store::send_staging_dir(&cfg.data_dir))?;
-        crate::store::ensure_updates_dir(&cfg.data_dir)?;
+        if let Err(e) = crate::store::ensure_updates_dir(&cfg.data_dir) {
+            warn!(
+                %e,
+                "update staging directory init failed at startup; self-update will fail closed until secured"
+            );
+        }
         let trust = load_trust(&cfg.data_dir)?;
         let (events, _) = broadcast::channel(64);
         let (shutdown, _) = watch::channel(false);
@@ -1329,18 +1334,38 @@ impl Node {
         // Single-flight gate: two concurrent restarts would interleave the
         // rename/copy sequence and can leave a corrupt or missing daemon
         // binary. The second caller fails fast instead.
-        let _restart_guard = acquire_restart_guard(&RESTART_IN_PROGRESS)?;
-        self.restart_daemon_inner(replacement_path, delay_ms)
+        let restart_guard = acquire_restart_guard(&RESTART_IN_PROGRESS)?;
+        let report = self.restart_daemon_inner(replacement_path, delay_ms, None)?;
+        // Scheduled shutdown will exit this process shortly; keep the gate armed
+        // until process termination so no second restart can interleave mid-window.
+        restart_guard.commit();
+        Ok(report)
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn restart_daemon_with_exe(
+        &self,
+        relaunch_exe: &std::path::Path,
+        delay_ms: Option<u64>,
+    ) -> Result<crate::uihttp::DaemonRestartReport, String> {
+        let restart_guard = acquire_restart_guard(&RESTART_IN_PROGRESS)?;
+        let report = self.restart_daemon_inner(None, delay_ms, Some(relaunch_exe))?;
+        restart_guard.commit();
+        Ok(report)
     }
 
     fn restart_daemon_inner(
         &self,
         replacement_path: Option<&str>,
         delay_ms: Option<u64>,
+        relaunch_override: Option<&std::path::Path>,
     ) -> Result<crate::uihttp::DaemonRestartReport, String> {
         let old_pid = std::process::id();
-        let current_exe = std::env::current_exe()
-            .map_err(|e| format!("cannot determine current executable path: {e}"))?;
+        let current_exe = match relaunch_override {
+            Some(p) => p.to_path_buf(),
+            None => std::env::current_exe()
+                .map_err(|e| format!("cannot determine current executable path: {e}"))?,
+        };
 
         let replacement_info = if let Some(rep) = replacement_path {
             let canonical = validate_replacement_binary(&self.shared.cfg.data_dir, rep)?;
@@ -1558,6 +1583,14 @@ impl Node {
             let (tx, mut rx) = mpsc::channel::<InnerFrame>(SESSION_QUEUE_DEPTH);
             let replaced = {
                 let mut sessions = self.shared.sessions.lock().await;
+                if self.is_blocked(peer_id.as_str()) || !self.is_trusted(&peer_id) {
+                    warn!(
+                        peer = %peer_id,
+                        %addr,
+                        "control session attach aborted: peer blocked or untrusted"
+                    );
+                    return false;
+                }
                 let carried = {
                     let live = self.shared.live.lock().expect("live");
                     if let Some(cur) = live.get(&peer_id) {
@@ -2825,11 +2858,22 @@ impl Node {
 static RESTART_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-struct RestartInProgressGuard<'a>(&'a std::sync::atomic::AtomicBool);
+struct RestartInProgressGuard<'a> {
+    flag: &'a std::sync::atomic::AtomicBool,
+    armed: bool,
+}
+
+impl RestartInProgressGuard<'_> {
+    fn commit(mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for RestartInProgressGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if self.armed {
+            self.flag.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -2842,7 +2886,7 @@ fn acquire_restart_guard(
     {
         return Err("restart already in progress".to_string());
     }
-    Ok(RestartInProgressGuard(flag))
+    Ok(RestartInProgressGuard { flag, armed: true })
 }
 
 /// The primary directory a replacement binary may be staged into. On Windows
@@ -4131,6 +4175,119 @@ mod tests {
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restart_guard_remains_locked_after_commit_and_resets_on_abort() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        {
+            let _abort = acquire_restart_guard(&flag).unwrap();
+            assert!(flag.load(Ordering::SeqCst));
+            assert!(acquire_restart_guard(&flag).is_err());
+        }
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "aborting before commit must release restart guard"
+        );
+
+        let guard = acquire_restart_guard(&flag).unwrap();
+        guard.commit();
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "committed restart guard must keep single-flight gate locked until process exit"
+        );
+        assert!(acquire_restart_guard(&flag).is_err());
+    }
+
+    #[test]
+    fn start_with_clock_survives_unwritable_updates_dir_while_staging_stays_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-startup-updates-nonfatal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulate squatted/corrupted `<data_dir>/updates` (when not LocalSystem).
+        if !crate::cred::process_runs_as_local_system() {
+            std::fs::write(dir.join("updates"), b"squatter").unwrap();
+        }
+
+        let node = Node::start(crate::NodeConfig {
+            data_dir: dir.clone(),
+            loopback_only: true,
+            ui_port: 0,
+            memory_clip: true,
+            memory_notifier: true,
+            ..crate::NodeConfig::default()
+        })
+        .expect("node startup must stay resilient even if updates dir cannot be secured");
+
+        if !crate::cred::process_runs_as_local_system() {
+            assert!(
+                update_staging_dir(&dir).is_err(),
+                "update staging must remain fail-closed when updates dir is invalid"
+            );
+        }
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_with_direction_and_path_rejects_blocked_peer_under_sessions_lock() {
+        let (host, dir_h) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("attach-blocked-h");
+        let (peer, dir_p) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("attach-blocked-p");
+        let (cfg_h, _) = host.session_config_snapshot_trust(false, None);
+        let (mut cfg_p, _) = peer.session_config_snapshot_trust(false, None);
+        let pin = tetherly_core::pin::parse_pin("25170394").unwrap();
+        host.set_pin(pin);
+        let (mut cfg_h_pin, _) = host.session_config_snapshot_trust(false, Some(pin));
+        cfg_h_pin.pin = Some(pin);
+        cfg_p.pin = Some(pin);
+        let _ = cfg_h;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, a) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (s_h, a_h) = a.unwrap();
+        let (sess_h, _sess_p) = tokio::join!(
+            tetherly_net::session::accept_session(s_h, a_h, &cfg_h_pin),
+            tetherly_net::session::dial_session(c.unwrap(), addr, &cfg_p),
+        );
+        let sess_h = sess_h.unwrap();
+        let peer_id = sess_h.peer_id.clone();
+
+        host.put_trusted_peer_for_test(tetherly_core::TrustedPeer {
+            device_id: peer_id.clone(),
+            id_pk: *peer.identity().id_pk(),
+            n_pk: *peer.identity().n_pk(),
+            alias: "peer".into(),
+            paired_at: 1,
+            revoked: false,
+        });
+        assert!(host.is_trusted(&peer_id));
+
+        host.block_peer(peer_id.as_str(), Some("blocked"))
+            .await
+            .unwrap();
+        let attached = host
+            .attach_with_direction_and_path(sess_h, super::SessionDirection::Inbound, None)
+            .await;
+        assert!(
+            !attached,
+            "blocked peer must be refused before inserting into sessions/live"
+        );
+        assert!(host.live_peers().is_empty());
+
+        host.shutdown();
+        peer.shutdown();
+        let _ = std::fs::remove_dir_all(dir_h);
+        let _ = std::fs::remove_dir_all(dir_p);
     }
 }
 

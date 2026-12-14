@@ -19,6 +19,71 @@ use tetherly_core::CoreError;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_SHELL_APP_PATH: &str = "/Applications/Tetherly Client.app";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_SHELL_BUNDLE_ID: &str = "app.tetherly.shell";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_DAEMON_BUNDLE_ID: &str = "dev.tetherly.tetherly";
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_plist_string_value(plist_xml: &str, key: &str) -> Option<String> {
+    let key_tag = format!("<key>{key}</key>");
+    let start = plist_xml.find(&key_tag)? + key_tag.len();
+    let after_key = plist_xml[start..].trim_start();
+    let val_start = after_key.strip_prefix("<string>")?;
+    let end = val_start.find("</string>")?;
+    Some(val_start[..end].trim().to_string())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn update_plist_short_version(plist_xml: &str, version: &str) -> Option<String> {
+    let key_tag = "<key>CFBundleShortVersionString</key>";
+    let key_pos = plist_xml.find(key_tag)?;
+    let after_key_pos = key_pos + key_tag.len();
+    let rest = &plist_xml[after_key_pos..];
+    let str_open_rel = rest.find("<string>")?;
+    let val_start = after_key_pos + str_open_rel + "<string>".len();
+    let str_close_rel = plist_xml[val_start..].find("</string>")?;
+    let val_end = val_start + str_close_rel;
+    let mut out = String::with_capacity(plist_xml.len() + version.len());
+    out.push_str(&plist_xml[..val_start]);
+    out.push_str(version);
+    out.push_str(&plist_xml[val_end..]);
+    Some(out)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn read_macos_bundle_id(app_dir: &Path) -> Option<String> {
+    let plist_path = app_dir.join("Contents").join("Info.plist");
+    let raw = std::fs::read_to_string(&plist_path).ok()?;
+    extract_plist_string_value(&raw, "CFBundleIdentifier")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn detect_macos_daemon_bundle_root(exe: &Path) -> Option<PathBuf> {
+    if exe.file_name()?.to_str()? != "Tetherly" {
+        return None;
+    }
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension()?.to_str()? != "app" {
+        return None;
+    }
+    if read_macos_bundle_id(app_dir).as_deref() == Some(MACOS_DAEMON_BUNDLE_ID) {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
 pub const UPDATE_REPO: &str = "dengyie/tetherly";
 const UPDATE_CHECK_MIN_STARTUP_DELAY: Duration = Duration::from_secs(30);
 const UPDATE_DEFERRED_RECHECK_DELAY: Duration = Duration::from_secs(300);
@@ -1395,6 +1460,17 @@ impl Node {
         }
         self.emit_update_status_changed();
 
+        #[cfg(target_os = "macos")]
+        let macos_bundle_root = std::env::current_exe()
+            .ok()
+            .as_deref()
+            .and_then(detect_macos_daemon_bundle_root);
+
+        #[cfg(target_os = "macos")]
+        let mut macos_cli_staged: Option<PathBuf> = None;
+        #[cfg(target_os = "macos")]
+        let mut macos_viewer_staged: Option<PathBuf> = None;
+
         if let Some(cli_src) = downloaded_paths.get("cli") {
             if let Err(e) = crate::store::verify_system_security_if_needed(cli_src) {
                 self.set_update_phase_error(format!(
@@ -1402,6 +1478,13 @@ impl Node {
                 ));
                 return;
             }
+            #[cfg(target_os = "macos")]
+            if macos_bundle_root.is_some() {
+                macos_cli_staged = Some(cli_src.clone());
+            } else {
+                deploy_companion_binary(cli_src, "tetherly-cli");
+            }
+            #[cfg(not(target_os = "macos"))]
             deploy_companion_binary(cli_src, "tetherly-cli");
         }
         if let Some(viewer_src) = downloaded_paths.get("viewer") {
@@ -1411,6 +1494,13 @@ impl Node {
                 ));
                 return;
             }
+            #[cfg(target_os = "macos")]
+            if macos_bundle_root.is_some() {
+                macos_viewer_staged = Some(viewer_src.clone());
+            } else {
+                deploy_companion_binary(viewer_src, "tetherly-viewer");
+            }
+            #[cfg(not(target_os = "macos"))]
             deploy_companion_binary(viewer_src, "tetherly-viewer");
         }
 
@@ -1476,6 +1566,39 @@ impl Node {
             return;
         }
 
+        #[cfg(target_os = "macos")]
+        if let Some(bundle_root) = macos_bundle_root {
+            if let Err(e) = stage_and_swap_macos_daemon_bundle(
+                &bundle_root,
+                &staged_daemon,
+                macos_cli_staged.as_deref(),
+                macos_viewer_staged.as_deref(),
+                &meta.tag_name,
+            )
+            .await
+            {
+                let _ = std::fs::remove_file(&staged_daemon);
+                self.set_update_phase_error(format!("failed updating macOS app bundle: {e}"));
+                return;
+            }
+            let _ = std::fs::remove_file(&staged_daemon);
+            {
+                let mut st = self.shared.update_state.lock().expect("update_state");
+                st.phase = UpdatePhase::Restarting;
+                st.active_asset = None;
+                st.last_error = None;
+            }
+            self.emit_update_status_changed();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let relaunch_exe = bundle_root.join("Contents").join("MacOS").join("Tetherly");
+            if let Err(e) = self.restart_daemon_with_exe(&relaunch_exe, Some(300)) {
+                self.set_update_phase_error(format!("failed triggering bundle restart: {e}"));
+            } else {
+                info!(tag = %meta.tag_name, "self-update macOS bundle hot-restart scheduled");
+            }
+            return;
+        }
+
         {
             let mut st = self.shared.update_state.lock().expect("update_state");
             st.phase = UpdatePhase::Restarting;
@@ -1532,6 +1655,13 @@ impl Node {
         let part_path = dest.with_extension("part");
         if std::fs::symlink_metadata(&part_path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err((None, "refusing symlinked download part file".to_string()));
+        }
+        #[cfg(windows)]
+        if crate::store::is_windows_reparse_point(&part_path).unwrap_or(false) {
+            return Err((
+                None,
+                "refusing reparse point download part file".to_string(),
+            ));
         }
         let _ = std::fs::remove_file(&part_path);
 
@@ -1871,8 +2001,11 @@ fn can_install_desktop_shell(kind: Option<ShellInstallerKind>) -> bool {
         Some(ShellInstallerKind::MacosDmg) => {
             #[cfg(target_os = "macos")]
             {
-                let app = Path::new("/Applications/Tetherly.app");
+                let app = Path::new(MACOS_SHELL_APP_PATH);
                 if !app.is_dir() {
+                    return false;
+                }
+                if read_macos_bundle_id(app).as_deref() != Some(MACOS_SHELL_BUNDLE_ID) {
                     return false;
                 }
                 let probe = app.join(".tetherly-write-probe");
@@ -1940,7 +2073,7 @@ async fn install_desktop_shell_bundle(
         Some(ShellInstallerKind::MacosDmg) => {
             #[cfg(target_os = "macos")]
             {
-                return install_macos_shell_dmg(installer_path, tag).await;
+                return install_macos_shell_dmg(installer_path, tag, updates_dir).await;
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -2003,8 +2136,10 @@ async fn install_windows_shell_msi(
     let log_path = updates_dir.join(format!("tetherly-shell-{tag}.msi.log"));
     for p in [&staged_msi, &log_path] {
         if let Ok(meta) = std::fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink() {
-                return Err(format!("refusing symlinked msi path {}", p.display()));
+            if meta.file_type().is_symlink()
+                || crate::store::is_windows_reparse_point(p).unwrap_or(false)
+            {
+                return Err(format!("refusing symlink/reparse msi path {}", p.display()));
             }
             let _ = std::fs::remove_file(p);
         }
@@ -2098,7 +2233,11 @@ async fn is_windows_process_running(image_name: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-async fn install_macos_shell_dmg(dmg_path: &Path, tag: &str) -> Result<(), String> {
+async fn install_macos_shell_dmg(
+    dmg_path: &Path,
+    tag: &str,
+    updates_dir: &Path,
+) -> Result<(), String> {
     let was_running = Command::new("/usr/bin/pgrep")
         .args(["-x", "tetherly-shell"])
         .output()
@@ -2114,8 +2253,15 @@ async fn install_macos_shell_dmg(dmg_path: &Path, tag: &str) -> Result<(), Strin
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
-    let mount_dir = std::env::temp_dir().join(format!("tetherly-dmg-{tag}-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&mount_dir);
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::getrandom(&mut rand_bytes);
+    let rand_hex = u64::from_le_bytes(rand_bytes);
+    let mount_dir = updates_dir.join(format!(
+        "dmg-mount-{tag}-{}-{rand_hex:016x}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&mount_dir)
+        .map_err(|e| format!("create private dmg mountpoint failed: {e}"))?;
     let attach = Command::new("/usr/bin/hdiutil")
         .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
         .arg(&mount_dir)
@@ -2136,12 +2282,28 @@ async fn install_macos_shell_dmg(dmg_path: &Path, tag: &str) -> Result<(), Strin
         if !src_app.is_dir() {
             return Err("Tetherly.app not found inside dmg".into());
         }
-        let target_app = PathBuf::from("/Applications/Tetherly.app");
-        let staged_app = PathBuf::from(format!("/Applications/Tetherly.app.new.{tag}"));
-        let backup_app = PathBuf::from(format!(
-            "/Applications/Tetherly.app.old.{}",
-            std::process::id()
-        ));
+        let src_bundle_id = read_macos_bundle_id(&src_app);
+        if src_bundle_id.as_deref() != Some(MACOS_SHELL_BUNDLE_ID) {
+            return Err(format!(
+                "refusing dmg app with unexpected bundle id: {:?}",
+                src_bundle_id
+            ));
+        }
+
+        let target_app = PathBuf::from(MACOS_SHELL_APP_PATH);
+        if target_app.exists() {
+            let target_id = read_macos_bundle_id(&target_app);
+            if target_id.as_deref() != Some(MACOS_SHELL_BUNDLE_ID) {
+                return Err(format!(
+                    "refusing to overwrite {} with bundle id {:?}",
+                    target_app.display(),
+                    target_id
+                ));
+            }
+        }
+        let staged_app = PathBuf::from(format!("{MACOS_SHELL_APP_PATH}.new.{tag}"));
+        let backup_app =
+            PathBuf::from(format!("{MACOS_SHELL_APP_PATH}.old.{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&staged_app);
         let _ = std::fs::remove_dir_all(&backup_app);
 
@@ -2150,7 +2312,7 @@ async fn install_macos_shell_dmg(dmg_path: &Path, tag: &str) -> Result<(), Strin
             .arg(&staged_app)
             .output()
             .await
-            .map_err(|e| format!("ditto Tetherly.app failed: {e}"))?;
+            .map_err(|e| format!("ditto Tetherly Client.app failed: {e}"))?;
         if !cp.status.success() {
             let _ = std::fs::remove_dir_all(&staged_app);
             return Err(format!(
@@ -2160,13 +2322,13 @@ async fn install_macos_shell_dmg(dmg_path: &Path, tag: &str) -> Result<(), Strin
         }
         if target_app.exists() {
             std::fs::rename(&target_app, &backup_app)
-                .map_err(|e| format!("backup existing Tetherly.app failed: {e}"))?;
+                .map_err(|e| format!("backup existing Tetherly Client.app failed: {e}"))?;
         }
         if let Err(e) = std::fs::rename(&staged_app, &target_app) {
             if backup_app.exists() {
                 let _ = std::fs::rename(&backup_app, &target_app);
             }
-            return Err(format!("swap Tetherly.app failed: {e}"));
+            return Err(format!("swap Tetherly Client.app failed: {e}"));
         }
         let _ = std::fs::remove_dir_all(&backup_app);
         Ok(())
@@ -2181,12 +2343,191 @@ async fn install_macos_shell_dmg(dmg_path: &Path, tag: &str) -> Result<(), Strin
     let _ = std::fs::remove_dir_all(&mount_dir);
     copy_result?;
 
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine", MACOS_SHELL_APP_PATH])
+        .output()
+        .await;
+    let _ = Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+        .args(["-f", MACOS_SHELL_APP_PATH])
+        .output()
+        .await;
+
     if was_running {
         let _ = Command::new("/usr/bin/open")
-            .args(["-a", "/Applications/Tetherly.app", "--args", "--minimized"])
+            .args(["-a", MACOS_SHELL_APP_PATH, "--args", "--minimized"])
             .output()
             .await;
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn stage_and_swap_macos_daemon_bundle(
+    bundle_root: &Path,
+    staged_daemon: &Path,
+    cli_src: Option<&Path>,
+    viewer_src: Option<&Path>,
+    tag: &str,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bundle_parent = bundle_root
+        .parent()
+        .ok_or_else(|| "daemon bundle has no parent directory".to_string())?;
+    let bundle_name = bundle_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid daemon bundle directory name".to_string())?;
+    let pid = std::process::id();
+    let staged_app = bundle_parent.join(format!("{bundle_name}.new.{tag}-{pid}"));
+    let backup_app = bundle_parent.join(format!("{bundle_name}.old.{pid}"));
+    let _ = std::fs::remove_dir_all(&staged_app);
+    let _ = std::fs::remove_dir_all(&backup_app);
+
+    let cp = Command::new("/usr/bin/ditto")
+        .arg(bundle_root)
+        .arg(&staged_app)
+        .output()
+        .await
+        .map_err(|e| format!("ditto daemon bundle failed: {e}"))?;
+    if !cp.status.success() {
+        let _ = std::fs::remove_dir_all(&staged_app);
+        return Err(format!(
+            "ditto daemon bundle failed: {}",
+            String::from_utf8_lossy(&cp.stderr).trim()
+        ));
+    }
+
+    let stage_res: Result<(), String> = async {
+        let macos_dir = staged_app.join("Contents").join("MacOS");
+        let daemon_dst = macos_dir.join("Tetherly");
+        std::fs::copy(staged_daemon, &daemon_dst)
+            .map_err(|e| format!("copy daemon into staged bundle failed: {e}"))?;
+        std::fs::set_permissions(&daemon_dst, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod daemon failed: {e}"))?;
+
+        let viewer_dst = macos_dir.join("tetherly-viewer");
+        if let Some(v_src) = viewer_src {
+            std::fs::copy(v_src, &viewer_dst)
+                .map_err(|e| format!("copy viewer into staged bundle failed: {e}"))?;
+            std::fs::set_permissions(&viewer_dst, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod viewer failed: {e}"))?;
+        }
+
+        let cli_dst = macos_dir.join("tetherly-cli");
+        if let Some(c_src) = cli_src {
+            if cli_dst.exists() {
+                std::fs::copy(c_src, &cli_dst)
+                    .map_err(|e| format!("copy cli into staged bundle failed: {e}"))?;
+                std::fs::set_permissions(&cli_dst, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("chmod cli failed: {e}"))?;
+            }
+        }
+
+        let plist_path = staged_app.join("Contents").join("Info.plist");
+        if let Ok(xml) = std::fs::read_to_string(&plist_path) {
+            let ver = tag.strip_prefix('v').unwrap_or(tag);
+            if let Some(updated) = update_plist_short_version(&xml, ver) {
+                std::fs::write(&plist_path, updated)
+                    .map_err(|e| format!("update Info.plist version failed: {e}"))?;
+            }
+        }
+
+        let _ = Command::new("/usr/bin/find")
+            .arg(&staged_app)
+            .args(["-name", ".DS_Store", "-delete"])
+            .output()
+            .await;
+
+        let dr_rule = format!("designated => identifier \"{MACOS_DAEMON_BUNDLE_ID}\"");
+        for (bin_path, bin_id, use_dr) in [
+            (&daemon_dst, MACOS_DAEMON_BUNDLE_ID.to_string(), true),
+            (
+                &viewer_dst,
+                format!("{MACOS_DAEMON_BUNDLE_ID}.viewer"),
+                false,
+            ),
+            (&cli_dst, format!("{MACOS_DAEMON_BUNDLE_ID}.cli"), false),
+        ] {
+            if !bin_path.is_file() {
+                continue;
+            }
+            let mut sign_cmd = Command::new("/usr/bin/codesign");
+            sign_cmd.args(["-f", "-s", "-", "--identifier", &bin_id]);
+            if use_dr {
+                sign_cmd.arg(format!("-r={dr_rule}"));
+            }
+            sign_cmd.arg(bin_path);
+            let out = sign_cmd
+                .output()
+                .await
+                .map_err(|e| format!("codesign {} failed: {e}", bin_path.display()))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "codesign {} failed: {}",
+                    bin_path.display(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+
+        let sign_bundle = Command::new("/usr/bin/codesign")
+            .args([
+                "-f",
+                "-s",
+                "-",
+                "--identifier",
+                MACOS_DAEMON_BUNDLE_ID,
+                &format!("-r={dr_rule}"),
+            ])
+            .arg(&staged_app)
+            .output()
+            .await
+            .map_err(|e| format!("codesign staged app failed: {e}"))?;
+        if !sign_bundle.status.success() {
+            return Err(format!(
+                "codesign staged app failed: {}",
+                String::from_utf8_lossy(&sign_bundle.stderr).trim()
+            ));
+        }
+        let mut preflight_cmd = Command::new(&daemon_dst);
+        preflight_cmd
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(5), preflight_cmd.output()).await {
+            Ok(Ok(o)) if o.status.success() => {}
+            Ok(Ok(o)) => {
+                return Err(format!(
+                    "staged macOS daemon failed preflight with status {:?}",
+                    o.status.code()
+                ));
+            }
+            Ok(Err(e)) => {
+                return Err(format!("staged macOS daemon failed preflight launch: {e}"));
+            }
+            Err(_) => {
+                return Err("staged macOS daemon preflight timed out after 5s".to_string());
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = stage_res {
+        let _ = std::fs::remove_dir_all(&staged_app);
+        return Err(e);
+    }
+
+    std::fs::rename(bundle_root, &backup_app)
+        .map_err(|e| format!("backup daemon app failed: {e}"))?;
+    if let Err(e) = std::fs::rename(&staged_app, bundle_root) {
+        if backup_app.exists() {
+            let _ = std::fs::rename(&backup_app, bundle_root);
+        }
+        let _ = std::fs::remove_dir_all(&staged_app);
+        return Err(format!("swap staged daemon app failed: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&backup_app);
     Ok(())
 }
 
@@ -2737,6 +3078,80 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ../escape.exe\
             digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_bundle_detection_and_plist_helpers_distinguish_daemon_from_shell() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-macos-plist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let daemon_macos = dir.join("Tetherly.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&daemon_macos).unwrap();
+        let daemon_exe = daemon_macos.join("Tetherly");
+        std::fs::write(&daemon_exe, b"bin").unwrap();
+        std::fs::write(
+            dir.join("Tetherly.app").join("Contents").join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.tetherly.tetherly</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.6.15</string>
+</dict>
+</plist>"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_macos_bundle_id(&dir.join("Tetherly.app")).as_deref(),
+            Some(MACOS_DAEMON_BUNDLE_ID)
+        );
+        assert_eq!(
+            detect_macos_daemon_bundle_root(&daemon_exe),
+            Some(dir.join("Tetherly.app"))
+        );
+        assert_ne!(MACOS_SHELL_APP_PATH, "/Applications/Tetherly.app");
+
+        let shell_macos = dir
+            .join("Tetherly Client.app")
+            .join("Contents")
+            .join("MacOS");
+        std::fs::create_dir_all(&shell_macos).unwrap();
+        let shell_exe = shell_macos.join("Tetherly");
+        std::fs::write(&shell_exe, b"bin").unwrap();
+        std::fs::write(
+            dir.join("Tetherly Client.app")
+                .join("Contents")
+                .join("Info.plist"),
+            r#"<dict><key>CFBundleIdentifier</key><string>app.tetherly.shell</string></dict>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_macos_bundle_id(&dir.join("Tetherly Client.app")).as_deref(),
+            Some(MACOS_SHELL_BUNDLE_ID)
+        );
+        assert_eq!(detect_macos_daemon_bundle_root(&shell_exe), None);
+
+        let updated = update_plist_short_version(
+            &std::fs::read_to_string(dir.join("Tetherly.app").join("Contents").join("Info.plist"))
+                .unwrap(),
+            "0.6.16",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_plist_string_value(&updated, "CFBundleShortVersionString").as_deref(),
+            Some("0.6.16")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
