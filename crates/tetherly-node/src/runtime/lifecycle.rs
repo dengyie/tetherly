@@ -4211,8 +4211,13 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        let is_local_system = crate::cred::process_runs_as_local_system();
+        #[cfg(not(windows))]
+        let is_local_system = false;
+
         // Simulate squatted/corrupted `<data_dir>/updates` (when not LocalSystem).
-        if !crate::cred::process_runs_as_local_system() {
+        if !is_local_system {
             std::fs::write(dir.join("updates"), b"squatter").unwrap();
         }
 
@@ -4226,7 +4231,7 @@ mod tests {
         })
         .expect("node startup must stay resilient even if updates dir cannot be secured");
 
-        if !crate::cred::process_runs_as_local_system() {
+        if !is_local_system {
             assert!(
                 update_staging_dir(&dir).is_err(),
                 "update staging must remain fail-closed when updates dir is invalid"
