@@ -405,6 +405,12 @@ public struct MainHubView: View {
             }
             .disabled(bridge.connectionState != .connected)
 
+            if !visibleFileTransfers.isEmpty {
+                ForEach(visibleFileTransfers) { transfer in
+                    fileTransferRow(transfer)
+                }
+            }
+
             if !bridge.receivedFiles.isEmpty {
                 ForEach(bridge.receivedFiles) { file in
                     HStack(spacing: 10) {
@@ -790,6 +796,118 @@ public struct MainHubView: View {
                 }
             }
         }
+    }
+
+    private var visibleFileTransfers: [FileTransferStatus] {
+        let filtered = bridge.fileTransfers.filter { $0.isActive || $0.isFailed || $0.isCancelled }
+        let active = filtered.filter { $0.isActive }.reversed()
+        let recentTerminal = filtered.filter { !$0.isActive }.reversed()
+        return Array(active) + Array(recentTerminal)
+    }
+
+    @ViewBuilder
+    private func fileTransferRow(_ transfer: FileTransferStatus) -> some View {
+        if transfer.isActive {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.doc.fill")
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(transfer.fileName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(activeTransferSummary(transfer))
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        _ = bridge.cancelFileTransfer(transfer.transferId)
+                    } label: {
+                        Label("取消", systemImage: "xmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("取消传输 \(transfer.fileName)")
+                }
+                ProgressView(value: transfer.progressFraction)
+                    .tint(Color.accentColor)
+            }
+            .padding(.vertical, 2)
+        } else if transfer.isFailed {
+            terminalFileTransferRow(
+                fileName: transfer.fileName,
+                iconName: "exclamationmark.triangle.fill",
+                iconColor: .red,
+                subtitle: failedTransferSummary(transfer),
+                subtitleColor: .red,
+                subtitleLineLimit: 2
+            )
+        } else if transfer.isCancelled {
+            terminalFileTransferRow(
+                fileName: transfer.fileName,
+                iconName: "xmark.circle",
+                iconColor: .secondary,
+                subtitle: cancelledTransferSummary(transfer),
+                subtitleColor: .secondary,
+                subtitleLineLimit: 1
+            )
+        }
+    }
+
+    private func terminalFileTransferRow(
+        fileName: String,
+        iconName: String,
+        iconColor: Color,
+        subtitle: String,
+        subtitleColor: Color,
+        subtitleLineLimit: Int
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: iconName)
+                .foregroundStyle(iconColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(fileName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(subtitleColor)
+                    .lineLimit(subtitleLineLimit)
+            }
+            Spacer()
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func activeTransferSummary(_ transfer: FileTransferStatus) -> String {
+        let received = formattedByteSize(transfer.bytesReceived)
+        if transfer.totalBytes > 0 {
+            let percent = min(100, max(0, Int((transfer.progressFraction * 100.0).rounded())))
+            let total = formattedByteSize(transfer.totalBytes)
+            return "\(percent)% · \(received) / \(total)"
+        }
+        return "0% · \(received)"
+    }
+
+    private func failedTransferSummary(_ transfer: FileTransferStatus) -> String {
+        let trimmedError = transfer.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let base = trimmedError.isEmpty ? "传输失败" : "传输失败: \(trimmedError)"
+        if transfer.totalBytes > 0 {
+            return "\(base) · \(formattedByteSize(transfer.bytesReceived)) / \(formattedByteSize(transfer.totalBytes))"
+        }
+        return base
+    }
+
+    private func cancelledTransferSummary(_ transfer: FileTransferStatus) -> String {
+        if transfer.totalBytes > 0 {
+            return "已取消 · \(formattedByteSize(transfer.bytesReceived)) / \(formattedByteSize(transfer.totalBytes))"
+        }
+        return "已取消"
     }
 
     private func formattedByteSize(_ size: UInt64) -> String {

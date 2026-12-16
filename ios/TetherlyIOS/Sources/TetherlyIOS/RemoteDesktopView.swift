@@ -280,6 +280,17 @@ public struct RemoteDesktopView: View {
                             .padding(.vertical, 1)
                             .background(routeBadgeColor.opacity(0.24), in: Capsule())
                             .foregroundStyle(routeBadgeColor)
+                            .fixedSize()
+                    }
+                    if let rttLabel = StreamTelemetryTracker.formatRttLabel(bridge.rttMs) {
+                        Text(rttLabel)
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(rttBadgeColor(bridge.rttMs).opacity(0.24), in: Capsule())
+                            .foregroundStyle(rttBadgeColor(bridge.rttMs))
+                            .fixedSize()
                     }
                 }
                 HStack(spacing: 5) {
@@ -524,6 +535,16 @@ public struct RemoteDesktopView: View {
         case "easytier": return .blue
         case "relay": return .orange
         default: return .gray
+        }
+    }
+
+    private func rttBadgeColor(_ rttMs: Int) -> Color {
+        if rttMs < 50 {
+            return .green
+        } else if rttMs < 150 {
+            return .orange
+        } else {
+            return .red
         }
     }
 

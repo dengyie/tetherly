@@ -940,4 +940,229 @@ final class TetherlyIOSCoreTests: XCTestCase {
         XCTAssertFalse(gate.canDecodePacket)
         XCTAssertNil(gate.tryReserveScheduleToken())
     }
+
+    // MARK: - FileTransferParser, RTT Formatting & NetworkPathTransitionPolicy
+
+    func testFileTransferParserStatesErrorsAndEdgeCases() {
+        XCTAssertEqual(FileTransferParser.parse(""), [])
+        XCTAssertEqual(FileTransferParser.parse("   \n "), [])
+        XCTAssertEqual(FileTransferParser.parse("[]"), [])
+        XCTAssertEqual(FileTransferParser.parse("{not json"), [])
+        XCTAssertEqual(FileTransferParser.parse("null"), [])
+        XCTAssertEqual(FileTransferParser.parse("{\"transfer_id\":\"x\"}"), [])
+
+        let json = """
+        [
+          {
+            "transfer_id": "tx-recv",
+            "file_name": "archive.zip",
+            "bytes_received": 250,
+            "total_bytes": 1000,
+            "state": "receiving",
+            "error": null
+          },
+          {
+            "transfer_id": "tx-done",
+            "file_name": "report.pdf",
+            "bytes_received": 512,
+            "total_bytes": 512,
+            "state": "completed"
+          },
+          {
+            "transfer_id": "tx-cancel",
+            "file_name": "video.mp4",
+            "bytes_received": 100,
+            "total_bytes": 0,
+            "state": "cancelled",
+            "error": null
+          },
+          {
+            "transfer_id": "tx-fail",
+            "file_name": "installer.bin",
+            "bytes_received": 1200,
+            "total_bytes": 1000,
+            "state": "failed",
+            "error": "sha256 mismatch"
+          }
+        ]
+        """
+
+        let parsed = FileTransferParser.parse(json)
+        XCTAssertEqual(parsed.count, 4)
+
+        let receiving = parsed[0]
+        XCTAssertEqual(receiving.id, "tx-recv")
+        XCTAssertEqual(receiving.transferId, "tx-recv")
+        XCTAssertEqual(receiving.fileName, "archive.zip")
+        XCTAssertEqual(receiving.bytesReceived, 250)
+        XCTAssertEqual(receiving.totalBytes, 1000)
+        XCTAssertTrue(receiving.isActive)
+        XCTAssertFalse(receiving.isCompleted)
+        XCTAssertFalse(receiving.isCancelled)
+        XCTAssertFalse(receiving.isFailed)
+        XCTAssertNil(receiving.error)
+        XCTAssertEqual(receiving.progressFraction, 0.25, accuracy: 1e-6)
+
+        let completed = parsed[1]
+        XCTAssertTrue(completed.isCompleted)
+        XCTAssertFalse(completed.isActive)
+        XCTAssertNil(completed.error)
+        XCTAssertEqual(completed.progressFraction, 1.0, accuracy: 1e-6)
+
+        let cancelled = parsed[2]
+        XCTAssertTrue(cancelled.isCancelled)
+        XCTAssertFalse(cancelled.isActive)
+        XCTAssertNil(cancelled.error)
+        XCTAssertEqual(cancelled.progressFraction, 0.0, accuracy: 1e-6)
+
+        let failed = parsed[3]
+        XCTAssertTrue(failed.isFailed)
+        XCTAssertFalse(failed.isActive)
+        XCTAssertEqual(failed.error, "sha256 mismatch")
+        XCTAssertEqual(failed.progressFraction, 1.0, accuracy: 1e-6)
+
+        let zeroTotal = FileTransferStatus(
+            transferId: "tx-zero",
+            fileName: "empty.txt",
+            bytesReceived: 0,
+            totalBytes: 0,
+            state: "receiving",
+            error: nil
+        )
+        XCTAssertEqual(zeroTotal.progressFraction, 0.0)
+    }
+
+    func testFormatRttLabel() {
+        XCTAssertNil(StreamTelemetryTracker.formatRttLabel(-1))
+        XCTAssertNil(StreamTelemetryTracker.formatRttLabel(-100))
+        XCTAssertNil(formatRttLabel(Int.min))
+        XCTAssertEqual(StreamTelemetryTracker.formatRttLabel(0), "0 ms")
+        XCTAssertEqual(StreamTelemetryTracker.formatRttLabel(12), "12 ms")
+        XCTAssertEqual(formatRttLabel(245), "245 ms")
+    }
+
+    func testNetworkPathTransitionPolicySuppressionAndTransitions() {
+        var policy = NetworkPathTransitionPolicy()
+
+        // Initial monitor callback is suppressed and establishes baseline.
+        XCTAssertFalse(
+            policy.recordTransition(
+                isSatisfied: true,
+                interfaceSummary: "wifi:en0",
+                isExpensive: false,
+                isConstrained: false
+            )
+        )
+        XCTAssertEqual(
+            policy.lastSignature,
+            NetworkPathSignature(
+                isSatisfied: true,
+                interfaceSummary: "wifi:en0",
+                isExpensive: false,
+                isConstrained: false
+            )
+        )
+
+        // Duplicate callbacks (even with whitespace/case differences) do not fire.
+        XCTAssertFalse(
+            policy.recordTransition(
+                isSatisfied: true,
+                interfaceSummary: "  WiFi:en0 ",
+                isExpensive: false,
+                isConstrained: false
+            )
+        )
+
+        // Interface switch fires once and suppresses repeats.
+        XCTAssertTrue(
+            policy.recordTransition(
+                isSatisfied: true,
+                interfaceSummary: "cellular:pdp_ip0, wifi:en0",
+                isExpensive: true,
+                isConstrained: false
+            )
+        )
+        XCTAssertFalse(
+            policy.recordTransition(
+                isSatisfied: true,
+                interfaceSummary: "cellular:pdp_ip0,wifi:en0",
+                isExpensive: true,
+                isConstrained: false
+            )
+        )
+
+        // Priority order change (wifi promoted ahead of cellular) fires.
+        XCTAssertTrue(
+            policy.recordTransition(
+                isSatisfied: true,
+                interfaceSummary: "wifi:en0,cellular:pdp_ip0",
+                isExpensive: true,
+                isConstrained: false
+            )
+        )
+
+        // Constrained / expensive flag changes fire.
+        XCTAssertTrue(
+            policy.recordTransition(
+                isSatisfied: true,
+                interfaceSummary: "wifi:en0,cellular:pdp_ip0",
+                isExpensive: false,
+                isConstrained: false
+            )
+        )
+        XCTAssertTrue(
+            policy.recordTransition(
+                isSatisfied: true,
+                interfaceSummary: "wifi:en0,cellular:pdp_ip0",
+                isExpensive: false,
+                isConstrained: true
+            )
+        )
+
+        // Reachability drop & recovery fire once per transition.
+        XCTAssertTrue(
+            policy.recordTransition(
+                isSatisfied: false,
+                interfaceSummary: "",
+                isExpensive: false,
+                isConstrained: false
+            )
+        )
+        XCTAssertFalse(
+            policy.recordTransition(
+                isSatisfied: false,
+                interfaceSummary: " , ",
+                isExpensive: false,
+                isConstrained: false
+            )
+        )
+        XCTAssertTrue(
+            policy.recordTransition(
+                isSatisfied: true,
+                interfaceSummary: "wifi:en0",
+                isExpensive: false,
+                isConstrained: false
+            )
+        )
+
+        // Reset suppresses the next initial callback again (including initially unsatisfied paths).
+        policy.reset()
+        XCTAssertNil(policy.lastSignature)
+        XCTAssertFalse(
+            policy.recordTransition(
+                isSatisfied: false,
+                interfaceSummary: "",
+                isExpensive: false,
+                isConstrained: false
+            )
+        )
+        XCTAssertTrue(
+            policy.recordTransition(
+                isSatisfied: true,
+                interfaceSummary: "wifi:en0",
+                isExpensive: false,
+                isConstrained: false
+            )
+        )
+    }
 }

@@ -4,6 +4,7 @@ import AVFoundation
 import CTetherlyMobile
 import Darwin
 import Foundation
+import Network
 @_exported import TetherlyIOSCore
 import UIKit
 
@@ -256,6 +257,7 @@ public final class TetherlyBridge: ObservableObject {
     @Published public private(set) var activeAddr: String = ""
     @Published public private(set) var routeKind: String = ""
     @Published public private(set) var peerPlatform: String = ""
+    @Published public private(set) var rttMs: Int = -1
     @Published public private(set) var hosts: [SavedHost] = []
     @Published public private(set) var activeAttachedHostId: String?
 
@@ -274,6 +276,7 @@ public final class TetherlyBridge: ObservableObject {
     @Published public private(set) var acceptedPullMirrorSessionId: String?
     @Published public private(set) var receivedFiles: [ReceivedFile] = []
     @Published public private(set) var latestReceivedFileNotice: ReceivedFile?
+    @Published public private(set) var fileTransfers: [FileTransferStatus] = []
 
     @Published public var clipboardSyncEnabled = true
 
@@ -294,6 +297,10 @@ public final class TetherlyBridge: ObservableObject {
         private var pollTimer: Timer?
         private var mirrorServer: MirrorSocketServer?
         private var pasteboardObserver: NSObjectProtocol?
+        private let pathMonitorQueue = DispatchQueue(label: "app.tetherly.ios.network-path", qos: .utility)
+        private var pathMonitor: NWPathMonitor?
+        private var pathMonitorToken: UInt64 = 0
+        private var pathTransitionPolicy = NetworkPathTransitionPolicy()
         private var pullPolicy = PullMirrorConsentPolicy()
         private var isConnectedSnapshot = false
         private var currentOriginKey: String?
@@ -333,6 +340,66 @@ public final class TetherlyBridge: ObservableObject {
             lock.unlock()
             if let old {
                 NotificationCenter.default.removeObserver(old)
+            }
+        }
+
+        func startPathMonitor() {
+            let monitor = NWPathMonitor()
+            lock.lock()
+            let oldMonitor = pathMonitor
+            pathMonitorToken &+= 1
+            let token = pathMonitorToken
+            pathMonitor = monitor
+            pathTransitionPolicy.reset()
+            lock.unlock()
+
+            oldMonitor?.cancel()
+
+            monitor.pathUpdateHandler = { [weak self] path in
+                guard let self else { return }
+                let summary = path.availableInterfaces
+                    .map { "\(Self.interfaceTypeLabel($0.type)):\($0.name)" }
+                    .joined(separator: ",")
+                let signature = NetworkPathSignature(
+                    isSatisfied: path.status == .satisfied,
+                    interfaceSummary: summary,
+                    isExpensive: path.isExpensive,
+                    isConstrained: path.isConstrained
+                )
+                if self.shouldNotifyNetworkChange(signature, token: token) {
+                    tetherly_on_network_changed()
+                }
+            }
+            monitor.start(queue: pathMonitorQueue)
+        }
+
+        func stopPathMonitor() {
+            lock.lock()
+            let oldMonitor = pathMonitor
+            pathMonitor = nil
+            pathMonitorToken &+= 1
+            pathTransitionPolicy.reset()
+            lock.unlock()
+            oldMonitor?.cancel()
+        }
+
+        private func shouldNotifyNetworkChange(_ signature: NetworkPathSignature, token: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard pathMonitor != nil, pathMonitorToken == token else {
+                return false
+            }
+            return pathTransitionPolicy.recordTransition(signature)
+        }
+
+        private static func interfaceTypeLabel(_ type: NWInterface.InterfaceType) -> String {
+            switch type {
+            case .wifi: return "wifi"
+            case .cellular: return "cellular"
+            case .wiredEthernet: return "ethernet"
+            case .loopback: return "loopback"
+            case .other: return "other"
+            @unknown default: return "unknown"
             }
         }
 
@@ -430,6 +497,10 @@ public final class TetherlyBridge: ObservableObject {
             mirrorServer = nil
             let obs = pasteboardObserver
             pasteboardObserver = nil
+            let monitor = pathMonitor
+            pathMonitor = nil
+            pathMonitorToken &+= 1
+            pathTransitionPolicy.reset()
             isConnectedSnapshot = false
             currentOriginKey = nil
             _ = pullPolicy.invalidateOnConnectionChange(isConnected: false, activeOriginKey: nil)
@@ -446,6 +517,7 @@ public final class TetherlyBridge: ObservableObject {
             if let obs {
                 NotificationCenter.default.removeObserver(obs)
             }
+            monitor?.cancel()
         }
     }
 
@@ -724,8 +796,13 @@ public final class TetherlyBridge: ObservableObject {
                 Self.consumeCString(tetherly_attach_host(hostPtr, pinPtr))
             }
         }
-        if err.isEmpty, let dataDir = dataDirectoryURL {
-            Self.protectSensitiveStateFiles(in: dataDir)
+        if err.isEmpty {
+            if rttMs != -1 { rttMs = -1 }
+            if !fileTransfers.isEmpty { fileTransfers = [] }
+            if let dataDir = dataDirectoryURL {
+                Self.protectSensitiveStateFiles(in: dataDir)
+            }
+            cleanup.startPathMonitor()
         }
         refreshStatus()
         return err
@@ -733,6 +810,9 @@ public final class TetherlyBridge: ObservableObject {
 
     public func detach() {
         activeAttachedHostId = nil
+        cleanup.stopPathMonitor()
+        if rttMs != -1 { rttMs = -1 }
+        if !fileTransfers.isEmpty { fileTransfers = [] }
         let inv = cleanup.updateConnectionSnapshot(isConnected: false, originKey: nil)
         syncPullMirrorPublishedState(presented: inv.presented, acceptedSid: inv.acceptedSid)
         tetherly_detach()
@@ -794,6 +874,17 @@ public final class TetherlyBridge: ObservableObject {
         if acceptedPullMirrorSessionId != acceptedSid {
             acceptedPullMirrorSessionId = acceptedSid
         }
+    }
+
+    @discardableResult
+    public func cancelFileTransfer(_ transferId: String) -> Bool {
+        let cleanId = transferId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+        let cancelled = cleanId.withCString { ptr in
+            tetherly_cancel_file_transfer(ptr)
+        }
+        refreshFileTransfers(forState: connectionState)
+        return cancelled
     }
 
     public func dismissReceivedFile(id: String) {
@@ -1147,6 +1238,17 @@ public final class TetherlyBridge: ObservableObject {
         }
 
         let isConnected = (nextConnectionState == .connected)
+        let nextRttMs: Int
+        if isConnected {
+            let rawRtt = tetherly_rtt_ms()
+            nextRttMs = rawRtt >= 0 ? Int(rawRtt) : -1
+        } else {
+            nextRttMs = -1
+        }
+        if rttMs != nextRttMs {
+            rttMs = nextRttMs
+        }
+
         let originKey = isConnected ? "\(nextActiveAddr)|\(nextConnectedPeer)" : nil
         let connChange = cleanup.updateConnectionSnapshot(isConnected: isConnected, originKey: originKey)
         if isConnected {
@@ -1164,6 +1266,7 @@ public final class TetherlyBridge: ObservableObject {
             )
         }
         pollReceivedFiles()
+        refreshFileTransfers(forState: nextConnectionState)
     }
 
     private func pollInboundClipboard() {
@@ -1222,6 +1325,20 @@ public final class TetherlyBridge: ObservableObject {
         }
         if let newestInserted {
             latestReceivedFileNotice = newestInserted
+        }
+    }
+
+    private func refreshFileTransfers(forState state: TetherlyConnectionState) {
+        if state == .idle {
+            if !fileTransfers.isEmpty {
+                fileTransfers = []
+            }
+            return
+        }
+        let json = Self.consumeCString(tetherly_file_transfers_json())
+        let parsed = FileTransferParser.parse(json)
+        if fileTransfers != parsed {
+            fileTransfers = parsed
         }
     }
 
