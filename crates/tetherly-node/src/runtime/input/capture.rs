@@ -381,6 +381,8 @@ impl Node {
                     "input capture worker: QoS lift declined; running at inherited class"
                 );
             }
+            #[cfg(target_os = "macos")]
+            let mut local_buttons_down: u8 = 0;
             while let Some(ev) = rx.recv() {
                 // A failed send means the remote input channel is not open (yet)
                 // or just closed. That is transient, not fatal: keep the hook
@@ -490,13 +492,22 @@ impl Node {
                             {
                                 if let Some((rx, ry)) = node.roaming_recenter_target(w, h) {
                                     let (cur_x, cur_y) = (x, y);
-                                    if (cur_x - rx).abs() > w / 4 || (cur_y - ry).abs() > h / 4 {
+                                    if crate::platform::mac_roaming_recenter_needed(
+                                        cur_x, cur_y, rx, ry, w, h,
+                                    ) {
                                         crate::platform::warp_mouse_position(rx, ry);
                                     }
                                 }
-                                if let Some(n) = crate::platform::maybe_rehide_captured_cursor() {
-                                    node.trace_input("cursor_rehide", format!("count={n}"));
+                                if local_buttons_down == 0 {
+                                    if let Some(n) = crate::platform::maybe_rehide_captured_cursor()
+                                    {
+                                        node.trace_input("cursor_rehide", format!("count={n}"));
+                                    }
                                 }
+                            }
+                            #[cfg(target_os = "macos")]
+                            if seat_after_delta != CursorSeat::Remote {
+                                local_buttons_down = 0;
                             }
                             if let Some(other) = next_non_move {
                                 cur_ev = other;
@@ -505,11 +516,45 @@ impl Node {
                             break;
                         }
                         crate::platform::RawInput::Button { mask, down } => {
+                            #[cfg(target_os = "macos")]
+                            {
+                                if down {
+                                    local_buttons_down |= mask;
+                                } else {
+                                    local_buttons_down &= !mask;
+                                }
+                            }
                             let _ = node.drive_input_button(mask, down);
                             break;
                         }
-                        crate::platform::RawInput::Wheel { dx, dy } => {
-                            let _ = node.drive_input_wheel(dx, dy);
+                        crate::platform::RawInput::Wheel { mut dx, mut dy } => {
+                            let mut next_non_wheel = None;
+                            let mut wheel_coalesced: u64 = 0;
+                            while let Some(next) = rx.try_recv() {
+                                match next {
+                                    crate::platform::RawInput::Wheel { dx: ndx, dy: ndy } => {
+                                        dx = dx.saturating_add(ndx);
+                                        dy = dy.saturating_add(ndy);
+                                        wheel_coalesced += 1;
+                                    }
+                                    other => {
+                                        next_non_wheel = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            if wheel_coalesced > 0 {
+                                node.shared
+                                    .input_capture_coalesced
+                                    .fetch_add(wheel_coalesced, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if dx != 0 || dy != 0 {
+                                let _ = node.drive_input_wheel(dx, dy);
+                            }
+                            if let Some(other) = next_non_wheel {
+                                cur_ev = other;
+                                continue;
+                            }
                             break;
                         }
                         crate::platform::RawInput::Key { code, down } => {
@@ -521,6 +566,10 @@ impl Node {
                             break;
                         }
                         crate::platform::RawInput::EmergencyEscape => {
+                            #[cfg(target_os = "macos")]
+                            {
+                                local_buttons_down = 0;
+                            }
                             *node
                                 .shared
                                 .input_reconnect_deadline

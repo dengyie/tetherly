@@ -690,6 +690,28 @@ pub(crate) fn roaming_recenter_target(width: i32, height: i32) -> (i32, i32) {
     ((width.max(1)) / 2, (height.max(1)) / 2)
 }
 
+/// Whether macOS roaming capture should recenter the hidden cursor toward
+/// `(rx, ry)` on a `(w, h)` display. Uses a widened deadband (keeping a
+/// bounded edge margin of `32..=96` px from screen borders) so long
+/// paragraph drags rarely trigger mid-drag `CGWarpMouseCursorPosition` warps.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn mac_roaming_recenter_needed(
+    x: i32,
+    y: i32,
+    rx: i32,
+    ry: i32,
+    w: i32,
+    h: i32,
+) -> bool {
+    let half_w = (w.max(1) / 2).max(1);
+    let half_h = (h.max(1) / 2).max(1);
+    let margin_x = (half_w / 4).clamp(32, 96).min(half_w.saturating_sub(1));
+    let margin_y = (half_h / 4).clamp(32, 96).min(half_h.saturating_sub(1));
+    let limit_x = (half_w - margin_x).max(w / 4);
+    let limit_y = (half_h - margin_y).max(h / 4);
+    (x - rx).abs() > limit_x || (y - ry).abs() > limit_y
+}
+
 /// Returns whether the Windows shield window (`TetherlyCursorShield`) should
 /// be visible on screen given the roam hide state and active `drag-probe`
 /// suppression count.

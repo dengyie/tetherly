@@ -33,6 +33,8 @@ pub use notifier_insert::*;
 mod input_sink;
 pub use input_sink::*;
 mod cursor_warp;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use cursor_warp::mac_roaming_recenter_needed;
 pub(crate) use cursor_warp::roaming_recenter_target;
 #[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) use cursor_warp::system_cursor;

@@ -48,31 +48,51 @@ pub(crate) fn hook_delta_is_bogus(dx: i32, dy: i32, width: i32, height: i32) -> 
 }
 
 #[cfg(windows)]
-pub(super) fn inject_mouse(flags: u32, dx: i32, dy: i32, mouse_data: u32) {
+pub(super) fn make_mouse_input(
+    flags: u32,
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
     };
-    let input = MOUSEINPUT {
-        dx,
-        dy,
-        mouseData: mouse_data,
-        dwFlags: flags,
-        time: 0,
-        dwExtraInfo: 0,
-    };
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn send_win_inputs(
+    inputs: &mut [windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT],
+) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+    if inputs.is_empty() {
+        return;
+    }
     unsafe {
         let sent = SendInput(
-            1,
-            [INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 { mi: input },
-            }]
-            .as_mut_ptr(),
+            inputs.len() as u32,
+            inputs.as_mut_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         );
         if sent == 0 {
             let err = windows_sys::Win32::Foundation::GetLastError();
-            tracing::warn!(flags, err, "SendInput failed to inject mouse event");
+            tracing::warn!(
+                count = inputs.len(),
+                err,
+                "SendInput failed to inject input batch"
+            );
         }
     }
 }
