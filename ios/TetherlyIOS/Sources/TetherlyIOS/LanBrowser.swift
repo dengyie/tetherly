@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+import Darwin
 import Foundation
 import Network
 
@@ -18,6 +19,7 @@ public struct DiscoveredHost: Identifiable, Hashable, Sendable {
 }
 
 /// Bonjour / mDNS discovery for `_tetherly._tcp` desktop nodes on the local network.
+/// Uses pure mDNS `NetService.resolve(withTimeout:)` rather than opening TCP connections to port 45717.
 @MainActor
 public final class LanBrowser: ObservableObject {
     @Published public private(set) var discoveredHosts: [DiscoveredHost] = []
@@ -27,11 +29,13 @@ public final class LanBrowser: ObservableObject {
     private let queue = DispatchQueue(label: "app.tetherly.ios.lan-browser", qos: .utility)
     private let cleanup = CleanupBox()
     private var resolvedByEndpointKey: [String: DiscoveredHost] = [:]
+    private var activeNetResolvers: [String: NetServiceResolverProxy] = [:]
+    private var wantsScanActive = false
 
     private final class CleanupBox: @unchecked Sendable {
         private let lock = NSLock()
         private var browser: NWBrowser?
-        private var pendingResolvers: [String: NWConnection] = [:]
+        private var services: [String: NetService] = [:]
 
         func setBrowser(_ b: NWBrowser?) {
             lock.lock()
@@ -41,37 +45,43 @@ public final class LanBrowser: ObservableObject {
             old?.cancel()
         }
 
-        func hasResolver(for key: String) -> Bool {
+        func registerService(_ service: NetService, for key: String) {
             lock.lock()
-            defer { lock.unlock() }
-            return pendingResolvers[key] != nil
-        }
-
-        func setResolver(_ conn: NWConnection, for key: String) {
-            lock.lock()
-            let old = pendingResolvers.updateValue(conn, forKey: key)
+            let old = services.updateValue(service, forKey: key)
             lock.unlock()
-            old?.cancel()
+            if let old {
+                DispatchQueue.main.async { old.stop() }
+            }
         }
 
-        @discardableResult
-        func removeResolver(for key: String) -> NWConnection? {
+        func unregisterService(for key: String) {
             lock.lock()
-            defer { lock.unlock() }
-            return pendingResolvers.removeValue(forKey: key)
+            let old = services.removeValue(forKey: key)
+            lock.unlock()
+            if let old {
+                if Thread.isMainThread {
+                    old.stop()
+                } else {
+                    DispatchQueue.main.async { old.stop() }
+                }
+            }
         }
 
-        func pruneResolvers(keeping activeKeys: Set<String>) {
+        func pruneServices(keeping activeKeys: Set<String>) {
             lock.lock()
-            var removed: [NWConnection] = []
-            for staleKey in pendingResolvers.keys where !activeKeys.contains(staleKey) {
-                if let conn = pendingResolvers.removeValue(forKey: staleKey) {
-                    removed.append(conn)
+            var removed: [NetService] = []
+            for key in services.keys where !activeKeys.contains(key) {
+                if let svc = services.removeValue(forKey: key) {
+                    removed.append(svc)
                 }
             }
             lock.unlock()
-            for conn in removed {
-                conn.cancel()
+            if !removed.isEmpty {
+                if Thread.isMainThread {
+                    removed.forEach { $0.stop() }
+                } else {
+                    DispatchQueue.main.async { removed.forEach { $0.stop() } }
+                }
             }
         }
 
@@ -79,12 +89,16 @@ public final class LanBrowser: ObservableObject {
             lock.lock()
             let b = browser
             browser = nil
-            let conns = Array(pendingResolvers.values)
-            pendingResolvers.removeAll()
+            let pendingServices = Array(services.values)
+            services.removeAll()
             lock.unlock()
             b?.cancel()
-            for conn in conns {
-                conn.cancel()
+            if !pendingServices.isEmpty {
+                if Thread.isMainThread {
+                    pendingServices.forEach { $0.stop() }
+                } else {
+                    DispatchQueue.main.async { pendingServices.forEach { $0.stop() } }
+                }
             }
         }
     }
@@ -96,7 +110,35 @@ public final class LanBrowser: ObservableObject {
     }
 
     public func start() {
-        stop()
+        wantsScanActive = true
+        beginDiscovery()
+    }
+
+    public func stop() {
+        wantsScanActive = false
+        stopDiscoveryOnly()
+    }
+
+    public func pauseForBackground() {
+        stopDiscoveryOnly()
+    }
+
+    public func resumeIfNeeded() {
+        guard wantsScanActive, !isScanning else { return }
+        beginDiscovery()
+    }
+
+    private func stopDiscoveryOnly() {
+        cleanup.cancelAll()
+        for proxy in activeNetResolvers.values {
+            proxy.cancel()
+        }
+        activeNetResolvers.removeAll()
+        isScanning = false
+    }
+
+    private func beginDiscovery() {
+        stopDiscoveryOnly()
 
         let params = NWParameters.tcp
         params.includePeerToPeer = true
@@ -113,7 +155,7 @@ public final class LanBrowser: ObservableObject {
                 case .failed(let error):
                     self.isScanning = false
                     self.lastError = "局域网扫描失败: \(error.localizedDescription)"
-                    self.stop()
+                    self.stopDiscoveryOnly()
                 case .cancelled:
                     self.isScanning = false
                 default:
@@ -134,11 +176,6 @@ public final class LanBrowser: ObservableObject {
         newBrowser.start(queue: queue)
     }
 
-    public func stop() {
-        cleanup.cancelAll()
-        isScanning = false
-    }
-
     private func handleResults(_ results: Set<NWBrowser.Result>) {
         var activeKeys = Set<String>()
 
@@ -148,7 +185,7 @@ public final class LanBrowser: ObservableObject {
 
             switch result.endpoint {
             case .hostPort(let host, let port):
-                let cleanHost = normalizeHost(host.debugDescription)
+                let cleanHost = extractHostString(host)
                 let portNum = port.rawValue
                 if !cleanHost.isEmpty && portNum > 0 {
                     resolvedByEndpointKey[key] = DiscoveredHost(
@@ -158,9 +195,9 @@ public final class LanBrowser: ObservableObject {
                     )
                 }
 
-            case .service(let name, _, _, _):
-                if resolvedByEndpointKey[key] == nil && !cleanup.hasResolver(for: key) {
-                    resolveServiceEndpoint(result.endpoint, serviceName: name, key: key)
+            case .service(let name, let type, let domain, _):
+                if resolvedByEndpointKey[key] == nil && activeNetResolvers[key] == nil {
+                    resolveViaMDNS(name: name, type: type, domain: domain, key: key)
                 }
 
             default:
@@ -172,49 +209,46 @@ public final class LanBrowser: ObservableObject {
         for staleKey in resolvedByEndpointKey.keys where !activeKeys.contains(staleKey) {
             resolvedByEndpointKey.removeValue(forKey: staleKey)
         }
-        cleanup.pruneResolvers(keeping: activeKeys)
+        for staleKey in activeNetResolvers.keys where !activeKeys.contains(staleKey) {
+            activeNetResolvers.removeValue(forKey: staleKey)?.cancel()
+        }
+        cleanup.pruneServices(keeping: activeKeys)
 
         rebuildPublishedList()
     }
 
-    private func resolveServiceEndpoint(_ endpoint: NWEndpoint, serviceName: String, key: String) {
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
-        let conn = NWConnection(to: endpoint, using: params)
-        cleanup.setResolver(conn, for: key)
-
-        conn.stateUpdateHandler = { [weak self, weak conn] state in
-            switch state {
-            case .ready:
-                let resolvedEndpoint = conn?.currentPath?.remoteEndpoint
-                conn?.cancel()
+    private func resolveViaMDNS(name: String, type: String, domain: String, key: String) {
+        let normalizedDomain = domain.isEmpty ? "local." : domain
+        let normalizedType = type.hasSuffix(".") ? type : "\(type)."
+        let service = NetService(domain: normalizedDomain, type: normalizedType, name: name)
+        let proxy = NetServiceResolverProxy(
+            service: service,
+            onResolved: { [weak self] resolvedHost, resolvedPort in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.cleanup.removeResolver(for: key)
-                    if case .hostPort(let host, let port) = resolvedEndpoint {
-                        let hostStr = self.extractHostString(host)
-                        let portNum = port.rawValue
-                        if !hostStr.isEmpty && portNum > 0 {
-                            self.resolvedByEndpointKey[key] = DiscoveredHost(
-                                name: serviceName,
-                                host: hostStr,
-                                port: portNum
-                            )
-                            self.rebuildPublishedList()
-                        }
+                    self.activeNetResolvers.removeValue(forKey: key)
+                    self.cleanup.unregisterService(for: key)
+                    if !resolvedHost.isEmpty && resolvedPort > 0 {
+                        self.resolvedByEndpointKey[key] = DiscoveredHost(
+                            name: name,
+                            host: resolvedHost,
+                            port: resolvedPort
+                        )
+                        self.rebuildPublishedList()
                     }
                 }
-            case .failed, .cancelled:
-                conn?.cancel()
+            },
+            onFailed: { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.cleanup.removeResolver(for: key)
+                    guard let self else { return }
+                    self.activeNetResolvers.removeValue(forKey: key)
+                    self.cleanup.unregisterService(for: key)
                 }
-            default:
-                break
             }
-        }
-
-        conn.start(queue: queue)
+        )
+        activeNetResolvers[key] = proxy
+        cleanup.registerService(service, for: key)
+        proxy.start(timeout: 5.0)
     }
 
     private func rebuildPublishedList() {
@@ -257,5 +291,99 @@ public final class LanBrowser: ObservableObject {
             cleaned = String(cleaned[..<pctIdx])
         }
         return cleaned
+    }
+}
+
+private final class NetServiceResolverProxy: NSObject, NetServiceDelegate {
+    private let service: NetService
+    private let onResolved: (String, UInt16) -> Void
+    private let onFailed: () -> Void
+    private var finished = false
+
+    init(
+        service: NetService,
+        onResolved: @escaping (String, UInt16) -> Void,
+        onFailed: @escaping () -> Void
+    ) {
+        self.service = service
+        self.onResolved = onResolved
+        self.onFailed = onFailed
+        super.init()
+        service.delegate = self
+    }
+
+    func start(timeout: TimeInterval) {
+        service.schedule(in: .main, forMode: .common)
+        service.resolve(withTimeout: timeout)
+    }
+
+    func cancel() {
+        guard !finished else { return }
+        finished = true
+        service.delegate = nil
+        service.stop()
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        guard !finished else { return }
+        finished = true
+        sender.delegate = nil
+        sender.stop()
+
+        let portNum = UInt16(clamping: max(0, sender.port))
+        let ips = Self.extractIPAddresses(from: sender.addresses ?? [])
+        if let bestIP = ips.first, portNum > 0 {
+            onResolved(bestIP, portNum)
+        } else {
+            onFailed()
+        }
+    }
+
+    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        guard !finished else { return }
+        finished = true
+        sender.delegate = nil
+        sender.stop()
+        onFailed()
+    }
+
+    private static func extractIPAddresses(from addresses: [Data]) -> [String] {
+        var ipv4: [String] = []
+        var ipv6: [String] = []
+
+        for data in addresses {
+            guard data.count >= MemoryLayout<sockaddr>.size else { continue }
+            data.withUnsafeBytes { raw in
+                guard let sa = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return }
+                let family = Int32(sa.pointee.sa_family)
+                guard family == AF_INET || family == AF_INET6 else { return }
+
+                var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let res = Darwin.getnameinfo(
+                    sa,
+                    socklen_t(data.count),
+                    &hostBuffer,
+                    socklen_t(hostBuffer.count),
+                    nil,
+                    0,
+                    NI_NUMERICHOST
+                )
+                guard res == 0 else { return }
+                var ip = String(cString: hostBuffer).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let pct = ip.firstIndex(of: "%") {
+                    ip = String(ip[..<pct])
+                }
+                guard !ip.isEmpty else { return }
+
+                if family == AF_INET {
+                    if !ipv4.contains(ip) { ipv4.append(ip) }
+                } else {
+                    if !ip.lowercased().hasPrefix("fe80:") && !ipv6.contains(ip) {
+                        ipv6.append(ip)
+                    }
+                }
+            }
+        }
+        return ipv4 + ipv6
     }
 }

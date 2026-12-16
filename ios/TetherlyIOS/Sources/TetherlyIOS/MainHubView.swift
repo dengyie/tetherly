@@ -3,6 +3,7 @@
 import Foundation
 import ReplayKit
 import SwiftUI
+import TetherlyIOSCore
 import UIKit
 
 private struct IdentifiableFileURL: Identifiable {
@@ -29,12 +30,16 @@ public struct MainHubView: View {
     @State private var prefillRelayToken = ""
     @State private var prefillDeviceId = ""
     @State private var prefillPin = ""
+    @State private var prefillAutoConnect = true
+    @State private var prefillParseError: String?
     @State private var pinPromptHost: SavedHost?
     @State private var pinPromptInput = ""
     @State private var actionFeedback: String?
+    @State private var toastMessage: String?
     @State private var copiedDeviceId = false
     @State private var previewFileURL: IdentifiableFileURL?
     @State private var shareFileURL: IdentifiableFileURL?
+    @State private var presentedPullRequest: PullMirrorRequest?
 
     public init(
         bridge: TetherlyBridge,
@@ -57,6 +62,18 @@ public struct MainHubView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Tetherly")
+            .overlay(alignment: .bottom) {
+                if let toastMessage {
+                    Text(toastMessage)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.82), in: Capsule())
+                        .padding(.bottom, 18)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
@@ -75,7 +92,9 @@ public struct MainHubView: View {
             }
             .refreshable {
                 bridge.reloadHosts()
+                bridge.reloadInboxFiles()
                 bridge.refreshStatus()
+                showToast("已刷新主机与收件箱列表")
             }
             .fullScreenCover(isPresented: $showRemoteDesktop) {
                 RemoteDesktopView(bridge: bridge)
@@ -99,9 +118,14 @@ public struct MainHubView: View {
                     relayServer: $prefillRelayServer,
                     relayToken: $prefillRelayToken,
                     deviceId: $prefillDeviceId,
-                    pinText: $prefillPin
+                    pinText: $prefillPin,
+                    autoConnect: $prefillAutoConnect,
+                    initialParseError: $prefillParseError
                 ) { feedback in
                     actionFeedback = feedback
+                    if let feedback, !feedback.isEmpty {
+                        showToast(feedback)
+                    }
                 }
             }
             .sheet(item: $previewFileURL) { item in
@@ -110,23 +134,10 @@ public struct MainHubView: View {
             .sheet(item: $shareFileURL) { item in
                 ActivityShareSheet(url: item.url)
             }
-            .sheet(item: Binding(
-                get: { bridge.pendingPullMirrorRequests.first },
-                set: { newValue in
-                    if newValue == nil, let current = bridge.pendingPullMirrorRequests.first {
-                        bridge.dismissPullMirrorRequest(id: current.id)
-                    }
-                }
-            )) { req in
+            .sheet(item: $presentedPullRequest) { req in
                 PullMirrorConsentSheet(
-                    request: req,
-                    onAccept: {
-                        bridge.acceptPullMirrorRequest(id: req.id)
-                        actionFeedback = "已就绪，请点击屏幕广播按钮开始投屏"
-                    },
-                    onReject: {
-                        bridge.dismissPullMirrorRequest(id: req.id)
-                    }
+                    bridge: bridge,
+                    request: req
                 )
             }
             .alert("输入 8 位配对 PIN", isPresented: Binding(
@@ -148,18 +159,44 @@ public struct MainHubView: View {
                     pinPromptInput = ""
                 }
             }
+            .onAppear {
+                if presentedPullRequest == nil, let req = bridge.activePullMirrorRequest {
+                    presentedPullRequest = req
+                }
+            }
+            .onChange(of: bridge.activePullMirrorRequest) { nextReq in
+                if let nextReq {
+                    presentedPullRequest = nextReq
+                }
+            }
+            .onChange(of: bridge.latestReceivedFileNotice) { newFile in
+                if let newFile {
+                    showToast("已接收文件: \(newFile.name)")
+                }
+            }
             .onChange(of: incomingPairUri) { newValue in
                 guard let uri = newValue, !uri.isEmpty else { return }
                 resetPairDraft()
                 pairUriDraft = uri
-                if let parsed = bridge.parsePairUri(uri), parsed.ok {
-                    prefillHostName = parsed.name
-                    prefillAddrs = parsed.addrs.joined(separator: ",")
-                    prefillPort = String(parsed.port)
-                    prefillRelayServer = parsed.relayServer ?? ""
-                    prefillRelayToken = parsed.relayToken ?? ""
-                    prefillDeviceId = parsed.deviceId ?? ""
-                    prefillPin = parsed.pin
+                if let parsed = bridge.parsePairUri(uri) {
+                    if parsed.ok {
+                        prefillHostName = parsed.name
+                        prefillAddrs = parsed.addrs.joined(separator: ",")
+                        prefillPort = String(parsed.port)
+                        prefillRelayServer = parsed.relayServer ?? ""
+                        prefillRelayToken = parsed.relayToken ?? ""
+                        prefillDeviceId = parsed.deviceId ?? ""
+                        prefillPin = parsed.pin
+                        prefillParseError = nil
+                    } else {
+                        prefillParseError = parsed.error.isEmpty ? "配对链接格式无效" : parsed.error
+                    }
+                } else {
+                    if case .invalid(let msg) = PairUriClassifier.validateUri(uri) {
+                        prefillParseError = msg
+                    } else {
+                        prefillParseError = "解析配对链接失败"
+                    }
                 }
                 showPairSheet = true
                 incomingPairUri = nil
@@ -197,6 +234,14 @@ public struct MainHubView: View {
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                            if RelayEndpointClassifier.isTLSEndpoint(bridge.activeAddr) {
+                                Label("TLS", systemImage: "lock.shield.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.green.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(.green)
+                            }
                         }
                     }
                 }
@@ -218,9 +263,9 @@ public struct MainHubView: View {
                                 .foregroundStyle(.green)
                         }
                         Button {
-                            UIPasteboard.general.string = bridge.localDeviceId
+                            bridge.copyToPasteboardWithoutSync(bridge.localDeviceId)
                             copiedDeviceId = true
-                            actionFeedback = "已复制本机设备 ID"
+                            showToast("已复制本机设备 ID")
                             Task { @MainActor in
                                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                                 copiedDeviceId = false
@@ -236,9 +281,24 @@ public struct MainHubView: View {
                 }
 
                 if !bridge.lastError.isEmpty {
-                    Text(bridge.lastError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(bridge.lastError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+
+                        if AutoConnectPolicy.requiresAuthPinRecovery(errorMessage: bridge.lastError),
+                           let targetHost = recoveryHostForPinRetry() {
+                            Button {
+                                pinPromptInput = ""
+                                pinPromptHost = targetHost
+                            } label: {
+                                Label("重新输入 PIN", systemImage: "key.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
                 } else if let actionFeedback, !actionFeedback.isEmpty {
                     Text(actionFeedback)
                         .font(.caption)
@@ -428,29 +488,27 @@ public struct MainHubView: View {
                     .foregroundStyle(.red)
             }
 
-            if !bridge.pendingPullMirrorRequests.isEmpty {
-                ForEach(bridge.pendingPullMirrorRequests) { req in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("桌面请求查看手机屏幕")
-                                .font(.caption.weight(.semibold))
-                            Text("请求方: \(req.clientDeviceId)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("同意") {
-                            bridge.acceptPullMirrorRequest(id: req.id)
-                            actionFeedback = "已就绪，请点击左侧屏幕广播按钮开始投屏"
-                        }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.borderless)
-                        Button("拒绝", role: .destructive) {
-                            bridge.dismissPullMirrorRequest(id: req.id)
-                        }
-                        .font(.caption)
-                        .buttonStyle(.borderless)
+            if let pendingReq = bridge.activePullMirrorRequest {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("桌面请求查看手机屏幕")
+                            .font(.caption.weight(.semibold))
+                        Text("请求方: \(pendingReq.clientDeviceId)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Button("处理") {
+                        presentedPullRequest = pendingReq
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button("拒绝", role: .destructive) {
+                        bridge.dismissPullMirrorRequest(id: pendingReq.id)
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
                 }
             }
 
@@ -494,7 +552,7 @@ public struct MainHubView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(bridge.hosts) { host in
-                    let isActive = isActiveHost(host)
+                    let isActive = bridge.isActiveHost(host)
                     Button {
                         let err = bridge.attachHost(host, pin: "")
                         if !err.isEmpty {
@@ -511,13 +569,22 @@ public struct MainHubView: View {
                                     Text(host.name.isEmpty ? host.id : host.name)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
-                                    if let relay = host.relayServer, !relay.isEmpty {
-                                        Text("Relay")
+                                    if host.autoConnect {
+                                        Text("自动")
                                             .font(.system(size: 10, weight: .bold))
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
-                                            .background(Color.orange.opacity(0.16), in: Capsule())
-                                            .foregroundStyle(.orange)
+                                            .background(Color.blue.opacity(0.16), in: Capsule())
+                                            .foregroundStyle(.blue)
+                                    }
+                                    if let relay = host.relayServer, !relay.isEmpty {
+                                        let isTLS = RelayEndpointClassifier.isTLSEndpoint(relay)
+                                        Text(isTLS ? "Relay · TLS" : "Relay")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background((isTLS ? Color.green : Color.orange).opacity(0.16), in: Capsule())
+                                            .foregroundStyle(isTLS ? .green : .orange)
                                     }
                                     if let lastAddr = host.lastAddr, !lastAddr.isEmpty {
                                         Text(lastAddr)
@@ -529,10 +596,24 @@ public struct MainHubView: View {
                                             .lineLimit(1)
                                     }
                                 }
-                                Text("\(host.addrs.joined(separator: ", ")):\(host.port)")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                if !host.addrs.isEmpty {
+                                    Text("\(host.addrs.joined(separator: ", ")):\(host.port)")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } else if let relay = host.relayServer, !relay.isEmpty {
+                                    Text(relay)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                if let devId = host.deviceId, !devId.isEmpty {
+                                    Text("ID: \(devId)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
                             }
                             Spacer()
                             if isActive {
@@ -546,7 +627,12 @@ public struct MainHubView: View {
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
-                            _ = bridge.deleteHost(id: host.id)
+                            let err = bridge.deleteHost(id: host.id)
+                            if err.isEmpty {
+                                showToast("已移除 \(host.name.isEmpty ? host.id : host.name)")
+                            } else {
+                                actionFeedback = err
+                            }
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
@@ -557,6 +643,20 @@ public struct MainHubView: View {
                             Label("编辑", systemImage: "pencil")
                         }
                         .tint(.blue)
+
+                        Button {
+                            var updated = host
+                            updated.autoConnect.toggle()
+                            let err = bridge.saveHost(updated)
+                            if err.isEmpty {
+                                showToast(updated.autoConnect ? "已开启自动连接" : "已关闭自动连接")
+                            } else {
+                                actionFeedback = err
+                            }
+                        } label: {
+                            Label(host.autoConnect ? "关闭自动" : "自动连接", systemImage: "bolt.badge.a")
+                        }
+                        .tint(.indigo)
 
                         Button {
                             pinPromptInput = ""
@@ -648,6 +748,8 @@ public struct MainHubView: View {
         prefillRelayToken = ""
         prefillDeviceId = ""
         prefillPin = ""
+        prefillAutoConnect = true
+        prefillParseError = nil
     }
 
     private func beginEditingHost(_ host: SavedHost) {
@@ -660,27 +762,34 @@ public struct MainHubView: View {
         prefillRelayToken = host.relayToken ?? ""
         prefillDeviceId = host.deviceId ?? ""
         prefillPin = ""
+        prefillAutoConnect = host.autoConnect
+        prefillParseError = nil
         showPairSheet = true
     }
 
-    private func isActiveHost(_ host: SavedHost) -> Bool {
-        guard bridge.connectionState == .connected else { return false }
-        if !bridge.connectedPeer.isEmpty && (
-            host.name == bridge.connectedPeer
-                || host.id == bridge.connectedPeer
-                || host.deviceId == bridge.connectedPeer
-        ) {
-            return true
+    private func recoveryHostForPinRetry() -> SavedHost? {
+        if let activeId = bridge.activeAttachedHostId,
+           let matched = bridge.hosts.first(where: { $0.id == activeId }) {
+            return matched
         }
-        if !bridge.activeAddr.isEmpty {
-            if host.lastAddr == bridge.activeAddr {
-                return true
-            }
-            if host.addrs.contains(where: { $0 == bridge.activeAddr || "\($0):\(host.port)" == bridge.activeAddr }) {
-                return true
+        if let active = bridge.hosts.first(where: { bridge.isActiveHost($0) }) {
+            return active
+        }
+        return bridge.hosts.first
+    }
+
+    private func showToast(_ message: String) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            toastMessage = message
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            if toastMessage == message {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    toastMessage = nil
+                }
             }
         }
-        return false
     }
 
     private func formattedByteSize(_ size: UInt64) -> String {
@@ -731,24 +840,32 @@ private struct BroadcastPickerRepresentable: UIViewRepresentable {
     }
 }
 
-// MARK: - Pull-Mirror Consent Modal
+// MARK: - 2-Step In-Place Pull-Mirror Consent Modal
 
 private struct PullMirrorConsentSheet: View {
+    private enum ConsentStep {
+        case confirm
+        case readyToBroadcast
+    }
+
+    @ObservedObject var bridge: TetherlyBridge
     let request: PullMirrorRequest
-    let onAccept: () -> Void
-    let onReject: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var step: ConsentStep = .confirm
+    @State private var didResolveOutcome = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 18) {
-                Image(systemName: "rectangle.inset.filled.and.person.filled")
-                    .font(.system(size: 44))
-                    .foregroundStyle(Color.accentColor)
+                Image(systemName: step == .confirm
+                    ? "rectangle.inset.filled.and.person.filled"
+                    : "record.circle.fill")
+                    .font(.system(size: 46))
+                    .foregroundStyle(step == .confirm ? Color.accentColor : Color.red)
                     .padding(.top, 8)
 
-                Text("桌面请求查看手机屏幕")
+                Text(step == .confirm ? "桌面请求查看手机屏幕" : "点击下方录制按钮开始投屏")
                     .font(.title3.weight(.semibold))
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -757,7 +874,7 @@ private struct PullMirrorConsentSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text(request.clientDeviceId)
+                        Text(request.clientDeviceId.isEmpty ? "已配对桌面端" : request.clientDeviceId)
                             .font(.caption.monospaced())
                     }
                     Divider()
@@ -774,37 +891,67 @@ private struct PullMirrorConsentSheet: View {
                 .padding(14)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
-                VStack(spacing: 10) {
-                    BroadcastPickerRepresentable(
-                        preferredExtension: TetherlyBridge.broadcastExtensionBundleID
-                    )
-                    .frame(width: 56, height: 56)
+                if step == .readyToBroadcast {
+                    VStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.accentColor.opacity(0.14))
+                                .frame(width: 86, height: 86)
+                            BroadcastPickerRepresentable(
+                                preferredExtension: TetherlyBridge.broadcastExtensionBundleID
+                            )
+                            .frame(width: 64, height: 64)
+                        }
 
-                    Text("1. 点击「同意并准备广播」；\n2. 点击上方系统广播按钮开始屏幕推流。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                        Text(broadcastGuideText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+
+                        if !bridge.mirrorLastError.isEmpty {
+                            Text(bridge.mirrorLastError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .padding(.vertical, 8)
                 }
-                .padding(.vertical, 6)
 
                 Spacer()
 
-                VStack(spacing: 10) {
-                    Button {
-                        onAccept()
-                        dismiss()
-                    } label: {
-                        Text("同意并准备广播")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                if step == .confirm {
+                    VStack(spacing: 10) {
+                        Button {
+                            bridge.acceptPullMirrorRequest(id: request.id)
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                step = .readyToBroadcast
+                            }
+                        } label: {
+                            Text("同意并准备广播")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
 
+                        Button(role: .destructive) {
+                            didResolveOutcome = true
+                            bridge.dismissPullMirrorRequest(id: request.id, reason: "rejected")
+                            dismiss()
+                        } label: {
+                            Text("拒绝")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    }
+                } else {
                     Button(role: .destructive) {
-                        onReject()
+                        didResolveOutcome = true
+                        bridge.cancelAcceptedPullMirror(id: request.id)
                         dismiss()
                     } label: {
-                        Text("拒绝")
+                        Text("取消投屏")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
@@ -812,8 +959,39 @@ private struct PullMirrorConsentSheet: View {
                 }
             }
             .padding()
-            .navigationTitle("投屏授权确认")
+            .navigationTitle(step == .confirm ? "投屏授权确认" : "启动系统屏幕广播")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: bridge.mirrorState) { nextState in
+                if step == .readyToBroadcast && nextState == .streaming {
+                    didResolveOutcome = true
+                    dismiss()
+                }
+            }
+            .onChange(of: bridge.connectionState) { nextConn in
+                if nextConn != .connected {
+                    didResolveOutcome = true
+                    dismiss()
+                }
+            }
+            .onDisappear {
+                guard !didResolveOutcome else { return }
+                if step == .confirm {
+                    bridge.dismissPullMirrorRequest(id: request.id, reason: "rejected")
+                } else if bridge.mirrorState != .streaming && bridge.mirrorState != .connecting {
+                    bridge.cancelAcceptedPullMirror(id: request.id)
+                }
+            }
+        }
+    }
+
+    private var broadcastGuideText: String {
+        switch bridge.mirrorState {
+        case .connecting:
+            return "正在建立投屏通道，完成后窗口将自动关闭..."
+        case .streaming:
+            return "投屏已启动！"
+        default:
+            return "请点击上方系统广播按钮，并在弹出框中选择「开始直播」。连接建立后将自动开始推流。"
         }
     }
 }
@@ -833,10 +1011,22 @@ private struct PairImportSheet: View {
     @Binding var relayToken: String
     @Binding var deviceId: String
     @Binding var pinText: String
+    @Binding var autoConnect: Bool
+    @Binding var initialParseError: String?
     let onDone: (String?) -> Void
 
     @State private var parseMessage: String?
+    @State private var parseIsError = false
     @State private var showQRScanner = false
+
+    private var parsedRelayTransport: RelayTransportKind? {
+        let clean = relayServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        if case .success(let parsed) = RelayEndpointClassifier.parse(clean) {
+            return parsed.transport
+        }
+        return nil
+    }
 
     var body: some View {
         NavigationStack {
@@ -872,10 +1062,10 @@ private struct PairImportSheet: View {
                         .disabled(uriDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
-                    if let parseMessage {
-                        Text(parseMessage)
+                    if let activeMsg = initialParseError ?? parseMessage, !activeMsg.isEmpty {
+                        Text(activeMsg)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle((initialParseError != nil || parseIsError) ? .red : .secondary)
                     }
                 } header: {
                     Text("导入配对 URI")
@@ -888,22 +1078,54 @@ private struct PairImportSheet: View {
                         .autocorrectionDisabled()
                     TextField("端口（默认 45717）", text: $portText)
                         .keyboardType(.numberPad)
+                    Toggle("启动时自动连接", isOn: $autoConnect)
                 } header: {
                     Text("直连与内网地址")
                 }
 
                 Section {
-                    TextField("Relay 服务器（可选，如 relay.example.com:45721）", text: $relayServer)
+                    TextField("relay.example.com:45721 或 relay+tls://...:45722", text: $relayServer)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+
+                    HStack {
+                        if let transport = parsedRelayTransport {
+                            Label(
+                                transport == .tls ? "TLS 1.3 加密中继" : "明文 TCP 中继",
+                                systemImage: transport == .tls ? "lock.shield.fill" : "network"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(transport == .tls ? .green : .orange)
+                        } else if !relayServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("Relay 地址格式无效（支持 host:port 或 relay+tls://host:45722）")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                        Spacer()
+                        if !relayServer.lowercased().hasPrefix(RelayEndpointClassifier.tlsSchemePrefix) {
+                            Button("使用 relay+tls://") {
+                                let clean = relayServer.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if clean.isEmpty {
+                                    relayServer = "relay+tls://relay.example.com:45722"
+                                } else if !clean.contains("://") {
+                                    relayServer = "\(RelayEndpointClassifier.tlsSchemePrefix)\(clean)"
+                                }
+                            }
+                            .font(.caption)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+
                     TextField("Relay Token（可选）", text: $relayToken)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("电脑设备 ID（Relay 必填）", text: $deviceId)
+                    TextField("电脑设备 ID（纯 Relay 必填）", text: $deviceId)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
                     Text("公网中继 Relay（可选）")
+                } footer: {
+                    Text("支持明文 host:45721 与证书校验 TLS relay+tls://host:45722；无直连 IP 时必须填写电脑设备 ID。")
                 }
 
                 Section {
@@ -911,6 +1133,17 @@ private struct PairImportSheet: View {
                         .keyboardType(.numberPad)
                 } header: {
                     Text("安全配对 PIN")
+                }
+
+                Section {
+                    Button {
+                        saveHost(connectAfterSave: false)
+                    } label: {
+                        Text("仅保存（暂不连接）")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(addrsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              && relayServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .navigationTitle(editingHostId == nil ? "配对与连接" : "编辑主机")
@@ -921,7 +1154,7 @@ private struct PairImportSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存并连接") {
-                        saveAndConnect()
+                        saveHost(connectAfterSave: true)
                     }
                     .disabled(addrsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                               && relayServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -939,8 +1172,15 @@ private struct PairImportSheet: View {
     private func parseDraftUri() {
         let trimmed = uriDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        initialParseError = nil
+
         guard let parsed = bridge.parsePairUri(trimmed) else {
-            parseMessage = "解析 URI 失败"
+            parseIsError = true
+            if case .invalid(let msg) = PairUriClassifier.validateUri(trimmed) {
+                parseMessage = msg
+            } else {
+                parseMessage = "解析 URI 失败"
+            }
             return
         }
         if parsed.ok {
@@ -951,46 +1191,93 @@ private struct PairImportSheet: View {
             if let rt = parsed.relayToken, !rt.isEmpty { relayToken = rt }
             if let did = parsed.deviceId, !did.isEmpty { deviceId = did }
             if !parsed.pin.isEmpty { pinText = parsed.pin }
-            parseMessage = "解析成功，请确认后点击「保存并连接」"
+            parseIsError = false
+            parseMessage = "解析成功，请确认后保存或连接"
         } else {
+            parseIsError = true
             parseMessage = "链接无效: \(parsed.error)"
         }
     }
 
-    private func saveAndConnect() {
+    private func saveHost(connectAfterSave: Bool) {
         let addrs = addrsText
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 45717
-        let cleanName = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRelay = relayServer.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = relayToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let rawPortStr = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedPort = UInt16(rawPortStr.isEmpty ? "45717" : rawPortStr)
+        guard let port = parsedPort, port > 0 else {
+            parseIsError = true
+            parseMessage = "端口必须在 1 到 65535 之间"
+            return
+        }
+
+        switch RelayEndpointClassifier.validateHostConfiguration(
+            addrs: addrs,
+            relayServer: cleanRelay.isEmpty ? nil : cleanRelay,
+            deviceId: cleanDeviceId.isEmpty ? nil : cleanDeviceId
+        ) {
+        case .valid:
+            break
+        case .missingAddressAndRelay:
+            parseIsError = true
+            parseMessage = "请输入至少一个直连 IP 或 Relay 服务器地址"
+            return
+        case .relayOnlyRequiresDeviceId:
+            parseIsError = true
+            parseMessage = "仅使用 Relay 连接时必须填写电脑设备 ID"
+            return
+        case .invalidRelay:
+            parseIsError = true
+            parseMessage = "Relay 地址格式无效，支持 host:port 或 relay+tls://host:45722"
+            return
+        }
+
+        let cleanName = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedId: String
         if let existingId = editingHostId, !existingId.isEmpty {
             resolvedId = existingId
+        } else if let matchedId = HostMatchPolicy.pickExistingHostId(
+            existing: bridge.hosts.map { $0.toMatchEntry() },
+            deviceId: cleanDeviceId.isEmpty ? nil : cleanDeviceId,
+            addrs: addrs,
+            port: port
+        ) {
+            resolvedId = matchedId
         } else {
-            resolvedId = cleanName.isEmpty ? (addrs.first ?? UUID().uuidString) : cleanName
+            resolvedId = UUID().uuidString
         }
 
         let host = SavedHost(
             id: resolvedId,
-            name: cleanName.isEmpty ? (addrs.first ?? "Desktop") : cleanName,
+            name: cleanName.isEmpty ? (addrs.first ?? cleanRelay) : cleanName,
             addrs: addrs,
-            port: port == 0 ? 45717 : port,
+            port: port,
             deviceId: cleanDeviceId.isEmpty ? nil : cleanDeviceId,
-            autoConnect: true,
+            autoConnect: autoConnect,
             relayServer: cleanRelay.isEmpty ? nil : cleanRelay,
             relayToken: cleanToken.isEmpty ? nil : cleanToken
         )
 
         let saveErr = bridge.saveHost(host)
-        let attachErr = bridge.attachHost(host, pin: pinText)
-        let combined = [saveErr, attachErr].filter { !$0.isEmpty }.joined(separator: "；")
-        editingHostId = nil
-        onDone(combined.isEmpty ? nil : combined)
+        if !saveErr.isEmpty {
+            parseIsError = true
+            parseMessage = saveErr
+            return
+        }
+
+        if connectAfterSave {
+            let attachErr = bridge.attachHost(host, pin: pinText)
+            editingHostId = nil
+            onDone(attachErr.isEmpty ? "已保存并连接 \(host.name)" : attachErr)
+        } else {
+            editingHostId = nil
+            onDone("已保存主机 \(host.name)")
+        }
         dismiss()
     }
 }

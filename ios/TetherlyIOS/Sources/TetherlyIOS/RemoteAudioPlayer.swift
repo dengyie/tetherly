@@ -4,8 +4,41 @@ import AVFoundation
 import Foundation
 import TetherlyIOSCore
 
+/// Coordinates shared `AVAudioSession` activation across `RemoteAudioPlayer` and
+/// `MirrorBackgroundKeepalive` so stopping one consumer never breaks another active consumer.
+internal enum TetherlyAudioSessionCoordinator {
+    static let remoteDesktopClientID = "remote-desktop-audio"
+    private static let lock = NSLock()
+    private static var activeClients = Set<String>()
+
+    static func activate(client: String) {
+        lock.lock()
+        activeClients.insert(client)
+        lock.unlock()
+
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            // Audio playback/keepalive is best-effort; video stream continues unaffected if unavailable.
+        }
+    }
+
+    static func deactivate(client: String) {
+        lock.lock()
+        activeClients.remove(client)
+        let shouldDeactivate = activeClients.isEmpty
+        lock.unlock()
+
+        guard shouldDeactivate else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
 /// Streams decoded remote desktop PCM audio packets into `AVAudioEngine` + `AVAudioPlayerNode`
-/// with dynamic sample-rate/channel reconfiguration, jitter-capped buffer queueing, and audio-session lifecycle handling.
+/// with dynamic sample-rate/channel reconfiguration, generation-gated jitter buffer queueing,
+/// mute short-circuiting, and audio-session lifecycle handling.
 @MainActor
 public final class RemoteAudioPlayer: ObservableObject {
     @Published public var isMuted: Bool = false {
@@ -20,29 +53,41 @@ public final class RemoteAudioPlayer: ObservableObject {
         qos: .userInteractive
     )
     private let core = PlaybackCore()
+    private var activeSessionNonce: UInt64 = 0
 
     public init() {}
 
     deinit {
         core.teardown()
+        TetherlyAudioSessionCoordinator.deactivate(client: TetherlyAudioSessionCoordinator.remoteDesktopClientID)
     }
 
     public func start() {
-        guard core.beginStart() else { return }
+        ensureStarted(sessionNonce: activeSessionNonce)
+    }
+
+    public func ensureStarted(sessionNonce: UInt64) {
+        if core.isRunning {
+            guard activeSessionNonce != sessionNonce else { return }
+            stop()
+        }
+
+        activeSessionNonce = sessionNonce
+        guard let runToken = core.beginStart() else { return }
         core.setMuted(isMuted)
-        configureAudioSession(active: true)
+        TetherlyAudioSessionCoordinator.activate(client: TetherlyAudioSessionCoordinator.remoteDesktopClientID)
         core.installObservers()
         isPlaying = true
 
         let coreRef = core
         audioQueue.async {
-            coreRef.runLoop()
+            coreRef.runLoop(runToken: runToken)
         }
     }
 
     public func stop() {
         core.teardown()
-        configureAudioSession(active: false)
+        TetherlyAudioSessionCoordinator.deactivate(client: TetherlyAudioSessionCoordinator.remoteDesktopClientID)
         isPlaying = false
     }
 
@@ -50,27 +95,11 @@ public final class RemoteAudioPlayer: ObservableObject {
         isMuted.toggle()
     }
 
-    private func configureAudioSession(active: Bool) {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            if active {
-                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-                try session.setActive(true)
-            } else {
-                try session.setActive(false, options: .notifyOthersOnDeactivation)
-            }
-        } catch {
-            // Audio playback is best-effort; video stream continues unaffected if audio route is unavailable.
-        }
-    }
-
     private final class PlaybackCore: @unchecked Sendable {
-        private static let maxPendingBuffers = 6
-
+        // Lock hierarchy: always acquire `engineLock` before `stateLock` (never reverse).
         private let stateLock = NSLock()
-        private var running = false
-        private var pendingBuffers = 0
-        private var muted = false
+        private var gate = AudioBufferGate(maxPendingBuffers: 6)
+        private var runToken: UInt64 = 0
 
         private let engineLock = NSLock()
         private var engine: AVAudioEngine?
@@ -83,41 +112,58 @@ public final class RemoteAudioPlayer: ObservableObject {
         private var interruptionObserver: NSObjectProtocol?
         private var routeObserver: NSObjectProtocol?
 
-        func beginStart() -> Bool {
+        func beginStart() -> UInt64? {
             stateLock.lock()
             defer { stateLock.unlock() }
-            if running {
-                return false
-            }
-            running = true
-            pendingBuffers = 0
-            return true
+            guard gate.beginStart() else { return nil }
+            runToken &+= 1
+            return runToken
         }
 
         var isRunning: Bool {
             stateLock.lock()
             defer { stateLock.unlock() }
-            return running
+            return gate.isRunning
+        }
+
+        private func isRunning(token expectedToken: UInt64) -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return gate.isRunning && runToken == expectedToken
         }
 
         func setMuted(_ isMuted: Bool) {
             stateLock.lock()
-            muted = isMuted
+            gate.setMuted(isMuted)
             stateLock.unlock()
 
             engineLock.lock()
             playerNode?.volume = isMuted ? 0.0 : 1.0
+            if isMuted {
+                playerNode?.stop()
+                stateLock.lock()
+                gate.advanceEngineGeneration()
+                stateLock.unlock()
+            } else if isRunning {
+                if let activeEngine = engine, !activeEngine.isRunning {
+                    try? activeEngine.start()
+                }
+                if let activePlayer = playerNode, !activePlayer.isPlaying {
+                    activePlayer.play()
+                }
+            }
             engineLock.unlock()
         }
 
-        func runLoop() {
+        func runLoop(runToken expectedToken: UInt64) {
             var lastGen: UInt64 = 0
-            while isRunning {
+            while isRunning(token: expectedToken) {
                 guard let pkt = TetherlyBridge.pollAudioPacket(afterGen: lastGen, timeoutMs: 45) else {
                     continue
                 }
+                guard isRunning(token: expectedToken) else { break }
                 lastGen = pkt.generation
-                enqueuePacket(pkt)
+                enqueuePacket(pkt, runToken: expectedToken)
             }
         }
 
@@ -136,8 +182,9 @@ public final class RemoteAudioPlayer: ObservableObject {
                 forName: AVAudioSession.routeChangeNotification,
                 object: nil,
                 queue: nil
-            ) { [weak self] _ in
-                self?.handleRouteChange()
+            ) { [weak self] notification in
+                let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                self?.handleRouteChange(reasonRaw: reasonRaw)
             }
 
             observerLock.lock()
@@ -152,11 +199,6 @@ public final class RemoteAudioPlayer: ObservableObject {
         }
 
         func teardown() {
-            stateLock.lock()
-            running = false
-            pendingBuffers = 0
-            stateLock.unlock()
-
             observerLock.lock()
             let intObs = interruptionObserver
             let routeObs = routeObserver
@@ -169,18 +211,21 @@ public final class RemoteAudioPlayer: ObservableObject {
             if let routeObs { center.removeObserver(routeObs) }
 
             engineLock.lock()
+            stateLock.lock()
+            gate.stop()
+            runToken &+= 1
+            stateLock.unlock()
             teardownEngineLocked()
             engineLock.unlock()
         }
 
-        private func enqueuePacket(_ pkt: AudioPackedPacket) {
+        private func enqueuePacket(_ pkt: AudioPackedPacket, runToken expectedToken: UInt64) {
             stateLock.lock()
-            let active = running
-            let pending = pendingBuffers
-            let currentMuted = muted
+            let shouldDecode = gate.canDecodePacket && runToken == expectedToken
             stateLock.unlock()
 
-            guard active, pending < Self.maxPendingBuffers else { return }
+            // Short-circuit immediately when muted, stopped, or jitter queue is full.
+            guard shouldDecode else { return }
 
             let channels = Int(pkt.channels)
             let channelFloats = PCMConverter.s16leToFloat32NonInterleaved(
@@ -196,7 +241,12 @@ public final class RemoteAudioPlayer: ObservableObject {
             engineLock.lock()
             defer { engineLock.unlock() }
 
-            guard isRunning else { return }
+            guard isRunning(token: expectedToken) else { return }
+
+            stateLock.lock()
+            let currentMuted = gate.isMuted
+            stateLock.unlock()
+            guard !currentMuted else { return }
 
             if engine == nil || currentSampleRate != pkt.sampleRate || currentChannels != pkt.channels {
                 guard configureEngineLocked(
@@ -218,6 +268,7 @@ public final class RemoteAudioPlayer: ObservableObject {
                 do {
                     try activeEngine.start()
                 } catch {
+                    teardownEngineLocked()
                     return
                 }
             }
@@ -242,24 +293,19 @@ public final class RemoteAudioPlayer: ObservableObject {
             }
 
             stateLock.lock()
-            let canSchedule = running && pendingBuffers < Self.maxPendingBuffers
-            if canSchedule {
-                pendingBuffers += 1
-            }
+            let reservedToken = (runToken == expectedToken) ? gate.tryReserveScheduleToken() : nil
             stateLock.unlock()
 
-            guard canSchedule else { return }
+            guard let genToken = reservedToken else { return }
 
             activePlayer.scheduleBuffer(pcmBuffer) { [weak self] in
-                self?.decrementPending()
+                self?.completeScheduledBuffer(token: genToken)
             }
         }
 
-        private func decrementPending() {
+        private func completeScheduledBuffer(token: UInt64) {
             stateLock.lock()
-            if pendingBuffers > 0 {
-                pendingBuffers -= 1
-            }
+            gate.completeScheduledBuffer(token: token)
             stateLock.unlock()
         }
 
@@ -285,12 +331,18 @@ public final class RemoteAudioPlayer: ObservableObject {
 
             do {
                 try newEngine.start()
-                newPlayer.play()
+                if !muted {
+                    newPlayer.play()
+                }
             } catch {
                 newEngine.stop()
                 newEngine.detach(newPlayer)
                 return false
             }
+
+            stateLock.lock()
+            gate.advanceEngineGeneration()
+            stateLock.unlock()
 
             engine = newEngine
             playerNode = newPlayer
@@ -301,6 +353,10 @@ public final class RemoteAudioPlayer: ObservableObject {
         }
 
         private func teardownEngineLocked() {
+            stateLock.lock()
+            gate.advanceEngineGeneration()
+            stateLock.unlock()
+
             if let player = playerNode {
                 player.stop()
                 engine?.detach(player)
@@ -339,9 +395,18 @@ public final class RemoteAudioPlayer: ObservableObject {
             }
         }
 
-        private func handleRouteChange() {
+        private func handleRouteChange(reasonRaw: UInt?) {
             guard isRunning else { return }
-            resumeEngineIfNeeded()
+            let reason = reasonRaw.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            switch reason {
+            case .oldDeviceUnavailable, .newDeviceAvailable, .override:
+                // Rebuild AVAudioEngine cleanly on next packet so hardware output route changes take effect.
+                engineLock.lock()
+                teardownEngineLocked()
+                engineLock.unlock()
+            default:
+                resumeEngineIfNeeded()
+            }
         }
 
         private func resumeEngineIfNeeded() {
@@ -350,10 +415,14 @@ public final class RemoteAudioPlayer: ObservableObject {
             guard isRunning, let activeEngine = engine, let activePlayer = playerNode else {
                 return
             }
+            stateLock.lock()
+            let currentMuted = gate.isMuted
+            stateLock.unlock()
+
             if !activeEngine.isRunning {
                 try? activeEngine.start()
             }
-            if !activePlayer.isPlaying {
+            if !currentMuted && !activePlayer.isPlaying {
                 activePlayer.play()
             }
         }

@@ -6,13 +6,15 @@ import CoreMedia
 import CoreVideo
 import Darwin
 import Foundation
+import ImageIO
 import ReplayKit
 import VideoToolbox
 
 /// ReplayKit Broadcast Upload Extension architected for the strict 50 MB iOS Extension ceiling.
-/// Scales frames via a single reused `CIContext` + `CVPixelBufferPool`, encodes H.264 via hardware
-/// `VTCompressionSession`, converts AVCC to Annex-B, captures `.audioApp` PCM S16LE chunks,
-/// and streams over the App Group Unix domain socket (`mirror.sock`) while polling reverse 5B directives.
+/// Scales & orients frames via a single reused `CIContext` + `CVPixelBufferPool`, encodes H.264 via hardware
+/// `VTCompressionSession`, converts AVCC to Annex-B, caches the latest IDR for static-screen refreshes,
+/// captures `.audioApp` PCM S16LE chunks, and streams over the App Group Unix domain socket (`mirror.sock`)
+/// while polling reverse 5B directives.
 public final class SampleHandler: RPBroadcastSampleHandler {
     private static var appGroupID: String {
         if let raw = Bundle.main.object(forInfoDictionaryKey: "TetherlyAppGroupID") as? String {
@@ -29,7 +31,10 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private static let defaultBitrateBps = 2_500_000
     private static let defaultFps = 30
     private static let keyFrameInterval = 60
+    private static let keyFrameIntervalSeconds = 2.0
     private static let maxAudioChunkBytes = 32_768
+    private static let maxCachedIdrBytes = 512 * 1024
+    private static let socketUnreachableTimeoutNs: UInt64 = 6_000_000_000
 
     private static let cmdRequestIdr: UInt8 = 1
     private static let cmdSetBitrateKbps: UInt8 = 2
@@ -62,15 +67,21 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private var activeMaxLongSide: Int = defaultMaxLongSide
     private var activeBitrateBps: Int = defaultBitrateBps
     private var activeFps: Int = defaultFps
-    private var minFrameIntervalNs: UInt64 = 0
+    private var minFrameIntervalNs: UInt64 = UInt64(1_000_000_000 / defaultFps)
     private var lastEncodedFrameNs: UInt64 = 0
     private var forceNextKeyframe = false
 
     private var socketFd: Int32 = -1
     private var readSource: DispatchSourceRead?
     private var lastConnectAttemptNs: UInt64 = 0
+    private var firstConnectFailureNs: UInt64 = 0
+    private var reconnectCheckScheduled = false
     private var directiveBuf = [UInt8](repeating: 0, count: 5)
     private var directiveBufLen = 0
+
+    private var lastEncodedIdrAnnexB: Data?
+    private var lastEncodedIdrWidth: UInt16 = 0
+    private var lastEncodedIdrHeight: UInt16 = 0
 
     private var annexBScratch = Data(capacity: 256 * 1024)
     private var framePacketScratch = Data(capacity: 256 * 1024)
@@ -88,9 +99,21 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         Darwin.signal(SIGPIPE, SIG_IGN)
         busyLock.lock()
         isStopping = false
+        isEncodingFrame = false
         busyLock.unlock()
+
         encodeQueue.async { [weak self] in
-            self?.ensureSocketConnected()
+            guard let self else { return }
+            self.activeMaxLongSide = Self.defaultMaxLongSide
+            self.activeBitrateBps = Self.defaultBitrateBps
+            self.activeFps = Self.defaultFps
+            self.minFrameIntervalNs = UInt64(1_000_000_000 / Self.defaultFps)
+            self.lastEncodedFrameNs = 0
+            self.lastConnectAttemptNs = 0
+            self.firstConnectFailureNs = 0
+            self.reconnectCheckScheduled = false
+            self.clearCachedIdr()
+            _ = self.ensureSocketConnected()
         }
     }
 
@@ -100,7 +123,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
 
     public override func broadcastResumed() {
         encodeQueue.async { [weak self] in
-            self?.ensureSocketConnected()
+            _ = self?.ensureSocketConnected()
         }
     }
 
@@ -142,6 +165,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             busyLock.unlock()
 
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let orientation = Self.videoOrientation(from: sampleBuffer)
 
             // Retain the pixel buffer across async dispatch; `autoreleasepool` releases CI/VT temporaries immediately.
             encodeQueue.async { [weak self] in
@@ -152,7 +176,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
                     self.busyLock.unlock()
                 }
                 autoreleasepool {
-                    self.encodeAndStreamFrame(srcPixelBuffer, pts: pts)
+                    self.encodeAndStreamFrame(srcPixelBuffer, pts: pts, orientation: orientation)
                 }
             }
 
@@ -187,7 +211,11 @@ public final class SampleHandler: RPBroadcastSampleHandler {
 
     // MARK: - Video Encode & Stream Pipeline
 
-    private func encodeAndStreamFrame(_ srcPixelBuffer: CVPixelBuffer, pts: CMTime) {
+    private func encodeAndStreamFrame(
+        _ srcPixelBuffer: CVPixelBuffer,
+        pts: CMTime,
+        orientation: CGImagePropertyOrientation
+    ) {
         guard ensureSocketConnected() else { return }
         pollDirectives()
         guard socketFd >= 0 else { return }
@@ -200,9 +228,13 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
 
-        let srcW = CVPixelBufferGetWidth(srcPixelBuffer)
-        let srcH = CVPixelBufferGetHeight(srcPixelBuffer)
-        guard srcW > 0, srcH > 0 else { return }
+        let rawW = CVPixelBufferGetWidth(srcPixelBuffer)
+        let rawH = CVPixelBufferGetHeight(srcPixelBuffer)
+        guard rawW > 0, rawH > 0 else { return }
+
+        let swapAxes = Self.isQuarterTurn(orientation)
+        let srcW = swapAxes ? rawH : rawW
+        let srcH = swapAxes ? rawW : rawH
 
         let (dstW, dstH) = Self.scaledEvenDimensions(
             width: srcW,
@@ -218,11 +250,16 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         guard let session = compressionSession else { return }
 
         let bufferToEncode: CVPixelBuffer
-        if srcW == Int(dstW) && srcH == Int(dstH) {
-            // Exact match: zero-copy straight into VideoToolbox.
+        if orientation == .up && srcW == Int(dstW) && srcH == Int(dstH) {
+            // Exact upright match: zero-copy straight into VideoToolbox.
             bufferToEncode = srcPixelBuffer
         } else {
-            guard let scaled = scalePixelBuffer(srcPixelBuffer, targetWidth: Int(dstW), targetHeight: Int(dstH)) else {
+            guard let scaled = scalePixelBuffer(
+                srcPixelBuffer,
+                orientation: orientation,
+                targetWidth: Int(dstW),
+                targetHeight: Int(dstH)
+            ) else {
                 return
             }
             bufferToEncode = scaled
@@ -286,9 +323,15 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         )
         VTSessionSetProperty(
             session,
+            key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+            value: NSNumber(value: Self.keyFrameIntervalSeconds)
+        )
+        VTSessionSetProperty(
+            session,
             key: kVTCompressionPropertyKey_AverageBitRate,
             value: NSNumber(value: activeBitrateBps)
         )
+        applyDataRateLimits(to: session, bitrateBps: activeBitrateBps)
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_ExpectedFrameRate,
@@ -304,6 +347,16 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         return true
     }
 
+    private func applyDataRateLimits(to session: VTCompressionSession, bitrateBps: Int) {
+        let limitBytesPerSec = max(32_768, (bitrateBps / 8) * 3 / 2)
+        let limits: [NSNumber] = [NSNumber(value: limitBytesPerSec), NSNumber(value: 1)]
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: limits as CFArray
+        )
+    }
+
     private func tearDownEncoder() {
         if let session = compressionSession {
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
@@ -313,10 +366,18 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         pixelBufferPool = nil
         encodedWidth = 0
         encodedHeight = 0
+        clearCachedIdr()
+    }
+
+    private func clearCachedIdr() {
+        lastEncodedIdrAnnexB = nil
+        lastEncodedIdrWidth = 0
+        lastEncodedIdrHeight = 0
     }
 
     private func scalePixelBuffer(
         _ src: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation,
         targetWidth: Int,
         targetHeight: Int
     ) -> CVPixelBuffer? {
@@ -327,12 +388,24 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             return nil
         }
 
-        let srcW = CGFloat(CVPixelBufferGetWidth(src))
-        let srcH = CGFloat(CVPixelBufferGetHeight(src))
-        let sx = CGFloat(targetWidth) / srcW
-        let sy = CGFloat(targetHeight) / srcH
+        var ciImage = CIImage(cvPixelBuffer: src)
+        if orientation != .up {
+            ciImage = ciImage.oriented(orientation)
+        }
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
 
-        let ciImage = CIImage(cvPixelBuffer: src).transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        if extent.origin.x != 0 || extent.origin.y != 0 {
+            ciImage = ciImage.transformed(
+                by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y)
+            )
+        }
+        let sx = CGFloat(targetWidth) / extent.width
+        let sy = CGFloat(targetHeight) / extent.height
+        if abs(sx - 1.0) > 0.0001 || abs(sy - 1.0) > 0.0001 {
+            ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        }
+
         ciContext.render(
             ciImage,
             to: dst,
@@ -340,6 +413,26 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             colorSpace: CGColorSpaceCreateDeviceRGB()
         )
         return dst
+    }
+
+    private static func videoOrientation(from sampleBuffer: CMSampleBuffer) -> CGImagePropertyOrientation {
+        guard let raw = CMGetAttachment(
+            sampleBuffer,
+            key: RPVideoSampleOrientationKey as CFString,
+            attachmentModeOut: nil
+        ) as? NSNumber else {
+            return .up
+        }
+        return CGImagePropertyOrientation(rawValue: raw.uint32Value) ?? .up
+    }
+
+    private static func isQuarterTurn(_ orientation: CGImagePropertyOrientation) -> Bool {
+        switch orientation {
+        case .left, .right, .leftMirrored, .rightMirrored:
+            return true
+        default:
+            return false
+        }
     }
 
     private static func createPixelBufferPool(width: Int, height: Int) -> CVPixelBufferPool? {
@@ -403,8 +496,17 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         let isIDR = Self.isKeyFrame(sampleBuffer)
         annexBScratch.removeAll(keepingCapacity: true)
 
-        if isIDR, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
-            appendH264ParameterSets(from: formatDesc, into: &annexBScratch)
+        var outWidth = max(0, encodedWidth)
+        var outHeight = max(0, encodedHeight)
+        if let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
+            if dims.width > 0 && dims.height > 0 {
+                outWidth = dims.width
+                outHeight = dims.height
+            }
+            if isIDR {
+                appendH264ParameterSets(from: formatDesc, into: &annexBScratch)
+            }
         }
 
         guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
@@ -412,8 +514,20 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
 
-        let w = UInt16(clamping: max(0, encodedWidth))
-        let h = UInt16(clamping: max(0, encodedHeight))
+        let w = UInt16(clamping: outWidth)
+        let h = UInt16(clamping: outHeight)
+        guard w > 0, h > 0 else { return }
+
+        if isIDR {
+            if annexBScratch.count <= Self.maxCachedIdrBytes {
+                lastEncodedIdrAnnexB = Data(annexBScratch)
+                lastEncodedIdrWidth = w
+                lastEncodedIdrHeight = h
+            } else {
+                clearCachedIdr()
+            }
+        }
+
         writeFramePacket(isIDR: isIDR, width: w, height: h, annexB: annexBScratch)
     }
 
@@ -722,8 +836,13 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private func ensureSocketConnected() -> Bool {
         if socketFd >= 0 { return true }
 
+        busyLock.lock()
+        let stopping = isStopping
+        busyLock.unlock()
+        if stopping { return false }
+
         let nowNs = DispatchTime.now().uptimeNanoseconds
-        if nowNs - lastConnectAttemptNs < 250_000_000 {
+        if lastConnectAttemptNs > 0 && nowNs >= lastConnectAttemptNs && (nowNs - lastConnectAttemptNs) < 250_000_000 {
             return false
         }
         lastConnectAttemptNs = nowNs
@@ -731,12 +850,22 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         guard let containerURL = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: Self.appGroupID
         ) else {
+            recordConnectFailureAndAbortIfTimedOut(
+                nowNs: nowNs,
+                reason: "未配置 App Group (\(Self.appGroupID))，无法启动投屏"
+            )
             return false
         }
 
         let sockPath = containerURL.appendingPathComponent(Self.socketFileName).path
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else {
+            recordConnectFailureAndAbortIfTimedOut(
+                nowNs: nowNs,
+                reason: "无法创建投屏本地通信套接字"
+            )
+            return false
+        }
 
         var noSigPipe: Int32 = 1
         Darwin.setsockopt(
@@ -745,6 +874,14 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             SO_NOSIGPIPE,
             &noSigPipe,
             socklen_t(MemoryLayout<Int32>.size)
+        )
+        var sndTimeout = timeval(tv_sec: 2, tv_usec: 0)
+        Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            &sndTimeout,
+            socklen_t(MemoryLayout<timeval>.size)
         )
 
         var addr = sockaddr_un()
@@ -755,6 +892,10 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
         guard pathBytes.count < maxSunPath else {
             Darwin.close(fd)
+            recordConnectFailureAndAbortIfTimedOut(
+                nowNs: nowNs,
+                reason: "App Group socket 路径过长"
+            )
             return false
         }
 
@@ -772,9 +913,15 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         }
         guard res == 0 else {
             Darwin.close(fd)
+            recordConnectFailureAndAbortIfTimedOut(
+                nowNs: nowNs,
+                reason: "无法连接 Tetherly 主应用投屏通道，请确认主应用已打开并连接电脑"
+            )
             return false
         }
 
+        firstConnectFailureNs = 0
+        reconnectCheckScheduled = false
         socketFd = fd
         directiveBufLen = 0
 
@@ -788,6 +935,42 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         readSource = src
         src.resume()
         return true
+    }
+
+    private func recordConnectFailureAndAbortIfTimedOut(nowNs: UInt64, reason: String) {
+        if firstConnectFailureNs == 0 {
+            firstConnectFailureNs = nowNs
+        }
+        if (nowNs &- firstConnectFailureNs) >= Self.socketUnreachableTimeoutNs {
+            abortBroadcast(code: 1, message: reason)
+            return
+        }
+        guard !reconnectCheckScheduled else { return }
+        reconnectCheckScheduled = true
+        encodeQueue.asyncAfter(deadline: .now() + .milliseconds(350)) { [weak self] in
+            guard let self else { return }
+            self.reconnectCheckScheduled = false
+            _ = self.ensureSocketConnected()
+        }
+    }
+
+    private func abortBroadcast(code: Int, message: String) {
+        busyLock.lock()
+        let alreadyStopping = isStopping
+        isStopping = true
+        isEncodingFrame = false
+        busyLock.unlock()
+        guard !alreadyStopping else { return }
+
+        tearDownEncoder()
+        closeSocket()
+        finishBroadcastWithError(
+            NSError(
+                domain: "app.tetherly.ios.broadcast",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        )
     }
 
     private func pollDirectives() {
@@ -829,6 +1012,18 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         switch cmd {
         case Self.cmdRequestIdr:
             forceNextKeyframe = true
+            if socketFd >= 0,
+               let cachedIdr = lastEncodedIdrAnnexB,
+               !cachedIdr.isEmpty,
+               lastEncodedIdrWidth > 0,
+               lastEncodedIdrHeight > 0 {
+                writeFramePacket(
+                    isIDR: true,
+                    width: lastEncodedIdrWidth,
+                    height: lastEncodedIdrHeight,
+                    annexB: cachedIdr
+                )
+            }
 
         case Self.cmdSetBitrateKbps:
             let clampedKbps = min(max(Int(arg), 300), 16_000)
@@ -839,21 +1034,11 @@ public final class SampleHandler: RPBroadcastSampleHandler {
                     key: kVTCompressionPropertyKey_AverageBitRate,
                     value: NSNumber(value: activeBitrateBps)
                 )
+                applyDataRateLimits(to: session, bitrateBps: activeBitrateBps)
             }
 
         case Self.cmdStop:
-            busyLock.lock()
-            isStopping = true
-            busyLock.unlock()
-            tearDownEncoder()
-            closeSocket()
-            finishBroadcastWithError(
-                NSError(
-                    domain: "app.tetherly.ios.broadcast",
-                    code: 0,
-                    userInfo: [NSLocalizedDescriptionKey: "已停止屏幕广播投屏"]
-                )
-            )
+            abortBroadcast(code: 0, message: "已停止屏幕广播投屏")
 
         case Self.cmdSetFps:
             let clampedFps = min(max(Int(arg), 5), 60)

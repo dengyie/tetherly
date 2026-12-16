@@ -70,7 +70,8 @@ public struct QuickLookPreviewSheet: UIViewControllerRepresentable {
     }
 }
 
-/// SwiftUI sheet wrapping `UIActivityViewController` for Save to Files / AirDrop / Share.
+/// SwiftUI sheet wrapping `UIActivityViewController` for Save to Files / AirDrop / Share,
+/// configured with a safe popover source anchor for iPadOS.
 public struct ActivityShareSheet: UIViewControllerRepresentable {
     public let url: URL
 
@@ -79,7 +80,19 @@ public struct ActivityShareSheet: UIViewControllerRepresentable {
     }
 
     public func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let popover = controller.popoverPresentationController {
+            let windowScene = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+            let anchorView = windowScene?.windows.first(where: { $0.isKeyWindow })?.rootViewController?.view
+            popover.sourceView = anchorView ?? controller.view
+            if let bounds = popover.sourceView?.bounds {
+                popover.sourceRect = CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1)
+            }
+            popover.permittedArrowDirections = []
+        }
+        return controller
     }
 
     public func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

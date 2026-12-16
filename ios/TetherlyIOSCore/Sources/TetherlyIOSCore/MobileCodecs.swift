@@ -299,12 +299,12 @@ public enum PCMConverter {
     }
 
     public static func scaledEvenDimensions(width: Int, height: Int, maxLongSide: Int) -> (Int32, Int32) {
-        guard width > 0, height > 0, maxLongSide >= 2 else { return (0, 0) }
-        let longSide = max(width, height)
-        let scale = longSide > maxLongSide ? (Double(maxLongSide) / Double(longSide)) : 1.0
-        let w = max(2, Int((Double(width) * scale).rounded()) & ~1)
-        let h = max(2, Int((Double(height) * scale).rounded()) & ~1)
-        return (Int32(w), Int32(h))
+        TrackpadMath.scaledEvenDimensions(
+            width: width,
+            height: height,
+            quarterTurns: 0,
+            maxLongSide: maxLongSide
+        )
     }
 
     private static func readSampleAsInt16(
@@ -525,10 +525,12 @@ public enum TrackpadMath {
         dxPx: Double,
         dyPx: Double,
         fracX: inout Double,
-        fracY: inout Double
+        fracY: inout Double,
+        naturalScroll: Bool = true
     ) -> (dx: Int16, dy: Int16) {
-        fracX += dxPx / scrollPxPerUnit
-        fracY += dyPx / scrollPxPerUnit
+        let sign = naturalScroll ? 1.0 : -1.0
+        fracX += (dxPx * sign) / scrollPxPerUnit
+        fracY += (dyPx * sign) / scrollPxPerUnit
 
         let wx = Int16(clamping: Int(fracX))
         let wy = Int16(clamping: Int(fracY))
@@ -539,6 +541,40 @@ public enum TrackpadMath {
         fracX -= Double(wx)
         fracY -= Double(wy)
         return (wx, wy)
+    }
+
+    public static func scaledEvenDimensions(
+        width: Int,
+        height: Int,
+        quarterTurns: Int = 0,
+        maxLongSide: Int
+    ) -> (Int32, Int32) {
+        let swapAxes = (abs(quarterTurns) % 2) == 1
+        let effW = swapAxes ? height : width
+        let effH = swapAxes ? width : height
+        guard effW > 0, effH > 0, maxLongSide >= 2 else { return (0, 0) }
+        let longSide = max(effW, effH)
+        let scale = longSide > maxLongSide ? (Double(maxLongSide) / Double(longSide)) : 1.0
+        let w = max(2, Int((Double(effW) * scale).rounded()) & ~1)
+        let h = max(2, Int((Double(effH) * scale).rounded()) & ~1)
+        return (Int32(w), Int32(h))
+    }
+
+    /// Computes scaled even `(width, height)` for an image buffer using an EXIF orientation raw value (`1...8`).
+    /// Orientations `5...8` (`.leftMirrored`, `.right`, `.rightMirrored`, `.left`) swap width and height.
+    public static func scaledEvenDimensions(
+        width: Int,
+        height: Int,
+        exifOrientation: UInt32,
+        maxLongSide: Int
+    ) -> (Int32, Int32) {
+        let turns = (5...8).contains(exifOrientation) ? 1 : 0
+        return scaledEvenDimensions(
+            width: width,
+            height: height,
+            quarterTurns: turns,
+            maxLongSide: maxLongSide
+        )
     }
 
     public static func videoRect(
@@ -565,6 +601,76 @@ public enum TrackpadMath {
         }
     }
 
+    public static func transformedVideoRect(
+        in containerSize: TetherlySize,
+        videoWidth: UInt32,
+        videoHeight: UInt32,
+        zoomScale: Double,
+        panX: Double,
+        panY: Double
+    ) -> TetherlyRect {
+        let rect = videoRect(in: containerSize, videoWidth: videoWidth, videoHeight: videoHeight)
+        let s = max(zoomScale, 1.0)
+        let centerX = containerSize.width / 2.0
+        let centerY = containerSize.height / 2.0
+        return TetherlyRect(
+            x: centerX + (rect.x - centerX) * s + panX,
+            y: centerY + (rect.y - centerY) * s + panY,
+            width: rect.width * s,
+            height: rect.height * s
+        )
+    }
+
+    public static func normalizedPoint(
+        viewX: Double,
+        viewY: Double,
+        in containerSize: TetherlySize,
+        videoWidth: UInt32,
+        videoHeight: UInt32,
+        zoomScale: Double,
+        panX: Double,
+        panY: Double
+    ) -> (x: Int32, y: Int32) {
+        let rect = videoRect(in: containerSize, videoWidth: videoWidth, videoHeight: videoHeight)
+        guard rect.width > 0, rect.height > 0 else {
+            return (coordMax / 2, coordMax / 2)
+        }
+        let s = max(zoomScale, 1.0)
+        let centerX = containerSize.width / 2.0
+        let centerY = containerSize.height / 2.0
+        let unscaledX = centerX + (viewX - panX - centerX) / s
+        let unscaledY = centerY + (viewY - panY - centerY) / s
+        let relX = min(max((unscaledX - rect.x) / rect.width, 0.0), 1.0)
+        let relY = min(max((unscaledY - rect.y) / rect.height, 0.0), 1.0)
+        return (
+            Int32((relX * Double(coordMax)).rounded()),
+            Int32((relY * Double(coordMax)).rounded())
+        )
+    }
+
+    public static func viewPoint(
+        normX: Int32,
+        normY: Int32,
+        in containerSize: TetherlySize,
+        videoWidth: UInt32,
+        videoHeight: UInt32,
+        zoomScale: Double,
+        panX: Double,
+        panY: Double
+    ) -> (x: Double, y: Double) {
+        let rect = transformedVideoRect(
+            in: containerSize,
+            videoWidth: videoWidth,
+            videoHeight: videoHeight,
+            zoomScale: zoomScale,
+            panX: panX,
+            panY: panY
+        )
+        let rx = Double(min(max(normX, 0), coordMax)) / Double(coordMax)
+        let ry = Double(min(max(normY, 0), coordMax)) / Double(coordMax)
+        return (rect.x + rx * rect.width, rect.y + ry * rect.height)
+    }
+
     public static func clampZoomPan(
         currentX: Double,
         currentY: Double,
@@ -581,6 +687,22 @@ public enum TrackpadMath {
         return (
             min(max(currentX + dx, -maxPanX), maxPanX),
             min(max(currentY + dy, -maxPanY), maxPanY)
+        )
+    }
+
+    public static func reclampPan(
+        panX: Double,
+        panY: Double,
+        zoomScale: Double,
+        containerSize: TetherlySize
+    ) -> (x: Double, y: Double) {
+        clampZoomPan(
+            currentX: panX,
+            currentY: panY,
+            dx: 0,
+            dy: 0,
+            zoomScale: zoomScale,
+            bounds: containerSize
         )
     }
 }
