@@ -294,6 +294,32 @@ object NativeBridge {
     fun peerPlatform(): String = if (isLoaded) safeString { nativePeerPlatform() } else ""
     fun activeAddr(): String = if (isLoaded) safeString { nativeActiveAddr() } else ""
     fun routeKind(): String = if (isLoaded) safeString { nativeRouteKind() } else ""
+    fun rttMs(): Int = if (isLoaded) safeInt(-1) { nativeRttMs() } else -1
+
+    fun onNetworkChanged() {
+        if (!isLoaded) return
+        try {
+            nativeOnNetworkChanged()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun fileTransfers(): List<FileTransferStatus> {
+        if (!isLoaded) return emptyList()
+        val json = safeString { nativeFileTransfersJson() }
+        return InboxFilePolicy.parseFileTransfersJson(json)
+    }
+
+    fun cancelFileTransfer(transferId: String): Boolean {
+        if (!isLoaded) return false
+        val clean = transferId.trim()
+        if (clean.isEmpty()) return false
+        return try {
+            nativeCancelFileTransfer(clean)
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     fun rdStart(preset: String = "smooth"): String {
         if (!ensureLoaded()) return "libtetherly_android.so 未加载"
@@ -652,6 +678,10 @@ object NativeBridge {
     private external fun nativePeerPlatform(): String
     private external fun nativeActiveAddr(): String
     private external fun nativeRouteKind(): String
+    private external fun nativeRttMs(): Int
+    private external fun nativeOnNetworkChanged()
+    private external fun nativeFileTransfersJson(): String
+    private external fun nativeCancelFileTransfer(transferId: String): Boolean
 
     private external fun nativeRdStart(preset: String): String
     private external fun nativeRdStop()
@@ -753,6 +783,15 @@ data class ReceivedFile(
     val path: String,
     val size: Long,
     val isApk: Boolean,
+)
+
+data class FileTransferStatus(
+    val transferId: String,
+    val fileName: String,
+    val bytesReceived: Long,
+    val totalBytes: Long,
+    val state: String,
+    val error: String? = null,
 )
 
 data class DisplayInfo(

@@ -18,6 +18,7 @@ class NodeSession(ctx: Context) {
     private val app = ctx.applicationContext
     private val prefs = Prefs(app)
     private val dataDir = File(app.filesDir, "tetherly").also { it.mkdirs() }
+    private val networkMonitor = NetworkTransitionMonitor(app)
 
     @Volatile
     private var deviceId: String = ""
@@ -75,29 +76,26 @@ class NodeSession(ctx: Context) {
         val addr = NativeBridge.splitAddr(prefs.desktopAddr) ?: return
         // attach() replaces any previous session internally (the old handle is
         // stopped). device_id is stable across restarts.
-        val err = NativeBridge.attach(dataDir.absolutePath, addr.first, addr.second, prefs.pin)
-        if (err.isEmpty()) {
-            deviceId = NativeBridge.deviceId()
-            started = true
-        }
+        onAttachResult(
+            NativeBridge.attach(dataDir.absolutePath, addr.first, addr.second, prefs.pin),
+        )
     }
 
     fun attachHost(host: SavedHost, pin: String = ""): String {
         if (!NativeBridge.ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
-        val err = NativeBridge.attachHost(dataDir.absolutePath, host, pin)
-        if (err.isEmpty()) {
-            deviceId = NativeBridge.deviceId()
-            started = true
-        }
-        return err
+        return onAttachResult(NativeBridge.attachHost(dataDir.absolutePath, host, pin))
     }
 
     fun startMulti(addrs: List<String>, port: Int, pin: String): String {
         if (!NativeBridge.ensureLoaded()) return "libtetherly_android.so 未加载(需 cargo-ndk 构建)"
-        val err = NativeBridge.attachMulti(dataDir.absolutePath, addrs, port, pin)
+        return onAttachResult(NativeBridge.attachMulti(dataDir.absolutePath, addrs, port, pin))
+    }
+
+    private fun onAttachResult(err: String): String {
         if (err.isEmpty()) {
             deviceId = NativeBridge.deviceId()
             started = true
+            networkMonitor.start()
         }
         return err
     }
@@ -187,8 +185,15 @@ class NodeSession(ctx: Context) {
 
     fun routeKind(): String = NativeBridge.routeKind()
 
+    fun rttMs(): Int = NativeBridge.rttMs()
+
+    fun fileTransfers(): List<FileTransferStatus> = NativeBridge.fileTransfers()
+
+    fun cancelFileTransfer(transferId: String): Boolean = NativeBridge.cancelFileTransfer(transferId)
+
     fun stop() {
         started = false
+        networkMonitor.stop()
         NativeBridge.stop()
     }
 
