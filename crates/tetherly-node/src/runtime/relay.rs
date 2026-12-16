@@ -14,6 +14,10 @@ use tracing::{debug, info, warn};
 
 const RELAY_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const RELAY_SYNTH_IP: [u8; 4] = [127, 254, 0, 1];
+const RELAY_INCOMING_LIMIT: usize = 32;
+
+static RELAY_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelayRuntimeStatus {
@@ -52,8 +56,13 @@ impl Node {
         if patch.is_empty() {
             return Err(CoreError::InvalidConfig("patch sets no field".into()));
         }
-        let mut config = self.shared.relay_config.lock().expect("relay_config");
-        let mut next = config.clone();
+        let _persist_guard = RELAY_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = self
+            .shared
+            .relay_config
+            .lock()
+            .expect("relay_config")
+            .clone();
 
         if let Some(enabled) = patch.enabled {
             next.enabled = enabled;
@@ -97,7 +106,10 @@ impl Node {
             .map_err(|e| CoreError::File(e.to_string()))?;
 
         let status_config = next.clone();
-        *config = next;
+        {
+            let mut config = self.shared.relay_config.lock().expect("relay_config");
+            *config = next;
+        }
         let was_connected = {
             let mut st = self.shared.relay_status.lock().expect("relay_status");
             let prev = st.connected;
@@ -105,7 +117,6 @@ impl Node {
             st.last_error = None;
             prev
         };
-        drop(config);
         if was_connected {
             self.emit(UiEvent::Status {
                 message: "relay_status: reconnecting".to_string(),
@@ -126,15 +137,14 @@ impl Node {
 
     pub(super) fn next_relay_synth_addr(&self) -> SocketAddr {
         let seq = self.shared.relay_synth_seq.fetch_add(1, Ordering::Relaxed);
-        let a1 = ((seq >> 8) & 0xFF) as u8;
-        let a2 = (seq & 0xFF) as u8;
-        let port = 20000u16 + ((seq >> 16) % 40000) as u16;
-        SocketAddr::from(([127, 254, a1, a2], port))
+        let port = 20000u16 + (seq % 40000) as u16;
+        SocketAddr::from((RELAY_SYNTH_IP, port))
     }
 
     pub(super) fn spawn_relay(&self) {
         let node = self.clone_handle();
         let notify = self.shared.relay_notify.clone();
+        let relay_admission = Arc::new(tokio::sync::Semaphore::new(RELAY_INCOMING_LIMIT));
         tokio::spawn(async move {
             let mut stop = node.shared.shutdown.subscribe();
             let mut backoff = RELAY_BACKOFF_MIN;
@@ -252,11 +262,29 @@ impl Node {
                                 incoming = ctrl.next_incoming() => {
                                     match incoming {
                                         Ok((rendezvous_id, channel)) => {
+                                            let Ok(permit) =
+                                                relay_admission.clone().try_acquire_owned()
+                                            else {
+                                                warn!(
+                                                    %relay_addr,
+                                                    %rendezvous_id,
+                                                    ?channel,
+                                                    "relay incoming concurrency limit reached; dropping"
+                                                );
+                                                continue;
+                                            };
                                             let n = node.clone_handle();
                                             let r_addr = relay_addr.clone();
                                             let r_tok = token.clone();
                                             tokio::spawn(async move {
-                                                n.handle_relay_incoming(r_addr, rendezvous_id, channel, r_tok).await;
+                                                n.handle_relay_incoming_permitted(
+                                                    r_addr,
+                                                    rendezvous_id,
+                                                    channel,
+                                                    r_tok,
+                                                    permit,
+                                                )
+                                                .await;
                                             });
                                         }
                                         Err(e) => {
@@ -322,47 +350,187 @@ impl Node {
         });
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn handle_relay_incoming(
         &self,
         relay_addr: String,
         rendezvous_id: String,
         channel: RelayChannel,
         token: Option<String>,
+        relay_admission: Arc<tokio::sync::Semaphore>,
     ) {
-        let stream = match relay_accept(
-            &relay_addr,
-            &rendezvous_id,
-            token.as_deref(),
-            RELAY_HANDSHAKE_TIMEOUT,
-        )
-        .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                debug!(%relay_addr, %rendezvous_id, ?channel, %e, "relay accept failed");
+        let mut stop = self.shared.shutdown.subscribe();
+        let permit = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut stop) => return,
+            permit = relay_admission.acquire_owned() => match permit {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        };
+        self.handle_relay_incoming_permitted(relay_addr, rendezvous_id, channel, token, permit)
+            .await;
+    }
+
+    async fn handle_relay_incoming_permitted(
+        &self,
+        relay_addr: String,
+        rendezvous_id: String,
+        channel: RelayChannel,
+        token: Option<String>,
+        _relay_permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let mut stop = self.shared.shutdown.subscribe();
+        let stream = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut stop) => {
+                debug!(%relay_addr, %rendezvous_id, ?channel, "relay accept cancelled on shutdown");
                 return;
+            }
+            accepted = relay_accept(
+                &relay_addr,
+                &rendezvous_id,
+                token.as_deref(),
+                RELAY_HANDSHAKE_TIMEOUT,
+            ) => match accepted {
+                Ok(s) => s,
+                Err(e) => {
+                    debug!(%relay_addr, %rendezvous_id, ?channel, %e, "relay accept failed");
+                    return;
+                }
             }
         };
         let synth_addr = self.next_relay_synth_addr();
-        let res = match channel {
-            RelayChannel::Control => self.accept_one_relayed(stream, synth_addr).await,
-            RelayChannel::Screen => self.accept_screen(stream, synth_addr).await,
-            RelayChannel::Input => self.accept_input(stream, synth_addr).await,
-            RelayChannel::File => {
-                let mut stop = self.shared.shutdown.subscribe();
-                let permit = tokio::select! {
-                    _ = wait_for_shutdown(&mut stop) => return,
-                    permit = self.shared.file_admission.clone().acquire_owned() => match permit {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    },
-                };
-                let _permit = permit;
-                self.accept_file_or_reverse_pull(stream, synth_addr).await
-            }
+        let res = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut stop) => return,
+            res = async {
+                match channel {
+                    RelayChannel::Control => self.accept_one_relayed(stream, synth_addr).await,
+                    RelayChannel::Screen => self.accept_screen(stream, synth_addr).await,
+                    RelayChannel::Input => self.accept_input(stream, synth_addr).await,
+                    RelayChannel::File => {
+                        let permit = match self.shared.file_admission.clone().acquire_owned().await
+                        {
+                            Ok(p) => p,
+                            Err(_) => return Ok(()),
+                        };
+                        let _permit = permit;
+                        self.accept_file_or_reverse_pull(stream, synth_addr).await
+                    }
+                }
+            } => res,
         };
         if let Err(e) = res {
             debug!(%synth_addr, ?channel, %e, "relayed channel finished with error");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tetherly_core::dedup::TCP_PER_IP_BURST;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn relay_synth_addr_uses_fixed_ip_and_throttles_in_tcp_limiter() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("relay-synth-throttle");
+        let fixed_ip = IpAddr::V4(Ipv4Addr::from(RELAY_SYNTH_IP));
+        let burst = TCP_PER_IP_BURST as usize;
+        let mut seen_ports = std::collections::HashSet::new();
+
+        for i in 0..(burst + 10) {
+            let addr = node.next_relay_synth_addr();
+            assert_eq!(addr.ip(), fixed_ip, "synthetic IP must stay fixed");
+            assert!(
+                (20000..60000).contains(&addr.port()),
+                "synthetic port {} out of expected ephemeral range",
+                addr.port()
+            );
+            seen_ports.insert(addr.port());
+
+            let allowed = node
+                .shared
+                .tcp_limiter
+                .lock()
+                .expect("tcp_limiter")
+                .allow(addr.ip(), 1_000);
+            if i < burst {
+                assert!(allowed, "connection {i} within burst should be allowed");
+            } else {
+                assert!(
+                    !allowed,
+                    "connection {i} past burst must be throttled on fixed relay synthetic IP"
+                );
+            }
+        }
+        assert_eq!(seen_ports.len(), burst + 10);
+        assert_eq!(
+            node.shared.tcp_limiter.lock().expect("tcp_limiter").len(),
+            1,
+            "all relayed connections must share a single TcpLimiter entry"
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_relay_incoming_respects_semaphore_and_cancels_on_shutdown() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("relay-incoming-shutdown");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        // Accept TCP socket silently without answering relay_accept handshake so
+        // `relay_accept` would normally block until RELAY_HANDSHAKE_TIMEOUT.
+        let _srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let held_permit = sem.clone().acquire_owned().await.unwrap();
+
+        let n1 = node.clone_handle();
+        let addr1 = addr.clone();
+        let sem1 = sem.clone();
+        let blocked_task = tokio::spawn(async move {
+            n1.handle_relay_incoming(
+                addr1,
+                "rv-blocked".into(),
+                RelayChannel::Control,
+                None,
+                sem1,
+            )
+            .await;
+        });
+
+        // Release permit so the task enters `relay_accept` and stalls on the silent server.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(held_permit);
+
+        let n2 = node.clone_handle();
+        let sem2 = sem.clone();
+        let queued_task = tokio::spawn(async move {
+            n2.handle_relay_incoming(addr, "rv-queued".into(), RelayChannel::Screen, None, sem2)
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        node.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            blocked_task.await.unwrap();
+            queued_task.await.unwrap();
+        })
+        .await
+        .expect("shutdown must cancel relay_accept and waiting semaphore tasks promptly");
+        assert_eq!(sem.available_permits(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

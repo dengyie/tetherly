@@ -64,7 +64,10 @@ impl ScanEntry {
         });
         h.set_size(size);
         h.set_mode(self.mode);
-        h.set_mtime(self.mtime.0);
+        h.set_mtime(match self.kind {
+            EntryKind::Dir => 0,
+            EntryKind::File => self.mtime.0,
+        });
         h.set_uid(0);
         h.set_gid(0);
         h
@@ -240,8 +243,10 @@ fn scan_dir_limited(src: &Path, limit: u64) -> Result<DirScan, String> {
             fp.update(entry.rel.to_string_lossy().as_bytes());
             fp.update(&[0, child.kind as u8]);
             fp.update(&entry.len.to_le_bytes());
-            fp.update(&entry.mtime.0.to_le_bytes());
-            fp.update(&entry.mtime.1.to_le_bytes());
+            if child.kind == EntryKind::File {
+                fp.update(&entry.mtime.0.to_le_bytes());
+                fp.update(&entry.mtime.1.to_le_bytes());
+            }
             fp.update(&entry.mode.to_le_bytes());
             if child.kind == EntryKind::Dir {
                 subdirs.push((entry.path.clone(), entry.rel.clone()));
@@ -1223,5 +1228,46 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn dir_mtime_drift_preserves_fingerprint_tar_bytes_and_resume_sha256() {
+        let src = sample_folder("dir-mtime-resume");
+        let sub = src.join("sub");
+        let orig_mtime = std::fs::metadata(&sub).unwrap().modified().unwrap();
+        let scan = std::sync::Arc::new(scan_dir(&src).unwrap());
+
+        // Bump subdirectory mtime by +2s after the initial scan.
+        set_dir_modified(&sub, orig_mtime + std::time::Duration::from_secs(2));
+
+        let scan_after = scan_dir(&src).unwrap();
+        assert_eq!(
+            scan_after.fingerprint, scan.fingerprint,
+            "directory mtime drift must not change folder fingerprint"
+        );
+
+        let tar_path = src.parent().unwrap().join("F.tar");
+        let packed = pack_dir(&src, &tar_path).unwrap();
+        let packed_bytes = std::fs::read(&tar_path).unwrap();
+
+        let written = write_tar(&scan, Vec::new()).unwrap();
+        assert_eq!(
+            written, packed_bytes,
+            "write_tar from pre-drift scan must emit byte-for-byte identical tar"
+        );
+
+        let start = 2 * STREAM_CHUNK as u64;
+        let (mut reader, gen) = spawn_dir_stream(scan, start);
+        reader.prime().await;
+        let suffix = collect(reader).await;
+        assert_eq!(
+            suffix,
+            packed_bytes[start as usize..],
+            "resumed stream suffix after dir mtime drift must match kept prefix tar"
+        );
+        let digest = gen.await.unwrap().unwrap();
+        assert_eq!(tetherly_core::hex_lower(&digest), packed.sha256);
+
+        let _ = std::fs::remove_dir_all(src.parent().unwrap());
     }
 }

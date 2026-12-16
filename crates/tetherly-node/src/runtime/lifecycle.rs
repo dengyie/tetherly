@@ -1075,14 +1075,16 @@ impl Node {
         initial_caps.push("screencodecs=zstd,h264".to_string());
         initial_caps.push(tetherly_core::SCREEN_DISPLAYS_CAP.to_string());
         initial_caps.push(format!("screenport={screen_port}"));
-        let my_lan_ips = crate::lan::lan_ips()
-            .into_iter()
-            .filter(|ip| !ip.is_loopback())
-            .map(|ip| ip.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        if !my_lan_ips.is_empty() {
-            initial_caps.push(format!("lanips={my_lan_ips}"));
+        if !self.shared.cfg.loopback_only {
+            let my_lan_ips = crate::lan::interface_report()
+                .into_iter()
+                .filter(|r| r.listen && !r.ip.is_loopback())
+                .map(|r| r.ip.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !my_lan_ips.is_empty() {
+                initial_caps.push(format!("lanips={my_lan_ips}"));
+            }
         }
         CapsUpdate {
             caps: initial_caps,
@@ -1697,7 +1699,6 @@ impl Node {
                     drop(old);
                 });
             }
-            self.remember_peer_name(&peer_id, &name);
             self.emit(peer_up(&peer_id, &name, &platform));
             match incoming {
                 PathKind::Lan => info!(peer = %peer_id, %addr, "path lan"),
@@ -1724,7 +1725,9 @@ impl Node {
             );
             let my_tx = tx.downgrade();
             self.shared.telemetry.record_session_established();
+            let peer_id_io = peer_id.clone();
             tokio::spawn(async move {
+                let peer_id = peer_id_io;
                 const POST_WAKE_GRACE_MS: u64 = 15_000;
                 let hb = node.shared.heartbeat_config.lock().expect("hb").clone();
                 let mut live = Liveness::with(
@@ -1893,6 +1896,15 @@ impl Node {
                     });
                 }
             });
+            // Persist `peer_names.json` (which fsyncs) off the async worker
+            // after the session I/O loop is already running so outbound frames
+            // queued by callers immediately after `live` becomes visible are
+            // pumped without disk I/O delay.
+            let node_for_name = self.clone_handle();
+            let _ = tokio::task::spawn_blocking(move || {
+                node_for_name.remember_peer_name(&peer_id, &name);
+            })
+            .await;
             true
         })
     }

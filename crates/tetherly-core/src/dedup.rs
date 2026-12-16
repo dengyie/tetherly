@@ -97,19 +97,66 @@ impl NotifyLimiter {
 /// Spec §7.3: new TCP connections, 30 per IP per minute.
 pub const TCP_PER_IP_PER_MIN: f64 = 30.0 / 60.0;
 pub const TCP_PER_IP_BURST: f64 = 30.0;
+/// Idle buckets older than 2 minutes have already refilled to full burst and can be evicted.
+pub const TCP_IDLE_EVICT_MS: u64 = 120_000;
+/// Hard bound on tracked peer IPs so a flood of distinct source IPs cannot grow memory unboundedly.
+pub const TCP_MAX_TRACKED_IPS: usize = 4_096;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TcpLimiter {
     per_ip: HashMap<IpAddr, TokenBucket>,
+    max_entries: usize,
+    last_sweep_ms: u64,
+}
+
+impl Default for TcpLimiter {
+    fn default() -> Self {
+        Self {
+            per_ip: HashMap::new(),
+            max_entries: TCP_MAX_TRACKED_IPS,
+            last_sweep_ms: 0,
+        }
+    }
 }
 
 impl TcpLimiter {
     pub fn allow(&mut self, ip: IpAddr, now_ms: u64) -> bool {
+        if now_ms.saturating_sub(self.last_sweep_ms) >= TCP_IDLE_EVICT_MS && !self.per_ip.is_empty()
+        {
+            self.evict_idle(now_ms);
+        }
+        if !self.per_ip.contains_key(&ip) && self.per_ip.len() >= self.max_entries {
+            self.evict_idle(now_ms);
+            if self.per_ip.len() >= self.max_entries {
+                if let Some(oldest_ip) = self
+                    .per_ip
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_ms)
+                    .map(|(k, _)| *k)
+                {
+                    self.per_ip.remove(&oldest_ip);
+                }
+            }
+        }
         let bucket = self
             .per_ip
             .entry(ip)
             .or_insert_with(|| TokenBucket::new(TCP_PER_IP_PER_MIN, TCP_PER_IP_BURST, now_ms));
         bucket.try_take(now_ms)
+    }
+
+    fn evict_idle(&mut self, now_ms: u64) {
+        self.per_ip
+            .retain(|_, bucket| now_ms.saturating_sub(bucket.last_ms) < TCP_IDLE_EVICT_MS);
+        self.last_sweep_ms = now_ms;
+    }
+
+    pub fn len(&self) -> usize {
+        self.per_ip.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.per_ip.is_empty()
     }
 }
 
@@ -205,5 +252,36 @@ mod tests {
         }
         assert!(!lim.allow(ip, 0));
         assert!(lim.allow(ip, 2_000));
+    }
+
+    #[test]
+    fn tcp_limiter_evicts_idle_entries_and_caps_active_entries() {
+        let mut lim = TcpLimiter::default();
+        let ip_a: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.0.0.2".parse().unwrap();
+        for _ in 0..30 {
+            assert!(lim.allow(ip_a, 1_000));
+        }
+        assert!(!lim.allow(ip_a, 1_000));
+        assert!(lim.allow(ip_b, 2_000));
+        assert_eq!(lim.len(), 2);
+
+        // Advance past idle eviction window: A and B are swept when C arrives.
+        let ip_c: IpAddr = "10.0.0.3".parse().unwrap();
+        let after_idle = 2_000 + TCP_IDLE_EVICT_MS;
+        assert!(lim.allow(ip_c, after_idle));
+        assert_eq!(lim.len(), 1);
+        assert!(lim.allow(ip_a, after_idle));
+
+        // Flood with distinct active IPs within the active window: table stays bounded.
+        for i in 0..(TCP_MAX_TRACKED_IPS + 200) {
+            let b0 = ((i >> 16) & 0xFF) as u8;
+            let b1 = ((i >> 8) & 0xFF) as u8;
+            let b2 = (i & 0xFF) as u8;
+            let flood_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, b0, b1, b2));
+            assert!(lim.allow(flood_ip, after_idle + 10 + (i as u64)));
+            assert!(lim.len() <= TCP_MAX_TRACKED_IPS);
+        }
+        assert_eq!(lim.len(), TCP_MAX_TRACKED_IPS);
     }
 }

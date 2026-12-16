@@ -5,7 +5,7 @@
 
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::Arc;
 use tetherly_core::ScreenAudioFrame;
@@ -350,6 +350,164 @@ pub fn convert_s16le_to_render_format(
     out
 }
 
+/// Lock-free, pre-allocated single-producer single-consumer byte ring buffer
+/// backed by a power-of-two boxed slice. Real-time audio callbacks push or pop
+/// with `Acquire`/`Release` atomic cursor ordering and zero heap allocations.
+#[derive(Debug)]
+pub struct SpscByteRing {
+    ptr: std::ptr::NonNull<u8>,
+    cap: usize,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+// SAFETY: Single-producer / single-consumer protocol guarantees disjoint access
+// to `[tail .. head + cap)` (producer) and `[head .. tail)` (consumer) ordered
+// by `Acquire`/`Release` loads/stores on `head` and `tail`.
+unsafe impl Send for SpscByteRing {}
+unsafe impl Sync for SpscByteRing {}
+
+impl SpscByteRing {
+    /// Allocate a power-of-two ring buffer with capacity at least `min_bytes`.
+    pub fn with_min_capacity(min_bytes: usize) -> Self {
+        let cap = min_bytes.max(2).next_power_of_two();
+        let raw = Box::into_raw(vec![0u8; cap].into_boxed_slice());
+        // SAFETY: `Box::into_raw` always yields a non-null pointer.
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(raw.cast::<u8>()) };
+        Self {
+            ptr,
+            cap,
+            mask: cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        tail.wrapping_sub(head)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// # Safety
+    /// Caller must ensure at least `data.len()` bytes are free starting at `tail`
+    /// and that no other producer writes concurrently.
+    #[inline]
+    unsafe fn write_at(&self, tail: usize, data: &[u8]) {
+        let n = data.len();
+        let start = tail & self.mask;
+        let first = n.min(self.cap - start);
+        let second = n - first;
+        // SAFETY: Caller guarantees `[tail .. tail + n)` is free and disjoint from consumer reads.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(start), first)
+                .copy_from_slice(&data[..first]);
+            if second > 0 {
+                std::slice::from_raw_parts_mut(self.ptr.as_ptr(), second)
+                    .copy_from_slice(&data[first..n]);
+            }
+        }
+        self.tail.store(tail.wrapping_add(n), Ordering::Release);
+    }
+
+    /// Push up to free capacity, dropping any trailing bytes that do not fit.
+    /// Returns the number of bytes written.
+    pub fn push(&self, data: &[u8]) -> usize {
+        if data.is_empty() {
+            return 0;
+        }
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        let used = tail.wrapping_sub(head);
+        let free = self.cap.saturating_sub(used);
+        let n = data.len().min(free);
+        if n == 0 {
+            return 0;
+        }
+        // SAFETY: `n <= free`, and single-producer protocol prevents concurrent writers.
+        unsafe { self.write_at(tail, &data[..n]) };
+        n
+    }
+
+    /// Push `data` atomically only if all bytes fit, otherwise drop the whole
+    /// chunk so multi-byte PCM frame alignment is never split.
+    pub fn push_exact(&self, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        let used = tail.wrapping_sub(head);
+        let free = self.cap.saturating_sub(used);
+        if free < data.len() {
+            return false;
+        }
+        // SAFETY: `data.len() <= free`, and single-producer protocol prevents concurrent writers.
+        unsafe { self.write_at(tail, data) };
+        true
+    }
+
+    /// Pop up to `out.len()` bytes into `out`, returning the number of bytes read.
+    pub fn pop(&self, out: &mut [u8]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        let avail = tail.wrapping_sub(head);
+        let n = out.len().min(avail);
+        if n == 0 {
+            return 0;
+        }
+        let start = head & self.mask;
+        let first = n.min(self.cap - start);
+        let second = n - first;
+        // SAFETY: `[head .. head + n)` was published by producer's `Release` store to `tail`.
+        unsafe {
+            out[..first].copy_from_slice(std::slice::from_raw_parts(
+                self.ptr.as_ptr().add(start),
+                first,
+            ));
+            if second > 0 {
+                out[first..n]
+                    .copy_from_slice(std::slice::from_raw_parts(self.ptr.as_ptr(), second));
+            }
+        }
+        self.head.store(head.wrapping_add(n), Ordering::Release);
+        n
+    }
+
+    /// Pop up to `out.len()` bytes into `out`, zero-filling any remaining tail on
+    /// underflow. Returns the number of PCM bytes popped from the ring.
+    pub fn pop_or_zero(&self, out: &mut [u8]) -> usize {
+        let read = self.pop(out);
+        if read < out.len() {
+            out[read..].fill(0);
+        }
+        read
+    }
+}
+
+impl Drop for SpscByteRing {
+    fn drop(&mut self) {
+        let slice_ptr = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.cap);
+        // SAFETY: `self.ptr` and `self.cap` reconstruct the exact `Box<[u8]>` leaked in `with_min_capacity`.
+        unsafe { drop(Box::from_raw(slice_ptr)) };
+    }
+}
+
 /// Convert CoreAudio buffer slices (interleaved or planar non-interleaved,
 /// IEEE float32 or S16LE PCM) into 48 kHz stereo S16LE PCM bytes.
 pub fn convert_coreaudio_buffers_to_48k_stereo_s16le(
@@ -384,6 +542,103 @@ pub fn convert_coreaudio_buffers_to_48k_stereo_s16le(
         interleaved.extend_from_slice(&right[off..off + bps]);
     }
     convert_mix_samples_to_48k_stereo_s16le(&interleaved, src_rate, 2, is_float)
+}
+
+/// Zero-allocation converter for real-time audio callbacks: writes converted
+/// 48 kHz stereo S16LE PCM bytes directly into a pre-allocated `out` slice
+/// (clamped to `out.len() / 4` stereo frames) and returns bytes written.
+pub fn convert_coreaudio_buffers_to_48k_stereo_s16le_into(
+    buffers: &[&[u8]],
+    src_rate: u32,
+    src_channels: u8,
+    is_float: bool,
+    is_non_interleaved: bool,
+    out: &mut [u8],
+) -> usize {
+    if buffers.is_empty() || src_rate == 0 || src_channels == 0 || out.len() < 4 {
+        return 0;
+    }
+    let bps = if is_float { 4 } else { 2 };
+    let ch = src_channels as usize;
+    let frame_bytes = ch * bps;
+
+    let (left, right, src_frames) = if !is_non_interleaved {
+        let buf0 = buffers[0];
+        let frames = buf0.len() / frame_bytes;
+        (buf0, buf0, frames)
+    } else {
+        let l = buffers[0];
+        let r = if buffers.len() >= 2 { buffers[1] } else { l };
+        let frames = l.len().min(r.len()) / bps;
+        (l, r, frames)
+    };
+    if src_frames == 0 {
+        return 0;
+    }
+
+    let out_frames = if src_rate == TARGET_AUDIO_SAMPLE_RATE {
+        src_frames
+    } else {
+        ((src_frames as u64 * TARGET_AUDIO_SAMPLE_RATE as u64) / src_rate as u64).max(1) as usize
+    };
+    let out_frames = out_frames.min(out.len() / 4);
+    if out_frames == 0 {
+        return 0;
+    }
+
+    let read_sample = |slice: &[u8], off: usize| -> f32 {
+        if is_float {
+            let v = f32::from_le_bytes(slice[off..off + 4].try_into().unwrap());
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            let s = i16::from_le_bytes(slice[off..off + 2].try_into().unwrap());
+            (s as f32) / 32768.0
+        }
+    };
+
+    let read_lr = |frame_idx: usize| -> [f32; 2] {
+        if !is_non_interleaved {
+            let base = frame_idx * frame_bytes;
+            let l = read_sample(left, base);
+            let r = if ch >= 2 {
+                read_sample(left, base + bps)
+            } else {
+                l
+            };
+            [l, r]
+        } else {
+            let off = frame_idx * bps;
+            [read_sample(left, off), read_sample(right, off)]
+        }
+    };
+
+    for i in 0..out_frames {
+        let [l, r] = if src_rate == TARGET_AUDIO_SAMPLE_RATE {
+            read_lr(i)
+        } else {
+            let pos = (i as f64) * (src_rate as f64) / (TARGET_AUDIO_SAMPLE_RATE as f64);
+            let idx = (pos as usize).min(src_frames - 1);
+            let next = (idx + 1).min(src_frames - 1);
+            let frac = (pos - idx as f64) as f32;
+            let a = read_lr(idx);
+            let b = read_lr(next);
+            [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
+        };
+        let l_i16 = (l.clamp(-1.0, 1.0) * 32767.0)
+            .round()
+            .clamp(-32768.0, 32767.0) as i16;
+        let r_i16 = (r.clamp(-1.0, 1.0) * 32767.0)
+            .round()
+            .clamp(-32768.0, 32767.0) as i16;
+        let dst = i * 4;
+        out[dst..dst + 2].copy_from_slice(&l_i16.to_le_bytes());
+        out[dst + 2..dst + 4].copy_from_slice(&r_i16.to_le_bytes());
+    }
+    out_frames * 4
 }
 
 #[cfg(windows)]
@@ -698,6 +953,7 @@ mod win_wasapi {
     /// Windows WASAPI shared-mode audio render player on a dedicated OS thread.
     pub struct WasapiAudioPlayer {
         tx: Option<mpsc::SyncSender<ScreenAudioFrame>>,
+        stop: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -708,19 +964,44 @@ mod win_wasapi {
 
         pub fn start() -> Self {
             let (tx, rx) = mpsc::sync_channel::<ScreenAudioFrame>(32);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
             let handle = std::thread::Builder::new()
                 .name("tetherly-wasapi-player".into())
                 .spawn(move || {
-                    run_audio_player(rx);
+                    run_audio_player(rx, stop_flag);
                 })
                 .ok();
             Self {
                 tx: Some(tx),
+                stop,
+                handle,
+            }
+        }
+
+        #[cfg(test)]
+        fn start_with_runner<F>(runner: F) -> Self
+        where
+            F: FnOnce(mpsc::Receiver<ScreenAudioFrame>, Arc<AtomicBool>) + Send + 'static,
+        {
+            let (tx, rx) = mpsc::sync_channel::<ScreenAudioFrame>(32);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let handle = std::thread::Builder::new()
+                .name("tetherly-wasapi-player-test".into())
+                .spawn(move || runner(rx, stop_flag))
+                .ok();
+            Self {
+                tx: Some(tx),
+                stop,
                 handle,
             }
         }
 
         pub fn push(&self, frame: ScreenAudioFrame) {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
             if let Some(tx) = &self.tx {
                 let _ = tx.try_send(frame);
             }
@@ -729,6 +1010,7 @@ mod win_wasapi {
 
     impl Drop for WasapiAudioPlayer {
         fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
             self.tx.take();
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
@@ -736,102 +1018,35 @@ mod win_wasapi {
         }
     }
 
-    fn drain_only(rx: mpsc::Receiver<ScreenAudioFrame>) {
-        while rx.recv().is_ok() {}
+    fn drain_only(rx: mpsc::Receiver<ScreenAudioFrame>, stop: &AtomicBool) {
+        while !stop.load(Ordering::Acquire) {
+            if rx.recv().is_err() {
+                break;
+            }
+        }
     }
 
-    fn run_audio_player(rx: mpsc::Receiver<ScreenAudioFrame>) {
-        let _com = match ComInitGuard::init_mta() {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::warn!(%e, "wasapi player: CoInitializeEx failed; audio playback disabled");
-                drain_only(rx);
-                return;
-            }
-        };
-        let enumerator: IMMDeviceEnumerator =
-            match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!(%e, "wasapi player: IMMDeviceEnumerator unavailable");
-                    drain_only(rx);
-                    return;
-                }
+    enum RenderWrite {
+        Wrote(usize),
+        BufferFull,
+        Fatal,
+    }
+
+    fn drive_audio_player_loop<F>(
+        rx: mpsc::Receiver<ScreenAudioFrame>,
+        stop: &AtomicBool,
+        mix: MixFormatInfo,
+        mut write_chunk: F,
+    ) where
+        F: FnMut(&[u8], usize) -> RenderWrite,
+    {
+        'play_loop: while !stop.load(Ordering::Acquire) {
+            let Ok(frame) = rx.recv() else {
+                break;
             };
-        let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::info!(%e, "wasapi player: no default render endpoint; dropping inbound audio");
-                drain_only(rx);
-                return;
+            if stop.load(Ordering::Acquire) {
+                break;
             }
-        };
-        let audio_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(%e, "wasapi player: Activate(IAudioClient) failed");
-                drain_only(rx);
-                return;
-            }
-        };
-        let mix_ptr = match unsafe { audio_client.GetMixFormat() } {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(%e, "wasapi player: GetMixFormat failed");
-                drain_only(rx);
-                return;
-            }
-        };
-        let _mix_guard = MixFormatGuard(mix_ptr);
-        let Some(mix) = (unsafe { parse_mix_format(mix_ptr) }) else {
-            tracing::warn!("wasapi player: unsupported mix format; dropping inbound audio");
-            drain_only(rx);
-            return;
-        };
-
-        if let Err(e) = unsafe {
-            audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                0,
-                1_600_000, // 160 ms buffer absorbs wireless/TCP arrival bursts
-                0,
-                mix_ptr,
-                None,
-            )
-        } {
-            tracing::warn!(%e, "wasapi player: Initialize failed");
-            drain_only(rx);
-            return;
-        }
-        let buffer_frames = match unsafe { audio_client.GetBufferSize() } {
-            Ok(n) => n,
-            Err(_) => {
-                drain_only(rx);
-                return;
-            }
-        };
-        let render_client: IAudioRenderClient = match unsafe { audio_client.GetService() } {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(%e, "wasapi player: GetService(IAudioRenderClient) failed");
-                drain_only(rx);
-                return;
-            }
-        };
-        if let Err(e) = unsafe { audio_client.Start() } {
-            tracing::warn!(%e, "wasapi player: Start failed");
-            drain_only(rx);
-            return;
-        }
-        tracing::info!(
-            rate = mix.sample_rate,
-            channels = mix.channels,
-            is_float = mix.is_float,
-            buffer_frames,
-            "wasapi player started"
-        );
-
-        'play_loop: while let Ok(frame) = rx.recv() {
             let rendered = convert_s16le_to_render_format(
                 &frame.pcm,
                 frame.sample_rate,
@@ -847,56 +1062,218 @@ mod win_wasapi {
             let mut offset_frames = 0usize;
             let mut retries = 0u8;
             while offset_frames < total_frames {
-                let padding = match unsafe { audio_client.GetCurrentPadding() } {
-                    Ok(p) => p,
-                    Err(_) => break 'play_loop,
-                };
-                let avail = buffer_frames.saturating_sub(padding) as usize;
-                let remaining = total_frames - offset_frames;
-                let write_frames = remaining.min(avail);
-                if write_frames == 0 {
-                    retries = retries.saturating_add(1);
-                    if retries >= 8 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
+                if stop.load(Ordering::Acquire) {
+                    break 'play_loop;
                 }
-                retries = 0;
                 let src_off = offset_frames * mix.frame_bytes;
-                let write_bytes = write_frames * mix.frame_bytes;
-                match unsafe { render_client.GetBuffer(write_frames as u32) } {
-                    Ok(dst_ptr) => {
-                        if !dst_ptr.is_null() {
-                            // SAFETY: `GetBuffer(write_frames)` returns writable buffer of `write_bytes`.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    rendered[src_off..].as_ptr(),
-                                    dst_ptr,
-                                    write_bytes,
-                                );
-                            }
+                let remaining = total_frames - offset_frames;
+                match write_chunk(&rendered[src_off..], remaining) {
+                    RenderWrite::Wrote(written) => {
+                        retries = 0;
+                        offset_frames += written;
+                    }
+                    RenderWrite::BufferFull => {
+                        retries = retries.saturating_add(1);
+                        if retries >= 8 || stop.load(Ordering::Acquire) {
+                            break;
                         }
-                        if unsafe { render_client.ReleaseBuffer(write_frames as u32, 0) }.is_err() {
+                        std::thread::sleep(Duration::from_millis(5));
+                        if stop.load(Ordering::Acquire) {
                             break 'play_loop;
                         }
-                        offset_frames += write_frames;
                     }
-                    Err(_) => break 'play_loop,
+                    RenderWrite::Fatal => break 'play_loop,
                 }
             }
         }
+    }
+
+    fn run_audio_player(rx: mpsc::Receiver<ScreenAudioFrame>, stop: Arc<AtomicBool>) {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let _com = match ComInitGuard::init_mta() {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(%e, "wasapi player: CoInitializeEx failed; audio playback disabled");
+                drain_only(rx, &stop);
+                return;
+            }
+        };
+        let enumerator: IMMDeviceEnumerator =
+            match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!(%e, "wasapi player: IMMDeviceEnumerator unavailable");
+                    drain_only(rx, &stop);
+                    return;
+                }
+            };
+        let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::info!(%e, "wasapi player: no default render endpoint; dropping inbound audio");
+                drain_only(rx, &stop);
+                return;
+            }
+        };
+        let audio_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(%e, "wasapi player: Activate(IAudioClient) failed");
+                drain_only(rx, &stop);
+                return;
+            }
+        };
+        let mix_ptr = match unsafe { audio_client.GetMixFormat() } {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(%e, "wasapi player: GetMixFormat failed");
+                drain_only(rx, &stop);
+                return;
+            }
+        };
+        let _mix_guard = MixFormatGuard(mix_ptr);
+        let Some(mix) = (unsafe { parse_mix_format(mix_ptr) }) else {
+            tracing::warn!("wasapi player: unsupported mix format; dropping inbound audio");
+            drain_only(rx, &stop);
+            return;
+        };
+
+        if let Err(e) = unsafe {
+            audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                0,
+                1_600_000, // 160 ms buffer absorbs wireless/TCP arrival bursts
+                0,
+                mix_ptr,
+                None,
+            )
+        } {
+            tracing::warn!(%e, "wasapi player: Initialize failed");
+            drain_only(rx, &stop);
+            return;
+        }
+        let buffer_frames = match unsafe { audio_client.GetBufferSize() } {
+            Ok(n) => n,
+            Err(_) => {
+                drain_only(rx, &stop);
+                return;
+            }
+        };
+        let render_client: IAudioRenderClient = match unsafe { audio_client.GetService() } {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(%e, "wasapi player: GetService(IAudioRenderClient) failed");
+                drain_only(rx, &stop);
+                return;
+            }
+        };
+        if let Err(e) = unsafe { audio_client.Start() } {
+            tracing::warn!(%e, "wasapi player: Start failed");
+            drain_only(rx, &stop);
+            return;
+        }
+        tracing::info!(
+            rate = mix.sample_rate,
+            channels = mix.channels,
+            is_float = mix.is_float,
+            buffer_frames,
+            "wasapi player started"
+        );
+
+        drive_audio_player_loop(rx, &stop, mix, |src, remaining| {
+            let padding = match unsafe { audio_client.GetCurrentPadding() } {
+                Ok(p) => p,
+                Err(_) => return RenderWrite::Fatal,
+            };
+            let avail = buffer_frames.saturating_sub(padding) as usize;
+            let write_frames = remaining.min(avail);
+            if write_frames == 0 {
+                return RenderWrite::BufferFull;
+            }
+            let write_bytes = write_frames * mix.frame_bytes;
+            match unsafe { render_client.GetBuffer(write_frames as u32) } {
+                Ok(dst_ptr) => {
+                    if !dst_ptr.is_null() {
+                        // SAFETY: `GetBuffer(write_frames)` returns writable buffer of `write_bytes`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, write_bytes);
+                        }
+                    }
+                    if unsafe { render_client.ReleaseBuffer(write_frames as u32, 0) }.is_err() {
+                        return RenderWrite::Fatal;
+                    }
+                    RenderWrite::Wrote(write_frames)
+                }
+                Err(_) => RenderWrite::Fatal,
+            }
+        });
         let _ = unsafe { audio_client.Stop() };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wasapi_player_drop_exits_quickly_when_buffer_is_full_with_queued_frames() {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_worker = Arc::clone(&attempts);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let mix = MixFormatInfo {
+                sample_rate: 48_000,
+                channels: 2,
+                is_float: false,
+                frame_bytes: 4,
+            };
+
+            let player = WasapiAudioPlayer::start_with_runner(move |rx, stop| {
+                let mut signalled = false;
+                drive_audio_player_loop(rx, &stop, mix, |_src, _remaining| {
+                    attempts_worker.fetch_add(1, Ordering::Relaxed);
+                    if !signalled {
+                        signalled = true;
+                        let _ = entered_tx.send(());
+                    }
+                    RenderWrite::BufferFull
+                });
+            });
+
+            // Fill all 32 sync_channel slots (without stop flag, draining 32 x 40ms = 1.28s).
+            for seq in 1..=32u64 {
+                player.push(ScreenAudioFrame {
+                    seq,
+                    pts_us: seq * 20_000,
+                    sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+                    channels: TARGET_AUDIO_CHANNELS,
+                    codec: AUDIO_CODEC_PCM_S16LE,
+                    pcm: vec![0u8; AUDIO_CHUNK_BYTES],
+                });
+            }
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let started = Instant::now();
+            drop(player);
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(100),
+                "WasapiAudioPlayer::drop took {elapsed:?} instead of exiting promptly on stop"
+            );
+            assert!(
+                attempts.load(Ordering::Relaxed) <= 8,
+                "drop must stop after at most the in-flight frame instead of draining all 32 queued frames"
+            );
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod mac_audio {
     use super::*;
-    use std::collections::VecDeque;
     use std::ffi::{c_char, c_void};
     use std::ptr::{addr_of, addr_of_mut, null, null_mut};
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
@@ -1136,11 +1513,10 @@ mod mac_audio {
         is_float: bool,
         is_non_interleaved: bool,
         started: Instant,
-        seq: u64,
-        pending_pcm: Vec<u8>,
-        tx: tokio::sync::mpsc::Sender<ScreenAudioFrame>,
+        scratch_pcm: Box<[u8]>,
+        ring: Arc<SpscByteRing>,
         stop: Arc<AtomicBool>,
-        telemetry: AudioCallbackTelemetry,
+        telemetry: Arc<AudioCallbackTelemetry>,
     }
 
     unsafe extern "C" fn tap_io_proc(
@@ -1165,22 +1541,23 @@ mod mac_audio {
         }
         let telemetry_enabled = state.telemetry.is_enabled();
         let cb_start = telemetry_enabled.then(Instant::now);
-        let mut alloc_events: u64 = 1; // `slices` Vec::with_capacity(num_buffers)
+        const MAX_IO_BUFFERS: usize = 8;
         let base_ptr = unsafe { addr_of!((*in_input_data).m_buffers).cast::<CaAudioBuffer>() };
-        let mut slices: Vec<&[u8]> = Vec::with_capacity(num_buffers);
-        for i in 0..num_buffers {
+        let mut slices: [&[u8]; MAX_IO_BUFFERS] = [&[]; MAX_IO_BUFFERS];
+        let mut slice_count = 0usize;
+        for i in 0..num_buffers.min(MAX_IO_BUFFERS) {
             let buf = unsafe { *base_ptr.add(i) };
             if !buf.m_data.is_null() && buf.m_data_byte_size > 0 {
-                let s = unsafe {
+                slices[slice_count] = unsafe {
                     std::slice::from_raw_parts(
                         buf.m_data.cast::<u8>(),
                         buf.m_data_byte_size as usize,
                     )
                 };
-                slices.push(s);
+                slice_count += 1;
             }
         }
-        if slices.is_empty() {
+        if slice_count == 0 {
             if let Some(cb_start) = cb_start {
                 let since_start_us = cb_start
                     .saturating_duration_since(state.started)
@@ -1189,46 +1566,22 @@ mod mac_audio {
                 state.telemetry.record_callback(
                     since_start_us,
                     duration_us,
-                    alloc_events,
-                    state.pending_pcm.len() as u64,
+                    0,
+                    state.ring.len() as u64,
                 );
             }
             return 0;
         }
-        let converted = convert_coreaudio_buffers_to_48k_stereo_s16le(
-            &slices,
+        let written = convert_coreaudio_buffers_to_48k_stereo_s16le_into(
+            &slices[..slice_count],
             state.sample_rate,
             state.channels,
             state.is_float,
             state.is_non_interleaved,
+            &mut state.scratch_pcm,
         );
-        if !converted.is_empty() {
-            alloc_events += 1;
-        }
-        state.pending_pcm.extend_from_slice(&converted);
-        let pending_bytes = state.pending_pcm.len() as u64;
-        while state.pending_pcm.len() >= AUDIO_CHUNK_BYTES {
-            let chunk: Vec<u8> = state.pending_pcm.drain(..AUDIO_CHUNK_BYTES).collect();
-            alloc_events += 1;
-            let frame = ScreenAudioFrame {
-                seq: state.seq,
-                pts_us: state.started.elapsed().as_micros() as u64,
-                sample_rate: TARGET_AUDIO_SAMPLE_RATE,
-                channels: TARGET_AUDIO_CHANNELS,
-                codec: AUDIO_CODEC_PCM_S16LE,
-                pcm: chunk,
-            };
-            state.seq = state.seq.saturating_add(1);
-            match state.tx.try_send(frame) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    state.telemetry.record_channel_full_drop();
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    state.stop.store(true, Ordering::Relaxed);
-                    break;
-                }
-            }
+        if written > 0 && !state.ring.push_exact(&state.scratch_pcm[..written]) {
+            state.telemetry.record_channel_full_drop();
         }
         if let Some(cb_start) = cb_start {
             let since_start_us = cb_start
@@ -1238,8 +1591,8 @@ mod mac_audio {
             state.telemetry.record_callback(
                 since_start_us,
                 duration_us,
-                alloc_events,
-                pending_bytes,
+                0,
+                state.ring.len() as u64,
             );
         }
         0
@@ -1473,17 +1826,19 @@ mod mac_audio {
             return;
         }
 
+        let started = Instant::now();
+        let ring = Arc::new(SpscByteRing::with_min_capacity(AUDIO_CHUNK_BYTES * 10));
+        let telemetry = Arc::new(AudioCallbackTelemetry::from_env());
         let state = Box::new(TapIoState {
             sample_rate: asbd.m_sample_rate.round() as u32,
             channels: asbd.m_channels_per_frame.min(u8::MAX as u32) as u8,
             is_float,
             is_non_interleaved,
-            started: Instant::now(),
-            seq: 1,
-            pending_pcm: Vec::with_capacity(AUDIO_CHUNK_BYTES * 2),
-            tx,
+            started,
+            scratch_pcm: vec![0u8; AUDIO_CHUNK_BYTES * 16].into_boxed_slice(),
+            ring: Arc::clone(&ring),
             stop: Arc::clone(&stop),
-            telemetry: AudioCallbackTelemetry::from_env(),
+            telemetry: Arc::clone(&telemetry),
         });
         let state_ptr = Box::into_raw(state);
         let mut io_proc_id: *mut c_void = null_mut();
@@ -1502,8 +1857,37 @@ mod mac_audio {
 
         let start_status = unsafe { AudioDeviceStart(agg_id, io_proc_id) };
         if start_status == 0 {
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(20));
+            let mut seq: u64 = 1;
+            while !stop.load(Ordering::Acquire) {
+                while ring.len() >= AUDIO_CHUNK_BYTES && !stop.load(Ordering::Acquire) {
+                    let mut chunk = vec![0u8; AUDIO_CHUNK_BYTES];
+                    if ring.pop(&mut chunk) < AUDIO_CHUNK_BYTES {
+                        break;
+                    }
+                    let frame = ScreenAudioFrame {
+                        seq,
+                        pts_us: started.elapsed().as_micros() as u64,
+                        sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+                        channels: TARGET_AUDIO_CHANNELS,
+                        codec: AUDIO_CODEC_PCM_S16LE,
+                        pcm: chunk,
+                    };
+                    seq = seq.saturating_add(1);
+                    match tx.try_send(frame) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            telemetry.record_channel_full_drop();
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
             let _ = unsafe { AudioDeviceStop(agg_id, io_proc_id) };
         } else {
@@ -1541,7 +1925,7 @@ mod mac_audio {
     }
 
     struct PlayerShared {
-        buf: Mutex<VecDeque<u8>>,
+        ring: SpscByteRing,
         stopped: AtomicBool,
         started: Instant,
         telemetry: AudioCallbackTelemetry,
@@ -1562,7 +1946,7 @@ mod mac_audio {
             return;
         }
         let shared = unsafe { &*(in_user_data as *const PlayerShared) };
-        if shared.stopped.load(Ordering::Relaxed) {
+        if shared.stopped.load(Ordering::Acquire) {
             return;
         }
         let telemetry_enabled = shared.telemetry.is_enabled();
@@ -1572,25 +1956,12 @@ mod mac_audio {
         let data_ptr = unsafe { (*in_buf).m_audio_data.cast::<u8>() };
         if cap > 0 && !data_ptr.is_null() {
             let out = unsafe { std::slice::from_raw_parts_mut(data_ptr, cap) };
-            if let Ok(mut q) = shared.buf.lock() {
-                if telemetry_enabled {
-                    pending_bytes = q.len() as u64;
-                }
-                let avail = q.len().min(cap);
-                for slot in out.iter_mut().take(avail) {
-                    *slot = q.pop_front().unwrap_or(0);
-                }
-                if avail < cap {
-                    out[avail..].fill(0);
-                    if telemetry_enabled {
-                        shared.telemetry.record_underrun((cap - avail) as u64);
-                    }
-                }
-            } else {
-                out.fill(0);
-                if telemetry_enabled {
-                    shared.telemetry.record_underrun(cap as u64);
-                }
+            if telemetry_enabled {
+                pending_bytes = shared.ring.len() as u64;
+            }
+            let read = shared.ring.pop_or_zero(out);
+            if read < cap && telemetry_enabled {
+                shared.telemetry.record_underrun((cap - read) as u64);
             }
             unsafe { (*in_buf).m_audio_data_byte_size = cap as u32 };
         }
@@ -1620,7 +1991,7 @@ mod mac_audio {
 
         pub fn start() -> Self {
             let shared = Arc::new(PlayerShared {
-                buf: Mutex::new(VecDeque::with_capacity(AUDIO_CHUNK_BYTES * 8)),
+                ring: SpscByteRing::with_min_capacity(AUDIO_CHUNK_BYTES * 10),
                 stopped: AtomicBool::new(false),
                 started: Instant::now(),
                 telemetry: AudioCallbackTelemetry::from_env(),
@@ -1687,7 +2058,7 @@ mod mac_audio {
         }
 
         pub fn push(&self, frame: ScreenAudioFrame) {
-            if self.aq.is_none() || self.shared.stopped.load(Ordering::Relaxed) {
+            if self.aq.is_none() || self.shared.stopped.load(Ordering::Acquire) {
                 return;
             }
             let converted;
@@ -1707,25 +2078,15 @@ mod mac_audio {
             if pcm.is_empty() {
                 return;
             }
-            let Ok(mut q) = self.shared.buf.lock() else {
-                return;
-            };
-            const MAX_CAP: usize = AUDIO_CHUNK_BYTES * 10;
-            if q.len() + pcm.len() > MAX_CAP {
-                let drop_len = (q.len() + pcm.len()) - MAX_CAP;
-                let n = drop_len.min(q.len());
-                q.drain(..n);
-                if self.shared.telemetry.is_enabled() {
-                    self.shared.telemetry.record_overflow_drop(n as u64);
-                }
+            if !self.shared.ring.push_exact(pcm) && self.shared.telemetry.is_enabled() {
+                self.shared.telemetry.record_overflow_drop(pcm.len() as u64);
             }
-            q.extend(pcm);
         }
     }
 
     impl Drop for DesktopAudioPlayer {
         fn drop(&mut self) {
-            self.shared.stopped.store(true, Ordering::Relaxed);
+            self.shared.stopped.store(true, Ordering::Release);
             if let Some(SendAq(aq)) = self.aq.take() {
                 unsafe {
                     let _ = AudioQueueStop(aq, 1);
@@ -2042,5 +2403,172 @@ mod tests {
         assert_eq!(snap.underrun_callbacks, total_calls);
         assert_eq!(snap.underrun_silence_bytes, total_calls * 128);
         assert_eq!(snap.overflow_drop_bytes, total_calls * 256);
+    }
+
+    #[test]
+    fn spsc_ring_capacity_is_power_of_two_and_meets_minimum() {
+        let ring = SpscByteRing::with_min_capacity(AUDIO_CHUNK_BYTES * 10);
+        assert!(ring.capacity().is_power_of_two());
+        assert!(ring.capacity() >= AUDIO_CHUNK_BYTES * 10);
+        assert!(ring.is_empty());
+        assert_eq!(ring.len(), 0);
+    }
+
+    #[test]
+    fn spsc_ring_wrap_around_preserves_byte_order() {
+        let ring = SpscByteRing::with_min_capacity(64);
+        assert_eq!(ring.capacity(), 64);
+
+        let first: Vec<u8> = (0..48u8).collect();
+        assert_eq!(ring.push(&first), 48);
+        assert_eq!(ring.len(), 48);
+
+        let mut out1 = vec![0u8; 40];
+        assert_eq!(ring.pop(&mut out1), 40);
+        assert_eq!(out1, &first[..40]);
+        assert_eq!(ring.len(), 8);
+
+        // Next write wraps across the end of the 64-byte slice.
+        let second: Vec<u8> = (100..150u8).collect();
+        assert_eq!(ring.push(&second), 50);
+        assert_eq!(ring.len(), 58);
+
+        let mut out2 = vec![0u8; 58];
+        assert_eq!(ring.pop(&mut out2), 58);
+        assert_eq!(&out2[..8], &first[40..48]);
+        assert_eq!(&out2[8..], &second[..]);
+        assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn spsc_ring_full_drop_bounds_buffer_and_keeps_existing_data() {
+        let ring = SpscByteRing::with_min_capacity(16);
+        assert_eq!(ring.capacity(), 16);
+
+        let init: Vec<u8> = (1..=12u8).collect();
+        assert!(ring.push_exact(&init));
+        // Only 4 bytes free: push_exact drops the 8-byte frame cleanly without splitting.
+        let oversized = [99u8; 8];
+        assert!(!ring.push_exact(&oversized));
+        assert_eq!(ring.len(), 12);
+
+        // Partial `push` writes up to remaining capacity (4 bytes) and drops the rest.
+        let tail = [20u8, 21, 22, 23, 24, 25];
+        assert_eq!(ring.push(&tail), 4);
+        assert_eq!(ring.len(), 16);
+        assert_eq!(ring.push(&[77u8; 4]), 0);
+
+        let mut out = [0u8; 16];
+        assert_eq!(ring.pop(&mut out), 16);
+        assert_eq!(&out[..12], &init[..]);
+        assert_eq!(&out[12..], &[20u8, 21, 22, 23]);
+        assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn spsc_ring_underflow_silence_zero_fills_missing_tail() {
+        let ring = SpscByteRing::with_min_capacity(32);
+
+        let mut empty_buf = [0xFFu8; 16];
+        assert_eq!(ring.pop_or_zero(&mut empty_buf), 0);
+        assert_eq!(empty_buf, [0u8; 16]);
+
+        let data = [1u8, 2, 3, 4, 5, 6];
+        assert_eq!(ring.push(&data), 6);
+        let mut partial_buf = [0xAAu8; 16];
+        assert_eq!(ring.pop_or_zero(&mut partial_buf), 6);
+        assert_eq!(&partial_buf[..6], &data);
+        assert_eq!(&partial_buf[6..], &[0u8; 10]);
+    }
+
+    #[test]
+    fn spsc_ring_concurrent_producer_consumer_preserves_stream() {
+        use std::sync::Arc;
+
+        let ring = Arc::new(SpscByteRing::with_min_capacity(AUDIO_CHUNK_BYTES * 10));
+        let total_bytes = 512 * 1024usize;
+        let producer_ring = Arc::clone(&ring);
+
+        let producer = std::thread::spawn(move || {
+            let mut sent = 0usize;
+            let mut chunk = [0u8; 1_536];
+            while sent < total_bytes {
+                let n = chunk.len().min(total_bytes - sent);
+                for (i, slot) in chunk[..n].iter_mut().enumerate() {
+                    *slot = ((sent + i).wrapping_mul(31) ^ ((sent + i) >> 8)) as u8;
+                }
+                let wrote = producer_ring.push(&chunk[..n]);
+                if wrote == 0 {
+                    std::thread::yield_now();
+                } else {
+                    sent += wrote;
+                }
+            }
+        });
+
+        let mut received = 0usize;
+        let mut scratch = [0u8; 1_024];
+        while received < total_bytes {
+            let n = ring.pop(&mut scratch);
+            if n == 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            for (i, &b) in scratch[..n].iter().enumerate() {
+                let idx = received + i;
+                let expected = (idx.wrapping_mul(31) ^ (idx >> 8)) as u8;
+                assert_eq!(b, expected, "mismatch at byte {idx}");
+            }
+            received += n;
+        }
+        producer.join().expect("producer panicked");
+        assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn zero_alloc_coreaudio_converter_matches_allocating_converter() {
+        let mut l_plane = Vec::new();
+        let mut r_plane = Vec::new();
+        for i in 0..480 {
+            let v = ((i as f32) / 480.0) - 0.5;
+            l_plane.extend_from_slice(&v.to_le_bytes());
+            r_plane.extend_from_slice(&(-v).to_le_bytes());
+        }
+        let expected_planar = convert_coreaudio_buffers_to_48k_stereo_s16le(
+            &[&l_plane, &r_plane],
+            48_000,
+            2,
+            true,
+            true,
+        );
+        let mut out_planar = vec![0u8; expected_planar.len() + 64];
+        let written_planar = convert_coreaudio_buffers_to_48k_stereo_s16le_into(
+            &[&l_plane, &r_plane],
+            48_000,
+            2,
+            true,
+            true,
+            &mut out_planar,
+        );
+        assert_eq!(written_planar, expected_planar.len());
+        assert_eq!(&out_planar[..written_planar], &expected_planar[..]);
+
+        let mut mono = Vec::with_capacity(441 * 2);
+        for i in 0..441i16 {
+            mono.extend_from_slice(&(i * 25).to_le_bytes());
+        }
+        let expected_mono =
+            convert_coreaudio_buffers_to_48k_stereo_s16le(&[&mono], 44_100, 1, false, false);
+        let mut out_mono = vec![0u8; expected_mono.len() + 64];
+        let written_mono = convert_coreaudio_buffers_to_48k_stereo_s16le_into(
+            &[&mono],
+            44_100,
+            1,
+            false,
+            false,
+            &mut out_mono,
+        );
+        assert_eq!(written_mono, expected_mono.len());
+        assert_eq!(&out_mono[..written_mono], &expected_mono[..]);
     }
 }

@@ -838,6 +838,91 @@ impl Drop for InFlightResetGuard {
     }
 }
 
+/// Restarts the desktop shell if it was stopped for an installer and the
+/// installer fails, times out, or its future is cancelled before completion.
+#[cfg(any(windows, target_os = "macos", test))]
+struct ShellRelaunchGuard<F: FnOnce()> {
+    relaunch: Option<F>,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl<F: FnOnce()> ShellRelaunchGuard<F> {
+    fn new(was_running: bool, relaunch: F) -> Self {
+        Self {
+            relaunch: was_running.then_some(relaunch),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn trigger_now(&mut self) {
+        if let Some(f) = self.relaunch.take() {
+            f();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn disarm(&mut self) {
+        self.relaunch = None;
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl<F: FnOnce()> Drop for ShellRelaunchGuard<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.relaunch.take() {
+            f();
+        }
+    }
+}
+
+struct PartFileGuard<'a> {
+    path: Option<&'a Path>,
+}
+
+impl<'a> PartFileGuard<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartFileGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+struct MonitorStopGuard {
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+impl MonitorStopGuard {
+    async fn finish(mut self, handle: tokio::task::JoinHandle<()>) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        self.abort = None;
+        let _ = handle.await;
+    }
+}
+
+impl Drop for MonitorStopGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(abort) = self.abort.take() {
+            abort.abort();
+        }
+    }
+}
+
 impl Node {
     pub fn update_status_v1(&self) -> UpdateStatus {
         let cfg = self
@@ -1172,7 +1257,22 @@ impl Node {
         let _guard = InFlightResetGuard {
             node: self.clone_handle(),
         };
+        let mut stop = self.shared.shutdown.subscribe();
+        tokio::select! {
+            biased;
+            _ = super::wait_for_shutdown(&mut stop) => {
+                self.set_update_phase_error("update aborted: node shutting down".to_string());
+            }
+            _ = self.run_update_apply_inner(explicit_tag, include_shell, force) => {}
+        }
+    }
 
+    async fn run_update_apply_inner(
+        &self,
+        explicit_tag: Option<String>,
+        include_shell: bool,
+        force: bool,
+    ) {
         let spec = match current_platform_spec() {
             Ok(s) => s,
             Err(reason) => {
@@ -1634,7 +1734,11 @@ impl Node {
             .await
         {
             Ok(()) => Ok(()),
-            Err((code, err)) if proxy.is_some() && curl_retryable_with_direct(code) => {
+            Err((code, err))
+                if proxy.is_some()
+                    && curl_retryable_with_direct(code)
+                    && !*self.shared.shutdown.borrow() =>
+            {
                 debug!(%url, %err, "asset download via proxy failed; retrying direct");
                 self.download_asset_once(url, dest, base_bytes, allow_http_loopback, None)
                     .await
@@ -1664,6 +1768,11 @@ impl Node {
             ));
         }
         let _ = std::fs::remove_file(&part_path);
+        let mut stop = self.shared.shutdown.subscribe();
+        if *stop.borrow() {
+            return Err((None, "update aborted: node shutting down".to_string()));
+        }
+        let mut part_guard = PartFileGuard::new(&part_path);
 
         let mut cmd = Command::new(system_curl_path());
         cmd.kill_on_drop(true);
@@ -1739,19 +1848,30 @@ impl Node {
             }
         });
 
-        let output = child.wait_with_output().await;
-        let _ = stop_tx.send(());
-        let _ = monitor.await;
+        let monitor_guard = MonitorStopGuard {
+            stop_tx: Some(stop_tx),
+            abort: Some(monitor.abort_handle()),
+        };
 
-        let output = match output {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = std::fs::remove_file(&part_path);
+        let wait_res = tokio::select! {
+            biased;
+            _ = super::wait_for_shutdown(&mut stop) => {
+                Err("update aborted: node shutting down".to_string())
+            }
+            output = child.wait_with_output() => Ok(output),
+        };
+        monitor_guard.finish(monitor).await;
+
+        let output = match wait_res {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
                 return Err((None, format!("wait curl download: {e}")));
+            }
+            Err(abort_msg) => {
+                return Err((None, abort_msg));
             }
         };
         if !output.status.success() {
-            let _ = std::fs::remove_file(&part_path);
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let code = output.status.code();
             return Err((
@@ -1765,9 +1885,9 @@ impl Node {
         }
 
         if let Err(e) = std::fs::rename(&part_path, dest) {
-            let _ = std::fs::remove_file(&part_path);
             return Err((None, format!("finalize downloaded asset: {e}")));
         }
+        part_guard.defuse();
         Ok(())
     }
 
@@ -2102,6 +2222,33 @@ fn strip_win_verbatim_prefix(raw: &str) -> String {
 const WINDOWS_SHELL_IMAGE_NAMES: [&str; 2] = ["tetherly-shell.exe", "TETHER~1.EXE"];
 
 #[cfg(windows)]
+fn relaunch_windows_shell() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let shell_exe = PathBuf::from(pf)
+            .join("Tetherly")
+            .join("tetherly-shell.exe");
+        if shell_exe.is_file() {
+            let shell_str = shell_exe.to_string_lossy().into_owned();
+            let line = format!("{} --minimized", crate::platform::quote_win_arg(&shell_str));
+            if crate::cred::process_runs_as_local_system() {
+                if let Ok(child) = crate::platform::spawn_as_console_user(&shell_str, &line, &[]) {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(child.thread);
+                        windows_sys::Win32::Foundation::CloseHandle(child.process);
+                    }
+                }
+            } else {
+                use std::os::windows::process::CommandExt;
+                let mut c = std::process::Command::new(&shell_exe);
+                c.arg("--minimized").creation_flags(CREATE_NO_WINDOW);
+                let _ = c.spawn();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 async fn install_windows_shell_msi(
     msi_src: &Path,
     tag: &str,
@@ -2125,6 +2272,9 @@ async fn install_windows_shell_msi(
             kill_cmd.kill_on_drop(true).creation_flags(CREATE_NO_WINDOW);
             let _ = kill_cmd.args(["/IM", image_name, "/F"]).output().await;
         }
+    }
+    let mut relaunch_guard = ShellRelaunchGuard::new(was_shell_running, relaunch_windows_shell);
+    if was_shell_running {
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
@@ -2179,32 +2329,7 @@ async fn install_windows_shell_msi(
         ));
     }
 
-    if was_shell_running {
-        if let Some(pf) = std::env::var_os("ProgramFiles") {
-            let shell_exe = PathBuf::from(pf)
-                .join("Tetherly")
-                .join("tetherly-shell.exe");
-            if shell_exe.is_file() {
-                let shell_str = shell_exe.to_string_lossy().into_owned();
-                let line = format!("{} --minimized", crate::platform::quote_win_arg(&shell_str));
-                if crate::cred::process_runs_as_local_system() {
-                    if let Ok(child) =
-                        crate::platform::spawn_as_console_user(&shell_str, &line, &[])
-                    {
-                        unsafe {
-                            windows_sys::Win32::Foundation::CloseHandle(child.thread);
-                            windows_sys::Win32::Foundation::CloseHandle(child.process);
-                        }
-                    }
-                } else {
-                    use std::os::windows::process::CommandExt;
-                    let mut c = std::process::Command::new(&shell_exe);
-                    c.arg("--minimized").creation_flags(CREATE_NO_WINDOW);
-                    let _ = c.spawn();
-                }
-            }
-        }
-    }
+    relaunch_guard.trigger_now();
     Ok(())
 }
 
@@ -2233,6 +2358,13 @@ async fn is_windows_process_running(image_name: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn relaunch_macos_shell() {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .args(["-a", MACOS_SHELL_APP_PATH, "--args", "--minimized"])
+        .spawn();
+}
+
+#[cfg(target_os = "macos")]
 async fn install_macos_shell_dmg(
     dmg_path: &Path,
     tag: &str,
@@ -2250,6 +2382,9 @@ async fn install_macos_shell_dmg(
             .args(["-x", "tetherly-shell"])
             .output()
             .await;
+    }
+    let mut relaunch_guard = ShellRelaunchGuard::new(was_running, relaunch_macos_shell);
+    if was_running {
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
@@ -2353,6 +2488,7 @@ async fn install_macos_shell_dmg(
         .await;
 
     if was_running {
+        relaunch_guard.disarm();
         let _ = Command::new("/usr/bin/open")
             .args(["-a", MACOS_SHELL_APP_PATH, "--args", "--minimized"])
             .output()
@@ -3153,5 +3289,231 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ../escape.exe\
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_relaunch_guard_restarts_only_when_previously_running_and_not_disarmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. Installer error / early return relaunches once when shell was running.
+        let count = Arc::new(AtomicUsize::new(0));
+        {
+            let c = Arc::clone(&count);
+            let _guard = ShellRelaunchGuard::new(true, move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+            // Simulates early `?` error return before reaching end of function.
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // 2. Explicit trigger_now on success launches once and does not repeat on Drop.
+        let count_ok = Arc::new(AtomicUsize::new(0));
+        {
+            let c = Arc::clone(&count_ok);
+            let mut guard = ShellRelaunchGuard::new(true, move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+            guard.trigger_now();
+            assert_eq!(count_ok.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(count_ok.load(Ordering::SeqCst), 1);
+
+        // 3. Disarm suppresses Drop relaunch when caller runs async launch itself.
+        let count_disarm = Arc::new(AtomicUsize::new(0));
+        {
+            let c = Arc::clone(&count_disarm);
+            let mut guard = ShellRelaunchGuard::new(true, move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+            guard.disarm();
+        }
+        assert_eq!(count_disarm.load(Ordering::SeqCst), 0);
+
+        // 4. Not running beforehand never triggers relaunch on failure or drop.
+        let count_idle = Arc::new(AtomicUsize::new(0));
+        {
+            let c = Arc::clone(&count_idle);
+            let _guard = ShellRelaunchGuard::new(false, move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(count_idle.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn updater_shutdown_cancels_download_cleans_part_releases_in_flight_and_emits_sse() {
+        let _lock = UPDATE_TEST_ENV_LOCK.lock().await;
+        let spec = current_platform_spec().expect("supported test host");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let base_srv = base.clone();
+        let daemon_asset = spec.daemon_asset.to_string();
+        let (dl_started_tx, dl_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let dl_started_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(dl_started_tx)));
+
+        let srv = tokio::spawn(async move {
+            let mut held_download_sock = None;
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+
+                if path == "/releases/latest" {
+                    let json = serde_json::json!({
+                        "tag_name": "v99.0.0",
+                        "html_url": "https://github.com/dengyie/tetherly/releases/tag/v99.0.0",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "SHA256SUMS",
+                                "browser_download_url": format!("{base_srv}/download/v99.0.0/SHA256SUMS"),
+                                "size": 120
+                            },
+                            {
+                                "name": daemon_asset,
+                                "browser_download_url": format!("{base_srv}/download/v99.0.0/{daemon_asset}"),
+                                "size": 10_485_760
+                            }
+                        ]
+                    })
+                    .to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                } else if path == "/download/v99.0.0/SHA256SUMS" {
+                    let txt = format!("{}  ./{daemon_asset}\n", "a".repeat(64));
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        txt.len(),
+                        txt
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                } else if path == format!("/download/v99.0.0/{daemon_asset}") {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&[0x55u8; 4096]).await;
+                    let _ = sock.flush().await;
+                    if let Some(tx) = dl_started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    held_download_sock = Some(sock);
+                    break;
+                }
+            }
+            // Keep stalled socket open until test drops server or completes.
+            if let Some(_sock) = held_download_sock {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("updater-shutdown-abort");
+        let mut events = node.subscribe();
+        let _env = EnvOverrideGuard::set(&base);
+
+        node.start_update_apply(UpdateApplyRequest {
+            tag: None,
+            include_shell: Some(false),
+            force: Some(false),
+        })
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), dl_started_rx)
+            .await
+            .expect("download must begin")
+            .unwrap();
+
+        let part_path = dir
+            .join("updates")
+            .join("release-v99.0.0")
+            .join(format!("{}.part", spec.daemon_asset));
+        // Give curl a brief moment to open/write the `.part` file.
+        for _ in 0..40 {
+            if part_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        node.shutdown();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let done = {
+                    let st = node.shared.update_state.lock().expect("update_state");
+                    !st.in_flight && st.phase == UpdatePhase::Error
+                };
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("shutdown must abort in-flight update and release in_flight promptly");
+
+        assert!(
+            !part_path.exists(),
+            "aborted download must clean up .part file {}",
+            part_path.display()
+        );
+        let st = node.update_status_v1();
+        assert_eq!(st.phase, UpdatePhase::Error);
+        assert!(
+            st.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("shutting down")),
+            "unexpected last_error: {:?}",
+            st.last_error
+        );
+
+        // Verify `update_status_changed` SSE diagnostic payload shape.
+        let mut saw_error_sse = false;
+        while let Ok(ev) = events.try_recv() {
+            if let Some(payload) = crate::apiv1::project::diagnostic_payload(&ev) {
+                if payload.get("kind").and_then(|v| v.as_str()) == Some("update_status_changed")
+                    && payload.get("phase").and_then(|v| v.as_str()) == Some("error")
+                {
+                    assert_eq!(
+                        payload.get("latest_tag").and_then(|v| v.as_str()),
+                        Some("v99.0.0")
+                    );
+                    assert!(payload.get("bytes_downloaded").is_some());
+                    assert_eq!(
+                        payload.get("bytes_total").and_then(|v| v.as_u64()),
+                        Some(10_485_760)
+                    );
+                    assert!(payload
+                        .get("last_error")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains("shutting down")));
+                    saw_error_sse = true;
+                }
+            }
+        }
+        assert!(
+            saw_error_sse,
+            "expected update_status_changed SSE error diagnostic event"
+        );
+
+        drop(_env);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1565,10 +1565,12 @@ impl Node {
             };
             // Drop synchronous OS audio threads off async workers after releasing
             // `screen_peer` ownership.
-            let _ = tokio::task::spawn_blocking(move || {
-                let _cleanup = (audio_capture, audio_player);
-            })
-            .await;
+            if audio_capture.is_some() || audio_player.is_some() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _cleanup = (audio_capture, audio_player);
+                })
+                .await;
+            }
             if still_active {
                 node.shared.screen_privacy_last_change_us.store(
                     node.shared.clock.unix_us(),
@@ -3850,95 +3852,115 @@ impl Node {
                     }
                 }
             }
+            node.teardown_screen_client_session(
+                &peer_id,
+                close_reason,
+                my_client_gen,
+                &mut receiver,
+                audio_player,
+            )
+            .await;
+        });
+    }
+
+    async fn teardown_screen_client_session<T: Send + 'static>(
+        &self,
+        peer_id: &DeviceId,
+        close_reason: &str,
+        my_client_gen: u64,
+        receiver: &mut ScreenReceiver,
+        audio_player: Option<T>,
+    ) {
+        receiver.on_peer_gone();
+        let final_playout_stats = receiver.playout_stats();
+        let final_cursor_stats = receiver.cursor_stats();
+        let final_rx_stats = receiver.stats();
+        tracing::info!(
+            peer = %peer_id,
+            reason = close_reason,
+            frames_received = final_rx_stats.received,
+            "screen viewer session closed"
+        );
+        let final_seq_trace = receiver.trace_pairs();
+        let final_sync_stats = receiver.sync_stats();
+        // Receiver state is session-owned too: a stale client must not
+        // reset adaptive/privacy disclosure state for a replacement.
+        let still_newest_client = {
+            let _registration = self.shared.screen_registration.lock().await;
+            let current = self
+                .shared
+                .screen_session_gen
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if current == my_client_gen {
+                *self
+                    .shared
+                    .screen_playout_stats
+                    .lock()
+                    .expect("playout stats") = final_playout_stats;
+                *self
+                    .shared
+                    .screen_cursor_stats
+                    .lock()
+                    .expect("cursor stats") = final_cursor_stats;
+                *self.shared.screen_rx_stats.lock().expect("screen rx") = final_rx_stats;
+                *self.shared.screen_seq_trace.lock().expect("seq trace") = final_seq_trace;
+                *self.shared.screen_sync_stats.lock().expect("sync stats") = final_sync_stats;
+                *self.shared.screen_peer.lock().expect("screen_peer") = None;
+                *self.shared.screen_ctl.lock().await = None;
+                *self.shared.screen_client_out.lock().await = None;
+                self.shared
+                    .screen_privacy_enabled
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.shared
+                    .screen_privacy_lock_input
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.shared
+                    .screen_peer_recording
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.shared
+                    .screen_peer_watermark_enforced
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                *self
+                    .shared
+                    .screen_remote_displays
+                    .lock()
+                    .expect("remote_displays") = None;
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(player) = audio_player {
             let _ = tokio::task::spawn_blocking(move || {
-                let _cleanup = audio_player;
+                drop(player);
             })
             .await;
-            receiver.on_peer_gone();
-            let final_playout_stats = receiver.playout_stats();
-            let final_cursor_stats = receiver.cursor_stats();
-            let final_rx_stats = receiver.stats();
-            tracing::info!(
-                peer = %peer_id,
-                reason = close_reason,
-                frames_received = final_rx_stats.received,
-                "screen viewer session closed"
+        }
+        if still_newest_client {
+            self.shared
+                .screen_bitrate_applied
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.shared
+                .screen_fps_applied
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.shared
+                .screen_scale_applied
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.shared
+                .screen_profile_applied
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.shared.screen_privacy_last_change_us.store(
+                self.shared.clock.unix_us(),
+                std::sync::atomic::Ordering::Relaxed,
             );
-            let final_seq_trace = receiver.trace_pairs();
-            let final_sync_stats = receiver.sync_stats();
-            // Receiver state is session-owned too: a stale client must not
-            // reset adaptive/privacy disclosure state for a replacement.
-            let still_newest_client = {
-                let _registration = node.shared.screen_registration.lock().await;
-                let current = node
-                    .shared
-                    .screen_session_gen
-                    .load(std::sync::atomic::Ordering::SeqCst);
-                if current == my_client_gen {
-                    *node
-                        .shared
-                        .screen_playout_stats
-                        .lock()
-                        .expect("playout stats") = final_playout_stats;
-                    *node
-                        .shared
-                        .screen_cursor_stats
-                        .lock()
-                        .expect("cursor stats") = final_cursor_stats;
-                    *node.shared.screen_rx_stats.lock().expect("screen rx") = final_rx_stats;
-                    *node.shared.screen_seq_trace.lock().expect("seq trace") = final_seq_trace;
-                    *node.shared.screen_sync_stats.lock().expect("sync stats") = final_sync_stats;
-                    *node.shared.screen_peer.lock().expect("screen_peer") = None;
-                    *node.shared.screen_ctl.lock().await = None;
-                    *node.shared.screen_client_out.lock().await = None;
-                    node.shared
-                        .screen_privacy_enabled
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    node.shared
-                        .screen_privacy_lock_input
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    node.shared
-                        .screen_peer_recording
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    node.shared
-                        .screen_peer_watermark_enforced
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    *node
-                        .shared
-                        .screen_remote_displays
-                        .lock()
-                        .expect("remote_displays") = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if still_newest_client {
-                node.shared
-                    .screen_bitrate_applied
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                node.shared
-                    .screen_fps_applied
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                node.shared
-                    .screen_scale_applied
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                node.shared
-                    .screen_profile_applied
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                node.shared.screen_privacy_last_change_us.store(
-                    node.shared.clock.unix_us(),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                node.shared.screen_sink.close();
-                node.reset_screen_frame_buffers();
-                let audio_st = node.shared.screen_audio();
-                audio_st.frames_rx.store(0, Ordering::Relaxed);
-                audio_st.frames_tx.store(0, Ordering::Relaxed);
-                let _ = node.cleanup_stale_reverse_mirror_for_peer(&peer_id, close_reason);
-                node.emit(UiEvent::screen_state_changed("idle", false, None));
-            }
-        });
+            self.shared.screen_sink.close();
+            self.reset_screen_frame_buffers();
+            let audio_st = self.shared.screen_audio();
+            audio_st.frames_rx.store(0, Ordering::Relaxed);
+            audio_st.frames_tx.store(0, Ordering::Relaxed);
+            let _ = self.cleanup_stale_reverse_mirror_for_peer(peer_id, close_reason);
+            self.emit(UiEvent::screen_state_changed("idle", false, None));
+        }
     }
 
     pub(super) fn cleanup_stale_reverse_mirror_for_peer(
@@ -7430,7 +7452,7 @@ mod wave2_track1_tests {
         assert!(sw_err.to_string().contains("not found"), "{sw_err}");
 
         // Stopping clears remote displays on disconnect.
-        let _ = viewer.screen_stop_reported().await;
+        viewer.screen_stop_reported().await.unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while viewer
             .shared
@@ -7445,6 +7467,8 @@ mod wave2_track1_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
+        host.shutdown();
+        viewer.shutdown();
         let _ = std::fs::remove_dir_all(&dir_h);
         let _ = std::fs::remove_dir_all(&dir_v);
     }
@@ -8084,6 +8108,106 @@ mod wave2_track1_tests {
 
         let _ = viewer.screen_stop_reported().await;
         let _ = std::fs::remove_dir_all(&dir_h);
+        let _ = std::fs::remove_dir_all(&dir_v);
+    }
+
+    #[tokio::test]
+    async fn attach_screen_client_clears_remote_displays_before_slow_audio_drop_finishes() {
+        struct SlowAudioDrop {
+            entered_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_rx: Option<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl Drop for SlowAudioDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    let _ = rx.recv();
+                }
+            }
+        }
+
+        let (viewer, dir_v) = start_test_node("slow-audio-drop");
+        let peer_id = DeviceId::from_id_pk(&[88u8; 32]);
+        let my_client_gen = viewer
+            .shared
+            .screen_session_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let (ctl_tx, _ctl_rx) = mpsc::channel::<ControlMsg>(4);
+        let (client_frame_tx, _client_frame_rx) = mpsc::channel::<InnerFrame>(4);
+        *viewer.shared.screen_ctl.lock().await = Some(ctl_tx);
+        *viewer.shared.screen_client_out.lock().await = Some(client_frame_tx);
+        *viewer.shared.screen_peer.lock().expect("screen_peer") = Some(peer_id.clone());
+        *viewer
+            .shared
+            .screen_remote_displays
+            .lock()
+            .expect("remote_displays") = Some((
+            1,
+            vec![ScreenDisplayInfo::new(
+                1, "Remote", 1920, 1080, 100, true, false,
+            )],
+        ));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slow_audio = SlowAudioDrop {
+            entered_tx: Some(entered_tx),
+            release_rx: Some(release_rx),
+        };
+        let mut receiver =
+            ScreenReceiver::with_playout_mode(tetherly_core::ScreenPlayoutMode::Adaptive);
+
+        let viewer_handle = viewer.clone_handle();
+        let peer_clone = peer_id.clone();
+        let teardown_task = tokio::spawn(async move {
+            viewer_handle
+                .teardown_screen_client_session(
+                    &peer_clone,
+                    "recv_error",
+                    my_client_gen,
+                    &mut receiver,
+                    Some(slow_audio),
+                )
+                .await;
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv().expect("slow audio drop must enter");
+        })
+        .await
+        .unwrap();
+
+        // While the slow audio player drop is still blocked, screen_registration
+        // must already be released and remote displays/peer/channels cleared.
+        assert!(
+            viewer.shared.screen_registration.try_lock().is_ok(),
+            "screen_registration must be released before slow audio drop"
+        );
+        assert!(
+            viewer
+                .shared
+                .screen_remote_displays
+                .lock()
+                .expect("remote_displays")
+                .is_none(),
+            "screen_remote_displays must be cleared before slow audio drop finishes"
+        );
+        assert!(viewer
+            .shared
+            .screen_peer
+            .lock()
+            .expect("screen_peer")
+            .is_none());
+        assert!(viewer.shared.screen_ctl.lock().await.is_none());
+        assert!(viewer.shared.screen_client_out.lock().await.is_none());
+
+        let _ = release_tx.send(());
+        teardown_task.await.unwrap();
+        viewer.shutdown();
         let _ = std::fs::remove_dir_all(&dir_v);
     }
 }
