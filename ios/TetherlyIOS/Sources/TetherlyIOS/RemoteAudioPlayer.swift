@@ -5,17 +5,49 @@ import Foundation
 import TetherlyIOSCore
 
 /// Coordinates shared `AVAudioSession` activation across `RemoteAudioPlayer` and
-/// `MirrorBackgroundKeepalive` so stopping one consumer never breaks another active consumer.
+/// `MirrorBackgroundKeepalive` via a serialized queue so stopping one consumer never
+/// breaks another active consumer and session IPC never runs under consumer locks.
 internal enum TetherlyAudioSessionCoordinator {
     static let remoteDesktopClientID = "remote-desktop-audio"
-    private static let lock = NSLock()
-    private static var activeClients = Set<String>()
 
-    static func activate(client: String) {
-        lock.lock()
-        activeClients.insert(client)
-        lock.unlock()
+    private final class CoordinatorState {
+        var activeClients = Set<String>()
+    }
 
+    private static let queue = DispatchQueue(
+        label: "app.tetherly.ios.audio-session",
+        qos: .userInitiated
+    )
+    private static let state = CoordinatorState()
+
+    static func activate(client: String, completion: (@Sendable () -> Void)? = nil) {
+        queue.async {
+            state.activeClients.insert(client)
+            configureAndActivateSession()
+            completion?()
+        }
+    }
+
+    static func reactivateIfNeeded(client: String, completion: (@Sendable () -> Void)? = nil) {
+        queue.async {
+            guard state.activeClients.contains(client) else { return }
+            configureAndActivateSession()
+            completion?()
+        }
+    }
+
+    static func deactivate(client: String) {
+        queue.async {
+            state.activeClients.remove(client)
+            guard state.activeClients.isEmpty else { return }
+            try? AVAudioSession.sharedInstance().setActive(
+                false,
+                options: .notifyOthersOnDeactivation
+            )
+        }
+    }
+
+    private static func configureAndActivateSession() {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -24,26 +56,25 @@ internal enum TetherlyAudioSessionCoordinator {
             // Audio playback/keepalive is best-effort; video stream continues unaffected if unavailable.
         }
     }
-
-    static func deactivate(client: String) {
-        lock.lock()
-        activeClients.remove(client)
-        let shouldDeactivate = activeClients.isEmpty
-        lock.unlock()
-
-        guard shouldDeactivate else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    }
 }
 
 /// Streams decoded remote desktop PCM audio packets into `AVAudioEngine` + `AVAudioPlayerNode`
 /// with dynamic sample-rate/channel reconfiguration, generation-gated jitter buffer queueing,
-/// mute short-circuiting, and audio-session lifecycle handling.
+/// mute & volume control, and resilient audio-session lifecycle recovery.
 @MainActor
 public final class RemoteAudioPlayer: ObservableObject {
     @Published public var isMuted: Bool = false {
         didSet {
             core.setMuted(isMuted)
+        }
+    }
+    @Published public var volume: Float = 1.0 {
+        didSet {
+            let clamped = RemoteDesktopSettingsNormalizer.clampVolume(volume)
+            if clamped != volume {
+                volume = clamped
+            }
+            core.setVolume(clamped)
         }
     }
     @Published public private(set) var isPlaying: Bool = false
@@ -75,8 +106,9 @@ public final class RemoteAudioPlayer: ObservableObject {
         activeSessionNonce = sessionNonce
         guard let runToken = core.beginStart() else { return }
         core.setMuted(isMuted)
-        TetherlyAudioSessionCoordinator.activate(client: TetherlyAudioSessionCoordinator.remoteDesktopClientID)
+        core.setVolume(volume)
         core.installObservers()
+        TetherlyAudioSessionCoordinator.activate(client: TetherlyAudioSessionCoordinator.remoteDesktopClientID)
         isPlaying = true
 
         let coreRef = core
@@ -100,6 +132,7 @@ public final class RemoteAudioPlayer: ObservableObject {
         private let stateLock = NSLock()
         private var gate = AudioBufferGate(maxPendingBuffers: 6)
         private var runToken: UInt64 = 0
+        private var volume: Float = 1.0
 
         private let engineLock = NSLock()
         private var engine: AVAudioEngine?
@@ -108,9 +141,12 @@ public final class RemoteAudioPlayer: ObservableObject {
         private var currentSampleRate: UInt32 = 0
         private var currentChannels: UInt8 = 0
 
+        private let recoveryQueue = DispatchQueue(
+            label: "app.tetherly.ios.audio-recovery",
+            qos: .userInitiated
+        )
         private let observerLock = NSLock()
-        private var interruptionObserver: NSObjectProtocol?
-        private var routeObserver: NSObjectProtocol?
+        private var observers: [NSObjectProtocol] = []
 
         func beginStart() -> UInt64? {
             stateLock.lock()
@@ -135,16 +171,19 @@ public final class RemoteAudioPlayer: ObservableObject {
         func setMuted(_ isMuted: Bool) {
             stateLock.lock()
             gate.setMuted(isMuted)
+            let targetVolume = isMuted ? Float(0.0) : volume
+            let interrupted = gate.isInterrupted
+            let active = gate.isRunning
             stateLock.unlock()
 
             engineLock.lock()
-            playerNode?.volume = isMuted ? 0.0 : 1.0
+            playerNode?.volume = targetVolume
             if isMuted {
                 playerNode?.stop()
                 stateLock.lock()
                 gate.advanceEngineGeneration()
                 stateLock.unlock()
-            } else if isRunning {
+            } else if active && !interrupted {
                 if let activeEngine = engine, !activeEngine.isRunning {
                     try? activeEngine.start()
                 }
@@ -152,6 +191,18 @@ public final class RemoteAudioPlayer: ObservableObject {
                     activePlayer.play()
                 }
             }
+            engineLock.unlock()
+        }
+
+        func setVolume(_ rawVolume: Float) {
+            let clamped = RemoteDesktopSettingsNormalizer.clampVolume(rawVolume)
+            stateLock.lock()
+            volume = clamped
+            let targetVolume = gate.isMuted ? Float(0.0) : clamped
+            stateLock.unlock()
+
+            engineLock.lock()
+            playerNode?.volume = targetVolume
             engineLock.unlock()
         }
 
@@ -175,8 +226,7 @@ public final class RemoteAudioPlayer: ObservableObject {
                 queue: nil
             ) { [weak self] notification in
                 let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-                let optRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
-                self?.handleInterruption(typeRaw: typeRaw, optionsRaw: optRaw)
+                self?.handleInterruptionNotification(typeRaw: typeRaw)
             }
             let routeObs = center.addObserver(
                 forName: AVAudioSession.routeChangeNotification,
@@ -184,31 +234,48 @@ public final class RemoteAudioPlayer: ObservableObject {
                 queue: nil
             ) { [weak self] notification in
                 let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-                self?.handleRouteChange(reasonRaw: reasonRaw)
+                self?.recoveryQueue.async {
+                    self?.handleRouteChange(reasonRaw: reasonRaw)
+                }
+            }
+            let cfgObs = center.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                let sourceEngine = notification.object as? AVAudioEngine
+                self?.recoveryQueue.async {
+                    self?.handleEngineConfigurationChange(sourceEngine: sourceEngine)
+                }
+            }
+            let resetObs = center.addObserver(
+                forName: AVAudioSession.mediaServicesWereResetNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.handleMediaServicesResetNotification()
             }
 
             observerLock.lock()
-            let oldInt = interruptionObserver
-            let oldRoute = routeObserver
-            interruptionObserver = intObs
-            routeObserver = routeObs
+            let oldObservers = observers
+            observers = [intObs, routeObs, cfgObs, resetObs]
             observerLock.unlock()
 
-            if let oldInt { center.removeObserver(oldInt) }
-            if let oldRoute { center.removeObserver(oldRoute) }
+            for old in oldObservers {
+                center.removeObserver(old)
+            }
         }
 
         func teardown() {
             observerLock.lock()
-            let intObs = interruptionObserver
-            let routeObs = routeObserver
-            interruptionObserver = nil
-            routeObserver = nil
+            let oldObservers = observers
+            observers.removeAll()
             observerLock.unlock()
 
             let center = NotificationCenter.default
-            if let intObs { center.removeObserver(intObs) }
-            if let routeObs { center.removeObserver(routeObs) }
+            for old in oldObservers {
+                center.removeObserver(old)
+            }
 
             engineLock.lock()
             stateLock.lock()
@@ -224,7 +291,7 @@ public final class RemoteAudioPlayer: ObservableObject {
             let shouldDecode = gate.canDecodePacket && runToken == expectedToken
             stateLock.unlock()
 
-            // Short-circuit immediately when muted, stopped, or jitter queue is full.
+            // Short-circuit immediately when muted, interrupted, stopped, or jitter queue is full.
             guard shouldDecode else { return }
 
             let channels = Int(pkt.channels)
@@ -245,14 +312,17 @@ public final class RemoteAudioPlayer: ObservableObject {
 
             stateLock.lock()
             let currentMuted = gate.isMuted
+            let currentInterrupted = gate.isInterrupted
+            let activeVolume = volume
             stateLock.unlock()
-            guard !currentMuted else { return }
+            guard !currentMuted, !currentInterrupted else { return }
 
             if engine == nil || currentSampleRate != pkt.sampleRate || currentChannels != pkt.channels {
                 guard configureEngineLocked(
                     sampleRate: pkt.sampleRate,
                     channels: pkt.channels,
-                    muted: currentMuted
+                    muted: currentMuted,
+                    volume: activeVolume
                 ) else {
                     return
                 }
@@ -312,7 +382,8 @@ public final class RemoteAudioPlayer: ObservableObject {
         private func configureEngineLocked(
             sampleRate: UInt32,
             channels: UInt8,
-            muted: Bool
+            muted: Bool,
+            volume: Float
         ) -> Bool {
             teardownEngineLocked()
 
@@ -327,7 +398,7 @@ public final class RemoteAudioPlayer: ObservableObject {
             let newPlayer = AVAudioPlayerNode()
             newEngine.attach(newPlayer)
             newEngine.connect(newPlayer, to: newEngine.mainMixerNode, format: format)
-            newPlayer.volume = muted ? 0.0 : 1.0
+            newPlayer.volume = muted ? 0.0 : volume
 
             do {
                 try newEngine.start()
@@ -369,7 +440,7 @@ public final class RemoteAudioPlayer: ObservableObject {
             currentChannels = 0
         }
 
-        private func handleInterruption(typeRaw: UInt?, optionsRaw: UInt?) {
+        private func handleInterruptionNotification(typeRaw: UInt?) {
             guard isRunning,
                   let typeRaw,
                   let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
@@ -378,18 +449,31 @@ public final class RemoteAudioPlayer: ObservableObject {
 
             switch type {
             case .began:
-                engineLock.lock()
-                playerNode?.pause()
-                engine?.pause()
-                engineLock.unlock()
-            case .ended:
-                let shouldResume = optionsRaw.map {
-                    AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume)
-                } ?? false
-                if shouldResume {
-                    try? AVAudioSession.sharedInstance().setActive(true)
-                    resumeEngineIfNeeded()
+                stateLock.lock()
+                gate.beginInterruption()
+                stateLock.unlock()
+                recoveryQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.engineLock.lock()
+                    self.playerNode?.pause()
+                    self.engine?.pause()
+                    self.engineLock.unlock()
                 }
+
+            case .ended:
+                recoveryQueue.async { [weak self] in
+                    guard let self, self.isRunning else { return }
+                    TetherlyAudioSessionCoordinator.reactivateIfNeeded(
+                        client: TetherlyAudioSessionCoordinator.remoteDesktopClientID
+                    ) { [weak self] in
+                        guard let self, self.isRunning else { return }
+                        self.stateLock.lock()
+                        self.gate.endInterruption()
+                        self.stateLock.unlock()
+                        self.resumeEngineOrTeardownOnFailure()
+                    }
+                }
+
             @unknown default:
                 break
             }
@@ -405,11 +489,54 @@ public final class RemoteAudioPlayer: ObservableObject {
                 teardownEngineLocked()
                 engineLock.unlock()
             default:
-                resumeEngineIfNeeded()
+                resumeEngineOrTeardownOnFailure()
             }
         }
 
-        private func resumeEngineIfNeeded() {
+        private func handleEngineConfigurationChange(sourceEngine: AVAudioEngine?) {
+            engineLock.lock()
+            defer { engineLock.unlock() }
+            guard isRunning,
+                  let activeEngine = engine,
+                  sourceEngine == nil || sourceEngine === activeEngine else {
+                return
+            }
+            teardownEngineLocked()
+        }
+
+        private func handleMediaServicesResetNotification() {
+            stateLock.lock()
+            let active = gate.isRunning
+            if active {
+                gate.beginInterruption()
+            }
+            stateLock.unlock()
+            guard active else { return }
+
+            recoveryQueue.async { [weak self] in
+                guard let self else { return }
+                self.engineLock.lock()
+                self.teardownEngineLocked()
+                self.engineLock.unlock()
+
+                guard self.isRunning else {
+                    self.stateLock.lock()
+                    self.gate.endInterruption()
+                    self.stateLock.unlock()
+                    return
+                }
+                TetherlyAudioSessionCoordinator.reactivateIfNeeded(
+                    client: TetherlyAudioSessionCoordinator.remoteDesktopClientID
+                ) { [weak self] in
+                    guard let self else { return }
+                    self.stateLock.lock()
+                    self.gate.endInterruption()
+                    self.stateLock.unlock()
+                }
+            }
+        }
+
+        private func resumeEngineOrTeardownOnFailure() {
             engineLock.lock()
             defer { engineLock.unlock() }
             guard isRunning, let activeEngine = engine, let activePlayer = playerNode else {
@@ -417,10 +544,19 @@ public final class RemoteAudioPlayer: ObservableObject {
             }
             stateLock.lock()
             let currentMuted = gate.isMuted
+            let interrupted = gate.isInterrupted
+            let activeVolume = volume
             stateLock.unlock()
+            guard !interrupted else { return }
 
+            activePlayer.volume = currentMuted ? 0.0 : activeVolume
             if !activeEngine.isRunning {
-                try? activeEngine.start()
+                do {
+                    try activeEngine.start()
+                } catch {
+                    teardownEngineLocked()
+                    return
+                }
             }
             if !currentMuted && !activePlayer.isPlaying {
                 activePlayer.play()

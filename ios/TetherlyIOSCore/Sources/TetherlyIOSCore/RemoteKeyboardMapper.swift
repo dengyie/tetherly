@@ -35,6 +35,11 @@ public enum TextCommitAction: Equatable, Sendable {
     case unicodeText(String)
 }
 
+public enum TextDispatchStep: Equatable, Sendable {
+    case key(KeyEventStep)
+    case unicodeText(String)
+}
+
 /// Pure-Swift keyboard mapping & sticky-modifier sequence planner shared across iOS UI and tests.
 public enum RemoteKeyboardMapper {
     public static let modShift: UInt8 = 1
@@ -340,5 +345,45 @@ public enum RemoteKeyboardMapper {
             }
         }
         return actions
+    }
+
+    /// Expands `commitTextPlan` into concrete dispatch steps that release any held sticky
+    /// modifiers BEFORE dispatching `.unicodeText` chunks while preserving sticky modifiers
+    /// for `.keyTap` shortcut combos (e.g. sticky `Ctrl` + `"c"`).
+    public static func commitTextDispatchSequence(
+        text: String,
+        stickyMods: UInt8,
+        modifiersAlreadyHeld: Bool = true
+    ) -> [TextDispatchStep] {
+        let actions = commitTextPlan(text: text, stickyMods: stickyMods)
+        guard !actions.isEmpty else { return [] }
+
+        if actions.count == 1, case .keyTap(let vk, let extraMods) = actions[0] {
+            return keyTapSequence(
+                vk: vk,
+                stickyMods: stickyMods,
+                extraMods: extraMods,
+                modifiersAlreadyHeld: modifiersAlreadyHeld
+            ).map { .key($0) }
+        }
+
+        var steps: [TextDispatchStep] = []
+        if modifiersAlreadyHeld && stickyMods != 0 {
+            steps.append(contentsOf: modifierReleaseSequence(mask: stickyMods).map { .key($0) })
+        }
+        for action in actions {
+            switch action {
+            case .unicodeText(let chunk):
+                steps.append(.unicodeText(chunk))
+            case .keyTap(let vk, let extraMods):
+                steps.append(contentsOf: keyTapSequence(
+                    vk: vk,
+                    stickyMods: 0,
+                    extraMods: extraMods,
+                    modifiersAlreadyHeld: false
+                ).map { .key($0) })
+            }
+        }
+        return steps
     }
 }

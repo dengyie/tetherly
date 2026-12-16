@@ -74,3 +74,81 @@ public enum FileTransferParser {
         return decoded
     }
 }
+
+/// Pure-Swift transfer row visibility & dismiss-key policy matching Android `InboxFilePolicy`.
+public enum FileTransferFilterPolicy {
+    public static func dismissKey(for transfer: FileTransferStatus) -> String {
+        "\(transfer.transferId):\(transfer.state)"
+    }
+
+    public static func filterVisible(
+        _ transfers: [FileTransferStatus],
+        dismissedKeys: Set<String> = []
+    ) -> [FileTransferStatus] {
+        var active: [FileTransferStatus] = []
+        var terminal: [FileTransferStatus] = []
+        for transfer in transfers {
+            if transfer.isActive {
+                active.append(transfer)
+            } else if transfer.isFailed || transfer.isCancelled {
+                if !dismissedKeys.contains(dismissKey(for: transfer)) {
+                    terminal.append(transfer)
+                }
+            }
+        }
+        return active.reversed() + terminal.reversed()
+    }
+
+    public static func pruneDismissedKeys(
+        _ dismissedKeys: Set<String>,
+        liveTransfers: [FileTransferStatus]
+    ) -> Set<String> {
+        guard !liveTransfers.isEmpty else { return [] }
+        let liveKeys = Set(liveTransfers.map { dismissKey(for: $0) })
+        return dismissedKeys.intersection(liveKeys)
+    }
+}
+
+/// Pure-Swift DNS-SD TXT record parser (`[len][key=value]...` per RFC 6763) avoiding
+/// deprecated / crash-prone `NetService.dictionary(fromTXTRecord:)` Swift bridging.
+public enum BonjourTXTRecordParser {
+    public static func parse(_ data: Data?) -> [String: String] {
+        guard let data, !data.isEmpty else { return [:] }
+        var result: [String: String] = [:]
+        data.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var offset = 0
+            while offset < count {
+                let entryLen = Int(bytes[offset])
+                offset += 1
+                guard entryLen > 0, offset + entryLen <= count else {
+                    if entryLen == 0 { continue }
+                    break
+                }
+                let slice = Data(bytes: bytes.baseAddress!.advanced(by: offset), count: entryLen)
+                offset += entryLen
+                if let eqIdx = slice.firstIndex(of: 0x3D) { // '='
+                    let keyData = slice[..<eqIdx]
+                    let valData = slice[slice.index(after: eqIdx)...]
+                    if let key = String(data: keyData, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                       !key.isEmpty,
+                       let val = String(data: valData, encoding: .utf8) {
+                        result[key] = val
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    public static func extractDeviceId(from data: Data?) -> String? {
+        let entries = parse(data)
+        guard let raw = entries["id"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+}

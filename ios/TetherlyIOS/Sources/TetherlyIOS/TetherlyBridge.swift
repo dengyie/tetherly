@@ -282,8 +282,8 @@ public final class TetherlyBridge: ObservableObject {
 
     private static let sensitiveStateFiles = ["identity.bin", "trusted.json", "hosts.json"]
 
-    private var lastSyncedClipboard: String = ""
-    private var suppressedLocalClipboardText: String?
+    private var clipboardGate = ClipboardSyncGate()
+    private var isAppActive = true
     private var lastDisplaysJson: String = ""
     private var socketServerError: String = ""
     private var rustMirrorError: String = ""
@@ -568,8 +568,11 @@ public final class TetherlyBridge: ObservableObject {
             localDeviceId = Self.consumeCString(tetherly_local_device_id())
             reloadHosts()
             reloadInboxFiles()
+            clipboardGate.primeBaseline(changeCount: UIPasteboard.general.changeCount)
             startClipboardObserver()
-            startPolling()
+            if isAppActive {
+                startPolling(interval: 0.25, tolerance: 0.05)
+            }
             startMirrorSocketServer()
             attemptColdStartAutoConnectIfNeeded(identityPersisted: hadPersistedIdentity || !hosts.isEmpty)
         } else {
@@ -824,18 +827,20 @@ public final class TetherlyBridge: ObservableObject {
     @discardableResult
     public func sendClipboardText(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
-        lastSyncedClipboard = text
-        return text.withCString { ptr in
+        let ok = text.withCString { ptr in
             tetherly_send_clip(ptr)
         }
+        if ok {
+            clipboardGate.recordAppWrite(text: text, newChangeCount: UIPasteboard.general.changeCount)
+        }
+        return ok
     }
 
     /// Copies sensitive local metadata (such as `localDeviceId`) to `UIPasteboard` without echoing it back to the desktop.
     public func copyToPasteboardWithoutSync(_ text: String) {
         guard !text.isEmpty else { return }
-        suppressedLocalClipboardText = text
-        lastSyncedClipboard = text
         UIPasteboard.general.string = text
+        clipboardGate.recordSuppressedCopy(text: text, newChangeCount: UIPasteboard.general.changeCount)
     }
 
     public func acceptPullMirrorRequest(id: String) {
@@ -917,6 +922,12 @@ public final class TetherlyBridge: ObservableObject {
             return
         }
 
+        var existingIdByPath: [String: String] = [:]
+        for existing in receivedFiles {
+            let stdPath = URL(fileURLWithPath: existing.path).standardizedFileURL.path
+            existingIdByPath[stdPath] = existing.id
+        }
+
         var scanned: [(date: Date, file: ReceivedFile)] = []
         for url in urls {
             let name = url.lastPathComponent
@@ -925,12 +936,13 @@ public final class TetherlyBridge: ObservableObject {
                   values.isRegularFile == true else {
                 continue
             }
+            let stdPath = url.standardizedFileURL.path
             let size = UInt64(max(0, values.fileSize ?? 0))
             let modDate = values.contentModificationDate ?? Date.distantPast
             let file = ReceivedFile(
-                id: "disk:\(name)",
+                id: existingIdByPath[stdPath] ?? "disk:\(name)",
                 name: name,
-                path: url.path,
+                path: stdPath,
                 size: size,
                 isApk: url.pathExtension.lowercased() == "apk"
             )
@@ -938,15 +950,28 @@ public final class TetherlyBridge: ObservableObject {
         }
         scanned.sort { $0.date > $1.date }
 
-        for entry in scanned {
-            if !receivedFiles.contains(where: { $0.id == entry.file.id || $0.path == entry.file.path }) {
-                receivedFiles.append(entry.file)
-            }
+        let reconciled = scanned.map(\.file)
+        if receivedFiles != reconciled {
+            receivedFiles = reconciled
         }
     }
 
     public func syncLocalClipboardIfNeeded() {
         handleLocalPasteboardChanged()
+    }
+
+    public func setAppActive(_ active: Bool) {
+        guard isAppActive != active else { return }
+        isAppActive = active
+        guard initialized else { return }
+        if active {
+            startPolling(interval: 0.25, tolerance: 0.05)
+            refreshStatus()
+        } else if mirrorState == .connecting || mirrorState == .streaming || rdState != .idle {
+            startPolling(interval: 1.5, tolerance: 0.5)
+        } else {
+            cleanup.setPollTimer(nil)
+        }
     }
 
     // MARK: - Remote Desktop (Phone -> Desktop)
@@ -1142,30 +1167,31 @@ public final class TetherlyBridge: ObservableObject {
     }
 
     private func handleLocalPasteboardChanged() {
-        guard clipboardSyncEnabled, connectionState == .connected else { return }
-        guard let text = UIPasteboard.general.string,
-              !text.isEmpty else {
+        let pasteboard = UIPasteboard.general
+        guard clipboardGate.shouldReadLocalPasteboard(
+            enabled: clipboardSyncEnabled,
+            isConnected: connectionState == .connected,
+            changeCount: pasteboard.changeCount,
+            hasStrings: pasteboard.hasStrings
+        ) else {
             return
         }
-        if !localDeviceId.isEmpty && text == localDeviceId {
+        guard let text = pasteboard.string,
+              clipboardGate.acceptOutboundText(text, localDeviceId: localDeviceId) else {
             return
         }
-        if let suppressed = suppressedLocalClipboardText, text == suppressed {
-            return
+        _ = text.withCString { ptr in
+            tetherly_send_clip(ptr)
         }
-        suppressedLocalClipboardText = nil
-        guard text != lastSyncedClipboard else {
-            return
-        }
-        _ = sendClipboardText(text)
     }
 
-    private func startPolling() {
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+    private func startPolling(interval: TimeInterval = 0.25, tolerance: TimeInterval = 0.05) {
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshStatus()
             }
         }
+        timer.tolerance = tolerance
         cleanup.setPollTimer(timer)
     }
 
@@ -1173,9 +1199,11 @@ public final class TetherlyBridge: ObservableObject {
         let prevConnectionState = connectionState
         let nextConnectionState = TetherlyConnectionState(rawValue: tetherly_state()) ?? .error
         if connectionState != nextConnectionState { connectionState = nextConnectionState }
-        if prevConnectionState != .connected && nextConnectionState == .connected,
-           let dataDir = dataDirectoryURL {
-            Self.protectSensitiveStateFiles(in: dataDir)
+        if prevConnectionState != .connected && nextConnectionState == .connected {
+            if let dataDir = dataDirectoryURL {
+                Self.protectSensitiveStateFiles(in: dataDir)
+            }
+            reloadHosts()
         }
 
         let nextConnectedPeer = Self.consumeCString(tetherly_connected_peer())
@@ -1270,18 +1298,16 @@ public final class TetherlyBridge: ObservableObject {
     }
 
     private func pollInboundClipboard() {
-        guard clipboardSyncEnabled else { return }
         let clipsJson = Self.consumeCString(tetherly_take_clips_json())
         guard !clipsJson.isEmpty,
               let data = clipsJson.data(using: .utf8),
               let clips = try? JSONDecoder().decode([String].self, from: data),
               let latest = clips.last,
-              !latest.isEmpty,
-              latest != lastSyncedClipboard else {
+              clipboardGate.shouldApplyInboundText(latest, enabled: clipboardSyncEnabled) else {
             return
         }
-        lastSyncedClipboard = latest
         UIPasteboard.general.string = latest
+        clipboardGate.recordAppWrite(text: latest, newChangeCount: UIPasteboard.general.changeCount)
     }
 
     private func pollPullMirrorRequests(originKey: String?, isMirrorBusy: Bool) {
@@ -1355,10 +1381,16 @@ public final class TetherlyBridge: ObservableObject {
 /// broadcast client is connected so iOS does not suspend `MirrorSocketServer` after 30s in the background.
 private final class MirrorBackgroundKeepalive: @unchecked Sendable {
     private static let keepaliveClientID = "mirror-background-keepalive"
+    private let lifecycleQueue = DispatchQueue(
+        label: "app.tetherly.ios.mirror-keepalive",
+        qos: .utility
+    )
     private let lock = NSLock()
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
+    private var observers: [NSObjectProtocol] = []
     private var running = false
+    private var generation: UInt64 = 0
 
     func start() {
         lock.lock()
@@ -1367,9 +1399,200 @@ private final class MirrorBackgroundKeepalive: @unchecked Sendable {
             return
         }
         running = true
+        generation &+= 1
+        let token = generation
         lock.unlock()
 
-        TetherlyAudioSessionCoordinator.activate(client: Self.keepaliveClientID)
+        installObservers(token: token)
+        lifecycleQueue.async { [weak self] in
+            self?.activateAndStartEngine(token: token)
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        let wasRunning = running
+        running = false
+        generation &+= 1
+        let oldObservers = observers
+        observers.removeAll()
+        let oldEngine = engine
+        let oldNode = sourceNode
+        engine = nil
+        sourceNode = nil
+        lock.unlock()
+
+        let center = NotificationCenter.default
+        for obs in oldObservers {
+            center.removeObserver(obs)
+        }
+        guard wasRunning || oldEngine != nil else { return }
+
+        lifecycleQueue.async { [oldEngine, oldNode] in
+            if let oldNode {
+                oldEngine?.detach(oldNode)
+            }
+            oldEngine?.stop()
+            TetherlyAudioSessionCoordinator.deactivate(client: Self.keepaliveClientID)
+        }
+    }
+
+    private func isActive(token: UInt64) -> Bool {
+        lock.lock()
+        let active = running && generation == token
+        lock.unlock()
+        return active
+    }
+
+    private func installObservers(token: UInt64) {
+        let center = NotificationCenter.default
+        let intObs = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            self?.handleInterruption(typeRaw: typeRaw, token: token)
+        }
+        let routeObs = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.scheduleRecovery(token: token, forceRebuild: false)
+        }
+        let cfgObs = center.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            let changedEngine = notification.object as? AVAudioEngine
+            self?.handleEngineConfigChange(sourceEngine: changedEngine, token: token)
+        }
+        let resetObs = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.scheduleRecovery(token: token, forceRebuild: true)
+        }
+
+        lock.lock()
+        let stillActive = running && generation == token
+        let prev = observers
+        if stillActive {
+            observers = [intObs, routeObs, cfgObs, resetObs]
+        }
+        lock.unlock()
+
+        for old in prev {
+            center.removeObserver(old)
+        }
+        if !stillActive {
+            for fresh in [intObs, routeObs, cfgObs, resetObs] {
+                center.removeObserver(fresh)
+            }
+        }
+    }
+
+    private func handleInterruption(typeRaw: UInt?, token: UInt64) {
+        guard let typeRaw,
+              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+            return
+        }
+        switch type {
+        case .began:
+            lifecycleQueue.async { [weak self] in
+                guard let self, self.isActive(token: token) else { return }
+                self.lock.lock()
+                let activeEngine = self.engine
+                self.lock.unlock()
+                activeEngine?.pause()
+            }
+        case .ended:
+            scheduleRecovery(token: token, forceRebuild: false)
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleEngineConfigChange(sourceEngine: AVAudioEngine?, token: UInt64) {
+        lifecycleQueue.async { [weak self] in
+            guard let self, self.isActive(token: token) else { return }
+            self.lock.lock()
+            let currentEngine = self.engine
+            self.lock.unlock()
+            guard sourceEngine == nil || sourceEngine === currentEngine else { return }
+            self.scheduleRecovery(token: token, forceRebuild: true)
+        }
+    }
+
+    private func scheduleRecovery(token: UInt64, forceRebuild: Bool) {
+        lifecycleQueue.async { [weak self] in
+            guard let self, self.isActive(token: token) else { return }
+            if forceRebuild {
+                self.teardownEngineOnQueue()
+            } else {
+                self.lock.lock()
+                let runningEngine = self.engine?.isRunning == true
+                self.lock.unlock()
+                if runningEngine {
+                    return
+                }
+            }
+            TetherlyAudioSessionCoordinator.reactivateIfNeeded(client: Self.keepaliveClientID) { [weak self] in
+                guard let self else { return }
+                self.lifecycleQueue.async {
+                    guard self.isActive(token: token) else { return }
+                    self.startOrResumeEngineOnQueue(token: token, forceRebuild: forceRebuild)
+                }
+            }
+        }
+    }
+
+    private func activateAndStartEngine(token: UInt64) {
+        guard isActive(token: token) else { return }
+        TetherlyAudioSessionCoordinator.activate(client: Self.keepaliveClientID) { [weak self] in
+            guard let self else { return }
+            self.lifecycleQueue.async {
+                self.startOrResumeEngineOnQueue(token: token, forceRebuild: true)
+            }
+        }
+    }
+
+    private func teardownEngineOnQueue() {
+        lock.lock()
+        let oldEngine = engine
+        let oldNode = sourceNode
+        engine = nil
+        sourceNode = nil
+        lock.unlock()
+
+        if let oldNode {
+            oldEngine?.detach(oldNode)
+        }
+        oldEngine?.stop()
+    }
+
+    private func startOrResumeEngineOnQueue(token: UInt64, forceRebuild: Bool) {
+        guard isActive(token: token) else { return }
+
+        if !forceRebuild {
+            lock.lock()
+            let existing = engine
+            lock.unlock()
+            if let existing {
+                if existing.isRunning { return }
+                do {
+                    try existing.start()
+                    return
+                } catch {
+                    teardownEngineOnQueue()
+                }
+            }
+        }
+
+        teardownEngineOnQueue()
 
         let newEngine = AVAudioEngine()
         let outFormat = newEngine.outputNode.outputFormat(forBus: 0)
@@ -1379,10 +1602,6 @@ private final class MirrorBackgroundKeepalive: @unchecked Sendable {
         } else if let fallback = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1) {
             format = fallback
         } else {
-            lock.lock()
-            running = false
-            lock.unlock()
-            TetherlyAudioSessionCoordinator.deactivate(client: Self.keepaliveClientID)
             return
         }
 
@@ -1405,42 +1624,19 @@ private final class MirrorBackgroundKeepalive: @unchecked Sendable {
         } catch {
             newEngine.stop()
             newEngine.detach(node)
-            lock.lock()
-            running = false
-            lock.unlock()
-            TetherlyAudioSessionCoordinator.deactivate(client: Self.keepaliveClientID)
             return
         }
 
         lock.lock()
-        if !running {
+        guard running && generation == token else {
             lock.unlock()
             newEngine.stop()
             newEngine.detach(node)
-            TetherlyAudioSessionCoordinator.deactivate(client: Self.keepaliveClientID)
             return
         }
         engine = newEngine
         sourceNode = node
         lock.unlock()
-    }
-
-    func stop() {
-        lock.lock()
-        let wasRunning = running
-        running = false
-        let oldEngine = engine
-        let oldNode = sourceNode
-        engine = nil
-        sourceNode = nil
-        lock.unlock()
-
-        guard wasRunning || oldEngine != nil else { return }
-        if let oldNode {
-            oldEngine?.detach(oldNode)
-        }
-        oldEngine?.stop()
-        TetherlyAudioSessionCoordinator.deactivate(client: Self.keepaliveClientID)
     }
 }
 

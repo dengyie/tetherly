@@ -139,7 +139,75 @@ public enum AudioPacketCodec {
     }
 }
 
+public struct AnnexBAccessUnit: Equatable, Sendable {
+    public let sps: Data?
+    public let pps: Data?
+    public let sliceUnits: [Data]
+    public let hasIDRSlice: Bool
+    public let hasVCLSlice: Bool
+
+    public init(
+        sps: Data?,
+        pps: Data?,
+        sliceUnits: [Data],
+        hasIDRSlice: Bool,
+        hasVCLSlice: Bool
+    ) {
+        self.sps = sps
+        self.pps = pps
+        self.sliceUnits = sliceUnits
+        self.hasIDRSlice = hasIDRSlice
+        self.hasVCLSlice = hasVCLSlice
+    }
+}
+
 public enum AnnexBParser {
+    /// Extracts parameter sets (`SPS`=7, `PPS`=8) and decodable slice NAL units from an Annex-B packet.
+    /// `hasIDRSlice` strictly requires an IDR VCL slice (NAL 5), and `hasVCLSlice` requires NAL 1 or 5
+    /// so SEI-only (`NAL 6`) or parameter-only packets never count as rendered frames.
+    public static func extractAccessUnit(_ data: Data) -> AnnexBAccessUnit {
+        let nalUnits = splitNALUnits(data)
+        var sps: Data?
+        var pps: Data?
+        var sliceUnits: [Data] = []
+        var hasIDRSlice = false
+        var hasVCLSlice = false
+
+        for nal in nalUnits {
+            guard let firstByte = nal.first else { continue }
+            let nalType = firstByte & 0x1F
+            switch nalType {
+            case 7:
+                sps = nal
+            case 8:
+                pps = nal
+            case 5:
+                hasIDRSlice = true
+                hasVCLSlice = true
+                sliceUnits.append(nal)
+            case 1:
+                hasVCLSlice = true
+                sliceUnits.append(nal)
+            case 6:
+                sliceUnits.append(nal)
+            default:
+                break
+            }
+        }
+
+        if !hasVCLSlice {
+            sliceUnits.removeAll()
+        }
+
+        return AnnexBAccessUnit(
+            sps: sps,
+            pps: pps,
+            sliceUnits: sliceUnits,
+            hasIDRSlice: hasIDRSlice,
+            hasVCLSlice: hasVCLSlice
+        )
+    }
+
     /// Splits an H.264 Annex-B byte stream into individual NAL units (3-byte `00 00 01` & 4-byte `00 00 00 01` start codes).
     public static func splitNALUnits(_ data: Data) -> [Data] {
         var units: [Data] = []
@@ -671,6 +739,91 @@ public enum TrackpadMath {
         return (rect.x + rx * rect.width, rect.y + ry * rect.height)
     }
 
+    public struct PinchZoomResult: Equatable, Sendable {
+        public let zoomScale: Double
+        public let panX: Double
+        public let panY: Double
+
+        public init(zoomScale: Double, panX: Double, panY: Double) {
+            self.zoomScale = zoomScale
+            self.panX = panX
+            self.panY = panY
+        }
+    }
+
+    /// Computes symmetric pan bounds using the fitted `videoRect` inside `containerSize`
+    /// so letterboxed areas cannot be panned past the edges of the video content.
+    public static func computeMaxPan(
+        containerSize: TetherlySize,
+        videoWidth: UInt32,
+        videoHeight: UInt32,
+        zoomScale: Double
+    ) -> (x: Double, y: Double) {
+        guard zoomScale > 1.0, containerSize.width > 0, containerSize.height > 0 else {
+            return (0, 0)
+        }
+        let fitted = videoRect(in: containerSize, videoWidth: videoWidth, videoHeight: videoHeight)
+        let maxX = max(0.0, (fitted.width * zoomScale - containerSize.width) / 2.0)
+        let maxY = max(0.0, (fitted.height * zoomScale - containerSize.height) / 2.0)
+        return (maxX, maxY)
+    }
+
+    /// Updates zoom and pan anchored at `(focalX, focalY)` (e.g. `UIPinchGestureRecognizer.location(in:)`),
+    /// clamping pan within `computeMaxPan(containerSize:videoWidth:videoHeight:zoomScale:)`.
+    public static func pinchZoomAt(
+        currentZoom: Double,
+        currentPanX: Double,
+        currentPanY: Double,
+        zoomFactor: Double,
+        focalX: Double,
+        focalY: Double,
+        prevFocalX: Double,
+        prevFocalY: Double,
+        containerSize: TetherlySize,
+        videoWidth: UInt32,
+        videoHeight: UInt32,
+        minZoom: Double = 1.0,
+        maxZoom: Double = 4.0
+    ) -> PinchZoomResult {
+        let clampedMin = max(1.0, minZoom)
+        let clampedMax = max(clampedMin, maxZoom)
+        let safeOldZoom = min(max(currentZoom.isFinite ? currentZoom : clampedMin, clampedMin), clampedMax)
+
+        guard zoomFactor.isFinite, zoomFactor > 0 else {
+            let reclamped = reclampPan(
+                panX: currentPanX,
+                panY: currentPanY,
+                zoomScale: safeOldZoom,
+                containerSize: containerSize,
+                videoWidth: videoWidth,
+                videoHeight: videoHeight
+            )
+            return PinchZoomResult(zoomScale: safeOldZoom, panX: reclamped.x, panY: reclamped.y)
+        }
+
+        let nextZoom = min(max(safeOldZoom * zoomFactor, clampedMin), clampedMax)
+        if nextZoom <= 1.01 {
+            return PinchZoomResult(zoomScale: 1.0, panX: 0.0, panY: 0.0)
+        }
+
+        let ratio = nextZoom / safeOldZoom
+        let cx = containerSize.width / 2.0
+        let cy = containerSize.height / 2.0
+        let targetPanX = (focalX - cx) - (prevFocalX - cx - currentPanX) * ratio
+        let targetPanY = (focalY - cy) - (prevFocalY - cy - currentPanY) * ratio
+        let maxPan = computeMaxPan(
+            containerSize: containerSize,
+            videoWidth: videoWidth,
+            videoHeight: videoHeight,
+            zoomScale: nextZoom
+        )
+        return PinchZoomResult(
+            zoomScale: nextZoom,
+            panX: min(max(targetPanX, -maxPan.x), maxPan.x),
+            panY: min(max(targetPanY, -maxPan.y), maxPan.y)
+        )
+    }
+
     public static func clampZoomPan(
         currentX: Double,
         currentY: Double,
@@ -690,6 +843,31 @@ public enum TrackpadMath {
         )
     }
 
+    public static func clampZoomPan(
+        currentX: Double,
+        currentY: Double,
+        dx: Double,
+        dy: Double,
+        zoomScale: Double,
+        containerSize: TetherlySize,
+        videoWidth: UInt32,
+        videoHeight: UInt32
+    ) -> (x: Double, y: Double) {
+        let maxPan = computeMaxPan(
+            containerSize: containerSize,
+            videoWidth: videoWidth,
+            videoHeight: videoHeight,
+            zoomScale: zoomScale
+        )
+        guard zoomScale > 1.0, containerSize.width > 0, containerSize.height > 0 else {
+            return (0, 0)
+        }
+        return (
+            min(max(currentX + dx, -maxPan.x), maxPan.x),
+            min(max(currentY + dy, -maxPan.y), maxPan.y)
+        )
+    }
+
     public static func reclampPan(
         panX: Double,
         panY: Double,
@@ -703,6 +881,26 @@ public enum TrackpadMath {
             dy: 0,
             zoomScale: zoomScale,
             bounds: containerSize
+        )
+    }
+
+    public static func reclampPan(
+        panX: Double,
+        panY: Double,
+        zoomScale: Double,
+        containerSize: TetherlySize,
+        videoWidth: UInt32,
+        videoHeight: UInt32
+    ) -> (x: Double, y: Double) {
+        clampZoomPan(
+            currentX: panX,
+            currentY: panY,
+            dx: 0,
+            dy: 0,
+            zoomScale: zoomScale,
+            containerSize: containerSize,
+            videoWidth: videoWidth,
+            videoHeight: videoHeight
         )
     }
 }

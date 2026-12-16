@@ -12,6 +12,7 @@ private enum RemoteQualityPreset: String, CaseIterable, Identifiable {
     case smooth = "smooth"
     case balanced = "balanced"
     case sharp = "sharp"
+    case lossless = "lossless"
 
     var id: String { rawValue }
 
@@ -22,6 +23,7 @@ private enum RemoteQualityPreset: String, CaseIterable, Identifiable {
         case .smooth: return "流畅"
         case .balanced: return "均衡"
         case .sharp: return "高清"
+        case .lossless: return "原画无损"
         }
     }
 }
@@ -44,7 +46,10 @@ public struct RemoteDesktopView: View {
     @StateObject private var trackpad = TrackpadController()
     @StateObject private var audioPlayer = RemoteAudioPlayer()
 
-    @State private var selectedPreset: RemoteQualityPreset = .auto
+    @State private var selectedPreset: RemoteQualityPreset
+    @State private var audioVolume: Float
+    @State private var showVolumeControls = false
+    @State private var hasLoadedSettings = false
     @State private var rdSessionNonce: UInt64 = 1
     @State private var telemetry = StreamTelemetrySnapshot()
     @State private var videoWidth: UInt32 = 0
@@ -53,8 +58,14 @@ public struct RemoteDesktopView: View {
     @State private var showTextBar = false
     @State private var showVirtualKeyboard = false
     @State private var imeText = ""
-    @FocusState private var imeFocused: Bool
+    @State private var imeFocused = false
     @State private var hudBanner: String?
+
+    @State private var reconnectPolicy = RdReconnectPolicy()
+    @State private var reconnectTask: Task<Void, Never>?
+    @State private var isAutoReconnectPending = false
+    @State private var autoReconnectAttempt = 0
+    @State private var didTeardownSession = false
 
     @State private var stickyCtrl = false
     @State private var stickyAlt = false
@@ -64,6 +75,9 @@ public struct RemoteDesktopView: View {
 
     public init(bridge: TetherlyBridge) {
         self.bridge = bridge
+        let saved = RemoteDesktopSettingsStore.load()
+        _selectedPreset = State(initialValue: RemoteQualityPreset(rawValue: saved.preset) ?? .auto)
+        _audioVolume = State(initialValue: saved.audioVolume)
     }
 
     private var isMacPeer: Bool {
@@ -138,15 +152,30 @@ public struct RemoteDesktopView: View {
                     .padding(16)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
                     .foregroundStyle(.white)
-            } else if bridge.rdState == .error && !bridge.rdLastError.isEmpty {
+            } else if bridge.rdState == .error {
+                let trimmedErr = bridge.rdLastError.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayErr = trimmedErr.isEmpty ? "远程桌面连接已中断" : trimmedErr
                 VStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.title2)
                         .foregroundStyle(.yellow)
-                    Text(bridge.rdLastError)
+                    Text(displayErr)
                         .font(.footnote)
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
+                    if isAutoReconnectPending {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .tint(.white)
+                            Text("正在自动重连 (\(autoReconnectAttempt)/\(reconnectPolicy.maxAutoAttempts))...")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                    } else if bridge.connectionState != .connected && RdReconnectPolicy.isRetryableError(displayErr) {
+                        Text("控制通道未连接，恢复在线后将自动重连")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
                     Button("重连画面") {
                         restartRemoteDesktopSession()
                     }
@@ -162,11 +191,31 @@ public struct RemoteDesktopView: View {
                     .foregroundStyle(.white)
             }
 
-            // Floating HUD (Top Pill + Banner + Bottom Keyboard / Shortcut Bar)
+            // Floating HUD (Top Pill + Volume/Retry/Banner + Bottom Keyboard / Shortcut Bar)
             VStack(spacing: 8) {
                 topFloatingPill
                     .padding(.top, 8)
                     .padding(.horizontal, 12)
+
+                if showVolumeControls {
+                    volumeSliderBar
+                        .padding(.horizontal, 16)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                if isAutoReconnectPending {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                        Text("自动重连中 · 第 \(autoReconnectAttempt)/\(reconnectPolicy.maxAutoAttempts) 次尝试")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                }
 
                 if let hudBanner {
                     Text(hudBanner)
@@ -232,14 +281,43 @@ public struct RemoteDesktopView: View {
         }
         .onChange(of: bridge.rdState) { _ in
             syncAudioPlaybackState()
+            evaluateAutoReconnect()
+        }
+        .onChange(of: bridge.connectionState) { _ in
+            evaluateAutoReconnect()
+        }
+        .onChange(of: bridge.rdLastError) { _ in
+            evaluateAutoReconnect()
         }
         .onChange(of: rdSessionNonce) { _ in
             syncAudioPlaybackState()
+        }
+        .onChange(of: selectedPreset) { _ in
+            persistSettings()
+        }
+        .onChange(of: trackpad.sensitivity) { _ in
+            persistSettings()
+        }
+        .onChange(of: trackpad.naturalScroll) { _ in
+            persistSettings()
+        }
+        .onChange(of: audioVolume) { newVolume in
+            let clamped = RemoteDesktopSettingsNormalizer.clampVolume(newVolume)
+            audioPlayer.volume = clamped
+            if clamped > 0 && audioPlayer.isMuted {
+                audioPlayer.isMuted = false
+            }
+            persistSettings()
+        }
+        .onChange(of: orientationController.autoLandscapeOnRemoteDesktop) { _ in
+            persistSettings()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             releaseAllHeldInputs()
         }
         .onAppear {
+            didTeardownSession = false
+            applySavedSettings()
             UIApplication.shared.isIdleTimerDisabled = true
             trackpad.onPointerClickCommitted = {
                 releaseStickyModifiers()
@@ -250,13 +328,10 @@ public struct RemoteDesktopView: View {
                 _ = bridge.startRemoteDesktop(preset: selectedPreset.rawValue)
             }
             syncAudioPlaybackState()
+            evaluateAutoReconnect()
         }
         .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
-            releaseAllHeldInputs()
-            audioPlayer.stop()
-            bridge.stopRemoteDesktop()
-            orientationController.exitRemoteDesktop()
+            teardownRemoteDesktopSession()
         }
     }
 
@@ -459,6 +534,17 @@ public struct RemoteDesktopView: View {
                     )
                 }
 
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showVolumeControls.toggle()
+                    }
+                } label: {
+                    Label(
+                        "桌面音量: \(Int((audioVolume * 100).rounded()))%",
+                        systemImage: audioPlayer.isMuted ? "speaker.slash" : "speaker.wave.2"
+                    )
+                }
+
                 Divider()
 
                 Button {
@@ -501,10 +587,7 @@ public struct RemoteDesktopView: View {
 
             // Exit Remote Desktop
             Button {
-                releaseAllHeldInputs()
-                audioPlayer.stop()
-                bridge.stopRemoteDesktop()
-                orientationController.exitRemoteDesktop()
+                teardownRemoteDesktopSession()
                 dismiss()
             } label: {
                 Image(systemName: "xmark.circle.fill")
@@ -568,7 +651,82 @@ public struct RemoteDesktopView: View {
         showHudBanner("已切换至 \(display.name)")
     }
 
+    private var volumeSliderBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                audioPlayer.toggleMute()
+            } label: {
+                Image(systemName: audioPlayer.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(audioPlayer.isMuted ? .orange : .white)
+            }
+            .accessibilityLabel(audioPlayer.isMuted ? "取消静音" : "静音桌面音频")
+
+            Slider(
+                value: Binding(
+                    get: { Double(audioVolume) },
+                    set: { audioVolume = RemoteDesktopSettingsNormalizer.clampVolume(Float($0)) }
+                ),
+                in: 0.0...1.0,
+                step: 0.05
+            )
+            .tint(.accentColor)
+
+            Text("\(Int((audioVolume * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.9))
+                .frame(width: 40, alignment: .trailing)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showVolumeControls = false
+                }
+            } label: {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+    }
+
+    private func applySavedSettings() {
+        let saved = RemoteDesktopSettingsStore.load()
+        selectedPreset = RemoteQualityPreset(rawValue: saved.preset) ?? .auto
+        trackpad.sensitivity = saved.sensitivity
+        trackpad.naturalScroll = saved.naturalScroll
+        audioVolume = saved.audioVolume
+        audioPlayer.volume = saved.audioVolume
+        orientationController.autoLandscapeOnRemoteDesktop = saved.autoLandscape
+        hasLoadedSettings = true
+    }
+
+    private func persistSettings() {
+        guard hasLoadedSettings else { return }
+        RemoteDesktopSettingsStore.save(
+            RemoteDesktopSettings(
+                preset: selectedPreset.rawValue,
+                sensitivity: trackpad.sensitivity,
+                naturalScroll: trackpad.naturalScroll,
+                audioVolume: audioVolume,
+                autoLandscape: orientationController.autoLandscapeOnRemoteDesktop
+            )
+        )
+    }
+
     private func restartRemoteDesktopSession() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isAutoReconnectPending = false
+        autoReconnectAttempt = 0
+        reconnectPolicy.resetForManualRetry()
+        restartRemoteDesktopSessionInternal()
+    }
+
+    private func restartRemoteDesktopSessionInternal() {
+        guard !didTeardownSession else { return }
         releaseAllHeldInputs()
         telemetry = StreamTelemetrySnapshot()
         rdSessionNonce &+= 1
@@ -576,9 +734,65 @@ public struct RemoteDesktopView: View {
         syncAudioPlaybackState()
     }
 
+    private func evaluateAutoReconnect() {
+        guard !didTeardownSession else { return }
+        let nowMs = DispatchTime.now().uptimeNanoseconds / 1_000_000
+        let fireNow = reconnectPolicy.evaluate(
+            rdState: bridge.rdState.rawValue,
+            controlSessionState: bridge.connectionState.rawValue,
+            rdError: bridge.rdLastError,
+            nowMs: nowMs
+        )
+
+        if fireNow {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            isAutoReconnectPending = false
+            autoReconnectAttempt = reconnectPolicy.attempts
+            restartRemoteDesktopSessionInternal()
+            return
+        }
+
+        if reconnectPolicy.isPendingRetry, let delayMs = reconnectPolicy.pendingDelayMs(nowMs: nowMs) {
+            autoReconnectAttempt = min(reconnectPolicy.attempts + 1, reconnectPolicy.maxAutoAttempts)
+            isAutoReconnectPending = true
+            if reconnectTask == nil {
+                reconnectTask = Task { @MainActor in
+                    if delayMs > 0 {
+                        try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+                    }
+                    guard !Task.isCancelled else { return }
+                    reconnectTask = nil
+                    evaluateAutoReconnect()
+                }
+            }
+        } else {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            isAutoReconnectPending = false
+            if bridge.rdState == .streaming || bridge.rdState == .controlling {
+                autoReconnectAttempt = 0
+            }
+        }
+    }
+
+    private func teardownRemoteDesktopSession() {
+        guard !didTeardownSession else { return }
+        didTeardownSession = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isAutoReconnectPending = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        releaseAllHeldInputs()
+        audioPlayer.stop()
+        bridge.stopRemoteDesktop()
+        orientationController.exitRemoteDesktop()
+    }
+
     private func syncAudioPlaybackState() {
         let shouldPlay = (bridge.rdState == .streaming || bridge.rdState == .controlling)
         if shouldPlay {
+            audioPlayer.volume = audioVolume
             audioPlayer.ensureStarted(sessionNonce: rdSessionNonce)
         } else {
             audioPlayer.stop()
@@ -603,17 +817,23 @@ public struct RemoteDesktopView: View {
 
     private var cjkInputBar: some View {
         HStack(spacing: 8) {
-            TextField("输入中文 / 文本发送到桌面...", text: $imeText)
-                .textFieldStyle(.plain)
-                .focused($imeFocused)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
-                .foregroundStyle(.white)
-                .submitLabel(.send)
-                .onSubmit {
+            RemoteImeTextField(
+                placeholder: "输入中文 / 文本发送到桌面...",
+                text: $imeText,
+                isFocused: $imeFocused,
+                onSubmitText: {
                     submitImeText()
+                },
+                onEmptyReturn: {
+                    sendKeyTap(vk: RemoteKeyboardMapper.vkReturn)
+                },
+                onEmptyBackspace: {
+                    sendKeyTap(vk: RemoteKeyboardMapper.vkBack)
                 }
+            )
+            .frame(height: 36)
+            .padding(.horizontal, 10)
+            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
 
             Button("发送") {
                 submitImeText()
@@ -634,21 +854,20 @@ public struct RemoteDesktopView: View {
             imeFocused = true
             return
         }
-        let actions = RemoteKeyboardMapper.commitTextPlan(
+        let steps = RemoteKeyboardMapper.commitTextDispatchSequence(
             text: imeText,
-            stickyMods: currentStickyModsMask()
+            stickyMods: heldStickyModsMask,
+            modifiersAlreadyHeld: true
         )
-        for action in actions {
-            switch action {
-            case .keyTap(let vk, let extraMods):
-                sendCombo(vk: vk, extraMods: extraMods)
+        for step in steps {
+            switch step {
+            case .key(let keyStep):
+                TetherlyBridge.sendKey(vkCode: keyStep.vk, down: keyStep.down, mods: keyStep.mods)
             case .unicodeText(let chunk):
                 TetherlyBridge.sendText(chunk)
             }
         }
-        if currentStickyModsMask() != 0 {
-            releaseStickyModifiers()
-        }
+        clearStickyModifierFlags()
         imeText = ""
         imeFocused = true
     }
@@ -852,7 +1071,130 @@ public struct RemoteDesktopView: View {
 
     private func releaseAllHeldInputs() {
         releaseStickyModifiers()
+        trackpad.cancelDirectTouch()
         trackpad.setDragActive(false)
+    }
+}
+
+private final class BackspaceAwareImeTextField: UITextField {
+    var onEmptyBackspace: (() -> Void)?
+
+    override func deleteBackward() {
+        let hasMarkedText = (markedTextRange != nil)
+        let currentText = text ?? ""
+        super.deleteBackward()
+        if !hasMarkedText && currentText.isEmpty {
+            onEmptyBackspace?()
+        }
+    }
+}
+
+private struct RemoteImeTextField: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    let onSubmitText: () -> Void
+    let onEmptyReturn: () -> Void
+    let onEmptyBackspace: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> BackspaceAwareImeTextField {
+        let field = BackspaceAwareImeTextField()
+        field.delegate = context.coordinator
+        field.textColor = .white
+        field.tintColor = .white
+        field.font = UIFont.preferredFont(forTextStyle: .body)
+        field.backgroundColor = .clear
+        field.borderStyle = .none
+        field.returnKeyType = .send
+        field.autocorrectionType = .default
+        field.autocapitalizationType = .none
+        field.attributedPlaceholder = NSAttributedString(
+            string: placeholder,
+            attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.55)]
+        )
+        field.onEmptyBackspace = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onEmptyBackspace()
+        }
+        field.addTarget(
+            context.coordinator,
+            action: #selector(Coordinator.editingChanged(_:)),
+            for: .editingChanged
+        )
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateUIView(_ uiView: BackspaceAwareImeTextField, context: Context) {
+        context.coordinator.parent = self
+        if uiView.markedTextRange == nil && uiView.text != text {
+            uiView.text = text
+        }
+        let targetFocused = isFocused
+        if uiView.window != nil {
+            if targetFocused && !uiView.isFirstResponder {
+                DispatchQueue.main.async {
+                    if !uiView.isFirstResponder && context.coordinator.parent.isFocused {
+                        uiView.becomeFirstResponder()
+                    }
+                }
+            } else if !targetFocused && uiView.isFirstResponder {
+                DispatchQueue.main.async {
+                    if uiView.isFirstResponder && !context.coordinator.parent.isFocused {
+                        uiView.resignFirstResponder()
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: RemoteImeTextField
+
+        init(_ parent: RemoteImeTextField) {
+            self.parent = parent
+        }
+
+        @objc func editingChanged(_ sender: UITextField) {
+            let latest = sender.text ?? ""
+            if parent.text != latest {
+                parent.text = latest
+            }
+        }
+
+        func textFieldDidBeginEditing(_ textField: UITextField) {
+            if !parent.isFocused {
+                DispatchQueue.main.async {
+                    self.parent.isFocused = true
+                }
+            }
+        }
+
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            if parent.isFocused {
+                DispatchQueue.main.async {
+                    self.parent.isFocused = false
+                }
+            }
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            if textField.markedTextRange != nil {
+                return true
+            }
+            let current = textField.text ?? ""
+            if current.isEmpty {
+                parent.onEmptyReturn()
+            } else {
+                parent.text = current
+                parent.onSubmitText()
+            }
+            return false
+        }
     }
 }
 
