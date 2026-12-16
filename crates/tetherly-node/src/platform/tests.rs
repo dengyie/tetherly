@@ -1154,4 +1154,38 @@ mod secure_input_tests {
         assert!(hook_delta_is_bogus(0, 445, 1470, 956));
         assert!(!hook_delta_is_bogus(0, 300, 1470, 956));
     }
+
+    #[test]
+    fn mac_roaming_recenter_needed_widens_deadband_with_safe_edge_margin() {
+        use crate::platform::{mac_roaming_recenter_needed, roaming_recenter_target};
+        // 1470x956 centered at (735, 478) -> limit_x = 735 - 96 = 639, limit_y = 478 - 96 = 382
+        let (rx, ry) = roaming_recenter_target(1470, 956);
+        assert_eq!((rx, ry), (735, 478));
+        // Wide paragraph drag beyond legacy w/4 (367px) stays inside deadband without warping.
+        assert!(!mac_roaming_recenter_needed(
+            rx + 450,
+            ry,
+            rx,
+            ry,
+            1470,
+            956
+        ));
+        assert!(!mac_roaming_recenter_needed(
+            rx,
+            ry - 300,
+            rx,
+            ry,
+            1470,
+            956
+        ));
+        // Approaching within 96px edge margin triggers recenter before OS screen clamping.
+        assert!(mac_roaming_recenter_needed(rx + 640, ry, rx, ry, 1470, 956));
+        assert!(mac_roaming_recenter_needed(rx, ry + 383, rx, ry, 1470, 956));
+
+        // 1920x1080 centered at (960, 540) -> limit_x = 864, limit_y = 444
+        assert!(!mac_roaming_recenter_needed(
+            1800, 540, 960, 540, 1920, 1080
+        ));
+        assert!(mac_roaming_recenter_needed(1850, 540, 960, 540, 1920, 1080));
+    }
 }

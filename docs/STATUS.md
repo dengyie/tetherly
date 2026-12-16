@@ -1,8 +1,8 @@
 # Tetherly 当前状态
 
-> 这是仓库唯一的当前事实入口。维护于 **2026-12-13**；下列 commit 和 CI 是注明日期的已核验快照，不承诺等于阅读时的 `main` HEAD。最新提交与检查请查 [main 提交](https://github.com/dengyie/tetherly/commits/main/) 和 [CI](https://github.com/dengyie/tetherly/actions/workflows/ci.yml?query=branch%3Amain)。不要为追逐文档合入产生的新 SHA 再开文档 PR；实现、验收结果或风险变化时再更新本页。
+> 这是仓库唯一的当前事实入口。维护于 **2026-12-16**；下列 commit 和 CI 是注明日期的已核验快照，不承诺等于阅读时的 `main` HEAD。最新提交与检查请查 [main 提交](https://github.com/dengyie/tetherly/commits/main/) 和 [CI](https://github.com/dengyie/tetherly/actions/workflows/ci.yml?query=branch%3Amain)。不要为追逐文档合入产生的新 SHA 再开文档 PR；实现、验收结果或风险变化时再更新本页。
 
-**已核验源码基线：** `3fe344f4cdd7b86c2df914ef463777df4c40088`（PR #79，Wave 3，合入于 `2026-12-13T15:48:56Z`）。此前 PR #61/#63/#65/#66/#67（已随 `v0.6.14` 发布并完成 Wave 0 跨平台现场核验）、PR #71–#76、Wave 1（PR #77，`984c281`）与 Wave 2（PR #78，`cb2bb22`）均已合入 `main`；Wave 4（当前分支 `chore/ci-deploy-hardening-and-status`）待提 PR 与合入。工作区版本已同步至 `0.6.15`（PR #76），但 `v0.6.15` **未完成** Release/现场部署核验；当前线上与现场验证版本仍为 `v0.6.14`。Relay TLS staging 现场演练、实体 Android 硬件 smoke/APK sideload 与 CoreAudio/loopback 实时音频采样验证仍保持 **OPEN**。
+**已核验源码基线：** `dbc228a0b11f01d34fac455d09f15cb8c3dba92b`（[PR #81](https://github.com/dengyie/tetherly/pull/81)）。此前 PR #71–#76（`v0.6.15` 已发布）、Wave 1（[PR #77](https://github.com/dengyie/tetherly/pull/77)，`984c281`）、Wave 2（[PR #78](https://github.com/dengyie/tetherly/pull/78)，`cb2bb22`）、Wave 3（[PR #79](https://github.com/dengyie/tetherly/pull/79)，`3fe344f`）、Wave 4（[PR #80](https://github.com/dengyie/tetherly/pull/80)，`f5e7582`）与 PR #81 均已合入 `main`；当前分支 `perf/drag-select-input-injection` 完成框选/拖拽输入注入深度优化并将版本提升至 `0.6.16`，待 CI 通过合入与 Release 发布部署核验。Relay TLS staging 现场演练、实体 Android 硬件 smoke/APK sideload 与 CoreAudio/loopback 实时音频采样验证仍保持 **OPEN**。
 
 **未关闭的失败证据：** [main CI 48968240898，attempt 1](https://github.com/dengyie/tetherly/actions/runs/48968240898/attempts/1) 的 Windows `streamed_folder_resumes_from_a_kept_prefix` 在接收端返回 `File("sha256")`（566 passed / 1 failed）。重跑成功、本地 macOS 单项成功均不能证明根因消除；保留为 P2 调查项。
 
@@ -14,8 +14,8 @@ Tetherly 是 LAN 优先的个人多设备互联运行时：Rust daemon 负责加
 
 | 项目 | 当前事实 |
 |---|---|
-| `main` workspace 版本 | `0.6.15`；`Cargo.toml`、`Cargo.lock`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致；Android `versionName` 从 workspace 版本注入 |
-| 已核验源码快照（2026-12-13） | `3fe344f4cdd7b86c2df914ef463777df4c40088`（PR #79，Wave 3 合入 `main`）；前置已合入 Wave 1 PR #77（`984c281be61ea2d724d49b0c4afe5ad24045ebd0`）、Wave 2 PR #78（`cb2bb2229576c5044ca9bcd34a8d18ddd35599ba`）与 PR #71–#76。Wave 4 分支 `chore/ci-deploy-hardening-and-status` 待 PR 与合入；`0.6.15` 版本号不表示已发布或已部署对应代码 |
+| `main` workspace 版本 | `0.6.16`（准备中，待合入发布）；`Cargo.toml`、`Cargo.lock`、`client/package.json`、`client/src-tauri/tauri.conf.json` 一致；Android `versionName` 从 workspace 版本注入 |
+| 已核验源码快照（2026-12-16） | `dbc228a0b11f01d34fac455d09f15cb8c3dba92b`（PR #81 已合入 `main`）；前置已合入 PR #71–#80。分支 `perf/drag-select-input-injection` 完成 Windows `SendInput` 退化自适应快路径、三层滚轮合并与 macOS 采集降 IPC 优化及 `v0.6.16` 版本提升，待 PR CI 与 Release 发布验证 |
 | 最新已核验 Release 构建 | `v0.6.14`，发布构建 commit `44759767c74c04bbd16f3fd3f6812d7ddbdf95b7`；详见 [`releases/v0.6.14.md`](releases/v0.6.14.md)。（注：仓库另含 PR #76 的 `0.6.15` 版本提升与 tag `v0.6.15`，尚未完成 Release/现场部署核验，不声明为已发布或已部署） |
 | 最新已核验 Release tag | `v0.6.14`，annotated tag object `dce6ebdc4590e84b56ee2a7a5d0a1c787fa729f9`，指向 `44759767c74c04bbd16f3fd3f6812d7ddbdf95b7` |
 | 最新已核验 GitHub Release | [`v0.6.14`](https://github.com/dengyie/tetherly/releases/tag/v0.6.14)，于 `2026-12-12T19:40:43Z` 发布；release workflow `49014596408` 成功，共 15 项资产（14 个安装/运行产物 + `SHA256SUMS`） |
@@ -131,6 +131,8 @@ Windows、Android/iOS 真机、macOS 音频权限和现场部署必须保留对�
 - [`INDEX.md`](INDEX.md) 文档地图
 - [`DEVELOPMENT.md`](DEVELOPMENT.md) 开发与架构规则
 - [`adr/141-relay-transport-and-token-evolution.md`](adr/141-relay-transport-and-token-evolution.md) relay 传输机密性、TLS 迁移和 token 演进决策
+- [`releases/v0.6.16.md`](releases/v0.6.16.md) v0.6.16 发布说明（框选/拖拽输入注入深度优化与累积更新）
+- [`releases/v0.6.15.md`](releases/v0.6.15.md) v0.6.15 发布说明
 - [`releases/v0.6.14.md`](releases/v0.6.14.md) v0.6.14 tag、Release 与 Wave 0 跨平台现场核验
 - [`releases/v0.6.13.md`](releases/v0.6.13.md) v0.6.13 tag、资产 digest 与四端部署归档
 - [`releases/v0.6.12.md`](releases/v0.6.12.md) v0.6.12 历史发布与部署记录

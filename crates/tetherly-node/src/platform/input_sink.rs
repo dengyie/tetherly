@@ -76,6 +76,100 @@ pub(super) const WIN_INJECT_QUEUE_CAP: usize = 1024;
 
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const WIN_SENDINPUT_DEGRADED_SINGLE_US: u64 = 80_000;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const WIN_SENDINPUT_DEGRADED_STREAK_US: u64 = 40_000;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const WIN_SENDINPUT_DEGRADED_STREAK_COUNT: u8 = 2;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const WIN_SENDINPUT_RECOVER_US: u64 = 15_000;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) const WIN_SENDINPUT_PROBE_INTERVAL_MS: u64 = 3_000;
+
+/// Method chosen for a Windows absolute pointer move.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WinMoveMethod {
+    SendInput,
+    SetCursorPos,
+}
+
+/// Adaptive move-injection policy for Windows `WinInjectDispatcher`.
+///
+/// While any mouse button is held (`buttons_down != 0`, e.g. drag-selecting text
+/// or dragging windows), `SendInput` is ALWAYS used so applications and Chromium/
+/// Electron renderers receive hardware-path drag motion. When free-cursor hover
+/// `SendInput` stalls due to slow third-party `WH_MOUSE_LL` hooks, it switches
+/// free hover (`buttons_down == 0`) to `SetCursorPos` while probing `SendInput`
+/// periodically to auto-recover and keep `GetLastInputInfo` alive.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct WinMoveInjectionPolicy {
+    degraded: bool,
+    slow_streak: u8,
+    last_sendinput_ms: u64,
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+impl WinMoveInjectionPolicy {
+    pub(super) fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+
+    pub(super) fn choose(&self, buttons_down: u8, now_ms: u64) -> WinMoveMethod {
+        if buttons_down != 0 || !self.degraded {
+            return WinMoveMethod::SendInput;
+        }
+        if self.last_sendinput_ms == 0
+            || now_ms < self.last_sendinput_ms
+            || now_ms.saturating_sub(self.last_sendinput_ms) >= WIN_SENDINPUT_PROBE_INTERVAL_MS
+        {
+            WinMoveMethod::SendInput
+        } else {
+            WinMoveMethod::SetCursorPos
+        }
+    }
+
+    /// Record completion of a `SendInput` move injection and return `Some(true)` on
+    /// healthy -> degraded transition or `Some(false)` on degraded -> healthy recovery.
+    pub(super) fn record_sendinput_move(&mut self, elapsed_us: u64, now_ms: u64) -> Option<bool> {
+        self.last_sendinput_ms = now_ms;
+        if !self.degraded {
+            if elapsed_us >= WIN_SENDINPUT_DEGRADED_SINGLE_US {
+                self.degraded = true;
+                self.slow_streak = 0;
+                return Some(true);
+            }
+            if elapsed_us >= WIN_SENDINPUT_DEGRADED_STREAK_US {
+                self.slow_streak = self.slow_streak.saturating_add(1);
+                if self.slow_streak >= WIN_SENDINPUT_DEGRADED_STREAK_COUNT {
+                    self.degraded = true;
+                    self.slow_streak = 0;
+                    return Some(true);
+                }
+            } else {
+                self.slow_streak = 0;
+            }
+            None
+        } else if elapsed_us <= WIN_SENDINPUT_RECOVER_US {
+            self.degraded = false;
+            self.slow_streak = 0;
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum InjectOp {
     Move { x: i32, y: i32 },
@@ -92,9 +186,11 @@ impl InjectOp {
     fn kind_name(&self) -> &'static str {
         match self {
             Self::Move { .. } => "move",
-            Self::Button { .. } => "button",
+            Self::Button { down: true, .. } => "button_down",
+            Self::Button { down: false, .. } => "button_up",
             Self::Wheel { .. } => "wheel",
-            Self::Key { .. } => "key",
+            Self::Key { down: true, .. } => "key_down",
+            Self::Key { down: false, .. } => "key_up",
             Self::Unicode { .. } => "unicode",
             Self::SetTargetMonitorRect(_) => "set_target_monitor_rect",
         }
@@ -106,7 +202,9 @@ impl InjectOp {
 pub(super) struct InjectQueue {
     ops: std::collections::VecDeque<InjectOp>,
     coalesced_moves: u64,
+    coalesced_wheels: u64,
     cap: usize,
+    move_reset: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -116,7 +214,9 @@ impl InjectQueue {
         Self {
             ops: std::collections::VecDeque::with_capacity(cap.min(256)),
             coalesced_moves: 0,
+            coalesced_wheels: 0,
             cap: cap.max(1),
+            move_reset: false,
         }
     }
 
@@ -135,6 +235,44 @@ impl InjectQueue {
             self.ops.push_back(op);
             return 0;
         }
+        if let InjectOp::Wheel { dx, dy } = op {
+            if dx == 0 && dy == 0 {
+                return 0;
+            }
+            if let Some(InjectOp::Wheel { dx: bdx, dy: bdy }) = self.ops.back_mut() {
+                *bdx = bdx.saturating_add(dx);
+                *bdy = bdy.saturating_add(dy);
+                if *bdx == 0 && *bdy == 0 {
+                    self.ops.pop_back();
+                }
+                self.coalesced_wheels += 1;
+                return 0;
+            }
+            let mut evicted_move = 0u64;
+            if self.ops.len() >= self.cap {
+                if let Some(pos) = self
+                    .ops
+                    .iter()
+                    .position(|queued| matches!(queued, InjectOp::Move { .. }))
+                {
+                    self.ops.remove(pos);
+                    self.coalesced_moves += 1;
+                    evicted_move = 1;
+                } else if let Some(pos) = self
+                    .ops
+                    .iter()
+                    .position(|queued| matches!(queued, InjectOp::Wheel { .. }))
+                {
+                    self.ops.remove(pos);
+                    self.coalesced_wheels += 1;
+                } else {
+                    self.coalesced_wheels += 1;
+                    return 0;
+                }
+            }
+            self.ops.push_back(op);
+            return evicted_move;
+        }
         let mut evicted_move = 0u64;
         if self.ops.len() >= self.cap {
             if let Some(pos) = self
@@ -145,6 +283,13 @@ impl InjectQueue {
                 self.ops.remove(pos);
                 self.coalesced_moves += 1;
                 evicted_move = 1;
+            } else if let Some(pos) = self
+                .ops
+                .iter()
+                .position(|queued| matches!(queued, InjectOp::Wheel { .. }))
+            {
+                self.ops.remove(pos);
+                self.coalesced_wheels += 1;
             } else {
                 self.ops.pop_front();
             }
@@ -155,6 +300,67 @@ impl InjectQueue {
 
     pub(super) fn pop(&mut self) -> Option<InjectOp> {
         self.ops.pop_front()
+    }
+
+    pub(super) fn pop_if_button(&mut self) -> Option<(u8, bool)> {
+        if matches!(self.ops.front(), Some(InjectOp::Button { .. })) {
+            if let Some(InjectOp::Button { mask, down }) = self.ops.pop_front() {
+                return Some((mask, down));
+            }
+        }
+        None
+    }
+
+    /// Pop consecutive `Key` events whose virtual-key codes are not yet present in the
+    /// batch (up to `max_batch`), allowing modifier+key chords and multi-key releases to
+    /// submit in a single `SendInput` without collapsing same-VK press/release taps.
+    pub(super) fn pop_key_batch(
+        &mut self,
+        first: (u16, bool, u8),
+        max_batch: usize,
+    ) -> Vec<(u16, bool, u8)> {
+        let limit = max_batch.max(1);
+        let mut batch = Vec::with_capacity(limit.min(8));
+        batch.push(first);
+        while batch.len() < limit {
+            let Some(InjectOp::Key { code, .. }) = self.ops.front() else {
+                break;
+            };
+            if batch.iter().any(|(c, _, _)| *c == *code) {
+                break;
+            }
+            let Some(InjectOp::Key { code, down, mods }) = self.ops.pop_front() else {
+                break;
+            };
+            batch.push((code, down, mods));
+        }
+        batch
+    }
+
+    /// Discard pending `Move` and `Wheel` operations while keeping discrete
+    /// `Button`, `Key`, `Unicode`, and `SetTargetMonitorRect` events in FIFO order.
+    pub(super) fn discard_queued_moves_and_wheels(&mut self) -> u64 {
+        let mut discarded_moves = 0u64;
+        let mut discarded_wheels = 0u64;
+        self.ops.retain(|op| match op {
+            InjectOp::Move { .. } => {
+                discarded_moves += 1;
+                false
+            }
+            InjectOp::Wheel { .. } => {
+                discarded_wheels += 1;
+                false
+            }
+            _ => true,
+        });
+        self.coalesced_moves += discarded_moves;
+        self.coalesced_wheels += discarded_wheels;
+        self.move_reset = true;
+        discarded_moves
+    }
+
+    pub(super) fn take_move_reset(&mut self) -> bool {
+        std::mem::take(&mut self.move_reset)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -189,20 +395,18 @@ pub(super) fn pixel_to_abs(px: i32, extent: i32) -> i32 {
 pub struct SystemInputSink;
 
 #[cfg(windows)]
-fn win_inject_move_abs(
+fn win_compute_move_target(
     x: i32,
     y: i32,
     active_rect: Option<(i32, i32, u32, u32)>,
-    last_move: &mut Option<(bool, i32, i32, std::time::Instant)>,
-) {
+) -> (bool, i32, i32, i32, i32, u32) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN,
     };
-    const DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
     if let Some(mon) = active_rect {
         let (px, py) = monitor_norm_to_pixel(x, y, mon);
         let (vx, vy, vw, vh) = unsafe {
@@ -214,46 +418,43 @@ fn win_inject_move_abs(
             )
         };
         let (abs_x, abs_y) = map_monitor_norm_to_virtual_desktop(x, y, mon, (vx, vy, vw, vh));
-        if let Some((true, lx, ly, at)) = *last_move {
-            if lx == abs_x && ly == abs_y && at.elapsed() < DEDUP_WINDOW {
-                return;
-            }
-        }
-        *last_move = Some((true, abs_x, abs_y, std::time::Instant::now()));
-        unsafe {
-            let _ = SetCursorPos(px, py);
-        }
-        inject_mouse(
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        (
+            true,
+            px,
+            py,
             abs_x,
             abs_y,
-            0,
-        );
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )
     } else {
         let (w, h) = cached_screen_size();
         // Round to nearest: must mirror the controller engine's rounded
         // norm/denorm, else each round trip truncates in one direction and
         // repeated crossings walk the cursor (production bug).
-        let px = (x.clamp(0, tetherly_core::SCREEN_UNITS) as i64 * (w.saturating_sub(1) as i64)
+        let px = ((x.clamp(0, tetherly_core::SCREEN_UNITS) as i64 * (w.saturating_sub(1) as i64)
             + tetherly_core::SCREEN_UNITS as i64 / 2)
-            / (tetherly_core::SCREEN_UNITS as i64);
-        let py = (y.clamp(0, tetherly_core::SCREEN_UNITS) as i64 * (h.saturating_sub(1) as i64)
+            / (tetherly_core::SCREEN_UNITS as i64)) as i32;
+        let py = ((y.clamp(0, tetherly_core::SCREEN_UNITS) as i64 * (h.saturating_sub(1) as i64)
             + tetherly_core::SCREEN_UNITS as i64 / 2)
-            / (tetherly_core::SCREEN_UNITS as i64);
-        let abs_x = pixel_to_abs(px as i32, w);
-        let abs_y = pixel_to_abs(py as i32, h);
-        if let Some((false, lx, ly, at)) = *last_move {
-            if lx == abs_x && ly == abs_y && at.elapsed() < DEDUP_WINDOW {
-                return;
-            }
-        }
-        *last_move = Some((false, abs_x, abs_y, std::time::Instant::now()));
-        inject_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, abs_x, abs_y, 0);
+            / (tetherly_core::SCREEN_UNITS as i64)) as i32;
+        let abs_x = pixel_to_abs(px, w);
+        let abs_y = pixel_to_abs(py, h);
+        (
+            false,
+            px,
+            py,
+            abs_x,
+            abs_y,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+        )
     }
 }
 
 #[cfg(windows)]
-fn win_inject_button(mask: u8, down: bool) {
+fn win_button_input(
+    mask: u8,
+    down: bool,
+) -> Option<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     let (flags, mouse_data) = match mask {
         m if m & tetherly_core::BTN_LEFT != 0 => (
@@ -296,29 +497,35 @@ fn win_inject_button(mask: u8, down: bool) {
             },
             2u32,
         ),
-        _ => return,
+        _ => return None,
     };
-    inject_mouse(flags, 0, 0, mouse_data);
+    Some(make_mouse_input(flags, 0, 0, mouse_data))
 }
 
 #[cfg(windows)]
 fn win_inject_wheel(dx: i16, dy: i16) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL};
+    let mut inputs = Vec::with_capacity(2);
     if dy != 0 {
-        let delta = (dy as i32) * 120;
-        inject_mouse(MOUSEEVENTF_WHEEL, 0, 0, delta as u32);
+        let delta = i32::from(dy).saturating_mul(120);
+        inputs.push(make_mouse_input(MOUSEEVENTF_WHEEL, 0, 0, delta as u32));
     }
     if dx != 0 {
-        let delta = (dx as i32) * 120;
-        inject_mouse(MOUSEEVENTF_HWHEEL, 0, 0, delta as u32);
+        let delta = i32::from(dx).saturating_mul(120);
+        inputs.push(make_mouse_input(MOUSEEVENTF_HWHEEL, 0, 0, delta as u32));
     }
+    send_win_inputs(&mut inputs);
 }
 
 #[cfg(windows)]
-fn win_inject_key(code: u16, down: bool, mods: u8) {
+fn win_key_input(
+    code: u16,
+    down: bool,
+    mods: u8,
+) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        MapVirtualKeyW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP,
     };
     let _ = mods; // modifiers travel as their own key events
     let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
@@ -337,24 +544,33 @@ fn win_inject_key(code: u16, down: bool, mods: u8) {
         _ => {}
     }
     let scan = unsafe { MapVirtualKeyW(code as u32, 0) } as u16;
-    let input = KEYBDINPUT {
-        wVk: code,
-        wScan: scan,
-        dwFlags: flags,
-        time: 0,
-        dwExtraInfo: 0,
-    };
-    unsafe {
-        SendInput(
-            1,
-            [INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 { ki: input },
-            }]
-            .as_mut_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        );
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: code,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
     }
+}
+
+#[cfg(windows)]
+fn win_inject_key(code: u16, down: bool, mods: u8) {
+    let mut inputs = [win_key_input(code, down, mods)];
+    send_win_inputs(&mut inputs);
+}
+
+#[cfg(windows)]
+fn win_inject_keys(keys: &[(u16, bool, u8)]) {
+    let mut inputs: Vec<_> = keys
+        .iter()
+        .map(|&(code, down, mods)| win_key_input(code, down, mods))
+        .collect();
+    send_win_inputs(&mut inputs);
 }
 
 #[cfg(windows)]
@@ -427,9 +643,12 @@ impl WinInjectDispatcher {
 }
 
 #[cfg(windows)]
+static WIN_DISPATCHER: std::sync::OnceLock<WinInjectDispatcher> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
 fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
-    static DISPATCHER: std::sync::OnceLock<WinInjectDispatcher> = std::sync::OnceLock::new();
-    DISPATCHER.get_or_init(|| {
+    WIN_DISPATCHER.get_or_init(|| {
+        const MOVE_DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
         let shared = std::sync::Arc::new((
             std::sync::Mutex::new(InjectQueue::with_capacity(WIN_INJECT_QUEUE_CAP)),
             std::sync::Condvar::new(),
@@ -451,8 +670,10 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                     };
                 let mut last_move: Option<(bool, i32, i32, std::time::Instant)> = None;
                 let mut last_slow_warn_ms: u64 = 0;
+                let mut buttons_down: u8 = 0;
+                let mut move_policy = WinMoveInjectionPolicy::default();
                 loop {
-                    let (op, pending) = {
+                    let (op, paired_btn, key_batch, pending_before, move_reset) = {
                         let mut q = worker_shared
                             .0
                             .lock()
@@ -463,36 +684,167 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                                 .wait(q)
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
-                        (q.pop().expect("non-empty"), q.len())
+                        let reset = q.take_move_reset();
+                        let op = q.pop().expect("non-empty");
+                        let paired_btn = if matches!(op, InjectOp::Move { .. }) {
+                            q.pop_if_button()
+                        } else {
+                            None
+                        };
+                        let key_batch = if let InjectOp::Key { code, down, mods } = op {
+                            Some(q.pop_key_batch((code, down, mods), 8))
+                        } else {
+                            None
+                        };
+                        (op, paired_btn, key_batch, q.len(), reset)
                     };
+                    if move_reset {
+                        last_move = None;
+                    }
                     let started = std::time::Instant::now();
-                    let op_name = op.kind_name();
+                    let mut op_name = op.kind_name();
+                    let mut ran_sendinput = true;
+                    let mut standalone_sendinput_move = false;
                     match op {
                         InjectOp::Move { x, y } => {
-                            win_inject_move_abs(x, y, active_rect, &mut last_move);
+                            let (is_virt, px, py, abs_x, abs_y, flags) =
+                                win_compute_move_target(x, y, active_rect);
+                            let is_dup = matches!(
+                                last_move,
+                                Some((lv, lx, ly, at))
+                                    if lv == is_virt
+                                        && lx == abs_x
+                                        && ly == abs_y
+                                        && at.elapsed() < MOVE_DEDUP_WINDOW
+                            );
+                            let method = move_policy.choose(buttons_down, super::now_mono_ms());
+                            let btn_opt = if let Some((mask, down)) = paired_btn {
+                                if down {
+                                    buttons_down |= mask;
+                                } else {
+                                    buttons_down &= !mask;
+                                }
+                                op_name = if down {
+                                    "move_button_down"
+                                } else {
+                                    "move_button_up"
+                                };
+                                win_button_input(mask, down)
+                            } else {
+                                None
+                            };
+                            let mut inputs = Vec::with_capacity(2);
+                            if !is_dup {
+                                match method {
+                                    WinMoveMethod::SetCursorPos => {
+                                        unsafe {
+                                            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(px, py);
+                                        }
+                                        last_move = Some((
+                                            is_virt,
+                                            abs_x,
+                                            abs_y,
+                                            std::time::Instant::now(),
+                                        ));
+                                    }
+                                    WinMoveMethod::SendInput => {
+                                        if is_virt {
+                                            unsafe {
+                                                let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(px, py);
+                                            }
+                                        }
+                                        inputs.push(make_mouse_input(flags, abs_x, abs_y, 0));
+                                    }
+                                }
+                            }
+                            if let Some(btn_input) = btn_opt {
+                                inputs.push(btn_input);
+                            }
+                            if inputs.is_empty() {
+                                ran_sendinput = false;
+                            } else {
+                                standalone_sendinput_move = !is_dup
+                                    && method == WinMoveMethod::SendInput
+                                    && btn_opt.is_none();
+                                send_win_inputs(&mut inputs);
+                                if !is_dup && method == WinMoveMethod::SendInput {
+                                    last_move = Some((
+                                        is_virt,
+                                        abs_x,
+                                        abs_y,
+                                        std::time::Instant::now(),
+                                    ));
+                                }
+                            }
                         }
-                        InjectOp::Button { mask, down } => win_inject_button(mask, down),
+                        InjectOp::Button { mask, down } => {
+                            if let Some(btn_input) = win_button_input(mask, down) {
+                                if down {
+                                    buttons_down |= mask;
+                                } else {
+                                    buttons_down &= !mask;
+                                }
+                                send_win_inputs(&mut [btn_input]);
+                            } else {
+                                ran_sendinput = false;
+                            }
+                        }
                         InjectOp::Wheel { dx, dy } => win_inject_wheel(dx, dy),
-                        InjectOp::Key { code, down, mods } => win_inject_key(code, down, mods),
+                        InjectOp::Key { .. } => {
+                            if let Some(ref keys) = key_batch {
+                                win_inject_keys(keys);
+                            } else {
+                                ran_sendinput = false;
+                            }
+                        }
                         InjectOp::Unicode { codepoint } => win_inject_unicode(codepoint),
                         InjectOp::SetTargetMonitorRect(rect) => {
                             active_rect = rect;
                             last_move = None;
+                            ran_sendinput = false;
                         }
                     }
-                    let elapsed_us = started.elapsed().as_micros() as u64;
-                    INPUT_INJECT_LAST_US.store(elapsed_us, std::sync::atomic::Ordering::Relaxed);
-                    INPUT_INJECT_MAX_US.fetch_max(elapsed_us, std::sync::atomic::Ordering::Relaxed);
-                    if elapsed_us >= 100_000 {
-                        let now = super::now_mono_ms();
-                        if super::due_after(now, last_slow_warn_ms, 2_000) {
-                            last_slow_warn_ms = now;
-                            tracing::warn!(
-                                elapsed_ms = elapsed_us / 1000,
-                                op = op_name,
-                                pending,
-                                "slow Windows input injection (SendInput)"
-                            );
+                    if ran_sendinput {
+                        let elapsed_us = started.elapsed().as_micros() as u64;
+                        INPUT_INJECT_LAST_US.store(elapsed_us, std::sync::atomic::Ordering::Relaxed);
+                        INPUT_INJECT_MAX_US
+                            .fetch_max(elapsed_us, std::sync::atomic::Ordering::Relaxed);
+                        if standalone_sendinput_move {
+                            let now = super::now_mono_ms();
+                            if let Some(entered_degraded) =
+                                move_policy.record_sendinput_move(elapsed_us, now)
+                            {
+                                if entered_degraded {
+                                    tracing::warn!(
+                                        elapsed_ms = elapsed_us / 1000,
+                                        "Windows SendInput degraded; enabling SetCursorPos fast path for free-cursor moves"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        elapsed_ms = elapsed_us / 1000,
+                                        "Windows SendInput recovered; returning to SendInput for all moves"
+                                    );
+                                }
+                            }
+                        }
+                        if elapsed_us >= 100_000 {
+                            let now = super::now_mono_ms();
+                            if super::due_after(now, last_slow_warn_ms, 2_000) {
+                                last_slow_warn_ms = now;
+                                let pending_after = worker_shared
+                                    .0
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .len();
+                                tracing::warn!(
+                                    elapsed_ms = elapsed_us / 1000,
+                                    op = op_name,
+                                    pending = pending_after,
+                                    pending_before,
+                                    degraded = move_policy.is_degraded(),
+                                    "slow Windows input injection (SendInput)"
+                                );
+                            }
                         }
                     }
                 }
@@ -502,6 +854,26 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
         }
         WinInjectDispatcher { shared }
     })
+}
+
+/// Discard queued Windows `Move` and `Wheel` operations ahead of a fresh controller
+/// `Enter` so stale backlog from a stalled `SendInput` never replays into the new session.
+/// No-op when the dispatcher has not been initialized (or off Windows).
+pub fn discard_pending_input_moves() {
+    #[cfg(windows)]
+    if let Some(dispatcher) = WIN_DISPATCHER.get() {
+        let discarded_moves = {
+            let mut q = dispatcher
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.discard_queued_moves_and_wheels()
+        };
+        if discarded_moves > 0 {
+            INPUT_INJECT_COALESCED.fetch_add(discarded_moves, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1216,5 +1588,196 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn win_move_policy_enters_degraded_and_recovers_while_preserving_drag_sendinput() {
+        let mut p = WinMoveInjectionPolicy::default();
+        assert!(!p.is_degraded());
+        assert_eq!(p.choose(0, 1_000), WinMoveMethod::SendInput);
+
+        // Single moderate stall (<80ms) does not degrade until 2 consecutive >=40ms stalls.
+        assert_eq!(p.record_sendinput_move(45_000, 1_050), None);
+        assert!(!p.is_degraded());
+        // Healthy move resets slow streak.
+        assert_eq!(p.record_sendinput_move(5_000, 1_070), None);
+        assert_eq!(p.record_sendinput_move(45_000, 1_120), None);
+        assert!(!p.is_degraded());
+        // Two consecutive >=40ms stalls enter degraded mode.
+        assert_eq!(p.record_sendinput_move(42_000, 1_170), Some(true));
+        assert!(p.is_degraded());
+
+        // Free hover uses SetCursorPos inside the probe window, then probes via SendInput.
+        assert_eq!(p.choose(0, 1_200), WinMoveMethod::SetCursorPos);
+        assert_eq!(
+            p.choose(0, 1_170 + WIN_SENDINPUT_PROBE_INTERVAL_MS - 1),
+            WinMoveMethod::SetCursorPos
+        );
+        assert_eq!(
+            p.choose(0, 1_170 + WIN_SENDINPUT_PROBE_INTERVAL_MS),
+            WinMoveMethod::SendInput
+        );
+
+        // Critical invariant: active drag/selection (any button held) ALWAYS uses SendInput.
+        assert_eq!(
+            p.choose(tetherly_core::BTN_LEFT, 1_200),
+            WinMoveMethod::SendInput
+        );
+        assert_eq!(
+            p.choose(tetherly_core::BTN_RIGHT, 1_200),
+            WinMoveMethod::SendInput
+        );
+
+        // Probe > RECOVER_US stays degraded; <= RECOVER_US exits degraded back to healthy.
+        assert_eq!(p.record_sendinput_move(50_000, 4_200), None);
+        assert!(p.is_degraded());
+        assert_eq!(p.record_sendinput_move(10_000, 7_200), Some(false));
+        assert!(!p.is_degraded());
+        assert_eq!(p.choose(0, 7_210), WinMoveMethod::SendInput);
+
+        // Single >=80ms stall immediately enters degraded mode.
+        assert_eq!(
+            p.record_sendinput_move(WIN_SENDINPUT_DEGRADED_SINGLE_US, 8_000),
+            Some(true)
+        );
+        assert!(p.is_degraded());
+    }
+
+    #[test]
+    fn inject_queue_coalesces_consecutive_wheels_and_preserves_order() {
+        let mut q = InjectQueue::with_capacity(64);
+        assert_eq!(q.push(InjectOp::Wheel { dx: 0, dy: 0 }), 0);
+        assert_eq!(q.len(), 0);
+
+        assert_eq!(q.push(InjectOp::Wheel { dx: 0, dy: 1 }), 0);
+        assert_eq!(q.push(InjectOp::Wheel { dx: 1, dy: 2 }), 0);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.coalesced_wheels, 1);
+
+        // Opposite consecutive deltas that cancel out drop the queued op completely.
+        assert_eq!(q.push(InjectOp::Wheel { dx: -1, dy: -3 }), 0);
+        assert_eq!(q.len(), 0);
+
+        // Intervening Move prevents coalescing across cursor jumps.
+        assert_eq!(q.push(InjectOp::Wheel { dx: 0, dy: -2 }), 0);
+        assert_eq!(q.push(InjectOp::Move { x: 100, y: 200 }), 0);
+        assert_eq!(q.push(InjectOp::Wheel { dx: 0, dy: -3 }), 0);
+        let drained: Vec<InjectOp> = std::iter::from_fn(|| q.pop()).collect();
+        assert_eq!(
+            drained,
+            vec![
+                InjectOp::Wheel { dx: 0, dy: -2 },
+                InjectOp::Move { x: 100, y: 200 },
+                InjectOp::Wheel { dx: 0, dy: -3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn inject_queue_discard_moves_and_wheels_preserves_buttons_and_keys() {
+        let mut q = InjectQueue::with_capacity(16);
+        q.push(InjectOp::Move { x: 10, y: 10 });
+        q.push(InjectOp::Button {
+            mask: tetherly_core::BTN_LEFT,
+            down: true,
+        });
+        q.push(InjectOp::Wheel { dx: 0, dy: 4 });
+        q.push(InjectOp::Key {
+            code: 0x43,
+            down: true,
+            mods: 0,
+        });
+        q.push(InjectOp::Move { x: 20, y: 20 });
+        q.push(InjectOp::Button {
+            mask: tetherly_core::BTN_LEFT,
+            down: false,
+        });
+
+        let discarded_moves = q.discard_queued_moves_and_wheels();
+        assert_eq!(discarded_moves, 2);
+        assert!(q.take_move_reset());
+        assert!(!q.take_move_reset());
+
+        let drained: Vec<InjectOp> = std::iter::from_fn(|| q.pop()).collect();
+        assert_eq!(
+            drained,
+            vec![
+                InjectOp::Button {
+                    mask: tetherly_core::BTN_LEFT,
+                    down: true,
+                },
+                InjectOp::Key {
+                    code: 0x43,
+                    down: true,
+                    mods: 0,
+                },
+                InjectOp::Button {
+                    mask: tetherly_core::BTN_LEFT,
+                    down: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn inject_queue_pop_key_batch_groups_chords_and_splits_same_vk_taps() {
+        let mut q = InjectQueue::with_capacity(16);
+        // Ctrl+C down chord, then C+Ctrl up, then same-VK A down+up tap, then Move barrier.
+        q.push(InjectOp::Key {
+            code: 0x11,
+            down: true,
+            mods: 0,
+        });
+        q.push(InjectOp::Key {
+            code: 0x43,
+            down: true,
+            mods: 0,
+        });
+        q.push(InjectOp::Key {
+            code: 0x43,
+            down: false,
+            mods: 0,
+        });
+        q.push(InjectOp::Key {
+            code: 0x11,
+            down: false,
+            mods: 0,
+        });
+        q.push(InjectOp::Key {
+            code: 0x41,
+            down: true,
+            mods: 0,
+        });
+        q.push(InjectOp::Key {
+            code: 0x41,
+            down: false,
+            mods: 0,
+        });
+        q.push(InjectOp::Move { x: 50, y: 60 });
+
+        let Some(InjectOp::Key { code, down, mods }) = q.pop() else {
+            panic!("expected key");
+        };
+        assert_eq!(
+            q.pop_key_batch((code, down, mods), 8),
+            vec![(0x11, true, 0), (0x43, true, 0)]
+        );
+
+        let Some(InjectOp::Key { code, down, mods }) = q.pop() else {
+            panic!("expected key");
+        };
+        assert_eq!(
+            q.pop_key_batch((code, down, mods), 8),
+            vec![(0x43, false, 0), (0x11, false, 0), (0x41, true, 0)]
+        );
+
+        let Some(InjectOp::Key { code, down, mods }) = q.pop() else {
+            panic!("expected key");
+        };
+        assert_eq!(
+            q.pop_key_batch((code, down, mods), 8),
+            vec![(0x41, false, 0)]
+        );
+        assert_eq!(q.pop(), Some(InjectOp::Move { x: 50, y: 60 }));
     }
 }

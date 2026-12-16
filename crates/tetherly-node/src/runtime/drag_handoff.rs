@@ -396,6 +396,24 @@ pub(super) fn sweep_stale_stages(drag_root: &Path, now_ms: u64) -> usize {
     removed
 }
 
+/// Whether macOS controller LMB handling should sample `NSPasteboardNameDrag` to
+/// refresh the baseline count: always on cold start (`!has_baseline`), never on
+/// press (`down`), and on release only while Local or tracking an active carry.
+pub(super) fn should_refresh_macos_drag_baseline(
+    seat: CursorSeat,
+    down: bool,
+    has_baseline: bool,
+    has_outgoing_drag: bool,
+) -> bool {
+    if !has_baseline {
+        return true;
+    }
+    if down {
+        return false;
+    }
+    seat == CursorSeat::Local || has_outgoing_drag
+}
+
 impl Node {
     /// The receiver echoes `RemoteDropConfirm` back to the sender; for a
     /// handoff this node started, the files are already on their way.
@@ -628,16 +646,19 @@ impl Node {
 
     /// Controller side: physical LMB observed (any seat).
     pub(crate) fn drag_handoff_on_lmb(&self, seat: CursorSeat, down: bool) {
-        // v0.2.99: the baseline is refreshed on every RELEASE (any seat).
-        let refresh = cfg!(target_os = "macos")
-            && (!down
-                || self
-                    .shared
-                    .drag_handoff
-                    .lock()
-                    .expect("drag_handoff")
-                    .pb_baseline
-                    .is_none());
+        // v0.2.99: the baseline is refreshed on release, skipping routine Remote
+        // releases that are neither cold-start nor completing an outgoing drag.
+        let refresh = if cfg!(target_os = "macos") {
+            let st = self.shared.drag_handoff.lock().expect("drag_handoff");
+            should_refresh_macos_drag_baseline(
+                seat,
+                down,
+                st.pb_baseline.is_some(),
+                st.out.is_some(),
+            )
+        } else {
+            false
+        };
         if refresh {
             let node = self.clone_handle();
             let rt = tokio::runtime::Handle::try_current()
@@ -1898,5 +1919,49 @@ mod tests {
             .iter()
             .any(|m| matches!(m, DragControlMsg::RemoteDropConfirm { .. })));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn macos_drag_baseline_refresh_skips_remote_clicks_without_outgoing_drag() {
+        // Cold start always samples baseline regardless of seat or press/release.
+        assert!(should_refresh_macos_drag_baseline(
+            CursorSeat::Remote,
+            true,
+            false,
+            false
+        ));
+        // Press never overwrites an existing release baseline.
+        assert!(!should_refresh_macos_drag_baseline(
+            CursorSeat::Local,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_refresh_macos_drag_baseline(
+            CursorSeat::Remote,
+            true,
+            true,
+            true
+        ));
+        // Routine Remote click/drag-select release without outgoing drag skips pasteboard IPC.
+        assert!(!should_refresh_macos_drag_baseline(
+            CursorSeat::Remote,
+            false,
+            true,
+            false
+        ));
+        // Remote release that ends an outgoing file drag, or Local releases, still refresh.
+        assert!(should_refresh_macos_drag_baseline(
+            CursorSeat::Remote,
+            false,
+            true,
+            true
+        ));
+        assert!(should_refresh_macos_drag_baseline(
+            CursorSeat::Local,
+            false,
+            true,
+            false
+        ));
     }
 }

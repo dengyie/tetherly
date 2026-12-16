@@ -187,6 +187,59 @@ impl Node {
                                         }
                                     }
                                 }
+                            } else if let InputKind::Wheel { mut dx, mut dy } = ev.kind {
+                                for _ in 0..256 {
+                                    match sess.try_recv_inner() {
+                                        Ok(Some(next_frame)) => {
+                                            match InputEvent::from_frame(&next_frame) {
+                                                Ok(next_ev)
+                                                    if matches!(
+                                                        next_ev.kind,
+                                                        InputKind::Wheel { .. }
+                                                    ) =>
+                                                {
+                                                    if let InputKind::Wheel { dx: ndx, dy: ndy } =
+                                                        next_ev.kind
+                                                    {
+                                                        let nf_len =
+                                                            (next_frame.payload.len() + 12) as u64;
+                                                        node.shared
+                                                            .telemetry
+                                                            .record_input_rx(nf_len);
+                                                        dx = dx.saturating_add(ndx);
+                                                        dy = dy.saturating_add(ndy);
+                                                        ev.seq = next_ev.seq;
+                                                        coalesced += 1;
+                                                    }
+                                                }
+                                                _ => {
+                                                    pending_inbound = Some(next_frame);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(e) => {
+                                            pending_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if dx == 0 && dy == 0 {
+                                    if coalesced > 0 {
+                                        node.shared.input_rx_moves_coalesced.fetch_add(
+                                            coalesced,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                        node.shared.input_rx_burst_max.fetch_max(
+                                            coalesced + 1,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    }
+                                    client.advance_seq_only(ev.seq);
+                                    continue;
+                                }
+                                ev.kind = InputKind::Wheel { dx, dy };
                             }
                             if coalesced > 0 {
                                 node.shared
@@ -312,6 +365,9 @@ impl Node {
                             // Low volume: one line per crossing + 2.
                             match &ev.kind {
                                 InputKind::Enter => {
+                                    if node.shared.input_real_sink.is_some() {
+                                        crate::platform::discard_pending_input_moves();
+                                    }
                                     tracing::info!("apply: enter (crossing placement begins)");
                                     node.trace_input(
                                         "apply_enter",
