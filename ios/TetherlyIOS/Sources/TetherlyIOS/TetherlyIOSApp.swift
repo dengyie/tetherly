@@ -6,6 +6,8 @@ import SwiftUI
 @main
 #endif
 public struct TetherlyIOSApp: App {
+    @UIApplicationDelegateAdaptor(TetherlyAppDelegate.self) private var appDelegate
+
     public init() {}
 
     public var body: some Scene {
@@ -38,9 +40,15 @@ public struct TetherlyRootView: View {
             // (`SCStream`), frames can feed `tetherly_mirror_push_h264` directly without IPC.
         }
         .onChange(of: scenePhase) { newPhase in
-            if newPhase == .active {
+            switch newPhase {
+            case .active:
+                lanBrowser.resumeIfNeeded()
                 bridge.syncLocalClipboardIfNeeded()
                 bridge.refreshStatus()
+            case .background:
+                lanBrowser.pauseForBackground()
+            default:
+                break
             }
         }
         .onOpenURL { url in

@@ -474,4 +474,470 @@ final class TetherlyIOSCoreTests: XCTestCase {
         XCTAssertEqual(clamped.x, 300, accuracy: 1e-6)
         XCTAssertEqual(clamped.y, -600, accuracy: 1e-6)
     }
+
+    func testTrackpadMathOrientationScalingZoomRoundtripReclampAndReverseScroll() {
+        // Orientation 90°/270° (quarterTurns=1 or EXIF 5..8) swaps width & height before scaling.
+        let rotated = TrackpadMath.scaledEvenDimensions(
+            width: 1179,
+            height: 2556,
+            quarterTurns: 1,
+            maxLongSide: 1280
+        )
+        XCTAssertEqual(rotated.0, 1280)
+        XCTAssertEqual(rotated.1, 590)
+
+        let exifRight = TrackpadMath.scaledEvenDimensions(
+            width: 1179,
+            height: 2556,
+            exifOrientation: 6,
+            maxLongSide: 1280
+        )
+        XCTAssertEqual(exifRight.0, 1280)
+        XCTAssertEqual(exifRight.1, 590)
+
+        let exifDown = TrackpadMath.scaledEvenDimensions(
+            width: 1179,
+            height: 2556,
+            exifOrientation: 3,
+            maxLongSide: 1280
+        )
+        XCTAssertEqual(exifDown.0, 590)
+        XCTAssertEqual(exifDown.1, 1280)
+
+        // Zoomed normalizedPoint <-> viewPoint roundtrip
+        let container = TetherlySize(width: 400, height: 800)
+        let normTarget: (x: Int32, y: Int32) = (7_500, 2_500)
+        let viewPt = TrackpadMath.viewPoint(
+            normX: normTarget.x,
+            normY: normTarget.y,
+            in: container,
+            videoWidth: 1920,
+            videoHeight: 1080,
+            zoomScale: 2.0,
+            panX: 40,
+            panY: -80
+        )
+        let roundtrip = TrackpadMath.normalizedPoint(
+            viewX: viewPt.x,
+            viewY: viewPt.y,
+            in: container,
+            videoWidth: 1920,
+            videoHeight: 1080,
+            zoomScale: 2.0,
+            panX: 40,
+            panY: -80
+        )
+        XCTAssertLessThanOrEqual(abs(roundtrip.x - normTarget.x), 1)
+        XCTAssertLessThanOrEqual(abs(roundtrip.y - normTarget.y), 1)
+
+        // Portrait -> landscape pan re-clamping shrinks Y pan bounds
+        let landscapeReclamp = TrackpadMath.reclampPan(
+            panX: 500,
+            panY: 600,
+            zoomScale: 2.0,
+            containerSize: TetherlySize(width: 800, height: 400)
+        )
+        XCTAssertEqual(landscapeReclamp.x, 400, accuracy: 1e-6)
+        XCTAssertEqual(landscapeReclamp.y, 200, accuracy: 1e-6)
+
+        // Natural vs reverse scroll sign
+        var nfx = 0.0
+        var nfy = 0.0
+        let natural = TrackpadMath.wheelStep(dxPx: 24, dyPx: -36, fracX: &nfx, fracY: &nfy, naturalScroll: true)
+        XCTAssertEqual(natural.dx, 2)
+        XCTAssertEqual(natural.dy, -3)
+
+        var rfx = 0.0
+        var rfy = 0.0
+        let reverse = TrackpadMath.wheelStep(dxPx: 24, dyPx: -36, fracX: &rfx, fracY: &rfy, naturalScroll: false)
+        XCTAssertEqual(reverse.dx, -2)
+        XCTAssertEqual(reverse.dy, 3)
+    }
+
+    // MARK: - Codec Edge Cases
+
+    func testAnnexBParserConsecutiveStartCodesAndOneByteNAL() {
+        let consecutive = Data([
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x01,
+            0x65
+        ])
+        let nals = AnnexBParser.splitNALUnits(consecutive)
+        XCTAssertEqual(nals, [Data([0x65])])
+
+        let threeByteOneByte = Data([0x00, 0x00, 0x01, 0x41])
+        XCTAssertEqual(AnnexBParser.splitNALUnits(threeByteOneByte), [Data([0x41])])
+    }
+
+    func testPCMConverterBigEndianFloat32InfNaNAndUnalignedBytes() {
+        var raw = Data()
+        let floats: [Float] = [1.25, -1.5, Float.nan, Float.infinity, -Float.infinity, 0.5]
+        for f in floats {
+            var be = f.bitPattern.bigEndian
+            withUnsafeBytes(of: &be) { raw.append(contentsOf: $0) }
+        }
+        // Append 3 unaligned trailing bytes that do not form a full Float32 sample
+        raw.append(contentsOf: [0xAA, 0xBB, 0xCC])
+
+        let converted = PCMConverter.convertToS16LE(
+            raw: raw,
+            bitsPerChannel: 32,
+            isFloat: true,
+            isBigEndian: true,
+            isNonInterleaved: false,
+            channels: 2
+        )
+        // 3 complete stereo frames * 2 channels * 2 bytes = 12 bytes
+        XCTAssertEqual(converted.count, 12)
+        let planes = PCMConverter.s16leToFloat32NonInterleaved(pcm: converted, channels: 2)
+        XCTAssertEqual(planes[0][0], 32767.0 / 32768.0, accuracy: 1e-5)
+        XCTAssertEqual(planes[1][0], -1.0, accuracy: 1e-5)
+        XCTAssertEqual(planes[0][1], 0.0, accuracy: 1e-6) // NaN -> 0
+        XCTAssertEqual(planes[1][1], 0.0, accuracy: 1e-6) // +Inf -> 0
+        XCTAssertEqual(planes[0][2], 0.0, accuracy: 1e-6) // -Inf -> 0
+        XCTAssertEqual(planes[1][2], 0.5, accuracy: 1e-4)
+
+        // Too short for even one sample -> empty
+        XCTAssertEqual(
+            PCMConverter.convertToS16LE(
+                raw: Data([0x01, 0x02, 0x03]),
+                bitsPerChannel: 32,
+                isFloat: true,
+                isBigEndian: true,
+                isNonInterleaved: false,
+                channels: 1
+            ),
+            Data()
+        )
+    }
+
+    func testMirrorSocketCodecMaxSizePlusOneAndUnalignedAudio() {
+        let overVideoLen = UInt32(MirrorSocketCodec.maxVideoFrameBytes + 1)
+        var videoHdr: [UInt8] = [
+            UInt8(overVideoLen & 0xFF),
+            UInt8((overVideoLen >> 8) & 0xFF),
+            UInt8((overVideoLen >> 16) & 0xFF),
+            UInt8((overVideoLen >> 24) & 0xFF),
+            MirrorPacketKind.videoIDR.rawValue,
+            100, 0, 100, 0
+        ]
+        XCTAssertNil(MirrorSocketCodec.parsePacketHeader(videoHdr))
+
+        // Exact max video size is accepted
+        let exactVideoLen = UInt32(MirrorSocketCodec.maxVideoFrameBytes)
+        videoHdr[0] = UInt8(exactVideoLen & 0xFF)
+        videoHdr[1] = UInt8((exactVideoLen >> 8) & 0xFF)
+        videoHdr[2] = UInt8((exactVideoLen >> 16) & 0xFF)
+        videoHdr[3] = UInt8((exactVideoLen >> 24) & 0xFF)
+        XCTAssertNotNil(MirrorSocketCodec.parsePacketHeader(videoHdr))
+
+        // Max audio payload + 1 rejected
+        let overAudioLen = UInt32(MirrorSocketCodec.audioSubheaderSize + MirrorSocketCodec.maxAudioPayloadBytes + 1)
+        let audioHdr: [UInt8] = [
+            UInt8(overAudioLen & 0xFF),
+            UInt8((overAudioLen >> 8) & 0xFF),
+            UInt8((overAudioLen >> 16) & 0xFF),
+            UInt8((overAudioLen >> 24) & 0xFF),
+            MirrorPacketKind.audioPCM.rawValue,
+            0, 0, 0, 0
+        ]
+        XCTAssertNil(MirrorSocketCodec.parsePacketHeader(audioHdr))
+
+        // Unaligned stereo audio payload (5 PCM bytes -> 5 % 4 != 0) rejected
+        var unaligned = Data()
+        appendLE(UInt64(99), to: &unaligned)
+        appendLE(UInt32(48_000), to: &unaligned)
+        unaligned.append(2)
+        unaligned.append(contentsOf: [1, 2, 3, 4, 5])
+        XCTAssertNil(MirrorSocketCodec.parseAudioPayload(unaligned))
+    }
+
+    // MARK: - RemoteKeyboardMapper
+
+    func testRemoteKeyboardMapperAsciiAndHIDUsage() {
+        XCTAssertEqual(RemoteKeyboardMapper.asciiToWinVK("a")?.vk, 0x41)
+        XCTAssertEqual(RemoteKeyboardMapper.asciiToWinVK("a")?.needsShift, false)
+        XCTAssertEqual(RemoteKeyboardMapper.asciiToWinVK("Z")?.vk, 0x5A)
+        XCTAssertEqual(RemoteKeyboardMapper.asciiToWinVK("Z")?.needsShift, true)
+        XCTAssertEqual(RemoteKeyboardMapper.asciiToWinVK("!")?.vk, 0x31)
+        XCTAssertEqual(RemoteKeyboardMapper.asciiToWinVK("!")?.needsShift, true)
+        XCTAssertEqual(RemoteKeyboardMapper.asciiToWinVK("\n")?.vk, RemoteKeyboardMapper.vkReturn)
+        XCTAssertEqual(RemoteKeyboardMapper.asciiToWinVK("\r\n")?.vk, RemoteKeyboardMapper.vkReturn)
+        XCTAssertNil(RemoteKeyboardMapper.asciiToWinVK("中"))
+
+        // HID A=0x04, F12=0x45, RightArrow=0x4F, LCtrl=0xE0, RGUI=0xE7
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0x04), 0x41)
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0x45), 0x7B)
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0x4F), RemoteKeyboardMapper.vkRight)
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0xE0), RemoteKeyboardMapper.vkControl)
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0xE7), RemoteKeyboardMapper.vkRWin)
+        XCTAssertNil(RemoteKeyboardMapper.winVK(forHIDUsage: 0xFFFF))
+    }
+
+    func testRemoteKeyboardMapperModifierSequencesAndMacros() {
+        let mask = RemoteKeyboardMapper.modCtrl | RemoteKeyboardMapper.modAlt | RemoteKeyboardMapper.modShift
+        let press = RemoteKeyboardMapper.modifierPressSequence(mask: mask)
+        XCTAssertEqual(press, [
+            KeyEventStep(vk: RemoteKeyboardMapper.vkControl, down: true, mods: 2),
+            KeyEventStep(vk: RemoteKeyboardMapper.vkMenu, down: true, mods: 6),
+            KeyEventStep(vk: RemoteKeyboardMapper.vkShift, down: true, mods: 7)
+        ])
+
+        let release = RemoteKeyboardMapper.modifierReleaseSequence(mask: mask)
+        XCTAssertEqual(release, [
+            KeyEventStep(vk: RemoteKeyboardMapper.vkShift, down: false, mods: 6),
+            KeyEventStep(vk: RemoteKeyboardMapper.vkMenu, down: false, mods: 2),
+            KeyEventStep(vk: RemoteKeyboardMapper.vkControl, down: false, mods: 0)
+        ])
+
+        // Ctrl+Alt+Del macro with sticky Shift already held
+        let macro = RemoteKeyboardMapper.macroSequence(
+            vks: [RemoteKeyboardMapper.vkControl, RemoteKeyboardMapper.vkMenu, RemoteKeyboardMapper.vkDelete],
+            stickyMods: RemoteKeyboardMapper.modShift,
+            modifiersAlreadyHeld: true
+        )
+        XCTAssertEqual(macro.first, KeyEventStep(vk: RemoteKeyboardMapper.vkControl, down: true, mods: 3))
+        XCTAssertEqual(macro.last?.mods, 0)
+        XCTAssertTrue(macro.contains(KeyEventStep(vk: RemoteKeyboardMapper.vkDelete, down: true, mods: 7)))
+        XCTAssertTrue(macro.contains(KeyEventStep(vk: RemoteKeyboardMapper.vkDelete, down: false, mods: 7)))
+    }
+
+    func testRemoteKeyboardMapperCommitTextPlanner() {
+        // Single ASCII with Ctrl sticky modifier -> keyTap instead of unicode
+        XCTAssertEqual(
+            RemoteKeyboardMapper.commitTextPlan(text: "c", stickyMods: RemoteKeyboardMapper.modCtrl),
+            [.keyTap(vk: 0x43, extraMods: 0)]
+        )
+        XCTAssertEqual(
+            RemoteKeyboardMapper.commitTextPlan(text: "C", stickyMods: RemoteKeyboardMapper.modCtrl),
+            [.keyTap(vk: 0x43, extraMods: RemoteKeyboardMapper.modShift)]
+        )
+        // Non-ASCII with Ctrl falls back to unicode text
+        XCTAssertEqual(
+            RemoteKeyboardMapper.commitTextPlan(text: "好", stickyMods: RemoteKeyboardMapper.modCtrl),
+            [.unicodeText("好")]
+        )
+        // Newline-aware splitting (including CRLF)
+        XCTAssertEqual(
+            RemoteKeyboardMapper.commitTextPlan(text: "hello\r\n世界\n", stickyMods: 0),
+            [
+                .unicodeText("hello"),
+                .keyTap(vk: RemoteKeyboardMapper.vkReturn, extraMods: 0),
+                .unicodeText("世界"),
+                .keyTap(vk: RemoteKeyboardMapper.vkReturn, extraMods: 0)
+            ]
+        )
+        XCTAssertEqual(RemoteKeyboardMapper.commitTextPlan(text: "", stickyMods: 0), [])
+    }
+
+    // MARK: - StreamTelemetryTracker
+
+    func testStreamTelemetryTrackerRollingFPSStallThrottleAndReconnectReset() {
+        var tracker = StreamTelemetryTracker()
+        XCTAssertFalse(tracker.hasFirstFrame)
+        XCTAssertFalse(tracker.isStalled(nowMs: 10_000))
+
+        // Record 30 frames across 1000ms (each 1_000 bytes -> 240 kbps)
+        var lastSnap = StreamTelemetrySnapshot()
+        for i in 0..<30 {
+            lastSnap = tracker.recordFrame(
+                generation: UInt64(i + 1),
+                byteCount: 1_000,
+                nowMs: UInt64(1_000 + i * 33)
+            )
+        }
+        XCTAssertTrue(lastSnap.hasFirstFrame)
+        XCTAssertEqual(lastSnap.fps, 30)
+        XCTAssertEqual(lastSnap.kbps, 240)
+        XCTAssertEqual(lastSnap.lastGeneration, 30)
+        XCTAssertFalse(lastSnap.isStalled)
+
+        // At +4001ms after last frame (1_957 + 4_001 = 5_958) -> stall watchdog triggers
+        let evalBeforeStall = tracker.evaluate(nowMs: 5_957)
+        XCTAssertFalse(evalBeforeStall.isStalled)
+        XCTAssertEqual(evalBeforeStall.fps, 0)
+
+        let evalStalled = tracker.evaluate(nowMs: 5_958)
+        XCTAssertTrue(evalStalled.isStalled)
+        XCTAssertTrue(tracker.shouldTriggerStallKeyframe(nowMs: 5_958))
+        XCTAssertFalse(tracker.shouldTriggerStallKeyframe(nowMs: 6_500))
+
+        // 500ms keyframe request throttle
+        tracker.resetForReconnect(startedAtMs: 10_000)
+        XCTAssertEqual(tracker.lastGeneration, 0)
+        XCTAssertFalse(tracker.hasFirstFrame)
+        XCTAssertTrue(tracker.tryAcquireKeyframeRequest(nowMs: 10_100))
+        XCTAssertFalse(tracker.tryAcquireKeyframeRequest(nowMs: 10_599))
+        XCTAssertTrue(tracker.tryAcquireKeyframeRequest(nowMs: 10_600))
+    }
+
+    // MARK: - HostMatchPolicy, AutoConnectPolicy & RelayEndpointClassifier
+
+    func testHostMatchPolicyIPv4IPv6SharedRelayAndDedup() {
+        let hostA = HostMatchEntry(id: "a", addrs: ["192.168.1.1"], port: 45717)
+        let hostB = HostMatchEntry(id: "b", addrs: ["192.168.1.10"], port: 45717, deviceId: "tdev_b")
+        let hostC = HostMatchEntry(id: "c", addrs: ["192.168.1.10"], port: 45718)
+        let hostV6 = HostMatchEntry(id: "v6", addrs: ["::1"], port: 45717)
+        let all = [hostA, hostB, hostC, hostV6]
+
+        XCTAssertFalse(HostMatchPolicy.hostMatchesActive(host: hostA, activeAddr: "192.168.1.10:45717", activeHostId: nil, allHosts: all))
+        XCTAssertTrue(HostMatchPolicy.hostMatchesActive(host: hostB, activeAddr: "192.168.1.10:45717", activeHostId: nil, allHosts: all))
+        XCTAssertFalse(HostMatchPolicy.hostMatchesActive(host: hostC, activeAddr: "192.168.1.10:45717", activeHostId: nil, allHosts: all))
+        XCTAssertTrue(HostMatchPolicy.hostMatchesActive(host: hostV6, activeAddr: "[::1]:45717", activeHostId: "v6", allHosts: all))
+
+        let relayA = HostMatchEntry(id: "r-a", addrs: [], port: 45717, autoConnect: true, relayServer: "relay+tls://relay.example.com:45722")
+        let relayB = HostMatchEntry(id: "r-b", addrs: [], port: 45717, autoConnect: false, relayServer: "relay+tls://relay.example.com:45722")
+        XCTAssertFalse(HostMatchPolicy.hostMatchesActive(host: relayA, activeAddr: "relay+tls://relay.example.com:45722", activeHostId: "r-b", allHosts: [relayA, relayB]))
+        XCTAssertTrue(HostMatchPolicy.hostMatchesActive(host: relayB, activeAddr: "relay+tls://relay.example.com:45722", activeHostId: "r-b", allHosts: [relayA, relayB]))
+
+        XCTAssertEqual(HostMatchPolicy.pickExistingHostId(existing: all, deviceId: "tdev_b", addrs: ["10.0.0.1"], port: 45717), "b")
+        XCTAssertEqual(HostMatchPolicy.pickExistingHostId(existing: all, deviceId: nil, addrs: ["[0:0:0:0:0:0:0:1]"], port: 45717), nil)
+        XCTAssertEqual(HostMatchPolicy.pickExistingHostId(existing: all, deviceId: nil, addrs: ["[::1]"], port: 45717), "v6")
+
+        let dup = HostMatchEntry(id: "b-dup", addrs: ["10.0.0.2"], port: 45717, deviceId: "tdev_b")
+        let addrDup = HostMatchEntry(id: "a-dup", addrs: ["192.168.1.1"], port: 45717)
+        let deduped = HostMatchPolicy.deduplicateHosts([hostA, hostB, dup, addrDup])
+        XCTAssertEqual(deduped.map(\.id), ["a", "b"])
+    }
+
+    func testRelayEndpointClassifierAndAutoConnectPolicy() {
+        XCTAssertEqual(
+            RelayEndpointClassifier.parse("relay.example.com"),
+            .success(ParsedRelayEndpoint(transport: .plaintext, host: "relay.example.com", port: 45721, normalizedAddress: "relay.example.com:45721"))
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.parse("relay+tls://relay.example.com"),
+            .success(ParsedRelayEndpoint(transport: .tls, host: "relay.example.com", port: 45722, normalizedAddress: "relay+tls://relay.example.com:45722"))
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.parse("relay+tls://[2001:db8::1]:443"),
+            .success(ParsedRelayEndpoint(transport: .tls, host: "2001:db8::1", port: 443, normalizedAddress: "relay+tls://[2001:db8::1]:443"))
+        )
+        XCTAssertEqual(RelayEndpointClassifier.parse("https://relay.example.com"), .failure(.unsupportedScheme))
+        XCTAssertEqual(RelayEndpointClassifier.parse("relay+tls://relay.example.com/path"), .failure(.invalidPathOrQuery))
+        XCTAssertEqual(RelayEndpointClassifier.parse("relay+tls://relay.example.com:0"), .failure(.invalidPort))
+        XCTAssertTrue(RelayEndpointClassifier.isTLSEndpoint("relay+tls://relay.example.com:45722"))
+        XCTAssertFalse(RelayEndpointClassifier.isTLSEndpoint("relay.example.com:45721"))
+
+        XCTAssertEqual(
+            RelayEndpointClassifier.validateHostConfiguration(addrs: [], relayServer: "relay+tls://relay.example.com:45722", deviceId: nil),
+            .relayOnlyRequiresDeviceId
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.validateHostConfiguration(addrs: [], relayServer: "relay+tls://relay.example.com:45722", deviceId: "tdev_123"),
+            .valid(transport: .tls)
+        )
+
+        let manualHost = HostMatchEntry(id: "m", addrs: ["192.168.1.2"], autoConnect: false)
+        let autoHost = HostMatchEntry(id: "auto", addrs: ["192.168.1.3"], autoConnect: true)
+        XCTAssertNil(AutoConnectPolicy.selectAutoConnectHost(hosts: [manualHost, autoHost], identityPersisted: false))
+        XCTAssertEqual(AutoConnectPolicy.selectAutoConnectHost(hosts: [manualHost, autoHost], identityPersisted: true)?.id, "auto")
+        XCTAssertTrue(AutoConnectPolicy.requiresAuthPinRecovery(errorMessage: "peer is revoked"))
+        XCTAssertTrue(AutoConnectPolicy.requiresAuthPinRecovery(errorMessage: "wrong pin"))
+        XCTAssertFalse(AutoConnectPolicy.requiresAuthPinRecovery(errorMessage: "tcp connect timed out"))
+    }
+
+    // MARK: - PullMirrorConsentPolicy, PairUriClassifier & AudioBufferGate
+
+    func testPullMirrorConsentPolicyLifecycle() {
+        var policy = PullMirrorConsentPolicy()
+        let r1 = PullMirrorCandidate(sessionId: "p1", clientDeviceId: "tdev_1", allowControl: false, timestampMs: 10)
+        let r2 = PullMirrorCandidate(sessionId: "p2", clientDeviceId: "tdev_1", allowControl: false, timestampMs: 20)
+        let rBlank = PullMirrorCandidate(sessionId: " ", clientDeviceId: "tdev_1", allowControl: false, timestampMs: 30)
+
+        let d1 = policy.evaluateIncomingBatch([r1, rBlank, r2], isConnected: true, isMirrorBusy: false, activeOriginKey: "192.168.1.5:45717")
+        XCTAssertEqual(d1.presentRequest, r2)
+        XCTAssertEqual(d1.rejections, [PullMirrorRejection(sessionId: "p1", reason: "superseded")])
+        XCTAssertTrue(policy.isRejectedOrSuperseded("p1"))
+        XCTAssertFalse(policy.isRejectedOrSuperseded("p2"))
+
+        // Accepting p2 must NOT mark p2 rejected
+        XCTAssertEqual(policy.acceptPresented(id: "p2"), "p2")
+        XCTAssertFalse(policy.isRejectedOrSuperseded("p2"))
+
+        // While p2 is pending broadcast start, incoming p3 is auto-rejected as busy
+        let r3 = PullMirrorCandidate(sessionId: "p3", clientDeviceId: "tdev_1", allowControl: false, timestampMs: 40)
+        let dBusy = policy.evaluateIncomingBatch([r3], isConnected: true, isMirrorBusy: false, activeOriginKey: "192.168.1.5:45717")
+        XCTAssertNil(dBusy.presentRequest)
+        XCTAssertEqual(dBusy.rejections, [PullMirrorRejection(sessionId: "p3", reason: "busy")])
+
+        // Switching hosts invalidates accepted p2 with superseded
+        let invalidated = policy.invalidateOnConnectionChange(isConnected: true, activeOriginKey: "10.0.0.9:45717")
+        XCTAssertEqual(invalidated, [PullMirrorRejection(sessionId: "p2", reason: "superseded")])
+        XCTAssertNil(policy.takeAcceptedSessionForBroadcast(isConnected: true, currentOriginKey: "10.0.0.9:45717"))
+
+        // Fresh request accepted and consumed on matching host
+        let r4 = PullMirrorCandidate(sessionId: "p4", clientDeviceId: "tdev_2", allowControl: false, timestampMs: 50)
+        let d4 = policy.evaluateIncomingBatch([r4], isConnected: true, isMirrorBusy: false, activeOriginKey: "10.0.0.9:45717")
+        XCTAssertEqual(d4.presentRequest, r4)
+        XCTAssertEqual(policy.acceptPresented(), "p4")
+        XCTAssertEqual(policy.takeAcceptedSessionForBroadcast(isConnected: true, currentOriginKey: "10.0.0.9:45717"), "p4")
+    }
+
+    func testPairUriClassifierAndValidation() {
+        XCTAssertEqual(
+            PairUriClassifier.classifyScan("  tetherly://pair?addrs=1.2.3.4&pin=12345678 "),
+            .pairUri("tetherly://pair?addrs=1.2.3.4&pin=12345678")
+        )
+        XCTAssertEqual(
+            PairUriClassifier.classifyScan("https://example.com/pair"),
+            .unsupported("https://example.com/pair")
+        )
+        XCTAssertEqual(
+            PairUriClassifier.classifyScan("tetherly://pairfoo?x=1"),
+            .unsupported("tetherly://pairfoo?x=1")
+        )
+
+        XCTAssertEqual(
+            PairUriClassifier.validateUri("tetherly://pair?addrs=192.168.1.10&port=45717&pin=12345678"),
+            .valid(hasDirectAddrs: true, hasRelay: false, hasPin: true)
+        )
+        XCTAssertEqual(
+            PairUriClassifier.validateUri("tetherly://pair?relay=relay%2Btls%3A%2F%2Frelay.example.com%3A45722&pin=1234%205678"),
+            .valid(hasDirectAddrs: false, hasRelay: true, hasPin: true)
+        )
+        if case .invalid = PairUriClassifier.validateUri("tetherly://other?addrs=1.2.3.4") {} else {
+            XCTFail("Expected invalid authority")
+        }
+        if case .invalid = PairUriClassifier.validateUri("tetherly://pair?addrs=1.2.3.4&pin=1234") {} else {
+            XCTFail("Expected invalid PIN")
+        }
+    }
+
+    func testAudioBufferGateGenerationTokensAndMuteShortCircuit() {
+        var gate = AudioBufferGate(maxPendingBuffers: 2)
+        XCTAssertTrue(gate.beginStart())
+        let gen1 = gate.engineGeneration
+
+        let tok1 = gate.tryReserveScheduleToken()
+        let tok2 = gate.tryReserveScheduleToken()
+        XCTAssertEqual(tok1, gen1)
+        XCTAssertEqual(tok2, gen1)
+        XCTAssertEqual(gate.pendingBuffers, 2)
+        // Capped at maxPendingBuffers=2
+        XCTAssertNil(gate.tryReserveScheduleToken())
+
+        // Engine reconfigure bumps generation and resets pendingBuffers
+        let gen2 = gate.advanceEngineGeneration()
+        XCTAssertNotEqual(gen1, gen2)
+        XCTAssertEqual(gate.pendingBuffers, 0)
+
+        let tok3 = gate.tryReserveScheduleToken()
+        XCTAssertEqual(tok3, gen2)
+        XCTAssertEqual(gate.pendingBuffers, 1)
+
+        // Stale completion from gen1 MUST NOT decrement gen2's pending count
+        gate.completeScheduledBuffer(token: tok1!)
+        XCTAssertEqual(gate.pendingBuffers, 1)
+
+        // Valid completion from gen2 decrements cleanly
+        gate.completeScheduledBuffer(token: tok3!)
+        XCTAssertEqual(gate.pendingBuffers, 0)
+
+        // Muting short-circuits reservation
+        gate.setMuted(true)
+        XCTAssertFalse(gate.canDecodePacket)
+        XCTAssertNil(gate.tryReserveScheduleToken())
+    }
 }

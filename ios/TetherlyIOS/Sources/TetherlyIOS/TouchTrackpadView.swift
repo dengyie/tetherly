@@ -29,6 +29,15 @@ public final class TrackpadController: ObservableObject {
     @Published public private(set) var zoomScale: CGFloat = 1.0
     @Published public private(set) var panOffset: CGSize = .zero
     @Published public var sensitivity: Double = 1.0
+    @Published public var naturalScroll: Bool = true {
+        didSet {
+            scrollFracX = 0
+            scrollFracY = 0
+        }
+    }
+    @Published public var scrollWhileZoomed: Bool = false
+
+    public var onPointerClickCommitted: (() -> Void)?
 
     private var fracX: Double = 0
     private var fracY: Double = 0
@@ -36,6 +45,13 @@ public final class TrackpadController: ObservableObject {
     private var scrollFracY: Double = 0
 
     public init() {}
+
+    public func setCursor(x: Int32, y: Int32) {
+        cursorX = min(max(x, 0), Self.coordMax)
+        cursorY = min(max(y, 0), Self.coordMax)
+        fracX = 0
+        fracY = 0
+    }
 
     public func onPointerDelta(dxPx: Double, dyPx: Double, dtMs: Double) {
         let step = TrackpadMath.pointerStep(
@@ -67,21 +83,32 @@ public final class TrackpadController: ObservableObject {
             TetherlyBridge.sendButton(mask: Self.btnLeft, down: true)
         } else if !isMove {
             TetherlyBridge.sendButton(mask: Self.btnLeft, down: false)
+            onPointerClickCommitted?()
         }
     }
 
     public func onTap() {
         if dragActive {
             setDragActive(false)
+            onPointerClickCommitted?()
             return
         }
         TetherlyBridge.sendButton(mask: Self.btnLeft, down: true)
         TetherlyBridge.sendButton(mask: Self.btnLeft, down: false)
+        onPointerClickCommitted?()
     }
 
     public func onTwoFingerTap() {
         TetherlyBridge.sendButton(mask: Self.btnRight, down: true)
         TetherlyBridge.sendButton(mask: Self.btnRight, down: false)
+        onPointerClickCommitted?()
+    }
+
+    public func onMiddleClick() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        TetherlyBridge.sendButton(mask: Self.btnMiddle, down: true)
+        TetherlyBridge.sendButton(mask: Self.btnMiddle, down: false)
+        onPointerClickCommitted?()
     }
 
     public func onTwoFingerScroll(dxPx: Double, dyPx: Double) {
@@ -89,7 +116,8 @@ public final class TrackpadController: ObservableObject {
             dxPx: dxPx,
             dyPx: dyPx,
             fracX: &scrollFracX,
-            fracY: &scrollFracY
+            fracY: &scrollFracY,
+            naturalScroll: naturalScroll
         )
         guard step.dx != 0 || step.dy != 0 else { return }
         TetherlyBridge.sendWheel(dx: step.dx, dy: step.dy)
@@ -98,6 +126,9 @@ public final class TrackpadController: ObservableObject {
     public func setDragActive(_ active: Bool) {
         guard dragActive != active else { return }
         dragActive = active
+        if active {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
         TetherlyBridge.sendButton(mask: Self.btnLeft, down: active)
     }
 
@@ -107,6 +138,7 @@ public final class TrackpadController: ObservableObject {
         if next <= 1.01 {
             zoomScale = 1.0
             panOffset = .zero
+            scrollWhileZoomed = false
         } else {
             zoomScale = next
         }
@@ -124,9 +156,20 @@ public final class TrackpadController: ObservableObject {
         panOffset = CGSize(width: clamped.x, height: clamped.y)
     }
 
+    public func reclampPan(maxBounds: CGSize) {
+        let clamped = TrackpadMath.reclampPan(
+            panX: Double(panOffset.width),
+            panY: Double(panOffset.height),
+            zoomScale: Double(zoomScale),
+            containerSize: TetherlySize(width: Double(maxBounds.width), height: Double(maxBounds.height))
+        )
+        panOffset = CGSize(width: clamped.x, height: clamped.y)
+    }
+
     public func resetZoom() {
         zoomScale = 1.0
         panOffset = .zero
+        scrollWhileZoomed = false
     }
 
     /// Computes the aspect-fitted video rectangle inside `containerSize`.
@@ -167,20 +210,19 @@ public struct TouchTrackpadView: View {
 
     public var body: some View {
         GeometryReader { geo in
-            let rect = TrackpadController.videoRect(
-                in: geo.size,
+            let transformed = TrackpadMath.transformedVideoRect(
+                in: TetherlySize(width: Double(geo.size.width), height: Double(geo.size.height)),
                 videoWidth: videoWidth,
-                videoHeight: videoHeight
+                videoHeight: videoHeight,
+                zoomScale: Double(controller.zoomScale),
+                panX: Double(controller.panOffset.width),
+                panY: Double(controller.panOffset.height)
             )
-            let s = controller.zoomScale
-            let pan = controller.panOffset
-            let centerX = geo.size.width / 2.0
-            let centerY = geo.size.height / 2.0
             let transformedRect = CGRect(
-                x: centerX + (rect.minX - centerX) * s + pan.width,
-                y: centerY + (rect.minY - centerY) * s + pan.height,
-                width: rect.width * s,
-                height: rect.height * s
+                x: transformed.x,
+                y: transformed.y,
+                width: transformed.width,
+                height: transformed.height
             )
 
             ZStack(alignment: .topLeading) {
@@ -200,6 +242,9 @@ public struct TouchTrackpadView: View {
                         .position(x: cx, y: cy)
                         .allowsHitTesting(false)
                 }
+            }
+            .onChange(of: geo.size) { newSize in
+                controller.reclampPan(maxBounds: newSize)
             }
         }
     }
@@ -262,7 +307,8 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
 
         private var lastPanPoint: CGPoint = .zero
         private var lastPanTime: CFTimeInterval = 0
-        private var lastScrollPoint: CGPoint = .zero
+        private weak var pinchRecognizer: UIPinchGestureRecognizer?
+        private var isPinchActive = false
 
         nonisolated init(
             controller: TrackpadController,
@@ -280,6 +326,11 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
         func installGestures(on view: UIView) {
             let oneTap = UITapGestureRecognizer(target: self, action: #selector(handleOneFingerTap(_:)))
             oneTap.numberOfTouchesRequired = 1
+            oneTap.buttonMaskRequired = .primary
+
+            let secondaryTap = UITapGestureRecognizer(target: self, action: #selector(handleSecondaryClick(_:)))
+            secondaryTap.numberOfTouchesRequired = 1
+            secondaryTap.buttonMaskRequired = .secondary
 
             let twoTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
             twoTap.numberOfTouchesRequired = 2
@@ -295,6 +346,7 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
             let twoPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
             twoPan.minimumNumberOfTouches = 2
             twoPan.maximumNumberOfTouches = 2
+            twoPan.allowedScrollTypesMask = .all
             twoPan.delegate = self
 
             let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
@@ -303,17 +355,19 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
 
             let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
             pinch.delegate = self
+            pinchRecognizer = pinch
 
-            oneTap.require(toFail: twoTap)
-            twoTap.require(toFail: threeTap)
+            let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
 
             view.addGestureRecognizer(oneTap)
+            view.addGestureRecognizer(secondaryTap)
             view.addGestureRecognizer(twoTap)
             view.addGestureRecognizer(threeTap)
             view.addGestureRecognizer(onePan)
             view.addGestureRecognizer(twoPan)
             view.addGestureRecognizer(longPress)
             view.addGestureRecognizer(pinch)
+            view.addGestureRecognizer(hover)
         }
 
         @objc private func handleOneFingerTap(_ gr: UITapGestureRecognizer) {
@@ -325,6 +379,14 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
             } else {
                 controller.onTap()
             }
+        }
+
+        @objc private func handleSecondaryClick(_ gr: UITapGestureRecognizer) {
+            guard gr.state == .ended, let view = gr.view else { return }
+            let pt = normalizedPoint(gr.location(in: view), in: view.bounds.size)
+            controller.setCursor(x: pt.x, y: pt.y)
+            TetherlyBridge.sendMove(x: pt.x, y: pt.y)
+            controller.onTwoFingerTap()
         }
 
         @objc private func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
@@ -379,18 +441,24 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
 
         @objc private func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
             guard let view = gr.view else { return }
-            let location = gr.location(in: view)
+            let delta = gr.translation(in: view)
+            gr.setTranslation(.zero, in: view)
+
+            let pinchInProgress = isPinchActive
+                || pinchRecognizer?.state == .began
+                || pinchRecognizer?.state == .changed
+            if pinchInProgress {
+                return
+            }
+
             switch gr.state {
-            case .began:
-                lastScrollPoint = location
-            case .changed:
-                let dx = location.x - lastScrollPoint.x
-                let dy = location.y - lastScrollPoint.y
-                lastScrollPoint = location
-                if controller.zoomScale > 1.02 {
-                    controller.applyZoomPan(dx: dx, dy: dy, maxBounds: view.bounds.size)
+            case .began, .changed:
+                guard delta.x != 0 || delta.y != 0 else { return }
+                let isIndirectScroll = (gr.numberOfTouches == 0)
+                if !isIndirectScroll && controller.zoomScale > 1.02 && !controller.scrollWhileZoomed {
+                    controller.applyZoomPan(dx: delta.x, dy: delta.y, maxBounds: view.bounds.size)
                 } else {
-                    controller.onTwoFingerScroll(dxPx: Double(dx), dyPx: Double(dy))
+                    controller.onTwoFingerScroll(dxPx: Double(delta.x), dyPx: Double(delta.y))
                 }
             default:
                 break
@@ -408,6 +476,7 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     TetherlyBridge.sendButton(mask: TrackpadController.btnRight, down: true)
                     TetherlyBridge.sendButton(mask: TrackpadController.btnRight, down: false)
+                    controller.onPointerClickCommitted?()
                 }
                 return
             }
@@ -427,6 +496,7 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
                 controller.onPointerDelta(dxPx: dx, dyPx: dy, dtMs: dtMs)
             case .ended, .cancelled, .failed:
                 controller.setDragActive(false)
+                controller.onPointerClickCommitted?()
             default:
                 break
             }
@@ -434,12 +504,29 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
 
         @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
             switch gr.state {
+            case .began:
+                isPinchActive = true
             case .changed:
+                isPinchActive = true
                 controller.applyPinchScale(gr.scale)
                 gr.scale = 1.0
                 if let view = gr.view {
-                    controller.applyZoomPan(dx: 0, dy: 0, maxBounds: view.bounds.size)
+                    controller.reclampPan(maxBounds: view.bounds.size)
                 }
+            case .ended, .cancelled, .failed:
+                isPinchActive = false
+            default:
+                break
+            }
+        }
+
+        @objc private func handleHover(_ gr: UIHoverGestureRecognizer) {
+            guard let view = gr.view else { return }
+            switch gr.state {
+            case .began, .changed:
+                let pt = normalizedPoint(gr.location(in: view), in: view.bounds.size)
+                controller.setCursor(x: pt.x, y: pt.y)
+                TetherlyBridge.sendMove(x: pt.x, y: pt.y)
             default:
                 break
             }
@@ -449,7 +536,6 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            // Allow pinch + two-finger pan or long-press drag simultaneously
             if gestureRecognizer is UIPinchGestureRecognizer || otherGestureRecognizer is UIPinchGestureRecognizer {
                 return true
             }
@@ -457,26 +543,15 @@ private struct TrackpadGestureRepresentable: UIViewRepresentable {
         }
 
         private func normalizedPoint(_ pt: CGPoint, in containerSize: CGSize) -> (x: Int32, y: Int32) {
-            let s = max(controller.zoomScale, 1.0)
-            let pan = controller.panOffset
-            let centerX = containerSize.width / 2.0
-            let centerY = containerSize.height / 2.0
-            let unscaledPt = CGPoint(
-                x: centerX + (pt.x - pan.width - centerX) / s,
-                y: centerY + (pt.y - pan.height - centerY) / s
-            )
-
-            let rect = TrackpadController.videoRect(
-                in: containerSize,
+            TrackpadMath.normalizedPoint(
+                viewX: Double(pt.x),
+                viewY: Double(pt.y),
+                in: TetherlySize(width: Double(containerSize.width), height: Double(containerSize.height)),
                 videoWidth: videoWidth,
-                videoHeight: videoHeight
-            )
-            guard rect.width > 0, rect.height > 0 else { return (5_000, 5_000) }
-            let relX = min(max((unscaledPt.x - rect.minX) / rect.width, 0.0), 1.0)
-            let relY = min(max((unscaledPt.y - rect.minY) / rect.height, 0.0), 1.0)
-            return (
-                Int32((relX * Double(TrackpadController.coordMax)).rounded()),
-                Int32((relY * Double(TrackpadController.coordMax)).rounded())
+                videoHeight: videoHeight,
+                zoomScale: Double(controller.zoomScale),
+                panX: Double(controller.panOffset.width),
+                panY: Double(controller.panOffset.height)
             )
         }
     }

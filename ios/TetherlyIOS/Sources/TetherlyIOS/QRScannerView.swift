@@ -2,6 +2,7 @@
 
 import AVFoundation
 import SwiftUI
+import TetherlyIOSCore
 import UIKit
 
 /// Full-screen QR scanner sheet for importing `tetherly://pair?...` URIs without external packages.
@@ -14,6 +15,7 @@ public struct QRScannerSheet: View {
     @State private var hasTorch: Bool = AVCaptureDevice.default(for: .video)?.hasTorch ?? false
     @State private var torchOn = false
     @State private var setupError: String?
+    @State private var invalidCodeMessage: String?
     @State private var didScan = false
 
     public init(onScanned: @escaping (String) -> Void) {
@@ -38,6 +40,9 @@ public struct QRScannerSheet: View {
                                 torchOn: torchOn,
                                 onCodeScanned: { code in
                                     handleScanned(code)
+                                },
+                                onUnsupportedCode: {
+                                    showInvalidCodeHint()
                                 },
                                 onSetupError: { err in
                                     setupError = err
@@ -82,7 +87,7 @@ public struct QRScannerSheet: View {
     }
 
     private var reticleOverlay: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 18) {
             ZStack {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .stroke(Color.white.opacity(0.9), lineWidth: 2.5)
@@ -100,6 +105,20 @@ public struct QRScannerSheet: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .background(.ultraThinMaterial, in: Capsule())
+
+            if let invalidCodeMessage {
+                Label(invalidCodeMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.yellow)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.yellow.opacity(0.55), lineWidth: 1)
+                    )
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
         }
         .allowsHitTesting(false)
     }
@@ -192,6 +211,21 @@ public struct QRScannerSheet: View {
         }
     }
 
+    private func showInvalidCodeHint() {
+        let message = "非 Tetherly 配对二维码"
+        withAnimation(.easeInOut(duration: 0.2)) {
+            invalidCodeMessage = message
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if invalidCodeMessage == message {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    invalidCodeMessage = nil
+                }
+            }
+        }
+    }
+
     private func handleScanned(_ code: String) {
         guard !didScan else { return }
         didScan = true
@@ -217,6 +251,7 @@ private final class CameraPreviewUIView: UIView {
 private struct QRCameraPreviewRepresentable: UIViewRepresentable {
     let torchOn: Bool
     let onCodeScanned: (String) -> Void
+    let onUnsupportedCode: () -> Void
     let onSetupError: (String) -> Void
 
     func makeCoordinator() -> CaptureController {
@@ -224,6 +259,11 @@ private struct QRCameraPreviewRepresentable: UIViewRepresentable {
             onCodeScanned: { code in
                 Task { @MainActor in
                     onCodeScanned(code)
+                }
+            },
+            onUnsupportedCode: {
+                Task { @MainActor in
+                    onUnsupportedCode()
                 }
             },
             onSetupError: { err in
@@ -259,14 +299,18 @@ private struct QRCameraPreviewRepresentable: UIViewRepresentable {
         private let stateLock = NSLock()
         private var configured = false
         private var emitted = false
+        private var lastUnsupportedNoticeNs: UInt64 = 0
         private let onCodeScanned: @Sendable (String) -> Void
+        private let onUnsupportedCode: @Sendable () -> Void
         private let onSetupError: @Sendable (String) -> Void
 
         init(
             onCodeScanned: @escaping @Sendable (String) -> Void,
+            onUnsupportedCode: @escaping @Sendable () -> Void,
             onSetupError: @escaping @Sendable (String) -> Void
         ) {
             self.onCodeScanned = onCodeScanned
+            self.onUnsupportedCode = onUnsupportedCode
             self.onSetupError = onSetupError
             super.init()
         }
@@ -367,19 +411,39 @@ private struct QRCameraPreviewRepresentable: UIViewRepresentable {
                       !value.isEmpty else {
                     continue
                 }
-                stateLock.lock()
-                let shouldEmit = !emitted
-                if shouldEmit {
-                    emitted = true
-                }
-                stateLock.unlock()
 
-                if shouldEmit {
-                    session.stopRunning()
-                    applyTorch(false)
-                    onCodeScanned(value)
+                switch PairUriClassifier.classifyScan(value) {
+                case .pairUri(let cleanUri):
+                    stateLock.lock()
+                    let shouldEmit = !emitted
+                    if shouldEmit {
+                        emitted = true
+                    }
+                    stateLock.unlock()
+
+                    if shouldEmit {
+                        session.stopRunning()
+                        applyTorch(false)
+                        onCodeScanned(cleanUri)
+                    }
+                    return
+
+                case .unsupported:
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    stateLock.lock()
+                    let alreadyEmitted = emitted
+                    let shouldNotify = !alreadyEmitted && (
+                        lastUnsupportedNoticeNs == 0
+                            || (nowNs &- lastUnsupportedNoticeNs) >= 1_200_000_000
+                    )
+                    if shouldNotify {
+                        lastUnsupportedNoticeNs = nowNs
+                    }
+                    stateLock.unlock()
+                    if shouldNotify {
+                        onUnsupportedCode()
+                    }
                 }
-                return
             }
         }
     }
