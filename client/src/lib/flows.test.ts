@@ -19,7 +19,7 @@ import { initialDevices } from "./stores/devices";
 import { initialInput, peerName } from "./stores/input";
 import { initialPairing } from "./stores/pairing";
 import { initialSystem } from "./stores/system";
-import { TOUCH_ACTION } from "./remote/phoneMirror";
+import { DEVICE_ACTION, TOUCH_ACTION } from "./remote/phoneMirror";
 import { clearToasts } from "./ui/toast";
 
 afterEach(() => {
@@ -2065,6 +2065,234 @@ describe("app flows over MockTransport", () => {
       unmount();
     } finally {
       location.hash = prevHash;
+    }
+  });
+
+  it("F6c: PhoneMirror tracks chorded mouse buttons, guards scrcpy/IME focus, removes toolbar tabindex, and drains takePendingMirrorPeer", async () => {
+    const prevHash = location.hash;
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    location.hash = "#phone-mirror&peer=android-1&name=Pixel&attach=1";
+    try {
+      const eventOrder: string[] = [];
+      const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+      let pendingPeer: { peer_id: string; peer_name?: string | null; auto_attach: boolean } | null = {
+        peer_id: "android-2",
+        peer_name: "Galaxy",
+        auto_attach: true,
+      };
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+        core: {
+          invoke: async <T,>(cmd: string) => {
+            eventOrder.push(`invoke:${cmd}`);
+            if (cmd === "link_state") return "live" as T;
+            if (cmd === "take_pending_mirror_peer") {
+              const out = pendingPeer;
+              pendingPeer = null;
+              return out as T;
+            }
+            return null as T;
+          },
+        },
+        event: {
+          listen: async (event, handler) => {
+            eventOrder.push(`listen:${event}`);
+            let set = listeners.get(event);
+            if (!set) listeners.set(event, (set = new Set()));
+            set.add(handler);
+            return () => set!.delete(handler);
+          },
+        },
+      };
+
+      const requestedPeers: string[] = [];
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_android_chord",
+            peer_id: "android-2",
+            allow_control: true,
+            codec: "zstd",
+            rx_frames: 1,
+            rx_bytes: 100,
+            message: "streaming",
+            timestamp_ms: 1,
+          };
+        }
+        if (method === "POST" && path === "/api/v1/remote/session/start") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_android_chord",
+            peer_id: "android-2",
+            allow_control: true,
+            codec: "zstd",
+            rx_frames: 1,
+            rx_bytes: 100,
+            message: "streaming",
+            timestamp_ms: 1,
+          };
+        }
+        if (method === "GET" && path === "/api/v1/remote/session/audio") {
+          return { enabled: true, muted: false, available: true, backend: "wasapi", frames_tx: 0, frames_rx: 0 };
+        }
+        if (method === "POST" && path === "/api/v1/remote/session/input") {
+          return { ok: true, sent: 1 };
+        }
+        return { ok: true };
+      });
+      const origSubscribe = t.subscribe.bind(t);
+      t.subscribe = (lastSeq, on, onState) => origSubscribe(lastSeq, on, onState);
+      const origReq = t.request.bind(t);
+      t.request = async <R,>(method: Parameters<typeof origReq>[0], path: string, body?: unknown) => {
+        if (method === "POST" && path === "/api/v1/remote/session/start") {
+          requestedPeers.push(String((body as { peer?: string })?.peer ?? ""));
+        }
+        return origReq<R>(method, path, body);
+      };
+
+      type Ev = { kind: string; mask?: number; down?: boolean; action?: number; text?: string };
+      const sent = (): Ev[] =>
+        t.calls
+          .filter((c) => c.path === "/api/v1/remote/session/input")
+          .flatMap((c) => (c.body as { events?: Ev[] })?.events ?? []);
+      const buttonsSent = () => sent().filter((e) => e.kind === "button");
+
+      const { container, unmount } = render(PhoneMirror, { api: new Api(t), transport: t });
+      await waitFor(() => expect(eventOrder).toContain("invoke:take_pending_mirror_peer"));
+      const listenIdx = eventOrder.indexOf("listen:tetherly://mirror-peer");
+      const takeIdx = eventOrder.indexOf("invoke:take_pending_mirror_peer");
+      expect(listenIdx).toBeGreaterThanOrEqual(0);
+      expect(takeIdx).toBeGreaterThan(listenIdx);
+      await waitFor(() => expect(screen.getByText("Galaxy")).toBeTruthy());
+      await waitFor(() =>
+        expect(t.calls.some((c) => c.method === "GET" && c.path === "/api/v1/remote/session/audio")).toBe(true),
+      );
+      expect(requestedPeers.every((p) => p === "android-1" || p === "android-2")).toBe(true);
+
+      const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      const ime = container.querySelector('[data-ime-bridge="1"]') as HTMLTextAreaElement;
+      const toolbar = screen.getByRole("toolbar", { name: "手机硬件与导航按键" });
+      expect(toolbar.hasAttribute("tabindex")).toBe(false);
+
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 400,
+        height: 800,
+        right: 400,
+        bottom: 800,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect);
+      const capturedIds = new Set<number>();
+      canvas.setPointerCapture = vi.fn((id: number) => {
+        capturedIds.add(id);
+      });
+      canvas.hasPointerCapture = (id: number) => capturedIds.has(id);
+      canvas.releasePointerCapture = vi.fn((id: number) => {
+        capturedIds.delete(id);
+      });
+
+      // 1) scrcpy right/middle shortcuts keep focus on IME bridge (never steal to canvas)
+      ime.focus();
+      expect(document.activeElement).toBe(ime);
+      await fireEvent.pointerDown(canvas, { pointerId: 10, pointerType: "mouse", clientX: 200, clientY: 400, button: 2, buttons: 2 });
+      expect(document.activeElement).toBe(ime);
+      await fireEvent.pointerUp(canvas, { pointerId: 10, pointerType: "mouse", clientX: 200, clientY: 400, button: 2, buttons: 0 });
+      expect(document.activeElement).toBe(ime);
+      await fireEvent.pointerDown(canvas, { pointerId: 10, pointerType: "mouse", clientX: 200, clientY: 400, button: 1, buttons: 4 });
+      expect(document.activeElement).toBe(ime);
+      await fireEvent.pointerUp(canvas, { pointerId: 10, pointerType: "mouse", clientX: 200, clientY: 400, button: 1, buttons: 0 });
+      await waitFor(() =>
+        expect(sent().filter((e) => e.kind === "device_action").map((e) => e.action)).toEqual([
+          DEVICE_ACTION.BACK,
+          DEVICE_ACTION.HOME,
+        ]),
+      );
+
+      // Letterbox click (!pt) does not steal focus away from IME bridge
+      await fireEvent.pointerDown(canvas, { pointerId: 11, pointerType: "mouse", clientX: -10, clientY: 400, button: 0, buttons: 1 });
+      expect(document.activeElement).toBe(ime);
+      expect(capturedIds.size).toBe(0);
+
+      // 2) Disable scrcpy shortcuts to test chorded left+right press/release
+      await fireEvent.click(screen.getByRole("button", { name: "切换 scrcpy 快捷键模式" }));
+      ime.focus();
+
+      await fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", clientX: 200, clientY: 400, button: 0, buttons: 1 });
+      await waitFor(() => expect(buttonsSent()).toEqual([{ kind: "button", mask: 1, down: true }]));
+      expect(document.activeElement).toBe(canvas);
+      expect(capturedIds.has(1)).toBe(true);
+
+      // P1-6: compositionend while mouse press is held sends text WITHOUT stealing focus back to IME bridge
+      await fireEvent(ime, new CompositionEvent("compositionend", { data: "中文" }));
+      await waitFor(() => expect(sent().some((e) => e.kind === "text" && e.text === "中文")).toBe(true));
+      expect(document.activeElement).toBe(canvas);
+
+      // Chorded right button down on same pointerId=1
+      await fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", clientX: 210, clientY: 420, button: 2, buttons: 3 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(2));
+      expect(buttonsSent()[1]).toEqual({ kind: "button", mask: 2, down: true });
+
+      // Unrelated touch pointerup on window must NOT drop held mouse buttons or steal focus
+      await fireEvent(
+        window,
+        new PointerEvent("pointerup", { pointerId: 99, pointerType: "touch", button: 0, buttons: 0 }),
+      );
+      expect(buttonsSent()).toHaveLength(2);
+      expect(document.activeElement).toBe(canvas);
+
+      // Release right button via window mouseup (buttons=1 means left is STILL held)
+      await fireEvent.mouseUp(window, { button: 2, buttons: 1 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(3));
+      expect(buttonsSent()[2]).toEqual({ kind: "button", mask: 2, down: false });
+      expect(capturedIds.has(1)).toBe(true);
+      expect(document.activeElement).toBe(canvas);
+
+      // Release left button on canvas -> releases bit 1, drops capture, and returns focus to IME
+      await fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", clientX: 220, clientY: 440, button: 0, buttons: 0 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(4));
+      expect(buttonsSent()[3]).toEqual({ kind: "button", mask: 1, down: false });
+      expect(capturedIds.size).toBe(0);
+      expect(document.activeElement).toBe(ime);
+
+      // 3) P1-6: compositionend while another control (topBar button) owns focus must not steal focus
+      const topBtn = screen.getByRole("button", { name: "切换 scrcpy 快捷键模式" });
+      topBtn.focus();
+      expect(document.activeElement).toBe(topBtn);
+      await fireEvent(ime, new CompositionEvent("compositionend", { data: "不抢焦" }));
+      await waitFor(() => expect(sent().some((e) => e.kind === "text" && e.text === "不抢焦")).toBe(true));
+      expect(document.activeElement).toBe(topBtn);
+
+      // 4) P2-5: blur from canvas to non-button node (e.g. toolbar container) emits release_all
+      ime.focus();
+      const preBlur = sent().length;
+      await fireEvent.blur(canvas, { relatedTarget: toolbar });
+      await waitFor(() => expect(sent().slice(preBlur).some((e) => e.kind === "release_all")).toBe(true));
+
+      // 5) Touch mode window pointerup only releases matching activeTouchPointerId
+      await fireEvent.click(screen.getByRole("button", { name: "切换触控/鼠标模式" }));
+      await fireEvent.pointerDown(canvas, { pointerId: 7, pointerType: "touch", clientX: 200, clientY: 400, button: 0, buttons: 1 });
+      await waitFor(() =>
+        expect(sent().some((e) => e.kind === "touch" && (e as { action?: number }).action === TOUCH_ACTION.DOWN)).toBe(true),
+      );
+      await fireEvent.mouseUp(window, { button: 0, buttons: 0 });
+      await fireEvent(window, new PointerEvent("pointerup", { pointerId: 8, pointerType: "touch", button: 0, buttons: 0 }));
+      expect(sent().some((e) => e.kind === "touch" && (e as { action?: number }).action === TOUCH_ACTION.UP)).toBe(false);
+      await fireEvent(window, new PointerEvent("pointerup", { pointerId: 7, pointerType: "touch", button: 0, buttons: 0 }));
+      await waitFor(() =>
+        expect(sent().some((e) => e.kind === "touch" && (e as { action?: number }).action === TOUCH_ACTION.UP)).toBe(true),
+      );
+
+      unmount();
+    } finally {
+      location.hash = prevHash;
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
     }
   });
 

@@ -32,6 +32,11 @@ export function isTauri(): boolean {
 export type TrayClickAction = "panel" | "window";
 export type ShellPrefs = { tray_click: TrayClickAction };
 export type NavigatePayload = { route: string; peer?: string };
+export type PendingMirrorPeer = {
+  peer_id: string;
+  peer_name?: string | null;
+  auto_attach: boolean;
+};
 
 function listenChannel<T>(channel: string, parse: (raw: unknown) => T | null, cb: (val: T) => void): () => void {
   let active = true;
@@ -118,6 +123,25 @@ export async function listenNavigateAsync(cb: (nav: NavigatePayload) => void): P
     };
   } catch {
     return () => {};
+  }
+}
+
+export async function takePendingMirrorPeer(): Promise<PendingMirrorPeer | null> {
+  if (!isTauri()) return null;
+  const bridge = (globalThis as { __TAURI__?: TauriApi }).__TAURI__;
+  if (!bridge?.core?.invoke) return null;
+  try {
+    const raw = await bridge.core.invoke<unknown>("take_pending_mirror_peer");
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.peer_id !== "string" || !obj.peer_id) return null;
+    return {
+      peer_id: obj.peer_id,
+      peer_name: typeof obj.peer_name === "string" ? obj.peer_name : null,
+      auto_attach: Boolean(obj.auto_attach),
+    };
+  } catch {
+    return null;
   }
 }
 

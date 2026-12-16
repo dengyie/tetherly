@@ -1085,4 +1085,152 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       localStorage.removeItem("tetherly-rd-prefs");
     }
   });
+
+  it("handles chorded/non-left mouse recovery, Space+Drag pan capture/focus lifecycle, and IME composition focus guard", async () => {
+    localStorage.removeItem("tetherly-rd-prefs");
+    try {
+      stubCanvas2D();
+      const session = makeSession();
+      const transport = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") return session;
+        if (method === "GET" && path === "/api/v1/screen/displays") {
+          return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+        }
+        return { ok: true, sent: 1 };
+      });
+      transport.fetchFrame = (() => {
+        let sentFirst = false;
+        return (_a: number, _t: number, signal?: AbortSignal) => {
+          if (!sentFirst) {
+            sentFirst = true;
+            return Promise.resolve(makeRgbaPacket(1, 1280, 720));
+          }
+          return new Promise((resolve) => {
+            signal?.addEventListener("abort", () => resolve(null), { once: true });
+          });
+        };
+      })();
+
+      type Ev = { kind: string; mask?: number; down?: boolean; text?: string; code?: number };
+      const sent = (): Ev[] =>
+        transport.calls
+          .filter((c) => c.path === "/api/v1/remote/session/input")
+          .flatMap((c) => (c.body as { events?: Ev[] })?.events ?? []);
+      const buttonsSent = () => sent().filter((e) => e.kind === "button");
+
+      const { container, unmount } = render(RemoteDesktop, {
+        props: { devices: [peerDevice], api: new Api(transport) },
+      });
+      await waitFor(() => expect(screen.getByText("传输 1280×720")).toBeTruthy());
+
+      const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      const ime = container.querySelector('[data-ime-bridge="1"]') as HTMLTextAreaElement;
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 1000,
+        height: 1000,
+        right: 1000,
+        bottom: 1000,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect);
+      const capturedIds = new Set<number>();
+      canvas.setPointerCapture = vi.fn((id: number) => {
+        capturedIds.add(id);
+      });
+      canvas.hasPointerCapture = (id: number) => capturedIds.has(id);
+      canvas.releasePointerCapture = vi.fn((id: number) => {
+        capturedIds.delete(id);
+      });
+
+      // 1) Non-left button (right button mask=2) lost pointerup recovers on hover pointerMove
+      await fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 500, button: 2, buttons: 2 });
+      await waitFor(() => expect(buttonsSent()).toEqual([{ kind: "button", mask: 2, down: true }]));
+      await fireEvent.pointerMove(canvas, { pointerId: 1, pointerType: "mouse", clientX: 520, clientY: 520, buttons: 0 });
+      await waitFor(() =>
+        expect(buttonsSent()).toEqual([
+          { kind: "button", mask: 2, down: true },
+          { kind: "button", mask: 2, down: false },
+        ]),
+      );
+
+      // 2) Chorded left + right press: releasing right on window mouseup (buttons=1) preserves left hold & canvas focus
+      await fireEvent.pointerDown(canvas, { pointerId: 2, pointerType: "mouse", clientX: 500, clientY: 500, button: 0, buttons: 1 });
+      await fireEvent.pointerDown(canvas, { pointerId: 2, pointerType: "mouse", clientX: 500, clientY: 500, button: 2, buttons: 3 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(4));
+      expect(document.activeElement).toBe(canvas);
+
+      // P1-6: compositionend during held press sends text without stealing focus from canvas
+      await fireEvent(ime, new CompositionEvent("compositionend", { data: "保留焦点" }));
+      await waitFor(() => expect(sent().some((e) => e.kind === "text" && e.text === "保留焦点")).toBe(true));
+      expect(document.activeElement).toBe(canvas);
+
+      // Unrelated touch pointerup on window is ignored
+      await fireEvent(
+        window,
+        new PointerEvent("pointerup", { pointerId: 88, pointerType: "touch", button: 0, buttons: 0 }),
+      );
+      expect(buttonsSent()).toHaveLength(4);
+
+      await fireEvent.mouseUp(window, { button: 2, buttons: 1 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(5));
+      expect(buttonsSent()[4]).toEqual({ kind: "button", mask: 2, down: false });
+      expect(capturedIds.has(2)).toBe(true);
+      expect(document.activeElement).toBe(canvas);
+
+      await fireEvent.pointerUp(canvas, { pointerId: 2, pointerType: "mouse", clientX: 510, clientY: 510, button: 0, buttons: 0 });
+      await waitFor(() => expect(buttonsSent()).toHaveLength(6));
+      expect(buttonsSent()[5]).toEqual({ kind: "button", mask: 1, down: false });
+      expect(capturedIds.size).toBe(0);
+      expect(document.activeElement).toBe(ime);
+
+      // 3) Zoomed Space+Drag pan: focuses canvas during pan, ignores secondary window mouseup, ends on lost buttons or Space keyup
+      await new Promise((r) => setTimeout(r, 90));
+      await fireEvent.click(screen.getByRole("button", { name: "放大画布" }));
+      await fireEvent.keyDown(canvas, { code: "Space", key: " " });
+      await fireEvent.pointerDown(canvas, { pointerId: 3, pointerType: "mouse", clientX: 400, clientY: 400, button: 0, buttons: 1 });
+      expect(canvas.className).toContain("cursor-grabbing");
+      expect(document.activeElement).toBe(canvas);
+      expect(capturedIds.has(3)).toBe(true);
+
+      // P1-6: compositionend during active pan must not steal focus back to IME bridge
+      await fireEvent(ime, new CompositionEvent("compositionend", { data: "平移中" }));
+      await waitFor(() => expect(sent().some((e) => e.kind === "text" && e.text === "平移中")).toBe(true));
+      expect(document.activeElement).toBe(canvas);
+      await new Promise((r) => setTimeout(r, 90));
+
+      // Secondary mouseup (buttons=1) must NOT end left pan
+      await fireEvent.mouseUp(window, { button: 2, buttons: 1 });
+      expect(canvas.className).toContain("cursor-grabbing");
+
+      // pointerMove with buttons=0 ends lost pan cleanly and restores IME focus without panning
+      await fireEvent.pointerMove(canvas, { pointerId: 3, pointerType: "mouse", clientX: 460, clientY: 460, buttons: 0 });
+      expect(canvas.className).not.toContain("cursor-grabbing");
+      expect(capturedIds.size).toBe(0);
+      expect(document.activeElement).toBe(ime);
+
+      // Re-enter pan and release Space keyup -> ends panState cleanly, drops capture, restores IME focus
+      await fireEvent.pointerDown(canvas, { pointerId: 4, pointerType: "mouse", clientX: 400, clientY: 400, button: 0, buttons: 1 });
+      expect(canvas.className).toContain("cursor-grabbing");
+      expect(document.activeElement).toBe(canvas);
+      await fireEvent.keyUp(canvas, { code: "Space", key: " " });
+      expect(canvas.className).not.toContain("cursor-grabbing");
+      expect(capturedIds.size).toBe(0);
+      expect(document.activeElement).toBe(ime);
+
+      // Re-enter pan and fire lostpointercapture -> ends panState cleanly
+      await fireEvent.keyDown(canvas, { code: "Space", key: " " });
+      await fireEvent.pointerDown(canvas, { pointerId: 5, pointerType: "mouse", clientX: 400, clientY: 400, button: 0, buttons: 1 });
+      expect(canvas.className).toContain("cursor-grabbing");
+      fireEvent(canvas, new PointerEvent("lostpointercapture", { pointerId: 5, bubbles: true }));
+      expect(canvas.className).not.toContain("cursor-grabbing");
+      expect(document.activeElement).toBe(ime);
+
+      unmount();
+    } finally {
+      localStorage.removeItem("tetherly-rd-prefs");
+    }
+  });
 });

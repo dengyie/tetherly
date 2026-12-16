@@ -241,3 +241,57 @@ test("mirror: bottom toolbar buttons send device_action via real mouse clicks", 
     { kind: "button", mask: 1, down: false },
   ]);
 });
+
+test("mirror: chorded left+right press keeps left held across right release when shortcuts off", async ({ page }) => {
+  const batches = await mountMirror(page);
+  await page.getByRole("button", { name: "切换 scrcpy 快捷键模式" }).click();
+  const c = await canvasCenter(page);
+  await page.mouse.move(c.x, c.y);
+  await page.mouse.down({ button: "left" });
+  await page.mouse.down({ button: "right" });
+  await page.mouse.up({ button: "right" });
+  await settle(page);
+  // Left is still held; moving and releasing left closes bit 1 after bit 2.
+  await page.mouse.move(c.x + 12, c.y + 16);
+  await page.mouse.up({ button: "left" });
+  await settle(page);
+  expect(buttons(batches)).toEqual([
+    { kind: "button", mask: 1, down: true },
+    { kind: "button", mask: 2, down: true },
+    { kind: "button", mask: 2, down: false },
+    { kind: "button", mask: 1, down: false },
+  ]);
+});
+
+test("mirror: scrcpy right-click keeps IME focus, compositionend during press keeps canvas focus, and toolbar has no tabindex trap", async ({ page }) => {
+  const batches = await mountMirror(page);
+  const c = await canvasCenter(page);
+  // Focus IME bridge via normal left click.
+  await page.mouse.click(c.x, c.y);
+  await settle(page);
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("data-ime-bridge"))).toBe("1");
+
+  // scrcpy right-click sends BACK without stealing focus from IME bridge onto canvas.
+  await page.mouse.click(c.x, c.y, { button: "right" });
+  await settle(page);
+  expect(batches.flat().some((e) => e.kind === "device_action" && e.action === 1)).toBe(true);
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("data-ime-bridge"))).toBe("1");
+
+  // P1-6: compositionend while left mouse press is held does not steal focus away from canvas.
+  await page.mouse.move(c.x, c.y);
+  await page.mouse.down({ button: "left" });
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("data-remote-canvas"))).toBe("1");
+  await page.evaluate(() => {
+    const ime = document.querySelector('[data-ime-bridge="1"]') as HTMLTextAreaElement | null;
+    ime?.dispatchEvent(new CompositionEvent("compositionend", { data: "保持" }));
+  });
+  await settle(page);
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("data-remote-canvas"))).toBe("1");
+  await page.mouse.up({ button: "left" });
+  await settle(page);
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("data-ime-bridge"))).toBe("1");
+
+  // P2-5: bottom toolbar container has no tabindex="-1" focus trap.
+  const hasTabIndex = await page.getByRole("toolbar", { name: "手机硬件与导航按键" }).getAttribute("tabindex");
+  expect(hasTabIndex).toBeNull();
+});

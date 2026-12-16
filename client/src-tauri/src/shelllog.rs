@@ -94,6 +94,19 @@ impl RotatingLogFile {
     }
 
     fn rotate(&mut self) {
+        self.rotate_with(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+        });
+    }
+
+    fn rotate_with<F>(&mut self, open_fresh: F)
+    where
+        F: FnOnce(&Path) -> std::io::Result<std::fs::File>,
+    {
         if let Some(mut f) = self.file.take() {
             let _ = f.flush();
         }
@@ -105,16 +118,13 @@ impl RotatingLogFile {
             std::fs::rename(&self.path, &backup).is_ok()
         };
         if renamed {
-            if let Ok(f) = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.path)
-            {
+            self.written = 0;
+            if let Ok(f) = open_fresh(&self.path) {
                 self.file = Some(f);
-                self.written = 0;
+                self.rotate_retry_after = None;
+            } else {
+                self.rotate_retry_after = Some(std::time::Instant::now() + self.rotate_backoff);
             }
-            self.rotate_retry_after = None;
         } else {
             // Preserve the active log instead of truncating it when backup rename fails.
             let _ = self.reopen_append();
@@ -125,7 +135,8 @@ impl RotatingLogFile {
 
 impl Write for RotatingLogFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.written > 0
+        if self.file.is_some()
+            && self.written > 0
             && self.rotation_allowed()
             && needs_rotation_with_limit(
                 self.written.saturating_add(buf.len() as u64),
@@ -329,6 +340,55 @@ mod tests {
             std::fs::read(&path).unwrap(),
             b"recovered-line\nsecond-line\n"
         );
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_rename_open_failure_preserves_backup_and_sets_backoff() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-shelllog-open-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("shell.log");
+        let backup = path.with_extension("log.1");
+        let mut writer = RotatingLogFile::open_at_with_limit(path.clone(), 32).unwrap();
+        writer.rotate_backoff = std::time::Duration::from_secs(30);
+        writer.write_all(b"01234567890123456789").unwrap();
+        writer.flush().unwrap();
+
+        writer.rotate_with(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected open error",
+            ))
+        });
+        assert!(writer.file.is_none());
+        assert_eq!(writer.written, 0);
+        assert!(writer.rotate_retry_after.is_some());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"01234567890123456789");
+
+        // Even if backoff has elapsed and opening `shell.log` keeps failing,
+        // subsequent writes must NOT re-enter rotate() and delete `shell.log.1`.
+        writer.rotate_retry_after = None;
+        std::fs::create_dir_all(&path).unwrap();
+        let err = writer.write_all(b"abcdefghijklmnopqrst").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(writer.file.is_none());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"01234567890123456789");
+
+        // Clearing the blocker lets write() reopen cleanly without touching `shell.log.1`.
+        std::fs::remove_dir_all(&path).unwrap();
+        writer.write_all(b"abcdefghijklmnopqrst").unwrap();
+        writer.flush().unwrap();
+        assert!(writer.file.is_some());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"01234567890123456789");
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdefghijklmnopqrst");
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);

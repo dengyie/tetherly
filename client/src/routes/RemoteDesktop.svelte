@@ -185,8 +185,10 @@
   let imeInputEl = $state<HTMLTextAreaElement | null>(null);
   let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
   let fsHudHideTimer: ReturnType<typeof setTimeout> | null = null;
-  // Track in-flight left-button press so missed pointerup (WKWebView) can be closed safely.
-  let mouseLeftPointerId: number | null = null;
+  const MOUSE_BUTTON_MASKS = [1, 2, 4, 8, 16] as const;
+  // Track in-flight mouse buttons (`1 | 2 | 4 | 8 | 16`) so missed pointerup (WKWebView) can be closed safely.
+  let heldMouseButtons = 0;
+  let heldMousePointerId: number | null = null;
   let lastMappedPt: { x: number; y: number } | null = null;
   let releasingCaptureOnUp = false;
 
@@ -725,7 +727,8 @@
         panState = null;
         panDidDrag = false;
         wheelAcc.reset();
-        mouseLeftPointerId = null;
+        heldMouseButtons = 0;
+        heldMousePointerId = null;
         lastMappedPt = null;
         if (active) {
           sendImmediate([{ kind: "release_all" }]);
@@ -738,17 +741,53 @@
       panState = null;
       panDidDrag = false;
       wheelAcc.reset();
-      mouseLeftPointerId = null;
+      heldMouseButtons = 0;
+      heldMousePointerId = null;
       lastMappedPt = null;
       if (active) {
         sendImmediate([{ kind: "release_all" }]);
       }
     };
     const onWindowRelease = (e: Event) => {
-      if (!active || viewOnly || mouseLeftPointerId === null) return;
-      releaseStalePress();
+      if (!active || viewOnly) return;
+      const isPtr = typeof PointerEvent !== "undefined" && e instanceof PointerEvent;
+      if (panState !== null) {
+        const isMatchingPointer = isPtr && e.pointerId === panState.pointerId;
+        const isMouseRelease = !isPtr && e instanceof MouseEvent && (e.buttons & 1) === 0;
+        if (!isMatchingPointer && !isMouseRelease) return;
+        endPanState(false);
+        const target = e.target;
+        if (
+          heldMouseButtons === 0 &&
+          !(target instanceof Element && target.closest("button, input, textarea, select, a, [role='button']"))
+        ) {
+          focusStageInput();
+        }
+        return;
+      }
+      if (heldMouseButtons === 0) return;
+      if (
+        isPtr &&
+        e.pointerType !== "mouse" &&
+        e.pointerType !== "" &&
+        heldMousePointerId !== null &&
+        e.pointerId !== heldMousePointerId
+      ) {
+        return;
+      }
+      if (!(e instanceof MouseEvent)) return;
+      const m = buttonMaskOf(e.button);
+      let dropped = heldMouseButtons & ~e.buttons;
+      if (dropped === 0 && m !== null && (e.buttons & m) === 0 && (heldMouseButtons & m) !== 0) {
+        dropped |= m;
+      }
+      if (dropped === 0) return;
+      releaseMouseButtons(dropped, null, false);
       const target = e.target;
-      if (!(target instanceof Element && target.closest("button, input, textarea, select, a, [role='button']"))) {
+      if (
+        heldMouseButtons === 0 &&
+        !(target instanceof Element && target.closest("button, input, textarea, select, a, [role='button']"))
+      ) {
         focusStageInput();
       }
     };
@@ -838,8 +877,11 @@
   function clearInputQueueState() {
     inputQueue.clear();
     wheelAcc.reset();
-    mouseLeftPointerId = null;
+    heldMouseButtons = 0;
+    heldMousePointerId = null;
     lastMappedPt = null;
+    panState = null;
+    panDidDrag = false;
   }
 
   function sendImmediate(events: RemoteInputItem[]) {
@@ -870,32 +912,86 @@
     }
   }
 
-  function releaseStalePress() {
-    const heldId = mouseLeftPointerId;
-    if (heldId === null) return;
-    const lastPt = lastMappedPt;
-    mouseLeftPointerId = null;
-    lastMappedPt = null;
+  function isPressHeld(pointerId?: number): boolean {
+    if (pointerId === undefined) return heldMouseButtons !== 0;
+    return heldMouseButtons !== 0 && heldMousePointerId === pointerId;
+  }
+
+  function releaseMouseButtons(
+    dropMask: number,
+    pt: { x: number; y: number } | null,
+    allowRefocus = true,
+  ) {
+    const toRelease = heldMouseButtons & dropMask;
+    if (toRelease === 0) return;
+    heldMouseButtons &= ~toRelease;
+
+    const movePt = pt ?? lastMappedPt;
+    if ((toRelease & 1) !== 0) {
+      lastMappedPt = null;
+    } else if (pt && (heldMouseButtons & 1) !== 0) {
+      lastMappedPt = pt;
+    }
+
+    const batch: RemoteInputItem[] = [];
+    if (movePt) batch.push({ kind: "move", x: movePt.x, y: movePt.y });
+    for (const mask of MOUSE_BUTTON_MASKS) {
+      if ((toRelease & mask) !== 0) {
+        batch.push({ kind: "button", mask, down: false });
+      }
+    }
+    sendImmediate(batch);
+
+    if (heldMouseButtons === 0) {
+      const ptrId = heldMousePointerId;
+      heldMousePointerId = null;
+      if (ptrId !== null) {
+        try {
+          if (canvasEl?.hasPointerCapture(ptrId)) {
+            releasingCaptureOnUp = true;
+            canvasEl.releasePointerCapture(ptrId);
+          }
+        } catch {
+          // ignore
+        } finally {
+          releasingCaptureOnUp = false;
+        }
+      }
+      if (allowRefocus && typeof document !== "undefined" && document.activeElement === canvasEl) {
+        focusStageInput();
+      }
+    }
+  }
+
+  function releaseStalePress(allowRefocus = true) {
+    if (heldMouseButtons === 0) return;
     cancelPendingMove();
+    releaseMouseButtons(heldMouseButtons, null, allowRefocus);
+  }
+
+  function endPanState(refocus = true) {
+    if (!panState) return;
+    const ptrId = panState.pointerId;
+    panState = null;
+    cachedCanvasBox = null;
     try {
-      if (canvasEl?.hasPointerCapture(heldId)) {
+      if (canvasEl?.hasPointerCapture(ptrId)) {
         releasingCaptureOnUp = true;
-        canvasEl.releasePointerCapture(heldId);
+        canvasEl.releasePointerCapture(ptrId);
       }
     } catch {
       // ignore
     } finally {
       releasingCaptureOnUp = false;
     }
-    const batch: RemoteInputItem[] = [];
-    if (lastPt) batch.push({ kind: "move", x: lastPt.x, y: lastPt.y });
-    batch.push({ kind: "button", mask: 1, down: false });
-    sendImmediate(batch);
+    if (refocus && typeof document !== "undefined" && document.activeElement === canvasEl) {
+      focusStageInput();
+    }
   }
 
   function sendMobileDeviceAction(action: number) {
     if (!active || viewOnly) return;
-    releaseStalePress();
+    releaseStalePress(false);
     sendImmediate([{ kind: "device_action", action }]);
     focusStageInput();
   }
@@ -921,11 +1017,48 @@
     return cachedCanvasBox;
   }
 
+  function pressChordedMouseButtons(
+    addMask: number,
+    pt: { x: number; y: number } | null,
+  ) {
+    if (!active || viewOnly || panState !== null || heldMouseButtons === 0) return;
+    const toPress = addMask & ~heldMouseButtons & (1 | 2 | 4 | 8 | 16);
+    if (toPress === 0) return;
+    const batch: RemoteInputItem[] = [];
+    if (pt) {
+      if ((toPress & 1) !== 0 && lastMappedPt === null) {
+        lastMappedPt = pt;
+      }
+      batch.push({ kind: "move", x: pt.x, y: pt.y });
+    }
+    for (const mask of MOUSE_BUTTON_MASKS) {
+      if ((toPress & mask) !== 0) {
+        heldMouseButtons |= mask;
+        batch.push({ kind: "button", mask, down: true });
+      }
+    }
+    sendImmediate(batch);
+  }
+
+  function onMouseDown(e: MouseEvent) {
+    if (!active || viewOnly || !canvasEl || panState !== null || heldMouseButtons === 0) return;
+    const mask = buttonMaskOf(e.button);
+    if (mask === null || (e.buttons & mask) === 0 || (heldMouseButtons & mask) !== 0) return;
+    e.preventDefault();
+    const rect = canvasContentRect();
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    pressChordedMouseButtons(mask, pt);
+  }
+
   function onPointerMove(e: PointerEvent) {
     if (isFullscreen) {
       if (e.clientY <= 72) showFsHud();
     }
     if (panState && panState.pointerId === e.pointerId && stageEl) {
+      if ((e.buttons & 1) === 0) {
+        endPanState(true);
+        return;
+      }
       panDidDrag = true;
       cachedCanvasBox = null;
       stageEl.scrollLeft = panState.scrollLeft - (e.clientX - panState.startX);
@@ -933,13 +1066,22 @@
       return;
     }
     if (!active || viewOnly || !canvasEl) return;
-    if (mouseLeftPointerId !== null && (e.buttons & 1) === 0) {
-      releaseStalePress();
+    if (heldMouseButtons !== 0 && (e.pointerType !== "touch" || heldMousePointerId === e.pointerId)) {
+      const dropped = heldMouseButtons & ~e.buttons;
+      if (dropped !== 0) {
+        releaseMouseButtons(dropped, null, true);
+      }
     }
     const rect = canvasContentRect();
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    if (heldMouseButtons !== 0 && (e.pointerType !== "touch" || heldMousePointerId === e.pointerId)) {
+      const added = e.buttons & ~heldMouseButtons;
+      if (added !== 0) {
+        pressChordedMouseButtons(added, pt);
+      }
+    }
     if (pt) {
-      if (mouseLeftPointerId !== null) {
+      if ((heldMouseButtons & 1) !== 0) {
         lastMappedPt = pt;
       }
       scheduleMove(pt.x, pt.y);
@@ -949,7 +1091,10 @@
   function onPointerDown(e: PointerEvent) {
     if (!active || !canvasEl) return;
     if (spaceHeld && canPanZoomed && e.button === 0 && stageEl) {
-      focusStageInput();
+      if (heldMouseButtons !== 0) {
+        releaseStalePress(false);
+      }
+      focusCanvasForPress();
       e.preventDefault();
       panDidDrag = false;
       cachedCanvasBox = null;
@@ -971,27 +1116,36 @@
       focusStageInput();
       return;
     }
-    if (mouseLeftPointerId !== null) {
-      releaseStalePress();
+    const rect = canvasContentRect(true);
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    if (!pt) return;
+    const mask = buttonMaskOf(e.button);
+    if (heldMousePointerId !== null && heldMousePointerId !== e.pointerId) {
+      releaseStalePress(false);
+    } else if (heldMouseButtons !== 0) {
+      if (mask !== null && (heldMouseButtons & mask) !== 0) {
+        releaseMouseButtons(mask, null, false);
+      }
+      if (e.buttons !== 0) {
+        const dropped = heldMouseButtons & ~e.buttons & ~(mask ?? 0);
+        if (dropped !== 0) releaseMouseButtons(dropped, null, false);
+      }
     }
     // Keep the editable IME bridge unfocused while the press is in flight so
     // macOS WKWebView does not route mouseup into the input method.
     focusCanvasForPress();
     cancelPendingMove();
-    const rect = canvasContentRect(true);
-    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
-    if (!pt) return;
     try {
       canvasEl.setPointerCapture(e.pointerId);
     } catch {
       // ignore synthetic events without active pointer capture
     }
-    const mask = buttonMaskOf(e.button);
     const batch: RemoteInputItem[] = [{ kind: "move", x: pt.x, y: pt.y }];
     if (mask !== null) {
       e.preventDefault();
+      heldMousePointerId = e.pointerId;
+      heldMouseButtons |= mask;
       if (mask === 1) {
-        mouseLeftPointerId = e.pointerId;
         lastMappedPt = pt;
       }
       batch.push({ kind: "button", mask, down: true });
@@ -1001,10 +1155,23 @@
 
   function onPointerUp(e: PointerEvent) {
     if (panState && panState.pointerId === e.pointerId) {
-      panState = null;
-      cachedCanvasBox = null;
+      e.preventDefault();
+      endPanState(true);
+      return;
+    }
+    if (!active || viewOnly || !canvasEl) return;
+    cancelPendingMove();
+    const rect = canvasContentRect();
+    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
+    const mask = buttonMaskOf(e.button);
+    if (mask !== null && (heldMouseButtons & mask) !== 0) {
+      e.preventDefault();
+      releaseMouseButtons(mask, pt, true);
+      return;
+    }
+    if (heldMouseButtons === 0) {
       try {
-        if (canvasEl?.hasPointerCapture(e.pointerId)) {
+        if (canvasEl.hasPointerCapture(e.pointerId)) {
           releasingCaptureOnUp = true;
           canvasEl.releasePointerCapture(e.pointerId);
         }
@@ -1013,41 +1180,20 @@
       } finally {
         releasingCaptureOnUp = false;
       }
-      return;
-    }
-    if (!active || viewOnly || !canvasEl) return;
-    focusStageInput();
-    cancelPendingMove();
-    const mask = buttonMaskOf(e.button);
-    const hadMouseLeft = mouseLeftPointerId !== null && (mouseLeftPointerId === e.pointerId || e.button === 0);
-    if (hadMouseLeft) {
-      mouseLeftPointerId = null;
-      lastMappedPt = null;
-    }
-    try {
-      if (canvasEl.hasPointerCapture(e.pointerId)) {
-        releasingCaptureOnUp = true;
-        canvasEl.releasePointerCapture(e.pointerId);
+      if (pt) sendImmediate([{ kind: "move", x: pt.x, y: pt.y }]);
+      if (typeof document !== "undefined" && document.activeElement === canvasEl) {
+        focusStageInput();
       }
-    } catch {
-      // ignore
-    } finally {
-      releasingCaptureOnUp = false;
     }
-    const rect = canvasContentRect();
-    const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
-    const batch: RemoteInputItem[] = [];
-    if (pt) batch.push({ kind: "move", x: pt.x, y: pt.y });
-    if (mask !== null && (mask !== 1 || hadMouseLeft)) {
-      e.preventDefault();
-      batch.push({ kind: "button", mask, down: false });
-    }
-    if (batch.length > 0) sendImmediate(batch);
   }
 
   function onLostPointerCapture(e: PointerEvent) {
-    if (releasingCaptureOnUp || !active || viewOnly || mouseLeftPointerId !== e.pointerId) return;
-    releaseStalePress();
+    if (!releasingCaptureOnUp && panState && panState.pointerId === e.pointerId) {
+      endPanState(true);
+      return;
+    }
+    if (releasingCaptureOnUp || !active || viewOnly || !isPressHeld(e.pointerId)) return;
+    releaseStalePress(true);
   }
 
   function onPointerCancel(e: PointerEvent) {
@@ -1057,7 +1203,8 @@
     }
     if (!canvasEl) return;
     cancelPendingMove();
-    mouseLeftPointerId = null;
+    heldMouseButtons = 0;
+    heldMousePointerId = null;
     lastMappedPt = null;
     try {
       if (canvasEl.hasPointerCapture(e.pointerId)) {
@@ -1132,6 +1279,9 @@
       e.preventDefault();
       e.stopPropagation();
       spaceHeld = false;
+      if (panState) {
+        endPanState(true);
+      }
       const didDrag = panDidDrag;
       panDidDrag = false;
       if (!didDrag) {
@@ -1175,7 +1325,13 @@
     if (text && active && keyboardEnabled && !viewOnly) {
       sendImmediate([{ kind: "text", text }]);
     }
-    focusStageInput();
+    if (
+      !isPressHeld() &&
+      panState === null &&
+      (typeof document === "undefined" || document.activeElement === imeInputEl || document.activeElement === canvasEl)
+    ) {
+      focusStageInput();
+    }
   }
 
   function onCanvasFocusOut(e: FocusEvent) {
@@ -1187,7 +1343,8 @@
     panState = null;
     panDidDrag = false;
     wheelAcc.reset();
-    mouseLeftPointerId = null;
+    heldMouseButtons = 0;
+    heldMousePointerId = null;
     lastMappedPt = null;
     if (active && !viewOnly) {
       sendImmediate([{ kind: "release_all" }]);
@@ -1197,8 +1354,11 @@
   function toggleViewOnly(next: boolean) {
     viewOnly = next;
     if (next) {
-      mouseLeftPointerId = null;
+      heldMouseButtons = 0;
+      heldMousePointerId = null;
       lastMappedPt = null;
+      panState = null;
+      panDidDrag = false;
       if (active) {
         sendImmediate([{ kind: "release_all" }]);
       }
@@ -2517,6 +2677,7 @@
             ? `width: ${Math.round((zoomBaseWidth * zoomPct) / 100)}px; height: ${Math.round((zoomBaseHeight * zoomPct) / 100)}px;`
             : undefined}
         onpointermove={onPointerMove}
+        onmousedown={onMouseDown}
         onpointerdown={onPointerDown}
         onpointerup={onPointerUp}
         onpointercancel={onPointerCancel}
