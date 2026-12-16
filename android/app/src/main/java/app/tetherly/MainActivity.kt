@@ -294,6 +294,10 @@ private fun TetherlyMainScreen(
     }
     var savedHosts by remember { mutableStateOf(emptyList<SavedHost>()) }
     var inboxFiles by remember { mutableStateOf(emptyList<InboxFileEntry>()) }
+    var fileTransfers by remember { mutableStateOf(emptyList<FileTransferStatus>()) }
+    var dismissedTransferKeys by rememberSaveable(stateSaver = StringSetSaver) {
+        mutableStateOf(emptySet())
+    }
     var activeAttachedHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var hostActionBusy by remember { mutableStateOf(false) }
     var hostBeingEdited by remember { mutableStateOf<SavedHost?>(null) }
@@ -450,6 +454,8 @@ private fun TetherlyMainScreen(
                 connState = session.state()
                 activeAddr = ""
                 routeKind = ""
+                fileTransfers = emptyList()
+                dismissedTransferKeys = emptySet()
                 snackbarHostState.showSnackbar("已断开与桌面端的连接")
             } finally {
                 hostActionBusy = false
@@ -792,6 +798,7 @@ private fun TetherlyMainScreen(
                 val hosts = session.listHosts()
                 val pullReqs = session.takePullMirrorRequests()
                 val rxFiles = session.takeReceivedFiles()
+                val transfers = NativeBridge.fileTransfers()
                 MainPollSnapshot(
                     state = st,
                     addr = addr,
@@ -801,6 +808,7 @@ private fun TetherlyMainScreen(
                     hosts = hosts,
                     pullRequests = pullReqs,
                     receivedFiles = rxFiles,
+                    fileTransfers = transfers,
                 )
             }
             if (poll.state != connState) {
@@ -892,7 +900,22 @@ private fun TetherlyMainScreen(
                 }
             }
 
-            if (poll.receivedFiles.isNotEmpty()) {
+            val prevReceivingIds = fileTransfers.asSequence()
+                .filter { it.state == "receiving" }
+                .map { it.transferId }
+                .toSet()
+            val transferFinished = prevReceivingIds.any { prevId ->
+                val cur = poll.fileTransfers.firstOrNull { it.transferId == prevId }
+                cur == null || cur.state == "completed"
+            }
+            fileTransfers = poll.fileTransfers
+            if (poll.fileTransfers.isEmpty()) {
+                dismissedTransferKeys = emptySet()
+            } else if (dismissedTransferKeys.isNotEmpty()) {
+                val liveKeys = poll.fileTransfers.mapTo(HashSet()) { InboxFilePolicy.transferDismissKey(it) }
+                dismissedTransferKeys = dismissedTransferKeys.intersect(liveKeys)
+            }
+            if (poll.receivedFiles.isNotEmpty() || transferFinished) {
                 refreshInbox()
             }
             for (file in poll.receivedFiles) {
@@ -904,7 +927,7 @@ private fun TetherlyMainScreen(
                     }
                 }
             }
-            delay(1_000)
+            delay(if (poll.fileTransfers.any { it.state == "receiving" }) 500L else 1_000L)
         }
     }
 
@@ -1629,9 +1652,34 @@ private fun TetherlyMainScreen(
             )
 
             // 5. Received Files Inbox Card
+            val visibleTransfers = remember(fileTransfers, dismissedTransferKeys) {
+                InboxFilePolicy.filterVisibleTransfers(fileTransfers, dismissedTransferKeys)
+            }
             ReceivedFilesInboxCard(
                 entries = inboxFiles,
-                onRefresh = { refreshInbox() },
+                transfers = visibleTransfers,
+                onRefresh = {
+                    refreshInbox()
+                    scope.launch {
+                        fileTransfers = withContext(Dispatchers.IO) { NativeBridge.fileTransfers() }
+                    }
+                },
+                onCancelTransfer = { transfer ->
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            NativeBridge.cancelFileTransfer(transfer.transferId)
+                        }
+                        fileTransfers = withContext(Dispatchers.IO) { NativeBridge.fileTransfers() }
+                        val label = transfer.fileName.ifBlank { transfer.transferId }
+                        snackbarHostState.showSnackbar(
+                            if (ok) "已取消接收 $label" else "无法取消 $label",
+                        )
+                    }
+                },
+                onDismissTransfer = { transfer ->
+                    dismissedTransferKeys =
+                        dismissedTransferKeys + InboxFilePolicy.transferDismissKey(transfer)
+                },
                 onOpen = { entry ->
                     if (entry.isApk) {
                         val err = AndroidUpdater.triggerInstall(context, entry.file)
@@ -2817,6 +2865,7 @@ private data class MainPollSnapshot(
     val hosts: List<SavedHost>,
     val pullRequests: List<PullMirrorRequest>,
     val receivedFiles: List<ReceivedFile>,
+    val fileTransfers: List<FileTransferStatus>,
 )
 
 internal object MainScreenHostMatcher {
@@ -2930,6 +2979,11 @@ internal sealed class PendingProjectionDecision {
     data class StartPush(val allowControl: Boolean) : PendingProjectionDecision()
     data class StartPull(val pullSessionId: String, val allowControl: Boolean) : PendingProjectionDecision()
 }
+
+private val StringSetSaver = listSaver<Set<String>, String>(
+    save = { it.toList() },
+    restore = { it.toSet() },
+)
 
 private val PendingProjectionConsentSaver = listSaver<PendingProjectionConsent, Any>(
     save = {
@@ -3154,7 +3208,10 @@ private fun openBatteryOptimizationSettings(ctx: Context) {
 @Composable
 private fun ReceivedFilesInboxCard(
     entries: List<InboxFileEntry>,
+    transfers: List<FileTransferStatus>,
     onRefresh: () -> Unit,
+    onCancelTransfer: (FileTransferStatus) -> Unit,
+    onDismissTransfer: (FileTransferStatus) -> Unit,
     onOpen: (InboxFileEntry) -> Unit,
     onShare: (InboxFileEntry) -> Unit,
     onSaveToDownloads: (InboxFileEntry) -> Unit,
@@ -3184,7 +3241,97 @@ private fun ReceivedFilesInboxCard(
                     Text("刷新", fontSize = 12.sp)
                 }
             }
-            if (entries.isEmpty()) {
+            if (transfers.isNotEmpty()) {
+                transfers.forEach { transfer ->
+                    val displayName = transfer.fileName.ifBlank { transfer.transferId }
+                    when (transfer.state) {
+                        "receiving" -> {
+                            val fraction = InboxFilePolicy.transferProgressFraction(transfer)
+                            val progressLabel = InboxFilePolicy.formatTransferProgress(transfer)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = displayName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            )
+                                            Text(
+                                                text = "接收中 · $progressLabel",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { onCancelTransfer(transfer) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            Text(
+                                                text = "取消",
+                                                color = MaterialTheme.colorScheme.error,
+                                                fontSize = 12.sp,
+                                            )
+                                        }
+                                    }
+                                    if (fraction != null) {
+                                        LinearProgressIndicator(
+                                            progress = { fraction },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    }
+                                }
+                            }
+                        }
+                        "failed" -> {
+                            val errDetail = transfer.error?.takeIf { it.isNotBlank() } ?: "传输中断"
+                            val subtitle = if (transfer.totalBytes > 0L || transfer.bytesReceived > 0L) {
+                                "$errDetail (${InboxFilePolicy.formatTransferProgress(transfer)})"
+                            } else {
+                                errDetail
+                            }
+                            TerminalTransferBanner(
+                                title = "$displayName · 接收失败",
+                                subtitle = subtitle,
+                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                titleColor = MaterialTheme.colorScheme.onErrorContainer,
+                                subtitleColor = MaterialTheme.colorScheme.onErrorContainer,
+                                onDismiss = { onDismissTransfer(transfer) },
+                            )
+                        }
+                        "cancelled" -> {
+                            val subtitle = if (transfer.bytesReceived > 0L || transfer.totalBytes > 0L) {
+                                InboxFilePolicy.formatTransferProgress(transfer)
+                            } else {
+                                null
+                            }
+                            TerminalTransferBanner(
+                                title = "$displayName · 已取消",
+                                subtitle = subtitle,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                titleColor = MaterialTheme.colorScheme.onSurface,
+                                subtitleColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                onDismiss = { onDismissTransfer(transfer) },
+                            )
+                        }
+                    }
+                }
+            }
+            if (entries.isEmpty() && transfers.isEmpty()) {
                 Text(
                     text = "暂无已接收文件。从电脑端发送文件或 APK 后会保存在此。",
                     style = MaterialTheme.typography.bodySmall,
@@ -3250,6 +3397,57 @@ private fun ReceivedFilesInboxCard(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TerminalTransferBanner(
+    title: String,
+    subtitle: String?,
+    containerColor: Color,
+    titleColor: Color,
+    subtitleColor: Color,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = containerColor,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = titleColor,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = subtitleColor,
+                    )
+                }
+            }
+            TextButton(
+                onClick = onDismiss,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "关闭",
+                    color = titleColor,
+                    fontSize = 12.sp,
+                )
             }
         }
     }

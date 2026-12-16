@@ -2,6 +2,10 @@ package app.tetherly
 
 import java.io.File
 import java.util.Locale
+import kotlin.math.roundToInt
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
 
 data class InboxFileEntry(
     val file: File,
@@ -134,5 +138,88 @@ object InboxFilePolicy {
             if (candidate.lowercase(Locale.ROOT) !in lowerExisting) return candidate
         }
         return "${stem}_${System.currentTimeMillis()}$ext"
+    }
+
+    fun parseFileTransfersJson(json: String): List<FileTransferStatus> {
+        val trimmed = json.trim()
+        if (trimmed.isEmpty() || trimmed == "[]") return emptyList()
+        return try {
+            val arr = JSONArray(trimmed)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val transferId = optCleanString(o, "transfer_id")
+                val state = optCleanString(o, "state").lowercase(Locale.ROOT)
+                if (transferId.isEmpty() || state.isEmpty()) return@mapNotNull null
+                val fileName = optCleanString(o, "file_name")
+                val bytesReceived = o.optLong("bytes_received", 0L).coerceAtLeast(0L)
+                val totalBytes = o.optLong("total_bytes", 0L).coerceAtLeast(0L)
+                val error = optNullableString(o, "error")
+                FileTransferStatus(
+                    transferId = transferId,
+                    fileName = fileName,
+                    bytesReceived = bytesReceived,
+                    totalBytes = totalBytes,
+                    state = state,
+                    error = error,
+                )
+            }
+        } catch (_: JSONException) {
+            emptyList()
+        }
+    }
+
+    fun transferProgressFraction(transfer: FileTransferStatus): Float? {
+        if (transfer.totalBytes <= 0L) return null
+        val clamped = transfer.bytesReceived.coerceIn(0L, transfer.totalBytes)
+        return (clamped.toDouble() / transfer.totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+    }
+
+    fun transferProgressPercent(transfer: FileTransferStatus): Int? {
+        if (transfer.totalBytes <= 0L) return null
+        val clamped = transfer.bytesReceived.coerceIn(0L, transfer.totalBytes)
+        return ((clamped * 100.0) / transfer.totalBytes.toDouble()).roundToInt().coerceIn(0, 100)
+    }
+
+    fun formatTransferProgress(transfer: FileTransferStatus): String {
+        val rx = transfer.bytesReceived.coerceAtLeast(0L)
+        if (transfer.totalBytes <= 0L) {
+            return formatFileSize(rx)
+        }
+        val clampedRx = rx.coerceAtMost(transfer.totalBytes)
+        val pct = transferProgressPercent(transfer) ?: 0
+        return "${formatFileSize(clampedRx)} / ${formatFileSize(transfer.totalBytes)} ($pct%)"
+    }
+
+    fun transferDismissKey(transfer: FileTransferStatus): String =
+        "${transfer.transferId}:${transfer.state}"
+
+    fun filterVisibleTransfers(
+        transfers: List<FileTransferStatus>,
+        dismissedKeys: Set<String> = emptySet(),
+    ): List<FileTransferStatus> {
+        val receiving = ArrayList<FileTransferStatus>()
+        val terminalVisible = ArrayList<FileTransferStatus>()
+        for (item in transfers) {
+            when (item.state.lowercase(Locale.ROOT)) {
+                "receiving" -> receiving.add(item)
+                "failed", "cancelled" -> {
+                    if (transferDismissKey(item) !in dismissedKeys) {
+                        terminalVisible.add(item)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        return receiving + terminalVisible
+    }
+
+    private fun optCleanString(o: JSONObject, key: String): String {
+        if (!o.has(key) || o.isNull(key)) return ""
+        return o.optString(key, "").trim()
+    }
+
+    private fun optNullableString(o: JSONObject, key: String): String? {
+        if (!o.has(key) || o.isNull(key)) return null
+        return o.optString(key, "").trim().takeIf { it.isNotEmpty() }
     }
 }

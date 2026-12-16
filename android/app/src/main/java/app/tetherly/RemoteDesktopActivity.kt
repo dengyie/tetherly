@@ -528,9 +528,10 @@ private fun RemoteDesktopScreen(
                 val err = NativeBridge.rdLastError()
                 val sessState = session.state()
                 val route = session.routeKind()
+                val rttMs = NativeBridge.rttMs()
                 val disp = if (st in 2..3) NativeBridge.rdDisplays() else null
                 val clips = session.takeClips()
-                RdPollSnapshot(st, err, sessState, route, disp, clips)
+                RdPollSnapshot(st, err, sessState, route, rttMs, disp, clips)
             }
             rdState = pollResult.rdState
             rdError = pollResult.rdError
@@ -575,6 +576,7 @@ private fun RemoteDesktopScreen(
                     routeKind = pollResult.routeKind,
                     width = remoteSize.first,
                     height = remoteSize.second,
+                    rttMs = pollResult.rttMs,
                 )
             }
 
@@ -593,6 +595,22 @@ private fun RemoteDesktopScreen(
 
             delay(500)
         }
+    }
+
+    LaunchedEffect(showStatsHud) {
+        if (!showStatsHud) return@LaunchedEffect
+        val (route, rttMs) = withContext(Dispatchers.IO) {
+            session.routeKind() to NativeBridge.rttMs()
+        }
+        val codecName = synchronized(decoderLock) { activeDecoder?.currentCodecName().orEmpty() }
+        statsSnapshot = statsTracker.snapshot(
+            nowMs = SystemClock.uptimeMillis(),
+            codecName = codecName,
+            routeKind = route,
+            width = remoteSize.first,
+            height = remoteSize.second,
+            rttMs = rttMs,
+        )
     }
 
     DisposableEffect(Unit) {
@@ -1252,13 +1270,6 @@ private fun RemoteDesktopScreen(
 
             // Compact live stream telemetry HUD overlay (toggled from control panel).
             if (showStatsHud) {
-                val codecLabel = if (statsSnapshot.codecName.isEmpty()) {
-                    "--"
-                } else {
-                    val tag = if (statsSnapshot.isHardwareDecoder) "HW" else "SW"
-                    "$tag · ${statsSnapshot.codecName}"
-                }
-                val routeLabel = statsSnapshot.routeKind.ifEmpty { "直连" }
                 Surface(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -1275,18 +1286,18 @@ private fun RemoteDesktopScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = "${String.format(Locale.US, "%.1f", statsSnapshot.fps)} FPS · ${statsSnapshot.kbps} Kbps · $routeLabel",
+                            text = RdTelemetryFormatter.formatPrimaryLine(statsSnapshot),
                             color = Color(0xFF90CAF9),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "${statsSnapshot.width}×${statsSnapshot.height} · 丢帧 ${statsSnapshot.droppedFrames}",
+                            text = RdTelemetryFormatter.formatSecondaryLine(statsSnapshot),
                             color = Color.White,
                             fontSize = 10.sp,
                         )
                         Text(
-                            text = codecLabel,
+                            text = RdTelemetryFormatter.formatCodecLine(statsSnapshot),
                             color = Color(0xFF9BA7B4),
                             fontSize = 10.sp,
                         )
@@ -1929,6 +1940,7 @@ private data class RdPollSnapshot(
     val rdError: String,
     val sessionState: Int,
     val routeKind: String,
+    val rttMs: Int,
     val displays: DisplaysSnapshot?,
     val clips: List<String>,
 )

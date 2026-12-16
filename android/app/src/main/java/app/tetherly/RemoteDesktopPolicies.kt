@@ -1,6 +1,7 @@
 package app.tetherly
 
 import java.util.ArrayDeque
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -155,7 +156,32 @@ data class RemoteStreamStats(
     val routeKind: String,
     val width: Int,
     val height: Int,
+    val rttMs: Int = -1,
 )
+
+/**
+ * Pure-Kotlin formatting helpers for the remote desktop Stats HUD.
+ */
+object RdTelemetryFormatter {
+    fun formatRttMs(rttMs: Int): String =
+        if (rttMs >= 0) "$rttMs ms" else "--"
+
+    fun formatPrimaryLine(stats: RemoteStreamStats): String {
+        val routeLabel = stats.routeKind.trim().ifEmpty { "直连" }
+        val fpsLabel = String.format(Locale.US, "%.1f", stats.fps)
+        return "$fpsLabel FPS · ${stats.kbps} Kbps · $routeLabel"
+    }
+
+    fun formatSecondaryLine(stats: RemoteStreamStats): String =
+        "${stats.width}×${stats.height} · 丢帧 ${stats.droppedFrames} · RTT ${formatRttMs(stats.rttMs)}"
+
+    fun formatCodecLine(stats: RemoteStreamStats): String {
+        val clean = stats.codecName.trim()
+        if (clean.isEmpty()) return "--"
+        val tag = if (stats.isHardwareDecoder) "HW" else "SW"
+        return "$tag · $clean"
+    }
+}
 
 /**
  * Pure-Kotlin rolling stream telemetry tracker for the remote desktop Stats HUD.
@@ -223,6 +249,7 @@ class RemoteStreamStatsTracker(
         routeKind: String = "",
         width: Int = 0,
         height: Int = 0,
+        rttMs: Int = -1,
     ): RemoteStreamStats {
         synchronized(lock) {
             pruneLocked(nowMs)
@@ -248,6 +275,7 @@ class RemoteStreamStatsTracker(
                 routeKind = routeKind.trim(),
                 width = width,
                 height = height,
+                rttMs = rttMs,
             )
         }
     }
