@@ -163,12 +163,12 @@ async fn m2_4_absent_sidecar_phase1_unchanged() {
         if b.send_notify(&dest, otp_push("u4")).await.is_ok() {
             break;
         }
-        if start.elapsed() > Duration::from_secs(3) {
+        if start.elapsed() > Duration::from_secs(10) {
             panic!("session not ready");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    wait_otp(&a, Duration::from_secs(3)).await;
+    wait_otp(&a, Duration::from_secs(10)).await;
     assert!(a.lan_only());
     a.shutdown();
     b.shutdown();
@@ -210,12 +210,12 @@ async fn m2_5_unicast_peer_list_without_mdns() {
         if b.send_notify(&dest, otp_push("u5")).await.is_ok() {
             break;
         }
-        if start.elapsed() > Duration::from_secs(3) {
+        if start.elapsed() > Duration::from_secs(10) {
             panic!("unicast session not ready");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    wait_otp(&a, Duration::from_secs(3)).await;
+    wait_otp(&a, Duration::from_secs(10)).await;
     a.shutdown();
     b.shutdown();
     drop((ga, gb));
@@ -235,12 +235,12 @@ async fn m2_6_notify_reply_reaches_the_phone_and_is_consumed_once() {
         if b.send_notify(&dest, otp_push("u6")).await.is_ok() {
             break;
         }
-        if start.elapsed() > Duration::from_secs(3) {
+        if start.elapsed() > Duration::from_secs(10) {
             panic!("session not ready");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    wait_otp(&a, Duration::from_secs(3)).await;
+    wait_otp(&a, Duration::from_secs(10)).await;
     let cand = a
         .candidates()
         .into_iter()

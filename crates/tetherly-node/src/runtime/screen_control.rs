@@ -307,7 +307,10 @@ impl Node {
             let mut ctl = self.shared.screen_ctl.lock().await;
             ctl.take().is_some()
         };
-        if !was_client {
+        if was_client {
+            let mut client_out = self.shared.screen_client_out.lock().await;
+            let _ = client_out.take();
+        } else {
             let mut out = self.shared.screen_out.lock().await;
             let _ = out.take();
         }
