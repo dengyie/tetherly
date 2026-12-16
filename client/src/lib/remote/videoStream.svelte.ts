@@ -65,6 +65,8 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
   let measuredFps = $state(0);
   let decoderMode = $state<"HW/WebCodecs" | "RGBA">("RGBA");
   let webcodecsFallback = $state(false);
+  let frameFreezeRecovering = $state(false);
+  let freezeKeyframeRequested = false;
   let lastFrameAtMs = 0;
   let activeWcPlayer: WebCodecsH264Player | null = null;
   let imageDataCache: { w: number; h: number; img: ImageData } | null = null;
@@ -96,10 +98,17 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
     frameHeight = 0;
     measuredFps = 0;
     lastFrameAtMs = 0;
+    frameFreezeRecovering = false;
+    freezeKeyframeRequested = false;
     imageDataCache = null;
     if (options?.resetWebcodecsFallback) {
       webcodecsFallback = false;
     }
+  }
+
+  function clearFreezeRecovery(): void {
+    frameFreezeRecovering = false;
+    freezeKeyframeRequested = false;
   }
 
   function clearFps(): void {
@@ -133,7 +142,28 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
 
   async function requestKeyframe(): Promise<void> {
     activeWcPlayer?.reset();
+    freezeKeyframeRequested = true;
     await opts.getApi().screenKeyframe();
+  }
+
+  function startFreezeWatchdog(watchOpts?: { thresholdMs?: number; intervalMs?: number }): () => void {
+    const thresholdMs = watchOpts?.thresholdMs ?? 4000;
+    const intervalMs = watchOpts?.intervalMs ?? 1000;
+    const id = setInterval(() => {
+      if (lastFrameAtMs > 0 && Date.now() - lastFrameAtMs > thresholdMs) {
+        measuredFps = 0;
+        frameFreezeRecovering = true;
+        if (!freezeKeyframeRequested) {
+          freezeKeyframeRequested = true;
+          void opts.getApi().screenKeyframe().catch(() => {});
+        }
+      }
+    }, intervalMs);
+    return () => {
+      clearInterval(id);
+      frameFreezeRecovering = false;
+      freezeKeyframeRequested = false;
+    };
   }
 
   async function captureSnapshot(snapOpts: CaptureSnapshotOptions): Promise<boolean> {
@@ -229,6 +259,8 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
           frameWidth = info.width;
           frameHeight = info.height;
           lastFrameAtMs = Date.now();
+          frameFreezeRecovering = false;
+          freezeKeyframeRequested = false;
           decoderMode = "HW/WebCodecs";
           wcCount += 1;
           const t = performance.now();
@@ -295,6 +327,8 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
         frameWidth = decoded.width;
         frameHeight = decoded.height;
         lastFrameAtMs = Date.now();
+        frameFreezeRecovering = false;
+        freezeKeyframeRequested = false;
         if (fps !== null) {
           measuredFps = fps;
         }
@@ -339,6 +373,9 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
     get webcodecsFallback() {
       return webcodecsFallback;
     },
+    get frameFreezeRecovering() {
+      return frameFreezeRecovering;
+    },
     get lastFrameAtMs() {
       return lastFrameAtMs;
     },
@@ -349,9 +386,11 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
     resetMetrics,
     clearFps,
     clearFallback,
+    clearFreezeRecovery,
     resetDecoder,
     release,
     requestKeyframe,
+    startFreezeWatchdog,
     captureSnapshot,
     startPump,
   };

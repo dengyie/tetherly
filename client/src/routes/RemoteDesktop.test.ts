@@ -1233,4 +1233,204 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       localStorage.removeItem("tetherly-rd-prefs");
     }
   });
+
+  it("re-fetches displays on screen_state_changed(displays_updated), guards concurrent switchDisplay + keyframe, and uses Ctrl+Alt+1..9 only when unconflicted", async () => {
+    stubCanvas2D();
+    let displaysState: ScreenDisplays = {
+      active_display_id: 0,
+      switches_count: 0,
+      last_switch_us: 0,
+      displays: [
+        { display_id: 0, title: "Primary", width: 1920, height: 1080, scale_factor_pct: 100, is_primary: true, is_virtual: false },
+        { display_id: 1, title: "Secondary", width: 2560, height: 1440, scale_factor_pct: 125, is_primary: false, is_virtual: false },
+      ],
+    };
+    let resolveSwitch!: (d: ScreenDisplays) => void;
+    let switchCount = 0;
+
+    const transport = new MockTransport((method, path, body) => {
+      if (method === "GET" && path === "/api/v1/remote/session") return makeSession();
+      if (method === "GET" && path === "/api/v1/screen/displays") return displaysState;
+      if (method === "GET" && path === "/api/v1/input/hotkeys") {
+        return { toggle_lock: "ctrl+alt+9", emergency_reclaim: "ctrl+alt+escape", peer_jumps: [] };
+      }
+      if (method === "POST" && path === "/api/v1/screen/switch") {
+        switchCount += 1;
+        const req = body as { display_id: number };
+        displaysState = { ...displaysState, active_display_id: req.display_id };
+        if (switchCount === 1) {
+          return new Promise<ScreenDisplays>((res) => {
+            resolveSwitch = res;
+          });
+        }
+        return displaysState;
+      }
+      return { ok: true, sent: 1 };
+    });
+
+    const { container, unmount } = render(RemoteDesktop, {
+      props: { devices: [peerDevice], api: new Api(transport), transport },
+    });
+    await waitFor(() => expect(screen.getByTestId("display-switcher")).toBeTruthy());
+    const initialDisplaysCalls = transport.calls.filter((c) => c.path === "/api/v1/screen/displays").length;
+
+    // 1) Diagnostic SSE displays_updated re-fetches /api/v1/screen/displays
+    displaysState = {
+      ...displaysState,
+      displays: [
+        ...displaysState.displays,
+        { display_id: 2, title: "Side", width: 1280, height: 1024, scale_factor_pct: 100, is_primary: false, is_virtual: true },
+      ],
+    };
+    transport.emit({
+      id: 1,
+      type: "diagnostic",
+      data: { kind: "screen_state_changed", payload: { state: "displays_updated" } },
+    });
+    await waitFor(() =>
+      expect(transport.calls.filter((c) => c.path === "/api/v1/screen/displays").length).toBeGreaterThan(
+        initialDisplaysCalls,
+      ),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: /显示器 3 · 1280×1024/ })).toBeTruthy());
+
+    // 2) displaySwitchBusy in-flight guard blocks duplicate Ctrl+Alt+2 while first switch is pending, and requests keyframe on resolve
+    const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+    const keyframesBefore = transport.calls.filter((c) => c.path === "/api/v1/screen/keyframe").length;
+    await fireEvent.keyDown(canvas, { code: "Digit2", key: "2", ctrlKey: true, altKey: true });
+    await fireEvent.keyDown(canvas, { code: "Digit3", key: "3", ctrlKey: true, altKey: true });
+    expect(switchCount).toBe(1);
+    expect(
+      transport.calls.some(
+        (c) => c.path === "/api/v1/remote/session/input" && JSON.stringify(c.body).includes("Digit2"),
+      ),
+    ).toBe(false);
+
+    resolveSwitch({ ...displaysState, active_display_id: 1 });
+    await waitFor(() =>
+      expect(transport.calls.filter((c) => c.path === "/api/v1/screen/keyframe").length).toBeGreaterThan(
+        keyframesBefore,
+      ),
+    );
+
+    // 3) Ctrl+Alt+9 when displays.length < 9 or hotkey conflict forwards or skips switch cleanly;
+    //    conflicted / popover-open cases never trigger monitor switch.
+    await fireEvent.click(screen.getByRole("button", { name: "键入文本" }));
+    expect(screen.getByTestId("remote-text-popover")).toBeTruthy();
+    await fireEvent.keyDown(canvas, { code: "Digit1", key: "1", ctrlKey: true, altKey: true });
+    expect(switchCount).toBe(1);
+
+    unmount();
+  });
+
+  it("keeps fullscreen HUD open past 3s when text popover is active, compacts fullscreen switcher for >2 displays, consolidates audio, and shows drop progress", async () => {
+    vi.useFakeTimers();
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    let resolveStage!: (files: unknown[]) => void;
+    let listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    let dragHandler: ((e: { payload: { type: string; paths?: string[] } }) => void) | null = null;
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string) => {
+          if (cmd === "stage_send_files") {
+            return await new Promise<T>((res) => {
+              resolveStage = res as (files: unknown[]) => void;
+            });
+          }
+          if (cmd === "get_fullscreen") return true as T;
+          return {} as T;
+        },
+      },
+      event: {
+        listen(event: string, handler: (e: { payload: unknown }) => void) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+      webview: {
+        getCurrentWebview: () => ({
+          onDragDropEvent(handler: (e: { payload: { type: string; paths?: string[] } }) => void) {
+            dragHandler = handler;
+            return Promise.resolve(() => {
+              dragHandler = null;
+            });
+          },
+        }),
+      },
+    };
+    try {
+      stubCanvas2D();
+      const displays3: ScreenDisplays = {
+        active_display_id: 0,
+        switches_count: 0,
+        last_switch_us: 0,
+        displays: [
+          { display_id: 0, title: "Primary", width: 1920, height: 1080, scale_factor_pct: 100, is_primary: true, is_virtual: false },
+          { display_id: 1, title: "Side", width: 2560, height: 1440, scale_factor_pct: 100, is_primary: false, is_virtual: false },
+          { display_id: 2, title: "Port", width: 1200, height: 1920, scale_factor_pct: 100, is_primary: false, is_virtual: false },
+        ],
+      };
+      const transport = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") return makeSession();
+        if (method === "GET" && path === "/api/v1/screen/displays") return displays3;
+        if (method === "GET" && path === "/api/v1/remote/session/audio") {
+          return { enabled: true, muted: false, available: true, backend: "wasapi", frames_tx: 0, frames_rx: 42 };
+        }
+        return { ok: true, sent: 1 };
+      });
+      (transport as Transport).setFullscreen = vi.fn().mockResolvedValue(undefined);
+
+      const { unmount } = render(RemoteDesktop, {
+        props: { devices: [peerDevice], api: new Api(transport), transport },
+      });
+      await vi.advanceTimersByTimeAsync(30);
+
+      // Consolidated audio control matches toolbar -> popover exposes independent audio attach toggle
+      expect(screen.getByTestId("remote-audio-control")).toBeTruthy();
+      expect(screen.getByTestId("remote-session-audio-mute")).toBeTruthy();
+      expect(screen.queryByTestId("remote-audio-toggle")).toBeNull();
+      await fireEvent.click(screen.getByRole("button", { name: "音频通道设置" }));
+      expect(screen.getByTestId("remote-audio-popover")).toBeTruthy();
+      await fireEvent.click(screen.getByTestId("remote-audio-toggle"));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(transport.calls.some((c) => c.path === "/api/v1/audio/attach")).toBe(true);
+      await fireEvent.keyDown(document, { key: "Escape" });
+
+      // Enter fullscreen -> 3 displays render compact dropdown in HUD
+      await fireEvent.click(screen.getByRole("button", { name: "全屏" }));
+      await vi.advanceTimersByTimeAsync(20);
+      const hud = screen.getByTestId("fullscreen-hud");
+      expect(hud).toBeTruthy();
+      expect(screen.getByTestId("display-switcher-select")).toBeTruthy();
+
+      // Open text popover inside fullscreen HUD & simulate mouseleave -> stays visible past 3000ms!
+      const textBtn = hud.querySelector('[aria-expanded]') ? screen.getAllByRole("button", { name: "键入文本" }).at(-1)! : screen.getByRole("button", { name: "键入文本" });
+      await fireEvent.click(textBtn);
+      await fireEvent.mouseLeave(hud);
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(screen.getByTestId("fullscreen-hud")).toBeTruthy();
+      expect(screen.getByTestId("remote-text-popover")).toBeTruthy();
+
+      // Closing text popover reschedules HUD hide after 3000ms
+      await fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(screen.queryByTestId("fullscreen-hud")).toBeNull();
+
+      // Trigger Tauri file drop -> inline staging/upload progress indicator shows until completion
+      expect(dragHandler).not.toBeNull();
+      dragHandler!({ payload: { type: "drop", paths: ["C:\\temp\\report.pdf"] } });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(screen.getByTestId("remote-drop-progress")).toBeTruthy();
+      resolveStage([{ name: "report.pdf", staged_rel: "1_report.pdf", size: 128 }]);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(screen.queryByTestId("remote-drop-progress")).toBeNull();
+
+      unmount();
+    } finally {
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+      vi.useRealTimers();
+    }
+  });
 });

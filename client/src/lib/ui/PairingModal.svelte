@@ -4,7 +4,13 @@
   import { untrack } from "svelte";
   import type { Api } from "../api/client";
   import type { Device, PinGrant } from "../api/gen/api";
-  import { copyToClipboard, normalizeDialRequest, pairUriContainsRelayToken } from "../pairing";
+  import {
+    buildPairDialTarget,
+    copyToClipboard,
+    normalizeDialRequest,
+    pairUriContainsRelayToken,
+    type PairingDialPrefill,
+  } from "../pairing";
   import { encodeQrMatrix, qrMatrixToSvgPath } from "../qr";
   import { supportsPhoneMirror } from "../remote/phoneMirror";
   import { deviceDisplayName, type DevicesState } from "../stores/devices";
@@ -21,6 +27,7 @@
   let {
     open = $bindable(false),
     initialTab = "scan" as "scan" | "dial",
+    prefill = null as PairingDialPrefill | null,
     devices,
     pairing,
     link = "live" as LinkState,
@@ -31,6 +38,7 @@
   }: {
     open?: boolean;
     initialTab?: "scan" | "dial";
+    prefill?: PairingDialPrefill | null;
     devices: DevicesState;
     pairing: PairingState;
     link?: LinkState;
@@ -52,7 +60,12 @@
   let dialPin = $state("");
   let dialPinEl: HTMLInputElement | undefined = $state();
   let dialBusy = $state(false);
+  let prefillPeerName = $state("");
+  let dialedTargetOnSubmit = $state<string | null>(null);
 
+  // Baseline ALL trusted (non-blocked) peer IDs so an already-paired offline device
+  // waking up never falsely triggers "已成功配对并连接".
+  let baselineTrustedIds = $state(new Set<string>());
   let baselineOnlineIds = $state(new Set<string>());
   let pairedDevice = $state<Device | null>(null);
 
@@ -121,32 +134,70 @@
       return null;
     });
 
+  function matchesDialedPeer(d: Device, rawTarget: string): boolean {
+    const t = rawTarget.trim();
+    if (!t) return false;
+    if (d.id === t || d.name === t || d.addr === t) return true;
+    const host = t.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1").replace(/:(\d+)$/, "");
+    return Boolean(host && (d.addr === host || d.id === host));
+  }
+
   let wasOpen = false;
+  let lastAppliedPrefill: PairingDialPrefill | null = null;
   $effect(() => {
     const isOpen = open;
-    if (isOpen && !wasOpen) {
+    const curPrefill = prefill;
+    if (isOpen && (!wasOpen || (curPrefill && curPrefill !== lastAppliedPrefill))) {
+      const openingFresh = !wasOpen;
       wasOpen = true;
-      const targetTab = initialTab === "dial" ? "dial" : "scan";
-      tab = targetTab;
-      pairedDevice = null;
-      dialTarget = "";
-      dialPin = "";
-      baselineOnlineIds = untrack(
-        () =>
-          new Set(
-            [...devices.byId.values()]
-              .filter((d) => d.online && d.trusted && !d.blocked)
-              .map((d) => d.id),
-          ),
+      lastAppliedPrefill = curPrefill;
+      const hasPrefill = Boolean(
+        curPrefill && (curPrefill.addrs || curPrefill.port || curPrefill.pin || curPrefill.name),
       );
+      const targetTab = hasPrefill || initialTab === "dial" ? "dial" : "scan";
+      tab = targetTab;
+      if (openingFresh) {
+        pairedDevice = null;
+        dialedTargetOnSubmit = null;
+        baselineTrustedIds = untrack(
+          () =>
+            new Set(
+              [...devices.byId.values()]
+                .filter((d) => d.trusted && !d.blocked)
+                .map((d) => d.id),
+            ),
+        );
+        baselineOnlineIds = untrack(
+          () =>
+            new Set(
+              [...devices.byId.values()]
+                .filter((d) => d.online && d.trusted && !d.blocked)
+                .map((d) => d.id),
+            ),
+        );
+      }
+      if (hasPrefill && curPrefill) {
+        dialTarget = buildPairDialTarget(curPrefill.addrs, curPrefill.port);
+        dialPin = curPrefill.pin?.trim() ?? "";
+        prefillPeerName = curPrefill.name?.trim() ?? "";
+      } else if (openingFresh) {
+        dialTarget = "";
+        dialPin = "";
+        prefillPeerName = "";
+      }
       if (targetTab === "scan" && link === "live") {
         void ensurePinArmed();
       }
     } else if (!isOpen && wasOpen) {
       wasOpen = false;
+      lastAppliedPrefill = null;
       pin = "";
       pinGrant = null;
       pairedDevice = null;
+      dialTarget = "";
+      dialPin = "";
+      prefillPeerName = "";
+      dialedTargetOnSubmit = null;
     }
   });
 
@@ -186,7 +237,13 @@
   $effect(() => {
     if (!open || pairedDevice) return;
     for (const d of devices.byId.values()) {
-      if (d.trusted && !d.blocked && d.online && !baselineOnlineIds.has(d.id)) {
+      if (!d.trusted || d.blocked || !d.online) continue;
+      const isNewlyTrusted = !baselineTrustedIds.has(d.id);
+      const isFreshDialMatch =
+        dialedTargetOnSubmit !== null &&
+        !baselineOnlineIds.has(d.id) &&
+        matchesDialedPeer(d, dialedTargetOnSubmit);
+      if (isNewlyTrusted || isFreshDialMatch) {
         pairedDevice = d;
         pushToast(`已成功配对并连接：${deviceDisplayName(d)}`, "success");
         break;
@@ -245,6 +302,7 @@
     if (!t || dialBusy) return;
     dialBusy = true;
     const req = normalizeDialRequest(t, dialPin);
+    dialedTargetOnSubmit = req.addr ?? req.peer ?? t;
     try {
       await withToast(async () => {
         const rep = await api.dial(req);
@@ -505,7 +563,11 @@
             }}
           >
             <div class="text-xs text-[var(--muted)]">
-              输入对端局域网 / EasyTier 地址（如 10.126.126.13）及对方屏幕上显示的 8 位 PIN。
+              {#if prefillPeerName}
+                来自配对链接 <strong class="text-[var(--fg)]">{prefillPeerName}</strong> — 请核对地址与 PIN 后点击「发起配对连接」。
+              {:else}
+                输入对端局域网 / EasyTier 地址（如 10.126.126.13）及对方屏幕上显示的 8 位 PIN。
+              {/if}
             </div>
             <div class="flex flex-wrap gap-2">
               <input

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildPairDialTarget } from "../pairing";
 import {
   getNativeFullscreen,
   listenNativeFullscreen,
@@ -115,14 +116,46 @@ describe("shell bridge helpers (nav + native fullscreen)", () => {
   it("parseNavTarget normalizes tetherly:// deep links, tray routes, and JSON payloads", () => {
     expect(parseNavTarget(null)).toBeNull();
     expect(parseNavTarget("  ")).toBeNull();
-    expect(parseNavTarget("tetherly://pair?addrs=1.2.3.4&pin=1234")).toEqual({ route: "pair" });
+    expect(parseNavTarget("tetherly://pair?addrs=1.2.3.4&pin=1234")).toEqual({
+      route: "pair",
+      addrs: "1.2.3.4",
+      pin: "1234",
+    });
+    expect(
+      parseNavTarget("tetherly://pair?addrs=192.168.1.10,10.0.0.9&port=45718&pin=12345678&name=Studio"),
+    ).toEqual({
+      route: "pair",
+      addrs: "192.168.1.10,10.0.0.9",
+      port: "45718",
+      pin: "12345678",
+      name: "Studio",
+    });
+    expect(
+      parseNavTarget({ route: "pair?addrs=10.0.0.3&port=45717&pin=87654321&name=Lab" }),
+    ).toEqual({
+      route: "pair",
+      addrs: "10.0.0.3",
+      port: "45717",
+      pin: "87654321",
+      name: "Lab",
+    });
     expect(parseNavTarget("tetherly://dial")).toEqual({ route: "pair-dial" });
     expect(parseNavTarget("tetherly://remote?peer=d1")).toEqual({ route: "remote", peer: "d1" });
     expect(parseNavTarget("tetherly://remote/d2")).toEqual({ route: "remote", peer: "d2" });
     expect(parseNavTarget("tetherly://navigate?route=remote&peer=d3")).toEqual({ route: "remote", peer: "d3" });
+    expect(parseNavTarget("tetherly://navigate?route=pair&addrs=10.1.1.2&pin=5555")).toEqual({
+      route: "pair",
+      addrs: "10.1.1.2",
+      pin: "5555",
+    });
     expect(parseNavTarget("remote:d4")).toEqual({ route: "remote", peer: "d4" });
     expect(parseNavTarget("remote?peer=d5")).toEqual({ route: "remote", peer: "d5" });
     expect(parseNavTarget('{"route":"pair-dial"}')).toEqual({ route: "pair-dial" });
     expect(parseNavTarget("devices")).toEqual({ route: "devices" });
+
+    expect(buildPairDialTarget("192.168.1.10,10.0.0.2", "45718")).toBe("192.168.1.10:45718");
+    expect(buildPairDialTarget("192.168.1.10:45999", "45718")).toBe("192.168.1.10:45999");
+    expect(buildPairDialTarget("fe80::1", "45717")).toBe("[fe80::1]:45717");
+    expect(buildPairDialTarget("", "45717")).toBe("");
   });
 });

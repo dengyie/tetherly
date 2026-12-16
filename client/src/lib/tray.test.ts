@@ -864,4 +864,46 @@ describe("tray panel compact route", () => {
     await waitFor(() => expect(screen.queryByTestId("tray-pair-card")).toBeNull());
     expect(screen.getByTestId("tray-status").textContent).toContain("已成功配对：Pixel");
   });
+
+  it("ignores an already-paired offline trusted device coming online while tray quick-pair card is open", async () => {
+    const t = new MockTransport((method, path) => {
+      if (method === "POST" && path === "/api/v1/pairing/pin/rotate") {
+        return {
+          pin: "44556677",
+          expires_in_secs: 180,
+          pair_uri: "tetherly://pair?pin=44556677",
+        };
+      }
+      return {};
+    });
+    location.hash = "#tray";
+    render(App, { transport: t });
+
+    t.setLinkState("live");
+    const offlineLaptop = device("d_offline_laptop", "MacBook-Air", { online: false, trusted: true });
+    t.emit({ id: 1, type: "snapshot", data: snapshot([offlineLaptop]) });
+
+    const toggle = await screen.findByTestId("tray-pair-toggle");
+    await fireEvent.click(toggle);
+    await waitFor(() => expect(screen.getByTestId("tray-pair-card")).toBeTruthy());
+
+    // Previously paired offline laptop wakes up -> NOT a new pairing!
+    t.emit({
+      id: 2,
+      type: "device.updated",
+      data: device("d_offline_laptop", "MacBook-Air", { online: true, trusted: true }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByTestId("tray-pair-card")).toBeTruthy();
+    expect(screen.queryByTestId("tray-status")?.textContent ?? "").not.toContain("已成功配对");
+
+    // Brand-new peer arriving triggers paired confirmation and collapses card.
+    t.emit({
+      id: 3,
+      type: "device.updated",
+      data: device("d_new_phone", "OnePlus", { online: true, trusted: true }),
+    });
+    await waitFor(() => expect(screen.queryByTestId("tray-pair-card")).toBeNull());
+    expect(screen.getByTestId("tray-status").textContent).toContain("已成功配对：OnePlus");
+  });
 });

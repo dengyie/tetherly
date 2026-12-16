@@ -66,6 +66,7 @@
     linkState = "live" as LinkState,
     linkDetail = null as LinkDetail | null,
     initialPeer = null,
+    displaysTick = undefined,
     onPeerConsumed,
     onActiveChange,
   }: {
@@ -75,6 +76,7 @@
     linkState?: LinkState;
     linkDetail?: LinkDetail | null;
     initialPeer?: string | null;
+    displaysTick?: number;
     onPeerConsumed?: () => void;
     onActiveChange?: (active: boolean) => void;
   } = $props();
@@ -133,7 +135,11 @@
   let audioActive = $state(false);
   let audioBusy = $state(false);
   let sessionAudioMuted = $state(false);
+  let sessionAudioAvailable = $state(true);
+  let sessionAudioBackend = $state("");
+  let sessionAudioFramesRx = $state(0);
   let sessionAudioBusy = $state(false);
+  let displaySwitchBusy = $state(false);
   let restartingDaemon = $state(false);
 
   let busy = $state(false);
@@ -151,8 +157,6 @@
   let autoReconnectWaiting = $state(false);
   let autoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let consecutiveTransportErrors = $state(0);
-  let frameFreezeRecovering = $state(false);
-  let freezeKeyframeRequested = false;
   let prevTargetPeerOnline: boolean | null = null;
 
   let measuredKbps = $state(0);
@@ -162,7 +166,7 @@
   let lastErrorPeer = $state("");
 
   // Popover / UI state
-  type ActivePopover = "tune" | "shortcuts" | "text" | "telemetry" | null;
+  type ActivePopover = "tune" | "shortcuts" | "text" | "telemetry" | "audio" | null;
   let activePopover = $state<ActivePopover>(null);
   let tuneFps = $state(24);
   let tuneScale = $state(75);
@@ -175,6 +179,8 @@
   let firstFrameDisplaysChecked = false;
   let suppressEscapeKeyup = false;
   let suppressSpaceKeyup = false;
+  let suppressDisplayDigitKeyup: string | null = null;
+  let conflictedHotkeys = new Set<string>();
   let isImeComposing = false;
   let imeCommitSuppressUntil = 0;
   const IME_COMMIT_SUPPRESS_CODES = new Set<string>(["Space", "Enter", "NumpadEnter"]);
@@ -282,8 +288,25 @@
   // Notify parent whenever active session state changes.
   $effect(() => {
     onActiveChange?.(active);
-    if (!active && (activePopover === "shortcuts" || activePopover === "text" || activePopover === "telemetry")) {
+    if (
+      !active &&
+      (activePopover === "shortcuts" ||
+        activePopover === "text" ||
+        activePopover === "telemetry" ||
+        activePopover === "audio")
+    ) {
       activePopover = null;
+    }
+  });
+
+  // Keep fullscreen HUD visible whenever a popover is open; reschedule hide once closed.
+  $effect(() => {
+    if (!isFullscreen) return;
+    if (activePopover !== null) {
+      fsHudVisible = true;
+      clearFsHudTimer();
+    } else if (!fsHudHover) {
+      scheduleFsHudHide();
     }
   });
 
@@ -355,12 +378,16 @@
     };
   });
 
-  // Load clipboard sync mode & remote audio state whenever session activates.
+  // Load clipboard sync mode, remote audio state, and daemon hotkeys whenever session activates.
   $effect(() => {
     const isActive = active;
     const peerId = activePeerId;
     if (!isActive || !peerId) {
       audioActive = false;
+      sessionAudioAvailable = true;
+      sessionAudioBackend = "";
+      sessionAudioFramesRx = 0;
+      conflictedHotkeys = new Set<string>();
       return;
     }
     let alive = true;
@@ -379,11 +406,68 @@
     void api
       .getRemoteSessionAudio()
       .then((sa) => {
-        if (alive && typeof sa?.muted === "boolean") sessionAudioMuted = sa.muted;
+        if (!alive || !sa) return;
+        if (typeof sa.muted === "boolean") sessionAudioMuted = sa.muted;
+        if (typeof sa.available === "boolean") sessionAudioAvailable = sa.available;
+        if (typeof sa.backend === "string") sessionAudioBackend = sa.backend;
+        if (typeof sa.frames_rx === "number") sessionAudioFramesRx = sa.frames_rx;
+      })
+      .catch(() => {});
+    void api
+      .hotkeys()
+      .then((hk) => {
+        if (!alive || !hk || typeof hk !== "object") return;
+        const next = new Set<string>();
+        for (const field of [hk.toggle_lock, hk.emergency_reclaim, hk.switch_next_peer, hk.sync_clipboard]) {
+          if (typeof field === "string" && field.trim()) {
+            next.add(field.trim().toLowerCase());
+          }
+        }
+        conflictedHotkeys = next;
       })
       .catch(() => {});
     return () => {
       alive = false;
+    };
+  });
+
+  // React to parent-forwarded `displays_updated` ticks without overwriting shared transport subscribers.
+  let prevDisplaysTick = $state(0);
+  $effect(() => {
+    const cur = displaysTick;
+    if (cur === undefined || cur === prevDisplaysTick) return;
+    prevDisplaysTick = cur;
+    if (active) {
+      void refreshDisplays();
+    }
+  });
+
+  // Standalone mode (when parent App does not pass `displaysTick`): subscribe directly to
+  // `screen_state_changed` (`displays_updated`) diagnostic SSE events.
+  $effect(() => {
+    if (displaysTick !== undefined || !transport) return;
+    let disposedSub = false;
+    const unsub = transport.subscribe(
+      null,
+      (ev) => {
+        if (disposedSub || !active) return;
+        if (ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
+          const diag = ev.data as { kind?: unknown; payload?: unknown };
+          if (
+            diag.kind === "screen_state_changed" &&
+            diag.payload &&
+            typeof diag.payload === "object" &&
+            (diag.payload as { state?: unknown }).state === "displays_updated"
+          ) {
+            void refreshDisplays();
+          }
+        }
+      },
+      () => {},
+    );
+    return () => {
+      disposedSub = true;
+      unsub();
     };
   });
 
@@ -470,8 +554,6 @@
           }
           if (!next.active) {
             stream.resetMetrics();
-            frameFreezeRecovering = false;
-            freezeKeyframeRequested = false;
             streamStalled = false;
             unexpectedDisconnect = true;
             lastErrorPeer = peerId;
@@ -491,26 +573,13 @@
     };
   });
 
-  // 1s frame watchdog: detect frozen frame delivery > 4000ms, decay FPS to 0, and request 1 keyframe.
+  // Shared 1s frame watchdog: detect frozen frame delivery > 4000ms, decay FPS to 0, and request 1 keyframe.
   $effect(() => {
-    const isActive = active;
-    const hidden = pageHidden;
-    if (!isActive || hidden) {
-      frameFreezeRecovering = false;
-      freezeKeyframeRequested = false;
+    if (!active || pageHidden) {
+      stream.clearFreezeRecovery();
       return;
     }
-    const id = setInterval(() => {
-      if (stream.lastFrameAtMs > 0 && Date.now() - stream.lastFrameAtMs > 4000) {
-        stream.clearFps();
-        frameFreezeRecovering = true;
-        if (!freezeKeyframeRequested) {
-          freezeKeyframeRequested = true;
-          void api.screenKeyframe().catch(() => {});
-        }
-      }
-    }, 1000);
-    return () => clearInterval(id);
+    return stream.startFreezeWatchdog();
   });
 
   // Poll detailed telemetry while telemetry HUD popover is open.
@@ -621,8 +690,6 @@
       useH264,
       isActive: () => active,
       onFrame: () => {
-        frameFreezeRecovering = false;
-        freezeKeyframeRequested = false;
         consecutiveTransportErrors = 0;
         streamStalled = false;
         handleFirstFrameArrival();
@@ -1244,6 +1311,51 @@
       e.stopPropagation();
       return;
     }
+    if (!down && suppressDisplayDigitKeyup && e.code === suppressDisplayDigitKeyup) {
+      suppressDisplayDigitKeyup = null;
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (e.isComposing || isImeComposing || e.keyCode === 229 || e.key === "Process") {
+      if (active && !viewOnly && keyboardEnabled && down && imeInputEl && document.activeElement !== imeInputEl) {
+        imeInputEl.focus();
+      }
+      return;
+    }
+    const digitMatch = /^Digit([1-9])$/.exec(e.code) ?? (/^[1-9]$/.test(e.key) ? [e.key, e.key] : null);
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const inEditableField =
+      activeEl !== null &&
+      (activeEl.tagName === "INPUT" ||
+        activeEl.tagName === "SELECT" ||
+        (activeEl.tagName === "TEXTAREA" && activeEl !== imeInputEl));
+    if (
+      down &&
+      !e.repeat &&
+      digitMatch &&
+      e.ctrlKey &&
+      e.altKey &&
+      !e.shiftKey &&
+      !e.metaKey &&
+      !e.getModifierState?.("AltGraph") &&
+      active &&
+      displays.length > 1 &&
+      activePopover === null &&
+      !inEditableField &&
+      !spaceHeld &&
+      heldMouseButtons === 0 &&
+      !conflictedHotkeys.has(`ctrl+alt+${digitMatch[1]}`)
+    ) {
+      const idx = Number(digitMatch[1]) - 1;
+      if (idx >= 0 && idx < displays.length) {
+        suppressDisplayDigitKeyup = e.code;
+        e.preventDefault();
+        e.stopPropagation();
+        void switchDisplay(displays[idx].display_id);
+        return;
+      }
+    }
     if (!active || viewOnly || !keyboardEnabled) return;
 
     if (imeCommitSuppressUntil > 0) {
@@ -1254,13 +1366,6 @@
         return;
       }
       imeCommitSuppressUntil = 0;
-    }
-
-    if (e.isComposing || e.keyCode === 229 || e.key === "Process") {
-      if (down && imeInputEl && document.activeElement !== imeInputEl) {
-        imeInputEl.focus();
-      }
-      return;
     }
 
     if (!down && suppressSpaceKeyup && e.code === "Space") {
@@ -1433,13 +1538,23 @@
   }
 
   async function switchDisplay(displayId: number) {
-    if (!active || displayId === activeDisplayId) return;
-    await withToast(async () => {
-      stream.resetDecoder();
-      const res = await api.screenSwitchDisplay(displayId);
-      displays = Array.isArray(res.displays) ? res.displays : displays;
-      activeDisplayId = res.active_display_id ?? displayId;
-    }, "已切换远端显示器");
+    if (!active || displaySwitchBusy || displayId === activeDisplayId) return;
+    displaySwitchBusy = true;
+    try {
+      const ok = await withToast(async () => {
+        stream.resetDecoder();
+        streamStalled = false;
+        stream.clearFreezeRecovery();
+        const res = await api.screenSwitchDisplay(displayId);
+        displays = Array.isArray(res.displays) ? res.displays : displays;
+        activeDisplayId = res.active_display_id ?? displayId;
+      }, "已切换远端显示器");
+      if (ok && active && !disposed) {
+        void stream.requestKeyframe().catch(() => {});
+      }
+    } finally {
+      displaySwitchBusy = false;
+    }
   }
 
   async function openQualityTune() {
@@ -1516,7 +1631,7 @@
     if (!isFullscreen) return;
     fsHudHideTimer = setTimeout(() => {
       fsHudHideTimer = null;
-      if (!fsHudHover && activePopover !== "shortcuts") {
+      if (!fsHudHover && activePopover === null) {
         fsHudVisible = false;
       }
     }, 3000);
@@ -1654,8 +1769,6 @@
     const epoch = ++sessionEpoch;
     clearInputQueueState();
     stream.resetMetrics({ resetWebcodecsFallback: true });
-    frameFreezeRecovering = false;
-    freezeKeyframeRequested = false;
     consecutiveTransportErrors = 0;
     firstFrameDisplaysChecked = false;
     streamStalled = false;
@@ -1757,13 +1870,16 @@
   }
 
   async function toggleSessionAudioMute() {
-    if (!active || sessionAudioBusy) return;
+    if (!active || sessionAudioBusy || !sessionAudioAvailable) return;
     sessionAudioBusy = true;
     const nextMuted = !sessionAudioMuted;
     try {
       await withToast(async () => {
         const res = await api.patchRemoteSessionAudio({ muted: nextMuted });
         sessionAudioMuted = typeof res?.muted === "boolean" ? res.muted : nextMuted;
+        if (typeof res?.available === "boolean") sessionAudioAvailable = res.available;
+        if (typeof res?.backend === "string") sessionAudioBackend = res.backend;
+        if (typeof res?.frames_rx === "number") sessionAudioFramesRx = res.frames_rx;
       }, nextMuted ? "已静音投屏音频" : "已取消投屏静音");
     } finally {
       sessionAudioBusy = false;
@@ -1784,8 +1900,6 @@
     sessionGen += 1;
     clearInputQueueState();
     stream.resetMetrics();
-    frameFreezeRecovering = false;
-    freezeKeyframeRequested = false;
     consecutiveTransportErrors = 0;
     unexpectedDisconnect = false;
     streamStalled = false;
@@ -1832,48 +1946,196 @@
     if (us === undefined || us === null) return "—";
     return `${(us / 1000).toFixed(1)} ms`;
   }
+
+  function formatDisplayTooltip(d: ScreenDisplayInfoDto, idx: number): string {
+    const parts = [d.title || `显示器 ${idx + 1}`, `${d.width}×${d.height}`];
+    if (d.is_primary) parts.push("主屏");
+    if (d.is_virtual) parts.push("虚拟屏");
+    if (d.scale_factor_pct && d.scale_factor_pct !== 100) parts.push(`${d.scale_factor_pct}%`);
+    return `${parts.join(" · ")} (Ctrl+Alt+${idx + 1})`;
+  }
 </script>
 
 {#snippet displaySwitcher(compact = false)}
   {#if active && displays.length > 0}
     <div class="inline-flex flex-wrap items-center gap-1" data-testid="display-switcher">
-      {#each displays as d, idx (d.display_id)}
-        {@const selected = d.display_id === activeDisplayId}
-        <button
-          type="button"
-          class="btn btn-sm {selected
-            ? 'btn-primary'
-            : compact
-              ? 'bg-white/10 text-white hover:bg-white/20'
-              : ''}"
-          aria-pressed={selected}
-          title={d.title || `显示器 ${idx + 1}`}
-          onclick={() => void switchDisplay(d.display_id)}
+      {#if compact && displays.length > 2}
+        <select
+          class="rounded-md border border-white/15 bg-white/10 px-2 py-1 text-[11px] text-white outline-none"
+          aria-label="切换显示器"
+          data-testid="display-switcher-select"
+          disabled={displaySwitchBusy}
+          value={String(activeDisplayId)}
+          onchange={(e) => void switchDisplay(Number((e.currentTarget as HTMLSelectElement).value))}
         >
-          <Icon name="monitor" size={11} />
-          <span>显示器 {idx + 1} · {d.width}×{d.height}</span>
-          {#if d.is_primary}
-            <span class="rounded bg-black/15 px-1 text-[9.5px]">主屏</span>
-          {/if}
-          {#if d.is_virtual}
-            <span class="rounded bg-black/15 px-1 text-[9.5px]">虚拟屏</span>
-          {/if}
-          {#if d.scale_factor_pct && d.scale_factor_pct !== 100}
-            <span class="rounded bg-black/15 px-1 font-mono text-[9.5px]">{d.scale_factor_pct}%</span>
-          {/if}
-        </button>
-      {/each}
+          {#each displays as d, idx (d.display_id)}
+            <option value={String(d.display_id)} class="bg-[#151821] text-white">
+              显示器 {idx + 1} · {d.width}×{d.height}{d.is_primary ? " (主屏)" : ""}
+            </option>
+          {/each}
+        </select>
+      {:else}
+        {#each displays as d, idx (d.display_id)}
+          {@const selected = d.display_id === activeDisplayId}
+          <button
+            type="button"
+            class="btn btn-sm {selected
+              ? 'btn-primary'
+              : compact
+                ? 'bg-white/10 text-white hover:bg-white/20'
+                : ''}"
+            aria-pressed={selected}
+            aria-label={compact ? `切换到显示器 ${idx + 1} (${d.width}×${d.height})` : undefined}
+            disabled={displaySwitchBusy}
+            title={formatDisplayTooltip(d, idx)}
+            onclick={() => void switchDisplay(d.display_id)}
+          >
+            <Icon name="monitor" size={11} />
+            {#if compact}
+              <span>{idx + 1}</span>
+            {:else}
+              <span>显示器 {idx + 1} · {d.width}×{d.height}</span>
+              {#if d.is_primary}
+                <span class="rounded bg-black/15 px-1 text-[9.5px]">主屏</span>
+              {/if}
+              {#if d.is_virtual}
+                <span class="rounded bg-black/15 px-1 text-[9.5px]">虚拟屏</span>
+              {/if}
+              {#if d.scale_factor_pct && d.scale_factor_pct !== 100}
+                <span class="rounded bg-black/15 px-1 font-mono text-[9.5px]">{d.scale_factor_pct}%</span>
+              {/if}
+            {/if}
+          </button>
+        {/each}
+      {/if}
       <button
         type="button"
         class="btn btn-sm {compact ? 'bg-white/10 text-white hover:bg-white/20' : ''}"
         aria-label="刷新显示器列表"
         title="刷新显示器列表"
+        disabled={displaySwitchBusy}
         onclick={() => void refreshDisplays()}
       >
         <Icon name="refresh" size={11} />
       </button>
     </div>
   {/if}
+{/snippet}
+
+{#snippet audioControl(compact = false)}
+  {@const mutedLabel = !sessionAudioAvailable ? "音频不可用" : sessionAudioMuted ? "已静音" : "声音"}
+  {@const muteTitle = !sessionAudioAvailable
+    ? `当前远端会话不支持内置音频（${sessionAudioBackend || "unavailable"}）`
+    : sessionAudioMuted
+      ? "取消静音远端会话音频"
+      : sessionAudioFramesRx > 0
+        ? `点击静音（已接收 ${sessionAudioFramesRx} 帧）`
+        : "点击静音远端会话音频"}
+  <div class="relative inline-flex items-center" data-popover-root="1" data-testid="remote-audio-control">
+    <button
+      type="button"
+      class="btn btn-sm rounded-r-none {compact
+        ? 'bg-white/10 text-white hover:bg-white/20'
+        : sessionAudioMuted
+          ? 'text-[var(--warn)]'
+          : ''} {!sessionAudioAvailable ? 'opacity-55' : ''}"
+      aria-pressed={sessionAudioMuted}
+      aria-label={!sessionAudioAvailable ? "音频不可用" : sessionAudioMuted ? "取消投屏音频静音" : "静音投屏音频"}
+      title={muteTitle}
+      disabled={sessionAudioBusy || !sessionAudioAvailable}
+      data-testid="remote-session-audio-mute"
+      onclick={() => void toggleSessionAudioMute()}
+    >
+      <svg
+        width={compact ? 11 : 12}
+        height={compact ? 11 : 12}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        {#if sessionAudioMuted || !sessionAudioAvailable}
+          <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+          <path d="m22 9-6 6" />
+          <path d="m16 9 6 6" />
+        {:else}
+          <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+          <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+          <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+        {/if}
+      </svg>
+      <span>{mutedLabel}</span>
+      {#if sessionAudioAvailable && !sessionAudioMuted && sessionAudioFramesRx > 0}
+        <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" title={`已接收 ${sessionAudioFramesRx} 音频帧`}></span>
+      {/if}
+    </button>
+    <button
+      type="button"
+      class="btn btn-sm -ml-px rounded-l-none px-1.5 {compact
+        ? 'bg-white/10 text-white hover:bg-white/20'
+        : audioActive
+          ? 'btn-primary'
+          : ''}"
+      aria-expanded={activePopover === "audio"}
+      aria-label="音频通道设置"
+      title="管理会话音频与独立低延迟音频通道"
+      onclick={() => {
+        activePopover = activePopover === "audio" ? null : "audio";
+      }}
+    >
+      ▾
+    </button>
+    {#if activePopover === "audio"}
+      <div
+        class="menu absolute right-0 top-full z-50 mt-1 w-64 p-2.5 text-left text-[var(--fg)]"
+        role="dialog"
+        aria-label="音频通道设置"
+        data-testid="remote-audio-popover"
+      >
+        <div class="flex flex-col gap-2 text-xs">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <div class="font-medium">会话音频流</div>
+              <div class="text-[11px] text-[var(--fg-3)]">
+                {sessionAudioAvailable
+                  ? sessionAudioFramesRx > 0
+                    ? `已收包 ${sessionAudioFramesRx} 帧`
+                    : "随远程桌面会话同步播放"
+                  : `当前后端不可用 (${sessionAudioBackend || "none"})`}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm {sessionAudioMuted ? '' : 'btn-primary'}"
+              disabled={sessionAudioBusy || !sessionAudioAvailable}
+              onclick={() => void toggleSessionAudioMute()}
+            >
+              {sessionAudioMuted ? "取消静音" : "静音"}
+            </button>
+          </div>
+          <div class="flex items-center justify-between gap-2 border-t border-[var(--line-2)] pt-2">
+            <div>
+              <div class="font-medium">独立音频通道</div>
+              <div class="text-[11px] text-[var(--fg-3)]">挂载独立的低延迟 AudioStream</div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm {audioActive ? 'btn-primary' : ''}"
+              aria-pressed={audioActive}
+              disabled={audioBusy}
+              data-testid="remote-audio-toggle"
+              onclick={() => void toggleRemoteAudio()}
+            >
+              {audioActive ? "已挂载" : "挂载"}
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet shortcutsDropdown(direction: "up" | "down" = "down", dark = false)}
@@ -2140,49 +2402,7 @@
               <Icon name="clipboard" size={12} />同步剪贴板
             </button>
 
-            <button
-              type="button"
-              class="btn btn-sm {audioActive ? 'btn-primary' : ''}"
-              aria-pressed={audioActive}
-              disabled={audioBusy}
-              data-testid="remote-audio-toggle"
-              onclick={() => void toggleRemoteAudio()}
-            >
-              <Icon name="activity" size={12} />{audioActive ? "音频已开启" : "远端音频"}
-            </button>
-
-            <button
-              type="button"
-              class="btn btn-sm {sessionAudioMuted ? 'text-[var(--warn)]' : ''}"
-              aria-pressed={sessionAudioMuted}
-              aria-label={sessionAudioMuted ? "取消投屏音频静音" : "静音投屏音频"}
-              disabled={sessionAudioBusy}
-              data-testid="remote-session-audio-mute"
-              onclick={() => void toggleSessionAudioMute()}
-            >
-              <svg
-                width="12"
-                height="12"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                {#if sessionAudioMuted}
-                  <path d="M11 5 6 9H2v6h4l5 4V5Z" />
-                  <path d="m22 9-6 6" />
-                  <path d="m16 9 6 6" />
-                {:else}
-                  <path d="M11 5 6 9H2v6h4l5 4V5Z" />
-                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-                {/if}
-              </svg>
-              <span>{sessionAudioMuted ? "已静音" : "声音"}</span>
-            </button>
+            {@render audioControl(false)}
 
             <button type="button" class="btn btn-sm" onclick={() => void captureSnapshot()}>
               <Icon name="image" size={12} />截图 (PNG)
@@ -2296,7 +2516,7 @@
             剪贴板：{clipSyncMode === "auto" ? "双向自动" : clipSyncMode === "manual" ? "仅手动" : "关闭"}
           </span>
         {/if}
-        {#if frameFreezeRecovering}
+        {#if stream.frameFreezeRecovering}
           <span class="badge badge-warn" data-testid="frame-freeze-indicator">画面流暂停 — 正在尝试恢复关键帧</span>
         {/if}
         {#if stream.frameWidth > 0 && stream.frameHeight > 0}
@@ -2504,37 +2724,7 @@
             <Icon name="clipboard" size={11} />同步剪贴板
           </button>
 
-          <button
-            type="button"
-            class="btn btn-sm bg-white/10 text-white hover:bg-white/20"
-            aria-pressed={sessionAudioMuted}
-            aria-label={sessionAudioMuted ? "取消投屏音频静音" : "静音投屏音频"}
-            disabled={sessionAudioBusy}
-            onclick={() => void toggleSessionAudioMute()}
-          >
-            <svg
-              width="11"
-              height="11"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              {#if sessionAudioMuted}
-                <path d="M11 5 6 9H2v6h4l5 4V5Z" />
-                <path d="m22 9-6 6" />
-                <path d="m16 9 6 6" />
-              {:else}
-                <path d="M11 5 6 9H2v6h4l5 4V5Z" />
-                <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-              {/if}
-            </svg>
-            <span>{sessionAudioMuted ? "已静音" : "声音"}</span>
-          </button>
+          {@render audioControl(true)}
 
           <button
             type="button"
@@ -2721,6 +2911,18 @@
         >
           <Icon name="upload" size={24} />
           <span>松开以发送文件到 {activeDeviceName}</span>
+        </div>
+      {/if}
+
+      {#if fileDrop.sendingDropFiles}
+        <div
+          data-testid="remote-drop-progress"
+          role="status"
+          aria-live="polite"
+          class="pointer-events-none absolute bottom-4 right-4 z-30 inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#151821]/90 px-3 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md"
+        >
+          <Icon name="upload" size={14} />
+          <span>正在准备并发送文件到 {activeDeviceName}…</span>
         </div>
       {/if}
 

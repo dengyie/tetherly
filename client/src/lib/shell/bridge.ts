@@ -282,27 +282,55 @@ export async function listenMirrorPeer(fn: (payload: MirrorPeerEvent) => void): 
 export type ParsedNavTarget = {
   route: string;
   peer?: string;
+  addrs?: string;
+  port?: string;
+  pin?: string;
+  name?: string;
 };
+
+function extractNavQueryFields(params: URLSearchParams): Omit<ParsedNavTarget, "route"> {
+  const out: Omit<ParsedNavTarget, "route"> = {};
+  const peer = params.get("peer")?.trim();
+  const addrs = params.get("addrs")?.trim();
+  const port = params.get("port")?.trim();
+  const pin = params.get("pin")?.trim();
+  const name = params.get("name")?.trim();
+  if (peer) out.peer = peer;
+  if (addrs) out.addrs = addrs;
+  if (port) out.port = port;
+  if (pin) out.pin = pin;
+  if (name) out.name = name;
+  return out;
+}
 
 /**
  * Parse a pending navigation route or `tetherly://` deep link returned by
- * `takePendingNav()` or `tetherly://navigate` into a normalized `{ route, peer }`
- * target, returning `null` for empty or unrecognized inputs.
+ * `takePendingNav()` or `tetherly://navigate` into a normalized target object
+ * (including `addrs`/`port`/`pin`/`name` query params for pair deep links),
+ * returning `null` for empty or unrecognized inputs.
  */
-export function parseNavTarget(raw: string | { route?: unknown; peer?: unknown } | null | undefined): ParsedNavTarget | null {
+export function parseNavTarget(
+  raw: string | { route?: unknown; peer?: unknown; addrs?: unknown; port?: unknown; pin?: unknown; name?: unknown } | null | undefined,
+): ParsedNavTarget | null {
   if (!raw) return null;
   if (typeof raw === "object") {
     if (typeof raw.route !== "string" || !raw.route.trim()) return null;
-    const peer = typeof raw.peer === "string" && raw.peer.trim() ? raw.peer.trim() : undefined;
     const nested = parseNavTarget(raw.route.trim());
     if (!nested) return null;
-    return peer && !nested.peer ? { route: nested.route, peer } : nested;
+    const merged: ParsedNavTarget = { ...nested };
+    for (const key of ["peer", "addrs", "port", "pin", "name"] as const) {
+      const val = raw[key];
+      if (typeof val === "string" && val.trim() && !merged[key]) {
+        merged[key] = val.trim();
+      }
+    }
+    return merged;
   }
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith("{")) {
     try {
-      return parseNavTarget(JSON.parse(trimmed) as { route?: unknown; peer?: unknown });
+      return parseNavTarget(JSON.parse(trimmed) as Record<string, unknown>);
     } catch {
       return null;
     }
@@ -318,21 +346,27 @@ export function parseNavTarget(raw: string | { route?: unknown; peer?: unknown }
     if (!first) return null;
     if (first === "navigate" && params.get("route")) {
       const r = params.get("route")!.trim();
-      const p = params.get("peer")?.trim();
-      return parseNavTarget(p ? { route: r, peer: p } : { route: r });
+      return parseNavTarget({
+        route: r,
+        peer: params.get("peer") ?? undefined,
+        addrs: params.get("addrs") ?? undefined,
+        port: params.get("port") ?? undefined,
+        pin: params.get("pin") ?? undefined,
+        name: params.get("name") ?? undefined,
+      });
     }
     const route = first === "dial" ? "pair-dial" : first;
-    const peerParam = params.get("peer")?.trim();
+    const fields = extractNavQueryFields(params);
     const peerSeg = segments[1] ? decodeURIComponent(segments[1]).trim() : "";
-    const peer = peerParam || peerSeg || undefined;
-    return peer ? { route, peer } : { route };
+    if (!fields.peer && peerSeg) fields.peer = peerSeg;
+    return { route, ...fields };
   }
   const qIdx = trimmed.indexOf("?");
   if (qIdx >= 0) {
     const route = trimmed.slice(0, qIdx).trim();
     if (!route) return null;
-    const peer = new URLSearchParams(trimmed.slice(qIdx + 1)).get("peer")?.trim();
-    return peer ? { route, peer } : { route };
+    const fields = extractNavQueryFields(new URLSearchParams(trimmed.slice(qIdx + 1)));
+    return { route, ...fields };
   }
   const colonIdx = trimmed.indexOf(":");
   if (colonIdx > 0) {
@@ -363,7 +397,8 @@ export async function takePendingNav(): Promise<string | null> {
       if (typeof obj.route === "string" && obj.route.trim()) {
         const route = obj.route.trim();
         const peer = typeof obj.peer === "string" && obj.peer.trim() ? obj.peer.trim() : "";
-        return peer ? `${route}?peer=${encodeURIComponent(peer)}` : route;
+        const sep = route.includes("?") ? "&" : "?";
+        return peer ? `${route}${sep}peer=${encodeURIComponent(peer)}` : route;
       }
     }
     return null;

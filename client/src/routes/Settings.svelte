@@ -25,6 +25,13 @@
     type TrayClickAction,
   } from "../lib/transport/tauri";
   import { deviceDisplayName, validateDisplayName } from "../lib/stores/devices";
+  import {
+    classifyRelayEndpoint,
+    hasRelayTokenConfigured,
+    normalizeRelayAddrForSave,
+    toggleRelayTlsAddr,
+  } from "../lib/relay";
+  import { isUpdateTerminalTransition, patchUpdateStatusFromEvent } from "../lib/updateStatus";
   import { pushToast, withToast } from "../lib/ui/toast";
   import AlertBanner from "../lib/ui/AlertBanner.svelte";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
@@ -45,6 +52,7 @@
     platform = null,
     relayTick,
     updateTick,
+    updateEvent = undefined,
     initialTab,
     onInitialTabConsumed,
   }: {
@@ -55,6 +63,7 @@
     platform?: string | null;
     relayTick?: number;
     updateTick?: number;
+    updateEvent?: { seq: number; payload: unknown } | null;
     initialTab?: string;
     onInitialTabConsumed?: () => void;
   } = $props();
@@ -219,9 +228,28 @@
     }
   }
 
+  const relayEndpointInfo = $derived(
+    classifyRelayEndpoint((relayAddrSynced ? relayAddrDraft : relay?.addr) ?? ""),
+  );
+  const relayTokenEffective = $derived(hasRelayTokenConfigured(relay, relayTokenDraft));
+  const showPlaintextTokenWarning = $derived(
+    relayEndpointInfo.configured && relayEndpointInfo.transport === "plaintext" && relayTokenEffective,
+  );
+
+  function switchRelayTlsDraft(enableTls?: boolean) {
+    const base = (relayAddrDraft || relay?.addr || "").trim();
+    if (!base) {
+      relayAddrDraft = enableTls === false ? "" : "relay+tls://";
+      relayAddrSynced = true;
+      return;
+    }
+    relayAddrDraft = toggleRelayTlsAddr(base, enableTls);
+    relayAddrSynced = true;
+  }
+
   async function saveRelayConfig() {
     if (relayBusy) return;
-    const addr = relayAddrDraft.trim();
+    const addr = normalizeRelayAddrForSave(relayAddrDraft);
     const token = relayTokenDraft.trim();
     const patch: RelayConfigPatch = { addr };
     if (token.length > 0) {
@@ -399,31 +427,60 @@
     }
   }
 
-  $effect(() => {
-    void tab;
-    void updateTick;
-    void loadUpdateStatus();
-  });
-
-  $effect(() => {
-    if (tab !== "maintenance" || !isActiveUpdatePhase(updateStatus?.phase)) return;
-    const timer = setInterval(() => {
+  function handleUpdateStatusEvent(payload: unknown) {
+    if (tab !== "maintenance") return;
+    const prevPhase = updateStatus?.phase;
+    const patched = patchUpdateStatusFromEvent(updateStatus, payload);
+    if (patched) {
+      updateStatus = patched;
+      if (isUpdateTerminalTransition(prevPhase, patched.phase)) {
+        void loadUpdateStatus();
+      }
+    } else if (updateStatus === null && !updateLoading) {
       void loadUpdateStatus();
-    }, 1000);
-    return () => clearInterval(timer);
+    }
+  }
+
+  let prevUpdateTab = "";
+  $effect(() => {
+    const cur = tab;
+    if (cur === "maintenance" && prevUpdateTab !== "maintenance") {
+      prevUpdateTab = cur;
+      void loadUpdateStatus();
+    } else if (cur !== "maintenance") {
+      prevUpdateTab = cur;
+    }
+  });
+
+  let prevUpdateTick = $state<number | undefined>(undefined);
+  $effect(() => {
+    if (updateEvent !== undefined || updateTick === undefined) return;
+    if (updateTick === prevUpdateTick) return;
+    prevUpdateTick = updateTick;
+    if (tab === "maintenance") {
+      void loadUpdateStatus();
+    }
+  });
+
+  let prevUpdateEventSeq = $state(0);
+  $effect(() => {
+    const ev = updateEvent;
+    if (!ev || ev.seq === prevUpdateEventSeq) return;
+    prevUpdateEventSeq = ev.seq;
+    handleUpdateStatusEvent(ev.payload);
   });
 
   $effect(() => {
-    if (tab !== "maintenance" || updateTick !== undefined || !transport) return;
+    if (tab !== "maintenance" || updateEvent !== undefined || updateTick !== undefined || !transport) return;
     let disposed = false;
     const unsubscribe = transport.subscribe(
       null,
       (ev) => {
         if (disposed || tab !== "maintenance") return;
         if (ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
-          const diag = ev.data as { kind?: unknown };
+          const diag = ev.data as { kind?: unknown; payload?: unknown };
           if (diag.kind === "update_status_changed") {
-            void loadUpdateStatus();
+            handleUpdateStatusEvent(diag.payload);
           }
         }
       },
@@ -937,10 +994,46 @@
             <span class="badge {relay.has_token ? 'badge-accent' : ''}">
               {relay.has_token ? "已配置 Token" : "无鉴权 Token"}
             </span>
+            {#if relayEndpointInfo.configured}
+              <span
+                data-testid="relay-transport-badge"
+                class="badge {relayEndpointInfo.transport === 'tls'
+                  ? 'badge-ok'
+                  : relayEndpointInfo.transport === 'plaintext'
+                    ? 'badge-warn'
+                    : 'badge-danger'}"
+              >
+                {relayEndpointInfo.transport === "tls"
+                  ? "TLS 1.3"
+                  : relayEndpointInfo.transport === "plaintext"
+                    ? "明文 TCP"
+                    : "不支持的协议"}
+              </span>
+            {/if}
           </div>
           <div class="sub">跨网段或 NAT 受限时通过自建盲中继转发端到端加密流量。</div>
         </div>
       </div>
+
+      {#if showPlaintextTokenWarning}
+        <div class="px-3.5 py-2" data-testid="relay-plaintext-token-warning">
+          <AlertBanner
+            tone="warning"
+            title="明文 TCP 连接下配置了鉴权 Token"
+            description="Token 将在未加密 TCP 连接中传输，存在凭据泄露风险；建议改用 relay+tls://host:45722 启用 TLS 1.3。"
+            actionText="转为 relay+tls://"
+            onaction={() => switchRelayTlsDraft(true)}
+          />
+        </div>
+      {:else if relayEndpointInfo.transport === "unsupported"}
+        <div class="px-3.5 py-2" data-testid="relay-unsupported-scheme-warning">
+          <AlertBanner
+            tone="danger"
+            title="中继地址协议前缀不受支持"
+            description="仅支持明文 host:45721 或加密 relay+tls://host:45722（需小写 relay+tls://）。"
+          />
+        </div>
+      {/if}
 
       {#if relay.last_error}
         <div class="row" role="alert">
@@ -970,16 +1063,34 @@
         <div class="row flex-wrap gap-2">
           <div class="main min-w-[200px]">
             <label class="name" for="relay-addr">中继服务器地址</label>
-            <div class="sub">格式为 <span class="mono">host:port</span>，默认端口 <span class="mono">45721</span>。</div>
+            <div class="sub">
+              支持明文 <span class="mono">host:45721</span> 或 TLS 1.3 加密
+              <span class="mono">relay+tls://host:45722</span>（公网推荐）。
+            </div>
           </div>
-          <input
-            id="relay-addr"
-            class="input w-64 mono"
-            bind:value={relayAddrDraft}
-            disabled={relayBusy}
-            placeholder="relay.example.com:45721"
-            aria-label="中继服务器地址"
-          />
+          <div class="acts flex-wrap">
+            <input
+              id="relay-addr"
+              class="input w-64 mono"
+              bind:value={relayAddrDraft}
+              disabled={relayBusy}
+              placeholder="relay+tls://relay.example.com:45722"
+              aria-label="中继服务器地址"
+            />
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-testid="relay-tls-toggle"
+              disabled={relayBusy}
+              title={relayEndpointInfo.transport === "tls"
+                ? "切换为明文 host:45721"
+                : "切换为 TLS 1.3 (relay+tls://host:45722)"}
+              onclick={() => switchRelayTlsDraft()}
+            >
+              <Icon name="shield" size={12} />
+              {relayEndpointInfo.transport === "tls" ? "切换为明文 TCP" : "启用 relay+tls://"}
+            </button>
+          </div>
         </div>
 
         <div class="row flex-wrap gap-2">

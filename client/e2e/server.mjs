@@ -244,4 +244,5 @@ const server = http.createServer((req, res) => {
   }
 });
 
-server.listen(4173, "127.0.0.1", () => console.log("e2e server on 4173"));
+const E2E_PORT = Number(process.env.E2E_PORT || 4173);
+server.listen(E2E_PORT, "127.0.0.1", () => console.log(`e2e server on ${E2E_PORT}`));
