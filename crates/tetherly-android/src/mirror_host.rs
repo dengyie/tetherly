@@ -448,6 +448,23 @@ async fn dial_subchannel(
     Ok(sess)
 }
 
+struct StopDirectiveGuard {
+    shared: Arc<MirrorShared>,
+    armed: bool,
+}
+
+impl Drop for StopDirectiveGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared
+                .directive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stop = true;
+        }
+    }
+}
+
 async fn run_mirror_host(
     session: SessionHandle,
     shared: Arc<MirrorShared>,
@@ -455,11 +472,53 @@ async fn run_mirror_host(
     session_id: String,
     cfg: MirrorHostConfig,
     is_pull: bool,
-    mut audio_rx: mpsc::Receiver<InnerFrame>,
+    audio_rx: mpsc::Receiver<InnerFrame>,
 ) {
+    let mut guard = StopDirectiveGuard {
+        shared: shared.clone(),
+        armed: true,
+    };
+    let outcome = run_mirror_host_inner(
+        &session,
+        &shared,
+        peer_id,
+        &session_id,
+        cfg,
+        is_pull,
+        audio_rx,
+    )
+    .await;
+
+    // Emit stop before publishing MIRROR_ERROR/MIRROR_IDLE so callers never observe
+    // a terminal mirror state without seeing `stop: true` in `take_directive_json()`.
+    {
+        let mut dir = shared.directive.lock().unwrap_or_else(|e| e.into_inner());
+        dir.stop = true;
+    }
+    guard.armed = false;
+
+    match outcome {
+        Err(err) if !shared.stop.load(Ordering::Acquire) => {
+            set_mirror_error(&shared, err);
+        }
+        _ => {
+            shared.state.store(MIRROR_IDLE, Ordering::Release);
+        }
+    }
+}
+
+async fn run_mirror_host_inner(
+    session: &SessionHandle,
+    shared: &Arc<MirrorShared>,
+    peer_id: tetherly_core::DeviceId,
+    session_id: &str,
+    cfg: MirrorHostConfig,
+    is_pull: bool,
+    mut audio_rx: mpsc::Receiver<InnerFrame>,
+) -> Result<(), String> {
     if is_pull {
         let resp = RemoteSessionRespFrame {
-            session_id: session_id.clone(),
+            session_id: session_id.to_string(),
             accepted: true,
             reject_reason: None,
             screen_width: cfg.width,
@@ -467,17 +526,15 @@ async fn run_mirror_host(
             keymap_profile: Some("identity".to_string()),
             timestamp_ms: SystemClock.unix_ms(),
         };
-        let Ok(frame) = resp.to_frame() else {
-            set_mirror_error(&shared, "encode mirror accept failed");
-            return;
-        };
+        let frame = resp
+            .to_frame()
+            .map_err(|_| "encode mirror accept failed".to_string())?;
         if !session.send_control_frame(frame) {
-            set_mirror_error(&shared, "control session not connected");
-            return;
+            return Err("control session not connected".to_string());
         }
     } else {
         let req = RemoteSessionRequestFrame {
-            session_id: session_id.clone(),
+            session_id: session_id.to_string(),
             client_device_id: session.identity().device_id().as_str().to_string(),
             reason: RemoteSessionReason::UserInitiated,
             timestamp_ms: SystemClock.unix_ms(),
@@ -487,44 +544,38 @@ async fn run_mirror_host(
             screen_height: Some(cfg.height),
             keymap_profile: Some("identity".to_string()),
         };
-        let Ok(frame) = req.to_frame() else {
-            set_mirror_error(&shared, "encode mirror request failed");
-            return;
-        };
+        let frame = req
+            .to_frame()
+            .map_err(|_| "encode mirror request failed".to_string())?;
         if !session.send_control_frame(frame) {
-            set_mirror_error(&shared, "control session not connected");
-            return;
+            return Err("control session not connected".to_string());
         }
         let stop_fut = shared.stop_notify.notified();
         tokio::pin!(stop_fut);
         stop_fut.as_mut().enable();
         if shared.stop.load(Ordering::Acquire) {
-            send_close(&session, &session_id, "mirror stopped");
-            shared.state.store(MIRROR_IDLE, Ordering::Release);
-            return;
+            send_close(session, session_id, "mirror stopped");
+            return Ok(());
         }
         let resp = tokio::select! {
             _ = &mut stop_fut => {
-                send_close(&session, &session_id, "mirror stopped");
-                shared.state.store(MIRROR_IDLE, Ordering::Release);
-                return;
+                send_close(session, session_id, "mirror stopped");
+                return Ok(());
             }
-            res = session.wait_remote_resp(&session_id, SIGNAL_TIMEOUT) => res,
+            res = session.wait_remote_resp(session_id, SIGNAL_TIMEOUT) => res,
         };
         let Some(resp) = resp else {
-            set_mirror_error(&shared, "mirror session request timed out");
-            send_close(&session, &session_id, "request timeout");
-            return;
+            send_close(session, session_id, "request timeout");
+            return Err("mirror session request timed out".to_string());
         };
         if !resp.accepted {
             let reason = resp.reject_reason.unwrap_or_else(|| "rejected".to_string());
-            set_mirror_error(&shared, format!("mirror session rejected: {reason}"));
-            return;
+            return Err(format!("mirror session rejected: {reason}"));
         }
     }
 
     let ports = session.peer_ports();
-    let sid_cap = session_cap(&session_id);
+    let sid_cap = session_cap(session_id);
 
     let screen_cfg = SessionConfig {
         identity: session.identity().clone(),
@@ -553,22 +604,19 @@ async fn run_mirror_host(
     tokio::pin!(stop_fut);
     stop_fut.as_mut().enable();
     if shared.stop.load(Ordering::Acquire) {
-        send_close(&session, &session_id, "mirror stopped");
-        shared.state.store(MIRROR_IDLE, Ordering::Release);
-        return;
+        send_close(session, session_id, "mirror stopped");
+        return Ok(());
     }
     let mut screen_sess = tokio::select! {
         _ = &mut stop_fut => {
-            send_close(&session, &session_id, "mirror stopped");
-            shared.state.store(MIRROR_IDLE, Ordering::Release);
-            return;
+            send_close(session, session_id, "mirror stopped");
+            return Ok(());
         }
-        res = dial_subchannel(&session, RelayChannel::Screen, ports.screen_port, &screen_cfg, &peer_id) => match res {
+        res = dial_subchannel(session, RelayChannel::Screen, ports.screen_port, &screen_cfg, &peer_id) => match res {
             Ok(s) => s,
             Err(e) => {
-                set_mirror_error(&shared, e);
-                send_close(&session, &session_id, "mirror screen dial failed");
-                return;
+                send_close(session, session_id, "mirror screen dial failed");
+                return Err(e);
             }
         }
     };
@@ -602,22 +650,19 @@ async fn run_mirror_host(
         tokio::pin!(stop_fut);
         stop_fut.as_mut().enable();
         if shared.stop.load(Ordering::Acquire) {
-            send_close(&session, &session_id, "mirror stopped");
-            shared.state.store(MIRROR_IDLE, Ordering::Release);
-            return;
+            send_close(session, session_id, "mirror stopped");
+            return Ok(());
         }
         tokio::select! {
             _ = &mut stop_fut => {
-                send_close(&session, &session_id, "mirror stopped");
-                shared.state.store(MIRROR_IDLE, Ordering::Release);
-                return;
+                send_close(session, session_id, "mirror stopped");
+                return Ok(());
             }
-            res = dial_subchannel(&session, RelayChannel::Input, ports.input_port, &input_cfg, &peer_id) => match res {
+            res = dial_subchannel(session, RelayChannel::Input, ports.input_port, &input_cfg, &peer_id) => match res {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    set_mirror_error(&shared, e);
-                    send_close(&session, &session_id, "mirror input dial failed");
-                    return;
+                    send_close(session, session_id, "mirror input dial failed");
+                    return Err(e);
                 }
             }
         }
@@ -697,12 +742,7 @@ async fn run_mirror_host(
         let close_fut = close_notify.notified();
         tokio::pin!(close_fut);
         close_fut.as_mut().enable();
-        if session.take_remote_close(&session_id) {
-            shared
-                .directive
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .stop = true;
+        if session.take_remote_close(session_id) {
             break;
         }
 
@@ -724,8 +764,7 @@ async fn run_mirror_host(
                 break;
             }
             _ = &mut close_fut => {
-                if session.take_remote_close(&session_id) {
-                    shared.directive.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+                if session.take_remote_close(session_id) {
                     break;
                 }
             }
@@ -742,7 +781,7 @@ async fn run_mirror_host(
                             }
                         } else if let Ok(ev) = InputEvent::from_frame(&frame) {
                             if let Some(ctrl) = InboundControlEvent::from_input_kind(ev.kind) {
-                                push_inbound_event(&shared, ctrl);
+                                push_inbound_event(shared, ctrl);
                             }
                         }
                     }
@@ -762,7 +801,7 @@ async fn run_mirror_host(
             scr_rx = screen_sess.recv_inner() => {
                 match scr_rx {
                     Ok(frame) => {
-                        match handle_mirror_screen_inbound(&shared, &mut screen_sess, frame).await {
+                        match handle_mirror_screen_inbound(shared, &mut screen_sess, frame).await {
                             Ok(true) => break,
                             Ok(false) => {}
                             Err(e) => {
@@ -781,17 +820,14 @@ async fn run_mirror_host(
     }
 
     let _ = tokio::time::timeout(TEARDOWN_SEND_TIMEOUT, async {
-        send_close(&session, &session_id, "mirror stopped");
+        send_close(session, session_id, "mirror stopped");
     })
     .await;
 
-    if let Some(err) = fatal_err {
-        if !shared.stop.load(Ordering::Acquire) {
-            set_mirror_error(&shared, err);
-            return;
-        }
+    match fatal_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
-    shared.state.store(MIRROR_IDLE, Ordering::Release);
 }
 
 async fn recv_optional_input(
@@ -928,5 +964,91 @@ mod tests {
         assert!(!handle.push_audio(0, 48_000, 3, &[0, 0, 0, 0, 0, 0]));
         assert!(!handle.push_audio(0, 48_000, 2, &[0, 0, 0]));
         assert!(handle.push_audio(100, 48_000, 2, &[1, 2, 3, 4]));
+    }
+
+    #[tokio::test]
+    async fn run_mirror_host_emits_stop_directive_on_error_and_normal_exit() {
+        let dir =
+            std::env::temp_dir().join(format!("tetherly-mirror-exit-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let client = crate::client::AndroidClient::load_or_create(&dir, "MirrorUnit").unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let session = client.start(addr, None, true);
+        let peer_id = tetherly_core::DeviceId::from_id_pk(&[7u8; 32]);
+
+        // 1) Error exit (control session not connected) must set stop: true before MIRROR_ERROR.
+        let (audio_tx_err, audio_rx_err) = mpsc::channel(AUDIO_OUTBOUND_CAP);
+        let shared_err = Arc::new(MirrorShared {
+            state: AtomicI32::new(MIRROR_CONNECTING),
+            last_error: Mutex::new(None),
+            outbound_slot: Mutex::new(VecDeque::new()),
+            outbound_notify: tokio::sync::Notify::new(),
+            audio_seq: AtomicU64::new(0),
+            audio_tx: audio_tx_err,
+            directive: Mutex::new(EncoderDirective::default()),
+            inputs: Mutex::new(VecDeque::new()),
+            stop: AtomicBool::new(false),
+            stop_notify: tokio::sync::Notify::new(),
+        });
+        run_mirror_host(
+            session.clone(),
+            shared_err.clone(),
+            peer_id.clone(),
+            "mirror-unit-err".into(),
+            MirrorHostConfig {
+                width: 1080,
+                height: 2400,
+                allow_control: false,
+                pull_session_id: Some("pull-unit-1".into()),
+            },
+            true,
+            audio_rx_err,
+        )
+        .await;
+        let handle_err = MirrorHostHandle { shared: shared_err };
+        assert_eq!(handle_err.state_code(), MIRROR_ERROR);
+        let json_err = handle_err.take_directive_json();
+        let val_err: serde_json::Value = serde_json::from_str(&json_err).unwrap();
+        assert_eq!(val_err["stop"], true);
+
+        // 2) Normal stop exit also emits stop: true before MIRROR_IDLE.
+        let (audio_tx_ok, audio_rx_ok) = mpsc::channel(AUDIO_OUTBOUND_CAP);
+        let shared_ok = Arc::new(MirrorShared {
+            state: AtomicI32::new(MIRROR_CONNECTING),
+            last_error: Mutex::new(None),
+            outbound_slot: Mutex::new(VecDeque::new()),
+            outbound_notify: tokio::sync::Notify::new(),
+            audio_seq: AtomicU64::new(0),
+            audio_tx: audio_tx_ok,
+            directive: Mutex::new(EncoderDirective::default()),
+            inputs: Mutex::new(VecDeque::new()),
+            stop: AtomicBool::new(true),
+            stop_notify: tokio::sync::Notify::new(),
+        });
+        run_mirror_host(
+            session.clone(),
+            shared_ok.clone(),
+            peer_id,
+            "mirror-unit-ok".into(),
+            MirrorHostConfig {
+                width: 1080,
+                height: 2400,
+                allow_control: false,
+                pull_session_id: None,
+            },
+            false,
+            audio_rx_ok,
+        )
+        .await;
+        let handle_ok = MirrorHostHandle { shared: shared_ok };
+        assert_eq!(handle_ok.state_code(), MIRROR_IDLE);
+        let json_ok = handle_ok.take_directive_json();
+        let val_ok: serde_json::Value = serde_json::from_str(&json_ok).unwrap();
+        assert_eq!(val_ok["stop"], true);
+
+        session.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

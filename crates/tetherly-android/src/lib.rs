@@ -20,9 +20,9 @@ mod jni;
 
 pub use c_ffi::TetherlyBytes;
 pub use client::{
-    load_or_create_device_id, rtt_bench, ActiveRoute, AndroidClient, ClientError, PeerPorts,
-    ReceivedFile, RelayTarget, SessionHandle, STATE_CONNECTED, STATE_CONNECTING, STATE_ERROR,
-    STATE_IDLE,
+    load_or_create_device_id, rtt_bench, ActiveRoute, AndroidClient, ClientError,
+    FileTransferStatus, PeerPorts, ReceivedFile, RelayTarget, SessionHandle, STATE_CONNECTED,
+    STATE_CONNECTING, STATE_ERROR, STATE_IDLE,
 };
 pub use mirror_host::{
     EncoderDirective, InboundControlEvent, MirrorHostConfig, MirrorHostHandle, MIRROR_CONNECTING,
@@ -33,7 +33,8 @@ pub use rd_viewer::{
     RemoteViewerHandle, RD_CONNECTING, RD_CONTROLLING, RD_ERROR, RD_IDLE, RD_STREAMING,
 };
 pub use store::{
-    delete_host, load_hosts, save_hosts, upsert_host, SavedHost, StoreError, HOSTS_FILE,
+    delete_host, load_hosts, save_hosts, update_host_connection, upsert_host, SavedHost,
+    StoreError, HOSTS_FILE,
 };
 
 /// Percentile (nearest-rank, `p` in 0.0..=1.0) of a sample set, in the sample

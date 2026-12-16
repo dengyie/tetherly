@@ -188,7 +188,8 @@ fn attach_host_inner(
         Some(tetherly_core::pin::parse_pin(pin).map_err(|e| format!("bad PIN: {e}"))?)
     };
     let client = AndroidClient::load_or_create(data_dir, clean_device_name(device_name))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .with_host_id(&host.id);
     let device_id = client.device_id().as_str().to_string();
     let id_pk = client.id_pk();
     stop_all_subchannels();
@@ -528,6 +529,38 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeTakeReceivedFiles<'l
     })
 }
 
+/// Snapshot active and recent inbound file transfers as a JSON array (`"[]"` when empty).
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeFileTransfersJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    jni_guard(JString::default(), || {
+        let json = clone_session()
+            .map(|h| h.file_transfers_json())
+            .unwrap_or_else(|| "[]".to_string());
+        new_jstring(&mut env, &json)
+    })
+}
+
+/// Cancel an active inbound file transfer by `transfer_id`. Returns `JNI_TRUE` if cancelled.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeCancelFileTransfer<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    transfer_id: JString<'local>,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let tid = read(&mut env, &transfer_id);
+        let ok = clone_session().is_some_and(|h| h.cancel_file_transfer(&tid));
+        if ok {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
 /// Reject a desktop-initiated `PullMirror` request. Returns true if queued.
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRejectPullMirror<'local>(
@@ -653,6 +686,28 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRouteKind<'local>(
         let kind = clone_session().map(|h| h.route_kind()).unwrap_or_default();
         new_jstring(&mut env, &kind)
     })
+}
+
+/// Current control-channel round-trip time in milliseconds, or `-1` when unavailable.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRttMs(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jint {
+    jni_guard(-1, || clone_session().map(|h| h.rtt_ms()).unwrap_or(-1))
+}
+
+/// Notify the active session that device network interfaces or reachability changed.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeOnNetworkChanged(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    jni_guard((), || {
+        if let Some(sess) = clone_session() {
+            sess.on_network_changed();
+        }
+    });
 }
 
 /// Stop the session and clear the handle.

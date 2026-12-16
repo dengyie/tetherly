@@ -128,6 +128,25 @@ char *tetherly_route_kind(void);
 /** Connected peer platform ("windows", "macos", "linux", or ""). Caller must free with tetherly_string_free(). */
 char *tetherly_peer_platform(void);
 
+/** Current session round-trip time in milliseconds, or -1 when unavailable. */
+int32_t tetherly_rtt_ms(void);
+
+/** Notify the active mobile session that device network interfaces or reachability changed. */
+void tetherly_on_network_changed(void);
+
+/**
+ * Snapshot active and recent inbound file transfers as a JSON array:
+ * [{"transfer_id":String,"file_name":String,"bytes_received":u64,"total_bytes":u64,"state":String,"error":String|null}]
+ * Returns "[]" when empty. Caller must free with tetherly_string_free().
+ */
+char *tetherly_file_transfers_json(void);
+
+/**
+ * Cancel an active inbound file transfer by transfer_id and delete incomplete partial state.
+ * Returns true if an active transfer was found and cancelled.
+ */
+bool tetherly_cancel_file_transfer(const char *transfer_id);
+
 /** Queue a clipboard text update to the connected peer. Returns true if queued. */
 bool tetherly_send_clip(const char *text);
 

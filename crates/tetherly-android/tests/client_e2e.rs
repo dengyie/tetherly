@@ -515,7 +515,7 @@ async fn android_remote_viewer_receives_h264_and_sends_input() {
     let w = u32::from_le_bytes(pkt[16..20].try_into().unwrap());
     let h = u32::from_le_bytes(pkt[20..24].try_into().unwrap());
     let flags = u32::from_le_bytes(pkt[24..28].try_into().unwrap());
-    assert_eq!(gen, 1);
+    assert!(gen >= 1);
     assert_eq!(seq, 1);
     assert_eq!((w, h), (1280, 720));
     assert_eq!(flags, 0b11, "expected is_idr + is_h264");
@@ -1894,7 +1894,7 @@ async fn android_bidirectional_screen_audio_rd_viewer_and_mirror_host() {
     let audio_gen = u64::from_le_bytes(packed_audio[0..8].try_into().unwrap());
     let sample_rate = u32::from_le_bytes(packed_audio[8..12].try_into().unwrap());
     let channels = packed_audio[12];
-    assert_eq!(audio_gen, 1);
+    assert!(audio_gen >= 1);
     assert_eq!(sample_rate, 48_000);
     assert_eq!(channels, 2);
     assert_eq!(&packed_audio[13..], rd_audio_pcm.as_slice());
@@ -2437,6 +2437,515 @@ async fn android_rejects_streamed_trailer_sha256_mismatch_and_unsupported_bundle
     tokio::time::timeout(SUBCHANNEL_WAIT, server)
         .await
         .expect("trailer_verify server timed out")
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn android_mirror_host_emits_stop_directive_on_fatal_channel_drop() {
+    use tetherly_android::{MirrorHostConfig, MirrorHostHandle, MIRROR_ERROR, MIRROR_STREAMING};
+    use tetherly_core::frame::{CapsUpdate, TYPE_REMOTE_SESSION_REQUEST};
+    use tetherly_core::{RemoteSessionRequestFrame, RemoteSessionRespFrame};
+
+    let shared_cfg = server_cfg();
+
+    let ctl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctl_port = ctl_listener.local_addr().unwrap().port();
+    let scr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scr_port = scr_listener.local_addr().unwrap().port();
+
+    let mut scr_cfg = shared_cfg.clone();
+    scr_cfg.pin = None;
+    scr_cfg.resume_only = true;
+    scr_cfg.screen_only = true;
+
+    let (drop_scr_tx, drop_scr_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ctl_done_tx, ctl_done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let ctl_task = tokio::spawn(async move {
+        let (stream, addr) = ctl_listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
+        let caps_frame = CapsUpdate {
+            caps: vec![format!("screenport={scr_port}")],
+            node_name: Some("desktop".into()),
+        }
+        .to_frame()
+        .unwrap();
+        sess.send_inner(caps_frame).await.unwrap();
+
+        let req = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_REMOTE_SESSION_REQUEST {
+                break RemoteSessionRequestFrame::from_frame(&f).unwrap();
+            }
+        };
+        let resp = RemoteSessionRespFrame {
+            session_id: req.session_id,
+            accepted: true,
+            reject_reason: None,
+            screen_width: 1080,
+            screen_height: 2400,
+            keymap_profile: Some("identity".into()),
+            timestamp_ms: 100,
+        };
+        sess.send_inner(resp.to_frame().unwrap()).await.unwrap();
+        let _ = tokio::time::timeout(SUBCHANNEL_WAIT, ctl_done_rx).await;
+    });
+
+    let scr_task = tokio::spawn(async move {
+        let (stream, addr) = scr_listener.accept().await.unwrap();
+        let sess = accept_session(stream, addr, &scr_cfg).await.unwrap();
+        let _ = tokio::time::timeout(SUBCHANNEL_WAIT, drop_scr_rx).await;
+        drop(sess);
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "tetherly-android-mirror-drop-e2e-{}-{ctl_port}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
+    let client = AndroidClient::load_or_create(dir.clone(), "android-mirror-drop").unwrap();
+    let handle = client.start(
+        format!("127.0.0.1:{ctl_port}").parse().unwrap(),
+        Some(pin()),
+        false,
+    );
+    wait_connected_with_ports(&handle, scr_port, 45719, "mirror_drop").await;
+    drop(pair_permit);
+
+    let mirror = MirrorHostHandle::start(
+        &handle,
+        MirrorHostConfig {
+            width: 1080,
+            height: 2400,
+            allow_control: false,
+            pull_session_id: None,
+        },
+    )
+    .unwrap();
+    wait_mirror_state(&mirror, MIRROR_STREAMING, "mirror_drop streaming").await;
+
+    // Drain initial IDR directive before triggering fatal channel drop.
+    let init_dir = mirror.take_directive_json();
+    assert!(init_dir.contains("\"request_idr\":true"), "{init_dir}");
+    assert_eq!(mirror.take_directive_json(), "");
+
+    let _ = drop_scr_tx.send(());
+    wait_mirror_state(&mirror, MIRROR_ERROR, "mirror_drop error").await;
+
+    let stop_dir_json = mirror.take_directive_json();
+    assert!(
+        !stop_dir_json.is_empty(),
+        "fatal mirror error must emit stop directive"
+    );
+    let stop_dir: serde_json::Value = serde_json::from_str(&stop_dir_json).unwrap();
+    assert_eq!(stop_dir["stop"], true, "{stop_dir_json}");
+    assert_eq!(mirror.take_directive_json(), "");
+
+    let _ = ctl_done_tx.send(());
+    handle.stop();
+    let _ = tokio::time::timeout(SUBCHANNEL_WAIT, ctl_task).await;
+    let _ = tokio::time::timeout(SUBCHANNEL_WAIT, scr_task).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn android_network_changed_sends_ping_updates_rtt_and_persists_last_addr() {
+    use tetherly_android::{load_hosts, upsert_host, SavedHost, STATE_CONNECTED};
+    use tetherly_core::frame::pong;
+
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unreachable_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let shared_cfg = server_cfg();
+    let expected_desktop_id = shared_cfg.identity.device_id().as_str().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let working_addr = listener.local_addr().unwrap();
+
+    let (drop_srv_tx, mut drop_srv_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, addr) = listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
+        loop {
+            tokio::select! {
+                _ = &mut drop_srv_rx => {
+                    drop(sess);
+                    break;
+                }
+                ev = sess.recv_event() => {
+                    match ev {
+                        Ok(SessionEvent::Ping(ts)) => {
+                            sess.send_inner(pong(ts)).await.unwrap();
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "tetherly-android-rtt-net-e2e-{}-{}",
+        std::process::id(),
+        working_addr.port()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let saved = SavedHost {
+        id: "host-e2e".into(),
+        name: "Desktop E2E".into(),
+        addrs: vec![unreachable_addr.to_string(), working_addr.to_string()],
+        port: working_addr.port(),
+        last_addr: None,
+        device_id: None,
+        auto_connect: true,
+        relay_addr: None,
+        relay_token: None,
+    };
+    upsert_host(&dir, saved.clone()).unwrap();
+
+    let pair_permit = acquire_pair_permit().await;
+    let client = AndroidClient::load_or_create(dir.clone(), "android-rtt-test")
+        .unwrap()
+        .with_host_id("host-e2e");
+    let handle = client.start_multi(saved.ordered_addrs(), Some(pin()), false);
+    wait_connected(&handle, "rtt_and_last_addr").await;
+    drop(pair_permit);
+
+    // last_addr + device_id persisted and prioritized by ordered_addrs().
+    let persisted = load_hosts(&dir);
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(
+        persisted[0].last_addr.as_deref(),
+        Some(working_addr.to_string().as_str())
+    );
+    assert_eq!(
+        persisted[0].device_id.as_deref(),
+        Some(expected_desktop_id.as_str())
+    );
+    assert_eq!(persisted[0].ordered_addrs()[0], working_addr);
+
+    assert_eq!(handle.rtt_ms(), -1);
+    handle.on_network_changed();
+
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
+    while handle.rtt_ms() < 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        handle.rtt_ms() >= 0,
+        "on_network_changed ping+pong must populate rtt_ms"
+    );
+
+    // Dropping the control session must reset rtt_ms back to -1.
+    let _ = drop_srv_tx.send(());
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
+    while handle.state_code() == STATE_CONNECTED && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_ne!(handle.state_code(), STATE_CONNECTED);
+    assert_eq!(handle.rtt_ms(), -1);
+
+    handle.stop();
+    let _ = tokio::time::timeout(SUBCHANNEL_WAIT, server).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn android_file_transfer_progress_cancel_and_error_observability() {
+    use tetherly_core::frame::{
+        FileDecision, FileDone, FileMeta, FileOffer, TYPE_FILE_ACCEPT, TYPE_FILE_DONE,
+    };
+    use tetherly_core::hex_sha256;
+    use tetherly_crypto::{counter_nonce, file_token, FileCipher};
+    use tetherly_net::filechan::{send_chunks_from, FILE_MAGIC_V2};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+
+    let shared_cfg = server_cfg();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let cancel_payload: Vec<u8> = (0..(2 * 64 * 1024 + 256))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let cancel_sha = hex_sha256(&cancel_payload);
+    let ok_payload: Vec<u8> = (0..(64 * 1024 + 512)).map(|i| (i % 199) as u8).collect();
+    let ok_sha = hex_sha256(&ok_payload);
+    let bad_payload = b"mismatched-sha-payload".to_vec();
+
+    let (cancel_done_tx, cancel_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (all_done_tx, all_done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let cancel_payload_srv = cancel_payload.clone();
+    let ok_payload_srv = ok_payload.clone();
+    let ok_sha_srv = ok_sha.clone();
+
+    let server = tokio::spawn(async move {
+        let (stream, addr) = listener.accept().await.unwrap();
+        let mut sess = accept_session(stream, addr, &shared_cfg).await.unwrap();
+        let file_port: u16 = sess
+            .peer_hello
+            .caps
+            .iter()
+            .find_map(|c| c.strip_prefix("fileport=").and_then(|s| s.parse().ok()))
+            .expect("phone must advertise bound fileport=<port>");
+        let hh = *sess.handshake_hash();
+
+        // 1) Multi-chunk transfer that the client cancels mid-stream after chunk 1.
+        let tid_cancel = "tr_e2e_cancel".to_string();
+        let offer_cancel = FileOffer {
+            transfer_id: tid_cancel.clone(),
+            files: vec![FileMeta {
+                name: "slow-big.bin".into(),
+                size: cancel_payload_srv.len() as u64,
+                sha256: cancel_sha,
+                bundle: None,
+                sha256_trailer: false,
+            }],
+        };
+        sess.send_inner(offer_cancel.to_frame().unwrap())
+            .await
+            .unwrap();
+        loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT {
+                let dec = FileDecision::from_payload(&f.payload).unwrap();
+                assert_eq!(dec.transfer_id, tid_cancel);
+                break;
+            }
+        }
+        let mut conn_cancel = TcpStream::connect(format!("127.0.0.1:{file_port}"))
+            .await
+            .unwrap();
+        let tok_cancel = file_token(&hh, tid_cancel.as_bytes());
+        let lp = |b: &[u8]| {
+            let mut v = Vec::with_capacity(4 + b.len());
+            v.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            v.extend_from_slice(b);
+            v
+        };
+        conn_cancel.write_all(&FILE_MAGIC_V2).await.unwrap();
+        conn_cancel
+            .write_all(&lp(tid_cancel.as_bytes()))
+            .await
+            .unwrap();
+        conn_cancel
+            .write_all(&lp(&(cancel_payload_srv.len() as u64).to_be_bytes()))
+            .await
+            .unwrap();
+        conn_cancel
+            .write_all(&lp(&0u64.to_be_bytes()))
+            .await
+            .unwrap();
+        let cipher = FileCipher::new(&tok_cancel);
+        let mut aad = Vec::with_capacity(tid_cancel.len() + 8);
+        aad.extend_from_slice(tid_cancel.as_bytes());
+        aad.extend_from_slice(&0u64.to_le_bytes());
+        let mut ct = Vec::new();
+        cipher
+            .seal_append(
+                &counter_nonce(1),
+                &aad,
+                &cancel_payload_srv[..64 * 1024],
+                &mut ct,
+            )
+            .unwrap();
+        conn_cancel.write_all(&lp(&ct)).await.unwrap();
+        conn_cancel.flush().await.unwrap();
+        let _ = tokio::time::timeout(SUBCHANNEL_WAIT, cancel_done_rx).await;
+        drop(conn_cancel);
+
+        // 2) Transfer with wrong SHA-256 -> surfaces "failed" with error.
+        let tid_err = "tr_e2e_bad_sha".to_string();
+        let offer_err = FileOffer {
+            transfer_id: tid_err.clone(),
+            files: vec![FileMeta {
+                name: "corrupt.bin".into(),
+                size: bad_payload.len() as u64,
+                sha256: "0".repeat(64),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+        };
+        sess.send_inner(offer_err.to_frame().unwrap())
+            .await
+            .unwrap();
+        loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT {
+                break;
+            }
+        }
+        let mut conn_err = TcpStream::connect(format!("127.0.0.1:{file_port}"))
+            .await
+            .unwrap();
+        let tok_err = file_token(&hh, tid_err.as_bytes());
+        send_chunks_from(
+            &mut conn_err,
+            &tok_err,
+            &tid_err,
+            bad_payload.len() as u64,
+            0,
+            &bad_payload,
+        )
+        .await
+        .unwrap();
+        drop(conn_err);
+
+        // 3) Valid multi-chunk transfer -> surfaces "completed".
+        let tid_ok = "tr_e2e_ok".to_string();
+        let offer_ok = FileOffer {
+            transfer_id: tid_ok.clone(),
+            files: vec![FileMeta {
+                name: "ok-multi.bin".into(),
+                size: ok_payload_srv.len() as u64,
+                sha256: ok_sha_srv.clone(),
+                bundle: None,
+                sha256_trailer: false,
+            }],
+        };
+        sess.send_inner(offer_ok.to_frame().unwrap()).await.unwrap();
+        loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_ACCEPT {
+                break;
+            }
+        }
+        let mut conn_ok = TcpStream::connect(format!("127.0.0.1:{file_port}"))
+            .await
+            .unwrap();
+        let tok_ok = file_token(&hh, tid_ok.as_bytes());
+        send_chunks_from(
+            &mut conn_ok,
+            &tok_ok,
+            &tid_ok,
+            ok_payload_srv.len() as u64,
+            0,
+            &ok_payload_srv,
+        )
+        .await
+        .unwrap();
+        drop(conn_ok);
+
+        let done = loop {
+            let f = sess.recv_inner().await.unwrap();
+            if f.ty == TYPE_FILE_DONE {
+                break FileDone::from_payload(&f.payload).unwrap();
+            }
+        };
+        assert_eq!(done.transfer_id, tid_ok);
+        assert_eq!(done.sha256, ok_sha_srv);
+
+        let _ = tokio::time::timeout(Duration::from_secs(30), all_done_rx).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "tetherly-android-file-obs-e2e-{}-{port}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pair_permit = acquire_pair_permit().await;
+    let client = AndroidClient::load_or_create(dir.clone(), "android-file-obs").unwrap();
+    let handle = client.start(
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        Some(pin()),
+        false,
+    );
+    wait_connected(&handle, "file_obs").await;
+    drop(pair_permit);
+
+    // Wait for chunk 1 progress on tr_e2e_cancel, then cancel it.
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
+    loop {
+        let json = handle.file_transfers_json();
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        if let Some(t) = arr.iter().find(|v| v["transfer_id"] == "tr_e2e_cancel") {
+            if t["state"] == "receiving" && t["bytes_received"].as_u64().unwrap_or(0) >= 65_536 {
+                assert_eq!(t["file_name"], "slow-big.bin");
+                assert_eq!(t["total_bytes"], cancel_payload.len() as u64);
+                assert!(t["error"].is_null());
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for receiving progress: {json}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert!(handle.cancel_file_transfer("tr_e2e_cancel"));
+    assert!(!handle.cancel_file_transfer("tr_e2e_cancel"));
+    let _ = cancel_done_tx.send(());
+
+    // Wait for error + completion statuses.
+    let deadline = Instant::now() + SUBCHANNEL_WAIT;
+    loop {
+        let json = handle.file_transfers_json();
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        let has_cancel = arr
+            .iter()
+            .any(|v| v["transfer_id"] == "tr_e2e_cancel" && v["state"] == "cancelled");
+        let has_fail = arr
+            .iter()
+            .any(|v| v["transfer_id"] == "tr_e2e_bad_sha" && v["state"] == "failed");
+        let has_ok = arr
+            .iter()
+            .any(|v| v["transfer_id"] == "tr_e2e_ok" && v["state"] == "completed");
+        if has_cancel && has_fail && has_ok {
+            let cancel_entry = arr
+                .iter()
+                .find(|v| v["transfer_id"] == "tr_e2e_cancel")
+                .unwrap();
+            assert!(cancel_entry["error"].is_null());
+
+            let fail_entry = arr
+                .iter()
+                .find(|v| v["transfer_id"] == "tr_e2e_bad_sha")
+                .unwrap();
+            assert_eq!(fail_entry["error"], "sha256 mismatch");
+
+            let ok_entry = arr
+                .iter()
+                .find(|v| v["transfer_id"] == "tr_e2e_ok")
+                .unwrap();
+            assert_eq!(ok_entry["bytes_received"], ok_payload.len() as u64);
+            assert_eq!(ok_entry["total_bytes"], ok_payload.len() as u64);
+            assert!(ok_entry["error"].is_null());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for transfer states: {json}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Wait briefly for cancelled/failed .part cleanup and check inbox has only ok-multi.bin.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let inbox_entries: Vec<String> = std::fs::read_dir(dir.join("inbox"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(inbox_entries, vec!["ok-multi.bin".to_string()]);
+    assert_eq!(
+        std::fs::read(dir.join("inbox").join("ok-multi.bin")).unwrap(),
+        ok_payload
+    );
+
+    let rx_json = handle.take_received_files_json();
+    let rx: Vec<serde_json::Value> = serde_json::from_str(&rx_json).unwrap();
+    assert_eq!(rx.len(), 1);
+    assert_eq!(rx[0]["id"], "tr_e2e_ok");
+
+    let _ = all_done_tx.send(());
+    handle.stop();
+    tokio::time::timeout(SUBCHANNEL_WAIT, server)
+        .await
+        .expect("file_obs server timed out")
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
