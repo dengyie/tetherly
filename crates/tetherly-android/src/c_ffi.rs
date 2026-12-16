@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Canonical C-ABI (`tetherly_mobile.h`) for iOS / Swift and other native hosts.
-//! Matches all 45 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
+//! Matches all 49 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -351,7 +351,8 @@ pub extern "C" fn tetherly_attach_host(
                     &cfg.device_name,
                     &cfg.platform,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+                .with_host_id(&host.id);
                 stop_all_subchannels();
                 take_and_stop(&SESSION, |old| old.stop());
                 let handle = client.start_multi_with_relay(addrs, relay, pin_digits, false);
@@ -456,6 +457,53 @@ pub extern "C" fn tetherly_peer_platform() -> *mut c_char {
                 .and_then(|h| h.peer_platform())
                 .unwrap_or_default();
             string_to_c(&plat)
+        },
+    )
+}
+
+/// Current session round-trip time in milliseconds, or `-1` when unavailable.
+#[no_mangle]
+pub extern "C" fn tetherly_rtt_ms() -> i32 {
+    ffi_guard(|| -1, || clone_session().map(|h| h.rtt_ms()).unwrap_or(-1))
+}
+
+/// Notify the active session that device network interfaces or reachability changed.
+#[no_mangle]
+pub extern "C" fn tetherly_on_network_changed() {
+    ffi_guard(
+        || (),
+        || {
+            if let Some(sess) = clone_session() {
+                sess.on_network_changed();
+            }
+        },
+    );
+}
+
+/// Snapshot active and recent inbound file transfers as a JSON array (`"[]"` when empty).
+#[no_mangle]
+pub extern "C" fn tetherly_file_transfers_json() -> *mut c_char {
+    ffi_guard(
+        || string_to_c("[]"),
+        || {
+            let json = clone_session()
+                .map(|h| h.file_transfers_json())
+                .unwrap_or_else(|| "[]".to_string());
+            string_to_c(&json)
+        },
+    )
+}
+
+/// Cancel an active inbound file transfer by `transfer_id`. Returns `true` if cancelled.
+#[no_mangle]
+pub extern "C" fn tetherly_cancel_file_transfer(transfer_id: *const c_char) -> bool {
+    ffi_guard(
+        || false,
+        || {
+            let Ok(tid) = read_cstr_required(transfer_id, "transfer_id") else {
+                return false;
+            };
+            clone_session().is_some_and(|h| h.cancel_file_transfer(&tid))
         },
     )
 }
@@ -982,6 +1030,12 @@ mod tests {
         assert_eq!(take_c_str(tetherly_peer_platform()), "");
         assert_eq!(take_c_str(tetherly_list_hosts()), "[]");
         assert_eq!(take_c_str(tetherly_take_received_files_json()), "");
+        assert_eq!(take_c_str(tetherly_file_transfers_json()), "[]");
+        assert_eq!(tetherly_rtt_ms(), -1);
+        tetherly_on_network_changed();
+        assert!(!tetherly_cancel_file_transfer(ptr::null()));
+        let missing_tid = CString::new("missing").unwrap();
+        assert!(!tetherly_cancel_file_transfer(missing_tid.as_ptr()));
         assert_eq!(take_c_str(tetherly_local_device_id()), "");
         assert!(!tetherly_send_clip(ptr::null()));
         assert!(!tetherly_reject_pull_mirror(ptr::null(), ptr::null()));
@@ -1078,6 +1132,10 @@ mod tests {
             take_c_str(tetherly_attach_host(host_json.as_ptr(), good_pin.as_ptr())),
             ""
         );
+        assert_eq!(tetherly_rtt_ms(), -1);
+        assert_eq!(take_c_str(tetherly_file_transfers_json()), "[]");
+        assert!(!tetherly_cancel_file_transfer(missing_tid.as_ptr()));
+        tetherly_on_network_changed();
         tetherly_detach();
         assert_eq!(tetherly_state(), STATE_IDLE);
 

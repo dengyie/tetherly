@@ -39,6 +39,23 @@ const INPUT_QUEUE_SOFT_CAP: usize = 512;
 const TEXT_SEND_MAX_CHARS: usize = 1024;
 
 static NEXT_RD_SID: AtomicU64 = AtomicU64::new(1);
+static NEXT_H264_GEN: AtomicU64 = AtomicU64::new(0);
+static NEXT_AUDIO_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn next_monotonic_gen(counter: &AtomicU64, queue_next_gen: &mut u64) -> u64 {
+    let mut prev = counter.load(Ordering::Acquire);
+    loop {
+        let base = prev.max(*queue_next_gen);
+        let next = base.saturating_add(1);
+        match counter.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                *queue_next_gen = next;
+                return next;
+            }
+            Err(actual) => prev = actual,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct H264Unit {
@@ -51,11 +68,20 @@ struct H264Unit {
     data: Vec<u8>,
 }
 
-#[derive(Default)]
 struct H264Queue {
     frames: VecDeque<H264Unit>,
     next_gen: u64,
     discontinuity: bool,
+}
+
+impl Default for H264Queue {
+    fn default() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            next_gen: NEXT_H264_GEN.load(Ordering::Acquire),
+            discontinuity: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -66,10 +92,18 @@ struct AudioUnit {
     pcm: Vec<u8>,
 }
 
-#[derive(Default)]
 struct AudioQueue {
     chunks: VecDeque<AudioUnit>,
     next_gen: u64,
+}
+
+impl Default for AudioQueue {
+    fn default() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            next_gen: NEXT_AUDIO_GEN.load(Ordering::Acquire),
+        }
+    }
 }
 
 struct ViewerShared {
@@ -411,7 +445,9 @@ fn preset_to_control_msg(preset: &str) -> Result<ControlMsg, String> {
         "smooth" => (2, 75, 30, 2, 1500, 40),
         "balanced" => (2, 100, 30, 1, 2500, 34),
         "sharp" => (2, 100, 30, 1, 4500, 26),
-        "lossless" => (1, 100, 24, 1, 0, 0),
+        // Mobile RD viewer only decodes H.264 Annex-B (`SCREEN_COMPRESS_H264`), so keep
+        // `"lossless"` on high-fidelity H.264 instead of Zstd (which would drop all frames).
+        "lossless" => (2, 100, 30, 1, 12_000, 14),
         other => {
             return Err(format!(
                 "unknown remote preset '{other}' (expected auto|ultra_smooth|smooth|balanced|sharp|lossless)"
@@ -811,6 +847,71 @@ async fn run_viewer(
     notify_media_waiters(&shared);
 }
 
+fn push_h264_unit(
+    shared: &ViewerShared,
+    seq: u64,
+    width: u32,
+    height: u32,
+    gap: bool,
+    data: Vec<u8>,
+) -> bool {
+    if width > 0 && height > 0 {
+        let mut sz = shared.screen_size.lock().unwrap_or_else(|e| e.into_inner());
+        if *sz != (width, height) {
+            *sz = (width, height);
+        }
+    }
+    let is_idr = h264_annex_b_is_idr(&data);
+    let mut overflow_keyframe = false;
+    {
+        let mut q = shared.h264.lock().unwrap_or_else(|e| e.into_inner());
+        if q.frames.len() >= H264_FIFO_CAP {
+            q.frames.retain(|f| f.is_idr);
+            if q.frames.len() >= H264_FIFO_CAP {
+                q.frames.pop_front();
+            }
+            q.discontinuity = true;
+            overflow_keyframe = true;
+        }
+        if gap && !is_idr {
+            q.discontinuity = true;
+        }
+        if is_idr {
+            q.discontinuity = false;
+        }
+        let gen = next_monotonic_gen(&NEXT_H264_GEN, &mut q.next_gen);
+        let discont = q.discontinuity;
+        q.frames.push_back(H264Unit {
+            gen,
+            seq,
+            width,
+            height,
+            is_idr,
+            discontinuity: discont,
+            data,
+        });
+    }
+    shared.h264_cv.notify_all();
+    overflow_keyframe
+}
+
+fn push_audio_unit(shared: &ViewerShared, audio: ScreenAudioFrame) {
+    {
+        let mut q = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
+        if q.chunks.len() >= AUDIO_FIFO_CAP {
+            q.chunks.pop_front();
+        }
+        let gen = next_monotonic_gen(&NEXT_AUDIO_GEN, &mut q.next_gen);
+        q.chunks.push_back(AudioUnit {
+            gen,
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
+            pcm: audio.pcm,
+        });
+    }
+    shared.audio_cv.notify_all();
+}
+
 async fn deliver_screen_frame(
     shared: &ViewerShared,
     screen_sess: &mut ActiveSession,
@@ -826,45 +927,14 @@ async fn deliver_screen_frame(
 
     let mut overflow_keyframe = false;
     if sf.codec_tag == SCREEN_COMPRESS_H264 {
-        let w = sf.rect.w as u32;
-        let h = sf.rect.h as u32;
-        if w > 0 && h > 0 {
-            let mut sz = shared.screen_size.lock().unwrap_or_else(|e| e.into_inner());
-            if *sz != (w, h) {
-                *sz = (w, h);
-            }
-        }
-        let is_idr = h264_annex_b_is_idr(&sf.bytes);
-        {
-            let mut q = shared.h264.lock().unwrap_or_else(|e| e.into_inner());
-            if q.frames.len() >= H264_FIFO_CAP {
-                q.frames.retain(|f| f.is_idr);
-                if q.frames.len() >= H264_FIFO_CAP {
-                    q.frames.pop_front();
-                }
-                q.discontinuity = true;
-                overflow_keyframe = true;
-            }
-            if gap && !is_idr {
-                q.discontinuity = true;
-            }
-            if is_idr {
-                q.discontinuity = false;
-            }
-            q.next_gen = q.next_gen.saturating_add(1);
-            let gen = q.next_gen;
-            let discont = q.discontinuity;
-            q.frames.push_back(H264Unit {
-                gen,
-                seq: sf.seq,
-                width: w,
-                height: h,
-                is_idr,
-                discontinuity: discont,
-                data: sf.bytes,
-            });
-        }
-        shared.h264_cv.notify_all();
+        overflow_keyframe = push_h264_unit(
+            shared,
+            sf.seq,
+            sf.rect.w as u32,
+            sf.rect.h as u32,
+            gap,
+            sf.bytes,
+        );
     }
     if gap || overflow_keyframe {
         if let Ok(kf) = ControlMsg::KeyframeRequest.to_frame() {
@@ -900,23 +970,7 @@ async fn handle_screen_frame(
             Err(e) => warn!(%e, "malformed screen displays frame dropped"),
         },
         TYPE_SCREEN_AUDIO => match ScreenAudioFrame::from_frame(&frame) {
-            Ok(audio) => {
-                {
-                    let mut q = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
-                    if q.chunks.len() >= AUDIO_FIFO_CAP {
-                        q.chunks.pop_front();
-                    }
-                    q.next_gen = q.next_gen.saturating_add(1);
-                    let gen = q.next_gen;
-                    q.chunks.push_back(AudioUnit {
-                        gen,
-                        sample_rate: audio.sample_rate,
-                        channels: audio.channels,
-                        pcm: audio.pcm,
-                    });
-                }
-                shared.audio_cv.notify_all();
-            }
+            Ok(audio) => push_audio_unit(shared, audio),
             Err(e) => warn!(%e, "malformed screen audio frame dropped"),
         },
         TYPE_SCREEN_FRAME => match assembler.push(&frame) {
@@ -1050,5 +1104,137 @@ mod tests {
             });
             assert!(t1.elapsed() < Duration::from_secs(1));
         }
+    }
+
+    #[test]
+    fn all_accepted_presets_emit_h264_within_bounds() {
+        for preset in [
+            "",
+            "auto",
+            "AUTO",
+            " ultra_smooth ",
+            "smooth",
+            "balanced",
+            "sharp",
+            "lossless",
+            "LOSSLESS",
+        ] {
+            let msg = preset_to_control_msg(preset).unwrap_or_else(|e| {
+                panic!("preset '{preset}' should succeed: {e}");
+            });
+            match msg {
+                ControlMsg::SetStreamEncoder {
+                    codec,
+                    scale_pct,
+                    fps,
+                    profile,
+                    bitrate_kbps,
+                    qp_max,
+                } => {
+                    assert_eq!(codec, 2, "preset '{preset}' must emit H.264 codec==2");
+                    assert!(
+                        (25..=100).contains(&scale_pct),
+                        "preset '{preset}' scale_pct={scale_pct}"
+                    );
+                    assert!((5..=60).contains(&fps), "preset '{preset}' fps={fps}");
+                    assert!(
+                        (1..=2).contains(&profile),
+                        "preset '{preset}' profile={profile}"
+                    );
+                    assert!(
+                        (200..=20_000).contains(&bitrate_kbps),
+                        "preset '{preset}' bitrate_kbps={bitrate_kbps}"
+                    );
+                    assert!(
+                        (10..=51).contains(&qp_max),
+                        "preset '{preset}' qp_max={qp_max}"
+                    );
+                }
+                other => panic!("unexpected ControlMsg for '{preset}': {other:?}"),
+            }
+        }
+        assert!(preset_to_control_msg("zstd").is_err());
+    }
+
+    #[test]
+    fn h264_and_audio_generations_are_monotonic_across_restarts() {
+        use tetherly_core::AUDIO_CODEC_PCM_S16LE;
+
+        let idr = vec![0u8, 0, 0, 1, 0x65, 0x88, 0x84];
+        let v1 = make_test_viewer(RD_CONTROLLING);
+        let mut last_h264_gen = 0u64;
+        for seq in 1..=20u64 {
+            assert!(!push_h264_unit(
+                &v1.shared,
+                seq,
+                1280,
+                720,
+                false,
+                idr.clone()
+            ));
+            let pkt = v1.poll_h264_packed(last_h264_gen, Duration::from_millis(50));
+            assert!(pkt.len() > 28);
+            let gen = u64::from_le_bytes(pkt[0..8].try_into().unwrap());
+            assert!(gen > last_h264_gen);
+            last_h264_gen = gen;
+        }
+
+        let mut last_audio_gen = 0u64;
+        for seq in 1..=15u64 {
+            push_audio_unit(
+                &v1.shared,
+                ScreenAudioFrame {
+                    seq,
+                    pts_us: seq * 20_000,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    codec: AUDIO_CODEC_PCM_S16LE,
+                    pcm: vec![1, 2, 3, 4],
+                },
+            );
+            let pkt = v1.poll_audio(last_audio_gen, 50).expect("audio chunk");
+            let gen = u64::from_le_bytes(pkt[0..8].try_into().unwrap());
+            assert!(gen > last_audio_gen);
+            last_audio_gen = gen;
+        }
+        v1.stop();
+
+        // Simulate restart: new viewer initializes queues from process-wide monotonic counters.
+        let v2 = make_test_viewer(RD_CONTROLLING);
+        assert!(
+            v2.shared.h264.lock().unwrap().next_gen >= last_h264_gen,
+            "new viewer h264 next_gen must not reset behind previous session"
+        );
+        assert!(
+            v2.shared.audio.lock().unwrap().next_gen >= last_audio_gen,
+            "new viewer audio next_gen must not reset behind previous session"
+        );
+
+        assert!(!push_h264_unit(&v2.shared, 1, 1280, 720, false, idr));
+        let pkt2 = v2.poll_h264_packed(last_h264_gen, Duration::from_millis(50));
+        assert!(
+            pkt2.len() > 28,
+            "first H.264 frame after restart must not be dropped by last_h264_gen={last_h264_gen}"
+        );
+        let gen2 = u64::from_le_bytes(pkt2[0..8].try_into().unwrap());
+        assert!(gen2 > last_h264_gen);
+
+        push_audio_unit(
+            &v2.shared,
+            ScreenAudioFrame {
+                seq: 1,
+                pts_us: 20_000,
+                sample_rate: 48_000,
+                channels: 2,
+                codec: AUDIO_CODEC_PCM_S16LE,
+                pcm: vec![5, 6, 7, 8],
+            },
+        );
+        let audio2 = v2
+            .poll_audio(last_audio_gen, 50)
+            .expect("first audio chunk after restart must not be dropped");
+        let audio_gen2 = u64::from_le_bytes(audio2[0..8].try_into().unwrap());
+        assert!(audio_gen2 > last_audio_gen);
+        v2.stop();
     }
 }

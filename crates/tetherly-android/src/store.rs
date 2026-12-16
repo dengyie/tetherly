@@ -15,6 +15,8 @@ pub const IDENTITY_FILE: &str = "identity.bin";
 pub const TRUST_FILE: &str = "trusted.json";
 pub const HOSTS_FILE: &str = "hosts.json";
 
+static HOSTS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedHost {
     pub id: String,
@@ -332,6 +334,7 @@ pub fn save_hosts(dir: &Path, hosts: &[SavedHost]) -> Result<(), StoreError> {
 }
 
 pub fn upsert_host(dir: &Path, host: SavedHost) -> Result<Vec<SavedHost>, StoreError> {
+    let _io_guard = HOSTS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut hosts = load_hosts(dir);
     if let Some(pos) = hosts.iter().position(|h| h.id == host.id) {
         hosts[pos] = host;
@@ -343,10 +346,82 @@ pub fn upsert_host(dir: &Path, host: SavedHost) -> Result<Vec<SavedHost>, StoreE
 }
 
 pub fn delete_host(dir: &Path, id: &str) -> Result<Vec<SavedHost>, StoreError> {
+    let _io_guard = HOSTS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut hosts = load_hosts(dir);
     hosts.retain(|h| h.id != id);
     save_hosts(dir, &hosts)?;
     Ok(hosts)
+}
+
+/// Persist `last_addr` (for direct routes) and backfill `device_id` (when absent)
+/// for the matching saved host upon a successful control connection.
+/// Returns `Ok(true)` if `hosts.json` was updated on disk.
+pub fn update_host_connection(
+    dir: &Path,
+    host_id: Option<&str>,
+    peer_device_id: Option<&str>,
+    direct_addr: Option<SocketAddr>,
+) -> Result<bool, StoreError> {
+    let _io_guard = HOSTS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hosts = load_hosts(dir);
+    if hosts.is_empty() {
+        return Ok(false);
+    }
+
+    let clean_host_id = host_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_peer_id = peer_device_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let matched_idx = if let Some(hid) = clean_host_id {
+        hosts.iter().position(|h| h.id == hid)
+    } else if let Some(pid) = clean_peer_id {
+        hosts
+            .iter()
+            .position(|h| h.device_id.as_deref().map(str::trim) == Some(pid))
+            .or_else(|| {
+                let sa = direct_addr?;
+                hosts.iter().position(|h| {
+                    let existing_id = h
+                        .device_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    existing_id.is_none() && h.ordered_addrs().contains(&sa)
+                })
+            })
+    } else if let Some(sa) = direct_addr {
+        hosts.iter().position(|h| h.ordered_addrs().contains(&sa))
+    } else {
+        None
+    };
+
+    let Some(idx) = matched_idx else {
+        return Ok(false);
+    };
+
+    let mut changed = false;
+    if let Some(sa) = direct_addr {
+        let addr_str = sa.to_string();
+        if hosts[idx].last_addr.as_deref() != Some(addr_str.as_str()) {
+            hosts[idx].last_addr = Some(addr_str);
+            changed = true;
+        }
+    }
+    if let Some(pid) = clean_peer_id {
+        let missing_dev_id = hosts[idx]
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        if missing_dev_id {
+            hosts[idx].device_id = Some(pid.to_string());
+            changed = true;
+        }
+    }
+    if changed {
+        save_hosts(dir, &hosts)?;
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -488,5 +563,62 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         let roundtrip = SavedHost::from_json_value(&value[0]).unwrap();
         assert_eq!(roundtrip.relay_addr, host2.relay_addr);
+    }
+
+    #[test]
+    fn update_host_connection_persists_last_addr_and_backfills_device_id() {
+        let dir =
+            std::env::temp_dir().join(format!("tetherly-android-host-conn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // No hosts.json yet -> no-op, does not create file.
+        let updated = update_host_connection(
+            &dir,
+            Some("h1"),
+            Some("tdev_desktop"),
+            Some("192.168.1.51:45717".parse().unwrap()),
+        )
+        .unwrap();
+        assert!(!updated);
+        assert!(!dir.join(HOSTS_FILE).exists());
+
+        let host = SavedHost {
+            id: "h1".into(),
+            name: "Desktop".into(),
+            addrs: vec!["192.168.1.50".into(), "192.168.1.51".into()],
+            port: 45717,
+            last_addr: None,
+            device_id: None,
+            auto_connect: true,
+            relay_addr: Some("relay.example.com:45721".into()),
+            relay_token: None,
+        };
+        upsert_host(&dir, host).unwrap();
+
+        // Direct connection updates last_addr and backfills device_id.
+        let sa_51: SocketAddr = "192.168.1.51:45717".parse().unwrap();
+        assert!(update_host_connection(&dir, None, Some("tdev_desktop"), Some(sa_51)).unwrap());
+
+        let hosts = load_hosts(&dir);
+        assert_eq!(hosts[0].last_addr.as_deref(), Some("192.168.1.51:45717"));
+        assert_eq!(hosts[0].device_id.as_deref(), Some("tdev_desktop"));
+        // Subsequent launch prioritizes working IP first.
+        assert_eq!(
+            hosts[0].ordered_addrs(),
+            vec![
+                "192.168.1.51:45717".parse::<SocketAddr>().unwrap(),
+                "192.168.1.50:45717".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        // Relay connection (direct_addr = None) preserves existing last_addr and reports unchanged.
+        assert!(!update_host_connection(&dir, Some("h1"), Some("tdev_desktop"), None).unwrap());
+        let hosts_after_relay = load_hosts(&dir);
+        assert_eq!(
+            hosts_after_relay[0].last_addr.as_deref(),
+            Some("192.168.1.51:45717")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
