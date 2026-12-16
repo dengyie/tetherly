@@ -26,13 +26,17 @@
 - [x] 已核验快照 `f41383d` 的 [main CI 48973280784](https://github.com/dengyie/tetherly/actions/runs/48973280784) 七项成功；Android JNI/JVM/debug APK、iOS simulator/C ABI/Swift、三桌面平台、frontend 和 deny 均覆盖。
 - [x] `v0.6.13` 发布与四端部署历史证据保存在 [release 记录](../../releases/v0.6.13.md)。上述 TLS/Android 代码尚未形成新 Release；已核验的旧部署不能证明新代码现场可用。
 
-## Wave 0–4 执行与核验基线（2026-12-13）
+## Wave 0–4 及后续稳定化波次执行与核验基线（2026-12-16）
 
 - [x] **Wave 0（`v0.6.14` 跨平台现场验证）：** `v0.6.14`（`4475976` / annotated tag `dce6ebd` / release workflow `49014596408`，详见 [`releases/v0.6.14.md`](../../releases/v0.6.14.md)）已完成跨平台现场核验——Windows（`home-win`、`laptop-win`、`cucloud-win`）执行 `verify_cross_platform_smoke.sh --win` 均 `19/19 PASS`（Daemon 以 `LocalSystem` / Session 1 运行，tray 交互/服务检查通过，`easytier-core` & `komari-agent` 保持完整）；`mac-local` 实机运行 `tetherly` PID `88191`、RSS ~22–23 MB、辅助功能 TCC 已授权、3 个对端在线，用户现场验证菜单栏 popover 在全屏 Chrome 上直接渲染于全屏空间而不切回桌面。
 - [x] **Wave 1（`fix/security-integrity-p0`，[PR #77](https://github.com/dengyie/tetherly/pull/77) — 已合入）：** squash SHA `984c281be61ea2d724d49b0c4afe5ad24045ebd0`，合入于 `2026-12-13T13:21:21Z`。加固 Windows `LocalSystem` AirPlay/updater、移动端 SHA-256/deep-link/iOS 密钥存储与 C-ABI 内存安全；GitHub CI `49113115685`（PR）与 `49113109219`（push）全部 7 项作业（`frontend`、`ubuntu-latest`、`windows-latest`、`macos-latest`、`android`、`ios`、`deny`）+ GitGuardian 通过。
 - [x] **Wave 2（`fix/core-relay-mobile-stability-p1`，[PR #78](https://github.com/dengyie/tetherly/pull/78) — 已合入）：** squash SHA `cb2bb2229576c5044ca9bcd34a8d18ddd35599ba`，合入于 `2026-12-13T14:45:37Z`。加固 relay、pairing/block 竞态、`screen_stream`、`bundle`、Cargo 平台 gating 与 Android Pro/encoder/MainActivity 稳定性；GitHub CI `49121828909`（PR）与 `49121822608`（push）全部 7 项作业 + GitGuardian 通过。
-- [x] **Wave 3（`fix/desktop-shell-frontend-p1`，[PR #79](https://github.com/dengyie/tetherly/pull/79) — 已合入）：** squash SHA `3fe344f4cdd7b86c2df914ef463777df4c40088`，合入于 `2026-12-13T15:48:56Z`。加固 Tauri IPC、SSE 重连与 Svelte 远程控制器；本地 `pnpm check`（0 errors/0 warnings）、`pnpm test`（22 files / 213 tests）、`cargo clippy -p tetherly-shell`（0 warnings）、`cargo test -p tetherly-shell`（110 tests）通过；GitHub CI `49127020513`（PR）与 `49127008519`（push，其中 `windows-latest` 因 `phase5.rs` 瞬时超时重跑后通过）全部 7 项作业 + GitGuardian 通过。
-- [ ] **Wave 4（`chore/ci-deploy-hardening-and-status` — 当前分支，待 PR 与合入）：** CI 权限/pinning/门禁、`.dockerignore`、Windows/macOS 部署脚本加固（`%ProgramData%\Tetherly\updates`、`Get-DaemonAuthHeaders`、`ps_quote()`、macOS 原子替换与 viewer 校验 fail-closed）以及状态/计划文档同步；尚未提 PR 与合入（不预设 PR 编号）。说明：PR #76 已将工作区版本同步至 `0.6.15`，但 `v0.6.15` 未完成 Release 与现场部署核验，当前仍以 `v0.6.14` 为已验证发布/部署基线。
+- [x] **Wave 3（`fix/desktop-shell-frontend-p1`，[PR #79](https://github.com/dengyie/tetherly/pull/79) — 已合入）：** squash SHA `3fe344f4cdd7b86c2df914ef463777df74c40088`，合入于 `2026-12-13T15:48:56Z`。加固 Tauri IPC、SSE 重连与 Svelte 远程控制器；本地 `pnpm check`（0 errors/0 warnings）、`pnpm test`（22 files / 213 tests）、`cargo clippy -p tetherly-shell`（0 warnings）、`cargo test -p tetherly-shell`（110 tests）通过；GitHub CI `49127020513`（PR）与 `49127008519`（push，其中 `windows-latest` 因 `phase5.rs` 瞬时超时重跑后通过）全部 7 项作业 + GitGuardian 通过。
+- [x] **Wave 4（`chore/ci-deploy-hardening-and-status`，[PR #80](https://github.com/dengyie/tetherly/pull/80) — 已合入）：** squash SHA `f5e7582c47ad7382dcff2d76f6291fa7cda029d9`，合入于 `2026-12-13T16:15:52Z`。完成 CI 权限/pinning/门禁、`.dockerignore`、Windows/macOS 部署脚本加固（`%ProgramData%\Tetherly\updates`、`Get-DaemonAuthHeaders`、`ps_quote()`、macOS 原子替换与 viewer 校验 fail-closed）以及状态/计划文档同步。
+- [x] **后续稳定化（[PR #81](https://github.com/dengyie/tetherly/pull/81) — 已合入）：** squash SHA `dbc228a0b11f01d34fac455d09f15cb8c3dba92b`，合入于 `2026-12-14T00:26:13Z`。修复 macOS WKWebView 工具栏点击与移动端左键拖拽/DeviceAction 释放滞留。
+- [x] **框选与输入注入优化（[PR #85](https://github.com/dengyie/tetherly/pull/85) — 已合入并发布 `v0.6.16`）：** squash SHA `c88e1e063ef5ca1bee11a7e66dc6a5216bca9066`，合入于 `2026-12-16T09:53:08Z`（[`releases/v0.6.16.md`](../../releases/v0.6.16.md)，GitHub Release 于 `2026-12-16T10:24:21Z` 发布），优化 Windows `SendInput` 退化自适应快路径、三层滚轮合并与 macOS 采集降 IPC 并将工作区版本升至 `0.6.16`。
+- [x] **全面 Review P0–P2 根因修复（[PR #84](https://github.com/dengyie/tetherly/pull/84) & [PR #82](https://github.com/dengyie/tetherly/pull/82) — 已合入）：** PR #84（squash SHA `a197b0136d45a73d22096b3256a9a562873a7cf8`）与 PR #82（squash SHA `7cdab08c3a1e95e1e610ce647c6d9dc195bf6f77`）均已在本地全量校验及 GitHub 15/15 CI 通过后合入 `main`（覆盖 macOS 双应用升级隔离与重签、NTFS/ACL 加固、AirPlay 权限与 RTP 上界、iOS socket 管道与非阻塞标志、部署与 CI workflow 加固、桌面鼠标位掩码与悬浮窗冷启动队列）。
+- [ ] **当前稳定化波次（[PR #83](https://github.com/dengyie/tetherly/pull/83)，`fix/p1-p2-android-stability-and-consent` — 已变基待合入）：** 加固 Android MediaProjection/PullMirror 授权状态机与同中继 `hostId` 区分、Pro 专用剪贴板 `HandlerThread` 消解死锁及非阻塞 `isReady()`/异步应用启动/held-key 与锁屏同步/`ACTION_POINTER_UP` 压感、ScreenEncoder/ProjectionService/Accessibility 生命周期与超时保护、`AndroidUpdater` 分代 `.part` 清理与 `.sha256` sidecar 缓存校验，并同步状态、长期计划与 `deploy/relay/README.md` 文档。说明：`v0.6.16`（`c88e1e0`）早于 PR #84/#82/#83 发布，上述修复将在 `v0.6.17` 打包发布；升级现有 macOS `v0.6.14`–`v0.6.16` 宿主前须先关闭 `auto_install` 并通过 `deploy.sh`/手工过渡，避免旧版 `updater.rs` 覆盖 `/Applications/Tetherly.app`。
 - **未执行手工硬件门禁（保持 OPEN）：** Relay TLS staging 现场演练（`scripts/verify_relay_tls_staging.sh` 仅在 `mac-local` 完成语法检查）、实体 Android 设备硬件 smoke / APK sideload 测试、CoreAudio / loopback 实时音频采样验证。
 - **运维备注：** `mac-local` 主机仍存在过期 `gh auth`（401）以及 5 个未推送的旧 `v0.6.4` 提交（保持未动）。
 
@@ -102,13 +106,13 @@ PR #73（merge `28ed5bb`）新增 TLS listener 回滚与 token 脱敏集成测�
 
 **配对入口：** `android/app/src/main/java/app/tetherly/QrCodeScanner.kt`、`android/app/src/test/java/app/tetherly/QrPayloadDecoderTest.kt`、`crates/tetherly-android/src/qr.rs`、`crates/tetherly-android/src/store.rs`、`client/src/lib/ui/PairingModal.svelte`。
 
-- [ ] 建立设备矩阵：Android 版本、相机可用/不可用、权限拒绝、LAN/relay-only、APK SHA 与日期（当前 **实体 Android 设备硬件 smoke / APK sideload 测试仍未执行，保持 OPEN**）。LAN/相机项可先做，TLS relay-only 行依赖阶段 2。Wave 1 PR #77（`984c281`）与 Wave 2 PR #78（`cb2bb22`）已加固移动端 SHA-256/deep-link/C-ABI/Pro/encoder/MainActivity 并通过 Android CI，但不替代实体硬件验证。
+- [ ] 建立设备矩阵：Android 版本、相机可用/不可用、权限拒绝、LAN/relay-only、APK SHA 与日期（当前 **实体 Android 设备硬件 smoke / APK sideload 测试仍未执行，保持 OPEN**）。LAN/相机项可先做，TLS relay-only 行依赖阶段 2。Wave 1 PR #77（`984c281`）、Wave 2 PR #78（`cb2bb22`）、PR #81（`dbc228a`）与当前稳定化波次已加固移动端 SHA-256/deep-link/C-ABI/投屏授权状态机/Pro/encoder/MainActivity，但不替代实体硬件验证。
 - [ ] 实测扫码或手动/深链输入 → 保存主机 → 连接 → 关闭/重启 → 恢复连接；重扫同 `device_id` 更新原主机，token 只记录持久化是否成功。
 - [ ] 拒绝相机权限并验证 fallback；非法 authority、端口、PIN、缺 direct/relay 地址应由 Rust parser 拒绝；错误反馈不泄露凭据。
 
 **Pro 入口：** `android/app/src/main/java/app/tetherly/pro/ProEngineManager.kt`（`ProSessionCoordinator`）、`android/app/src/main/java/app/tetherly/pro/TetherlyProService.kt`、`android/app/src/test/java/app/tetherly/pro/ProInputDispatcherTest.kt`。
 
-- [x] PR #66 已实现共享释放出口、Enter 清零、Binder death、虚拟屏销毁前释放与中途注入失败回归；Android CI 已通过。
+- [x] PR #66 已实现共享释放出口、Enter 清零、Binder death、虚拟屏销毁前释放与中途注入失败回归（PR #81 与当前稳定化波次补充 DeviceAction held-key、锁屏同步、剪贴板防死锁与 `ACTION_POINTER_UP` 压感加固/回归）。
 - [ ] 在实体 Shizuku 设备分别保持按键、鼠标按钮和多点触控，再触发远端 Leave、Binder death、会话替换和重连；记录释放顺序、seat 恢复与新会话不继承旧状态。
 - [ ] 若失败，用可控 Binder/dispatcher 边界建立红测试再修复；不在 cleanup 增加固定延迟。JVM stub 可以验证顺序，不能替代真实系统输入释放证据。
 
@@ -126,7 +130,7 @@ gradle :app:assembleDebug --no-daemon --stacktrace
 
 **入口：** `android/app/src/main/java/app/tetherly/AndroidUpdater.kt` 与 `android/app/src/test/java/app/tetherly/AndroidUpdaterTest.kt`。
 
-- [x] PR #67（及 Wave 1 PR #77 / Wave 2 PR #78 加固）已覆盖取消、断网、截断响应、重复触发、并发任务状态与 `.part` 清理；Android CI 已通过。
+- [x] PR #67（及 Wave 1 PR #77 / Wave 2 PR #78 与当前分代 `.part` 并发清理 / `.sha256` sidecar 校验加固）已覆盖取消、断网、截断响应、重复触发、并发任务状态、损坏缓存拒绝与 `.part` 清理。
 - [ ] 至少一台实体 Android 上执行检查前取消、下载中取消、断网、响应截断、双击触发、失败后重试和安装前退出（**实体设备验证与 APK sideload smoke 仍未执行，保持 OPEN**）；记录状态提示、临时文件结果、APK digest 与恢复结果。
 - [ ] 只有出现新失败时才修改状态机并补同边界红测试，保持 GitHub host allowlist、重定向限制、版本选择和 `SHA256SUMS` 校验不变。
 

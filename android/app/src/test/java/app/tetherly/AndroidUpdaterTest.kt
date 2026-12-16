@@ -560,6 +560,162 @@ class AndroidUpdaterTest {
         }
     }
 
+    @Test
+    fun overlappedCancelAndRetryPreservesActiveRetryPartFile() = runBlocking {
+        val updatesDir = Files.createTempDirectory("tetherly-upd-overlap").toFile()
+        try {
+            val payload = ByteArray(8192) { (it % 241).toByte() }
+            val digest = sha256Hex(payload)
+            val meta = sampleRelease("v0.6.14", payload.size.toLong())
+            val sumsText = "$digest  ${AndroidUpdateLogic.APK_ASSET_NAME}\n"
+
+            val dirCallCount = AtomicInteger(0)
+            val job1EnteredDir = CountDownLatch(1)
+            val releaseJob1 = CountDownLatch(1)
+            val retryPartWritten = CountDownLatch(1)
+            val allowRetryFinish = CountDownLatch(1)
+            var etag = ""
+            var lastChecked = 0L
+
+            val transport = FakeTransport { url, _ ->
+                when (url) {
+                    meta.sha256Asset!!.downloadUrl -> textResponse(200, sumsText)
+                    meta.apkAsset!!.downloadUrl -> UpdateHttpResponse(
+                        code = 200,
+                        contentLength = payload.size.toLong(),
+                        headers = emptyMap(),
+                        bodyStream = {
+                            object : InputStream() {
+                                private var pos = 0
+                                override fun read(): Int = throw UnsupportedOperationException()
+                                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                    if (pos >= payload.size) return -1
+                                    if (pos > 0) {
+                                        retryPartWritten.countDown()
+                                        allowRetryFinish.await(3, TimeUnit.SECONDS)
+                                    }
+                                    val chunk = if (pos == 0) minOf(len, 1024) else minOf(len, payload.size - pos)
+                                    System.arraycopy(payload, pos, b, off, chunk)
+                                    pos += chunk
+                                    return chunk
+                                }
+                            }
+                        },
+                        close = { allowRetryFinish.countDown() },
+                    )
+                    else -> error("unexpected url $url")
+                }
+            }
+
+            val engine = AndroidUpdateEngine(
+                updatesDirProvider = {
+                    if (dirCallCount.incrementAndGet() == 1) {
+                        job1EnteredDir.countDown()
+                        releaseJob1.await(3, TimeUnit.SECONDS)
+                    }
+                    updatesDir
+                },
+                currentVersionProvider = { "0.6.13" },
+                readEtag = { etag },
+                writeEtag = { etag = it },
+                readLastCheckedMs = { lastChecked },
+                writeLastCheckedMs = { lastChecked = it },
+                transport = transport,
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            )
+
+            val job1 = engine.downloadAndInstall(meta)!!
+            assertTrue(job1EnteredDir.await(2, TimeUnit.SECONDS))
+
+            engine.cancel()
+            val retryJob = engine.downloadAndInstall(meta)!!
+            assertTrue(retryPartWritten.await(2, TimeUnit.SECONDS))
+
+            val activeRetryPart = File(updatesDir, "tetherly-v0.6.14.apk.3.part")
+            assertTrue("retry .part file should exist before stale job wakes up", activeRetryPart.exists())
+
+            releaseJob1.countDown()
+            job1.join()
+            assertTrue(
+                "stale cancelled job must not delete active retry .part file",
+                activeRetryPart.exists(),
+            )
+
+            allowRetryFinish.countDown()
+            retryJob.join()
+            val phase = engine.state.value.phase
+            assertTrue("expected ReadyToInstall after retry, got $phase", phase is AndroidUpdatePhase.ReadyToInstall)
+            val ready = phase as AndroidUpdatePhase.ReadyToInstall
+            assertTrue(ready.apkFile.exists())
+            assertTrue(File(updatesDir, "${ready.apkFile.name}.sha256").exists())
+            assertFalse(activeRetryPart.exists())
+        } finally {
+            updatesDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun corruptedOrUnsidecaredCachedApkDoesNotBecomeReadyToInstall() = runBlocking {
+        val updatesDir = Files.createTempDirectory("tetherly-upd-corrupt").toFile()
+        try {
+            val payload = ByteArray(4096) { (it * 7 % 251).toByte() }
+            val digest = sha256Hex(payload)
+            val meta = sampleRelease("v0.6.14", payload.size.toLong())
+            val sumsText = "$digest  ${AndroidUpdateLogic.APK_ASSET_NAME}\n"
+            val latestUrl = "https://api.github.com/repos/dengyie/tetherly/releases/latest"
+
+            val transport = FakeTransport { url, _ ->
+                when (url) {
+                    latestUrl -> textResponse(200, sampleReleaseJson("v0.6.14", payload.size.toLong()))
+                    meta.sha256Asset!!.downloadUrl -> textResponse(200, sumsText)
+                    meta.apkAsset!!.downloadUrl -> UpdateHttpResponse(
+                        code = 200,
+                        contentLength = payload.size.toLong(),
+                        headers = emptyMap(),
+                        bodyStream = { ByteArrayInputStream(payload) },
+                        close = {},
+                    )
+                    else -> error("unexpected url $url")
+                }
+            }
+
+            val e1 = newEngine(updatesDir, transport, currentVersion = "0.6.13")
+            e1.downloadAndInstall(meta)!!.join()
+            val ready = e1.state.value.phase as AndroidUpdatePhase.ReadyToInstall
+            val cachedApk = ready.apkFile
+            val sidecar = File(updatesDir, "${cachedApk.name}.sha256")
+            assertTrue(cachedApk.exists())
+            assertTrue(sidecar.exists())
+
+            // Valid cached APK + sidecar is recognized as ReadyToInstall on fresh check.
+            val eValid = newEngine(updatesDir, transport, currentVersion = "0.6.13")
+            eValid.checkForUpdate(force = true)!!.join()
+            assertTrue(eValid.state.value.phase is AndroidUpdatePhase.ReadyToInstall)
+
+            // Same-length corrupted cached APK must NOT become ReadyToInstall.
+            val corrupted = cachedApk.readBytes()
+            corrupted[0] = (corrupted[0].toInt() xor 0xFF).toByte()
+            cachedApk.writeBytes(corrupted)
+            assertEquals(payload.size.toLong(), cachedApk.length())
+
+            val eCorrupt = newEngine(updatesDir, transport, currentVersion = "0.6.13")
+            eCorrupt.checkForUpdate(force = true)!!.join()
+            assertEquals(AndroidUpdatePhase.Available(meta), eCorrupt.state.value.phase)
+            assertFalse("corrupted cached APK must be deleted", cachedApk.exists())
+            assertFalse("sidecar for corrupted APK must be deleted", sidecar.exists())
+
+            // Cached APK without verified .sha256 sidecar must also NOT become ReadyToInstall.
+            cachedApk.writeBytes(payload)
+            assertFalse(sidecar.exists())
+            val eNoSidecar = newEngine(updatesDir, transport, currentVersion = "0.6.13")
+            eNoSidecar.checkForUpdate(force = true)!!.join()
+            assertEquals(AndroidUpdatePhase.Available(meta), eNoSidecar.state.value.phase)
+            assertFalse("unverified cached APK without sidecar must be deleted", cachedApk.exists())
+        } finally {
+            updatesDir.deleteRecursively()
+        }
+    }
+
     private fun newEngine(
         updatesDir: File,
         transport: UpdateHttpTransport,
@@ -646,7 +802,9 @@ class AndroidUpdaterTest {
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private fun assertNoTempOrApkFiles(dir: File) {
-        val left = dir.listFiles()?.filter { it.name.endsWith(".part") || it.name.endsWith(".apk") }.orEmpty()
-        assertTrue("expected no .part/.apk files left in $dir, found: $left", left.isEmpty())
+        val left = dir.listFiles()?.filter {
+            it.name.endsWith(".part") || it.name.endsWith(".apk") || it.name.endsWith(".sha256")
+        }.orEmpty()
+        assertTrue("expected no .part/.apk/.sha256 files left in $dir, found: $left", left.isEmpty())
     }
 }

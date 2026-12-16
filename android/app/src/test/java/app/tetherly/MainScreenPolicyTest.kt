@@ -113,6 +113,245 @@ class MainScreenPolicyTest {
     }
 
     @Test
+    fun invalidatedPullDuringAudioPermNeverFallsBackToPush() {
+        val pending = ProjectionConsentPolicy.startRequest(
+            pullSessionId = "pull-audio-1",
+            originAddr = "192.168.1.10:45717",
+            originHostId = "host-a",
+            allowControl = true,
+            waitingForAudioPerm = true,
+        )
+        assertEquals(PendingProjectionMode.PULL, pending.mode)
+        assertTrue(pending.waitingForAudioPerm)
+
+        val invalidated = ProjectionConsentPolicy.invalidatePull(pending)
+        assertEquals(PendingProjectionMode.INVALIDATED, invalidated.mode)
+        assertFalse(invalidated.waitingForAudioPerm)
+        assertEquals("pull-audio-1", invalidated.pullSessionId)
+
+        // Calling invalidatePull again keeps INVALIDATED and waitingForAudioPerm=false.
+        assertEquals(invalidated, ProjectionConsentPolicy.invalidatePull(invalidated))
+
+        val (shouldLaunchProjection, afterAudio) = ProjectionConsentPolicy.consumeAudioPermReady(invalidated)
+        assertFalse("invalidated pull must not launch MediaProjection after RECORD_AUDIO", shouldLaunchProjection)
+        assertEquals(PendingProjectionMode.INVALIDATED, afterAudio.mode)
+
+        // Even if MediaProjection somehow returned RESULT_OK later, it MUST be dropped and never start PushMirror.
+        val decisionUnmarked = ProjectionConsentPolicy.resolveMediaProjectionResult(
+            state = afterAudio,
+            resultOk = true,
+            curState = 2,
+            curAddr = "192.168.1.10:45717",
+            curHostId = "host-a",
+            isPullSuperseded = false,
+        )
+        assertEquals(PendingProjectionDecision.DropInvalidated("pull-audio-1"), decisionUnmarked)
+
+        val decisionAlreadyMarked = ProjectionConsentPolicy.resolveMediaProjectionResult(
+            state = afterAudio,
+            resultOk = true,
+            curState = 2,
+            curAddr = "192.168.1.10:45717",
+            curHostId = "host-a",
+            isPullSuperseded = true,
+        )
+        assertEquals(PendingProjectionDecision.DropInvalidated(null), decisionAlreadyMarked)
+    }
+
+    @Test
+    fun invalidatedPullDuringMediaProjectionDropsEvenOnResultOk() {
+        val pending = ProjectionConsentPolicy.startRequest(
+            pullSessionId = "pull-mp-1",
+            originAddr = "10.0.0.5:45717",
+            originHostId = "host-a",
+            allowControl = false,
+            waitingForAudioPerm = false,
+        )
+        val invalidated = ProjectionConsentPolicy.invalidatePull(pending)
+        assertEquals(PendingProjectionMode.INVALIDATED, invalidated.mode)
+
+        val okDecision = ProjectionConsentPolicy.resolveMediaProjectionResult(
+            state = invalidated,
+            resultOk = true,
+            curState = 2,
+            curAddr = "10.0.0.5:45717",
+            curHostId = "host-a",
+            isPullSuperseded = false,
+        )
+        assertEquals(PendingProjectionDecision.DropInvalidated("pull-mp-1"), okDecision)
+
+        val cancelDecision = ProjectionConsentPolicy.resolveMediaProjectionResult(
+            state = invalidated,
+            resultOk = false,
+            curState = 2,
+            curAddr = "10.0.0.5:45717",
+            curHostId = "host-a",
+            isPullSuperseded = false,
+        )
+        assertEquals(PendingProjectionDecision.DropInvalidated("pull-mp-1"), cancelDecision)
+    }
+
+    @Test
+    fun sharedRelayAddressDisambiguatesPullAndPushByHostId() {
+        val relayA = SavedHost(
+            id = "relay-a",
+            name = "Office",
+            addrs = emptyList(),
+            port = 45717,
+            autoConnect = true,
+            relayServer = "relay.example.com:45722",
+        )
+        val relayB = SavedHost(
+            id = "relay-b",
+            name = "Home",
+            addrs = emptyList(),
+            port = 45717,
+            autoConnect = false,
+            relayServer = "relay.example.com:45722",
+        )
+        val hosts = listOf(relayA, relayB)
+        val sharedAddr = "relay.example.com:45722"
+
+        val originHostId = MainScreenHostMatcher.resolveActiveHostId(sharedAddr, "relay-a", hosts)
+        val switchedHostId = MainScreenHostMatcher.resolveActiveHostId(sharedAddr, "relay-b", hosts)
+        assertEquals("relay-a", originHostId)
+        assertEquals("relay-b", switchedHostId)
+
+        // Pull initiated on relay-a must be dropped when active host switches to relay-b on the SAME relay addr.
+        val pullState = ProjectionConsentPolicy.startRequest(
+            pullSessionId = "pull-relay-1",
+            originAddr = sharedAddr,
+            originHostId = originHostId,
+            allowControl = true,
+            waitingForAudioPerm = false,
+        )
+        assertEquals(
+            PendingProjectionDecision.DropInvalidated("pull-relay-1"),
+            ProjectionConsentPolicy.resolveMediaProjectionResult(
+                state = pullState,
+                resultOk = true,
+                curState = 2,
+                curAddr = sharedAddr,
+                curHostId = switchedHostId,
+                isPullSuperseded = false,
+            ),
+        )
+        assertEquals(
+            PendingProjectionDecision.StartPull("pull-relay-1", allowControl = true),
+            ProjectionConsentPolicy.resolveMediaProjectionResult(
+                state = pullState,
+                resultOk = true,
+                curState = 2,
+                curAddr = sharedAddr,
+                curHostId = originHostId,
+                isPullSuperseded = false,
+            ),
+        )
+
+        // Push initiated on relay-a must also be dropped if active host switches to relay-b.
+        val pushState = ProjectionConsentPolicy.startRequest(
+            pullSessionId = "",
+            originAddr = sharedAddr,
+            originHostId = originHostId,
+            allowControl = false,
+            waitingForAudioPerm = true,
+        )
+        assertEquals(PendingProjectionMode.PUSH, pushState.mode)
+        // invalidatePull leaves PUSH untouched.
+        assertEquals(pushState, ProjectionConsentPolicy.invalidatePull(pushState))
+        val (shouldLaunchPush, pushReady) = ProjectionConsentPolicy.consumeAudioPermReady(pushState)
+        assertTrue(shouldLaunchPush)
+        assertFalse(pushReady.waitingForAudioPerm)
+
+        assertEquals(
+            PendingProjectionDecision.DropInvalidated(null),
+            ProjectionConsentPolicy.resolveMediaProjectionResult(
+                state = pushReady,
+                resultOk = true,
+                curState = 2,
+                curAddr = sharedAddr,
+                curHostId = switchedHostId,
+                isPullSuperseded = false,
+            ),
+        )
+        assertEquals(
+            PendingProjectionDecision.StartPush(allowControl = false),
+            ProjectionConsentPolicy.resolveMediaProjectionResult(
+                state = pushReady,
+                resultOk = true,
+                curState = 2,
+                curAddr = sharedAddr,
+                curHostId = originHostId,
+                isPullSuperseded = false,
+            ),
+        )
+    }
+
+    @Test
+    fun resolveMediaProjectionHandlesCancelNoneAndDisconnectedStates() {
+        assertEquals(
+            PendingProjectionDecision.DropInvalidated(null),
+            ProjectionConsentPolicy.resolveMediaProjectionResult(
+                state = PendingProjectionConsent(),
+                resultOk = true,
+                curState = 2,
+                curAddr = "192.168.1.10:45717",
+                curHostId = "host-a",
+                isPullSuperseded = false,
+            ),
+        )
+
+        val pull = ProjectionConsentPolicy.startRequest(
+            pullSessionId = "pull-cancel",
+            originAddr = "192.168.1.10:45717",
+            originHostId = "host-a",
+            allowControl = true,
+            waitingForAudioPerm = false,
+        )
+        assertEquals(
+            PendingProjectionDecision.Cancelled("pull-cancel"),
+            ProjectionConsentPolicy.resolveMediaProjectionResult(
+                state = pull,
+                resultOk = false,
+                curState = 2,
+                curAddr = "192.168.1.10:45717",
+                curHostId = "host-a",
+                isPullSuperseded = false,
+            ),
+        )
+
+        val push = ProjectionConsentPolicy.startRequest(
+            pullSessionId = "",
+            originAddr = "192.168.1.10:45717",
+            originHostId = "host-a",
+            allowControl = true,
+            waitingForAudioPerm = false,
+        )
+        assertEquals(
+            PendingProjectionDecision.Cancelled(null),
+            ProjectionConsentPolicy.resolveMediaProjectionResult(
+                state = push,
+                resultOk = false,
+                curState = 2,
+                curAddr = "192.168.1.10:45717",
+                curHostId = "host-a",
+                isPullSuperseded = false,
+            ),
+        )
+        assertEquals(
+            PendingProjectionDecision.DropInvalidated(null),
+            ProjectionConsentPolicy.resolveMediaProjectionResult(
+                state = push,
+                resultOk = true,
+                curState = 0,
+                curAddr = "",
+                curHostId = "host-a",
+                isPullSuperseded = false,
+            ),
+        )
+    }
+
+    @Test
     fun parseResolvedComponentParsesResolveActivityBriefOutput() {
         val output = """
             priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true

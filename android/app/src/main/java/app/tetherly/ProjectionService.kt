@@ -61,6 +61,7 @@ class ProjectionService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastDispatchedRawSize: Pair<Int, Int>? = null
     private val debouncedRotateRunnable = Runnable {
+        if (currentVirtualDisplay) return@Runnable
         val (w, h, dpi) = currentDisplayMetrics()
         val sz = w to h
         if (lastDispatchedRawSize != sz) {
@@ -73,6 +74,7 @@ class ProjectionService : Service() {
 
     private var foregroundStarted: Boolean = false
     private var stopping: Boolean = false
+    private var captureSessionId: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -164,6 +166,7 @@ class ProjectionService : Service() {
 
         // Tear down any previous capture WITHOUT dropping foreground state before getMediaProjection.
         teardownCapture("正在启动投屏...")
+        val mySessionId = ++captureSessionId
 
         var proj: MediaProjection? = null
         if (!virtualDisplayMode) {
@@ -195,6 +198,9 @@ class ProjectionService : Service() {
             val cb = object : MediaProjection.Callback() {
                 override fun onStop() {
                     mainHandler.post {
+                        if (activeInstance !== this@ProjectionService || captureSessionId != mySessionId) {
+                            return@post
+                        }
                         stopCaptureAndForeground("系统已停止投屏")
                         stopSelf()
                     }
@@ -233,12 +239,18 @@ class ProjectionService : Service() {
             virtualDisplayPackage = virtualDisplayPkg,
             onStopped = {
                 mainHandler.post {
+                    if (activeInstance !== this@ProjectionService || captureSessionId != mySessionId) {
+                        return@post
+                    }
                     stopCaptureAndForeground("投屏已停止")
                     stopSelf()
                 }
             },
             onResolutionUpdated = { newW, newH ->
                 mainHandler.post {
+                    if (activeInstance !== this@ProjectionService || captureSessionId != mySessionId) {
+                        return@post
+                    }
                     if (_isRunning.value) {
                         _statusText.value = buildRunningStatusText(newW, newH)
                     }
@@ -249,6 +261,9 @@ class ProjectionService : Service() {
                 if (now - lastA11yWarnAtMs >= 8_000L && !ProEngineManager.isReady()) {
                     lastA11yWarnAtMs = now
                     mainHandler.post {
+                        if (activeInstance !== this@ProjectionService || captureSessionId != mySessionId) {
+                            return@post
+                        }
                         _statusText.value = "投屏中 · ⚠️ 未开启无障碍，电脑点击/按键无法生效"
                         Toast.makeText(
                             applicationContext,
@@ -385,6 +400,20 @@ class ProjectionService : Service() {
         }
     }
 
+    override fun onTimeout(startId: Int) {
+        handleTimeout(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleTimeout(startId)
+    }
+
+    private fun handleTimeout(startId: Int) {
+        stopping = true
+        stopCaptureAndForeground("投屏超时已停止")
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         stopping = true
         stopCaptureAndForeground("投屏已停止")
@@ -393,6 +422,7 @@ class ProjectionService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (currentVirtualDisplay) return
         scheduleDebouncedOrientationUpdate()
     }
 
@@ -444,6 +474,9 @@ class ProjectionService : Service() {
     }
 
     private fun stopCaptureAndForeground(status: String) {
+        if (activeInstance !== this && !foregroundStarted && encoder == null && projection == null) {
+            return
+        }
         stopping = true
         teardownCapture(status)
         foregroundStarted = false
@@ -457,6 +490,7 @@ class ProjectionService : Service() {
     }
 
     private fun teardownCapture(status: String) {
+        captureSessionId++
         if (ProEngineManager.state.value.screenPowerOff) {
             ProEngineManager.setScreenPowerOff(false)
         }

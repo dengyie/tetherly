@@ -8,6 +8,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.DeadObjectException
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
@@ -20,10 +21,14 @@ import android.view.Surface
 import app.tetherly.RemoteInputCmd
 import app.tetherly.TetherlyApp
 import app.tetherly.TetherlyInputService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
@@ -63,8 +68,22 @@ object ProEngineManager {
     @Volatile
     private var bindingInProgress: Boolean = false
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val coordinator = ProSessionCoordinator()
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val clipboardThread: HandlerThread by lazy {
+        HandlerThread("TetherlyProClipboard").apply {
+            isDaemon = true
+            start()
+        }
+    }
+    private val clipboardHandler: Handler? by lazy {
+        try {
+            clipboardThread.looper?.let { Handler(it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+    private val coordinator = ProSessionCoordinator(ioScope = ioScope)
     private val pasteExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "TetherlyProPaste").apply { isDaemon = true }
     }
@@ -114,12 +133,6 @@ object ProEngineManager {
             } catch (t: Throwable) {
                 "err:${t.message}"
             }
-            if (ctx != null) {
-                try {
-                    iface.grantProjectMedia(ctx.packageName)
-                } catch (_: Throwable) {
-                }
-            }
             synchronized(this@ProEngineManager) {
                 if (coordinator.currentService() !== iface || !coordinator.isReady()) {
                     return
@@ -131,6 +144,17 @@ object ProEngineManager {
                         serviceBound = true,
                         lastMessage = "Pro 引擎已连接 ($pingRes)",
                     )
+                }
+            }
+            if (ctx != null) {
+                val pkg = ctx.packageName
+                ioScope.launch {
+                    try {
+                        if (coordinator.currentService() === iface && coordinator.isReady()) {
+                            iface.grantProjectMedia(pkg)
+                        }
+                    } catch (_: Throwable) {
+                    }
                 }
             }
             Log.i(TAG, "Connected TetherlyProService: $pingRes")
@@ -454,7 +478,7 @@ object ProEngineManager {
         text: String,
     ) {
         suppressClipboardEcho(text)
-        if (!setClipboardTextOnMain(appCtx, text)) return
+        if (!setClipboardTextOnClipboardThread(appCtx, text)) return
         Thread.sleep(25)
         val now = SystemClock.uptimeMillis()
         svc.injectKey(displayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0, 0, now, now)
@@ -470,13 +494,10 @@ object ProEngineManager {
         }
     }
 
-    private fun setClipboardTextOnMain(appCtx: Context, text: String): Boolean {
-        val mainLooper = try {
-            Looper.getMainLooper()
-        } catch (_: Throwable) {
-            null
-        }
-        if (mainLooper == null || Looper.myLooper() == mainLooper) {
+    private fun setClipboardTextOnClipboardThread(appCtx: Context, text: String): Boolean {
+        val handler = clipboardHandler
+        val targetLooper = handler?.looper
+        if (handler == null || targetLooper == null || Looper.myLooper() == targetLooper) {
             return try {
                 suppressClipboardEcho(text)
                 val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -492,7 +513,7 @@ object ProEngineManager {
         }
         val latch = CountDownLatch(1)
         var ok = false
-        val posted = mainHandler.post {
+        val posted = handler.post {
             try {
                 suppressClipboardEcho(text)
                 val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -521,6 +542,7 @@ object ProEngineManager {
 
 internal class ProSessionCoordinator(
     internal val dispatcher: ProInputDispatcher = ProInputDispatcher(),
+    private val ioScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
     @Volatile
     private var service: ITetherlyProService? = null
@@ -535,16 +557,16 @@ internal class ProSessionCoordinator(
         service = svc
     }
 
-    @Synchronized
     fun hasService(): Boolean = service != null
 
-    @Synchronized
     fun currentService(): ITetherlyProService? = service
 
-    @Synchronized
-    fun isReady(): Boolean = service?.asBinder()?.isBinderAlive == true
+    fun isReady(): Boolean = try {
+        service?.asBinder()?.isBinderAlive == true
+    } catch (_: Throwable) {
+        false
+    }
 
-    @Synchronized
     fun createVirtualDisplay(
         name: String,
         width: Int,
@@ -553,11 +575,23 @@ internal class ProSessionCoordinator(
         surface: Surface?,
         launchPackage: String = "",
     ): Int {
-        val svc = service ?: return Display.INVALID_DISPLAY
-        val id = svc.createVirtualDisplay(name, width, height, dpi, surface)
+        val (svc, id) = synchronized(this) {
+            val activeSvc = service ?: return Display.INVALID_DISPLAY
+            val createdId = activeSvc.createVirtualDisplay(name, width, height, dpi, surface)
+            if (createdId > 0) {
+                virtualDisplayId = createdId
+            }
+            activeSvc to createdId
+        }
         if (id > 0) {
-            virtualDisplayId = id
-            svc.launchAppOnDisplay(id, launchPackage)
+            ioScope.launch {
+                try {
+                    if (currentService() === svc && virtualDisplayId == id) {
+                        svc.launchAppOnDisplay(id, launchPackage)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
         }
         return id
     }
@@ -828,11 +862,11 @@ internal class ProInputDispatcher(
                         dispatchTouch(svc, cmd, displayId, w, h, now)
                     }
                     is RemoteInputCmd.DeviceAction -> {
-                        if (leftDown || activeTouches.isNotEmpty()) {
+                        if (hasHeldInputs()) {
                             releaseHeldInputs(svc, displayId, now)
                         }
                         val ok = svc.performDeviceAction(displayId, cmd.action)
-                        if (cmd.action == 6 && ok) {
+                        if ((cmd.action == 6 || cmd.action == 10) && ok) {
                             onScreenOffChanged(svc.isScreenPowerOff)
                         }
                     }

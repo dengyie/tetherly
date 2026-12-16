@@ -5,6 +5,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.InputDevice
 import app.tetherly.RemoteInputCmd
+import app.tetherly.resolveLeaveCloseCoordinates
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
@@ -629,6 +630,180 @@ class ProInputDispatcherTest {
         )
     }
 
+    @Test
+    fun deviceActionReleasesHeldKeyBeforePerformingAction() {
+        val motions = mutableListOf<InjectedMotion>()
+        val keys = mutableListOf<InjectedKey>()
+        val callLog = mutableListOf<String>()
+        val service = createService(
+            motions = motions,
+            keys = keys,
+            callLog = callLog,
+        )
+        val dispatcher = ProInputDispatcher()
+
+        val handled = dispatcher.dispatch(
+            ctx = null,
+            svc = service,
+            events = listOf(
+                RemoteInputCmd.Key(code = 0x41, down = true, mods = 0),
+                RemoteInputCmd.DeviceAction(action = 1),
+            ),
+            displayId = 7,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            onScreenOffChanged = {},
+        )
+
+        assertTrue(handled)
+        assertEquals(
+            listOf(
+                InjectedKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A),
+                InjectedKey(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A),
+            ),
+            keys,
+        )
+        assertEquals(
+            listOf(
+                "key:7:${KeyEvent.ACTION_DOWN}",
+                "key:7:${KeyEvent.ACTION_UP}",
+                "deviceAction:7:1",
+            ),
+            callLog,
+        )
+    }
+
+    @Test
+    fun lockScreenDeviceActionClearsScreenPowerOffState() {
+        val screenPowerOff = AtomicBoolean(true)
+        val service = createService(
+            motions = mutableListOf(),
+            keys = mutableListOf(),
+            screenPowerOffState = screenPowerOff,
+        )
+        val dispatcher = ProInputDispatcher()
+        val offChanges = mutableListOf<Boolean>()
+
+        val handled = dispatcher.dispatch(
+            ctx = null,
+            svc = service,
+            events = listOf(RemoteInputCmd.DeviceAction(action = 10)),
+            displayId = 0,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            onScreenOffChanged = { offChanges += it },
+        )
+
+        assertTrue(handled)
+        assertFalse(screenPowerOff.get())
+        assertEquals(listOf(false), offChanges)
+    }
+
+    @Test
+    fun computeMotionPointerPressureZeroesOnlyLiftingPointerAndHoverOrCancel() {
+        val pointer0Up = MotionEvent.ACTION_POINTER_UP or (0 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(0f, computeMotionPointerPressure(pointer0Up, pointerIndex = 0), 0f)
+        assertEquals(1f, computeMotionPointerPressure(pointer0Up, pointerIndex = 1), 0f)
+
+        val pointer1Up = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        assertEquals(1f, computeMotionPointerPressure(pointer1Up, pointerIndex = 0), 0f)
+        assertEquals(0f, computeMotionPointerPressure(pointer1Up, pointerIndex = 1), 0f)
+
+        assertEquals(0f, computeMotionPointerPressure(MotionEvent.ACTION_UP, pointerIndex = 0), 0f)
+        assertEquals(0f, computeMotionPointerPressure(MotionEvent.ACTION_CANCEL, pointerIndex = 0), 0f)
+        assertEquals(0f, computeMotionPointerPressure(MotionEvent.ACTION_HOVER_MOVE, pointerIndex = 0), 0f)
+        assertEquals(0f, computeMotionPointerPressure(MotionEvent.ACTION_HOVER_ENTER, pointerIndex = 0), 0f)
+        assertEquals(0f, computeMotionPointerPressure(MotionEvent.ACTION_HOVER_EXIT, pointerIndex = 0), 0f)
+        assertEquals(1f, computeMotionPointerPressure(MotionEvent.ACTION_DOWN, pointerIndex = 0), 0f)
+        assertEquals(1f, computeMotionPointerPressure(MotionEvent.ACTION_MOVE, pointerIndex = 0), 0f)
+        assertEquals(
+            1f,
+            computeMotionPointerPressure(
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                pointerIndex = 1,
+            ),
+            0f,
+        )
+    }
+
+    @Test
+    fun coordinatorIsReadyDoesNotBlockDuringSlowClipboardPaste() {
+        val service = createService(mutableListOf(), mutableListOf())
+        val pasteEntered = CountDownLatch(1)
+        val allowPasteFinish = CountDownLatch(1)
+        val dispatcher = ProInputDispatcher(
+            clipboardPasteHandler = { _, _, _, _ ->
+                pasteEntered.countDown()
+                allowPasteFinish.await(3, TimeUnit.SECONDS)
+            },
+        )
+        val coordinator = ProSessionCoordinator(dispatcher)
+        coordinator.onConnected(service)
+
+        val dispatchOk = AtomicBoolean(false)
+        val dispatchThread = Thread {
+            val ok = coordinator.dispatchInputs(
+                ctx = null,
+                events = listOf(RemoteInputCmd.Unicode('中'.code)),
+                displayId = 7,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                onScreenOffChanged = {},
+            )
+            dispatchOk.set(ok)
+        }
+        dispatchThread.start()
+        assertTrue("clipboard paste handler did not start", pasteEntered.await(2, TimeUnit.SECONDS))
+
+        val probeDone = CountDownLatch(1)
+        val readyObserved = AtomicBoolean(false)
+        val hasServiceObserved = AtomicBoolean(false)
+        val sameServiceObserved = AtomicBoolean(false)
+        val probeThread = Thread {
+            readyObserved.set(coordinator.isReady())
+            hasServiceObserved.set(coordinator.hasService())
+            sameServiceObserved.set(coordinator.currentService() === service)
+            probeDone.countDown()
+        }
+        probeThread.start()
+        assertTrue(
+            "isReady()/hasService()/currentService() must not block on coordinator lock during paste",
+            probeDone.await(1, TimeUnit.SECONDS),
+        )
+        assertTrue(readyObserved.get())
+        assertTrue(hasServiceObserved.get())
+        assertTrue(sameServiceObserved.get())
+
+        allowPasteFinish.countDown()
+        dispatchThread.join(2_000)
+        assertFalse(dispatchThread.isAlive)
+        assertTrue(dispatchOk.get())
+    }
+
+    @Test
+    fun resolveLeaveCloseCoordinatesUsesDragLastForTouchAndCursorForMouse() {
+        assertEquals(
+            120f to 340f,
+            resolveLeaveCloseCoordinates(
+                touchActive = true,
+                dragLastX = 120f,
+                dragLastY = 340f,
+                cursorX = 800f,
+                cursorY = 900f,
+            ),
+        )
+        assertEquals(
+            800f to 900f,
+            resolveLeaveCloseCoordinates(
+                touchActive = false,
+                dragLastX = 120f,
+                dragLastY = 340f,
+                cursorX = 800f,
+                cursorY = 900f,
+            ),
+        )
+    }
+
     private fun createService(
         motions: MutableList<InjectedMotion>,
         keys: MutableList<InjectedKey>,
@@ -638,6 +813,7 @@ class ProInputDispatcherTest {
         binderAlive: AtomicBoolean = AtomicBoolean(true),
         callLog: MutableList<String>? = null,
         createdDisplayId: Int = 0,
+        screenPowerOffState: AtomicBoolean = AtomicBoolean(false),
     ): ITetherlyProService {
         val binderProxy = Proxy.newProxyInstance(
             IBinder::class.java.classLoader,
@@ -685,10 +861,15 @@ class ProInputDispatcherTest {
                     onInjectText(text)
                     acceptInjections
                 }
+                "isScreenPowerOff" -> screenPowerOffState.get()
                 "performDeviceAction" -> {
                     val did = args!![0] as Int
                     val action = args[1] as Int
                     callLog?.add("deviceAction:$did:$action")
+                    when (action) {
+                        6 -> screenPowerOffState.set(!screenPowerOffState.get())
+                        10 -> screenPowerOffState.set(false)
+                    }
                     true
                 }
                 else -> when (method.returnType) {
