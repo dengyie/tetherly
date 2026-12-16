@@ -136,4 +136,73 @@ class TouchTrackpadControllerTest {
         assertEquals(0.0f, ctrl.panX, 0.001f)
         assertEquals(0.0f, ctrl.panY, 0.001f)
     }
+
+    @Test
+    fun cancelDirectTouchReleasesHeldLeftButtonExactlyOnce() {
+        val emitter = RecordingEmitter()
+        val ctrl = TouchTrackpadController(emitter)
+        ctrl.mode = ControlMode.DIRECT_TOUCH
+
+        assertFalse(ctrl.directTouchButtonDown)
+        ctrl.onDirectTouch(2000, 3000, down = true, move = false)
+        assertTrue(ctrl.directTouchButtonDown)
+        assertEquals(listOf(TouchTrackpadController.BTN_LEFT to true), emitter.buttons)
+
+        // Second finger touches down or gesture cancels -> immediately emits BTN_LEFT up.
+        ctrl.cancelDirectTouch()
+        assertFalse(ctrl.directTouchButtonDown)
+        assertEquals(
+            listOf(
+                TouchTrackpadController.BTN_LEFT to true,
+                TouchTrackpadController.BTN_LEFT to false,
+            ),
+            emitter.buttons,
+        )
+
+        // Idempotent when already released.
+        ctrl.cancelDirectTouch()
+        assertEquals(2, emitter.buttons.size)
+    }
+
+    @Test
+    fun twoFingerScrollRespectsSensitivityAndNaturalScrollAndFocalPinchPansWithinBounds() {
+        val emitter = RecordingEmitter()
+        val ctrl = TouchTrackpadController(emitter)
+
+        ctrl.onTwoFingerScroll(0f, 24f, sensitivity = 2.0f, naturalScroll = false)
+        assertEquals(listOf(0 to 4), emitter.wheels)
+
+        emitter.wheels.clear()
+        ctrl.onTwoFingerScroll(0f, 24f, sensitivity = 1.0f, naturalScroll = true)
+        assertEquals(listOf(0 to -2), emitter.wheels)
+
+        // Focal pinch zoom on 1000x500 container with full-bleed 1000x500 rect at (800, 250).
+        ctrl.onPinchZoomAt(
+            zoomFactor = 2.0f,
+            focalX = 800f,
+            focalY = 250f,
+            prevFocalX = 800f,
+            prevFocalY = 250f,
+            containerW = 1000f,
+            containerH = 500f,
+            rectW = 1000f,
+            rectH = 500f,
+        )
+        assertEquals(2.0f, ctrl.zoomScale, 0.001f)
+        // Focal at x=800 (cx=500 -> offset +300) shifts panX to -300, within maxPanX=500.
+        assertEquals(-300f, ctrl.panX, 0.5f)
+        assertEquals(0f, ctrl.panY, 0.5f)
+
+        val (maxX, maxY) = ctrl.computeMaxPan(1000f, 500f, 1000f, 500f)
+        assertEquals(500f, maxX, 0.01f)
+        assertEquals(250f, maxY, 0.01f)
+        ctrl.updatePan(-10_000f, 10_000f, maxX, maxY)
+        assertEquals(-500f, ctrl.panX, 0.01f)
+        assertEquals(250f, ctrl.panY, 0.01f)
+
+        ctrl.resetZoom()
+        assertEquals(1.0f, ctrl.zoomScale, 0.001f)
+        assertEquals(0f, ctrl.panX, 0.001f)
+        assertEquals(0f, ctrl.panY, 0.001f)
+    }
 }

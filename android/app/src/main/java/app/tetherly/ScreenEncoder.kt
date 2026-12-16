@@ -5,6 +5,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.os.Build
@@ -46,11 +47,14 @@ class ScreenEncoder(
     private val virtualDisplayMode: Boolean = false,
     private val virtualDisplayPackage: String = "",
     private val onStopped: () -> Unit = {},
+    private val onStreamingStarted: () -> Unit = {},
     private val onResolutionUpdated: (Int, Int) -> Unit = { _, _ -> },
     private val onAccessibilityRequired: () -> Unit = {},
 ) {
     private val encoderLock = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recoveryPolicy = EncoderRecoveryPolicy()
+    private val mirrorWatchdog = MirrorStateWatchdog()
 
     private var encoderThread: HandlerThread? = null
     private var encoderHandler: Handler? = null
@@ -100,6 +104,9 @@ class ScreenEncoder(
                 encodedWidth = encW
                 encodedHeight = encH
 
+                recoveryPolicy.reset()
+                mirrorWatchdog.reset()
+
                 val surface = configureCodecLocked(encW, encH, handler)
                 if (virtualDisplayMode) {
                     val vdId = ProEngineManager.createVirtualDisplay(
@@ -132,9 +139,21 @@ class ScreenEncoder(
 
                 directiveJob = scope.launch {
                     while (isActive && running) {
+                        when (mirrorWatchdog.onMirrorState(NativeBridge.mirrorState())) {
+                            MirrorWatchdogAction.STREAMING_STARTED -> onStreamingStarted()
+                            MirrorWatchdogAction.STOP_MIRROR -> {
+                                val shouldStop = synchronized(encoderLock) { running }
+                                if (shouldStop) {
+                                    onStopped()
+                                }
+                                break
+                            }
+                            MirrorWatchdogAction.NONE -> Unit
+                        }
                         val dir = NativeBridge.mirrorTakeDirective()
                         if (dir != null) {
                             applyDirective(dir)
+                            if (dir.stop) break
                         }
                         delay(DIRECTIVE_POLL_MS)
                     }
@@ -398,28 +417,44 @@ class ScreenEncoder(
     }
 
     private fun configureCodecLocked(width: Int, height: Int, handler: Handler): Surface {
+        val tiers = recoveryPolicy.remainingTiersFromCurrent()
+        var lastErr: Throwable? = null
+        for (tier in tiers) {
+            val includeOptionalKeys = tier == EncoderConfigTier.HARDWARE_FULL
+            val preferSoftware = tier == EncoderConfigTier.SOFTWARE_FALLBACK
+            try {
+                val (mc, codecName) = createPreferredEncoder(preferSoftware = preferSoftware)
+                val surface = startEncoderLocked(
+                    mc = mc,
+                    codecName = codecName,
+                    width = width,
+                    height = height,
+                    handler = handler,
+                    includeOptionalKeys = includeOptionalKeys,
+                )
+                recoveryPolicy.markTierSucceeded(tier)
+                return surface
+            } catch (t: Throwable) {
+                lastErr = t
+                Log.w(TAG, "configureCodecLocked tier=$tier failed: ${t.message}")
+            }
+        }
+        throw lastErr ?: IllegalStateException("No H.264 encoder available")
+    }
+
+    private fun startEncoderLocked(
+        mc: MediaCodec,
+        codecName: String,
+        width: Int,
+        height: Int,
+        handler: Handler,
+        includeOptionalKeys: Boolean,
+    ): Surface {
         val myGen = ++codecGen
         val myW = width
         val myH = height
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-            )
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            if (Build.VERSION.SDK_INT >= 29) {
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            }
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_US)
-            setInteger(
-                MediaFormat.KEY_BITRATE_MODE,
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-            )
-        }
+        val format = buildEncoderFormat(width, height, includeOptionalKeys)
 
-        val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         var surface: Surface? = null
         try {
             mc.setCallback(
@@ -484,9 +519,34 @@ class ScreenEncoder(
                     }
 
                     override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                        val shouldStop = synchronized(encoderLock) {
-                            running && myGen == codecGen && this@ScreenEncoder.codec === codec
+                        Log.w(TAG, "encoder onError ($codecName): ${e.message}")
+                        var shouldStop = false
+                        var updatedSize: Pair<Int, Int>? = null
+                        synchronized(encoderLock) {
+                            if (!running || myGen != codecGen || this@ScreenEncoder.codec !== codec) {
+                                return
+                            }
+                            val action = recoveryPolicy.onCodecError()
+                            if (action == EncoderRecoveryAction.GIVE_UP) {
+                                shouldStop = true
+                            } else {
+                                val (targetW, targetH) = computeTargetSize(rawWidth, rawHeight)
+                                val activeHandler = encoderHandler
+                                if (targetW > 0 && targetH > 0 && activeHandler != null &&
+                                    reconfigureEncoderLocked(
+                                        targetW,
+                                        targetH,
+                                        currentDpi.coerceAtLeast(120),
+                                        activeHandler,
+                                    )
+                                ) {
+                                    updatedSize = targetW to targetH
+                                } else {
+                                    shouldStop = true
+                                }
+                            }
                         }
+                        updatedSize?.let { (w, h) -> onResolutionUpdated(w, h) }
                         if (shouldStop) {
                             onStopped()
                         }
@@ -502,6 +562,7 @@ class ScreenEncoder(
             mc.start()
             codec = mc
             inputSurface = surface
+            Log.i(TAG, "configured H.264 encoder: $codecName (${width}x${height}, optKeys=$includeOptionalKeys)")
             return surface
         } catch (t: Throwable) {
             try {
@@ -515,6 +576,91 @@ class ScreenEncoder(
             throw t
         }
     }
+
+    private fun buildEncoderFormat(
+        width: Int,
+        height: Int,
+        includeOptionalKeys: Boolean,
+    ): MediaFormat {
+        return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+            )
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            if (includeOptionalKeys) {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_US)
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                )
+            }
+        }
+    }
+
+    private fun createPreferredEncoder(preferSoftware: Boolean): Pair<MediaCodec, String> {
+        val candidateName = if (preferSoftware) {
+            findSoftwareAvcEncoderName()
+        } else {
+            findHardwareAvcEncoderName()
+        }
+        if (candidateName != null) {
+            try {
+                return MediaCodec.createByCodecName(candidateName) to candidateName
+            } catch (_: Throwable) {
+            }
+        }
+        if (preferSoftware) {
+            throw IllegalStateException("No software AVC encoder available")
+        }
+        val fallback = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val name = try {
+            fallback.name
+        } catch (_: Throwable) {
+            MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+        return fallback to name
+    }
+
+    private fun findHardwareAvcEncoderName(): String? {
+        val infos = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        } catch (_: Throwable) {
+            return null
+        }
+        for (info in infos) {
+            if (!info.isEncoder) continue
+            if (!supportsAvc(info)) continue
+            if (VideoDecoder.isPreferredHardwareDecoder(info.name)) {
+                return info.name
+            }
+        }
+        return null
+    }
+
+    private fun findSoftwareAvcEncoderName(): String? {
+        val infos = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        } catch (_: Throwable) {
+            return null
+        }
+        for (info in infos) {
+            if (!info.isEncoder) continue
+            if (!supportsAvc(info)) continue
+            if (info.name.startsWith("c2.android.") || info.name.startsWith("OMX.google.")) {
+                return info.name
+            }
+        }
+        return null
+    }
+
+    private fun supportsAvc(info: MediaCodecInfo): Boolean =
+        info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
 
     private fun releaseVirtualDisplayLocked() {
         if (virtualDisplayMode) {

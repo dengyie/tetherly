@@ -22,6 +22,7 @@ class VideoDecoder(
     private val surface: Surface,
     private val onResolutionChanged: (Int, Int) -> Unit = { _, _ -> },
     private val onRequestKeyframe: () -> Unit = {},
+    private val onFrameDropped: () -> Unit = {},
 ) {
     private val lock = Any()
     private val bufferInfo = MediaCodec.BufferInfo()
@@ -35,6 +36,8 @@ class VideoDecoder(
     private var forceSoftwareFallback: Boolean = false
     private var frameIndex: Long = 0L
     private var renderedFrameCount: Long = 0L
+
+    fun currentCodecName(): String = synchronized(lock) { activeCodecName }
 
     fun start(initialWidth: Int = 1280, initialHeight: Int = 720) {
         synchronized(lock) {
@@ -52,26 +55,29 @@ class VideoDecoder(
         if (!packet.isH264 || packet.annexB.isEmpty()) return
 
         var shouldRequestKeyframe = false
+        var frameDropped = false
         var resolutionToNotify: Pair<Int, Int>? = null
 
         synchronized(lock) {
             if (released) return
 
             val isIdr = packet.isIdr || VideoCodecUtil.isAnnexBIdr(packet.annexB)
-            if (packet.discontinuity && !isIdr) {
+            val packetPlan = DecoderKeyframePolicy.planIncomingPacket(
+                waitingForKeyframe = waitingForKeyframe,
+                isIdr = isIdr,
+                discontinuity = packet.discontinuity,
+            )
+            if (packetPlan.shouldResetBeforeDecode) {
                 resetLocked()
+            }
+            waitingForKeyframe = packetPlan.nextWaitingForKeyframe
+            if (packetPlan.shouldRequestKeyframe) {
                 shouldRequestKeyframe = true
             }
-            var readyToDecode = true
-            if (waitingForKeyframe) {
-                if (!isIdr) {
-                    readyToDecode = false
-                } else {
-                    waitingForKeyframe = false
-                }
-            }
 
-            if (readyToDecode) {
+            if (!packetPlan.shouldDecode) {
+                frameDropped = true
+            } else {
                 val targetW = packet.width.coerceAtLeast(64)
                 val targetH = packet.height.coerceAtLeast(64)
                 if (codec == null) {
@@ -85,19 +91,42 @@ class VideoDecoder(
                 if (mc != null) {
                     try {
                         val inIdx = mc.dequeueInputBuffer(INPUT_TIMEOUT_US)
-                        if (inIdx >= 0) {
-                            val buf = mc.getInputBuffer(inIdx)
-                            if (buf != null) {
-                                buf.clear()
-                                if (packet.annexB.size <= buf.remaining()) {
-                                    buf.put(packet.annexB)
-                                    val ptsUs = frameIndex * FRAME_PTS_STEP_US
-                                    frameIndex += 1
-                                    val flags = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                                    mc.queueInputBuffer(inIdx, 0, packet.annexB.size, ptsUs, flags)
-                                } else {
-                                    mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                        if (inIdx < 0) {
+                            val failPlan = DecoderKeyframePolicy.planQueueFailure(
+                                dequeuedInputIndex = inIdx,
+                                inputBufferNull = true,
+                                payloadBytes = packet.annexB.size,
+                                bufferRemainingBytes = 0,
+                            )
+                            if (failPlan != null) {
+                                waitingForKeyframe = failPlan.nextWaitingForKeyframe
+                                if (failPlan.shouldRequestKeyframe) {
+                                    shouldRequestKeyframe = true
                                 }
+                                frameDropped = true
+                            }
+                        } else {
+                            val buf = mc.getInputBuffer(inIdx)
+                            buf?.clear()
+                            val failPlan = DecoderKeyframePolicy.planQueueFailure(
+                                dequeuedInputIndex = inIdx,
+                                inputBufferNull = buf == null,
+                                payloadBytes = packet.annexB.size,
+                                bufferRemainingBytes = buf?.remaining() ?: 0,
+                            )
+                            if (failPlan != null) {
+                                mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                                waitingForKeyframe = failPlan.nextWaitingForKeyframe
+                                if (failPlan.shouldRequestKeyframe) {
+                                    shouldRequestKeyframe = true
+                                }
+                                frameDropped = true
+                            } else {
+                                buf!!.put(packet.annexB)
+                                val ptsUs = frameIndex * FRAME_PTS_STEP_US
+                                frameIndex += 1
+                                val flags = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                mc.queueInputBuffer(inIdx, 0, packet.annexB.size, ptsUs, flags)
                             }
                         }
                         resolutionToNotify = drainOutputLocked(mc)
@@ -111,11 +140,15 @@ class VideoDecoder(
                             resetLocked()
                         }
                         shouldRequestKeyframe = true
+                        frameDropped = true
                     }
                 }
             }
         }
 
+        if (frameDropped) {
+            onFrameDropped()
+        }
         resolutionToNotify?.let { (w, h) ->
             onResolutionChanged(w, h)
         }

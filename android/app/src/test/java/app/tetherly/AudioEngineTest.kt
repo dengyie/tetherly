@@ -94,4 +94,19 @@ class AudioEngineTest {
         assertFalse(SpeakerMutePolicy.shouldRestoreVolume(mutedByUs = true, savedVolume = 0, currentVolume = 0))
         assertFalse(SpeakerMutePolicy.shouldRestoreVolume(mutedByUs = true, savedVolume = 8, currentVolume = 5))
     }
+
+    @Test
+    fun remoteAudioPlayerClampsVolumeBetweenZeroAndOne() {
+        val player = RemoteAudioPlayer()
+        assertEquals(1.0f, player.currentVolume(), 0.001f)
+        player.setVolume(0.45f)
+        assertEquals(0.45f, player.currentVolume(), 0.001f)
+        player.setVolume(-0.3f)
+        assertEquals(0.0f, player.currentVolume(), 0.001f)
+        player.setVolume(2.5f)
+        assertEquals(1.0f, player.currentVolume(), 0.001f)
+        player.setVolume(Float.NaN)
+        assertEquals(1.0f, player.currentVolume(), 0.001f)
+        player.release()
+    }
 }

@@ -13,8 +13,18 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
+import app.tetherly.pro.ProEngineManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -78,20 +88,18 @@ internal class ForegroundKeepStateMachine {
     }
 }
 
+internal object ForegroundNotificationPolicy {
+    fun shouldPollInService(uiForeground: Boolean): Boolean = !uiForeground
+    fun shouldPostAlertNotification(uiForeground: Boolean): Boolean = !uiForeground
+}
+
 /** Documented foreground service. No black keep-alive. */
 class ForegroundKeep : Service() {
-    private val bgHandler = Handler(Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var clipboardManager: ClipboardManager? = null
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
-    private var pollScheduled = false
-
-    private val pollRunnable = object : Runnable {
-        override fun run() {
-            if (!pollScheduled) return
-            pollBackgroundSessionEvents()
-            bgHandler.postDelayed(this, BG_POLL_MS)
-        }
-    }
+    private var pollJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -179,6 +187,7 @@ class ForegroundKeep : Service() {
 
     override fun onDestroy() {
         stopBackgroundPolling()
+        ioScope.cancel()
         unregisterClipboardWatcher()
         // The service being destroyed (timeout restart, explicit stop, or
         // system reclaim) does not itself mean the native session should die:
@@ -203,7 +212,11 @@ class ForegroundKeep : Service() {
                 ?.coerceToText(this)
                 ?.toString()
                 .orEmpty()
-            if (text.isEmpty() || text == session.lastRemoteClipText || text == session.lastSentClipText) {
+            if (text.isEmpty() ||
+                text == session.lastRemoteClipText ||
+                text == session.lastSentClipText ||
+                ProEngineManager.shouldSuppressClipboardEcho(text)
+            ) {
                 return@OnPrimaryClipChangedListener
             }
             session.sendClip(text)
@@ -227,38 +240,57 @@ class ForegroundKeep : Service() {
     }
 
     private fun startBackgroundPolling() {
-        if (pollScheduled) return
-        pollScheduled = true
-        bgHandler.postDelayed(pollRunnable, BG_POLL_MS)
+        if (pollJob?.isActive == true) return
+        pollJob = ioScope.launch {
+            while (isActive) {
+                delay(BG_POLL_MS)
+                pollBackgroundSessionEvents()
+            }
+        }
     }
 
     private fun stopBackgroundPolling() {
-        pollScheduled = false
-        bgHandler.removeCallbacks(pollRunnable)
+        pollJob?.cancel()
+        pollJob = null
     }
 
     private fun pollBackgroundSessionEvents() {
         val session = TetherlyApp.instance.session
         if (session.state() != 2) return
 
+        val prefs = Prefs(this)
+        if (prefs.pin.isNotEmpty()) {
+            prefs.pin = ""
+        }
+
+        if (!ForegroundNotificationPolicy.shouldPollInService(uiForeground)) {
+            return
+        }
+
         val clips = session.takeClips()
         val latestClip = clips.lastOrNull { it.isNotEmpty() }
         if (latestClip != null && latestClip != session.lastRemoteClipText) {
             session.lastRemoteClipText = latestClip
-            clipboardManager?.setPrimaryClip(ClipData.newPlainText("Tetherly", latestClip))
+            mainHandler.post {
+                clipboardManager?.setPrimaryClip(ClipData.newPlainText("Tetherly", latestClip))
+            }
         }
 
         val pullReqs = NativeBridge.takePullMirrorRequests()
         if (pullReqs.isNotEmpty()) {
             session.enqueuePullMirrorRequests(pullReqs)
-            notifyPullMirrorRequest(pullReqs.last())
+            if (ForegroundNotificationPolicy.shouldPostAlertNotification(uiForeground)) {
+                notifyPullMirrorRequest(pullReqs.last())
+            }
         }
 
         val rxFiles = NativeBridge.takeReceivedFiles()
         if (rxFiles.isNotEmpty()) {
             session.enqueueReceivedFiles(rxFiles)
-            for (file in rxFiles) {
-                notifyReceivedFile(file)
+            if (ForegroundNotificationPolicy.shouldPostAlertNotification(uiForeground)) {
+                for (file in rxFiles) {
+                    notifyReceivedFile(file)
+                }
             }
         }
     }
@@ -287,23 +319,26 @@ class ForegroundKeep : Service() {
 
     private fun notifyReceivedFile(file: ReceivedFile) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        val tapIntent = if (file.isApk) {
-            try {
-                val uri = FileProvider.getUriForFile(
-                    this,
-                    "${packageName}.fileprovider",
-                    File(file.path),
-                )
-                Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            } catch (_: Throwable) {
-                Intent(this, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                }
-            }
+        val targetFile = File(file.path)
+        val mime = if (file.isApk) {
+            "application/vnd.android.package-archive"
         } else {
+            InboxFilePolicy.detectMimeType(file.name) { ext ->
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            }
+        }
+        val tapIntent = try {
+            if (!targetFile.exists()) throw IllegalStateException("file missing")
+            val uri = FileProvider.getUriForFile(
+                this,
+                "${packageName}.fileprovider",
+                targetFile,
+            )
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } catch (_: Throwable) {
             Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
@@ -314,8 +349,9 @@ class ForegroundKeep : Service() {
             tapIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val sizeStr = InboxFilePolicy.formatFileSize(file.size)
         val title = if (file.isApk) "收到安装包 ${file.name}" else "已接收文件 ${file.name}"
-        val body = if (file.isApk) "点击安装 APK（${file.size} 字节）" else "已保存至收件箱（${file.size} 字节）"
+        val body = if (file.isApk) "点击安装 APK（$sizeStr）" else "点击打开或保存（$sizeStr）"
         val n = NotificationCompat.Builder(this, CH_ALERTS)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
@@ -337,6 +373,13 @@ class ForegroundKeep : Service() {
         private const val RESTART_DELAY_MS = 1_000L
         private val lifecycle = ForegroundKeepStateMachine()
         private val stopRequested = AtomicBoolean(false)
+
+        @Volatile
+        private var uiForeground: Boolean = false
+
+        fun setUiForeground(foreground: Boolean) {
+            uiForeground = foreground
+        }
 
         /** Current service lifecycle, safe to read from the Compose poller. */
         val state: ForegroundKeepState

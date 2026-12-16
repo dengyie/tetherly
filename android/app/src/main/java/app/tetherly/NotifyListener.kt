@@ -11,6 +11,30 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 
 /**
+ * Pure-Kotlin filter for Android notifications (JVM unit-testable).
+ * Skips self-echo, ongoing, foreground-service, group-summary, and blank notifications.
+ */
+internal object NotificationFilterPolicy {
+    const val FLAG_ONGOING_EVENT = 0x00000002
+    const val FLAG_FOREGROUND_SERVICE = 0x00000040
+    const val FLAG_GROUP_SUMMARY = 0x00000200
+
+    fun shouldForward(
+        selfPackageName: String,
+        sbnPackageName: String?,
+        notificationFlags: Int,
+        title: String?,
+        body: String?,
+    ): Boolean {
+        val pkg = sbnPackageName?.trim().orEmpty()
+        if (pkg.isEmpty() || pkg == selfPackageName) return false
+        val skipMask = FLAG_ONGOING_EVENT or FLAG_FOREGROUND_SERVICE or FLAG_GROUP_SUMMARY
+        if ((notificationFlags and skipMask) != 0) return false
+        return !title.isNullOrBlank() || !body.isNullOrBlank()
+    }
+}
+
+/**
  * Phase 1 ingress. Does not read the SMS database. Forwards title/body over
  * the Noise session; OTP extraction happens on the desktop.
  *
@@ -64,16 +88,15 @@ class NotifyListener : NotificationListenerService() {
 
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        // Self-echo guard: our own foreground notification ("通知转发已开启",
-        // ongoing) is not phone content. Without this, every service start
-        // forwarded a "Tetherly" banner back to the desktop.
-        if (sbn.packageName == packageName) return
         val n = sbn.notification ?: return
-        val extras = n.extras
+        val extras = n.extras ?: Bundle.EMPTY
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
         val big = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
         val body = if (big.isNotEmpty()) big else text
+        if (!NotificationFilterPolicy.shouldForward(packageName, sbn.packageName, n.flags, title, body)) {
+            return
+        }
         val appName = try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(sbn.packageName, 0)).toString()
         } catch (_: Exception) {

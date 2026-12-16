@@ -40,4 +40,57 @@ class Prefs(ctx: Context) {
     var releaseEtag: String
         get() = p.getString("release_etag", "") ?: ""
         set(v) { p.edit().putString("release_etag", v).apply() }
+
+    var remoteDesktopPreset: String
+        get() = normalizePreset(p.getString("remote_desktop_preset", DEFAULT_PRESET))
+        set(v) { p.edit().putString("remote_desktop_preset", normalizePreset(v)).apply() }
+
+    var touchpadSensitivity: Float
+        get() = clampSensitivity(p.getFloat("touchpad_sensitivity", 1.0f))
+        set(v) { p.edit().putFloat("touchpad_sensitivity", clampSensitivity(v)).apply() }
+
+    var scrollSensitivity: Float
+        get() = clampSensitivity(p.getFloat("scroll_sensitivity", 1.0f))
+        set(v) { p.edit().putFloat("scroll_sensitivity", clampSensitivity(v)).apply() }
+
+    var naturalScroll: Boolean
+        get() = p.getBoolean("natural_scroll", false)
+        set(v) { p.edit().putBoolean("natural_scroll", v).apply() }
+
+    var rdAudioVolume: Float
+        get() = clampVolume(p.getFloat("rd_audio_volume", 1.0f))
+        set(v) { p.edit().putFloat("rd_audio_volume", clampVolume(v)).apply() }
+
+    var rdShowStatsHud: Boolean
+        get() = p.getBoolean("rd_show_stats_hud", false)
+        set(v) { p.edit().putBoolean("rd_show_stats_hud", v).apply() }
+
+    var proVirtualDisplayOrientation: String
+        get() = normalizeVirtualOrientation(p.getString("pro_virtual_display_orientation", DEFAULT_ORIENTATION))
+        set(v) { p.edit().putString("pro_virtual_display_orientation", normalizeVirtualOrientation(v)).apply() }
+
+    companion object {
+        const val DEFAULT_PRESET = "smooth"
+        const val DEFAULT_ORIENTATION = "auto"
+        const val MIN_SENSITIVITY = 0.4f
+        const val MAX_SENSITIVITY = 2.5f
+        val VALID_PRESETS = setOf("ultra_smooth", "smooth", "balanced", "sharp")
+        val VALID_ORIENTATIONS = setOf("auto", "portrait", "landscape")
+
+        fun normalizePreset(raw: String?): String {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return if (clean in VALID_PRESETS) clean else DEFAULT_PRESET
+        }
+
+        fun normalizeVirtualOrientation(raw: String?): String {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return if (clean in VALID_ORIENTATIONS) clean else DEFAULT_ORIENTATION
+        }
+
+        fun clampSensitivity(v: Float): Float =
+            if (v.isNaN() || v.isInfinite()) 1.0f else v.coerceIn(MIN_SENSITIVITY, MAX_SENSITIVITY)
+
+        fun clampVolume(v: Float): Float =
+            if (v.isNaN() || v.isInfinite()) 1.0f else v.coerceIn(0.0f, 1.0f)
+    }
 }

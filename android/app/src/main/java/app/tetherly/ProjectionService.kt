@@ -7,8 +7,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
@@ -27,6 +29,7 @@ import android.view.Surface
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import app.tetherly.pro.ProEngineManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -55,13 +58,18 @@ class ProjectionService : Service() {
     private var savedMusicVolume: Int = -1
     private var currentAllowControl: Boolean = true
     private var currentHasRecordAudio: Boolean = false
+    private var currentMicFgsFallback: Boolean = false
     private var currentVirtualDisplay: Boolean = false
+    private var currentVirtualOrientation: String = Prefs.DEFAULT_ORIENTATION
     private var currentScreenOffOnMirror: Boolean = false
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var screenOnReceiver: BroadcastReceiver? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastDispatchedRawSize: Pair<Int, Int>? = null
     private val debouncedRotateRunnable = Runnable {
-        if (currentVirtualDisplay) return@Runnable
+        if (currentVirtualDisplay && currentVirtualOrientation != Prefs.DEFAULT_ORIENTATION) {
+            return@Runnable
+        }
         val (w, h, dpi) = currentDisplayMetrics()
         val sz = w to h
         if (lastDispatchedRawSize != sz) {
@@ -111,41 +119,37 @@ class ProjectionService : Service() {
 
         val virtualDisplayMode = intent.getBooleanExtra(EXTRA_VIRTUAL_DISPLAY, false)
         val virtualDisplayPkg = intent.getStringExtra(EXTRA_VIRTUAL_PACKAGE) ?: ""
+        val virtualOrientation = Prefs.normalizeVirtualOrientation(
+            intent.getStringExtra(EXTRA_VIRTUAL_ORIENTATION),
+        )
         val screenOffOnMirror = intent.getBooleanExtra(EXTRA_SCREEN_OFF, false)
         val hasRecordAudio = Build.VERSION.SDK_INT < 29 ||
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         stopping = false
         val notif = buildNotification(isVirtualDisplay = virtualDisplayMode)
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                val fgsTypes = if (virtualDisplayMode) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                } else if (hasRecordAudio) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                }
+        val fgsRes = FgsFallbackPolicy.executeStart(
+            sdkInt = Build.VERSION.SDK_INT,
+            virtualDisplayMode = virtualDisplayMode,
+            hasRecordAudio = hasRecordAudio,
+            dataSyncType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            mediaProjectionType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+            microphoneType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+        ) { fgsTypes ->
+            if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIF_ID, notif, fgsTypes)
-            } else if (Build.VERSION.SDK_INT >= 29) {
-                val fgsType = if (virtualDisplayMode) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                }
-                startForeground(NOTIF_ID, notif, fgsType)
             } else {
                 startForeground(NOTIF_ID, notif)
             }
-            foregroundStarted = true
-            activeInstance = this
-        } catch (t: Throwable) {
+        }
+        if (!fgsRes.started) {
             foregroundStarted = false
-            _statusText.value = "前台服务启动失败: ${t.message ?: "unknown"}"
+            _statusText.value = "前台服务启动失败: ${fgsRes.errorMessage ?: "unknown"}"
             _isRunning.value = false
             stopSelf()
             return START_NOT_STICKY
         }
+        foregroundStarted = true
+        activeInstance = this
 
         if (stopRequested.get()) {
             stopCaptureAndForeground("投屏已停止")
@@ -159,14 +163,26 @@ class ProjectionService : Service() {
         val allowControl = intent.getBooleanExtra(EXTRA_ALLOW_CONTROL, true)
         val pullSessionId = intent.getStringExtra(EXTRA_PULL_SESSION_ID) ?: ""
         val mutePhoneSpeaker = intent.getBooleanExtra(EXTRA_MUTE_PHONE_SPEAKER, true)
-        currentAllowControl = allowControl
-        currentHasRecordAudio = hasRecordAudio
-        currentVirtualDisplay = virtualDisplayMode
-        currentScreenOffOnMirror = screenOffOnMirror && !virtualDisplayMode
+        val effectiveHasRecordAudio = fgsRes.effectiveHasRecordAudio
 
         // Tear down any previous capture WITHOUT dropping foreground state before getMediaProjection.
         teardownCapture("正在启动投屏...")
         val mySessionId = ++captureSessionId
+
+        currentAllowControl = allowControl
+        currentHasRecordAudio = effectiveHasRecordAudio
+        currentMicFgsFallback = fgsRes.microphoneFallbackTriggered
+        currentVirtualDisplay = virtualDisplayMode
+        currentVirtualOrientation = virtualOrientation
+        currentScreenOffOnMirror = screenOffOnMirror && !virtualDisplayMode
+
+        if (fgsRes.microphoneFallbackTriggered) {
+            Toast.makeText(
+                applicationContext,
+                "后台受限暂无法捕获手机音频，当前仅投屏画面",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
 
         var proj: MediaProjection? = null
         if (!virtualDisplayMode) {
@@ -242,8 +258,34 @@ class ProjectionService : Service() {
                     if (activeInstance !== this@ProjectionService || captureSessionId != mySessionId) {
                         return@post
                     }
-                    stopCaptureAndForeground("投屏已停止")
+                    val mirrorErrMsg = if (NativeBridge.mirrorState() == MirrorStateWatchdog.MIRROR_ERROR) {
+                        NativeBridge.mirrorLastError().takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                    stopCaptureAndForeground(
+                        if (mirrorErrMsg != null) "投屏已断开: $mirrorErrMsg" else "投屏已停止",
+                    )
                     stopSelf()
+                }
+            },
+            onStreamingStarted = {
+                mainHandler.post {
+                    if (activeInstance !== this@ProjectionService || captureSessionId != mySessionId) {
+                        return@post
+                    }
+                    if (stopping || stopRequested.get() || !_isRunning.value) {
+                        return@post
+                    }
+                    if (currentScreenOffOnMirror && ProEngineManager.isReady()) {
+                        if (ProEngineManager.setScreenPowerOff(true)) {
+                            val curW = encoder?.encodedWidth ?: 0
+                            val curH = encoder?.encodedHeight ?: 0
+                            if (curW > 0 && curH > 0) {
+                                _statusText.value = buildRunningStatusText(curW, curH)
+                            }
+                        }
+                    }
                 }
             },
             onResolutionUpdated = { newW, newH ->
@@ -284,7 +326,7 @@ class ProjectionService : Service() {
         }
 
         audioForwardingActive = false
-        if (!virtualDisplayMode && proj != null && Build.VERSION.SDK_INT >= 29 && hasRecordAudio) {
+        if (!virtualDisplayMode && proj != null && Build.VERSION.SDK_INT >= 29 && effectiveHasRecordAudio) {
             val cap = MirrorAudioCapture(proj, hasRecordAudioPermission = true)
             if (cap.start()) {
                 audioCapture = cap
@@ -295,13 +337,10 @@ class ProjectionService : Service() {
             }
         }
 
-        if (currentScreenOffOnMirror && ProEngineManager.isReady()) {
-            ProEngineManager.setScreenPowerOff(true)
-        }
-
         if (!virtualDisplayMode) {
-            registerDisplayOrientationListener()
+            registerScreenOnReceiver()
         }
+        registerDisplayOrientationListener()
         acquireWakeLock()
         _isRunning.value = true
         _statusText.value = buildRunningStatusText(enc.encodedWidth, enc.encodedHeight)
@@ -319,6 +358,8 @@ class ProjectionService : Service() {
         when {
             audioForwardingActive && mutedPhoneSpeakerByUs -> parts.add("电脑播放音频")
             audioForwardingActive -> parts.add("同步音频")
+            !currentVirtualDisplay && currentMicFgsFallback ->
+                parts.add("⚠️ 后台受限，暂未转发音频")
             !currentVirtualDisplay && Build.VERSION.SDK_INT >= 29 && !currentHasRecordAudio ->
                 parts.add("⚠️ 未授权音频权限")
         }
@@ -422,13 +463,66 @@ class ProjectionService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (currentVirtualDisplay) return
+        if (currentVirtualDisplay && currentVirtualOrientation != Prefs.DEFAULT_ORIENTATION) return
         scheduleDebouncedOrientationUpdate()
     }
 
     private fun scheduleDebouncedOrientationUpdate() {
         mainHandler.removeCallbacks(debouncedRotateRunnable)
         mainHandler.postDelayed(debouncedRotateRunnable, 180L)
+    }
+
+    private fun registerScreenOnReceiver() {
+        if (screenOnReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != Intent.ACTION_SCREEN_ON) return
+                if (activeInstance !== this@ProjectionService || stopping || !_isRunning.value) {
+                    return
+                }
+                if (ProEngineManager.state.value.screenPowerOff) {
+                    ProEngineManager.resyncScreenPowerOffFalse()
+                    val encW = encoder?.encodedWidth ?: 0
+                    val encH = encoder?.encodedHeight ?: 0
+                    if (encW > 0 && encH > 0) {
+                        _statusText.value = buildRunningStatusText(encW, encH)
+                    }
+                }
+            }
+        }
+        screenOnReceiver = receiver
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_SCREEN_ON),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        } catch (_: Throwable) {
+            screenOnReceiver = null
+        }
+    }
+
+    private fun unregisterScreenOnReceiver() {
+        val receiver = screenOnReceiver ?: return
+        screenOnReceiver = null
+        try {
+            unregisterReceiver(receiver)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun updateVirtualOrientation(orientation: String) {
+        if (stopping || stopRequested.get() || !_isRunning.value || !currentVirtualDisplay) {
+            return
+        }
+        currentVirtualOrientation = Prefs.normalizeVirtualOrientation(orientation)
+        val (w, h, dpi) = currentDisplayMetrics()
+        val sz = w to h
+        if (lastDispatchedRawSize != sz) {
+            lastDispatchedRawSize = sz
+            encoder?.updateResolution(w, h, dpi)
+        }
     }
 
     private fun registerDisplayOrientationListener() {
@@ -493,8 +587,13 @@ class ProjectionService : Service() {
         captureSessionId++
         if (ProEngineManager.state.value.screenPowerOff) {
             ProEngineManager.setScreenPowerOff(false)
+            if (ProEngineManager.state.value.screenPowerOff) {
+                ProEngineManager.resyncScreenPowerOffFalse()
+            }
         }
         currentScreenOffOnMirror = false
+        currentMicFgsFallback = false
+        unregisterScreenOnReceiver()
         restorePhoneSpeakerIfMuted()
         mainHandler.removeCallbacks(debouncedRotateRunnable)
         lastDispatchedRawSize = null
@@ -598,39 +697,54 @@ class ProjectionService : Service() {
         val dm = getSystemService(DisplayManager::class.java)
         val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
         val dpi = resources.configuration.densityDpi.coerceAtLeast(120)
+        val wm = getSystemService(WindowManager::class.java)
 
-        var baseW = 0
-        var baseH = 0
-        val mode = display?.mode
-        if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
-            baseW = mode.physicalWidth
-            baseH = mode.physicalHeight
-        } else {
-            val wm = getSystemService(WindowManager::class.java)
-            if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+        var logicalW = 0
+        var logicalH = 0
+        if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+            try {
                 val b = wm.maximumWindowMetrics.bounds
-                baseW = b.width()
-                baseH = b.height()
-            } else if (wm != null) {
-                val metrics = DisplayMetrics()
-                @Suppress("DEPRECATION")
-                wm.defaultDisplay.getRealMetrics(metrics)
-                baseW = metrics.widthPixels
-                baseH = metrics.heightPixels
+                logicalW = b.width()
+                logicalH = b.height()
+            } catch (_: Throwable) {
             }
         }
-        if (baseW < 64 || baseH < 64) {
-            return Triple(1080, 2400, dpi)
+        if (logicalW < DisplayMetricsPolicy.MIN_VALID_DIM || logicalH < DisplayMetricsPolicy.MIN_VALID_DIM) {
+            val targetDisplay = display ?: @Suppress("DEPRECATION") wm?.defaultDisplay
+            if (targetDisplay != null) {
+                try {
+                    val metrics = DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    targetDisplay.getRealMetrics(metrics)
+                    logicalW = metrics.widthPixels
+                    logicalH = metrics.heightPixels
+                } catch (_: Throwable) {
+                }
+            }
         }
-        val shortSide = minOf(baseW, baseH).coerceAtLeast(64)
-        val longSide = maxOf(baseW, baseH).coerceAtLeast(64)
+
+        val mode = display?.mode
+        val physW = mode?.physicalWidth ?: 0
+        val physH = mode?.physicalHeight ?: 0
         val rot = display?.rotation ?: Surface.ROTATION_0
-        val isLandscape = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
-        return if (isLandscape) {
-            Triple(longSide, shortSide, dpi)
+        val resolved = DisplayMetricsPolicy.resolveLogicalDimensions(
+            logicalWidth = logicalW,
+            logicalHeight = logicalH,
+            physicalWidth = physW,
+            physicalHeight = physH,
+            rotation = rot,
+            dpi = dpi,
+        )
+        val (finalW, finalH) = if (currentVirtualDisplay) {
+            DisplayMetricsPolicy.applyOrientationOverride(
+                resolved.width,
+                resolved.height,
+                currentVirtualOrientation,
+            )
         } else {
-            Triple(shortSide, longSide, dpi)
+            resolved.width to resolved.height
         }
+        return Triple(finalW, finalH, resolved.dpi)
     }
 
     companion object {
@@ -650,6 +764,7 @@ class ProjectionService : Service() {
         private const val EXTRA_MUTE_PHONE_SPEAKER = "mute_phone_speaker"
         private const val EXTRA_VIRTUAL_DISPLAY = "pro_virtual_display"
         private const val EXTRA_VIRTUAL_PACKAGE = "pro_virtual_package"
+        private const val EXTRA_VIRTUAL_ORIENTATION = "pro_virtual_orientation"
         private const val EXTRA_SCREEN_OFF = "pro_screen_off"
 
         private val _isRunning = MutableStateFlow(false)
@@ -703,6 +818,7 @@ class ProjectionService : Service() {
             allowControl: Boolean = true,
             pullSessionId: String = "",
             launchPackage: String = "",
+            orientation: String = Prefs.DEFAULT_ORIENTATION,
         ) {
             stopRequested.set(false)
             val intent = Intent(ctx, ProjectionService::class.java).apply {
@@ -713,12 +829,19 @@ class ProjectionService : Service() {
                 putExtra(EXTRA_PULL_SESSION_ID, pullSessionId)
                 putExtra(EXTRA_VIRTUAL_DISPLAY, true)
                 putExtra(EXTRA_VIRTUAL_PACKAGE, launchPackage)
+                putExtra(EXTRA_VIRTUAL_ORIENTATION, Prefs.normalizeVirtualOrientation(orientation))
             }
             if (Build.VERSION.SDK_INT >= 26) {
                 ctx.startForegroundService(intent)
             } else {
                 ctx.startService(intent)
             }
+        }
+
+        fun setVirtualDisplayOrientation(orientation: String) {
+            if (!_isRunning.value || stopRequested.get()) return
+            val svc = activeInstance ?: return
+            svc.mainHandler.post { svc.updateVirtualOrientation(orientation) }
         }
 
         fun toggleScreenOff(ctx: Context) {

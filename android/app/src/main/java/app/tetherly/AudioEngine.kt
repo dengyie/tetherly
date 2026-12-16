@@ -83,14 +83,31 @@ class RemoteAudioPlayer {
     private var muted: Boolean = false
 
     @Volatile
+    private var volume: Float = 1.0f
+
+    @Volatile
     private var released: Boolean = false
+
+    fun setVolume(volume: Float) {
+        val clamped = if (volume.isNaN() || volume.isInfinite()) 1.0f else volume.coerceIn(0f, 1f)
+        this.volume = clamped
+        synchronized(lock) {
+            val t = track ?: return
+            try {
+                t.setVolume(if (muted) 0f else clamped)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun currentVolume(): Float = volume
 
     fun setMuted(muted: Boolean) {
         this.muted = muted
         synchronized(lock) {
             val t = track ?: return
             try {
-                t.setVolume(if (muted) 0f else 1f)
+                t.setVolume(if (muted) 0f else volume)
                 if (muted) {
                     t.pause()
                     t.flush()
@@ -160,7 +177,7 @@ class RemoteAudioPlayer {
                 builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             }
             val newTrack = builder.build()
-            newTrack.setVolume(if (muted) 0f else 1f)
+            newTrack.setVolume(if (muted) 0f else volume)
             if (!muted) {
                 newTrack.play()
             }

@@ -75,6 +75,51 @@ private const val MOD_CTRL_BIT = 2
 private const val MOD_ALT_BIT = 4
 private const val MOD_WIN_BIT = 8
 
+data class ShortcutMacroSpec(
+    val label: String,
+    val vks: IntArray,
+    val highlighted: Boolean = false,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ShortcutMacroSpec) return false
+        return label == other.label && vks.contentEquals(other.vks) && highlighted == other.highlighted
+    }
+
+    override fun hashCode(): Int {
+        var result = label.hashCode()
+        result = 31 * result + vks.contentHashCode()
+        result = 31 * result + highlighted.hashCode()
+        return result
+    }
+}
+
+fun buildQuickShortcutSpecs(isMacPeer: Boolean): List<ShortcutMacroSpec> =
+    if (isMacPeer) {
+        listOf(
+            ShortcutMacroSpec("Cmd+C", intArrayOf(VK_LWIN, 0x43), highlighted = true),
+            ShortcutMacroSpec("Cmd+V", intArrayOf(VK_LWIN, 0x56), highlighted = true),
+            ShortcutMacroSpec("Cmd+X", intArrayOf(VK_LWIN, 0x58), highlighted = true),
+            ShortcutMacroSpec("Cmd+A", intArrayOf(VK_LWIN, 0x41), highlighted = true),
+            ShortcutMacroSpec("Cmd+Z", intArrayOf(VK_LWIN, 0x5A), highlighted = true),
+            ShortcutMacroSpec("Cmd+W", intArrayOf(VK_LWIN, 0x57), highlighted = true),
+            ShortcutMacroSpec("Cmd+Q", intArrayOf(VK_LWIN, 0x51), highlighted = true),
+            ShortcutMacroSpec("Cmd+Tab", intArrayOf(VK_LWIN, VK_TAB), highlighted = true),
+            ShortcutMacroSpec("Cmd+Space", intArrayOf(VK_LWIN, VK_SPACE), highlighted = true),
+        )
+    } else {
+        listOf(
+            ShortcutMacroSpec("Ctrl+C", intArrayOf(VK_CONTROL, 0x43), highlighted = true),
+            ShortcutMacroSpec("Ctrl+V", intArrayOf(VK_CONTROL, 0x56), highlighted = true),
+            ShortcutMacroSpec("Ctrl+X", intArrayOf(VK_CONTROL, 0x58), highlighted = true),
+            ShortcutMacroSpec("Ctrl+A", intArrayOf(VK_CONTROL, 0x41), highlighted = true),
+            ShortcutMacroSpec("Ctrl+Z", intArrayOf(VK_CONTROL, 0x5A), highlighted = true),
+            ShortcutMacroSpec("Alt+Tab", intArrayOf(VK_MENU, VK_TAB), highlighted = true),
+            ShortcutMacroSpec("Win+D", intArrayOf(VK_LWIN, 0x44), highlighted = true),
+            ShortcutMacroSpec("Ctrl+Alt+Del", intArrayOf(VK_CONTROL, VK_MENU, VK_DELETE), highlighted = true),
+        )
+    }
+
 /**
  * Translates printable / control ASCII characters into `(win32VkCode, needsShift)`.
  * Used both by the IME bridge (so `Ctrl+a` typed on a soft keyboard fires a real
@@ -320,32 +365,11 @@ fun RemoteImeBridgeField(
             VirtualActionButton("→") { onTapControlVk(VK_RIGHT) }
             VirtualActionButton("Home") { onTapControlVk(VK_HOME) }
             VirtualActionButton("End") { onTapControlVk(VK_END) }
-            VirtualActionButton("Ctrl+C", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_CONTROL, 0x43))
-            }
-            VirtualActionButton("Ctrl+V", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_CONTROL, 0x56))
-            }
-            VirtualActionButton("Ctrl+X", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_CONTROL, 0x58))
-            }
-            VirtualActionButton("Ctrl+A", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_CONTROL, 0x41))
-            }
-            VirtualActionButton("Ctrl+Z", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_CONTROL, 0x5A))
-            }
-            VirtualActionButton("Alt+Tab", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_MENU, VK_TAB))
-            }
-            VirtualActionButton("Win+D", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_LWIN, 0x44))
-            }
-            VirtualActionButton("Cmd+Space", highlighted = isMacPeer) {
-                onSendMacro(intArrayOf(VK_LWIN, VK_SPACE))
-            }
-            VirtualActionButton("Ctrl+Alt+Del", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_CONTROL, VK_MENU, VK_DELETE))
+            val shortcutSpecs = remember(isMacPeer) { buildQuickShortcutSpecs(isMacPeer) }
+            shortcutSpecs.forEach { spec ->
+                VirtualActionButton(spec.label, highlighted = spec.highlighted) {
+                    onSendMacro(spec.vks)
+                }
             }
         }
 
@@ -537,20 +561,11 @@ fun SimulatedPcKeyboardPanel(
             VirtualActionButton("End") { onTapKey(VK_END) }
             VirtualActionButton("PgUp") { onTapKey(VK_PRIOR) }
             VirtualActionButton("PgDn") { onTapKey(VK_NEXT) }
-            VirtualActionButton("Ctrl+C", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_CONTROL, 0x43))
-            }
-            VirtualActionButton("Ctrl+V", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_CONTROL, 0x56))
-            }
-            VirtualActionButton("Alt+Tab", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_MENU, VK_TAB))
-            }
-            VirtualActionButton("Win+D", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_LWIN, 0x44))
-            }
-            VirtualActionButton("Ctrl+Alt+Del", highlighted = !isMacPeer) {
-                onSendMacro(intArrayOf(VK_CONTROL, VK_MENU, VK_DELETE))
+            val shortcutSpecs = remember(isMacPeer) { buildQuickShortcutSpecs(isMacPeer) }
+            shortcutSpecs.forEach { spec ->
+                VirtualActionButton(spec.label, highlighted = spec.highlighted) {
+                    onSendMacro(spec.vks)
+                }
             }
             VirtualActionButton("输入法") { onSwitchToIme() }
             VirtualActionButton("收起") { onClose() }

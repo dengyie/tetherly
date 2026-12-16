@@ -6,6 +6,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.Intent
 import android.graphics.Path
+import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +17,7 @@ import android.provider.Settings
 import android.text.InputType
 import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -48,6 +50,85 @@ internal fun resolveLeaveCloseCoordinates(
     cursorY: Float,
 ): Pair<Float, Float> =
     if (touchActive) dragLastX to dragLastY else cursorX to cursorY
+
+internal data class TextEditPlan(
+    val newText: String,
+    val newSelectionStart: Int,
+    val newSelectionEnd: Int,
+)
+
+/**
+ * Pure-Kotlin cursor-aware text edit planner for `TetherlyInputService` fallback injection.
+ * Never overwrites password fields (`isPassword == true`) where `AccessibilityNodeInfo.text`
+ * holds masked bullet characters (`••••`).
+ */
+internal object TetherlyInputTextPolicy {
+    fun planInsert(
+        existingText: String?,
+        isShowingHintText: Boolean,
+        isEditable: Boolean,
+        isPassword: Boolean,
+        selectionStart: Int,
+        selectionEnd: Int,
+        insertText: String,
+    ): TextEditPlan? {
+        if (!isEditable || isPassword || insertText.isEmpty()) return null
+        val base = if (isShowingHintText) "" else existingText.orEmpty()
+        val rawStart = if (selectionStart >= 0) selectionStart else base.length
+        val rawEnd = if (selectionEnd >= 0) selectionEnd else rawStart
+        val start = minOf(rawStart, rawEnd).coerceIn(0, base.length)
+        val end = maxOf(rawStart, rawEnd).coerceIn(0, base.length)
+        val nextText = buildString(base.length - (end - start) + insertText.length) {
+            append(base, 0, start)
+            append(insertText)
+            append(base, end, base.length)
+        }
+        val nextCursor = start + insertText.length
+        return TextEditPlan(
+            newText = nextText,
+            newSelectionStart = nextCursor,
+            newSelectionEnd = nextCursor,
+        )
+    }
+
+    fun planDelete(
+        existingText: String?,
+        isShowingHintText: Boolean,
+        isEditable: Boolean,
+        isPassword: Boolean,
+        selectionStart: Int,
+        selectionEnd: Int,
+        beforeLength: Int,
+        afterLength: Int,
+    ): TextEditPlan? {
+        if (!isEditable || isPassword || isShowingHintText) return null
+        val base = existingText.orEmpty()
+        if (base.isEmpty()) return null
+        val rawStart = if (selectionStart >= 0) selectionStart else base.length
+        val rawEnd = if (selectionEnd >= 0) selectionEnd else rawStart
+        val selStart = minOf(rawStart, rawEnd).coerceIn(0, base.length)
+        val selEnd = maxOf(rawStart, rawEnd).coerceIn(0, base.length)
+        val deleteStart: Int
+        val deleteEnd: Int
+        if (selStart != selEnd) {
+            deleteStart = selStart
+            deleteEnd = selEnd
+        } else {
+            deleteStart = (selStart - beforeLength.coerceAtLeast(0)).coerceIn(0, base.length)
+            deleteEnd = (selEnd + afterLength.coerceAtLeast(0)).coerceIn(deleteStart, base.length)
+        }
+        if (deleteStart == deleteEnd) return null
+        val nextText = buildString(base.length - (deleteEnd - deleteStart)) {
+            append(base, 0, deleteStart)
+            append(base, deleteEnd, base.length)
+        }
+        return TextEditPlan(
+            newText = nextText,
+            newSelectionStart = deleteStart,
+            newSelectionEnd = deleteStart,
+        )
+    }
+}
 
 /**
  * AccessibilityService providing reverse remote-control injection for
@@ -335,10 +416,20 @@ class TetherlyInputService : AccessibilityService() {
                     }
                 }
             }
-            BTN_RIGHT -> if (down) performGlobalLogged(GLOBAL_ACTION_BACK, "right_back")
-            BTN_MIDDLE -> if (down) performGlobalLogged(GLOBAL_ACTION_HOME, "middle_home")
-            BTN_X1 -> if (down) performGlobalLogged(GLOBAL_ACTION_RECENTS, "x1_recents")
-            BTN_X2 -> if (down) performGlobalLogged(GLOBAL_ACTION_NOTIFICATIONS, "x2_notifications")
+            BTN_RIGHT, BTN_MIDDLE, BTN_X1, BTN_X2 -> {
+                if (down) {
+                    when (ReverseGesturePlanner.mouseButtonToDeviceAction(mask)) {
+                        ReverseGesturePlanner.DEVICE_ACTION_BACK ->
+                            performGlobalLogged(GLOBAL_ACTION_BACK, "btn_back")
+                        ReverseGesturePlanner.DEVICE_ACTION_HOME ->
+                            performGlobalLogged(GLOBAL_ACTION_HOME, "btn_home")
+                        ReverseGesturePlanner.DEVICE_ACTION_RECENTS ->
+                            performGlobalLogged(GLOBAL_ACTION_RECENTS, "btn_recents")
+                        ReverseGesturePlanner.DEVICE_ACTION_NOTIFICATIONS ->
+                            performGlobalLogged(GLOBAL_ACTION_NOTIFICATIONS, "btn_notifications")
+                    }
+                }
+            }
         }
     }
 
@@ -702,15 +793,16 @@ class TetherlyInputService : AccessibilityService() {
 
         val root = rootInActiveWindow ?: return
         val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
-        if (!focus.isEditable) return
-        val existing = if (focus.isShowingHintText) "" else (focus.text?.toString() ?: "")
-        val args = Bundle().apply {
-            putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                existing + text,
-            )
-        }
-        focus.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        val plan = TetherlyInputTextPolicy.planInsert(
+            existingText = focus.text?.toString(),
+            isShowingHintText = focus.isShowingHintText,
+            isEditable = focus.isEditable,
+            isPassword = focus.isPassword,
+            selectionStart = focus.textSelectionStart,
+            selectionEnd = focus.textSelectionEnd,
+            insertText = text,
+        ) ?: return
+        applyTextEditPlan(focus, plan)
     }
 
     private fun handleKey(cmd: RemoteInputCmd.Key) {
@@ -743,20 +835,34 @@ class TetherlyInputService : AccessibilityService() {
             } catch (_: Throwable) {
             }
         }
-        if (before > 0) {
-            val root = rootInActiveWindow ?: return
-            val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
-            if (!focus.isEditable || focus.isShowingHintText) return
-            val existing = focus.text?.toString() ?: return
-            if (existing.isEmpty()) return
-            val updated = existing.dropLast(before)
-            val args = Bundle().apply {
-                putCharSequence(
-                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                    updated,
-                )
+        val root = rootInActiveWindow ?: return
+        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+        val plan = TetherlyInputTextPolicy.planDelete(
+            existingText = focus.text?.toString(),
+            isShowingHintText = focus.isShowingHintText,
+            isEditable = focus.isEditable,
+            isPassword = focus.isPassword,
+            selectionStart = focus.textSelectionStart,
+            selectionEnd = focus.textSelectionEnd,
+            beforeLength = before,
+            afterLength = after,
+        ) ?: return
+        applyTextEditPlan(focus, plan)
+    }
+
+    private fun applyTextEditPlan(focus: AccessibilityNodeInfo, plan: TextEditPlan) {
+        val setTextArgs = Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                plan.newText,
+            )
+        }
+        if (focus.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArgs)) {
+            val selArgs = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, plan.newSelectionStart)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, plan.newSelectionEnd)
             }
-            focus.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
         }
     }
 
@@ -842,16 +948,44 @@ class TetherlyInputService : AccessibilityService() {
     }
 
     private fun screenBounds(): Pair<Int, Int> {
-        val wm = getSystemService(WindowManager::class.java) ?: return 1080 to 2400
-        return if (Build.VERSION.SDK_INT >= 30) {
-            val b = wm.maximumWindowMetrics.bounds
-            b.width().coerceAtLeast(1) to b.height().coerceAtLeast(1)
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(dm)
-            dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+        val dm = getSystemService(DisplayManager::class.java)
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val wm = getSystemService(WindowManager::class.java)
+        val dpi = resources.configuration.densityDpi.coerceAtLeast(DisplayMetricsPolicy.MIN_DPI)
+
+        var logicalW = 0
+        var logicalH = 0
+        if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+            try {
+                val b = wm.maximumWindowMetrics.bounds
+                logicalW = b.width()
+                logicalH = b.height()
+            } catch (_: Throwable) {
+            }
         }
+        if (logicalW < DisplayMetricsPolicy.MIN_VALID_DIM || logicalH < DisplayMetricsPolicy.MIN_VALID_DIM) {
+            val targetDisplay = display ?: @Suppress("DEPRECATION") wm?.defaultDisplay
+            if (targetDisplay != null) {
+                try {
+                    val metrics = DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    targetDisplay.getRealMetrics(metrics)
+                    logicalW = metrics.widthPixels
+                    logicalH = metrics.heightPixels
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        val mode = display?.mode
+        val resolved = DisplayMetricsPolicy.resolveLogicalDimensions(
+            logicalWidth = logicalW,
+            logicalHeight = logicalH,
+            physicalWidth = mode?.physicalWidth ?: 0,
+            physicalHeight = mode?.physicalHeight ?: 0,
+            rotation = display?.rotation ?: Surface.ROTATION_0,
+            dpi = dpi,
+        )
+        return resolved.width to resolved.height
     }
 
     companion object {
