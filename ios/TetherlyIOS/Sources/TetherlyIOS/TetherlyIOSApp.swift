@@ -43,10 +43,12 @@ public struct TetherlyRootView: View {
             switch newPhase {
             case .active:
                 lanBrowser.resumeIfNeeded()
+                bridge.setAppActive(true)
                 bridge.syncLocalClipboardIfNeeded()
                 bridge.refreshStatus()
             case .background:
                 lanBrowser.pauseForBackground()
+                bridge.setAppActive(false)
             default:
                 break
             }

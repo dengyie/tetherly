@@ -8,19 +8,22 @@ public struct StreamTelemetrySnapshot: Equatable, Sendable {
     public let kbps: Int
     public let isStalled: Bool
     public let lastGeneration: UInt64
+    public let droppedFrames: UInt64
 
     public init(
         hasFirstFrame: Bool = false,
         fps: Int = 0,
         kbps: Int = 0,
         isStalled: Bool = false,
-        lastGeneration: UInt64 = 0
+        lastGeneration: UInt64 = 0,
+        droppedFrames: UInt64 = 0
     ) {
         self.hasFirstFrame = hasFirstFrame
         self.fps = fps
         self.kbps = kbps
         self.isStalled = isStalled
         self.lastGeneration = lastGeneration
+        self.droppedFrames = droppedFrames
     }
 }
 
@@ -42,6 +45,7 @@ public struct StreamTelemetryTracker: Equatable, Sendable {
 
     public private(set) var hasFirstFrame: Bool = false
     public private(set) var lastGeneration: UInt64 = 0
+    public private(set) var droppedFrames: UInt64 = 0
     public private(set) var streamStartedAtMs: UInt64?
     public private(set) var lastFrameAtMs: UInt64?
     public private(set) var lastKeyframeRequestAtMs: UInt64?
@@ -60,10 +64,16 @@ public struct StreamTelemetryTracker: Equatable, Sendable {
     public mutating func resetForReconnect(startedAtMs: UInt64? = nil) {
         hasFirstFrame = false
         lastGeneration = 0
+        droppedFrames = 0
         streamStartedAtMs = startedAtMs
         lastFrameAtMs = nil
         lastKeyframeRequestAtMs = nil
         samples.removeAll(keepingCapacity: true)
+    }
+
+    public mutating func recordDroppedFrame(_ count: UInt64 = 1) {
+        guard count > 0 else { return }
+        droppedFrames &+= count
     }
 
     public mutating func markStreamStarted(nowMs: UInt64) {
@@ -139,7 +149,8 @@ public struct StreamTelemetryTracker: Equatable, Sendable {
             fps: fps,
             kbps: kbps,
             isStalled: isStalled(nowMs: nowMs),
-            lastGeneration: lastGeneration
+            lastGeneration: lastGeneration,
+            droppedFrames: droppedFrames
         )
     }
 

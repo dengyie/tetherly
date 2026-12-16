@@ -40,6 +40,9 @@ public struct MainHubView: View {
     @State private var previewFileURL: IdentifiableFileURL?
     @State private var shareFileURL: IdentifiableFileURL?
     @State private var presentedPullRequest: PullMirrorRequest?
+    @State private var pendingScannedPairUri: String?
+    @State private var dismissedTransferKeys: Set<String> = []
+    @State private var isLaunchingRemoteDesktop = false
 
     public init(
         bridge: TetherlyBridge,
@@ -99,12 +102,16 @@ public struct MainHubView: View {
             .fullScreenCover(isPresented: $showRemoteDesktop) {
                 RemoteDesktopView(bridge: bridge)
             }
-            .sheet(isPresented: $showQRScanner) {
+            .sheet(isPresented: $showQRScanner, onDismiss: {
+                if let scanned = pendingScannedPairUri {
+                    pendingScannedPairUri = nil
+                    incomingPairUri = scanned
+                }
+                consumeIncomingPairUriIfPossible()
+                presentPullMirrorIfReady()
+            }) {
                 QRScannerSheet { scannedUri in
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 200_000_000)
-                        incomingPairUri = scannedUri
-                    }
+                    pendingScannedPairUri = scannedUri
                 }
             }
             .sheet(isPresented: $showPairSheet) {
@@ -160,13 +167,40 @@ public struct MainHubView: View {
                 }
             }
             .onAppear {
-                if presentedPullRequest == nil, let req = bridge.activePullMirrorRequest {
-                    presentedPullRequest = req
-                }
+                consumeIncomingPairUriIfPossible()
+                presentPullMirrorIfReady()
             }
             .onChange(of: bridge.activePullMirrorRequest) { nextReq in
-                if let nextReq {
-                    presentedPullRequest = nextReq
+                if nextReq == nil {
+                    presentedPullRequest = nil
+                } else {
+                    presentPullMirrorIfReady()
+                }
+            }
+            .onChange(of: showRemoteDesktop) { isShowing in
+                if !isShowing {
+                    consumeIncomingPairUriIfPossible()
+                    presentPullMirrorIfReady()
+                }
+            }
+            .onChange(of: showPairSheet) { isShowing in
+                if !isShowing {
+                    consumeIncomingPairUriIfPossible()
+                    presentPullMirrorIfReady()
+                }
+            }
+            .onChange(of: presentedPullRequest) { nextPresented in
+                if nextPresented == nil {
+                    consumeIncomingPairUriIfPossible()
+                }
+            }
+            .onChange(of: bridge.fileTransfers) { nextTransfers in
+                let pruned = FileTransferFilterPolicy.pruneDismissedKeys(
+                    dismissedTransferKeys,
+                    liveTransfers: nextTransfers
+                )
+                if pruned != dismissedTransferKeys {
+                    dismissedTransferKeys = pruned
                 }
             }
             .onChange(of: bridge.latestReceivedFileNotice) { newFile in
@@ -174,32 +208,8 @@ public struct MainHubView: View {
                     showToast("已接收文件: \(newFile.name)")
                 }
             }
-            .onChange(of: incomingPairUri) { newValue in
-                guard let uri = newValue, !uri.isEmpty else { return }
-                resetPairDraft()
-                pairUriDraft = uri
-                if let parsed = bridge.parsePairUri(uri) {
-                    if parsed.ok {
-                        prefillHostName = parsed.name
-                        prefillAddrs = parsed.addrs.joined(separator: ",")
-                        prefillPort = String(parsed.port)
-                        prefillRelayServer = parsed.relayServer ?? ""
-                        prefillRelayToken = parsed.relayToken ?? ""
-                        prefillDeviceId = parsed.deviceId ?? ""
-                        prefillPin = parsed.pin
-                        prefillParseError = nil
-                    } else {
-                        prefillParseError = parsed.error.isEmpty ? "配对链接格式无效" : parsed.error
-                    }
-                } else {
-                    if case .invalid(let msg) = PairUriClassifier.validateUri(uri) {
-                        prefillParseError = msg
-                    } else {
-                        prefillParseError = "解析配对链接失败"
-                    }
-                }
-                showPairSheet = true
-                incomingPairUri = nil
+            .onChange(of: incomingPairUri) { _ in
+                consumeIncomingPairUriIfPossible()
             }
         }
     }
@@ -211,6 +221,16 @@ public struct MainHubView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     statusPill
+
+                    if bridge.connectionState == .connected,
+                       let rttLabel = StreamTelemetryTracker.formatRttLabel(bridge.rttMs) {
+                        Text(rttLabel)
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(hubRttColor(bridge.rttMs).opacity(0.15), in: Capsule())
+                            .foregroundStyle(hubRttColor(bridge.rttMs))
+                    }
 
                     Spacer()
 
@@ -365,12 +385,7 @@ public struct MainHubView: View {
     private var remoteActionsSection: some View {
         Section {
             Button {
-                let err = bridge.startRemoteDesktop(preset: "auto")
-                if err.isEmpty {
-                    showRemoteDesktop = true
-                } else {
-                    actionFeedback = err
-                }
+                launchRemoteDesktop()
             } label: {
                 HStack {
                     Image(systemName: "desktopcomputer")
@@ -383,13 +398,18 @@ public struct MainHubView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
+                    if isLaunchingRemoteDesktop {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .padding(.vertical, 4)
             }
-            .disabled(bridge.connectionState != .connected)
+            .disabled(bridge.connectionState != .connected || isLaunchingRemoteDesktop)
 
             Toggle("自动同步剪贴板", isOn: $bridge.clipboardSyncEnabled)
 
@@ -701,6 +721,7 @@ public struct MainHubView: View {
                         prefillHostName = item.name
                         prefillAddrs = item.host
                         prefillPort = String(item.port)
+                        prefillDeviceId = item.deviceId ?? ""
                         showPairSheet = true
                     } label: {
                         HStack {
@@ -798,11 +819,102 @@ public struct MainHubView: View {
         }
     }
 
+    private func consumeIncomingPairUriIfPossible() {
+        guard !showRemoteDesktop,
+              !showQRScanner,
+              !showPairSheet,
+              presentedPullRequest == nil,
+              let uri = incomingPairUri,
+              !uri.isEmpty else {
+            return
+        }
+        resetPairDraft()
+        pairUriDraft = uri
+        if let parsed = bridge.parsePairUri(uri) {
+            if parsed.ok {
+                prefillHostName = parsed.name
+                prefillAddrs = parsed.addrs.joined(separator: ",")
+                prefillPort = String(parsed.port)
+                prefillRelayServer = parsed.relayServer ?? ""
+                prefillRelayToken = parsed.relayToken ?? ""
+                prefillDeviceId = parsed.deviceId ?? ""
+                prefillPin = parsed.pin
+                prefillParseError = nil
+            } else {
+                prefillParseError = parsed.error.isEmpty ? "配对链接格式无效" : parsed.error
+            }
+        } else {
+            if case .invalid(let msg) = PairUriClassifier.validateUri(uri) {
+                prefillParseError = msg
+            } else {
+                prefillParseError = "解析配对链接失败"
+            }
+        }
+        incomingPairUri = nil
+        showPairSheet = true
+    }
+
+    private func presentPullMirrorIfReady() {
+        guard !showRemoteDesktop,
+              !showQRScanner,
+              !showPairSheet,
+              presentedPullRequest == nil,
+              let req = bridge.activePullMirrorRequest else {
+            return
+        }
+        presentedPullRequest = req
+    }
+
+    private func launchRemoteDesktop() {
+        guard !isLaunchingRemoteDesktop else { return }
+        isLaunchingRemoteDesktop = true
+        let savedPreset = RemoteDesktopSettingsStore.load().preset
+
+        Task { @MainActor in
+            defer { isLaunchingRemoteDesktop = false }
+
+            if bridge.mirrorState == .connecting || bridge.mirrorState == .streaming {
+                bridge.stopMirror()
+                let deadlineNs = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
+                while DispatchTime.now().uptimeNanoseconds < deadlineNs,
+                      bridge.mirrorState == .connecting || bridge.mirrorState == .streaming {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    bridge.refreshStatus()
+                }
+            }
+
+            var err = bridge.startRemoteDesktop(preset: savedPreset)
+            if !err.isEmpty && err.lowercased().contains("busy") {
+                bridge.stopMirror()
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                bridge.refreshStatus()
+                err = bridge.startRemoteDesktop(preset: savedPreset)
+            }
+
+            if err.isEmpty {
+                actionFeedback = nil
+                showRemoteDesktop = true
+            } else {
+                actionFeedback = err
+            }
+        }
+    }
+
+    private func hubRttColor(_ rttMs: Int) -> Color {
+        if rttMs < 50 {
+            return .green
+        } else if rttMs < 150 {
+            return .orange
+        } else {
+            return .red
+        }
+    }
+
     private var visibleFileTransfers: [FileTransferStatus] {
-        let filtered = bridge.fileTransfers.filter { $0.isActive || $0.isFailed || $0.isCancelled }
-        let active = filtered.filter { $0.isActive }.reversed()
-        let recentTerminal = filtered.filter { !$0.isActive }.reversed()
-        return Array(active) + Array(recentTerminal)
+        FileTransferFilterPolicy.filterVisible(
+            bridge.fileTransfers,
+            dismissedKeys: dismissedTransferKeys
+        )
     }
 
     @ViewBuilder
@@ -838,7 +950,7 @@ public struct MainHubView: View {
             .padding(.vertical, 2)
         } else if transfer.isFailed {
             terminalFileTransferRow(
-                fileName: transfer.fileName,
+                transfer: transfer,
                 iconName: "exclamationmark.triangle.fill",
                 iconColor: .red,
                 subtitle: failedTransferSummary(transfer),
@@ -847,7 +959,7 @@ public struct MainHubView: View {
             )
         } else if transfer.isCancelled {
             terminalFileTransferRow(
-                fileName: transfer.fileName,
+                transfer: transfer,
                 iconName: "xmark.circle",
                 iconColor: .secondary,
                 subtitle: cancelledTransferSummary(transfer),
@@ -858,7 +970,7 @@ public struct MainHubView: View {
     }
 
     private func terminalFileTransferRow(
-        fileName: String,
+        transfer: FileTransferStatus,
         iconName: String,
         iconColor: Color,
         subtitle: String,
@@ -869,7 +981,7 @@ public struct MainHubView: View {
             Image(systemName: iconName)
                 .foregroundStyle(iconColor)
             VStack(alignment: .leading, spacing: 2) {
-                Text(fileName)
+                Text(transfer.fileName)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -880,8 +992,24 @@ public struct MainHubView: View {
                     .lineLimit(subtitleLineLimit)
             }
             Spacer()
+            Button {
+                dismissedTransferKeys.insert(FileTransferFilterPolicy.dismissKey(for: transfer))
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("关闭传输提示 \(transfer.fileName)")
         }
         .padding(.vertical, 2)
+        .swipeActions(edge: .trailing) {
+            Button {
+                dismissedTransferKeys.insert(FileTransferFilterPolicy.dismissKey(for: transfer))
+            } label: {
+                Label("忽略", systemImage: "xmark.circle")
+            }
+        }
     }
 
     private func activeTransferSummary(_ transfer: FileTransferStatus) -> String {
@@ -1302,13 +1430,13 @@ private struct PairImportSheet: View {
             return
         }
         if parsed.ok {
-            if !parsed.name.isEmpty { hostName = parsed.name }
-            if !parsed.addrs.isEmpty { addrsText = parsed.addrs.joined(separator: ",") }
+            hostName = parsed.name
+            addrsText = parsed.addrs.joined(separator: ",")
             portText = String(parsed.port)
-            if let rs = parsed.relayServer, !rs.isEmpty { relayServer = rs }
-            if let rt = parsed.relayToken, !rt.isEmpty { relayToken = rt }
-            if let did = parsed.deviceId, !did.isEmpty { deviceId = did }
-            if !parsed.pin.isEmpty { pinText = parsed.pin }
+            relayServer = parsed.relayServer ?? ""
+            relayToken = parsed.relayToken ?? ""
+            deviceId = parsed.deviceId ?? ""
+            pinText = parsed.pin
             parseIsError = false
             parseMessage = "解析成功，请确认后保存或连接"
         } else {
@@ -1370,11 +1498,19 @@ private struct PairImportSheet: View {
             resolvedId = UUID().uuidString
         }
 
+        let existingLastAddr = bridge.hosts.first(where: { $0.id == resolvedId })?.lastAddr
+        let preservedLastAddr = HostMatchPolicy.preservedLastAddr(
+            existingLastAddr: existingLastAddr,
+            newAddrs: addrs,
+            newPort: port
+        )
+
         let host = SavedHost(
             id: resolvedId,
             name: cleanName.isEmpty ? (addrs.first ?? cleanRelay) : cleanName,
             addrs: addrs,
             port: port,
+            lastAddr: preservedLastAddr,
             deviceId: cleanDeviceId.isEmpty ? nil : cleanDeviceId,
             autoConnect: autoConnect,
             relayServer: cleanRelay.isEmpty ? nil : cleanRelay,

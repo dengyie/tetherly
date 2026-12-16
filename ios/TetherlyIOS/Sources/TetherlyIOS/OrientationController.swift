@@ -54,6 +54,7 @@ public final class OrientationController: ObservableObject {
     }
 
     public func toggleOrientation() {
+        syncIsLandscapeFromActiveScene()
         setOrientation(landscape: !isLandscape)
     }
 
@@ -83,11 +84,10 @@ public final class OrientationController: ObservableObject {
     }
 
     private func syncIsLandscapeFromActiveScene() {
-        let orientation = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first?
-            .interfaceOrientation
-        if let orientation {
+        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = windowScenes.first(where: { $0.activationState == .foregroundActive })
+            ?? windowScenes.first
+        if let orientation = activeScene?.interfaceOrientation, orientation != .unknown {
             isLandscape = orientation.isLandscape
         }
     }

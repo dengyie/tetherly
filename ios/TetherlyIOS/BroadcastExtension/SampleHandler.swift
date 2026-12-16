@@ -7,15 +7,19 @@ import CoreVideo
 import Darwin
 import Foundation
 import ImageIO
+import os.log
 import ReplayKit
 import VideoToolbox
 
 /// ReplayKit Broadcast Upload Extension architected for the strict 50 MB iOS Extension ceiling.
-/// Scales & orients frames via a single reused `CIContext` + `CVPixelBufferPool`, encodes H.264 via hardware
+/// Scales & orients frames via hardware `VTPixelTransferSession` + `VTPixelRotationSession`
+/// (with a lazy RGBA8 `CIContext` fallback) + `CVPixelBufferPool`, encodes H.264 via hardware
 /// `VTCompressionSession`, converts AVCC to Annex-B, caches the latest IDR for static-screen refreshes,
-/// captures `.audioApp` PCM S16LE chunks, and streams over the App Group Unix domain socket (`mirror.sock`)
-/// while polling reverse 5B directives.
+/// captures `.audioApp` PCM S16LE chunks on a dedicated serial queue, and streams over the App Group
+/// Unix domain socket (`mirror.sock`) while polling reverse 5B directives.
 public final class SampleHandler: RPBroadcastSampleHandler {
+    private static let logger = Logger(subsystem: "app.tetherly.ios.broadcast", category: "SampleHandler")
+
     private static var appGroupID: String {
         if let raw = Bundle.main.object(forInfoDictionaryKey: "TetherlyAppGroupID") as? String {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -35,6 +39,12 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private static let maxAudioChunkBytes = 32_768
     private static let maxCachedIdrBytes = 512 * 1024
     private static let socketUnreachableTimeoutNs: UInt64 = 6_000_000_000
+    private static let maxPendingAudioSamples = 4
+
+    private enum VTRotationKind {
+        case none
+        case rotate(CFString)
+    }
 
     private static let cmdRequestIdr: UInt8 = 1
     private static let cmdSetBitrateKbps: UInt8 = 2
@@ -42,14 +52,27 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private static let cmdSetFps: UInt8 = 4
     private static let cmdSetScalePct: UInt8 = 5
 
-    // Single reused CIContext with intermediate caching disabled to keep memory well under 50 MB.
-    private let ciContext = CIContext(options: [
+    // Hardware pixel transfer/rotation sessions; lazy RGBA8 CIContext kept strictly as fallback.
+    private var transferSession: VTPixelTransferSession?
+    private var rotationSession: VTPixelRotationSession?
+    private var configuredRotation: CGImagePropertyOrientation?
+    private var preRotatePixelBufferPool: CVPixelBufferPool?
+    private var preRotateWidth: Int32 = 0
+    private var preRotateHeight: Int32 = 0
+    private lazy var fallbackCIContext = CIContext(options: [
+        .workingFormat: CIFormat.RGBA8,
+        .workingColorSpace: NSNull(),
         .cacheIntermediates: false,
         .useSoftwareRenderer: false
     ])
+    private lazy var fallbackColorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
 
     private let encodeQueue = DispatchQueue(
         label: "app.tetherly.ios.broadcast-encode",
+        qos: .userInteractive
+    )
+    private let audioQueue = DispatchQueue(
+        label: "app.tetherly.ios.broadcast-audio",
         qos: .userInteractive
     )
     private let busyLock = NSLock()
@@ -57,7 +80,11 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private var isStopping = false
 
     private let audioBusyLock = NSLock()
-    private var isProcessingAudio = false
+    private var pendingAudioCount = 0
+
+    // Lock order: socketWriteLock -> socketStateLock (never acquire socketWriteLock while holding socketStateLock).
+    private let socketWriteLock = NSLock()
+    private let socketStateLock = NSLock()
 
     private var compressionSession: VTCompressionSession?
     private var pixelBufferPool: CVPixelBufferPool?
@@ -91,6 +118,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private var audioBufferListScratchCapacity = 0
 
     deinit {
+        tearDownTransferAndRotation()
         audioBufferListScratch?.deallocate()
         audioBufferListScratch = nil
     }
@@ -133,10 +161,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         isStopping = true
         busyLock.unlock()
 
-        audioBusyLock.lock()
-        isProcessingAudio = false
-        audioBusyLock.unlock()
-
+        audioQueue.sync {}
         encodeQueue.sync {
             tearDownEncoder()
             closeSocket()
@@ -182,18 +207,18 @@ public final class SampleHandler: RPBroadcastSampleHandler {
 
         case .audioApp:
             audioBusyLock.lock()
-            if isProcessingAudio {
+            if pendingAudioCount >= Self.maxPendingAudioSamples {
                 audioBusyLock.unlock()
                 return
             }
-            isProcessingAudio = true
+            pendingAudioCount += 1
             audioBusyLock.unlock()
 
-            encodeQueue.async { [weak self] in
+            audioQueue.async { [weak self] in
                 guard let self else { return }
                 defer {
                     self.audioBusyLock.lock()
-                    self.isProcessingAudio = false
+                    self.pendingAudioCount = max(0, self.pendingAudioCount - 1)
                     self.audioBusyLock.unlock()
                 }
                 autoreleasepool {
@@ -218,7 +243,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     ) {
         guard ensureSocketConnected() else { return }
         pollDirectives()
-        guard socketFd >= 0 else { return }
+        guard currentSocketFd() >= 0 else { return }
 
         let nowNs = DispatchTime.now().uptimeNanoseconds
         if !forceNextKeyframe,
@@ -364,15 +389,118 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             compressionSession = nil
         }
         pixelBufferPool = nil
+        tearDownTransferAndRotation()
         encodedWidth = 0
         encodedHeight = 0
         clearCachedIdr()
+    }
+
+    private func tearDownTransferAndRotation() {
+        if let transfer = transferSession {
+            VTPixelTransferSessionInvalidate(transfer)
+            transferSession = nil
+        }
+        if let rotation = rotationSession {
+            VTPixelRotationSessionInvalidate(rotation)
+            rotationSession = nil
+        }
+        configuredRotation = nil
+        preRotatePixelBufferPool = nil
+        preRotateWidth = 0
+        preRotateHeight = 0
     }
 
     private func clearCachedIdr() {
         lastEncodedIdrAnnexB = nil
         lastEncodedIdrWidth = 0
         lastEncodedIdrHeight = 0
+    }
+
+    private func ensureTransferSession() -> VTPixelTransferSession? {
+        if let existing = transferSession {
+            return existing
+        }
+        var out: VTPixelTransferSession?
+        let status = VTPixelTransferSessionCreate(
+            allocator: kCFAllocatorDefault,
+            pixelTransferSessionOut: &out
+        )
+        guard status == noErr, let session = out else {
+            return nil
+        }
+        VTSessionSetProperty(
+            session,
+            key: kVTPixelTransferPropertyKey_ScalingMode,
+            value: kVTScalingMode_Normal
+        )
+        transferSession = session
+        return session
+    }
+
+    private func ensureRotationSession(angle: CFString, orientation: CGImagePropertyOrientation) -> VTPixelRotationSession? {
+        let session: VTPixelRotationSession
+        if let existing = rotationSession {
+            session = existing
+        } else {
+            var out: VTPixelRotationSession?
+            let status = VTPixelRotationSessionCreate(kCFAllocatorDefault, &out)
+            guard status == noErr, let created = out else {
+                return nil
+            }
+            rotationSession = created
+            session = created
+            configuredRotation = nil
+        }
+        if configuredRotation != orientation {
+            let status = VTSessionSetProperty(
+                session,
+                key: kVTPixelRotationPropertyKey_Rotation,
+                value: angle
+            )
+            if status != noErr {
+                return nil
+            }
+            VTSessionSetProperty(
+                session,
+                key: kVTPixelRotationPropertyKey_FlipHorizontalOrientation,
+                value: kCFBooleanFalse
+            )
+            VTSessionSetProperty(
+                session,
+                key: kVTPixelRotationPropertyKey_FlipVerticalOrientation,
+                value: kCFBooleanFalse
+            )
+            configuredRotation = orientation
+        }
+        return session
+    }
+
+    private func ensurePreRotatePixelBufferPool(width: Int32, height: Int32) -> CVPixelBufferPool? {
+        if let existing = preRotatePixelBufferPool,
+           preRotateWidth == width,
+           preRotateHeight == height {
+            return existing
+        }
+        let created = Self.createPixelBufferPool(width: Int(width), height: Int(height), minimumBufferCount: 1)
+        preRotatePixelBufferPool = created
+        preRotateWidth = created != nil ? width : 0
+        preRotateHeight = created != nil ? height : 0
+        return created
+    }
+
+    private static func vtRotationKind(for orientation: CGImagePropertyOrientation) -> VTRotationKind? {
+        switch orientation {
+        case .up:
+            return .none
+        case .down:
+            return .rotate(kVTRotation_180)
+        case .right:
+            return .rotate(kVTRotation_CW90)
+        case .left:
+            return .rotate(kVTRotation_CCW90)
+        case .upMirrored, .downMirrored, .leftMirrored, .rightMirrored:
+            return nil
+        }
     }
 
     private func scalePixelBuffer(
@@ -388,6 +516,64 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             return nil
         }
 
+        if let rotationKind = Self.vtRotationKind(for: orientation) {
+            switch rotationKind {
+            case .none:
+                if let transfer = ensureTransferSession(),
+                   VTPixelTransferSessionTransferImage(transfer, from: src, to: dst) == noErr {
+                    return dst
+                }
+
+            case .rotate(let angle):
+                let rawW = CVPixelBufferGetWidth(src)
+                let rawH = CVPixelBufferGetHeight(src)
+                let swapAxes = Self.isQuarterTurn(orientation)
+                let preRotateW = swapAxes ? targetHeight : targetWidth
+                let preRotateH = swapAxes ? targetWidth : targetHeight
+
+                if rawW == preRotateW && rawH == preRotateH {
+                    if let rotation = ensureRotationSession(angle: angle, orientation: orientation),
+                       VTPixelRotationSessionRotateImage(rotation, src, dst) == noErr {
+                        return dst
+                    }
+                } else if let transfer = ensureTransferSession(),
+                          let intermediatePool = ensurePreRotatePixelBufferPool(
+                              width: Int32(preRotateW),
+                              height: Int32(preRotateH)
+                          ) {
+                    var midOut: CVPixelBuffer?
+                    let midStatus = CVPixelBufferPoolCreatePixelBuffer(
+                        kCFAllocatorDefault,
+                        intermediatePool,
+                        &midOut
+                    )
+                    if midStatus == kCVReturnSuccess,
+                       let mid = midOut,
+                       VTPixelTransferSessionTransferImage(transfer, from: src, to: mid) == noErr,
+                       let rotation = ensureRotationSession(angle: angle, orientation: orientation),
+                       VTPixelRotationSessionRotateImage(rotation, mid, dst) == noErr {
+                        return dst
+                    }
+                }
+            }
+        }
+
+        return renderWithFallbackCIContext(
+            src,
+            into: dst,
+            orientation: orientation,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight
+        )
+    }
+
+    private func renderWithFallbackCIContext(
+        _ src: CVPixelBuffer,
+        into dst: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation,
+        targetWidth: Int,
+        targetHeight: Int
+    ) -> CVPixelBuffer? {
         var ciImage = CIImage(cvPixelBuffer: src)
         if orientation != .up {
             ciImage = ciImage.oriented(orientation)
@@ -406,11 +592,11 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
         }
 
-        ciContext.render(
+        fallbackCIContext.render(
             ciImage,
             to: dst,
             bounds: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight),
-            colorSpace: CGColorSpaceCreateDeviceRGB()
+            colorSpace: fallbackColorSpace
         )
         return dst
     }
@@ -435,9 +621,13 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    private static func createPixelBufferPool(width: Int, height: Int) -> CVPixelBufferPool? {
+    private static func createPixelBufferPool(
+        width: Int,
+        height: Int,
+        minimumBufferCount: Int = 3
+    ) -> CVPixelBufferPool? {
         let poolAttrs: [CFString: Any] = [
-            kCVPixelBufferPoolMinimumBufferCountKey: 3
+            kCVPixelBufferPoolMinimumBufferCountKey: minimumBufferCount
         ]
         let pixelAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -491,7 +681,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        guard socketFd >= 0 else { return }
+        guard currentSocketFd() >= 0 else { return }
 
         let isIDR = Self.isKeyFrame(sampleBuffer)
         annexBScratch.removeAll(keepingCapacity: true)
@@ -634,9 +824,10 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     // MARK: - App Audio Capture (.audioApp -> S16LE -> Unix Socket)
 
     private func handleAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        guard ensureSocketConnected() else { return }
-        pollDirectives()
-        guard socketFd >= 0 else { return }
+        busyLock.lock()
+        let stopping = isStopping
+        busyLock.unlock()
+        guard !stopping, currentSocketFd() >= 0 else { return }
 
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
@@ -688,6 +879,9 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         guard let ablRaw = audioBufferListScratch else { return }
         let ablPtr = ablRaw.assumingMemoryBound(to: AudioBufferList.self)
 
+        let outChannels = min(srcChannels, 2)
+        let bytesPerSample = bitsPerChannel / 8
+
         var retainedBlockBuffer: CMBlockBuffer?
         let listStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
@@ -700,33 +894,56 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             blockBufferOut: &retainedBlockBuffer
         )
         guard listStatus == noErr else { return }
-        _ = retainedBlockBuffer
 
-        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
-        let outChannels = min(srcChannels, 2)
-        let bytesPerSample = bitsPerChannel / 8
+        let copiedAudio = withExtendedLifetime(retainedBlockBuffer) { () -> Bool in
+            let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+            pcmScratch.removeAll(keepingCapacity: true)
 
-        pcmScratch.removeAll(keepingCapacity: true)
+            if !isNonInterleaved {
+                guard let firstBuf = buffers.first,
+                      let rawPtr = firstBuf.mData else {
+                    return false
+                }
+                let byteCount = Int(firstBuf.mDataByteSize)
+                let frameCount = byteCount / (srcChannels * bytesPerSample)
+                guard frameCount > 0 else { return false }
 
-        if !isNonInterleaved {
-            guard let firstBuf = buffers.first,
-                  let rawPtr = firstBuf.mData else {
-                return
-            }
-            let byteCount = Int(firstBuf.mDataByteSize)
-            let frameCount = byteCount / (srcChannels * bytesPerSample)
-            guard frameCount > 0 else { return }
-
-            let srcBytes = rawPtr.assumingMemoryBound(to: UInt8.self)
-            if !isFloat && !isBigEndian && srcChannels <= 2 && bitsPerChannel == 16 {
-                pcmScratch.append(srcBytes, count: frameCount * srcChannels * 2)
+                let srcBytes = rawPtr.assumingMemoryBound(to: UInt8.self)
+                if !isFloat && !isBigEndian && srcChannels <= 2 && bitsPerChannel == 16 {
+                    pcmScratch.append(srcBytes, count: frameCount * srcChannels * 2)
+                } else {
+                    for frame in 0..<frameCount {
+                        for ch in 0..<outChannels {
+                            let offset = (frame * srcChannels + ch) * bytesPerSample
+                            let sample = Self.readPCMAsInt16(
+                                srcBytes,
+                                offset: offset,
+                                isFloat: isFloat,
+                                isBigEndian: isBigEndian
+                            )
+                            let u16 = UInt16(bitPattern: sample)
+                            pcmScratch.append(UInt8(u16 & 0xFF))
+                            pcmScratch.append(UInt8(u16 >> 8))
+                        }
+                    }
+                }
             } else {
+                guard buffers.count >= outChannels else { return false }
+                var frameCount = Int.max
+                for ch in 0..<outChannels {
+                    guard buffers[ch].mData != nil else { return false }
+                    let chFrames = Int(buffers[ch].mDataByteSize) / bytesPerSample
+                    frameCount = min(frameCount, chFrames)
+                }
+                guard frameCount > 0, frameCount != Int.max else { return false }
+
                 for frame in 0..<frameCount {
                     for ch in 0..<outChannels {
-                        let offset = (frame * srcChannels + ch) * bytesPerSample
+                        guard let chPtr = buffers[ch].mData else { return false }
+                        let chBytes = chPtr.assumingMemoryBound(to: UInt8.self)
                         let sample = Self.readPCMAsInt16(
-                            srcBytes,
-                            offset: offset,
+                            chBytes,
+                            offset: frame * bytesPerSample,
                             isFloat: isFloat,
                             isBigEndian: isBigEndian
                         )
@@ -736,34 +953,11 @@ public final class SampleHandler: RPBroadcastSampleHandler {
                     }
                 }
             }
-        } else {
-            guard buffers.count >= outChannels else { return }
-            var frameCount = Int.max
-            for ch in 0..<outChannels {
-                guard buffers[ch].mData != nil else { return }
-                let chFrames = Int(buffers[ch].mDataByteSize) / bytesPerSample
-                frameCount = min(frameCount, chFrames)
-            }
-            guard frameCount > 0, frameCount != Int.max else { return }
 
-            for frame in 0..<frameCount {
-                for ch in 0..<outChannels {
-                    guard let chPtr = buffers[ch].mData else { return }
-                    let chBytes = chPtr.assumingMemoryBound(to: UInt8.self)
-                    let sample = Self.readPCMAsInt16(
-                        chBytes,
-                        offset: frame * bytesPerSample,
-                        isFloat: isFloat,
-                        isBigEndian: isBigEndian
-                    )
-                    let u16 = UInt16(bitPattern: sample)
-                    pcmScratch.append(UInt8(u16 & 0xFF))
-                    pcmScratch.append(UInt8(u16 >> 8))
-                }
-            }
+            return !pcmScratch.isEmpty
         }
 
-        guard !pcmScratch.isEmpty else { return }
+        guard copiedAudio, !pcmScratch.isEmpty else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let basePtsUs: UInt64
@@ -832,9 +1026,16 @@ public final class SampleHandler: RPBroadcastSampleHandler {
 
     // MARK: - App Group Unix Domain Socket Client & Reverse Directives
 
+    private func currentSocketFd() -> Int32 {
+        socketStateLock.lock()
+        let fd = socketFd
+        socketStateLock.unlock()
+        return fd
+    }
+
     @discardableResult
     private func ensureSocketConnected() -> Bool {
-        if socketFd >= 0 { return true }
+        if currentSocketFd() >= 0 { return true }
 
         busyLock.lock()
         let stopping = isStopping
@@ -920,11 +1121,6 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             return false
         }
 
-        firstConnectFailureNs = 0
-        reconnectCheckScheduled = false
-        socketFd = fd
-        directiveBufLen = 0
-
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: encodeQueue)
         src.setEventHandler { [weak self] in
             self?.pollDirectives()
@@ -932,12 +1128,23 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         src.setCancelHandler {
             Darwin.close(fd)
         }
+        socketStateLock.lock()
+        firstConnectFailureNs = 0
+        reconnectCheckScheduled = false
+        socketFd = fd
+        directiveBufLen = 0
         readSource = src
+        socketStateLock.unlock()
         src.resume()
         return true
     }
 
     private func recordConnectFailureAndAbortIfTimedOut(nowNs: UInt64, reason: String) {
+        busyLock.lock()
+        let stopping = isStopping
+        busyLock.unlock()
+        if stopping { return }
+
         if firstConnectFailureNs == 0 {
             firstConnectFailureNs = nowNs
         }
@@ -974,12 +1181,14 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func pollDirectives() {
-        while socketFd >= 0 {
+        while true {
+            let fd = currentSocketFd()
+            guard fd >= 0 else { break }
             let remaining = directiveBuf.count - directiveBufLen
             let n = directiveBuf.withUnsafeMutableBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
                 return Darwin.recv(
-                    socketFd,
+                    fd,
                     base.advanced(by: directiveBufLen),
                     remaining,
                     MSG_DONTWAIT
@@ -997,12 +1206,23 @@ public final class SampleHandler: RPBroadcastSampleHandler {
                     applyDirective(cmd: cmd, arg: arg)
                 }
             } else if n == 0 {
-                closeSocket()
+                Self.logger.warning("Broadcast socket closed unexpectedly (EOF)")
+                closeSocket(expectedFd: fd)
+                recordConnectFailureAndAbortIfTimedOut(
+                    nowNs: DispatchTime.now().uptimeNanoseconds,
+                    reason: "主应用投屏连接已断开，屏幕广播已自动停止"
+                )
                 return
             } else {
                 if errno == EINTR { continue }
                 if errno == EAGAIN || errno == EWOULDBLOCK { break }
-                closeSocket()
+                let errCode = errno
+                Self.logger.warning("Broadcast socket recv error: \(errCode)")
+                closeSocket(expectedFd: fd)
+                recordConnectFailureAndAbortIfTimedOut(
+                    nowNs: DispatchTime.now().uptimeNanoseconds,
+                    reason: "主应用投屏通道异常断开，屏幕广播已自动停止"
+                )
                 return
             }
         }
@@ -1012,7 +1232,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         switch cmd {
         case Self.cmdRequestIdr:
             forceNextKeyframe = true
-            if socketFd >= 0,
+            if currentSocketFd() >= 0,
                let cachedIdr = lastEncodedIdrAnnexB,
                !cachedIdr.isEmpty,
                lastEncodedIdrWidth > 0,
@@ -1062,7 +1282,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func writeFramePacket(isIDR: Bool, width: UInt16, height: UInt16, annexB: Data) {
-        guard socketFd >= 0 else { return }
+        guard currentSocketFd() >= 0 else { return }
 
         framePacketScratch.removeAll(keepingCapacity: true)
         var lenLE = UInt32(annexB.count).littleEndian
@@ -1086,7 +1306,7 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         pcm: Data,
         range: Range<Int>
     ) {
-        guard socketFd >= 0 else { return }
+        guard currentSocketFd() >= 0 else { return }
 
         audioPacketScratch.removeAll(keepingCapacity: true)
         let payloadLen = 13 + range.count
@@ -1108,13 +1328,19 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func sendAll(_ packet: Data) {
-        guard socketFd >= 0 else { return }
+        socketWriteLock.lock()
+        let fd = currentSocketFd()
+        guard fd >= 0 else {
+            socketWriteLock.unlock()
+            return
+        }
+
         let total = packet.count
         var sent = 0
         let ok = packet.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             while sent < total {
-                let n = Darwin.send(socketFd, base.advanced(by: sent), total - sent, 0)
+                let n = Darwin.send(fd, base.advanced(by: sent), total - sent, 0)
                 if n > 0 {
                     sent += n
                 } else if n < 0 && errno == EINTR {
@@ -1125,21 +1351,42 @@ public final class SampleHandler: RPBroadcastSampleHandler {
             }
             return true
         }
+        socketWriteLock.unlock()
 
         if !ok {
-            closeSocket()
+            encodeQueue.async { [weak self] in
+                guard let self else { return }
+                self.closeSocket(expectedFd: fd)
+                self.recordConnectFailureAndAbortIfTimedOut(
+                    nowNs: DispatchTime.now().uptimeNanoseconds,
+                    reason: "主应用投屏通道发送失败，屏幕广播已自动停止"
+                )
+            }
         }
     }
 
-    private func closeSocket() {
+    private func closeSocket(expectedFd: Int32? = nil) {
+        socketStateLock.lock()
+        let fd = socketFd
+        if fd < 0 || (expectedFd != nil && fd != expectedFd) {
+            socketStateLock.unlock()
+            return
+        }
+        let src = readSource
+        readSource = nil
+        socketFd = -1
         directiveBufLen = 0
-        if let src = readSource {
-            readSource = nil
-            socketFd = -1
+        socketStateLock.unlock()
+
+        // Wake any blocked send on another queue before draining socketWriteLock and closing fd.
+        Darwin.shutdown(fd, SHUT_RDWR)
+        socketWriteLock.lock()
+        socketWriteLock.unlock()
+
+        if let src {
             src.cancel()
-        } else if socketFd >= 0 {
-            Darwin.close(socketFd)
-            socketFd = -1
+        } else {
+            Darwin.close(fd)
         }
     }
 }

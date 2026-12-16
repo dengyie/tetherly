@@ -3,18 +3,21 @@
 import Darwin
 import Foundation
 import Network
+import TetherlyIOSCore
 
 public struct DiscoveredHost: Identifiable, Hashable, Sendable {
     public let name: String
     public let host: String
     public let port: UInt16
+    public let deviceId: String?
 
     public var id: String { "\(name)|\(host)|\(port)" }
 
-    public init(name: String, host: String, port: UInt16) {
+    public init(name: String, host: String, port: UInt16, deviceId: String? = nil) {
         self.name = name
         self.host = host
         self.port = port
+        self.deviceId = deviceId
     }
 }
 
@@ -134,6 +137,8 @@ public final class LanBrowser: ObservableObject {
             proxy.cancel()
         }
         activeNetResolvers.removeAll()
+        resolvedByEndpointKey.removeAll()
+        discoveredHosts = []
         isScanning = false
     }
 
@@ -223,7 +228,7 @@ public final class LanBrowser: ObservableObject {
         let service = NetService(domain: normalizedDomain, type: normalizedType, name: name)
         let proxy = NetServiceResolverProxy(
             service: service,
-            onResolved: { [weak self] resolvedHost, resolvedPort in
+            onResolved: { [weak self] resolvedHost, resolvedPort, deviceId in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.activeNetResolvers.removeValue(forKey: key)
@@ -232,7 +237,8 @@ public final class LanBrowser: ObservableObject {
                         self.resolvedByEndpointKey[key] = DiscoveredHost(
                             name: name,
                             host: resolvedHost,
-                            port: resolvedPort
+                            port: resolvedPort,
+                            deviceId: deviceId
                         )
                         self.rebuildPublishedList()
                     }
@@ -296,13 +302,13 @@ public final class LanBrowser: ObservableObject {
 
 private final class NetServiceResolverProxy: NSObject, NetServiceDelegate {
     private let service: NetService
-    private let onResolved: (String, UInt16) -> Void
+    private let onResolved: (String, UInt16, String?) -> Void
     private let onFailed: () -> Void
     private var finished = false
 
     init(
         service: NetService,
-        onResolved: @escaping (String, UInt16) -> Void,
+        onResolved: @escaping (String, UInt16, String?) -> Void,
         onFailed: @escaping () -> Void
     ) {
         self.service = service
@@ -332,8 +338,9 @@ private final class NetServiceResolverProxy: NSObject, NetServiceDelegate {
 
         let portNum = UInt16(clamping: max(0, sender.port))
         let ips = Self.extractIPAddresses(from: sender.addresses ?? [])
+        let deviceId = BonjourTXTRecordParser.extractDeviceId(from: sender.txtRecordData())
         if let bestIP = ips.first, portNum > 0 {
-            onResolved(bestIP, portNum)
+            onResolved(bestIP, portNum, deviceId)
         } else {
             onFailed()
         }

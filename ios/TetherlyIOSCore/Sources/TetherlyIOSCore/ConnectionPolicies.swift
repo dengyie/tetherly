@@ -351,6 +351,29 @@ public enum HostMatchPolicy {
         return result
     }
 
+    /// Preserves an existing host's `lastAddr` across host edits or re-pairing
+    /// whenever it still matches one of `(newAddrs, newPort)`.
+    public static func preservedLastAddr(
+        existingLastAddr: String?,
+        newAddrs: [String],
+        newPort: UInt16
+    ) -> String? {
+        guard let rawLast = existingLastAddr?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawLast.isEmpty,
+              let (lastHost, lastPort) = parseEndpoint(rawLast) else {
+            return nil
+        }
+        let effectiveLastPort = lastPort ?? newPort
+        for rawCand in newAddrs {
+            guard let (candHost, candPort) = parseEndpoint(rawCand) else { continue }
+            let effectiveCandPort = candPort ?? newPort
+            if candHost == lastHost && effectiveCandPort == effectiveLastPort {
+                return rawLast
+            }
+        }
+        return nil
+    }
+
     private static func normalizedEndpointKey(_ raw: String, defaultPort: UInt16) -> String? {
         guard let (host, explicitPort) = parseEndpoint(raw) else { return nil }
         let effectivePort = explicitPort ?? defaultPort
@@ -749,11 +772,13 @@ public enum PairUriClassifier {
 // MARK: - Audio Buffer Gate
 
 /// Pure-Swift concurrency-token gate for `RemoteAudioPlayer` ensuring stale
-/// `AVAudioPlayerNode` completion callbacks never corrupt `pendingBuffers` across engine rebuilds.
+/// `AVAudioPlayerNode` completion callbacks never corrupt `pendingBuffers` across engine rebuilds,
+/// and audio session interruptions pause packet decoding cleanly.
 public struct AudioBufferGate: Equatable, Sendable {
     public let maxPendingBuffers: Int
     public private(set) var isRunning: Bool = false
     public private(set) var isMuted: Bool = false
+    public private(set) var isInterrupted: Bool = false
     public private(set) var engineGeneration: UInt64 = 0
     public private(set) var pendingBuffers: Int = 0
 
@@ -764,6 +789,7 @@ public struct AudioBufferGate: Equatable, Sendable {
     public mutating func beginStart() -> Bool {
         guard !isRunning else { return false }
         isRunning = true
+        isInterrupted = false
         pendingBuffers = 0
         engineGeneration &+= 1
         return true
@@ -771,6 +797,7 @@ public struct AudioBufferGate: Equatable, Sendable {
 
     public mutating func stop() {
         isRunning = false
+        isInterrupted = false
         pendingBuffers = 0
         engineGeneration &+= 1
     }
@@ -786,13 +813,21 @@ public struct AudioBufferGate: Equatable, Sendable {
         isMuted = muted
     }
 
+    public mutating func beginInterruption() {
+        isInterrupted = true
+    }
+
+    public mutating func endInterruption() {
+        isInterrupted = false
+    }
+
     public var canDecodePacket: Bool {
-        isRunning && !isMuted && pendingBuffers < maxPendingBuffers
+        isRunning && !isMuted && !isInterrupted && pendingBuffers < maxPendingBuffers
     }
 
     /// Reserves a buffer slot and returns the current `engineGeneration` token if scheduling is allowed.
     public mutating func tryReserveScheduleToken() -> UInt64? {
-        guard isRunning, !isMuted, pendingBuffers < maxPendingBuffers else {
+        guard isRunning, !isMuted, !isInterrupted, pendingBuffers < maxPendingBuffers else {
             return nil
         }
         pendingBuffers += 1
@@ -803,6 +838,282 @@ public struct AudioBufferGate: Equatable, Sendable {
     public mutating func completeScheduledBuffer(token: UInt64) {
         guard token == engineGeneration, pendingBuffers > 0 else { return }
         pendingBuffers -= 1
+    }
+}
+
+// MARK: - Remote Desktop Reconnect Policy
+
+/// Bounded exponential-backoff auto-reconnect policy for `RemoteDesktopView`.
+/// Mirrors Android's `RdReconnectPolicy`: retries `RD_ERROR (4)` only while the control
+/// session is connected (`STATE_CONNECTED (2)`), pausing without burning attempts if offline,
+/// and skipping permanent `"rejected"`/`"denied"` failures (while retrying `"busy"`).
+public struct RdReconnectPolicy: Equatable, Sendable {
+    public static let rdIdle: Int32 = 0
+    public static let rdConnecting: Int32 = 1
+    public static let rdStreaming: Int32 = 2
+    public static let rdControlling: Int32 = 3
+    public static let rdError: Int32 = 4
+    public static let sessionConnected: Int32 = 2
+
+    public static let defaultMaxAttempts = 5
+    public static let defaultBaseDelayMs: UInt64 = 1_000
+    public static let defaultMaxDelayMs: UInt64 = 16_000
+
+    public let maxAutoAttempts: Int
+    public let baseDelayMs: UInt64
+    public let maxDelayMs: UInt64
+
+    public private(set) var attempts: Int = 0
+    private var scheduledRetryAtMs: UInt64?
+
+    public init(
+        maxAutoAttempts: Int = defaultMaxAttempts,
+        baseDelayMs: UInt64 = defaultBaseDelayMs,
+        maxDelayMs: UInt64 = defaultMaxDelayMs
+    ) {
+        self.maxAutoAttempts = max(0, maxAutoAttempts)
+        self.baseDelayMs = max(1, baseDelayMs)
+        self.maxDelayMs = max(self.baseDelayMs, maxDelayMs)
+    }
+
+    public static func isRetryableError(_ error: String) -> Bool {
+        let trimmed = error.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let lower = trimmed.lowercased()
+        if lower.contains("busy") { return true }
+        if lower.contains("rejected") || lower.contains("denied") {
+            return false
+        }
+        return true
+    }
+
+    public func nextBackoffMs(attemptIndex: Int) -> UInt64 {
+        let safeIdx = min(max(attemptIndex, 0), 10)
+        let raw = baseDelayMs &* (UInt64(1) << UInt64(safeIdx))
+        return min(raw, maxDelayMs)
+    }
+
+    public mutating func onStreamingConnected() {
+        attempts = 0
+        scheduledRetryAtMs = nil
+    }
+
+    public mutating func resetForManualRetry() {
+        attempts = 0
+        scheduledRetryAtMs = nil
+    }
+
+    public var isExhausted: Bool {
+        attempts >= maxAutoAttempts
+    }
+
+    public var isPendingRetry: Bool {
+        scheduledRetryAtMs != nil
+    }
+
+    public func pendingDelayMs(nowMs: UInt64) -> UInt64? {
+        guard let target = scheduledRetryAtMs else { return nil }
+        return target > nowMs ? (target - nowMs) : 0
+    }
+
+    /// Evaluates whether a reconnect should happen at `nowMs`.
+    /// Returns `true` only once per scheduled attempt when the backoff deadline has elapsed.
+    @discardableResult
+    public mutating func evaluate(
+        rdState: Int32,
+        controlSessionState: Int32,
+        rdError: String,
+        nowMs: UInt64
+    ) -> Bool {
+        if rdState == Self.rdStreaming || rdState == Self.rdControlling {
+            onStreamingConnected()
+            return false
+        }
+        if rdState != Self.rdError || controlSessionState != Self.sessionConnected {
+            scheduledRetryAtMs = nil
+            return false
+        }
+        if !Self.isRetryableError(rdError) || attempts >= maxAutoAttempts {
+            scheduledRetryAtMs = nil
+            return false
+        }
+        guard let deadline = scheduledRetryAtMs else {
+            scheduledRetryAtMs = nowMs + nextBackoffMs(attemptIndex: attempts)
+            return false
+        }
+        if nowMs < deadline {
+            return false
+        }
+        scheduledRetryAtMs = nil
+        attempts += 1
+        return true
+    }
+}
+
+// MARK: - Clipboard Sync Gate (iOS 16+ Pasteboard Alert Guard)
+
+/// Pure-Swift gate preventing repeated `UIPasteboard.general.string` reads on iOS 16+
+/// (which trigger system "Allow Paste" prompts) unless `changeCount` changed and `hasStrings` is true.
+public struct ClipboardSyncGate: Equatable, Sendable {
+    public private(set) var lastObservedChangeCount: Int?
+    public private(set) var lastSyncedText: String = ""
+    public private(set) var suppressedLocalText: String?
+
+    public init(lastObservedChangeCount: Int? = nil) {
+        self.lastObservedChangeCount = lastObservedChangeCount
+    }
+
+    public mutating func primeBaseline(changeCount: Int) {
+        lastObservedChangeCount = changeCount
+    }
+
+    public mutating func shouldReadLocalPasteboard(
+        enabled: Bool,
+        isConnected: Bool,
+        changeCount: Int,
+        hasStrings: Bool
+    ) -> Bool {
+        guard enabled, isConnected else { return false }
+        if let last = lastObservedChangeCount, last == changeCount {
+            return false
+        }
+        lastObservedChangeCount = changeCount
+        return hasStrings
+    }
+
+    public mutating func recordAppWrite(text: String, newChangeCount: Int) {
+        lastObservedChangeCount = newChangeCount
+        lastSyncedText = text
+    }
+
+    public mutating func recordSuppressedCopy(text: String, newChangeCount: Int) {
+        suppressedLocalText = text
+        lastSyncedText = text
+        lastObservedChangeCount = newChangeCount
+    }
+
+    public mutating func acceptOutboundText(_ text: String, localDeviceId: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        if !localDeviceId.isEmpty && text == localDeviceId {
+            return false
+        }
+        if let suppressed = suppressedLocalText, text == suppressed {
+            return false
+        }
+        suppressedLocalText = nil
+        guard text != lastSyncedText else {
+            return false
+        }
+        lastSyncedText = text
+        return true
+    }
+
+    public mutating func shouldApplyInboundText(_ text: String, enabled: Bool) -> Bool {
+        guard enabled, !text.isEmpty, text != lastSyncedText else {
+            return false
+        }
+        return true
+    }
+}
+
+// MARK: - Remote Desktop Settings Normalizer & UserDefaults Store
+
+public struct RemoteDesktopSettings: Equatable, Sendable {
+    public var preset: String
+    public var sensitivity: Double
+    public var naturalScroll: Bool
+    public var audioVolume: Float
+    public var autoLandscape: Bool
+
+    public init(
+        preset: String = RemoteDesktopSettingsNormalizer.defaultPreset,
+        sensitivity: Double = RemoteDesktopSettingsNormalizer.defaultSensitivity,
+        naturalScroll: Bool = true,
+        audioVolume: Float = RemoteDesktopSettingsNormalizer.defaultVolume,
+        autoLandscape: Bool = true
+    ) {
+        self.preset = preset
+        self.sensitivity = sensitivity
+        self.naturalScroll = naturalScroll
+        self.audioVolume = audioVolume
+        self.autoLandscape = autoLandscape
+    }
+}
+
+public enum RemoteDesktopSettingsNormalizer {
+    public static let defaultPreset = "auto"
+    public static let validPresets: Set<String> = [
+        "auto", "ultra_smooth", "smooth", "balanced", "sharp", "lossless"
+    ]
+    public static let minSensitivity: Double = 0.4
+    public static let maxSensitivity: Double = 2.5
+    public static let defaultSensitivity: Double = 1.0
+    public static let defaultVolume: Float = 1.0
+
+    public static func normalizePreset(_ raw: String?) -> String {
+        let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return validPresets.contains(clean) ? clean : defaultPreset
+    }
+
+    public static func clampSensitivity(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultSensitivity }
+        return min(max(value, minSensitivity), maxSensitivity)
+    }
+
+    public static func clampVolume(_ value: Float) -> Float {
+        guard value.isFinite else { return defaultVolume }
+        return min(max(value, 0.0), 1.0)
+    }
+
+    public static func normalize(_ settings: RemoteDesktopSettings) -> RemoteDesktopSettings {
+        RemoteDesktopSettings(
+            preset: normalizePreset(settings.preset),
+            sensitivity: clampSensitivity(settings.sensitivity),
+            naturalScroll: settings.naturalScroll,
+            audioVolume: clampVolume(settings.audioVolume),
+            autoLandscape: settings.autoLandscape
+        )
+    }
+}
+
+public enum RemoteDesktopSettingsStore {
+    public static let presetKey = "tetherly.rd.preset"
+    public static let sensitivityKey = "tetherly.rd.sensitivity"
+    public static let naturalScrollKey = "tetherly.rd.natural_scroll"
+    public static let audioVolumeKey = "tetherly.rd.audio_volume"
+    public static let autoLandscapeKey = "tetherly.rd.auto_landscape"
+
+    public static func load(from defaults: UserDefaults = .standard) -> RemoteDesktopSettings {
+        let rawPreset = defaults.string(forKey: presetKey)
+        let rawSensitivity = defaults.object(forKey: sensitivityKey) != nil
+            ? defaults.double(forKey: sensitivityKey)
+            : RemoteDesktopSettingsNormalizer.defaultSensitivity
+        let naturalScroll = defaults.object(forKey: naturalScrollKey) != nil
+            ? defaults.bool(forKey: naturalScrollKey)
+            : true
+        let rawVolume = defaults.object(forKey: audioVolumeKey) != nil
+            ? defaults.float(forKey: audioVolumeKey)
+            : RemoteDesktopSettingsNormalizer.defaultVolume
+        let autoLandscape = defaults.object(forKey: autoLandscapeKey) != nil
+            ? defaults.bool(forKey: autoLandscapeKey)
+            : true
+
+        return RemoteDesktopSettingsNormalizer.normalize(RemoteDesktopSettings(
+            preset: rawPreset ?? RemoteDesktopSettingsNormalizer.defaultPreset,
+            sensitivity: rawSensitivity,
+            naturalScroll: naturalScroll,
+            audioVolume: rawVolume,
+            autoLandscape: autoLandscape
+        ))
+    }
+
+    public static func save(_ settings: RemoteDesktopSettings, to defaults: UserDefaults = .standard) {
+        let normalized = RemoteDesktopSettingsNormalizer.normalize(settings)
+        defaults.set(normalized.preset, forKey: presetKey)
+        defaults.set(normalized.sensitivity, forKey: sensitivityKey)
+        defaults.set(normalized.naturalScroll, forKey: naturalScrollKey)
+        defaults.set(normalized.audioVolume, forKey: audioVolumeKey)
+        defaults.set(normalized.autoLandscape, forKey: autoLandscapeKey)
     }
 }
 

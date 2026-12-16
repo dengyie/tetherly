@@ -1165,4 +1165,551 @@ final class TetherlyIOSCoreTests: XCTestCase {
             )
         )
     }
+
+    // MARK: - Wave 3 Hardening & Parity Tests
+
+    func testAudioBufferGateInterruptionGating() {
+        var gate = AudioBufferGate(maxPendingBuffers: 4)
+        XCTAssertTrue(gate.beginStart())
+        XCTAssertTrue(gate.canDecodePacket)
+        let firstToken = gate.tryReserveScheduleToken()
+        XCTAssertNotNil(firstToken)
+        XCTAssertEqual(gate.pendingBuffers, 1)
+
+        // Interruption blocks decoding and new reservations without clobbering existing generation.
+        gate.beginInterruption()
+        XCTAssertTrue(gate.isInterrupted)
+        XCTAssertFalse(gate.canDecodePacket)
+        XCTAssertNil(gate.tryReserveScheduleToken())
+
+        // Old scheduled buffer completion still releases cleanly while interrupted.
+        if let token = firstToken {
+            gate.completeScheduledBuffer(token: token)
+        }
+        XCTAssertEqual(gate.pendingBuffers, 0)
+
+        // End interruption restores playback eligibility.
+        gate.endInterruption()
+        XCTAssertFalse(gate.isInterrupted)
+        XCTAssertTrue(gate.canDecodePacket)
+        XCTAssertNotNil(gate.tryReserveScheduleToken())
+
+        // Stop and restart resets interruption flag cleanly.
+        gate.beginInterruption()
+        gate.stop()
+        XCTAssertFalse(gate.isInterrupted)
+        XCTAssertTrue(gate.beginStart())
+        XCTAssertFalse(gate.isInterrupted)
+    }
+
+    func testRdReconnectPolicyBackoffControlOfflineAndErrors() {
+        XCTAssertFalse(RdReconnectPolicy.isRetryableError("desktop rejected session"))
+        XCTAssertFalse(RdReconnectPolicy.isRetryableError("Permission DENIED by peer"))
+        XCTAssertTrue(RdReconnectPolicy.isRetryableError("peer busy with mirror"))
+        XCTAssertTrue(RdReconnectPolicy.isRetryableError(""))
+
+        var policy = RdReconnectPolicy()
+        XCTAssertEqual(policy.nextBackoffMs(attemptIndex: 0), 1_000)
+        XCTAssertEqual(policy.nextBackoffMs(attemptIndex: 1), 2_000)
+        XCTAssertEqual(policy.nextBackoffMs(attemptIndex: 2), 4_000)
+        XCTAssertEqual(policy.nextBackoffMs(attemptIndex: 3), 8_000)
+        XCTAssertEqual(policy.nextBackoffMs(attemptIndex: 4), 16_000)
+        XCTAssertEqual(policy.nextBackoffMs(attemptIndex: 5), 16_000)
+
+        // Rejected error never schedules auto-reconnect.
+        XCTAssertFalse(
+            policy.evaluate(
+                rdState: RdReconnectPolicy.rdError,
+                controlSessionState: RdReconnectPolicy.sessionConnected,
+                rdError: "rejected by user",
+                nowMs: 1_000
+            )
+        )
+        XCTAssertFalse(policy.isPendingRetry)
+        XCTAssertEqual(policy.attempts, 0)
+
+        // Attempt 1 schedules 1s delay from t=1000 -> deadline t=2000.
+        XCTAssertFalse(
+            policy.evaluate(
+                rdState: RdReconnectPolicy.rdError,
+                controlSessionState: RdReconnectPolicy.sessionConnected,
+                rdError: "stream timeout",
+                nowMs: 1_000
+            )
+        )
+        XCTAssertTrue(policy.isPendingRetry)
+        XCTAssertEqual(policy.pendingDelayMs(nowMs: 1_250), 750)
+        XCTAssertFalse(
+            policy.evaluate(
+                rdState: RdReconnectPolicy.rdError,
+                controlSessionState: RdReconnectPolicy.sessionConnected,
+                rdError: "stream timeout",
+                nowMs: 1_999
+            )
+        )
+        XCTAssertTrue(
+            policy.evaluate(
+                rdState: RdReconnectPolicy.rdError,
+                controlSessionState: RdReconnectPolicy.sessionConnected,
+                rdError: "stream timeout",
+                nowMs: 2_000
+            )
+        )
+        XCTAssertEqual(policy.attempts, 1)
+
+        // Control session offline clears pending retry without burning attempts.
+        XCTAssertFalse(
+            policy.evaluate(
+                rdState: RdReconnectPolicy.rdError,
+                controlSessionState: RdReconnectPolicy.sessionConnected,
+                rdError: "",
+                nowMs: 3_000
+            )
+        )
+        XCTAssertTrue(policy.isPendingRetry)
+        XCTAssertFalse(
+            policy.evaluate(
+                rdState: RdReconnectPolicy.rdError,
+                controlSessionState: 1, // connecting
+                rdError: "",
+                nowMs: 10_000
+            )
+        )
+        XCTAssertFalse(policy.isPendingRetry)
+        XCTAssertEqual(policy.attempts, 1)
+
+        // Streaming state resets attempts back to zero.
+        XCTAssertFalse(
+            policy.evaluate(
+                rdState: RdReconnectPolicy.rdStreaming,
+                controlSessionState: RdReconnectPolicy.sessionConnected,
+                rdError: "",
+                nowMs: 11_000
+            )
+        )
+        XCTAssertEqual(policy.attempts, 0)
+        XCTAssertFalse(policy.isExhausted)
+
+        // Exhaust after 5 attempts.
+        var t: UInt64 = 20_000
+        for expectedAttempt in 1...5 {
+            XCTAssertFalse(
+                policy.evaluate(
+                    rdState: RdReconnectPolicy.rdError,
+                    controlSessionState: RdReconnectPolicy.sessionConnected,
+                    rdError: "busy",
+                    nowMs: t
+                )
+            )
+            let delay = policy.pendingDelayMs(nowMs: t) ?? 0
+            t += delay
+            XCTAssertTrue(
+                policy.evaluate(
+                    rdState: RdReconnectPolicy.rdError,
+                    controlSessionState: RdReconnectPolicy.sessionConnected,
+                    rdError: "busy",
+                    nowMs: t
+                )
+            )
+            XCTAssertEqual(policy.attempts, expectedAttempt)
+        }
+        XCTAssertTrue(policy.isExhausted)
+        XCTAssertFalse(
+            policy.evaluate(
+                rdState: RdReconnectPolicy.rdError,
+                controlSessionState: RdReconnectPolicy.sessionConnected,
+                rdError: "busy",
+                nowMs: t + 50_000
+            )
+        )
+        XCTAssertFalse(policy.isPendingRetry)
+
+        policy.resetForManualRetry()
+        XCTAssertFalse(policy.isExhausted)
+        XCTAssertEqual(policy.attempts, 0)
+    }
+
+    func testTrackpadMathComputeMaxPanAndFocalPinchZoomAt() {
+        // Container 1000x1000 (square) displaying 16:9 1920x1080 -> fitted rect is 1000 x 562.5 (letterboxed top/bottom).
+        let container = TetherlySize(width: 1_000, height: 1_000)
+        let maxAt1x = TrackpadMath.computeMaxPan(
+            containerSize: container,
+            videoWidth: 1_920,
+            videoHeight: 1_080,
+            zoomScale: 1.0
+        )
+        XCTAssertEqual(maxAt1x.x, 0.0, accuracy: 0.001)
+        XCTAssertEqual(maxAt1x.y, 0.0, accuracy: 0.001)
+
+        // At 1.5x zoom, video height is 562.5 * 1.5 = 843.75 < container 1000 -> vertical max pan MUST remain 0.
+        let maxAt15x = TrackpadMath.computeMaxPan(
+            containerSize: container,
+            videoWidth: 1_920,
+            videoHeight: 1_080,
+            zoomScale: 1.5
+        )
+        XCTAssertEqual(maxAt15x.x, 250.0, accuracy: 0.001)
+        XCTAssertEqual(maxAt15x.y, 0.0, accuracy: 0.001)
+
+        // At 2.0x zoom, video height is 562.5 * 2 = 1125 -> vertical max pan is (1125 - 1000) / 2 = 62.5.
+        let maxAt2x = TrackpadMath.computeMaxPan(
+            containerSize: container,
+            videoWidth: 1_920,
+            videoHeight: 1_080,
+            zoomScale: 2.0
+        )
+        XCTAssertEqual(maxAt2x.x, 500.0, accuracy: 0.001)
+        XCTAssertEqual(maxAt2x.y, 62.5, accuracy: 0.001)
+
+        // Focal pinch zoom around (700, 500) on 1920x1080 full container (1000x562.5) keeps focal point anchored.
+        let fullContainer = TetherlySize(width: 1_000, height: 562.5)
+        let zoomed = TrackpadMath.pinchZoomAt(
+            currentZoom: 1.0,
+            currentPanX: 0.0,
+            currentPanY: 0.0,
+            zoomFactor: 2.0,
+            focalX: 700.0,
+            focalY: 281.25,
+            prevFocalX: 700.0,
+            prevFocalY: 281.25,
+            containerSize: fullContainer,
+            videoWidth: 1_920,
+            videoHeight: 1_080
+        )
+        XCTAssertEqual(zoomed.zoomScale, 2.0, accuracy: 0.001)
+        // centerX = 500; targetPanX = (700 - 500) - (700 - 500 - 0)*2 = -200 (clamped within +/-500).
+        XCTAssertEqual(zoomed.panX, -200.0, accuracy: 0.001)
+        XCTAssertEqual(zoomed.panY, 0.0, accuracy: 0.001)
+
+        // Normalized coordinate under the focal point (700, 281.25) remains unchanged before and after focal zoom.
+        let normBefore = TrackpadMath.normalizedPoint(
+            viewX: 700.0,
+            viewY: 281.25,
+            in: fullContainer,
+            videoWidth: 1_920,
+            videoHeight: 1_080,
+            zoomScale: 1.0,
+            panX: 0.0,
+            panY: 0.0
+        )
+        let normAfter = TrackpadMath.normalizedPoint(
+            viewX: 700.0,
+            viewY: 281.25,
+            in: fullContainer,
+            videoWidth: 1_920,
+            videoHeight: 1_080,
+            zoomScale: zoomed.zoomScale,
+            panX: zoomed.panX,
+            panY: zoomed.panY
+        )
+        XCTAssertEqual(normBefore.x, 7_000)
+        XCTAssertEqual(normAfter.x, 7_000)
+
+        // Snapping <= 1.01 returns exact 1.0 and zero pan.
+        let snapped = TrackpadMath.pinchZoomAt(
+            currentZoom: 1.2,
+            currentPanX: 40.0,
+            currentPanY: -20.0,
+            zoomFactor: 0.84,
+            focalX: 500.0,
+            focalY: 281.25,
+            prevFocalX: 500.0,
+            prevFocalY: 281.25,
+            containerSize: fullContainer,
+            videoWidth: 1_920,
+            videoHeight: 1_080
+        )
+        XCTAssertEqual(snapped.zoomScale, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(snapped.panX, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(snapped.panY, 0.0, accuracy: 0.0001)
+    }
+
+    func testAnnexBExtractAccessUnitAndTelemetryDroppedFrames() {
+        let sc: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
+        // SPS (7) + PPS (8) + P-slice (1): hasVCLSlice = true, hasIDRSlice = false!
+        var spsPpsPSlice = Data()
+        spsPpsPSlice.append(contentsOf: sc + [0x67, 0x42, 0x00, 0x1E])
+        spsPpsPSlice.append(contentsOf: sc + [0x68, 0xCE, 0x3C, 0x80])
+        spsPpsPSlice.append(contentsOf: sc + [0x41, 0x9A, 0x01])
+        let pUnit = AnnexBParser.extractAccessUnit(spsPpsPSlice)
+        XCTAssertNotNil(pUnit.sps)
+        XCTAssertNotNil(pUnit.pps)
+        XCTAssertTrue(pUnit.hasVCLSlice)
+        XCTAssertFalse(pUnit.hasIDRSlice)
+        XCTAssertEqual(pUnit.sliceUnits.count, 1)
+
+        // SEI-only (6) packet: hasVCLSlice = false, hasIDRSlice = false, never triggers frame decode.
+        var seiOnly = Data()
+        seiOnly.append(contentsOf: sc + [0x06, 0x05, 0x02, 0xAA, 0xBB])
+        let seiUnit = AnnexBParser.extractAccessUnit(seiOnly)
+        XCTAssertNil(seiUnit.sps)
+        XCTAssertNil(seiUnit.pps)
+        XCTAssertFalse(seiUnit.hasVCLSlice)
+        XCTAssertFalse(seiUnit.hasIDRSlice)
+
+        // SPS + PPS + SEI + IDR (5): hasVCLSlice = true, hasIDRSlice = true, preserves SEI + IDR slice order.
+        var idrPacket = Data()
+        idrPacket.append(contentsOf: sc + [0x67, 0x64, 0x00, 0x28])
+        idrPacket.append(contentsOf: sc + [0x68, 0xEE, 0x3C, 0x80])
+        idrPacket.append(contentsOf: sc + [0x06, 0x01, 0x00])
+        idrPacket.append(contentsOf: sc + [0x65, 0x88, 0x84, 0x21])
+        let idrUnit = AnnexBParser.extractAccessUnit(idrPacket)
+        XCTAssertNotNil(idrUnit.sps)
+        XCTAssertNotNil(idrUnit.pps)
+        XCTAssertTrue(idrUnit.hasVCLSlice)
+        XCTAssertTrue(idrUnit.hasIDRSlice)
+        XCTAssertEqual(idrUnit.sliceUnits.count, 2)
+        XCTAssertEqual(idrUnit.sliceUnits[0].first.map { $0 & 0x1F }, 6)
+        XCTAssertEqual(idrUnit.sliceUnits[1].first.map { $0 & 0x1F }, 5)
+
+        // StreamTelemetryTracker dropped frames tracking & reconnect reset.
+        var tracker = StreamTelemetryTracker()
+        tracker.recordDroppedFrame()
+        tracker.recordDroppedFrame(2)
+        XCTAssertEqual(tracker.droppedFrames, 3)
+        XCTAssertEqual(tracker.snapshot(nowMs: 1_000).droppedFrames, 3)
+        tracker.resetForReconnect(startedAtMs: 2_000)
+        XCTAssertEqual(tracker.droppedFrames, 0)
+        XCTAssertEqual(tracker.snapshot(nowMs: 2_000).droppedFrames, 0)
+    }
+
+    func testHostMatchPolicyPreservedLastAddr() {
+        // Explicit IP:port preserved when address stays in newAddrs and port matches.
+        XCTAssertEqual(
+            HostMatchPolicy.preservedLastAddr(
+                existingLastAddr: "192.168.1.10:45717",
+                newAddrs: ["192.168.1.10", "10.0.0.2"],
+                newPort: 45717
+            ),
+            "192.168.1.10:45717"
+        )
+
+        // Dropped when port changes or IP was removed.
+        XCTAssertNil(
+            HostMatchPolicy.preservedLastAddr(
+                existingLastAddr: "192.168.1.10:45717",
+                newAddrs: ["192.168.1.10"],
+                newPort: 45799
+            )
+        )
+        XCTAssertNil(
+            HostMatchPolicy.preservedLastAddr(
+                existingLastAddr: "192.168.1.10:45717",
+                newAddrs: ["192.168.1.25"],
+                newPort: 45717
+            )
+        )
+
+        // Explicit port inside candidate address overrides default port.
+        XCTAssertEqual(
+            HostMatchPolicy.preservedLastAddr(
+                existingLastAddr: "100.64.0.5:46000",
+                newAddrs: ["100.64.0.5:46000"],
+                newPort: 45717
+            ),
+            "100.64.0.5:46000"
+        )
+    }
+
+    func testClipboardSyncGateChangeCountAndEchoSuppression() {
+        var gate = ClipboardSyncGate()
+        gate.primeBaseline(changeCount: 12)
+
+        // Same changeCount must NEVER trigger UIPasteboard.string read.
+        XCTAssertFalse(
+            gate.shouldReadLocalPasteboard(
+                enabled: true,
+                isConnected: true,
+                changeCount: 12,
+                hasStrings: true
+            )
+        )
+
+        // Non-text pasteboard update records changeCount and skips reading string.
+        XCTAssertFalse(
+            gate.shouldReadLocalPasteboard(
+                enabled: true,
+                isConnected: true,
+                changeCount: 13,
+                hasStrings: false
+            )
+        )
+        XCTAssertFalse(
+            gate.shouldReadLocalPasteboard(
+                enabled: true,
+                isConnected: true,
+                changeCount: 13,
+                hasStrings: true
+            )
+        )
+
+        // New string change reads once and filters localDeviceId.
+        XCTAssertTrue(
+            gate.shouldReadLocalPasteboard(
+                enabled: true,
+                isConnected: true,
+                changeCount: 14,
+                hasStrings: true
+            )
+        )
+        XCTAssertFalse(gate.acceptOutboundText("dev-123", localDeviceId: "dev-123"))
+        XCTAssertTrue(gate.acceptOutboundText("hello from phone", localDeviceId: "dev-123"))
+
+        // Recording inbound desktop clip prevents echo-back & duplicate paste.
+        gate.recordAppWrite(text: "desktop clip", newChangeCount: 15)
+        XCTAssertFalse(
+            gate.shouldReadLocalPasteboard(
+                enabled: true,
+                isConnected: true,
+                changeCount: 15,
+                hasStrings: true
+            )
+        )
+        XCTAssertFalse(gate.shouldApplyInboundText("desktop clip", enabled: true))
+        XCTAssertFalse(gate.shouldApplyInboundText("new desktop clip", enabled: false))
+        XCTAssertTrue(gate.shouldApplyInboundText("new desktop clip", enabled: true))
+
+        // Suppressed manual copy is ignored even if a notification fires on another changeCount.
+        gate.recordSuppressedCopy(text: "secret-id", newChangeCount: 16)
+        XCTAssertFalse(gate.acceptOutboundText("secret-id", localDeviceId: ""))
+    }
+
+    func testFileTransferFilterPolicyAndBonjourTXTRecordParser() {
+        let completed = FileTransferStatus(
+            transferId: "t1",
+            fileName: "done.png",
+            bytesReceived: 100,
+            totalBytes: 100,
+            state: "completed"
+        )
+        let activeOld = FileTransferStatus(
+            transferId: "t2",
+            fileName: "video.mp4",
+            bytesReceived: 50,
+            totalBytes: 100,
+            state: "receiving"
+        )
+        let activeNew = FileTransferStatus(
+            transferId: "t3",
+            fileName: "doc.pdf",
+            bytesReceived: 10,
+            totalBytes: 100,
+            state: "receiving"
+        )
+        let failed = FileTransferStatus(
+            transferId: "t4",
+            fileName: "broken.zip",
+            bytesReceived: 20,
+            totalBytes: 100,
+            state: "failed",
+            error: "timeout"
+        )
+        let cancelled = FileTransferStatus(
+            transferId: "t5",
+            fileName: "skip.bin",
+            bytesReceived: 5,
+            totalBytes: 100,
+            state: "cancelled"
+        )
+
+        let all = [completed, activeOld, activeNew, failed, cancelled]
+        let visible = FileTransferFilterPolicy.filterVisible(all)
+        XCTAssertEqual(visible.map(\.transferId), ["t3", "t2", "t5", "t4"])
+
+        let dismissFailedKey = FileTransferFilterPolicy.dismissKey(for: failed)
+        XCTAssertEqual(dismissFailedKey, "t4:failed")
+        let afterDismiss = FileTransferFilterPolicy.filterVisible(all, dismissedKeys: [dismissFailedKey])
+        XCTAssertEqual(afterDismiss.map(\.transferId), ["t3", "t2", "t5"])
+
+        let pruned = FileTransferFilterPolicy.pruneDismissedKeys(
+            [dismissFailedKey, "stale:cancelled"],
+            liveTransfers: all
+        )
+        XCTAssertEqual(pruned, [dismissFailedKey])
+
+        // RFC 6763 TXT record with a valueless flag entry followed by `id=pc-abc123` and `ver=1`.
+        var txt = Data()
+        for entry in ["flagOnly", "id=pc-abc123", "ver=1"] {
+            let bytes = Array(entry.utf8)
+            txt.append(UInt8(bytes.count))
+            txt.append(contentsOf: bytes)
+        }
+        let parsed = BonjourTXTRecordParser.parse(txt)
+        XCTAssertEqual(parsed["id"], "pc-abc123")
+        XCTAssertEqual(parsed["ver"], "1")
+        XCTAssertEqual(BonjourTXTRecordParser.extractDeviceId(from: txt), "pc-abc123")
+        XCTAssertNil(BonjourTXTRecordParser.extractDeviceId(from: Data()))
+    }
+
+    func testRemoteKeyboardMapperCommitTextDispatchReleasesModifiersBeforeUnicode() {
+        // CJK / multi-char text with held sticky Ctrl MUST release Ctrl BEFORE emitting unicodeText.
+        let steps = RemoteKeyboardMapper.commitTextDispatchSequence(
+            text: "你好",
+            stickyMods: RemoteKeyboardMapper.modCtrl,
+            modifiersAlreadyHeld: true
+        )
+        XCTAssertEqual(
+            steps,
+            [
+                .key(KeyEventStep(vk: RemoteKeyboardMapper.vkControl, down: false, mods: 0)),
+                .unicodeText("你好")
+            ]
+        )
+
+        // Single ASCII with sticky Ctrl preserves shortcut Ctrl+C combo and releases Ctrl afterwards.
+        let shortcutSteps = RemoteKeyboardMapper.commitTextDispatchSequence(
+            text: "c",
+            stickyMods: RemoteKeyboardMapper.modCtrl,
+            modifiersAlreadyHeld: true
+        )
+        XCTAssertEqual(
+            shortcutSteps,
+            [
+                .key(KeyEventStep(vk: 0x43, down: true, mods: RemoteKeyboardMapper.modCtrl)),
+                .key(KeyEventStep(vk: 0x43, down: false, mods: RemoteKeyboardMapper.modCtrl)),
+                .key(KeyEventStep(vk: RemoteKeyboardMapper.vkControl, down: false, mods: 0))
+            ]
+        )
+    }
+
+    func testRemoteDesktopSettingsNormalizerAndStoreRoundTrip() {
+        XCTAssertEqual(RemoteDesktopSettingsNormalizer.normalizePreset("LOSSLESS"), "lossless")
+        XCTAssertEqual(RemoteDesktopSettingsNormalizer.normalizePreset("invalid_preset"), "auto")
+        XCTAssertEqual(RemoteDesktopSettingsNormalizer.clampSensitivity(0.1), 0.4, accuracy: 0.0001)
+        XCTAssertEqual(RemoteDesktopSettingsNormalizer.clampSensitivity(9.0), 2.5, accuracy: 0.0001)
+        XCTAssertEqual(RemoteDesktopSettingsNormalizer.clampSensitivity(.nan), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(RemoteDesktopSettingsNormalizer.clampVolume(-0.2), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(RemoteDesktopSettingsNormalizer.clampVolume(1.5), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(RemoteDesktopSettingsNormalizer.clampVolume(.infinity), 1.0, accuracy: 0.0001)
+
+        let suiteName = "app.tetherly.ios.tests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to allocate isolated UserDefaults suite")
+            return
+        }
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let defaultLoaded = RemoteDesktopSettingsStore.load(from: defaults)
+        XCTAssertEqual(defaultLoaded, RemoteDesktopSettings())
+
+        RemoteDesktopSettingsStore.save(
+            RemoteDesktopSettings(
+                preset: "lossless",
+                sensitivity: 1.75,
+                naturalScroll: false,
+                audioVolume: 0.35,
+                autoLandscape: false
+            ),
+            to: defaults
+        )
+        let roundTripped = RemoteDesktopSettingsStore.load(from: defaults)
+        XCTAssertEqual(roundTripped.preset, "lossless")
+        XCTAssertEqual(roundTripped.sensitivity, 1.75, accuracy: 0.0001)
+        XCTAssertFalse(roundTripped.naturalScroll)
+        XCTAssertEqual(roundTripped.audioVolume, Float(0.35), accuracy: 0.0001)
+        XCTAssertFalse(roundTripped.autoLandscape)
+    }
 }

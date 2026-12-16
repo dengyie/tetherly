@@ -246,6 +246,66 @@ private final class CameraPreviewUIView: UIView {
         // Guaranteed by `layerClass` override above.
         layer as! AVCaptureVideoPreviewLayer
     }
+
+    private var rotationCoordinatorStorage: Any?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updatePreviewOrientation()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updatePreviewOrientation()
+    }
+
+    func updatePreviewOrientation() {
+        #if canImport(AVFoundation)
+        guard let connection = previewLayer.connection else { return }
+        if #available(iOS 17.0, *) {
+            if rotationCoordinatorStorage == nil,
+               let device = AVCaptureDevice.default(for: .video) {
+                rotationCoordinatorStorage = AVCaptureDevice.RotationCoordinator(
+                    device: device,
+                    previewLayer: previewLayer
+                )
+            }
+            if let coordinator = rotationCoordinatorStorage as? AVCaptureDevice.RotationCoordinator {
+                let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+                if connection.isVideoRotationAngleSupported(angle) {
+                    connection.videoRotationAngle = angle
+                }
+            }
+        } else {
+            guard let interfaceOrientation = window?.windowScene?.interfaceOrientation,
+                  interfaceOrientation != .unknown,
+                  let videoOrientation = Self.captureVideoOrientation(for: interfaceOrientation),
+                  connection.isVideoOrientationSupported else {
+                return
+            }
+            connection.videoOrientation = videoOrientation
+        }
+        #endif
+    }
+
+    private static func captureVideoOrientation(
+        for interfaceOrientation: UIInterfaceOrientation
+    ) -> AVCaptureVideoOrientation? {
+        switch interfaceOrientation {
+        case .portrait:
+            return .portrait
+        case .portraitUpsideDown:
+            return .portraitUpsideDown
+        case .landscapeLeft:
+            return .landscapeLeft
+        case .landscapeRight:
+            return .landscapeRight
+        case .unknown:
+            return nil
+        @unknown default:
+            return nil
+        }
+    }
 }
 
 private struct QRCameraPreviewRepresentable: UIViewRepresentable {
@@ -279,12 +339,15 @@ private struct QRCameraPreviewRepresentable: UIViewRepresentable {
         view.backgroundColor = .black
         view.previewLayer.videoGravity = .resizeAspectFill
         view.previewLayer.session = context.coordinator.session
-        context.coordinator.start()
+        context.coordinator.start { [weak view] in
+            view?.updatePreviewOrientation()
+        }
         return view
     }
 
     func updateUIView(_ uiView: CameraPreviewUIView, context: Context) {
         context.coordinator.setTorch(torchOn)
+        uiView.updatePreviewOrientation()
     }
 
     static func dismantleUIView(_ uiView: CameraPreviewUIView, coordinator: CaptureController) {
@@ -315,7 +378,7 @@ private struct QRCameraPreviewRepresentable: UIViewRepresentable {
             super.init()
         }
 
-        func start() {
+        func start(onSessionStarted: (@MainActor @Sendable () -> Void)? = nil) {
             sessionQueue.async { [weak self] in
                 guard let self else { return }
                 if !self.configured {
@@ -324,6 +387,11 @@ private struct QRCameraPreviewRepresentable: UIViewRepresentable {
                 }
                 if !self.session.isRunning {
                     self.session.startRunning()
+                }
+                if let onSessionStarted {
+                    Task { @MainActor in
+                        onSessionStarted()
+                    }
                 }
             }
         }

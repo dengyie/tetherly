@@ -118,6 +118,7 @@ public struct VideoDisplayView: UIViewRepresentable {
         private var cachedPPS: Data?
         private var formatDescription: CMVideoFormatDescription?
         private var awaitingIDR = true
+        private var mainAwaitingIDR = true
         private var telemetry = StreamTelemetryTracker()
         private var lastTelemetryEmitNs: UInt64 = 0
 
@@ -162,6 +163,15 @@ public struct VideoDisplayView: UIViewRepresentable {
             let needsObserver = (activeObserver == nil)
             stateLock.unlock()
 
+            if Thread.isMainThread {
+                mainAwaitingIDR = true
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isRunning(token: expectedToken) else { return }
+                    self.mainAwaitingIDR = true
+                }
+            }
+
             if needsObserver {
                 installActiveObserver()
             }
@@ -186,9 +196,9 @@ public struct VideoDisplayView: UIViewRepresentable {
             removeActiveObserver()
 
             if wasRunning {
-                flushDisplayLayer()
+                flushDisplayLayer(expectedToken: nil)
                 decodeQueue.async { [weak self] in
-                    self?.resetDecoderState(flushLayer: false)
+                    self?.resetDecoderState(flushLayer: false, expectedToken: nil)
                 }
             }
         }
@@ -235,21 +245,28 @@ public struct VideoDisplayView: UIViewRepresentable {
         }
 
         private func handleDidBecomeActive() {
-            guard isRunning else { return }
+            stateLock.lock()
+            let active = running
+            let expectedToken = runToken
+            stateLock.unlock()
+            guard active else { return }
+
             if let layer = displayView?.displayLayer {
                 if #available(iOS 17.0, *) {
                     let renderer = layer.sampleBufferRenderer
                     if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                        mainAwaitingIDR = true
                         renderer.flush()
                     }
                 } else {
                     if layer.status == .failed || layer.requiresFlushToResumeDecoding {
+                        mainAwaitingIDR = true
                         layer.flush()
                     }
                 }
             }
             decodeQueue.async { [weak self] in
-                guard let self, self.isRunning else { return }
+                guard let self, self.isRunning(token: expectedToken) else { return }
                 self.awaitingIDR = true
                 if self.telemetry.tryAcquireKeyframeRequest(nowMs: Self.nowMs()) {
                     TetherlyBridge.requestKeyframe()
@@ -258,8 +275,12 @@ public struct VideoDisplayView: UIViewRepresentable {
         }
 
         private func decodeLoop(expectedToken: UInt64) {
-            resetDecoderState(flushLayer: false)
-            publishTelemetry(telemetry.snapshot(nowMs: Self.nowMs()), force: true)
+            resetDecoderState(flushLayer: false, expectedToken: expectedToken)
+            publishTelemetry(
+                telemetry.snapshot(nowMs: Self.nowMs()),
+                force: true,
+                expectedToken: expectedToken
+            )
 
             while isRunning(token: expectedToken) {
                 let frame = TetherlyBridge.pollH264Frame(
@@ -274,7 +295,7 @@ public struct VideoDisplayView: UIViewRepresentable {
                     if telemetry.shouldTriggerStallKeyframe(nowMs: nowMs) {
                         TetherlyBridge.requestKeyframe()
                     }
-                    publishTelemetry(snap, force: false)
+                    publishTelemetry(snap, force: false, expectedToken: expectedToken)
                     continue
                 }
 
@@ -290,67 +311,56 @@ public struct VideoDisplayView: UIViewRepresentable {
                     let w = frame.width
                     let h = frame.height
                     DispatchQueue.main.async { [weak self] in
-                        self?.onVideoSizeChanged?(w, h)
+                        guard let self, self.isRunning(token: expectedToken) else { return }
+                        self.onVideoSizeChanged?(w, h)
                     }
                 }
 
                 if frame.discontinuity && !frame.isIDR {
-                    resetDecoderState(flushLayer: true, preserveGeneration: true)
+                    resetDecoderState(
+                        flushLayer: true,
+                        preserveGeneration: true,
+                        expectedToken: expectedToken
+                    )
                     if telemetry.tryAcquireKeyframeRequest(nowMs: nowMs) {
                         TetherlyBridge.requestKeyframe()
                     }
                 }
 
-                processAnnexBFrame(frame, nowMs: nowMs)
+                processAnnexBFrame(frame, nowMs: nowMs, expectedToken: expectedToken)
             }
         }
 
-        private func processAnnexBFrame(_ frame: H264PackedFrame, nowMs: UInt64) {
-            let nalUnits = AnnexBParser.splitNALUnits(frame.annexB)
-            guard !nalUnits.isEmpty else { return }
-
-            var vclUnits: [Data] = []
-            var sawIDR = frame.isIDR
+        private func processAnnexBFrame(
+            _ frame: H264PackedFrame,
+            nowMs: UInt64,
+            expectedToken: UInt64
+        ) {
+            let accessUnit = AnnexBParser.extractAccessUnit(frame.annexB)
             var paramsUpdated = false
-
-            for nal in nalUnits {
-                guard let firstByte = nal.first else { continue }
-                let nalType = firstByte & 0x1F
-                switch nalType {
-                case 7: // SPS
-                    if cachedSPS != nal {
-                        cachedSPS = nal
-                        paramsUpdated = true
-                    }
-                case 8: // PPS
-                    if cachedPPS != nal {
-                        cachedPPS = nal
-                        paramsUpdated = true
-                    }
-                case 5: // IDR slice
-                    sawIDR = true
-                    vclUnits.append(nal)
-                case 1: // Non-IDR slice
-                    vclUnits.append(nal)
-                case 6: // SEI
-                    vclUnits.append(nal)
-                default:
-                    // Skip AUD (9) / filler (12) or non-essential units
-                    break
-                }
+            if let sps = accessUnit.sps, cachedSPS != sps {
+                cachedSPS = sps
+                paramsUpdated = true
+            }
+            if let pps = accessUnit.pps, cachedPPS != pps {
+                cachedPPS = pps
+                paramsUpdated = true
             }
 
             if paramsUpdated || formatDescription == nil {
                 rebuildFormatDescription()
             }
 
-            guard let formatDesc = formatDescription, !vclUnits.isEmpty else {
-                if !sawIDR && telemetry.tryAcquireKeyframeRequest(nowMs: nowMs) {
+            guard let formatDesc = formatDescription,
+                  accessUnit.hasVCLSlice,
+                  !accessUnit.sliceUnits.isEmpty else {
+                if !accessUnit.hasIDRSlice && telemetry.tryAcquireKeyframeRequest(nowMs: nowMs) {
                     TetherlyBridge.requestKeyframe()
                 }
                 return
             }
 
+            let sawIDR = accessUnit.hasIDRSlice
             if awaitingIDR {
                 guard sawIDR else {
                     if telemetry.tryAcquireKeyframeRequest(nowMs: nowMs) {
@@ -361,7 +371,13 @@ public struct VideoDisplayView: UIViewRepresentable {
                 awaitingIDR = false
             }
 
-            enqueueAVCCSampleBuffer(vclUnits: vclUnits, formatDesc: formatDesc, isIDR: sawIDR)
+            enqueueAVCCSampleBuffer(
+                vclUnits: accessUnit.sliceUnits,
+                formatDesc: formatDesc,
+                isIDR: sawIDR,
+                expectedToken: expectedToken,
+                nowMs: nowMs
+            )
 
             let hadFirstFrame = telemetry.hasFirstFrame
             let snap = telemetry.recordFrame(
@@ -369,7 +385,7 @@ public struct VideoDisplayView: UIViewRepresentable {
                 byteCount: frame.annexB.count,
                 nowMs: nowMs
             )
-            publishTelemetry(snap, force: !hadFirstFrame)
+            publishTelemetry(snap, force: !hadFirstFrame, expectedToken: expectedToken)
         }
 
         private func rebuildFormatDescription() {
@@ -409,7 +425,9 @@ public struct VideoDisplayView: UIViewRepresentable {
         private func enqueueAVCCSampleBuffer(
             vclUnits: [Data],
             formatDesc: CMVideoFormatDescription,
-            isIDR: Bool
+            isIDR: Bool,
+            expectedToken: UInt64,
+            nowMs: UInt64
         ) {
             let totalLength = vclUnits.reduce(0) { $0 + 4 + $1.count }
             guard totalLength > 0 else { return }
@@ -487,31 +505,43 @@ public struct VideoDisplayView: UIViewRepresentable {
             }
 
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.isRunning, let layer = self.displayView?.displayLayer else { return }
+                guard let self,
+                      self.isRunning(token: expectedToken),
+                      let layer = self.displayView?.displayLayer else {
+                    return
+                }
+                if self.mainAwaitingIDR {
+                    guard isIDR else {
+                        self.reportMainDrop(expectedToken: expectedToken, nowMs: nowMs, requestIDR: true)
+                        return
+                    }
+                    self.mainAwaitingIDR = false
+                }
+
                 if #available(iOS 17.0, *) {
                     let renderer = layer.sampleBufferRenderer
                     if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                        self.mainAwaitingIDR = true
                         renderer.flush()
-                        self.decodeQueue.async { [weak self] in
-                            guard let self, self.isRunning else { return }
-                            self.awaitingIDR = true
-                            if self.telemetry.tryAcquireKeyframeRequest(nowMs: Self.nowMs()) {
-                                TetherlyBridge.requestKeyframe()
-                            }
-                        }
+                        self.reportMainDrop(expectedToken: expectedToken, nowMs: nowMs, requestIDR: true)
+                        return
+                    }
+                    guard renderer.isReadyForMoreMediaData else {
+                        self.mainAwaitingIDR = true
+                        self.reportMainDrop(expectedToken: expectedToken, nowMs: nowMs, requestIDR: true)
                         return
                     }
                     renderer.enqueue(sampleBuffer)
                 } else {
                     if layer.status == .failed || layer.requiresFlushToResumeDecoding {
+                        self.mainAwaitingIDR = true
                         layer.flush()
-                        self.decodeQueue.async { [weak self] in
-                            guard let self, self.isRunning else { return }
-                            self.awaitingIDR = true
-                            if self.telemetry.tryAcquireKeyframeRequest(nowMs: Self.nowMs()) {
-                                TetherlyBridge.requestKeyframe()
-                            }
-                        }
+                        self.reportMainDrop(expectedToken: expectedToken, nowMs: nowMs, requestIDR: true)
+                        return
+                    }
+                    guard layer.isReadyForMoreMediaData else {
+                        self.mainAwaitingIDR = true
+                        self.reportMainDrop(expectedToken: expectedToken, nowMs: nowMs, requestIDR: true)
                         return
                     }
                     layer.enqueue(sampleBuffer)
@@ -519,14 +549,38 @@ public struct VideoDisplayView: UIViewRepresentable {
             }
         }
 
-        private func resetDecoderState(flushLayer: Bool, preserveGeneration: Bool = false) {
+        private func reportMainDrop(expectedToken: UInt64, nowMs: UInt64, requestIDR: Bool) {
+            decodeQueue.async { [weak self] in
+                guard let self, self.isRunning(token: expectedToken) else { return }
+                self.awaitingIDR = true
+                let dropNowMs = max(nowMs, Self.nowMs())
+                self.telemetry.recordDroppedFrame()
+                if requestIDR && self.telemetry.tryAcquireKeyframeRequest(nowMs: dropNowMs) {
+                    TetherlyBridge.requestKeyframe()
+                }
+                let snap = self.telemetry.snapshot(nowMs: dropNowMs)
+                self.publishTelemetry(snap, force: false, expectedToken: expectedToken)
+            }
+        }
+
+        private func resetDecoderState(
+            flushLayer: Bool,
+            preserveGeneration: Bool = false,
+            expectedToken: UInt64?
+        ) {
             if !preserveGeneration {
                 lastGeneration = 0
                 lastWidth = 0
                 lastHeight = 0
                 lastTelemetryEmitNs = 0
                 telemetry.resetForReconnect(startedAtMs: Self.nowMs())
-                publishTelemetry(telemetry.snapshot(nowMs: Self.nowMs()), force: true)
+                if let expectedToken {
+                    publishTelemetry(
+                        telemetry.snapshot(nowMs: Self.nowMs()),
+                        force: true,
+                        expectedToken: expectedToken
+                    )
+                }
             }
             awaitingIDR = true
             formatDescription = nil
@@ -534,12 +588,17 @@ public struct VideoDisplayView: UIViewRepresentable {
             cachedPPS = nil
 
             guard flushLayer else { return }
-            flushDisplayLayer()
+            flushDisplayLayer(expectedToken: expectedToken)
         }
 
-        private func flushDisplayLayer() {
+        private func flushDisplayLayer(expectedToken: UInt64?) {
             DispatchQueue.main.async { [weak self] in
-                guard let layer = self?.displayView?.displayLayer else { return }
+                guard let self else { return }
+                if let expectedToken, !self.isRunning(token: expectedToken) {
+                    return
+                }
+                self.mainAwaitingIDR = true
+                guard let layer = self.displayView?.displayLayer else { return }
                 if #available(iOS 17.0, *) {
                     layer.sampleBufferRenderer.flush()
                 } else {
@@ -548,14 +607,19 @@ public struct VideoDisplayView: UIViewRepresentable {
             }
         }
 
-        private func publishTelemetry(_ snapshot: StreamTelemetrySnapshot, force: Bool) {
+        private func publishTelemetry(
+            _ snapshot: StreamTelemetrySnapshot,
+            force: Bool,
+            expectedToken: UInt64
+        ) {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             if !force && lastTelemetryEmitNs > 0 && (nowNs &- lastTelemetryEmitNs) < 250_000_000 {
                 return
             }
             lastTelemetryEmitNs = nowNs
             DispatchQueue.main.async { [weak self] in
-                self?.onTelemetryUpdate?(snapshot)
+                guard let self, self.isRunning(token: expectedToken) else { return }
+                self.onTelemetryUpdate?(snapshot)
             }
         }
 
