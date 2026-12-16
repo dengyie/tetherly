@@ -93,6 +93,51 @@ internal object ForegroundNotificationPolicy {
     fun shouldPostAlertNotification(uiForeground: Boolean): Boolean = !uiForeground
 }
 
+/**
+ * Pure-Kotlin active resumed-Activity tracker feeding [ForegroundKeep.setUiForeground].
+ *
+ * Tracks distinct resumed activity keys so switching directly from `MainActivity`
+ * into `RemoteDesktopActivity` keeps `uiForeground == true` without stale `onStop`
+ * callbacks or unpaired pauses dropping it to `false`.
+ */
+internal class ForegroundVisibilityPolicy {
+    private val lock = Any()
+    private val resumedActivityKeys = HashSet<Int>()
+
+    val resumedCount: Int
+        get() = synchronized(lock) { resumedActivityKeys.size }
+
+    val isUiForeground: Boolean
+        get() = synchronized(lock) { resumedActivityKeys.isNotEmpty() }
+
+    fun onActivityResumed(activityKey: Int): Boolean {
+        synchronized(lock) {
+            resumedActivityKeys.add(activityKey)
+            return resumedActivityKeys.isNotEmpty()
+        }
+    }
+
+    fun onActivityPaused(activityKey: Int): Boolean {
+        synchronized(lock) {
+            resumedActivityKeys.remove(activityKey)
+            return resumedActivityKeys.isNotEmpty()
+        }
+    }
+
+    fun onActivityDestroyed(activityKey: Int): Boolean {
+        synchronized(lock) {
+            resumedActivityKeys.remove(activityKey)
+            return resumedActivityKeys.isNotEmpty()
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            resumedActivityKeys.clear()
+        }
+    }
+}
+
 /** Documented foreground service. No black keep-alive. */
 class ForegroundKeep : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -212,14 +257,11 @@ class ForegroundKeep : Service() {
                 ?.coerceToText(this)
                 ?.toString()
                 .orEmpty()
-            if (text.isEmpty() ||
-                text == session.lastRemoteClipText ||
-                text == session.lastSentClipText ||
-                ProEngineManager.shouldSuppressClipboardEcho(text)
+            if (session.shouldSendLocalClip(text) &&
+                !ProEngineManager.shouldSuppressClipboardEcho(text)
             ) {
-                return@OnPrimaryClipChangedListener
+                session.sendClip(text)
             }
-            session.sendClip(text)
         }
         clipboardManager = cm
         clipListener = listener
@@ -269,8 +311,7 @@ class ForegroundKeep : Service() {
 
         val clips = session.takeClips()
         val latestClip = clips.lastOrNull { it.isNotEmpty() }
-        if (latestClip != null && latestClip != session.lastRemoteClipText) {
-            session.lastRemoteClipText = latestClip
+        if (latestClip != null && session.tryMarkRemoteClipApplied(latestClip)) {
             mainHandler.post {
                 clipboardManager?.setPrimaryClip(ClipData.newPlainText("Tetherly", latestClip))
             }

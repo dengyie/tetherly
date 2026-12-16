@@ -92,4 +92,38 @@ class ProjectionPoliciesTest {
         watchdog.reset()
         assertEquals(MirrorWatchdogAction.STOP_MIRROR, watchdog.onMirrorState(MirrorStateWatchdog.MIRROR_ERROR))
     }
+
+    @Test
+    fun mirrorEncoderPolicyClampsBitrateFpsAndMaxLongSideSafely() {
+        assertEquals(MirrorEncoderPolicy.MIN_BITRATE_KBPS, MirrorEncoderPolicy.clampBitrateKbps(50))
+        assertEquals(MirrorEncoderPolicy.MAX_BITRATE_KBPS, MirrorEncoderPolicy.clampBitrateKbps(80_000))
+        assertEquals(3500, MirrorEncoderPolicy.clampBitrateKbps(3500))
+
+        assertEquals(MirrorEncoderPolicy.MIN_FPS, MirrorEncoderPolicy.clampFps(1))
+        assertEquals(MirrorEncoderPolicy.MAX_FPS, MirrorEncoderPolicy.clampFps(120))
+        assertEquals(60, MirrorEncoderPolicy.clampFps(60))
+
+        assertEquals(MirrorEncoderPolicy.MIN_MAX_LONG_SIDE, MirrorEncoderPolicy.clampMaxLongSide(120))
+        assertEquals(MirrorEncoderPolicy.MAX_MAX_LONG_SIDE, MirrorEncoderPolicy.clampMaxLongSide(8192))
+        assertEquals(1920, MirrorEncoderPolicy.clampMaxLongSide(1920))
+
+        val empty = MirrorEncoderPolicy.sanitizeUpdate(null, null, null)
+        assertFalse(empty.hasAnyChange)
+
+        val partial = MirrorEncoderPolicy.sanitizeUpdate(bitrateKbps = 999_999, fps = 2, maxLongSide = null)
+        assertTrue(partial.hasAnyChange)
+        assertEquals(MirrorEncoderPolicy.MAX_BITRATE_KBPS, partial.bitrateKbps)
+        assertEquals(MirrorEncoderPolicy.MIN_FPS, partial.fps)
+        assertEquals(null, partial.maxLongSide)
+
+        val full = MirrorEncoderPolicy.sanitizeUpdate(bitrateKbps = 150, fps = 144, maxLongSide = 160)
+        assertEquals(
+            MirrorEncoderUpdate(
+                bitrateKbps = MirrorEncoderPolicy.MIN_BITRATE_KBPS,
+                fps = MirrorEncoderPolicy.MAX_FPS,
+                maxLongSide = MirrorEncoderPolicy.MIN_MAX_LONG_SIDE,
+            ),
+            full,
+        )
+    }
 }

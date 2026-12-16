@@ -1,5 +1,6 @@
 package app.tetherly
 
+import android.media.AudioManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -107,6 +108,116 @@ class AudioEngineTest {
         assertEquals(1.0f, player.currentVolume(), 0.001f)
         player.setVolume(Float.NaN)
         assertEquals(1.0f, player.currentVolume(), 0.001f)
+        player.release()
+    }
+
+    @Test
+    fun audioFocusPolicyMapsFocusChangesAndResolvesVolumeAndPlayback() {
+        assertEquals(AudioFocusDirective.PLAY_FULL, RdAudioFocusPolicy.onFocusChanged(AudioManager.AUDIOFOCUS_GAIN))
+        assertEquals(
+            AudioFocusDirective.PAUSE_TRANSIENT,
+            RdAudioFocusPolicy.onFocusChanged(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT),
+        )
+        assertEquals(
+            AudioFocusDirective.DUCK,
+            RdAudioFocusPolicy.onFocusChanged(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK),
+        )
+        assertEquals(
+            AudioFocusDirective.PAUSE_PERMANENT,
+            RdAudioFocusPolicy.onFocusChanged(AudioManager.AUDIOFOCUS_LOSS),
+        )
+
+        val full = RdAudioFocusPolicy.resolvePlaybackState(
+            userMuted = false,
+            uiPaused = false,
+            focusDirective = AudioFocusDirective.PLAY_FULL,
+            userVolume = 0.8f,
+        )
+        assertTrue(full.shouldPlay)
+        assertEquals(0.8f, full.effectiveVolume, 0.001f)
+
+        val ducked = RdAudioFocusPolicy.resolvePlaybackState(
+            userMuted = false,
+            uiPaused = false,
+            focusDirective = AudioFocusDirective.DUCK,
+            userVolume = 0.8f,
+        )
+        assertTrue(ducked.shouldPlay)
+        assertEquals(0.8f * RdAudioFocusPolicy.DUCK_VOLUME_SCALE, ducked.effectiveVolume, 0.001f)
+
+        val pausedTransient = RdAudioFocusPolicy.resolvePlaybackState(
+            userMuted = false,
+            uiPaused = false,
+            focusDirective = AudioFocusDirective.PAUSE_TRANSIENT,
+            userVolume = 0.8f,
+        )
+        assertFalse(pausedTransient.shouldPlay)
+        assertEquals(0f, pausedTransient.effectiveVolume, 0.001f)
+
+        val pausedLoss = RdAudioFocusPolicy.resolvePlaybackState(
+            userMuted = false,
+            uiPaused = false,
+            focusDirective = AudioFocusDirective.PAUSE_PERMANENT,
+            userVolume = 0.8f,
+        )
+        assertFalse(pausedLoss.shouldPlay)
+        assertEquals(0f, pausedLoss.effectiveVolume, 0.001f)
+
+        val mutedOverridesFocus = RdAudioFocusPolicy.resolvePlaybackState(
+            userMuted = true,
+            uiPaused = false,
+            focusDirective = AudioFocusDirective.PLAY_FULL,
+            userVolume = 0.8f,
+        )
+        assertFalse(mutedOverridesFocus.shouldPlay)
+        assertEquals(0f, mutedOverridesFocus.effectiveVolume, 0.001f)
+
+        val uiPausedOverridesFocus = RdAudioFocusPolicy.resolvePlaybackState(
+            userMuted = false,
+            uiPaused = true,
+            focusDirective = AudioFocusDirective.DUCK,
+            userVolume = 0.8f,
+        )
+        assertFalse(uiPausedOverridesFocus.shouldPlay)
+        assertEquals(0f, uiPausedOverridesFocus.effectiveVolume, 0.001f)
+    }
+
+    @Test
+    fun remoteAudioPlayerPauseResumeAndFocusTransitionsWorkCleanly() {
+        val player = RemoteAudioPlayer()
+        player.setVolume(0.8f)
+        assertTrue(player.shouldPlayNow())
+        assertEquals(0.8f, player.effectiveVolume(), 0.001f)
+
+        player.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        assertTrue(player.shouldPlayNow())
+        assertEquals(0.8f * RdAudioFocusPolicy.DUCK_VOLUME_SCALE, player.effectiveVolume(), 0.001f)
+
+        player.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertFalse(player.shouldPlayNow())
+        assertEquals(0f, player.effectiveVolume(), 0.001f)
+
+        player.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertTrue(player.shouldPlayNow())
+        assertEquals(0.8f, player.effectiveVolume(), 0.001f)
+
+        player.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertFalse(player.shouldPlayNow())
+
+        // Leaving and returning to UI resumes playback cleanly when unmuted.
+        player.pause()
+        assertFalse(player.shouldPlayNow())
+        player.resume()
+        assertTrue(player.shouldPlayNow())
+        assertEquals(0.8f, player.effectiveVolume(), 0.001f)
+
+        // Muting keeps playback paused across resume().
+        player.setMuted(true)
+        player.pause()
+        player.resume()
+        assertFalse(player.shouldPlayNow())
+        player.setMuted(false)
+        assertTrue(player.shouldPlayNow())
         player.release()
     }
 }

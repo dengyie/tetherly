@@ -247,23 +247,14 @@ private fun TetherlyMainScreen(
     DisposableEffect(appLifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> {
-                    isForeground = true
-                    ForegroundKeep.setUiForeground(true)
-                }
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
-                    isForeground = false
-                    ForegroundKeep.setUiForeground(false)
-                }
+                Lifecycle.Event.ON_RESUME -> isForeground = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isForeground = false
                 else -> Unit
             }
         }
-        val initiallyForeground = appLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        isForeground = initiallyForeground
-        ForegroundKeep.setUiForeground(initiallyForeground)
+        isForeground = appLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         appLifecycle.addObserver(observer)
         onDispose {
-            ForegroundKeep.setUiForeground(false)
             appLifecycle.removeObserver(observer)
         }
     }
@@ -313,6 +304,7 @@ private fun TetherlyMainScreen(
     var autoCheckUpdates by remember { mutableStateOf(prefs.autoCheckUpdates) }
     var dismissedUpdateTag by rememberSaveable { mutableStateOf("") }
     var selectedResolution by rememberSaveable { mutableStateOf(MirrorResolution.P1080) }
+    var selectedMirrorFps by rememberSaveable { mutableIntStateOf(30) }
     var remoteDesktopPreset by remember { mutableStateOf(prefs.remoteDesktopPreset) }
     var recordAudioPromptedThisSession by rememberSaveable { mutableStateOf(false) }
     var pendingProjectionConsent by rememberSaveable(stateSaver = PendingProjectionConsentSaver) {
@@ -628,7 +620,7 @@ private fun TetherlyMainScreen(
                             resultCode = result.resultCode,
                             data = data,
                             maxLongSide = selectedResolution.maxLongSide,
-                            fps = 30,
+                            fps = selectedMirrorFps,
                             bitrateKbps = selectedResolution.bitrateKbps,
                             allowControl = decision.allowControl,
                             pullSessionId = "",
@@ -646,7 +638,7 @@ private fun TetherlyMainScreen(
                             resultCode = result.resultCode,
                             data = data,
                             maxLongSide = selectedResolution.maxLongSide,
-                            fps = 30,
+                            fps = selectedMirrorFps,
                             bitrateKbps = selectedResolution.bitrateKbps,
                             allowControl = decision.allowControl,
                             pullSessionId = decision.pullSessionId,
@@ -712,7 +704,7 @@ private fun TetherlyMainScreen(
             ProjectionService.startVirtualDisplay(
                 ctx = context,
                 maxLongSide = selectedResolution.maxLongSide,
-                fps = 30,
+                fps = selectedMirrorFps,
                 bitrateKbps = selectedResolution.bitrateKbps,
                 allowControl = allowCtrl,
                 pullSessionId = pullSessionId,
@@ -943,9 +935,7 @@ private fun TetherlyMainScreen(
                 ?.coerceToText(context)
                 ?.toString()
                 .orEmpty()
-            if (text.isNotEmpty() &&
-                text != session.lastRemoteClipText &&
-                text != session.lastSentClipText &&
+            if (session.shouldSendLocalClip(text) &&
                 !ProEngineManager.shouldSuppressClipboardEcho(text)
             ) {
                 session.sendClip(text)
@@ -965,8 +955,7 @@ private fun TetherlyMainScreen(
         while (isActive) {
             val clips = withContext(Dispatchers.IO) { session.takeClips() }
             val latest = clips.lastOrNull { it.isNotEmpty() }
-            if (latest != null && latest != session.lastRemoteClipText) {
-                session.lastRemoteClipText = latest
+            if (latest != null && session.tryMarkRemoteClipApplied(latest)) {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Tetherly", latest))
                 snackbarHostState.showSnackbar("已同步电脑剪贴板")
@@ -1476,7 +1465,17 @@ private fun TetherlyMainScreen(
                             MirrorResolution.entries.forEach { res ->
                                 FilterChip(
                                     selected = selectedResolution == res,
-                                    onClick = { selectedResolution = res },
+                                    onClick = {
+                                        selectedResolution = res
+                                        if (projectionRunning) {
+                                            ProjectionService.updateEncoder(
+                                                ctx = context,
+                                                bitrateKbps = res.bitrateKbps,
+                                                fps = selectedMirrorFps,
+                                                maxLongSide = res.maxLongSide,
+                                            )
+                                        }
+                                    },
                                     label = { Text(res.label) },
                                     modifier = Modifier.weight(1f),
                                 )
@@ -1527,6 +1526,32 @@ private fun TetherlyMainScreen(
                                 }
                             }
                         }
+                    }
+
+                    if (projectionRunning) {
+                        LiveMirrorEncoderCard(
+                            selectedResolution = selectedResolution,
+                            selectedFps = selectedMirrorFps,
+                            onSelectResolution = { res ->
+                                selectedResolution = res
+                                ProjectionService.updateEncoder(
+                                    ctx = context,
+                                    bitrateKbps = res.bitrateKbps,
+                                    fps = selectedMirrorFps,
+                                    maxLongSide = res.maxLongSide,
+                                )
+                            },
+                            onSelectFps = { fps ->
+                                val clampedFps = MirrorEncoderPolicy.clampFps(fps)
+                                selectedMirrorFps = clampedFps
+                                ProjectionService.updateEncoder(
+                                    ctx = context,
+                                    bitrateKbps = selectedResolution.bitrateKbps,
+                                    fps = clampedFps,
+                                    maxLongSide = selectedResolution.maxLongSide,
+                                )
+                            },
+                        )
                     }
 
                     HorizontalDivider()
@@ -1998,6 +2023,69 @@ private fun TetherlyMainScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun LiveMirrorEncoderCard(
+    selectedResolution: MirrorResolution,
+    selectedFps: Int,
+    onSelectResolution: (MirrorResolution) -> Unit,
+    onSelectFps: (Int) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "实时画质与帧率",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "${selectedResolution.label} · ${selectedFps} FPS · ${selectedResolution.bitrateKbps} kbps",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MirrorResolution.entries.forEach { res ->
+                    FilterChip(
+                        selected = selectedResolution == res,
+                        onClick = { onSelectResolution(res) },
+                        label = { Text(res.label, fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(15, 30, 60).forEach { fps ->
+                    FilterChip(
+                        selected = selectedFps == fps,
+                        onClick = { onSelectFps(fps) },
+                        label = { Text("${fps} FPS", fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
     }
 }
 

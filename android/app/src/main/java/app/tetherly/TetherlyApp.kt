@@ -1,14 +1,43 @@
 package app.tetherly
 
+import android.app.Activity
 import android.app.Application
+import android.os.Bundle
 import app.tetherly.pro.ProEngineManager
 
 class TetherlyApp : Application() {
     val session: NodeSession by lazy { NodeSession(this) }
+    private val visibilityPolicy = ForegroundVisibilityPolicy()
+
+    private val activityLifecycleCallbacks = object : ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+
+        override fun onActivityStarted(activity: Activity) = Unit
+
+        override fun onActivityResumed(activity: Activity) {
+            val fg = visibilityPolicy.onActivityResumed(System.identityHashCode(activity))
+            ForegroundKeep.setUiForeground(fg)
+        }
+
+        override fun onActivityPaused(activity: Activity) {
+            val fg = visibilityPolicy.onActivityPaused(System.identityHashCode(activity))
+            ForegroundKeep.setUiForeground(fg)
+        }
+
+        override fun onActivityStopped(activity: Activity) = Unit
+
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+
+        override fun onActivityDestroyed(activity: Activity) {
+            val fg = visibilityPolicy.onActivityDestroyed(System.identityHashCode(activity))
+            ForegroundKeep.setUiForeground(fg)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         instance = this
+        registerActivityLifecycleCallbacks(activityLifecycleCallbacks)
         ProEngineManager.init(this)
         AndroidUpdater.init(this)
         // §172 field finding: a force-stopped or updated app used to sit on

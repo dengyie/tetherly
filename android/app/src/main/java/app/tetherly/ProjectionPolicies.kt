@@ -239,3 +239,44 @@ internal class MirrorStateWatchdog {
         sawStreaming = false
     }
 }
+
+data class MirrorEncoderUpdate(
+    val bitrateKbps: Int?,
+    val fps: Int?,
+    val maxLongSide: Int?,
+) {
+    val hasAnyChange: Boolean
+        get() = bitrateKbps != null || fps != null || maxLongSide != null
+}
+
+/**
+ * Pure-Kotlin clamping and sanitization policy for live mirror encoder updates
+ * dispatched via `ProjectionService.ACTION_UPDATE_ENCODER`.
+ */
+object MirrorEncoderPolicy {
+    const val MIN_BITRATE_KBPS = 200
+    const val MAX_BITRATE_KBPS = 30_000
+    const val MIN_FPS = 5
+    const val MAX_FPS = 60
+    const val MIN_MAX_LONG_SIDE = 320
+    const val MAX_MAX_LONG_SIDE = 4096
+
+    fun clampBitrateKbps(bitrateKbps: Int): Int =
+        bitrateKbps.coerceIn(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
+
+    fun clampFps(fps: Int): Int =
+        fps.coerceIn(MIN_FPS, MAX_FPS)
+
+    fun clampMaxLongSide(maxLongSide: Int): Int =
+        maxLongSide.coerceIn(MIN_MAX_LONG_SIDE, MAX_MAX_LONG_SIDE)
+
+    fun sanitizeUpdate(
+        bitrateKbps: Int?,
+        fps: Int?,
+        maxLongSide: Int?,
+    ): MirrorEncoderUpdate = MirrorEncoderUpdate(
+        bitrateKbps = bitrateKbps?.let(::clampBitrateKbps),
+        fps = fps?.let(::clampFps),
+        maxLongSide = maxLongSide?.let(::clampMaxLongSide),
+    )
+}

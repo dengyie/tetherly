@@ -116,6 +116,36 @@ class ProjectionService : Service() {
             performToggleScreenOff()
             return START_NOT_STICKY
         }
+        if (intent.action == ACTION_UPDATE_ENCODER) {
+            if (stopping || stopRequested.get() || !_isRunning.value || !foregroundStarted) {
+                if (!foregroundStarted) {
+                    ensureMinimalForegroundForStop()
+                    try {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } catch (_: Throwable) {
+                    }
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            val rawBitrate = if (intent.hasExtra(EXTRA_BITRATE_KBPS)) {
+                intent.getIntExtra(EXTRA_BITRATE_KBPS, 0)
+            } else {
+                null
+            }
+            val rawFps = if (intent.hasExtra(EXTRA_FPS)) {
+                intent.getIntExtra(EXTRA_FPS, 0)
+            } else {
+                null
+            }
+            val rawMaxLongSide = if (intent.hasExtra(EXTRA_MAX_LONG_SIDE)) {
+                intent.getIntExtra(EXTRA_MAX_LONG_SIDE, 0)
+            } else {
+                null
+            }
+            applyLiveEncoderUpdate(rawBitrate, rawFps, rawMaxLongSide)
+            return START_NOT_STICKY
+        }
 
         val virtualDisplayMode = intent.getBooleanExtra(EXTRA_VIRTUAL_DISPLAY, false)
         val virtualDisplayPkg = intent.getStringExtra(EXTRA_VIRTUAL_PACKAGE) ?: ""
@@ -157,9 +187,13 @@ class ProjectionService : Service() {
             return START_NOT_STICKY
         }
 
-        val maxLongSide = intent.getIntExtra(EXTRA_MAX_LONG_SIDE, 1600)
-        val fps = intent.getIntExtra(EXTRA_FPS, 30)
-        val bitrateKbps = intent.getIntExtra(EXTRA_BITRATE_KBPS, 3000)
+        val maxLongSide = MirrorEncoderPolicy.clampMaxLongSide(
+            intent.getIntExtra(EXTRA_MAX_LONG_SIDE, 1600),
+        )
+        val fps = MirrorEncoderPolicy.clampFps(intent.getIntExtra(EXTRA_FPS, 30))
+        val bitrateKbps = MirrorEncoderPolicy.clampBitrateKbps(
+            intent.getIntExtra(EXTRA_BITRATE_KBPS, 3000),
+        )
         val allowControl = intent.getBooleanExtra(EXTRA_ALLOW_CONTROL, true)
         val pullSessionId = intent.getStringExtra(EXTRA_PULL_SESSION_ID) ?: ""
         val mutePhoneSpeaker = intent.getBooleanExtra(EXTRA_MUTE_PHONE_SPEAKER, true)
@@ -567,6 +601,31 @@ class ProjectionService : Service() {
         }
     }
 
+    private fun applyLiveEncoderUpdate(
+        rawBitrateKbps: Int?,
+        rawFps: Int?,
+        rawMaxLongSide: Int?,
+    ) {
+        if (stopping || stopRequested.get() || !_isRunning.value) return
+        val enc = encoder ?: return
+        val sanitized = MirrorEncoderPolicy.sanitizeUpdate(
+            bitrateKbps = rawBitrateKbps,
+            fps = rawFps,
+            maxLongSide = rawMaxLongSide,
+        )
+        if (!sanitized.hasAnyChange) return
+        enc.applyDirective(
+            EncoderDirective(
+                requestIdr = false,
+                bitrateKbps = sanitized.bitrateKbps,
+                fps = sanitized.fps,
+                scalePct = null,
+                stop = false,
+            ),
+            newMaxLongSide = sanitized.maxLongSide,
+        )
+    }
+
     private fun stopCaptureAndForeground(status: String) {
         if (activeInstance !== this && !foregroundStarted && encoder == null && projection == null) {
             return
@@ -752,13 +811,14 @@ class ProjectionService : Service() {
         private const val NOTIF_ID = 2
         private const val ACTION_STOP = "app.tetherly.ACTION_STOP_PROJECTION"
         private const val ACTION_TOGGLE_SCREEN_OFF = "app.tetherly.ACTION_TOGGLE_SCREEN_OFF"
+        const val ACTION_UPDATE_ENCODER = "app.tetherly.ACTION_UPDATE_ENCODER"
         private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
 
         private const val EXTRA_RESULT_CODE = "result_code"
         private const val EXTRA_DATA = "result_data"
-        private const val EXTRA_MAX_LONG_SIDE = "max_long_side"
-        private const val EXTRA_FPS = "fps"
-        private const val EXTRA_BITRATE_KBPS = "bitrate_kbps"
+        const val EXTRA_MAX_LONG_SIDE = "max_long_side"
+        const val EXTRA_FPS = "fps"
+        const val EXTRA_BITRATE_KBPS = "bitrate_kbps"
         private const val EXTRA_ALLOW_CONTROL = "allow_control"
         private const val EXTRA_PULL_SESSION_ID = "pull_session_id"
         private const val EXTRA_MUTE_PHONE_SPEAKER = "mute_phone_speaker"
@@ -848,6 +908,40 @@ class ProjectionService : Service() {
             if (!_isRunning.value || stopRequested.get()) return
             val svc = activeInstance ?: return
             svc.mainHandler.post { svc.performToggleScreenOff() }
+        }
+
+        fun updateEncoder(
+            ctx: Context,
+            bitrateKbps: Int? = null,
+            fps: Int? = null,
+            maxLongSide: Int? = null,
+        ) {
+            if (!_isRunning.value || stopRequested.get()) return
+            val sanitized = MirrorEncoderPolicy.sanitizeUpdate(
+                bitrateKbps = bitrateKbps,
+                fps = fps,
+                maxLongSide = maxLongSide,
+            )
+            if (!sanitized.hasAnyChange) return
+            val intent = Intent(ctx, ProjectionService::class.java).apply {
+                action = ACTION_UPDATE_ENCODER
+                sanitized.bitrateKbps?.let { putExtra(EXTRA_BITRATE_KBPS, it) }
+                sanitized.fps?.let { putExtra(EXTRA_FPS, it) }
+                sanitized.maxLongSide?.let { putExtra(EXTRA_MAX_LONG_SIDE, it) }
+            }
+            try {
+                ctx.startService(intent)
+            } catch (_: Throwable) {
+                activeInstance?.let { svc ->
+                    svc.mainHandler.post {
+                        svc.applyLiveEncoderUpdate(
+                            sanitized.bitrateKbps,
+                            sanitized.fps,
+                            sanitized.maxLongSide,
+                        )
+                    }
+                }
+            }
         }
 
         fun stop(ctx: Context) {

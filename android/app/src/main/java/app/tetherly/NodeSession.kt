@@ -36,11 +36,7 @@ class NodeSession(ctx: Context) {
     @Volatile
     private var started: Boolean = false
 
-    @Volatile
-    var lastRemoteClipText: String = ""
-
-    @Volatile
-    var lastSentClipText: String = ""
+    val clipboardSyncGuard: ClipboardSyncGuard = ClipboardSyncGuard()
 
     private val queueLock = Any()
     private val bufferedPullRequests = ArrayDeque<PullMirrorRequest>()
@@ -108,10 +104,23 @@ class NodeSession(ctx: Context) {
 
     fun parsePairUri(uri: String): PairUriResult = NativeBridge.parsePairUri(uri)
 
+    fun shouldSendLocalClip(text: String): Boolean =
+        clipboardSyncGuard.shouldSendLocal(text)
+
+    fun tryMarkRemoteClipApplied(text: String): Boolean =
+        clipboardSyncGuard.tryBeginRemoteApply(text)
+
+    fun markRemoteClipApplied(text: String) {
+        clipboardSyncGuard.recordRemoteApplied(text)
+    }
+
     fun sendClip(text: String): Boolean {
         if (text.isEmpty()) return false
-        lastSentClipText = text
-        return NativeBridge.sendClip(text)
+        val sent = NativeBridge.sendClip(text)
+        if (sent) {
+            clipboardSyncGuard.recordConfirmedSend(text)
+        }
+        return sent
     }
 
     fun takeClips(): List<String> = NativeBridge.takeClips()
@@ -193,6 +202,7 @@ class NodeSession(ctx: Context) {
 
     fun stop() {
         started = false
+        clipboardSyncGuard.reset()
         networkMonitor.stop()
         NativeBridge.stop()
     }
@@ -212,4 +222,63 @@ class NodeSession(ctx: Context) {
 
     /** Quick replies typed on the desktop, drained exactly once. */
     fun takeReplies(): List<PhoneReply> = NativeBridge.takeReplies()
+}
+
+/**
+ * Thread-safe single-snapshot clipboard echo guard.
+ *
+ * Tracks only the most recently applied remote clipboard text or confirmed-sent
+ * local clipboard text. Because there is a single shared snapshot rather than
+ * separate `lastSent` / `lastRemote` fields, an `A -> B -> A` transition in
+ * either direction propagates cleanly, and failed local sends leave the
+ * snapshot unchanged so subsequent retries succeed.
+ */
+class ClipboardSyncGuard {
+    private val lock = Any()
+    private var lastSyncedText: String = ""
+
+    fun currentSnapshot(): String = synchronized(lock) { lastSyncedText }
+
+    fun shouldSendLocal(text: String): Boolean {
+        if (text.isEmpty()) return false
+        synchronized(lock) {
+            return text != lastSyncedText
+        }
+    }
+
+    fun recordConfirmedSend(text: String) {
+        if (text.isEmpty()) return
+        synchronized(lock) {
+            lastSyncedText = text
+        }
+    }
+
+    fun shouldApplyRemote(text: String): Boolean {
+        if (text.isEmpty()) return false
+        synchronized(lock) {
+            return text != lastSyncedText
+        }
+    }
+
+    fun recordRemoteApplied(text: String) {
+        if (text.isEmpty()) return
+        synchronized(lock) {
+            lastSyncedText = text
+        }
+    }
+
+    fun tryBeginRemoteApply(text: String): Boolean {
+        if (text.isEmpty()) return false
+        synchronized(lock) {
+            if (text == lastSyncedText) return false
+            lastSyncedText = text
+            return true
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            lastSyncedText = ""
+        }
+    }
 }

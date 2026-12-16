@@ -522,7 +522,7 @@ object ProEngineManager {
     private fun suppressClipboardEcho(text: String) {
         markInjectedClipboardText(text)
         try {
-            TetherlyApp.instance.session.lastRemoteClipText = text
+            TetherlyApp.instance.session.markRemoteClipApplied(text)
         } catch (_: Throwable) {
         }
     }

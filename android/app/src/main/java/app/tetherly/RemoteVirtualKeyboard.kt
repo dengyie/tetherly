@@ -167,6 +167,80 @@ fun asciiCharToWinVk(ch: Char): Pair<Int, Boolean>? = when (ch) {
     else -> null
 }
 
+enum class ImeKeyDisposition {
+    DISPATCH_DOWN,
+    CONSUME_UP,
+    FORWARD_SUPER,
+}
+
+/**
+ * Pure-Kotlin composing & key-pairing state machine for [RemoteImeEditText].
+ *
+ * Prevents stuck `isComposing == true` deadlocks when Chinese IMEs clear the
+ * composing buffer via `deleteSurroundingText`, and pairs `ACTION_DOWN` /
+ * `ACTION_UP` for control keys so matched key-ups are consumed cleanly instead
+ * of clearing sticky modifiers.
+ */
+class ImeComposingStateMachine {
+    var isComposing: Boolean = false
+        private set
+
+    private val pendingControlKeyUps = HashSet<Int>()
+
+    /** Updates composing state from `setComposingText`; returns the new state if it changed, else `null`. */
+    fun onSetComposingText(text: CharSequence?): Boolean? =
+        transitionTo(!text.isNullOrEmpty())
+
+    /** Updates composing state from `setComposingRegion`; returns the new state if it changed, else `null`. */
+    fun onSetComposingRegion(start: Int, end: Int): Boolean? =
+        transitionTo(start >= 0 && end > start)
+
+    /** Clears composing state on `commitText` / `finishComposingText`; returns `true` if it transitioned from composing to idle. */
+    fun onCommitOrFinish(): Boolean = transitionTo(false) == false
+
+    /**
+     * Re-evaluates composing state after `deleteSurroundingText` / `deleteSurroundingTextInCodePoints`.
+     * Clears `isComposing = false` when no composing span remains (`composingSpanStart < 0`)
+     * or the editable buffer is empty, returning `true` if it transitioned from composing to idle.
+     */
+    fun onAfterDeleteSurroundingText(
+        composingSpanStart: Int,
+        editableEmpty: Boolean,
+    ): Boolean {
+        if (composingSpanStart < 0 || editableEmpty) {
+            return transitionTo(false) == false
+        }
+        return false
+    }
+
+    /**
+     * Evaluates `InputConnection.sendKeyEvent` for mappable control keys (`DEL`, `ENTER`, arrows, etc.).
+     * Dispatches on `ACTION_DOWN` when idle, consumes the matching `ACTION_UP`, and otherwise
+     * forwards to `super.sendKeyEvent`.
+     */
+    fun onControlKeyEvent(keyCode: Int, action: Int): ImeKeyDisposition {
+        if (action == KeyEvent.ACTION_DOWN && !isComposing) {
+            pendingControlKeyUps.add(keyCode)
+            return ImeKeyDisposition.DISPATCH_DOWN
+        }
+        if (action == KeyEvent.ACTION_UP && pendingControlKeyUps.remove(keyCode)) {
+            return ImeKeyDisposition.CONSUME_UP
+        }
+        return ImeKeyDisposition.FORWARD_SUPER
+    }
+
+    fun reset(): Boolean {
+        pendingControlKeyUps.clear()
+        return transitionTo(false) == false
+    }
+
+    private fun transitionTo(next: Boolean): Boolean? {
+        if (isComposing == next) return null
+        isComposing = next
+        return next
+    }
+}
+
 /**
  * Custom View `EditText` that avoids fullscreen extract UI in landscape and
  * reliably delivers committed CJK/Unicode text, backspace on empty buffer,
@@ -177,7 +251,7 @@ class RemoteImeEditText(context: Context) : EditText(context) {
     var onCommitTextBridge: (String) -> Unit = {}
     var onSendControlVk: (Int) -> Unit = {}
 
-    private var composing: Boolean = false
+    private val stateMachine = ImeComposingStateMachine()
 
     init {
         isSingleLine = true
@@ -195,7 +269,29 @@ class RemoteImeEditText(context: Context) : EditText(context) {
         setPadding(0, 0, 0, 0)
     }
 
+    private fun syncComposingFromEditable() {
+        val editable = this@RemoteImeEditText.text
+        val spanStart = if (editable != null) {
+            BaseInputConnection.getComposingSpanStart(editable)
+        } else {
+            -1
+        }
+        if (stateMachine.onAfterDeleteSurroundingText(spanStart, editable.isNullOrEmpty())) {
+            onComposingChanged(false)
+        }
+    }
+
+    private fun clearEditableInPlace() {
+        val editable = this@RemoteImeEditText.text
+        if (!editable.isNullOrEmpty()) {
+            editable.clear()
+        }
+    }
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        if (stateMachine.reset()) {
+            onComposingChanged(false)
+        }
         outAttrs.imeOptions = outAttrs.imeOptions or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
@@ -204,23 +300,23 @@ class RemoteImeEditText(context: Context) : EditText(context) {
         val base = super.onCreateInputConnection(outAttrs) ?: BaseInputConnection(this, true)
         return object : android.view.inputmethod.InputConnectionWrapper(base, true) {
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val nowComposing = !text.isNullOrEmpty()
-                if (composing != nowComposing) {
-                    composing = nowComposing
-                    onComposingChanged(nowComposing)
-                }
+                stateMachine.onSetComposingText(text)?.let(onComposingChanged)
                 return super.setComposingText(text, newCursorPosition)
             }
 
+            override fun setComposingRegion(start: Int, end: Int): Boolean {
+                stateMachine.onSetComposingRegion(start, end)?.let(onComposingChanged)
+                return super.setComposingRegion(start, end)
+            }
+
             override fun finishComposingText(): Boolean {
-                val committed = text?.toString().orEmpty()
+                val committed = this@RemoteImeEditText.text?.toString().orEmpty()
                 val res = super.finishComposingText()
-                if (composing) {
-                    composing = false
+                if (stateMachine.onCommitOrFinish()) {
                     onComposingChanged(false)
                 }
                 if (committed.isNotEmpty()) {
-                    setText("")
+                    clearEditableInPlace()
                     onCommitTextBridge(committed)
                 }
                 return res
@@ -229,11 +325,10 @@ class RemoteImeEditText(context: Context) : EditText(context) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 val current = text?.toString().orEmpty()
                 val res = super.commitText("", 1)
-                if (composing) {
-                    composing = false
+                if (stateMachine.onCommitOrFinish()) {
                     onComposingChanged(false)
                 }
-                setText("")
+                clearEditableInPlace()
                 if (current.isNotEmpty()) {
                     onCommitTextBridge(current)
                 }
@@ -241,34 +336,55 @@ class RemoteImeEditText(context: Context) : EditText(context) {
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (!composing && text.isNullOrEmpty()) {
+                if (!stateMachine.isComposing && this@RemoteImeEditText.text.isNullOrEmpty()) {
                     repeat(beforeLength.coerceIn(0, 8)) { onSendControlVk(VK_BACK) }
                     repeat(afterLength.coerceIn(0, 8)) { onSendControlVk(VK_DELETE) }
                     return true
                 }
-                return super.deleteSurroundingText(beforeLength, afterLength)
+                val res = super.deleteSurroundingText(beforeLength, afterLength)
+                syncComposingFromEditable()
+                return res
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (!stateMachine.isComposing && this@RemoteImeEditText.text.isNullOrEmpty()) {
+                    repeat(beforeLength.coerceIn(0, 8)) { onSendControlVk(VK_BACK) }
+                    repeat(afterLength.coerceIn(0, 8)) { onSendControlVk(VK_DELETE) }
+                    return true
+                }
+                val res = super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+                syncComposingFromEditable()
+                return res
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (!composing && event.action == KeyEvent.ACTION_DOWN) {
-                    val vk = when (event.keyCode) {
-                        KeyEvent.KEYCODE_DEL -> VK_BACK
-                        KeyEvent.KEYCODE_FORWARD_DEL -> VK_DELETE
-                        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> VK_RETURN
-                        KeyEvent.KEYCODE_TAB -> VK_TAB
-                        KeyEvent.KEYCODE_ESCAPE -> VK_ESCAPE
-                        KeyEvent.KEYCODE_DPAD_LEFT -> VK_LEFT
-                        KeyEvent.KEYCODE_DPAD_UP -> VK_UP
-                        KeyEvent.KEYCODE_DPAD_RIGHT -> VK_RIGHT
-                        KeyEvent.KEYCODE_DPAD_DOWN -> VK_DOWN
-                        else -> null
-                    }
-                    if (vk != null) {
-                        onSendControlVk(vk)
-                        return true
+                val vk = when (event.keyCode) {
+                    KeyEvent.KEYCODE_DEL -> VK_BACK
+                    KeyEvent.KEYCODE_FORWARD_DEL -> VK_DELETE
+                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> VK_RETURN
+                    KeyEvent.KEYCODE_TAB -> VK_TAB
+                    KeyEvent.KEYCODE_ESCAPE -> VK_ESCAPE
+                    KeyEvent.KEYCODE_DPAD_LEFT -> VK_LEFT
+                    KeyEvent.KEYCODE_DPAD_UP -> VK_UP
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> VK_RIGHT
+                    KeyEvent.KEYCODE_DPAD_DOWN -> VK_DOWN
+                    else -> null
+                }
+                if (vk != null) {
+                    when (stateMachine.onControlKeyEvent(event.keyCode, event.action)) {
+                        ImeKeyDisposition.DISPATCH_DOWN -> {
+                            onSendControlVk(vk)
+                            return true
+                        }
+                        ImeKeyDisposition.CONSUME_UP -> return true
+                        ImeKeyDisposition.FORWARD_SUPER -> Unit
                     }
                 }
-                return super.sendKeyEvent(event)
+                val res = super.sendKeyEvent(event)
+                if (event.keyCode == KeyEvent.KEYCODE_DEL || event.keyCode == KeyEvent.KEYCODE_FORWARD_DEL) {
+                    syncComposingFromEditable()
+                }
+                return res
             }
         }
     }
