@@ -251,3 +251,70 @@ async fn put_topology_layout_and_replace_other_edges_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn airplay_start_allows_write_tier_without_custom_binary_and_rejects_custom_binary() {
+    use crate::apitoken::Tier;
+    use crate::runtime::clipboard_policy_tests::temp_test_node_manual_clock;
+
+    let (node, dir, _) = temp_test_node_manual_clock("v1-airplay-tier", 3_000);
+    let hub = EventHub::new(0);
+
+    // Write tier with empty/omitted binary_path passes auth (reaches airplay_start_v1, not 403).
+    let res_write_default = route(
+        "POST",
+        "/api/v1/airplay/start",
+        None,
+        br#"{"service_name":"MyMac"}"#,
+        &node,
+        &hub,
+        Some(Tier::Write),
+    )
+    .await;
+    assert_ne!(
+        res_write_default.code, 403,
+        "client.token must not be rejected with 403 when binary_path is omitted"
+    );
+
+    // Write tier supplying a custom binary_path must be forbidden (403).
+    let res_write_custom = route(
+        "POST",
+        "/api/v1/airplay/start",
+        None,
+        br#"{"binary_path":"/tmp/custom-uxplay"}"#,
+        &node,
+        &hub,
+        Some(Tier::Write),
+    )
+    .await;
+    assert_eq!(res_write_custom.code, 403);
+
+    // Write tier on /api/v1/airplay/stop succeeds with 200.
+    let res_stop = route(
+        "POST",
+        "/api/v1/airplay/stop",
+        None,
+        b"{}",
+        &node,
+        &hub,
+        Some(Tier::Write),
+    )
+    .await;
+    assert_eq!(res_stop.code, 200);
+
+    // Admin tier with custom binary_path passes route auth check (falls through to core validation, not 403).
+    let res_admin_custom = route(
+        "POST",
+        "/api/v1/airplay/start",
+        None,
+        br#"{"binary_path":"/tmp/nonexistent-uxplay"}"#,
+        &node,
+        &hub,
+        Some(Tier::Admin),
+    )
+    .await;
+    assert_ne!(res_admin_custom.code, 403);
+
+    node.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

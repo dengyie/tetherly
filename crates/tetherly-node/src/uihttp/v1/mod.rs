@@ -652,11 +652,23 @@ pub(super) async fn route(
         ("GET", "/api/v1/airplay") => Ok(json(200, &node.airplay_status_v1())),
         ("POST", "/api/v1/airplay/start") => {
             match parse_body::<tetherly_api::AirPlayStartRequest>(body) {
-                Ok(req) => node
-                    .airplay_start_v1(req.service_name, req.binary_path)
-                    .await
-                    .map(|s| json(200, &s))
-                    .map_err(core_error),
+                Ok(req) => {
+                    let has_custom_bin = req
+                        .binary_path
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_custom_bin && granted < Some(crate::apitoken::Tier::Admin) {
+                        Err(error(
+                            ErrorCode::Forbidden,
+                            "custom AirPlay binary_path requires Admin token",
+                        ))
+                    } else {
+                        node.airplay_start_v1(req.service_name, req.binary_path)
+                            .await
+                            .map(|s| json(200, &s))
+                            .map_err(core_error)
+                    }
+                }
                 Err(e) => Err(e),
             }
         }

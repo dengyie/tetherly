@@ -19,6 +19,8 @@ use tokio::sync::watch;
 
 const MAX_SPS_DIMENSION: u64 = 16_384;
 const MAX_POC_CYCLE_LEN: u32 = 255;
+const MAX_AU_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FU_BYTES: usize = 4 * 1024 * 1024;
 
 /// Strip RBSP `0x00 0x00 0x03` emulation prevention bytes from a NAL payload
 /// (excluding the 1-byte NAL header).
@@ -325,6 +327,18 @@ impl RtpH264Depacketizer {
         if nal.is_empty() {
             return;
         }
+        if self
+            .au_buf
+            .len()
+            .saturating_add(4)
+            .saturating_add(nal.len())
+            > MAX_AU_BYTES
+        {
+            self.au_buf.clear();
+            self.au_is_idr = false;
+            self.au_has_sps = false;
+            return;
+        }
         let nal_type = nal[0] & 0x1F;
         match nal_type {
             7 => {
@@ -497,6 +511,9 @@ impl RtpH264Depacketizer {
 
                 if s {
                     self.reset_fu();
+                    if 1usize.saturating_add(frag.len()) > MAX_FU_BYTES {
+                        return out;
+                    }
                     self.fu_active = true;
                     self.fu_last_seq = Some(rtp_seq);
                     self.fu_buf.push(orig_header);
@@ -511,6 +528,10 @@ impl RtpH264Depacketizer {
                         .fu_last_seq
                         .is_some_and(|prev| prev.wrapping_add(1) == rtp_seq)
                 {
+                    if self.fu_buf.len().saturating_add(frag.len()) > MAX_FU_BYTES {
+                        self.reset_fu();
+                        return out;
+                    }
                     self.fu_last_seq = Some(rtp_seq);
                     self.fu_buf.extend_from_slice(frag);
                     if e {
@@ -1015,10 +1036,12 @@ impl AirPlayManager {
             })?
             .port();
 
-        let svc_name = service_name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Tetherly AirPlay".to_string());
+        let svc_name = validate_airplay_service_name(service_name).map_err(|msg| {
+            if let Ok(mut st) = self.state.lock() {
+                st.last_error = Some(msg.clone());
+            }
+            CoreError::InvalidConfig(msg)
+        })?;
 
         let is_mini = bin
             .file_stem()
@@ -1226,6 +1249,17 @@ async fn drain_stderr_last_line<R: tokio::io::AsyncRead + Unpin>(
             }
         }
     }
+}
+
+fn validate_airplay_service_name(service_name: Option<String>) -> Result<String, String> {
+    let name = service_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Tetherly AirPlay".to_string());
+    if name.starts_with('-') || name.chars().any(|c| c.is_control()) {
+        return Err("AirPlay service_name must not start with '-' or contain control chars".into());
+    }
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -1647,5 +1681,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rtp_depacketizer_caps_au_and_fu_buffers_and_validates_service_name() {
+        let mut dep = RtpH264Depacketizer::new();
+        dep.au_buf.resize(MAX_AU_BYTES - 10, 0xAA);
+        dep.au_is_idr = true;
+        dep.au_has_sps = true;
+        // Pushing another NAL that pushes total past MAX_AU_BYTES resets buffer cleanly.
+        dep.push_complete_nal(&[5u8; 32]);
+        assert!(dep.au_buf.is_empty());
+        assert!(!dep.au_is_idr);
+        assert!(!dep.au_has_sps);
+
+        // Oversized FU-A fragment chain resets cleanly without unbounded growth.
+        dep.fu_active = true;
+        dep.fu_last_seq = Some(10);
+        dep.fu_buf.resize(MAX_FU_BYTES - 4, 0xBB);
+        let mut pkt = vec![0x80, 0x60, 0x00, 11, 0, 0, 0, 1, 0, 0, 0, 1];
+        pkt.push(28); // FU-A indicator
+        pkt.push(0x01); // non-start, non-end
+        pkt.extend_from_slice(&[0xCC; 16]);
+        let _ = dep.push_rtp_packet_many(&pkt);
+        assert!(!dep.fu_active);
+        assert!(dep.fu_buf.is_empty());
+
+        assert!(validate_airplay_service_name(None).unwrap() == "Tetherly AirPlay");
+        assert!(validate_airplay_service_name(Some("--malicious".into())).is_err());
+        assert!(validate_airplay_service_name(Some("ok\nline".into())).is_err());
     }
 }

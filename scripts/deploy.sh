@@ -268,8 +268,9 @@ verify_protected_processes() {
 }
 
 resolve_windows_paths() {
-    local ps
-    ps=$(cat <<'PS1'
+    local ps_preamble="\$uiPort = ${REMOTE_PORT};"
+    local ps_body
+    ps_body=$(cat <<'PS1'
 $ErrorActionPreference='Stop'
 $dataDir = $null
 $d = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'tetherly.exe' -and $_.SessionId -ne 0 -and $_.CommandLine -match '(^|\s)run(\s|$)' } | Select-Object -First 1
@@ -302,11 +303,59 @@ if ($d) {
     $isSystem = $true
 }
 
+function Test-NoReparseChain([string]$p) {
+    $c = $p
+    while (-not [string]::IsNullOrWhiteSpace($c)) {
+        if (Test-Path -LiteralPath $c) {
+            if ((Get-Item -LiteralPath $c -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing reparse point/junction at: $c"
+            }
+        }
+        $par = Split-Path -Parent $c
+        if ($par -eq $c) { break }
+        $c = $par
+    }
+}
+
+function Set-SysAdminAcl([string]$dirPath, $sysSid, $adminSid, $curOwner) {
+    $newAcl = New-Object System.Security.AccessControl.DirectorySecurity
+    $newAcl.SetAccessRuleProtection($true, $false)
+    if ($curOwner -ne $sysSid -and $curOwner -ne $adminSid) { $newAcl.SetOwner($adminSid) }
+    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', $inherit, $prop, $allow)))
+    $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, 'FullControl', $inherit, $prop, $allow)))
+    Set-Acl -LiteralPath $dirPath -AclObject $newAcl
+}
+
 if ($isSystem) {
     $progData = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { $env:ProgramData } else { 'C:\ProgramData' }
     $updatesDir = Join-Path $progData 'Tetherly\updates'
     $parentDir = Split-Path -Parent $updatesDir
-    if (-not (Test-Path -LiteralPath $parentDir)) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null }
+    Test-NoReparseChain $parentDir
+    $parentCreated = $false
+    if (-not (Test-Path -LiteralPath $parentDir)) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null; $parentCreated = $true }
+    if ((Get-Item -LiteralPath $parentDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point at system parent directory: $parentDir"
+    }
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $pAcl = Get-Acl -LiteralPath $parentDir
+    $pOwner = $pAcl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    $pDirty = $parentCreated -or ($pOwner -ne $sysSid -and $pOwner -ne $adminSid)
+    if (-not $pDirty) {
+        foreach ($rule in $pAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and $rule.IdentityReference -ne $sysSid -and $rule.IdentityReference -ne $adminSid) {
+                if (($rule.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership')) -ne 0 -or
+                    ($rule.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0) {
+                    $pDirty = $true; break
+                }
+            }
+        }
+    }
+    if ($pDirty) { Set-SysAdminAcl $parentDir $sysSid $adminSid $pOwner }
+
     $created = $false
     if (-not (Test-Path -LiteralPath $updatesDir)) {
         New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
@@ -317,8 +366,6 @@ if ($isSystem) {
         throw "Refusing reparse point at system updates directory: $updatesDir"
     }
     $acl = Get-Acl -LiteralPath $updatesDir
-    $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
-    $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
     $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
     $needsHardening = $created -or ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) -or (-not $acl.AreAccessRulesProtected)
     if (-not $needsHardening) {
@@ -331,18 +378,35 @@ if ($isSystem) {
             }
         }
     }
-    if ($needsHardening) {
-        $newAcl = New-Object System.Security.AccessControl.DirectorySecurity
-        $newAcl.SetAccessRuleProtection($true, $false)
-        if ($ownerSid -ne $sysSid -and $ownerSid -ne $adminSid) {
-            $newAcl.SetOwner($adminSid)
+    if ($needsHardening) { Set-SysAdminAcl $updatesDir $sysSid $adminSid $ownerSid }
+
+    if ($d) {
+        $liveVer = $null
+        try {
+            $hr = Invoke-RestMethod -Uri "http://127.0.0.1:$uiPort/api/v1/health" -TimeoutSec 3 -ErrorAction Stop
+            if ($hr -and $hr.PSObject.Properties['version']) { $liveVer = [string]$hr.version }
+        } catch {}
+        if (-not $liveVer -and $d.ExecutablePath -and (Test-Path -LiteralPath $d.ExecutablePath)) {
+            try { $liveVer = [string](Get-Item -LiteralPath $d.ExecutablePath).VersionInfo.ProductVersion } catch {}
         }
-        $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-        $prop = [System.Security.AccessControl.PropagationFlags]::None
-        $allow = [System.Security.AccessControl.AccessControlType]::Allow
-        $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', $inherit, $prop, $allow)))
-        $newAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, 'FullControl', $inherit, $prop, $allow)))
-        Set-Acl -LiteralPath $updatesDir -AclObject $newAcl
+        $useLegacy = $false
+        if (-not [string]::IsNullOrWhiteSpace($liveVer)) {
+            $cleanVer = (($liveVer.Trim() -replace '^v', '') -split '[-+]', 2)[0]
+            $vp = $cleanVer -split '\.'
+            $maj = 0; $min = 0; $pat = 0
+            if ($vp.Count -ge 3 -and [int]::TryParse($vp[0], [ref]$maj) -and [int]::TryParse($vp[1], [ref]$min) -and [int]::TryParse($vp[2], [ref]$pat)) {
+                if ($maj -eq 0 -and ($min -lt 6 -or ($min -eq 6 -and $pat -lt 16))) { $useLegacy = $true }
+            }
+        }
+        if ($useLegacy) {
+            $legacyUpdates = Join-Path $dataDir 'updates'
+            Test-NoReparseChain $legacyUpdates
+            if (-not (Test-Path -LiteralPath $legacyUpdates)) { New-Item -ItemType Directory -Force -Path $legacyUpdates | Out-Null }
+            if ((Get-Item -LiteralPath $legacyUpdates -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing reparse point at legacy updates directory: $legacyUpdates"
+            }
+            $updatesDir = $legacyUpdates
+        }
     }
 } else {
     $updatesDir = Join-Path $dataDir 'updates'
@@ -364,6 +428,8 @@ if (-not $exePath) { $exePath = Join-Path $env:ProgramFiles 'Tetherly\tetherly.e
 } | ConvertTo-Json -Compress
 PS1
 )
+    ps="${ps_preamble}
+${ps_body}"
     win_ps "$ps"
 }
 
@@ -390,7 +456,7 @@ install_client_windows() {
     # perMachine MSI: the elevated ssh session can install it silently.
     # Copy to a local Temp path before msiexec and clean up exact temp artifacts afterwards.
     ps_src=$(ps_quote "${win_updates}\\${msi_name}")
-    ps="\$ErrorActionPreference='Stop'; \$ProgressPreference='SilentlyContinue'; Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue | Where-Object { \$_.Path -and (Get-Item -LiteralPath \$_.Path).FullName -like '*\\tetherly-shell.exe' } | Stop-Process -Force; \$src=${ps_src}; \$m=Join-Path \$env:TEMP 'tetherly-client-install.msi'; \$l=Join-Path \$env:TEMP 'tetherly-client-install.log'; Copy-Item -LiteralPath \$src -Destination \$m -Force; \$p=Start-Process msiexec.exe -ArgumentList @('/i',\$m,'/qn','/norestart','/l*v',\$l) -Wait -PassThru; Remove-Item -LiteralPath \$m,\$src -Force -ErrorAction SilentlyContinue; \$cmd=(Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\\tetherly\\shell\\open\\command' -ErrorAction SilentlyContinue).'(default)'; \$exe=if (\$cmd -match '^\"([^\"]+)\"') { \$Matches[1] } else { '' }; \$name=if (\$exe -and (Test-Path -LiteralPath \$exe)) { (Get-Item -LiteralPath \$exe).FullName } else { 'missing' }; Write-Output ('msi_exit=' + \$p.ExitCode + ' scheme=' + \$name)"
+    ps="\$ErrorActionPreference='Stop'; \$ProgressPreference='SilentlyContinue'; function Resolve-ShellExe(\$cmdLine) { if ([string]::IsNullOrWhiteSpace(\$cmdLine)) { return \$null }; \$exe = if (\$cmdLine -match '^\s*\"([^\"]+)\"') { \$Matches[1] } else { (\$cmdLine.Trim() -split '\s+')[0] }; if (-not \$exe -or -not (Test-Path -LiteralPath \$exe -PathType Leaf)) { return \$null }; \$item = Get-Item -LiteralPath \$exe -ErrorAction SilentlyContinue; if (-not \$item) { return \$null }; \$lp = \$item.FullName; try { \$lp = (New-Object -ComObject Scripting.FileSystemObject).GetFile(\$item.FullName).Path } catch {}; \$leaf = [IO.Path]::GetFileName(\$lp); if (\$leaf -ieq 'tetherly-shell.exe') { return \$lp }; \$vi = \$item.VersionInfo; if (\$leaf -match '^TETHER~[0-9]+\.EXE$' -and ((\$vi.OriginalFilename -match 'tetherly-shell') -or (\$vi.ProductName -match 'Tetherly'))) { \$sib = Join-Path ([IO.Path]::GetDirectoryName(\$item.FullName)) 'tetherly-shell.exe'; if (Test-Path -LiteralPath \$sib -PathType Leaf) { return \$sib }; return \$lp }; return \$null }; Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue | Where-Object { \$_.Path -and (Resolve-ShellExe ('\"' + \$_.Path + '\"')) } | Stop-Process -Force; \$src=${ps_src}; \$m=Join-Path \$env:TEMP 'tetherly-client-install.msi'; \$l=Join-Path \$env:TEMP 'tetherly-client-install.log'; Copy-Item -LiteralPath \$src -Destination \$m -Force; \$p=Start-Process msiexec.exe -ArgumentList @('/i',\$m,'/qn','/norestart','/l*v',\$l) -Wait -PassThru; Remove-Item -LiteralPath \$m,\$src -Force -ErrorAction SilentlyContinue; \$reg=Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\\tetherly\\shell\\open\\command' -ErrorAction SilentlyContinue; \$cmd=if (\$reg -and \$reg.PSObject.Properties['(default)']) { \$reg.'(default)' } else { \$null }; \$resolved=Resolve-ShellExe \$cmd; \$name=if (\$resolved) { \$resolved } else { 'missing (' + \$cmd + ')' }; Write-Output ('msi_exit=' + \$p.ExitCode + ' scheme=' + \$name)"
     out=$(win_ps "$ps") || return 1
     echo "$out"
     case "$out" in
@@ -398,14 +464,26 @@ install_client_windows() {
         *) echo "msiexec failed (see %TEMP%\\tetherly-client-install.log on ${REMOTE_HOST})" >&2; return 1 ;;
     esac
     case "$out" in
+        *"scheme=missing"*|*"scheme=("*) echo "tetherly:// scheme is not registered to tetherly-shell.exe ($out)" >&2; return 1 ;;
         *tetherly-shell.exe*) ;;
-        *) echo "tetherly:// scheme is not registered to tetherly-shell.exe" >&2; return 1 ;;
+        *) echo "tetherly:// scheme is not registered to tetherly-shell.exe ($out)" >&2; return 1 ;;
     esac
     echo "==> Desktop client installed on ${REMOTE_HOST}."
     ps=$(cat <<'PS1'
 $ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
-$cmd=(Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command').'(default)'
-$exe=if ($cmd -match '^"([^"]+)"') { (Get-Item -LiteralPath $Matches[1]).FullName } else { throw 'scheme missing' }
+$reg = Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\tetherly\shell\open\command' -ErrorAction SilentlyContinue
+$cmd = if ($reg -and $reg.PSObject.Properties['(default)']) { [string]$reg.'(default)' } else { $null }
+$exe = $null
+if ($cmd -match '^"([^"]+)"' -and (Test-Path -LiteralPath $Matches[1] -PathType Leaf)) {
+    $raw = $Matches[1]
+    $dir = [IO.Path]::GetDirectoryName($raw)
+    $sib = Join-Path $dir 'tetherly-shell.exe'
+    $exe = if (Test-Path -LiteralPath $sib -PathType Leaf) { $sib } else { (Get-Item -LiteralPath $raw).FullName }
+} else {
+    $pfShell = Join-Path $env:ProgramFiles 'Tetherly\tetherly-shell.exe'
+    if (Test-Path -LiteralPath $pfShell -PathType Leaf) { $exe = $pfShell }
+}
+if (-not $exe) { throw 'scheme missing' }
 $u=(Get-CimInstance Win32_ComputerSystem).UserName
 if (-not $u) { Write-Output 'relaunch=skipped(no console user)'; exit 0 }
 if (Get-Process -Name tetherly-shell,TETHER~1 -ErrorAction SilentlyContinue) { Write-Output 'relaunch=already-running'; exit 0 }
@@ -447,9 +525,9 @@ deploy_mac() {
         cp "$STAGING_DIR/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
     elif [ -n "$RUN_ID" ]; then
         echo "==> Fetching macOS binary from GitHub Actions run ${RUN_ID}..."
-        gh run download "$RUN_ID" -n "tetherly-macos-arm64" -D "$TMP_DIR" --skip-existing
-        gh run download "$RUN_ID" -n "tetherly-viewer-macos-arm64" -D "$TMP_DIR" --skip-existing || true
-        gh run download "$RUN_ID" -n "tetherly-release-digests" -D "$TMP_DIR" --skip-existing
+        [ -f "$MAC_BIN" ] || gh run download "$RUN_ID" -n "tetherly-macos-arm64" -D "$TMP_DIR"
+        [ -f "$MAC_VIEWER" ] || gh run download "$RUN_ID" -n "tetherly-viewer-macos-arm64" -D "$TMP_DIR" || true
+        [ -s "$TMP_DIR/SHA256SUMS" ] || gh run download "$RUN_ID" -n "tetherly-release-digests" -D "$TMP_DIR"
     else
         echo "==> Fetching macOS binary from GitHub Release ${TAG}..."
         gh release download "$TAG" -p "tetherly-macos-arm64" -p "SHA256SUMS" -D "$TMP_DIR" --skip-existing
@@ -467,6 +545,11 @@ deploy_mac() {
     actual=$(shasum -a 256 "$MAC_BIN" | awk '{print $1}')
     if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
         echo "Error: digest mismatch for $(basename "$MAC_BIN"); refusing deployment." >&2
+        exit 1
+    fi
+    viewer_manifest_digest=$(awk '$2 == "tetherly-viewer-macos-arm64" || $2 == "./tetherly-viewer-macos-arm64" || $2 == "*tetherly-viewer-macos-arm64" {print $1; exit}' "$TMP_DIR/SHA256SUMS")
+    if [ -n "$viewer_manifest_digest" ] && [ ! -f "$MAC_VIEWER" ]; then
+        echo "Error: SHA256SUMS requires tetherly-viewer-macos-arm64, but viewer binary is missing (download failed); refusing deployment." >&2
         exit 1
     fi
     VIEWER_ARGS=()
@@ -642,8 +725,8 @@ deploy_windows() {
         cp "$STAGING_DIR/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
     elif [ -n "$RUN_ID" ]; then
         echo "==> Fetching Windows binaries from GitHub Actions run ${RUN_ID}..."
-        gh run download "$RUN_ID" -n "tetherly-windows-x86_64" -D "$TMP_DIR" --skip-existing
-        gh run download "$RUN_ID" -n "tetherly-release-digests" -D "$TMP_DIR" --skip-existing
+        [ -f "$WIN_BIN" ] || gh run download "$RUN_ID" -n "tetherly-windows-x86_64" -D "$TMP_DIR"
+        [ -s "$TMP_DIR/SHA256SUMS" ] || gh run download "$RUN_ID" -n "tetherly-release-digests" -D "$TMP_DIR"
     else
         echo "==> Fetching Windows binaries from GitHub Release ${TAG}..."
         gh release download "$TAG" -p "tetherly-windows-x86_64.exe" -p "tetherly-cli-windows-x86_64.exe" -p "SHA256SUMS" -D "$TMP_DIR" --skip-existing

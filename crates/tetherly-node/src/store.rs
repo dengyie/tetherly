@@ -86,7 +86,11 @@ pub fn ensure_dir(dir: &Path) -> std::io::Result<()> {
 /// On Windows, install a protected DACL for the current owner, SYSTEM and
 /// Administrators; on Unix, restrict access to the owner.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    verify_windows_existing_ancestors_no_reparse(dir)?;
     fs::create_dir_all(dir)?;
+    #[cfg(windows)]
+    verify_windows_no_reparse_ancestors(dir)?;
     let metadata = fs::symlink_metadata(dir)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -194,7 +198,13 @@ pub fn verify_system_security_if_needed(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let _ = fs::symlink_metadata(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || is_windows_reparse_point(path)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "privileged path must not be a symlink or reparse point",
+            ));
+        }
     }
     Ok(())
 }
@@ -268,6 +278,51 @@ pub fn is_windows_reparse_point(path: &Path) -> std::io::Result<bool> {
         return Err(std::io::Error::last_os_error());
     }
     Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+}
+
+/// Reject `..` components and check every currently existing ancestor along `path`
+/// before calling `fs::create_dir_all`, stopping cleanly once a missing segment
+/// is reached.
+#[cfg(windows)]
+fn verify_windows_existing_ancestors_no_reparse(path: &Path) -> std::io::Result<()> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "path traversal '..' is not permitted in privileged path",
+                ));
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match is_windows_reparse_point(&cur) {
+                    Ok(true) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing reparse point/junction ancestor at {}",
+                                cur.display()
+                            ),
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reject `..` components and confirm no existing component along `path` from
@@ -670,25 +725,59 @@ fn ensure_system_owned_updates_dir(dir: &Path) -> std::io::Result<PathBuf> {
 
 #[cfg(windows)]
 fn set_private_directory_acl(path: &Path) -> std::io::Result<()> {
-    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, INVALID_HANDLE_VALUE};
     // ACE inheritance flags live on the Security root, not the Authorization
     // submodule (windows-sys 0.59).
     use windows_sys::Win32::Security::Authorization::{
-        SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, SET_ACCESS, SE_FILE_OBJECT,
+        SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, SET_ACCESS, SE_FILE_OBJECT,
         TRUSTEE_IS_SID, TRUSTEE_W,
     };
-    use windows_sys::Win32::Security::ACL;
-    use windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::Security::{ACL, SUB_CONTAINERS_AND_OBJECTS_INHERIT};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
 
     const DACL_SECURITY_INFORMATION: u32 = 4;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
-    let mut path_w: Vec<u16> = path
-        .to_str()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF8 path"))?
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let path_w = to_wide_nul(path)?;
+    // Open the target handle with FILE_FLAG_OPEN_REPARSE_POINT and verify it is a
+    // real non-reparse directory before calling handle-based SetSecurityInfo so
+    // path swaps cannot redirect ACL application onto another NTFS object.
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _handle_guard = OwnedWinHandle(handle);
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing non-directory or reparse point at {}",
+                path.display()
+            ),
+        ));
+    }
+
     let current_sid = current_user_sid()?;
     let system_sid = sid_from_string("S-1-5-18");
     let admins_sid = sid_from_string("S-1-5-32-544");
@@ -734,8 +823,8 @@ fn set_private_directory_acl(path: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(rc as i32));
     }
     let rc = unsafe {
-        SetNamedSecurityInfoW(
-            path_w.as_mut_ptr(),
+        SetSecurityInfo(
+            handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -5936,6 +6025,22 @@ mod tests {
             );
             assert_eq!(
                 ensure_private_dir(&junction).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                ensure_private_dir(&junction.join("nested_send"))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert!(
+                !target.join("nested_send").exists(),
+                "ensure_private_dir must refuse ancestor junctions before creating subdirectories"
+            );
+            assert_eq!(
+                verify_system_security_if_needed(&junction)
+                    .unwrap_err()
+                    .kind(),
                 std::io::ErrorKind::PermissionDenied
             );
             let _ = fs::remove_dir(&junction);
