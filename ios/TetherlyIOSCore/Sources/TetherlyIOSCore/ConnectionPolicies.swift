@@ -805,3 +805,83 @@ public struct AudioBufferGate: Equatable, Sendable {
         pendingBuffers -= 1
     }
 }
+
+// MARK: - Network Path Transition Policy
+
+/// Normalized network path signature derived from `NWPath` (or unit-test fixtures).
+public struct NetworkPathSignature: Equatable, Sendable {
+    public let isSatisfied: Bool
+    public let interfaceSummary: String
+    public let isExpensive: Bool
+    public let isConstrained: Bool
+
+    public init(
+        isSatisfied: Bool,
+        interfaceSummary: String,
+        isExpensive: Bool,
+        isConstrained: Bool
+    ) {
+        self.isSatisfied = isSatisfied
+        self.interfaceSummary = Self.normalizeInterfaceSummary(interfaceSummary)
+        self.isExpensive = isExpensive
+        self.isConstrained = isConstrained
+    }
+
+    public static func normalizeInterfaceSummary(_ raw: String) -> String {
+        raw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+            .joined(separator: ",")
+    }
+}
+
+/// Pure-Swift value type suppressing the initial `NWPathMonitor` callback and duplicate
+/// normalized path updates so `tetherly_on_network_changed()` only fires on genuine transitions.
+public struct NetworkPathTransitionPolicy: Equatable, Sendable {
+    public private(set) var lastSignature: NetworkPathSignature?
+
+    public init() {}
+
+    public mutating func reset() {
+        lastSignature = nil
+    }
+
+    /// Evaluates a path callback and returns `true` iff a genuine change occurred after the initial baseline.
+    @discardableResult
+    public mutating func recordTransition(
+        isSatisfied: Bool,
+        interfaceSummary: String,
+        isExpensive: Bool,
+        isConstrained: Bool
+    ) -> Bool {
+        recordTransition(
+            NetworkPathSignature(
+                isSatisfied: isSatisfied,
+                interfaceSummary: interfaceSummary,
+                isExpensive: isExpensive,
+                isConstrained: isConstrained
+            )
+        )
+    }
+
+    /// Evaluates a path signature and returns `true` iff a genuine change occurred after the initial baseline.
+    @discardableResult
+    public mutating func recordTransition(_ signature: NetworkPathSignature) -> Bool {
+        let normalized = NetworkPathSignature(
+            isSatisfied: signature.isSatisfied,
+            interfaceSummary: signature.interfaceSummary,
+            isExpensive: signature.isExpensive,
+            isConstrained: signature.isConstrained
+        )
+        guard let previous = lastSignature else {
+            lastSignature = normalized
+            return false
+        }
+        guard previous != normalized else {
+            return false
+        }
+        lastSignature = normalized
+        return true
+    }
+}

@@ -149,3 +149,16 @@ public struct StreamTelemetryTracker: Equatable, Sendable {
         }
     }
 }
+
+extension StreamTelemetryTracker {
+    /// Formats an integer round-trip time in milliseconds (e.g. `"12 ms"`), returning `nil` when `< 0`.
+    public static func formatRttLabel(_ rttMs: Int) -> String? {
+        guard rttMs >= 0 else { return nil }
+        return "\(rttMs) ms"
+    }
+}
+
+/// Pure formatter returning `"\(rttMs) ms"` when `rttMs >= 0`, or `nil` when `< 0`.
+public func formatRttLabel(_ rttMs: Int) -> String? {
+    StreamTelemetryTracker.formatRttLabel(rttMs)
+}
