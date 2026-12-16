@@ -1,12 +1,17 @@
 package app.tetherly.pro
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.hardware.input.InputManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
@@ -19,6 +24,7 @@ import android.view.Surface
 import androidx.annotation.Keep
 import dalvik.system.PathClassLoader
 import java.lang.reflect.Method
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
@@ -67,6 +73,12 @@ class TetherlyProService : ITetherlyProService.Stub {
     private val displayLock = Any()
     private var virtualDisplay: VirtualDisplay? = null
     private var activeVirtualDisplayId: Int = Display.INVALID_DISPLAY
+    private val clipboardThread by lazy {
+        HandlerThread("TetherlyProServiceClip").apply {
+            isDaemon = true
+            start()
+        }
+    }
 
     override fun ping(): String = "ok:api=${Build.VERSION.SDK_INT}"
 
@@ -446,6 +458,47 @@ class TetherlyProService : ITetherlyProService.Stub {
         }
     }
 
+    override fun setClipboardText(text: String?): Boolean {
+        val str = text ?: return false
+        if (str.isEmpty()) return false
+        val ctx = resolveDisplayManagerContext(hostContext) ?: return false
+        val targetLooper = try {
+            Looper.getMainLooper()
+        } catch (_: Throwable) {
+            null
+        } ?: clipboardThread.looper ?: return false
+        if (Looper.myLooper() == targetLooper) {
+            return applyPrimaryClip(ctx, str)
+        }
+        val latch = CountDownLatch(1)
+        var ok = false
+        val posted = Handler(targetLooper).post {
+            try {
+                ok = applyPrimaryClip(ctx, str)
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!posted) return false
+        try {
+            latch.await(500L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return ok
+    }
+
+    private fun applyPrimaryClip(ctx: Context, text: String): Boolean {
+        return try {
+            val cm = ctx.getSystemService(ClipboardManager::class.java) ?: return false
+            cm.setPrimaryClip(ClipData.newPlainText("Tetherly", text))
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "setClipboardText failed: ${t.message}")
+            false
+        }
+    }
+
     private fun sendKeyClick(displayId: Int, keyCode: Int, now: Long): Boolean {
         val downOk = injectKey(displayId, KeyEvent.ACTION_DOWN, keyCode, 0, 0, now, now)
         val upOk = injectKey(displayId, KeyEvent.ACTION_UP, keyCode, 0, 0, now, now)
@@ -460,6 +513,10 @@ class TetherlyProService : ITetherlyProService.Stub {
             screenOff = false
         }
         releaseVirtualDisplay()
+        try {
+            clipboardThread.quitSafely()
+        } catch (_: Throwable) {
+        }
         Thread {
             try {
                 Thread.sleep(60)

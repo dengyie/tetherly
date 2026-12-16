@@ -36,6 +36,8 @@ class TouchTrackpadController(
         private set
     var dragActive: Boolean = false
         private set
+    var directTouchButtonDown: Boolean = false
+        private set
 
     private var fracX: Float = 0.0f
     private var fracY: Float = 0.0f
@@ -102,15 +104,28 @@ class TouchTrackpadController(
         when {
             down -> {
                 emitter.sendMove(cx, cy)
-                emitter.sendButton(BTN_LEFT, true)
+                if (!directTouchButtonDown) {
+                    directTouchButtonDown = true
+                    emitter.sendButton(BTN_LEFT, true)
+                }
             }
             move -> {
                 emitter.sendMove(cx, cy)
             }
             else -> {
                 emitter.sendMove(cx, cy)
-                emitter.sendButton(BTN_LEFT, false)
+                if (directTouchButtonDown) {
+                    directTouchButtonDown = false
+                    emitter.sendButton(BTN_LEFT, false)
+                }
             }
+        }
+    }
+
+    fun cancelDirectTouch() {
+        if (directTouchButtonDown) {
+            directTouchButtonDown = false
+            emitter.sendButton(BTN_LEFT, false)
         }
     }
 
@@ -137,9 +152,21 @@ class TouchTrackpadController(
         emitter.sendButton(BTN_RIGHT, false)
     }
 
-    fun onTwoFingerScroll(dxPx: Float, dyPx: Float) {
-        scrollFracX += dxPx / SCROLL_PX_PER_UNIT
-        scrollFracY += dyPx / SCROLL_PX_PER_UNIT
+    fun onTwoFingerScroll(
+        dxPx: Float,
+        dyPx: Float,
+        sensitivity: Float = 1.0f,
+        naturalScroll: Boolean = false,
+    ) {
+        val safeSens = if (sensitivity.isNaN() || sensitivity.isInfinite()) {
+            1.0f
+        } else {
+            sensitivity.coerceIn(0.4f, 2.5f)
+        }
+        val sign = if (naturalScroll) -1.0f else 1.0f
+        val scale = safeSens * sign
+        scrollFracX += (dxPx * scale) / SCROLL_PX_PER_UNIT
+        scrollFracY += (dyPx * scale) / SCROLL_PX_PER_UNIT
 
         val wx = scrollFracX.toInt()
         val wy = scrollFracY.toInt()
@@ -148,6 +175,44 @@ class TouchTrackpadController(
         scrollFracX -= wx
         scrollFracY -= wy
         emitter.sendWheel(wx, wy)
+    }
+
+    fun computeMaxPan(
+        containerW: Float,
+        containerH: Float,
+        rectW: Float,
+        rectH: Float,
+    ): Pair<Float, Float> {
+        if (zoomScale <= 1.0f) return 0.0f to 0.0f
+        val maxX = ((rectW * zoomScale - containerW) * 0.5f).coerceAtLeast(0.0f)
+        val maxY = ((rectH * zoomScale - containerH) * 0.5f).coerceAtLeast(0.0f)
+        return maxX to maxY
+    }
+
+    fun onPinchZoomAt(
+        zoomFactor: Float,
+        focalX: Float,
+        focalY: Float,
+        prevFocalX: Float,
+        prevFocalY: Float,
+        containerW: Float,
+        containerH: Float,
+        rectW: Float,
+        rectH: Float,
+    ) {
+        val oldZoom = zoomScale
+        val oldPanX = panX
+        val oldPanY = panY
+        onPinchZoom(zoomFactor)
+        val newZoom = zoomScale
+        if (newZoom <= 1.0f) return
+        val ratio = newZoom / oldZoom
+        val cx = containerW * 0.5f
+        val cy = containerH * 0.5f
+        val targetPanX = (focalX - cx) - (prevFocalX - cx - oldPanX) * ratio
+        val targetPanY = (focalY - cy) - (prevFocalY - cy - oldPanY) * ratio
+        val (maxX, maxY) = computeMaxPan(containerW, containerH, rectW, rectH)
+        updatePan(targetPanX - oldPanX, targetPanY - oldPanY, maxX, maxY)
     }
 
     fun onPinchZoom(zoomFactor: Float) {

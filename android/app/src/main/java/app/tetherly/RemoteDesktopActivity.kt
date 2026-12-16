@@ -16,6 +16,7 @@ import android.view.TextureView
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Canvas
@@ -38,22 +39,29 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -85,10 +93,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import app.tetherly.pro.ProEngineManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -138,6 +148,7 @@ class RemoteDesktopActivity : ComponentActivity() {
     @Volatile var imeComposing: Boolean = false
     @Volatile var imeVisible: Boolean = false
     @Volatile var stickyModifiersMask: Int = 0
+    @Volatile var onStickyModifiersCleared: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -146,8 +157,11 @@ class RemoteDesktopActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
 
+        val prefs = Prefs(this)
         val hostName = intent.getStringExtra(EXTRA_HOST_NAME)?.takeIf { it.isNotBlank() } ?: "远程电脑"
-        val initialPreset = intent.getStringExtra(EXTRA_PRESET)?.takeIf { it.isNotBlank() } ?: "smooth"
+        val initialPreset = Prefs.normalizePreset(
+            intent.getStringExtra(EXTRA_PRESET)?.takeIf { it.isNotBlank() } ?: prefs.remoteDesktopPreset,
+        )
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -170,8 +184,13 @@ class RemoteDesktopActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        onStickyModifiersCleared = null
         stopRemoteDesktop()
         super.onDestroy()
+    }
+
+    fun restoreImmersiveSystemBars() {
+        if (!imeVisible) hideSystemBars()
     }
 
     private fun hideSystemBars() {
@@ -199,8 +218,14 @@ class RemoteDesktopActivity : ComponentActivity() {
         if (vk != null && (!isVirtual || isNonPrintableControlKey(event.keyCode))) {
             val down = event.action == KeyEvent.ACTION_DOWN
             if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
-                val mods = buildModsFromKeyEvent(event) or stickyModifiersMask
+                val currentSticky = stickyModifiersMask
+                val mods = buildModsFromKeyEvent(event) or currentSticky
                 NativeBridge.rdSendKey(vk, down, mods)
+                if (HardwareKeyStickyPolicy.shouldClearStickyAfterKey(vk, event.action, currentSticky)) {
+                    releaseModifierKeys(currentSticky)
+                    stickyModifiersMask = 0
+                    onStickyModifiersCleared?.invoke()
+                }
                 return true
             }
         }
@@ -273,11 +298,12 @@ private fun RemoteDesktopScreen(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val prefs = remember(context) { Prefs(context) }
     val session = TetherlyApp.instance.session
     val peerPlatform = remember { session.peerPlatform().lowercase() }
     val isMacPeer = peerPlatform.contains("mac") || peerPlatform.contains("darwin")
 
-    var preset by remember { mutableStateOf(initialPreset) }
+    var preset by remember { mutableStateOf(Prefs.normalizePreset(initialPreset)) }
     var rdState by remember { mutableIntStateOf(NativeBridge.rdState()) }
     var rdError by remember { mutableStateOf(NativeBridge.rdLastError()) }
     var remoteSize by remember { mutableStateOf(1920 to 1080) }
@@ -288,10 +314,35 @@ private fun RemoteDesktopScreen(
     var showVirtualKeyboard by remember { mutableStateOf(false) }
     var isLandscape by remember { mutableStateOf(true) }
     var audioMuted by remember { mutableStateOf(false) }
+    var audioVolume by remember { mutableFloatStateOf(prefs.rdAudioVolume) }
+    var touchpadSensitivity by remember { mutableFloatStateOf(prefs.touchpadSensitivity) }
+    var scrollSensitivity by remember { mutableFloatStateOf(prefs.scrollSensitivity) }
+    var naturalScroll by remember { mutableStateOf(prefs.naturalScroll) }
+    var showStatsHud by remember { mutableStateOf(prefs.rdShowStatsHud) }
+    var showDisplayMenu by remember { mutableStateOf(false) }
+    var pendingDisplaySwitchId by remember { mutableStateOf<Int?>(null) }
+    var pendingDisplaySwitchUntilMs by remember { mutableLongStateOf(0L) }
     var stickyMods by remember { mutableIntStateOf(0) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var reconnectSeq by remember { mutableIntStateOf(0) }
     val audioPlayer = remember { RemoteAudioPlayer() }
+    val reconnectPolicy = remember { RdReconnectPolicy() }
+    val backPressPolicy = remember { RdBackPressPolicy() }
+    val statsTracker = remember { RemoteStreamStatsTracker() }
+    var statsSnapshot by remember {
+        mutableStateOf(
+            RemoteStreamStats(
+                fps = 0f,
+                kbps = 0,
+                droppedFrames = 0L,
+                codecName = "",
+                isHardwareDecoder = false,
+                routeKind = session.routeKind(),
+                width = 1920,
+                height = 1080,
+            ),
+        )
+    }
 
     // Used to trigger Compose redraws when TouchTrackpadController mutates internal cursor/zoom fields.
     var renderTick by remember { mutableLongStateOf(0L) }
@@ -328,8 +379,43 @@ private fun RemoteDesktopScreen(
         activity.stickyModifiersMask = stickyMods
     }
 
+    DisposableEffect(activity) {
+        activity.onStickyModifiersCleared = { stickyMods = 0 }
+        onDispose {
+            activity.onStickyModifiersCleared = null
+        }
+    }
+
     LaunchedEffect(showImeBar) {
         activity.imeVisible = showImeBar
+        if (!showImeBar) {
+            activity.restoreImmersiveSystemBars()
+        }
+    }
+
+    BackHandler(enabled = true) {
+        when (
+            backPressPolicy.onBackPressed(
+                panelOpen = showPanel,
+                keyboardOrImeOpen = showImeBar || showVirtualKeyboard,
+                nowMs = SystemClock.uptimeMillis(),
+            )
+        ) {
+            BackAction.CollapsePanel -> showPanel = false
+            BackAction.CloseKeyboard -> {
+                showImeBar = false
+                activity.imeComposing = false
+                showVirtualKeyboard = false
+            }
+            BackAction.PromptExitAgain -> {
+                statusBanner = "再按一次返回退出远程桌面"
+            }
+            BackAction.ExitActivity -> {
+                controller.cancelDirectTouch()
+                controller.setDragActive(false)
+                onDisconnect()
+            }
+        }
     }
 
     fun toggleOrientation() {
@@ -350,8 +436,33 @@ private fun RemoteDesktopScreen(
         }
     }
 
+    val decoderLock = remember { Any() }
+    var activeDecoder by remember { mutableStateOf<VideoDecoder?>(null) }
+    var activeSurface by remember { mutableStateOf<Surface?>(null) }
+
+    fun selectDisplay(display: DisplayInfo) {
+        NativeBridge.rdSwitchDisplay(display.id)
+        pendingDisplaySwitchId = display.id
+        pendingDisplaySwitchUntilMs = SystemClock.uptimeMillis() + 1_800L
+        displaysSnapshot = displaysSnapshot.copy(activeDisplayId = display.id)
+        if (display.width > 0 && display.height > 0) {
+            remoteSize = display.width to display.height
+        }
+        controller.resetZoom()
+        renderTick++
+        statusBanner = "已切换至 ${display.name}"
+    }
+
     // Start remote desktop session (auto-stopping any active mirror first) and poll state / display list.
-    LaunchedEffect(initialPreset, reconnectSeq) {
+    LaunchedEffect(reconnectSeq) {
+        val activePreset = Prefs.normalizePreset(preset)
+        if (reconnectSeq > 0) {
+            synchronized(decoderLock) {
+                activeDecoder?.reset()
+            }
+            statsTracker.reset()
+        }
+
         if (ProjectionService.isRunning.value || NativeBridge.mirrorState() != 0) {
             statusBanner = "正在结束手机投屏并切换控制..."
             ProjectionService.stop(context)
@@ -366,7 +477,7 @@ private fun RemoteDesktopScreen(
         }
 
         val startErr = withContext(Dispatchers.IO) {
-            NativeBridge.rdStart(initialPreset)
+            NativeBridge.rdStart(activePreset)
         }
         if (startErr.isNotEmpty()) {
             rdError = startErr
@@ -375,16 +486,21 @@ private fun RemoteDesktopScreen(
         // Wait up to 2.5s for handshake; if rejected as Busy from an active mirror teardown race, retry once.
         var retriedBusy = false
         for (i in 0 until 25) {
-            rdState = NativeBridge.rdState()
-            rdError = NativeBridge.rdLastError()
-            if (rdState in 2..3) break
-            if (rdState == 4) {
-                if (!retriedBusy && rdError.contains("Busy", ignoreCase = true)) {
+            val st = NativeBridge.rdState()
+            val err = NativeBridge.rdLastError()
+            rdState = st
+            rdError = err
+            if (st in 2..3) {
+                reconnectPolicy.onStreamingConnected()
+                break
+            }
+            if (st == 4) {
+                if (!retriedBusy && err.contains("Busy", ignoreCase = true)) {
                     retriedBusy = true
                     delay(450)
                     withContext(Dispatchers.IO) {
                         NativeBridge.rdStop()
-                        NativeBridge.rdStart(initialPreset)
+                        NativeBridge.rdStart(activePreset)
                     }
                     continue
                 }
@@ -393,28 +509,88 @@ private fun RemoteDesktopScreen(
             delay(100)
         }
 
-        val sz = NativeBridge.rdScreenSize()
+        val sz = withContext(Dispatchers.IO) { NativeBridge.rdScreenSize() }
         if (sz.first > 0 && sz.second > 0) {
             remoteSize = sz
         }
-        NativeBridge.rdDisplays()?.let { displaysSnapshot = it }
+        withContext(Dispatchers.IO) { NativeBridge.rdDisplays() }?.let { snap ->
+            if (snap.displays.isNotEmpty()) {
+                displaysSnapshot = snap
+            }
+        }
+        if (reconnectSeq > 0) {
+            NativeBridge.rdRequestKeyframe()
+        }
 
         while (isActive) {
-            rdState = NativeBridge.rdState()
-            rdError = NativeBridge.rdLastError()
-            if (displaysSnapshot.displays.isEmpty()) {
-                val snap = NativeBridge.rdDisplays()
-                if (snap != null && snap.displays.isNotEmpty()) {
+            val pollResult = withContext(Dispatchers.IO) {
+                val st = NativeBridge.rdState()
+                val err = NativeBridge.rdLastError()
+                val sessState = session.state()
+                val route = session.routeKind()
+                val disp = if (st in 2..3) NativeBridge.rdDisplays() else null
+                val clips = session.takeClips()
+                RdPollSnapshot(st, err, sessState, route, disp, clips)
+            }
+            rdState = pollResult.rdState
+            rdError = pollResult.rdError
+
+            val nowMs = SystemClock.uptimeMillis()
+            val snap = pollResult.displays
+            if (snap != null && snap.displays.isNotEmpty()) {
+                val pendingId = pendingDisplaySwitchId
+                val prevActiveId = displaysSnapshot.activeDisplayId
+                if (pendingId != null) {
+                    if (snap.activeDisplayId == pendingId || nowMs >= pendingDisplaySwitchUntilMs) {
+                        pendingDisplaySwitchId = null
+                        if (prevActiveId != snap.activeDisplayId && displaysSnapshot.displays.isNotEmpty()) {
+                            controller.resetZoom()
+                            renderTick++
+                        }
+                        displaysSnapshot = snap
+                    } else {
+                        displaysSnapshot = snap.copy(activeDisplayId = pendingId)
+                    }
+                } else {
+                    if (prevActiveId != snap.activeDisplayId && displaysSnapshot.displays.isNotEmpty()) {
+                        controller.resetZoom()
+                        renderTick++
+                    }
                     displaysSnapshot = snap
                 }
             }
-            val clips = session.takeClips()
-            val latestClip = clips.lastOrNull { it.isNotEmpty() }
+
+            val latestClip = pollResult.clips.lastOrNull { it.isNotEmpty() }
             if (latestClip != null && latestClip != session.lastRemoteClipText) {
                 session.lastRemoteClipText = latestClip
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Tetherly", latestClip))
             }
+
+            if (showStatsHud) {
+                val codecName = synchronized(decoderLock) { activeDecoder?.currentCodecName().orEmpty() }
+                statsSnapshot = statsTracker.snapshot(
+                    nowMs = nowMs,
+                    codecName = codecName,
+                    routeKind = pollResult.routeKind,
+                    width = remoteSize.first,
+                    height = remoteSize.second,
+                )
+            }
+
+            if (reconnectPolicy.evaluate(
+                    rdState = pollResult.rdState,
+                    controlSessionState = pollResult.sessionState,
+                    rdError = pollResult.rdError,
+                    nowMs = nowMs,
+                )
+            ) {
+                statusBanner = "正在自动重连 (${reconnectPolicy.attempts}/${reconnectPolicy.maxAutoAttempts})..."
+                withContext(Dispatchers.IO) { NativeBridge.rdStop() }
+                reconnectSeq++
+                break
+            }
+
             delay(500)
         }
     }
@@ -431,7 +607,8 @@ private fun RemoteDesktopScreen(
                 .orEmpty()
             if (text.isNotEmpty() &&
                 text != session.lastRemoteClipText &&
-                text != session.lastSentClipText
+                text != session.lastSentClipText &&
+                !ProEngineManager.shouldSuppressClipboardEcho(text)
             ) {
                 session.sendClip(text)
             }
@@ -443,11 +620,8 @@ private fun RemoteDesktopScreen(
     }
 
     // Decoder lifecycle bound to TextureView SurfaceTexture + background H.264/audio polling loops.
-    val decoderLock = remember { Any() }
-    var activeDecoder by remember { mutableStateOf<VideoDecoder?>(null) }
-    var activeSurface by remember { mutableStateOf<Surface?>(null) }
-
     DisposableEffect(audioPlayer) {
+        audioPlayer.setVolume(audioVolume)
         onDispose {
             audioPlayer.release()
         }
@@ -464,11 +638,11 @@ private fun RemoteDesktopScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(reconnectSeq) {
         withContext(Dispatchers.IO) {
             var lastAudioGen = 0L
             while (isActive) {
-                if (rdState in 2..3) {
+                if (NativeBridge.rdState() in 2..3) {
                     val pkt = NativeBridge.rdPollAudio(lastAudioGen, 100)
                     if (pkt != null) {
                         lastAudioGen = pkt.gen
@@ -483,13 +657,19 @@ private fun RemoteDesktopScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(reconnectSeq) {
         withContext(Dispatchers.IO) {
             var lastGen = 0L
             while (isActive) {
                 val pkt = NativeBridge.rdPollH264(lastGen, 250)
                 if (pkt != null) {
                     lastGen = pkt.gen
+                    statsTracker.recordFrame(
+                        timestampMs = SystemClock.uptimeMillis(),
+                        byteCount = pkt.annexB.size,
+                        seq = pkt.seq,
+                        discontinuity = pkt.discontinuity,
+                    )
                     if (pkt.width > 0 && pkt.height > 0 &&
                         (pkt.width != remoteSize.first || pkt.height != remoteSize.second)
                     ) {
@@ -594,6 +774,12 @@ private fun RemoteDesktopScreen(
             val panX = remember(currentTick) { controller.panX }
             val panY = remember(currentTick) { controller.panY }
 
+            LaunchedEffect(containerW, containerH, rectW, rectH) {
+                val (maxX, maxY) = controller.computeMaxPan(containerW, containerH, rectW, rectH)
+                controller.updatePan(0f, 0f, maxX, maxY)
+                renderTick++
+            }
+
             activity.viewportWidthPx = containerW
             activity.viewportHeightPx = containerH
             activity.viewportContainRect = containRect
@@ -642,6 +828,9 @@ private fun RemoteDesktopScreen(
                                             },
                                             onRequestKeyframe = {
                                                 NativeBridge.rdRequestKeyframe()
+                                            },
+                                            onFrameDropped = {
+                                                statsTracker.recordDroppedFrame()
                                             },
                                         )
                                     }
@@ -713,81 +902,20 @@ private fun RemoteDesktopScreen(
                                 renderTick++
                             }
 
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
-                                if (pressed.isEmpty()) {
-                                    // All pointers lifted.
-                                    val upTimeMs = SystemClock.uptimeMillis()
-                                    val elapsed = upTimeMs - downTimeMs
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.isEmpty()) {
+                                        // All pointers lifted.
+                                        val upTimeMs = SystemClock.uptimeMillis()
+                                        val elapsed = upTimeMs - downTimeMs
 
-                                    if (controlMode == ControlMode.DIRECT_TOUCH &&
-                                        maxPointers == 1
-                                    ) {
-                                        val (nx, ny) = toNormalizedVideoCoords(
-                                            lastSinglePos,
-                                            containerW,
-                                            containerH,
-                                            controller.zoomScale,
-                                            controller.panX,
-                                            controller.panY,
-                                            rectLeft,
-                                            rectTop,
-                                            rectW,
-                                            rectH,
-                                        )
-                                        controller.onDirectTouch(nx, ny, down = false, move = false)
-                                        renderTick++
-                                    } else {
-                                        if (dragStarted) {
-                                            controller.setDragActive(false)
-                                            dragVisualActive = false
-                                            renderTick++
-                                        } else if (!longPressTriggered && totalTravelPx < touchSlopPx && elapsed < 320L) {
-                                            when (maxPointers) {
-                                                1 -> {
-                                                    controller.onTap()
-                                                    lastTapUpTimeMs = upTimeMs
-                                                }
-                                                2 -> controller.onTwoFingerTap()
-                                                3 -> controller.onThreeFingerTap()
-                                            }
-                                            renderTick++
-                                        }
-                                    }
-                                    break
-                                }
-
-                                if (pressed.size > maxPointers) {
-                                    maxPointers = pressed.size
-                                    if (dragStarted) {
-                                        controller.setDragActive(false)
-                                        dragVisualActive = false
-                                    }
-                                    // Initialize multi-touch baseline cleanly.
-                                    prevCentroid = centroidOf(pressed.map { it.position })
-                                    prevSpan = if (pressed.size >= 2) {
-                                        spanOf(pressed[0].position, pressed[1].position)
-                                    } else {
-                                        0f
-                                    }
-                                }
-
-                                val nowMs = SystemClock.uptimeMillis()
-                                val dtMs = (nowMs - lastMoveTimeMs).coerceAtLeast(1L)
-
-                                if (pressed.size == 1 && maxPointers == 1) {
-                                    val p = pressed[0].position
-                                    val dx = p.x - lastSinglePos.x
-                                    val dy = p.y - lastSinglePos.y
-                                    val stepDist = hypot(dx, dy)
-                                    totalTravelPx += stepDist
-                                    lastSinglePos = p
-
-                                    if (controlMode == ControlMode.DIRECT_TOUCH) {
-                                        if (stepDist > 0.25f) {
+                                        if (controlMode == ControlMode.DIRECT_TOUCH &&
+                                            maxPointers == 1
+                                        ) {
                                             val (nx, ny) = toNormalizedVideoCoords(
-                                                p,
+                                                lastSinglePos,
                                                 containerW,
                                                 containerH,
                                                 controller.zoomScale,
@@ -798,54 +926,155 @@ private fun RemoteDesktopScreen(
                                                 rectW,
                                                 rectH,
                                             )
-                                            controller.onDirectTouch(nx, ny, down = false, move = true)
+                                            controller.onDirectTouch(nx, ny, down = false, move = false)
+                                            renderTick++
+                                        } else {
+                                            if (controlMode == ControlMode.DIRECT_TOUCH) {
+                                                controller.cancelDirectTouch()
+                                            }
+                                            if (dragStarted) {
+                                                controller.setDragActive(false)
+                                                dragVisualActive = false
+                                                renderTick++
+                                            } else if (!longPressTriggered && totalTravelPx < touchSlopPx && elapsed < 320L) {
+                                                when (maxPointers) {
+                                                    1 -> {
+                                                        controller.onTap()
+                                                        lastTapUpTimeMs = upTimeMs
+                                                    }
+                                                    2 -> controller.onTwoFingerTap()
+                                                    3 -> controller.onThreeFingerTap()
+                                                }
+                                                renderTick++
+                                            }
+                                        }
+                                        break
+                                    }
+
+                                    if (pressed.size > maxPointers) {
+                                        maxPointers = pressed.size
+                                        if (controlMode == ControlMode.DIRECT_TOUCH && pressed.size >= 2) {
+                                            controller.cancelDirectTouch()
                                             renderTick++
                                         }
-                                    } else {
-                                        if (isDoubleTapCandidate && !dragStarted && totalTravelPx >= touchSlopPx) {
-                                            dragStarted = true
-                                            dragVisualActive = true
-                                            controller.setDragActive(true)
+                                        if (dragStarted) {
+                                            controller.setDragActive(false)
+                                            dragVisualActive = false
                                         }
-                                        if (!longPressTriggered && !dragStarted &&
-                                            totalTravelPx < touchSlopPx &&
-                                            (nowMs - downTimeMs) >= longPressTimeoutMs
-                                        ) {
-                                            longPressTriggered = true
-                                            controller.onLongPress()
-                                            renderTick++
-                                        }
-                                        if (stepDist > 0.25f) {
-                                            controller.onPointerDelta(dx, dy, dtMs, 1.0f)
-                                            renderTick++
+                                        // Initialize multi-touch baseline cleanly.
+                                        prevCentroid = centroidOf(pressed.map { it.position })
+                                        prevSpan = if (pressed.size >= 2) {
+                                            spanOf(pressed[0].position, pressed[1].position)
+                                        } else {
+                                            0f
                                         }
                                     }
-                                    pressed[0].consume()
-                                } else if (pressed.size >= 2) {
-                                    val centroid = centroidOf(pressed.map { it.position })
-                                    val cdx = centroid.x - prevCentroid.x
-                                    val cdy = centroid.y - prevCentroid.y
-                                    totalTravelPx += hypot(cdx, cdy)
-                                    prevCentroid = centroid
 
-                                    val span = spanOf(pressed[0].position, pressed[1].position)
-                                    if (pressed.size == 2 && prevSpan > 16f && span > 16f) {
-                                        val zoomFactor = span / prevSpan
-                                        if (kotlin.math.abs(zoomFactor - 1f) > 0.012f) {
-                                            controller.onPinchZoom(zoomFactor)
+                                    val nowMs = SystemClock.uptimeMillis()
+                                    val dtMs = (nowMs - lastMoveTimeMs).coerceAtLeast(1L)
+
+                                    if (pressed.size == 1 && maxPointers == 1) {
+                                        val p = pressed[0].position
+                                        val dx = p.x - lastSinglePos.x
+                                        val dy = p.y - lastSinglePos.y
+                                        val stepDist = hypot(dx, dy)
+                                        totalTravelPx += stepDist
+                                        lastSinglePos = p
+
+                                        if (controlMode == ControlMode.DIRECT_TOUCH) {
+                                            if (stepDist > 0.25f) {
+                                                val (nx, ny) = toNormalizedVideoCoords(
+                                                    p,
+                                                    containerW,
+                                                    containerH,
+                                                    controller.zoomScale,
+                                                    controller.panX,
+                                                    controller.panY,
+                                                    rectLeft,
+                                                    rectTop,
+                                                    rectW,
+                                                    rectH,
+                                                )
+                                                controller.onDirectTouch(nx, ny, down = false, move = true)
+                                                renderTick++
+                                            }
+                                        } else {
+                                            if (isDoubleTapCandidate && !dragStarted && totalTravelPx >= touchSlopPx) {
+                                                dragStarted = true
+                                                dragVisualActive = true
+                                                controller.setDragActive(true)
+                                            }
+                                            if (!longPressTriggered && !dragStarted &&
+                                                totalTravelPx < touchSlopPx &&
+                                                (nowMs - downTimeMs) >= longPressTimeoutMs
+                                            ) {
+                                                longPressTriggered = true
+                                                controller.onLongPress()
+                                                renderTick++
+                                            }
+                                            if (stepDist > 0.25f) {
+                                                controller.onPointerDelta(dx, dy, dtMs, touchpadSensitivity)
+                                                renderTick++
+                                            }
+                                        }
+                                        pressed[0].consume()
+                                    } else if (pressed.size >= 2) {
+                                        val centroid = centroidOf(pressed.map { it.position })
+                                        val cdx = centroid.x - prevCentroid.x
+                                        val cdy = centroid.y - prevCentroid.y
+                                        totalTravelPx += hypot(cdx, cdy)
+
+                                        val span = spanOf(pressed[0].position, pressed[1].position)
+                                        if (pressed.size == 2 && prevSpan > 16f && span > 16f) {
+                                            val zoomFactor = span / prevSpan
+                                            if (kotlin.math.abs(zoomFactor - 1f) > 0.012f) {
+                                                controller.onPinchZoomAt(
+                                                    zoomFactor = zoomFactor,
+                                                    focalX = centroid.x,
+                                                    focalY = centroid.y,
+                                                    prevFocalX = prevCentroid.x,
+                                                    prevFocalY = prevCentroid.y,
+                                                    containerW = containerW,
+                                                    containerH = containerH,
+                                                    rectW = rectW,
+                                                    rectH = rectH,
+                                                )
+                                                prevSpan = span
+                                                renderTick++
+                                            } else if (controller.zoomScale > 1.01f && hypot(cdx, cdy) > 0.5f) {
+                                                val (maxX, maxY) = controller.computeMaxPan(
+                                                    containerW,
+                                                    containerH,
+                                                    rectW,
+                                                    rectH,
+                                                )
+                                                controller.updatePan(cdx, cdy, maxX, maxY)
+                                                renderTick++
+                                            } else if (hypot(cdx, cdy) > 0.5f) {
+                                                controller.onTwoFingerScroll(
+                                                    dxPx = cdx,
+                                                    dyPx = cdy,
+                                                    sensitivity = scrollSensitivity,
+                                                    naturalScroll = naturalScroll,
+                                                )
+                                                renderTick++
+                                            }
+                                        } else if (prevSpan <= 16f && span > 16f) {
                                             prevSpan = span
-                                            renderTick++
-                                        } else if (hypot(cdx, cdy) > 0.5f) {
-                                            controller.onTwoFingerScroll(cdx, cdy)
-                                            renderTick++
                                         }
-                                    } else if (prevSpan <= 16f && span > 16f) {
-                                        prevSpan = span
+                                        prevCentroid = centroid
+                                        pressed.forEach { it.consume() }
                                     }
-                                    pressed.forEach { it.consume() }
-                                }
 
-                                lastMoveTimeMs = nowMs
+                                    lastMoveTimeMs = nowMs
+                                }
+                            } finally {
+                                controller.cancelDirectTouch()
+                                if (dragStarted) {
+                                    controller.setDragActive(false)
+                                    dragVisualActive = false
+                                    renderTick++
+                                }
                             }
                         }
                     },
@@ -932,12 +1161,135 @@ private fun RemoteDesktopScreen(
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(Color(0x3364B5F6))
                                     .clickable {
+                                        reconnectPolicy.resetForManualRetry()
                                         NativeBridge.rdStop()
                                         reconnectSeq++
                                     }
                                     .padding(horizontal = 8.dp, vertical = 2.dp),
                             )
                         }
+                    }
+                }
+            }
+
+            // Top-start zoom reset & quick multi-display switcher badges.
+            val currentDisplaysList = displaysSnapshot.displays
+            if (zoom > 1.01f || currentDisplaysList.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .statusBarsPadding()
+                        .padding(start = 12.dp, top = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (zoom > 1.01f) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color(0xCC161B22),
+                            tonalElevation = 4.dp,
+                            modifier = Modifier
+                                .border(1.dp, Color(0x5564B5F6), RoundedCornerShape(999.dp))
+                                .clickable {
+                                    controller.resetZoom()
+                                    renderTick++
+                                },
+                        ) {
+                            Text(
+                                text = "${String.format(Locale.US, "%.1f", zoom)}× · 重置缩放",
+                                color = Color(0xFF90CAF9),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                    if (currentDisplaysList.size > 1) {
+                        val activeIdx = currentDisplaysList.indexOfFirst {
+                            it.id == displaysSnapshot.activeDisplayId
+                        }.let { if (it >= 0) it else 0 }
+                        val activeDisp = currentDisplaysList[activeIdx]
+                        Box {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color(0xCC161B22),
+                                tonalElevation = 4.dp,
+                                modifier = Modifier
+                                    .border(1.dp, Color(0x44FFFFFF), RoundedCornerShape(999.dp))
+                                    .clickable { showDisplayMenu = true },
+                            ) {
+                                Text(
+                                    text = "屏幕 ${activeIdx + 1}/${currentDisplaysList.size}: ${activeDisp.name} ▾",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showDisplayMenu,
+                                onDismissRequest = { showDisplayMenu = false },
+                            ) {
+                                currentDisplaysList.forEach { d ->
+                                    val isCur = d.id == displaysSnapshot.activeDisplayId
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = (if (isCur) "✓ " else "") +
+                                                    "${d.name} (${d.width}×${d.height})",
+                                            )
+                                        },
+                                        onClick = {
+                                            showDisplayMenu = false
+                                            selectDisplay(d)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compact live stream telemetry HUD overlay (toggled from control panel).
+            if (showStatsHud) {
+                val codecLabel = if (statsSnapshot.codecName.isEmpty()) {
+                    "--"
+                } else {
+                    val tag = if (statsSnapshot.isHardwareDecoder) "HW" else "SW"
+                    "$tag · ${statsSnapshot.codecName}"
+                }
+                val routeLabel = statsSnapshot.routeKind.ifEmpty { "直连" }
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(end = 12.dp, top = 56.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xBF0F141B),
+                    tonalElevation = 4.dp,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "${String.format(Locale.US, "%.1f", statsSnapshot.fps)} FPS · ${statsSnapshot.kbps} Kbps · $routeLabel",
+                            color = Color(0xFF90CAF9),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "${statsSnapshot.width}×${statsSnapshot.height} · 丢帧 ${statsSnapshot.droppedFrames}",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                        )
+                        Text(
+                            text = codecLabel,
+                            color = Color(0xFF9BA7B4),
+                            fontSize = 10.sp,
+                        )
                     }
                 }
             }
@@ -1026,16 +1378,20 @@ private fun RemoteDesktopScreen(
                         }
                     }
                 } else {
+                    val maxPanelHeightDp = with(density) { (containerH * 0.85f).toDp() }
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = Color(0xE6161B22),
                         tonalElevation = 8.dp,
                         modifier = Modifier
-                            .width(308.dp)
+                            .width(320.dp)
+                            .heightIn(max = maxPanelHeightDp)
                             .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(18.dp)),
                     ) {
                         Column(
-                            modifier = Modifier.padding(14.dp),
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Row(
@@ -1071,6 +1427,9 @@ private fun RemoteDesktopScreen(
                             ) {
                                 FilledTonalButton(
                                     onClick = {
+                                        controller.cancelDirectTouch()
+                                        controller.setDragActive(false)
+                                        dragVisualActive = false
                                         val next =
                                             if (controlMode == ControlMode.TRACKPAD) {
                                                 ControlMode.DIRECT_TOUCH
@@ -1133,7 +1492,11 @@ private fun RemoteDesktopScreen(
                             val currentDisplays = displaysSnapshot.displays
                             LaunchedEffect(showPanel) {
                                 if (showPanel) {
-                                    NativeBridge.rdDisplays()?.let { displaysSnapshot = it }
+                                    withContext(Dispatchers.IO) { NativeBridge.rdDisplays() }?.let { snap ->
+                                        if (snap.displays.isNotEmpty()) {
+                                            displaysSnapshot = snap
+                                        }
+                                    }
                                 }
                             }
                             if (currentDisplays.isNotEmpty()) {
@@ -1150,15 +1513,7 @@ private fun RemoteDesktopScreen(
                                         val selected = d.id == displaysSnapshot.activeDisplayId
                                         FilterChip(
                                             selected = selected,
-                                            onClick = {
-                                                NativeBridge.rdSwitchDisplay(d.id)
-                                                NativeBridge.rdDisplays()?.let { displaysSnapshot = it }
-                                                val sz = NativeBridge.rdScreenSize()
-                                                if (sz.first > 0 && sz.second > 0) {
-                                                    remoteSize = sz
-                                                }
-                                                statusBanner = "已切换至 ${d.name}"
-                                            },
+                                            onClick = { selectDisplay(d) },
                                             label = {
                                                 Text(
                                                     "${d.name} (${d.width}×${d.height})",
@@ -1170,7 +1525,7 @@ private fun RemoteDesktopScreen(
                                 }
                             }
 
-                            // Quality preset selector
+                            // Quality preset selector (excludes lossless Zstd)
                             Text(
                                 text = "画质预设",
                                 color = Color(0xFF9BA7B4),
@@ -1181,7 +1536,7 @@ private fun RemoteDesktopScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 listOf(
-                                    "auto" to "自动",
+                                    "ultra_smooth" to "超流畅",
                                     "smooth" to "流畅",
                                     "balanced" to "均衡",
                                     "sharp" to "高清",
@@ -1190,6 +1545,7 @@ private fun RemoteDesktopScreen(
                                         selected = preset == key,
                                         onClick = {
                                             preset = key
+                                            prefs.remoteDesktopPreset = key
                                             NativeBridge.rdSetPreset(key)
                                             statusBanner = "画质: $label"
                                         },
@@ -1199,10 +1555,73 @@ private fun RemoteDesktopScreen(
                                 }
                             }
 
-                            // Clipboard sync, audio mute & disconnect
+                            // Sensitivity & scroll controls
+                            Text(
+                                text = "触控灵敏度 (${String.format(Locale.US, "%.1f", touchpadSensitivity)}×)",
+                                color = Color(0xFF9BA7B4),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                            Slider(
+                                value = touchpadSensitivity,
+                                onValueChange = {
+                                    val clamped = Prefs.clampSensitivity(it)
+                                    touchpadSensitivity = clamped
+                                    prefs.touchpadSensitivity = clamped
+                                },
+                                valueRange = Prefs.MIN_SENSITIVITY..Prefs.MAX_SENSITIVITY,
+                            )
+
+                            Text(
+                                text = "双指滚轮灵敏度 (${String.format(Locale.US, "%.1f", scrollSensitivity)}×)",
+                                color = Color(0xFF9BA7B4),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                            Slider(
+                                value = scrollSensitivity,
+                                onValueChange = {
+                                    val clamped = Prefs.clampSensitivity(it)
+                                    scrollSensitivity = clamped
+                                    prefs.scrollSensitivity = clamped
+                                },
+                                valueRange = Prefs.MIN_SENSITIVITY..Prefs.MAX_SENSITIVITY,
+                            )
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("自然滚动", color = Color.White, fontSize = 12.sp)
+                                Switch(
+                                    checked = naturalScroll,
+                                    onCheckedChange = {
+                                        naturalScroll = it
+                                        prefs.naturalScroll = it
+                                    },
+                                )
+                            }
+
+                            // Audio volume slider + Stats HUD toggle
+                            Text(
+                                text = "远控音量 (${(audioVolume * 100f).roundToInt()}%)",
+                                color = Color(0xFF9BA7B4),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                            Slider(
+                                value = audioVolume,
+                                onValueChange = {
+                                    val clamped = Prefs.clampVolume(it)
+                                    audioVolume = clamped
+                                    prefs.rdAudioVolume = clamped
+                                    audioPlayer.setVolume(clamped)
+                                },
+                                valueRange = 0f..1f,
+                            )
+
+                            // Clipboard sync, audio mute, stats HUD & disconnect
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 FilterChip(
@@ -1219,6 +1638,15 @@ private fun RemoteDesktopScreen(
                                             fontSize = 11.sp,
                                         )
                                     },
+                                )
+                                FilterChip(
+                                    selected = showStatsHud,
+                                    onClick = {
+                                        val next = !showStatsHud
+                                        showStatsHud = next
+                                        prefs.rdShowStatsHud = next
+                                    },
+                                    label = { Text("状态HUD", fontSize = 11.sp) },
                                 )
                                 OutlinedButton(
                                     onClick = {
@@ -1247,10 +1675,29 @@ private fun RemoteDesktopScreen(
                                     },
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Text("同步剪贴板", fontSize = 12.sp)
+                                    Text("剪贴板", fontSize = 12.sp)
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        reconnectPolicy.resetForManualRetry()
+                                        NativeBridge.rdStop()
+                                        reconnectSeq++
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("重连画面", fontSize = 12.sp)
                                 }
                                 Button(
-                                    onClick = onDisconnect,
+                                    onClick = {
+                                        controller.cancelDirectTouch()
+                                        controller.setDragActive(false)
+                                        onDisconnect()
+                                    },
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = Color(0xFFB71C1C),
                                         contentColor = Color.White,
@@ -1475,4 +1922,21 @@ private fun androidKeyCodeToVk(keyCode: Int): Int? = when (keyCode) {
     KeyEvent.KEYCODE_RIGHT_BRACKET -> 0xDD
     KeyEvent.KEYCODE_APOSTROPHE -> 0xDE
     else -> null
+}
+
+private data class RdPollSnapshot(
+    val rdState: Int,
+    val rdError: String,
+    val sessionState: Int,
+    val routeKind: String,
+    val displays: DisplaysSnapshot?,
+    val clips: List<String>,
+)
+
+internal object HardwareKeyStickyPolicy {
+    fun isModifierVk(vk: Int): Boolean =
+        vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN
+
+    fun shouldClearStickyAfterKey(vk: Int, action: Int, stickyMask: Int): Boolean =
+        stickyMask != 0 && action == KeyEvent.ACTION_UP && !isModifierVk(vk)
 }

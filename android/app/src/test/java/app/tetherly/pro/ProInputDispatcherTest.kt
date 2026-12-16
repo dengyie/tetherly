@@ -5,6 +5,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.InputDevice
 import app.tetherly.RemoteInputCmd
+import app.tetherly.ReverseGesturePlanner
 import app.tetherly.resolveLeaveCloseCoordinates
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Proxy
@@ -800,6 +801,102 @@ class ProInputDispatcherTest {
                 dragLastY = 340f,
                 cursorX = 800f,
                 cursorY = 900f,
+            ),
+        )
+    }
+
+    @Test
+    fun failedInjectTextFallsBackToClipboardPasteAndSideButtonsAlign() {
+        val callLog = mutableListOf<String>()
+        val pasted = mutableListOf<String>()
+        val service = createService(
+            motions = mutableListOf(),
+            keys = mutableListOf(),
+            acceptInjections = false,
+            callLog = callLog,
+        )
+        val dispatcher = ProInputDispatcher(
+            clipboardPasteHandler = { _, _, displayId, text ->
+                pasted += "$displayId:$text"
+            },
+        )
+
+        val handled = dispatcher.dispatch(
+            ctx = null,
+            svc = service,
+            events = listOf(
+                RemoteInputCmd.Unicode('a'.code),
+                RemoteInputCmd.Button(mask = 8, down = true),
+                RemoteInputCmd.Button(mask = 16, down = true),
+            ),
+            displayId = 5,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            onScreenOffChanged = {},
+        )
+
+        assertTrue(handled)
+        assertEquals(listOf("5:a"), pasted)
+        assertEquals(
+            listOf(
+                "deviceAction:5:${ReverseGesturePlanner.DEVICE_ACTION_RECENTS}",
+                "deviceAction:5:${ReverseGesturePlanner.DEVICE_ACTION_NOTIFICATIONS}",
+            ),
+            callLog,
+        )
+    }
+
+    @Test
+    fun launchAppWithRetryRetriesOnceWithBackoffAndStopsWhenDisplayChanges() {
+        val attempts = AtomicInteger(0)
+        val slept = mutableListOf<Long>()
+        val handler = InvocationHandler { _, method, args ->
+            when (method.name) {
+                "asBinder" -> createService(mutableListOf(), mutableListOf()).asBinder()
+                "createVirtualDisplay" -> 9
+                "launchAppOnDisplay" -> {
+                    if (args?.getOrNull(1) == "com.android.chrome") {
+                        attempts.incrementAndGet() >= 2
+                    } else {
+                        true
+                    }
+                }
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> true
+                    java.lang.Integer.TYPE -> 0
+                    else -> null
+                }
+            }
+        }
+        val svc = Proxy.newProxyInstance(
+            ITetherlyProService::class.java.classLoader,
+            arrayOf(ITetherlyProService::class.java),
+            handler,
+        ) as ITetherlyProService
+
+        val coordinator = ProSessionCoordinator()
+        coordinator.onConnected(svc)
+        assertEquals(9, coordinator.createVirtualDisplay("vd", 1080, 1920, 320, null, ""))
+
+        assertTrue(
+            coordinator.launchAppWithRetry(
+                svc = svc,
+                displayId = 9,
+                launchPackage = "com.android.chrome",
+                maxAttempts = 2,
+                backoffMs = 200L,
+                sleepFn = { ms -> slept += ms },
+            ),
+        )
+        assertEquals(2, attempts.get())
+        assertEquals(listOf(200L), slept)
+
+        // Wrong displayId -> returns false immediately without calling launchAppOnDisplay.
+        assertFalse(
+            coordinator.launchAppWithRetry(
+                svc = svc,
+                displayId = 999,
+                launchPackage = "com.android.chrome",
             ),
         )
     }

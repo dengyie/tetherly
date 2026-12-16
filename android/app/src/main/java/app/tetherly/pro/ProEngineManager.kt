@@ -19,6 +19,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import app.tetherly.RemoteInputCmd
+import app.tetherly.ReverseGesturePlanner
 import app.tetherly.TetherlyApp
 import app.tetherly.TetherlyInputService
 import kotlinx.coroutines.CoroutineScope
@@ -296,6 +297,32 @@ object ProEngineManager {
         }
     }
 
+    fun resyncScreenPowerOffFalse() {
+        _state.update {
+            it.copy(
+                screenPowerOff = false,
+                lastMessage = "已恢复屏幕点亮",
+            )
+        }
+        val svc = coordinator.currentService() ?: return
+        ioScope.launch {
+            try {
+                svc.setScreenPowerOff(false)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun launchAppOnVirtualDisplay(packageName: String): Boolean {
+        val cleanPkg = packageName.trim()
+        val ok = coordinator.launchAppOnActiveVirtualDisplay(cleanPkg)
+        if (ok) {
+            val label = cleanPkg.ifEmpty { "系统设置" }
+            _state.update { it.copy(lastMessage = "已在虚拟副屏启动 $label") }
+        }
+        return ok
+    }
+
     fun createVirtualDisplay(
         name: String,
         width: Int,
@@ -439,7 +466,7 @@ object ProEngineManager {
         displayId: Int,
         text: String,
     ) {
-        val appCtx = ctx?.applicationContext ?: ctx ?: return
+        val appCtx = ctx?.applicationContext ?: ctx
         if (text.isEmpty()) return
         val task = Callable {
             performSerializedClipboardPaste(appCtx, svc, displayId, text)
@@ -472,13 +499,19 @@ object ProEngineManager {
     }
 
     private fun performSerializedClipboardPaste(
-        appCtx: Context,
+        appCtx: Context?,
         svc: ITetherlyProService,
         displayId: Int,
         text: String,
     ) {
         suppressClipboardEcho(text)
-        if (!setClipboardTextOnClipboardThread(appCtx, text)) return
+        val privilegedSet = try {
+            svc.setClipboardText(text)
+        } catch (_: Throwable) {
+            false
+        }
+        val clipOk = privilegedSet || (appCtx != null && setClipboardTextOnClipboardThread(appCtx, text))
+        if (!clipOk) return
         Thread.sleep(25)
         val now = SystemClock.uptimeMillis()
         svc.injectKey(displayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0, 0, now, now)
@@ -585,15 +618,62 @@ internal class ProSessionCoordinator(
         }
         if (id > 0) {
             ioScope.launch {
-                try {
-                    if (currentService() === svc && virtualDisplayId == id) {
-                        svc.launchAppOnDisplay(id, launchPackage)
-                    }
-                } catch (_: Throwable) {
-                }
+                launchAppWithRetry(svc = svc, displayId = id, launchPackage = launchPackage)
             }
         }
         return id
+    }
+
+    fun launchAppOnActiveVirtualDisplay(
+        launchPackage: String,
+        maxAttempts: Int = 2,
+        backoffMs: Long = 200L,
+        sleepFn: (Long) -> Unit = Thread::sleep,
+    ): Boolean {
+        val (svc, id) = synchronized(this) {
+            service to virtualDisplayId
+        }
+        if (svc == null || id <= 0) return false
+        return launchAppWithRetry(
+            svc = svc,
+            displayId = id,
+            launchPackage = launchPackage,
+            maxAttempts = maxAttempts,
+            backoffMs = backoffMs,
+            sleepFn = sleepFn,
+        )
+    }
+
+    internal fun launchAppWithRetry(
+        svc: ITetherlyProService,
+        displayId: Int,
+        launchPackage: String,
+        maxAttempts: Int = 2,
+        backoffMs: Long = 200L,
+        sleepFn: (Long) -> Unit = Thread::sleep,
+    ): Boolean {
+        if (displayId <= 0) return false
+        val attempts = maxAttempts.coerceAtLeast(1)
+        for (attempt in 1..attempts) {
+            if (currentService() !== svc || virtualDisplayId != displayId) {
+                return false
+            }
+            val ok = try {
+                svc.launchAppOnDisplay(displayId, launchPackage)
+            } catch (_: Throwable) {
+                false
+            }
+            if (ok) return true
+            if (attempt < attempts && backoffMs > 0L) {
+                try {
+                    sleepFn(backoffMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+        }
+        return false
     }
 
     fun dispatchInputs(
@@ -809,10 +889,13 @@ internal class ProInputDispatcher(
                                     )
                                 }
                             }
-                            2 -> if (cmd.down) svc.performDeviceAction(displayId, 1) // Right click = Back
-                            4 -> if (cmd.down) svc.performDeviceAction(displayId, 2) // Middle click = Home
-                            8 -> if (cmd.down) svc.performDeviceAction(displayId, 1) // X1 = Back
-                            16 -> if (cmd.down) svc.performDeviceAction(displayId, 3) // X2 = Recents
+                            2, 4, 8, 16 -> {
+                                if (cmd.down) {
+                                    ReverseGesturePlanner.mouseButtonToDeviceAction(cmd.mask)?.let { action ->
+                                        svc.performDeviceAction(displayId, action)
+                                    }
+                                }
+                            }
                         }
                     }
                     is RemoteInputCmd.Wheel -> {
@@ -853,7 +936,10 @@ internal class ProInputDispatcher(
                         val cp = cmd.codepoint
                         if (ProInputKeyMapper.isAsciiDirectInjectable(cp)) {
                             flushUnicodeBatch()
-                            svc.injectText(displayId, String(Character.toChars(cp)))
+                            val chStr = String(Character.toChars(cp))
+                            if (!svc.injectText(displayId, chStr)) {
+                                injectUnicodeOrText(ctx, svc, displayId, chStr)
+                            }
                         } else if (cp in 0..Character.MAX_CODE_POINT) {
                             unicodeBatch.append(String(Character.toChars(cp)))
                         }

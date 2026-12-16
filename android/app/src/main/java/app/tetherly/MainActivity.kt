@@ -2,8 +2,10 @@ package app.tetherly
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,8 +13,11 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
+import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -21,8 +26,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import app.tetherly.pro.ProEngineManager
 import app.tetherly.pro.ProEngineState
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,9 +42,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -85,6 +96,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
@@ -235,14 +247,25 @@ private fun TetherlyMainScreen(
     DisposableEffect(appLifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> isForeground = true
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isForeground = false
+                Lifecycle.Event.ON_RESUME -> {
+                    isForeground = true
+                    ForegroundKeep.setUiForeground(true)
+                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    isForeground = false
+                    ForegroundKeep.setUiForeground(false)
+                }
                 else -> Unit
             }
         }
-        isForeground = appLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        val initiallyForeground = appLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        isForeground = initiallyForeground
+        ForegroundKeep.setUiForeground(initiallyForeground)
         appLifecycle.addObserver(observer)
-        onDispose { appLifecycle.removeObserver(observer) }
+        onDispose {
+            ForegroundKeep.setUiForeground(false)
+            appLifecycle.removeObserver(observer)
+        }
     }
 
     val projectionRunning by ProjectionService.isRunning.collectAsState()
@@ -270,18 +293,23 @@ private fun TetherlyMainScreen(
         )
     }
     var savedHosts by remember { mutableStateOf(emptyList<SavedHost>()) }
+    var inboxFiles by remember { mutableStateOf(emptyList<InboxFileEntry>()) }
     var activeAttachedHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var hostActionBusy by remember { mutableStateOf(false) }
+    var hostBeingEdited by remember { mutableStateOf<SavedHost?>(null) }
+    var hostPendingRemove by remember { mutableStateOf<SavedHost?>(null) }
+    var showAppPickerDialog by rememberSaveable { mutableStateOf(false) }
 
     var allowControl by rememberSaveable { mutableStateOf(true) }
     var mutePhoneOnMirror by remember { mutableStateOf(prefs.mutePhoneOnMirror) }
     var proScreenOffOnMirror by remember { mutableStateOf(prefs.proScreenOffOnMirror) }
     var proVirtualDisplayMode by remember { mutableStateOf(prefs.proVirtualDisplayMode) }
     var proVirtualDisplayPackage by remember { mutableStateOf(prefs.proVirtualDisplayPackage) }
+    var proVirtualDisplayOrientation by remember { mutableStateOf(prefs.proVirtualDisplayOrientation) }
     var autoCheckUpdates by remember { mutableStateOf(prefs.autoCheckUpdates) }
-    var dismissUpdateBanner by rememberSaveable { mutableStateOf(false) }
+    var dismissedUpdateTag by rememberSaveable { mutableStateOf("") }
     var selectedResolution by rememberSaveable { mutableStateOf(MirrorResolution.P1080) }
-    var remoteDesktopPreset by rememberSaveable { mutableStateOf("smooth") }
+    var remoteDesktopPreset by remember { mutableStateOf(prefs.remoteDesktopPreset) }
     var recordAudioPromptedThisSession by rememberSaveable { mutableStateOf(false) }
     var pendingProjectionConsent by rememberSaveable(stateSaver = PendingProjectionConsentSaver) {
         mutableStateOf(PendingProjectionConsent())
@@ -393,6 +421,39 @@ private fun TetherlyMainScreen(
     fun refreshHosts() {
         scope.launch {
             savedHosts = withContext(Dispatchers.IO) { session.listHosts() }
+        }
+    }
+
+    fun refreshInbox() {
+        scope.launch {
+            inboxFiles = withContext(Dispatchers.IO) {
+                InboxFilePolicy.listInboxFiles(InboxFilePolicy.inboxDir(context.filesDir))
+            }
+        }
+    }
+
+    fun disconnectSession() {
+        if (hostActionBusy) return
+        hostActionBusy = true
+        scope.launch {
+            try {
+                invalidatePendingPullMirror("disconnected")
+                if (ProjectionService.isRunning.value || NativeBridge.mirrorState() != 0) {
+                    ProjectionService.stop(context)
+                    withContext(Dispatchers.IO) { NativeBridge.mirrorStop() }
+                }
+                if (NativeBridge.rdState() != 0) {
+                    withContext(Dispatchers.IO) { NativeBridge.rdStop() }
+                }
+                withContext(Dispatchers.IO) { session.stop() }
+                activeAttachedHostId = null
+                connState = session.state()
+                activeAddr = ""
+                routeKind = ""
+                snackbarHostState.showSnackbar("已断开与桌面端的连接")
+            } finally {
+                hostActionBusy = false
+            }
         }
     }
 
@@ -650,6 +711,7 @@ private fun TetherlyMainScreen(
                 allowControl = allowCtrl,
                 pullSessionId = pullSessionId,
                 launchPackage = proVirtualDisplayPackage.trim(),
+                orientation = proVirtualDisplayOrientation,
             )
             scope.launch { snackbarHostState.showSnackbar("已启动 Pro 独立虚拟副屏投屏") }
             return
@@ -713,6 +775,7 @@ private fun TetherlyMainScreen(
     // Foreground-gated 1s status, host list, PullMirror, and received-file poll off Dispatchers.Main.
     LaunchedEffect(isForeground) {
         if (!isForeground) return@LaunchedEffect
+        refreshInbox()
         var prevActiveTargetAddr = activeAddr
         var prevActiveTargetHostId = MainScreenHostMatcher.resolveActiveHostId(
             activeAddr = activeAddr,
@@ -776,6 +839,9 @@ private fun TetherlyMainScreen(
             activeAddr = poll.addr
             routeKind = poll.route
             deviceId = poll.deviceId
+            if (poll.state == 2 && prefs.pin.isNotEmpty()) {
+                prefs.pin = ""
+            }
             notifEnabled = isNotificationListenerEnabled(context) && hasPostNotificationsPermission(context)
             recordAudioGranted = hasRecordAudioPermission(context)
             savedHosts = poll.hosts
@@ -826,6 +892,9 @@ private fun TetherlyMainScreen(
                 }
             }
 
+            if (poll.receivedFiles.isNotEmpty()) {
+                refreshInbox()
+            }
             for (file in poll.receivedFiles) {
                 if (file.isApk) {
                     setPendingApkFile(file)
@@ -932,9 +1001,9 @@ private fun TetherlyMainScreen(
             }
 
             // Optional In-App GitHub Release Update Banner
-            if (!dismissUpdateBanner) {
-                when (val upPhase = updateUiState.phase) {
-                    is AndroidUpdatePhase.Available -> {
+            when (val upPhase = updateUiState.phase) {
+                is AndroidUpdatePhase.Available -> {
+                    if (upPhase.release.tag != dismissedUpdateTag) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.primaryContainer,
@@ -965,47 +1034,47 @@ private fun TetherlyMainScreen(
                                     ) {
                                         Text("更新", fontSize = 12.sp)
                                     }
-                                    TextButton(onClick = { dismissUpdateBanner = true }) {
+                                    TextButton(onClick = { dismissedUpdateTag = upPhase.release.tag }) {
                                         Text("忽略", fontSize = 12.sp)
                                     }
                                 }
                             }
                         }
                     }
-                    is AndroidUpdatePhase.ReadyToInstall -> {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
-                            modifier = Modifier.fillMaxWidth(),
+                }
+                is AndroidUpdatePhase.ReadyToInstall -> {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
+                            Text(
+                                text = "${upPhase.release.tag} 安装包已就绪",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(
+                                onClick = {
+                                    val err = AndroidUpdater.triggerInstall(context, upPhase.apkFile)
+                                    if (err != null) {
+                                        scope.launch { snackbarHostState.showSnackbar(err) }
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
-                                Text(
-                                    text = "${upPhase.release.tag} 安装包已就绪",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Button(
-                                    onClick = {
-                                        val err = AndroidUpdater.triggerInstall(context, upPhase.apkFile)
-                                        if (err != null) {
-                                            scope.launch { snackbarHostState.showSnackbar(err) }
-                                        }
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                ) {
-                                    Text("立即安装", fontSize = 12.sp)
-                                }
+                                Text("立即安装", fontSize = 12.sp)
                             }
                         }
                     }
-                    else -> Unit
                 }
+                else -> Unit
             }
 
             // 1. Top Status Card
@@ -1105,25 +1174,47 @@ private fun TetherlyMainScreen(
                         PermissionPill("PRO 引擎", proEngineState.serviceBound)
                         PermissionPill("PRO 免弹窗", proStatus.projectMediaAllowed)
                     }
+
+                    if (connState == 1 || connState == 2) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            OutlinedButton(
+                                onClick = { disconnectSession() },
+                                enabled = !hostActionBusy,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text("断开连接", fontSize = 12.sp)
+                            }
+                        }
+                    }
                 }
             }
 
             // 2. Saved Hosts List
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "已保存的电脑 (${savedHosts.size})",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("smooth" to "流畅", "balanced" to "均衡", "sharp" to "高清").forEach { (key, label) ->
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    listOf(
+                        "ultra_smooth" to "超流畅",
+                        "smooth" to "流畅",
+                        "balanced" to "均衡",
+                        "sharp" to "高清",
+                    ).forEach { (key, label) ->
                         FilterChip(
                             selected = remoteDesktopPreset == key,
-                            onClick = { remoteDesktopPreset = key },
+                            onClick = {
+                                remoteDesktopPreset = key
+                                prefs.remoteDesktopPreset = key
+                            },
                             label = { Text(label, fontSize = 11.sp) },
                         )
                     }
@@ -1180,6 +1271,7 @@ private fun TetherlyMainScreen(
                         host = host,
                         isCurrentActive = hostMatchesActive,
                         isConnected = connState == 2,
+                        isConnecting = connState == 1,
                         projectionRunning = projectionRunning,
                         onConnect = {
                             if (hostActionBusy) return@SavedHostCard
@@ -1201,6 +1293,8 @@ private fun TetherlyMainScreen(
                                 }
                             }
                         },
+                        onDisconnect = { disconnectSession() },
+                        onEdit = { hostBeingEdited = host },
                         onRemoteControl = {
                             if (hostActionBusy) return@SavedHostCard
                             hostActionBusy = true
@@ -1273,21 +1367,7 @@ private fun TetherlyMainScreen(
                                 }
                             }
                         },
-                        onRemove = {
-                            scope.launch {
-                                val (err, hosts) = withContext(Dispatchers.IO) {
-                                    val res = session.deleteHost(host.id)
-                                    res to session.listHosts()
-                                }
-                                if (err.isEmpty() && activeAttachedHostId == host.id) {
-                                    activeAttachedHostId = null
-                                }
-                                savedHosts = hosts
-                                snackbarHostState.showSnackbar(
-                                    if (err.isEmpty()) "已移除 ${host.name}" else "移除失败: $err",
-                                )
-                            }
-                        },
+                        onRemove = { hostPendingRemove = host },
                     )
                 }
             }
@@ -1474,6 +1554,7 @@ private fun TetherlyMainScreen(
             ProModeCard(
                 status = proStatus,
                 engineState = proEngineState,
+                projectionRunning = projectionRunning,
                 screenOffOnMirror = proScreenOffOnMirror,
                 onToggleScreenOff = {
                     proScreenOffOnMirror = it
@@ -1488,6 +1569,27 @@ private fun TetherlyMainScreen(
                 onChangeVirtualDisplayPackage = {
                     proVirtualDisplayPackage = it
                     prefs.proVirtualDisplayPackage = it
+                },
+                virtualDisplayOrientation = proVirtualDisplayOrientation,
+                onChangeVirtualDisplayOrientation = { orient ->
+                    val norm = Prefs.normalizeVirtualOrientation(orient)
+                    proVirtualDisplayOrientation = norm
+                    prefs.proVirtualDisplayOrientation = norm
+                    if (projectionRunning && proEngineState.virtualDisplayId > 0) {
+                        ProjectionService.setVirtualDisplayOrientation(norm)
+                    }
+                },
+                onOpenAppPicker = { showAppPickerDialog = true },
+                onLaunchAppNow = {
+                    val pkg = proVirtualDisplayPackage.trim()
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            ProEngineManager.launchAppOnVirtualDisplay(pkg)
+                        }
+                        snackbarHostState.showSnackbar(
+                            if (ok) "已在虚拟副屏启动应用" else "虚拟副屏启动应用失败",
+                        )
+                    }
                 },
                 onRequestAndBindShizuku = {
                     ProEngineManager.requestPermissionAndBind()
@@ -1526,7 +1628,49 @@ private fun TetherlyMainScreen(
                 },
             )
 
-            // 5. GitHub Releases App Update Card
+            // 5. Received Files Inbox Card
+            ReceivedFilesInboxCard(
+                entries = inboxFiles,
+                onRefresh = { refreshInbox() },
+                onOpen = { entry ->
+                    if (entry.isApk) {
+                        val err = AndroidUpdater.triggerInstall(context, entry.file)
+                        if (err != null) {
+                            scope.launch { snackbarHostState.showSnackbar(err) }
+                        }
+                    } else {
+                        val err = openInboxFile(context, entry)
+                        if (err != null) {
+                            scope.launch { snackbarHostState.showSnackbar(err) }
+                        }
+                    }
+                },
+                onShare = { entry ->
+                    val err = shareInboxFile(context, entry)
+                    if (err != null) {
+                        scope.launch { snackbarHostState.showSnackbar(err) }
+                    }
+                },
+                onSaveToDownloads = { entry ->
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            saveInboxFileToDownloads(context, entry)
+                        }
+                        snackbarHostState.showSnackbar(res)
+                    }
+                },
+                onDelete = { entry ->
+                    scope.launch {
+                        val deleted = withContext(Dispatchers.IO) { entry.file.delete() }
+                        refreshInbox()
+                        snackbarHostState.showSnackbar(
+                            if (deleted) "已删除 ${entry.name}" else "删除失败: ${entry.name}",
+                        )
+                    }
+                },
+            )
+
+            // 6. GitHub Releases App Update Card
             AndroidUpdateCard(
                 state = updateUiState,
                 autoCheck = autoCheckUpdates,
@@ -1589,6 +1733,90 @@ private fun TetherlyMainScreen(
                 prefillPairUri = ""
                 scope.launch { snackbarHostState.showSnackbar(msg) }
             },
+        )
+    }
+
+    // Edit Host Dialog
+    hostBeingEdited?.let { editing ->
+        EditHostDialog(
+            host = editing,
+            session = session,
+            onDismiss = { hostBeingEdited = null },
+            onSaved = { updated ->
+                hostBeingEdited = null
+                refreshHosts()
+                scope.launch { snackbarHostState.showSnackbar("已保存 ${updated.name}") }
+            },
+        )
+    }
+
+    // Remove Host Confirm Dialog
+    hostPendingRemove?.let { target ->
+        AlertDialog(
+            onDismissRequest = { hostPendingRemove = null },
+            title = { Text("移除已配对电脑") },
+            text = {
+                Text(
+                    "确定要移除「${target.name.ifBlank { target.addrs.firstOrNull() ?: target.id }}」吗？移除后如需连接需重新扫码或 PIN 配对。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                    ),
+                    onClick = {
+                        val toRemove = target
+                        hostPendingRemove = null
+                        scope.launch {
+                            val (err, hosts) = withContext(Dispatchers.IO) {
+                                val res = session.deleteHost(toRemove.id)
+                                res to session.listHosts()
+                            }
+                            if (err.isEmpty() && activeAttachedHostId == toRemove.id) {
+                                activeAttachedHostId = null
+                            }
+                            savedHosts = hosts
+                            snackbarHostState.showSnackbar(
+                                if (err.isEmpty()) "已移除 ${toRemove.name}" else "移除失败: $err",
+                            )
+                        }
+                    },
+                ) {
+                    Text("确认移除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { hostPendingRemove = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    // Searchable App Picker Dialog for Virtual Display
+    if (showAppPickerDialog) {
+        VirtualDisplayAppPickerDialog(
+            currentPackage = proVirtualDisplayPackage,
+            onSelect = { pkg, label ->
+                showAppPickerDialog = false
+                proVirtualDisplayPackage = pkg
+                prefs.proVirtualDisplayPackage = pkg
+                if (projectionRunning && proEngineState.virtualDisplayId > 0) {
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            ProEngineManager.launchAppOnVirtualDisplay(pkg)
+                        }
+                        snackbarHostState.showSnackbar(
+                            if (ok) "已在虚拟副屏启动 $label" else "虚拟副屏启动 $label 失败",
+                        )
+                    }
+                } else {
+                    scope.launch { snackbarHostState.showSnackbar("已选择默认应用: $label") }
+                }
+            },
+            onDismiss = { showAppPickerDialog = false },
         )
     }
 
@@ -1750,8 +1978,11 @@ private fun SavedHostCard(
     host: SavedHost,
     isCurrentActive: Boolean,
     isConnected: Boolean,
+    isConnecting: Boolean,
     projectionRunning: Boolean,
     onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    onEdit: () -> Unit,
     onRemoteControl: () -> Unit,
     onStartProjection: () -> Unit,
     onSyncClipboard: () -> Unit,
@@ -1828,19 +2059,33 @@ private fun SavedHostCard(
                         )
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     FilledTonalButton(
                         onClick = onConnect,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     ) {
                         Text(
                             if (isCurrentActive && isConnected) "重连" else "连接",
                             fontSize = 12.sp,
                         )
                     }
+                    if (isCurrentActive && (isConnected || isConnecting)) {
+                        OutlinedButton(
+                            onClick = onDisconnect,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text("断开", fontSize = 12.sp)
+                        }
+                    }
+                    TextButton(
+                        onClick = onEdit,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                    ) {
+                        Text("编辑", fontSize = 12.sp)
+                    }
                     TextButton(
                         onClick = onRemove,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                     ) {
                         Text("移除", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                     }
@@ -2225,12 +2470,17 @@ private fun AddPairHostDialog(
 private fun ProModeCard(
     status: AndroidProHelper.ProStatus,
     engineState: ProEngineState,
+    projectionRunning: Boolean,
     screenOffOnMirror: Boolean,
     onToggleScreenOff: (Boolean) -> Unit,
     virtualDisplayMode: Boolean,
     onToggleVirtualDisplay: (Boolean) -> Unit,
     virtualDisplayPackage: String,
     onChangeVirtualDisplayPackage: (String) -> Unit,
+    virtualDisplayOrientation: String,
+    onChangeVirtualDisplayOrientation: (String) -> Unit,
+    onOpenAppPicker: () -> Unit,
+    onLaunchAppNow: () -> Unit,
     onRequestAndBindShizuku: () -> Unit,
     onGrantProjectMedia: () -> Unit,
     onRefresh: () -> Unit,
@@ -2333,6 +2583,41 @@ private fun ProModeCard(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilledTonalButton(onClick = onOpenAppPicker) {
+                        Text("选择应用", fontSize = 12.sp)
+                    }
+                    if (projectionRunning && engineState.virtualDisplayId > 0) {
+                        Button(onClick = onLaunchAppNow) {
+                            Text("在当前副屏启动", fontSize = 12.sp)
+                        }
+                    }
+                }
+                Text(
+                    text = "虚拟副屏方向",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        "auto" to "跟随手机",
+                        "portrait" to "竖屏",
+                        "landscape" to "横屏",
+                    ).forEach { (key, label) ->
+                        FilterChip(
+                            selected = virtualDisplayOrientation == key,
+                            onClick = { onChangeVirtualDisplayOrientation(key) },
+                            label = { Text(label, fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
 
             FlowRow(
@@ -2457,8 +2742,13 @@ private fun AndroidUpdateCard(
                     } else {
                         0f
                     }
+                    val progressText = if (p.bytesTotal > 0L) {
+                        "正在下载 ${p.release.tag} (${p.bytesDownloaded / 1024} / ${p.bytesTotal / 1024} KB)..."
+                    } else {
+                        "正在下载 ${p.release.tag} (${p.bytesDownloaded / 1024} KB)..."
+                    }
                     Text(
-                        text = "正在下载 ${p.release.tag} (${p.bytesDownloaded / 1024} / ${p.bytesTotal / 1024} KB)...",
+                        text = progressText,
                         style = MaterialTheme.typography.bodySmall,
                     )
                     if (p.bytesTotal > 0) {
@@ -2857,6 +3147,490 @@ private fun openBatteryOptimizationSettings(ctx: Context) {
             data = Uri.fromParts("package", ctx.packageName, null)
         }
         ctx.startActivity(fallback)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReceivedFilesInboxCard(
+    entries: List<InboxFileEntry>,
+    onRefresh: () -> Unit,
+    onOpen: (InboxFileEntry) -> Unit,
+    onShare: (InboxFileEntry) -> Unit,
+    onSaveToDownloads: (InboxFileEntry) -> Unit,
+    onDelete: (InboxFileEntry) -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "已接收文件 (收件箱) · ${entries.size}",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                TextButton(onClick = onRefresh) {
+                    Text("刷新", fontSize = 12.sp)
+                }
+            }
+            if (entries.isEmpty()) {
+                Text(
+                    text = "暂无已接收文件。从电脑端发送文件或 APK 后会保存在此。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                entries.forEach { entry ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = entry.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = InboxFilePolicy.formatFileSize(entry.sizeBytes),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = { onOpen(entry) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(if (entry.isApk) "安装" else "打开", fontSize = 12.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { onShare(entry) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("分享", fontSize = 12.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { onSaveToDownloads(entry) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("存到下载", fontSize = 12.sp)
+                                }
+                                TextButton(
+                                    onClick = { onDelete(entry) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Text("删除", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditHostDialog(
+    host: SavedHost,
+    session: NodeSession,
+    onDismiss: () -> Unit,
+    onSaved: (SavedHost) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var name by rememberSaveable(host.id) { mutableStateOf(host.name) }
+    var addrsText by rememberSaveable(host.id) { mutableStateOf(host.addrs.joinToString(", ")) }
+    var portText by rememberSaveable(host.id) { mutableStateOf(host.port.toString()) }
+    var autoConnect by rememberSaveable(host.id) { mutableStateOf(host.autoConnect) }
+    var relayServer by rememberSaveable(host.id) { mutableStateOf(host.relayServer.orEmpty()) }
+    var relayToken by rememberSaveable(host.id) { mutableStateOf(host.relayToken.orEmpty()) }
+    var deviceId by rememberSaveable(host.id) { mutableStateOf(host.deviceId.orEmpty()) }
+    var dialogError by rememberSaveable(host.id) { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("编辑电脑配置") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("备注名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = addrsText,
+                    onValueChange = { addrsText = it },
+                    label = { Text("LAN / EasyTier IP（逗号分隔）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { portText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("端口") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("启动时自动连接", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = autoConnect,
+                        onCheckedChange = { autoConnect = it },
+                    )
+                }
+                OutlinedTextField(
+                    value = relayServer,
+                    onValueChange = { relayServer = it.trim() },
+                    label = { Text("Relay 服务器地址（可选）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = relayToken,
+                    onValueChange = { relayToken = it.trim() },
+                    label = { Text("Relay Token（可选）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = deviceId,
+                    onValueChange = { deviceId = it.trim() },
+                    label = { Text("电脑设备 ID（中继必填）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (dialogError != null) {
+                    Text(
+                        text = dialogError!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !saving,
+                onClick = {
+                    val addrs = addrsText.split(',', ' ', ';', '\n')
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                    val cleanRelay = relayServer.trim()
+                    val cleanToken = relayToken.trim()
+                    val cleanDeviceId = deviceId.trim()
+                    val port = portText.toIntOrNull()
+                    if (addrs.isEmpty() && cleanRelay.isEmpty()) {
+                        dialogError = "请输入至少一个直连 IP 或 Relay 服务器地址"
+                        return@Button
+                    }
+                    if (cleanRelay.isNotEmpty() && addrs.isEmpty() && cleanDeviceId.isEmpty()) {
+                        dialogError = "仅使用 Relay 连接时必须填写电脑设备 ID"
+                        return@Button
+                    }
+                    if (port == null || port !in 1..65535) {
+                        dialogError = "端口必须在 1 到 65535 之间"
+                        return@Button
+                    }
+                    val updated = host.copy(
+                        name = name.trim().ifEmpty { addrs.firstOrNull() ?: cleanRelay },
+                        addrs = addrs,
+                        port = port,
+                        deviceId = cleanDeviceId.ifEmpty { null },
+                        autoConnect = autoConnect,
+                        relayServer = cleanRelay.ifEmpty { null },
+                        relayToken = cleanToken.ifEmpty { null },
+                    )
+                    saving = true
+                    scope.launch {
+                        try {
+                            val saveErr = withContext(Dispatchers.IO) { session.saveHost(updated) }
+                            if (saveErr.isNotEmpty()) {
+                                dialogError = saveErr
+                            } else {
+                                onSaved(updated)
+                            }
+                        } finally {
+                            saving = false
+                        }
+                    }
+                },
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+private data class LaunchableAppEntry(
+    val label: String,
+    val packageName: String,
+)
+
+@Composable
+private fun VirtualDisplayAppPickerDialog(
+    currentPackage: String,
+    onSelect: (pkg: String, label: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var apps by remember { mutableStateOf<List<LaunchableAppEntry>?>(null) }
+
+    LaunchedEffect(Unit) {
+        apps = withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = if (Build.VERSION.SDK_INT >= 33) {
+                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
+            }
+            resolved.asSequence()
+                .mapNotNull { ri ->
+                    val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+                    if (pkg.isEmpty() || pkg == context.packageName) return@mapNotNull null
+                    val label = ri.loadLabel(pm)?.toString()?.trim()?.ifEmpty { pkg } ?: pkg
+                    LaunchableAppEntry(label = label, packageName = pkg)
+                }
+                .distinctBy { it.packageName }
+                .sortedBy { it.label.lowercase() }
+                .toList()
+        }
+    }
+
+    val filtered = remember(apps, query) {
+        val list = apps ?: emptyList()
+        val q = query.trim()
+        if (q.isEmpty()) {
+            list
+        } else {
+            list.filter {
+                it.label.contains(q, ignoreCase = true) ||
+                    it.packageName.contains(q, ignoreCase = true)
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择虚拟副屏应用") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("搜索应用名称或包名") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (currentPackage.isBlank()) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelect("", "系统设置") },
+                ) {
+                    Text(
+                        text = "系统设置（默认）",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                if (apps == null) {
+                    Text(
+                        text = "正在加载已安装应用...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(filtered, key = { it.packageName }) { app ->
+                            val selected = app.packageName == currentPackage.trim()
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelect(app.packageName, app.label) },
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                    Text(
+                                        text = app.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = app.packageName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        },
+    )
+}
+
+private fun openInboxFile(ctx: Context, entry: InboxFileEntry): String? {
+    if (!entry.file.exists()) return "文件不存在: ${entry.name}"
+    val mime = InboxFilePolicy.detectMimeType(entry.name) { ext ->
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+    }
+    return try {
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", entry.file)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(intent)
+        null
+    } catch (_: ActivityNotFoundException) {
+        "未找到可打开 ${entry.name} 的应用"
+    } catch (t: Throwable) {
+        "打开失败: ${t.message ?: "unknown"}"
+    }
+}
+
+private fun shareInboxFile(ctx: Context, entry: InboxFileEntry): String? {
+    if (!entry.file.exists()) return "文件不存在: ${entry.name}"
+    val mime = InboxFilePolicy.detectMimeType(entry.name) { ext ->
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+    }
+    return try {
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", entry.file)
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(Intent.createChooser(sendIntent, "分享 ${entry.name}"))
+        null
+    } catch (t: Throwable) {
+        "分享失败: ${t.message ?: "unknown"}"
+    }
+}
+
+private fun saveInboxFileToDownloads(ctx: Context, entry: InboxFileEntry): String {
+    if (!entry.file.exists()) return "文件不存在: ${entry.name}"
+    val mime = InboxFilePolicy.detectMimeType(entry.name) { ext ->
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+    }
+    return try {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val resolver = ctx.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, entry.name)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return "保存到下载目录失败"
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(entry.file).use { input ->
+                        input.copyTo(out)
+                    }
+                } ?: return "写入下载目录失败"
+                val done = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(uri, done, null, null)
+                "已保存至下载目录: ${entry.name}"
+            } catch (t: Throwable) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Throwable) {
+                }
+                "保存失败: ${t.message ?: "unknown"}"
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            downloadsDir.mkdirs()
+            val existing = downloadsDir.list()?.toSet().orEmpty()
+            val outName = InboxFilePolicy.resolveUniqueDownloadName(existing, entry.name)
+            val dst = File(downloadsDir, outName)
+            FileInputStream(entry.file).use { input ->
+                FileOutputStream(dst).use { out ->
+                    input.copyTo(out)
+                }
+            }
+            "已保存至下载目录: $outName"
+        }
+    } catch (t: Throwable) {
+        "保存到下载目录失败: ${t.message ?: "权限或存储不可用"}"
     }
 }
 

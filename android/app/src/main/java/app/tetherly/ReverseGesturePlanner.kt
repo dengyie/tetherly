@@ -55,6 +55,23 @@ object ReverseGesturePlanner {
     const val WHEEL_MAX_DETENTS = 12
     const val MAX_STROKE_POINTS = 24
 
+    const val DEVICE_ACTION_BACK = 1
+    const val DEVICE_ACTION_HOME = 2
+    const val DEVICE_ACTION_RECENTS = 3
+    const val DEVICE_ACTION_NOTIFICATIONS = 4
+
+    /**
+     * Canonical mapping from remote mouse button bitmask (`2=Right, 4=Middle, 8=X1, 16=X2`)
+     * to Android device navigation action, shared between Accessibility and Pro dispatchers.
+     */
+    fun mouseButtonToDeviceAction(mask: Int): Int? = when (mask) {
+        2 -> DEVICE_ACTION_BACK
+        4 -> DEVICE_ACTION_HOME
+        8 -> DEVICE_ACTION_RECENTS
+        16 -> DEVICE_ACTION_NOTIFICATIONS
+        else -> null
+    }
+
     fun normToPx(nx: Int, ny: Int, width: Int, height: Int): PointPx {
         val maxX = (width - 1).coerceAtLeast(1).toFloat()
         val maxY = (height - 1).coerceAtLeast(1).toFloat()
