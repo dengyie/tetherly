@@ -196,9 +196,33 @@ export function parsePhoneMirrorHash(hash: string): {
   return { isMirror: true, peerId, peerName, autoAttach };
 }
 
+export function computePhoneMirrorMaxBounds(
+  chromeH: number,
+  screen?: { availWidth?: number; availHeight?: number } | null,
+): { maxWidth: number; maxHeight: number } {
+  const safeChrome = Number.isFinite(chromeH) ? Math.max(0, Math.round(chromeH)) : 0;
+  const src = screen === undefined && typeof window !== "undefined" ? window.screen : screen;
+  const availW =
+    src && typeof src.availWidth === "number" && Number.isFinite(src.availWidth) && src.availWidth > 0
+      ? src.availWidth
+      : 0;
+  const availH =
+    src && typeof src.availHeight === "number" && Number.isFinite(src.availHeight) && src.availHeight > 0
+      ? src.availHeight
+      : 0;
+  const maxWidth =
+    availW > 0 ? Math.max(MIN_CONTENT_W, Math.min(MAX_CONTENT_W, Math.floor(availW * 0.88))) : MAX_CONTENT_W;
+  const maxHeight =
+    availH > 0
+      ? Math.max(MIN_CONTENT_H, Math.min(MAX_CONTENT_H, Math.floor(availH * 0.88) - safeChrome))
+      : MAX_CONTENT_H;
+  return { maxWidth, maxHeight };
+}
+
 /**
  * Compute total window `(width, height)` locked to `videoW / videoH` inside content bounds
- * `minW=240, maxW=1440, minH=240, maxH=960`, adding `chromeH` for total window height.
+ * `minW=240, maxW=1440 (or custom maxBounds), minH=240, maxH=960 (or custom maxBounds)`,
+ * adding `chromeH` for total window height.
  */
 export function computeAspectLockedWindowSize(
   videoW: number,
@@ -207,8 +231,17 @@ export function computeAspectLockedWindowSize(
   requestedH: number,
   chromeH: number,
   basis: "width" | "height" | "auto",
+  maxBounds?: { maxWidth?: number; maxHeight?: number },
 ): { width: number; height: number } {
   const safeChrome = Number.isFinite(chromeH) ? Math.max(0, Math.round(chromeH)) : 0;
+  const maxW =
+    maxBounds?.maxWidth !== undefined && Number.isFinite(maxBounds.maxWidth)
+      ? Math.max(MIN_CONTENT_W, Math.round(maxBounds.maxWidth))
+      : MAX_CONTENT_W;
+  const maxH =
+    maxBounds?.maxHeight !== undefined && Number.isFinite(maxBounds.maxHeight)
+      ? Math.max(MIN_CONTENT_H, Math.round(maxBounds.maxHeight))
+      : MAX_CONTENT_H;
   const reqW = Number.isFinite(requestedW) && requestedW > 0 ? requestedW : 420;
   const reqCH =
     Number.isFinite(requestedH) && requestedH > safeChrome
@@ -217,8 +250,8 @@ export function computeAspectLockedWindowSize(
 
   if (!(videoW > 0) || !(videoH > 0)) {
     return {
-      width: clamp(Math.round(reqW), MIN_CONTENT_W, MAX_CONTENT_W),
-      height: clamp(Math.round(reqCH), MIN_CONTENT_H, MAX_CONTENT_H) + safeChrome,
+      width: clamp(Math.round(reqW), MIN_CONTENT_W, maxW),
+      height: clamp(Math.round(reqCH), MIN_CONTENT_H, maxH) + safeChrome,
     };
   }
 
@@ -227,10 +260,10 @@ export function computeAspectLockedWindowSize(
   let ch: number;
 
   if (basis === "width") {
-    cw = clamp(reqW, MIN_CONTENT_W, MAX_CONTENT_W);
+    cw = clamp(reqW, MIN_CONTENT_W, maxW);
     ch = cw / aspect;
   } else if (basis === "height") {
-    ch = clamp(reqCH, MIN_CONTENT_H, MAX_CONTENT_H);
+    ch = clamp(reqCH, MIN_CONTENT_H, maxH);
     cw = ch * aspect;
   } else {
     const s = Math.min(reqW / videoW, reqCH / videoH);
@@ -239,12 +272,12 @@ export function computeAspectLockedWindowSize(
   }
 
   // Enforce upper bounds while preserving aspect ratio
-  if (cw > MAX_CONTENT_W) {
-    cw = MAX_CONTENT_W;
+  if (cw > maxW) {
+    cw = maxW;
     ch = cw / aspect;
   }
-  if (ch > MAX_CONTENT_H) {
-    ch = MAX_CONTENT_H;
+  if (ch > maxH) {
+    ch = maxH;
     cw = ch * aspect;
   }
 
@@ -259,19 +292,60 @@ export function computeAspectLockedWindowSize(
   }
 
   // Final upper cap in case lower-bound expansion exceeded max bounds
-  if (cw > MAX_CONTENT_W) {
-    cw = MAX_CONTENT_W;
+  if (cw > maxW) {
+    cw = maxW;
     ch = cw / aspect;
   }
-  if (ch > MAX_CONTENT_H) {
-    ch = MAX_CONTENT_H;
+  if (ch > maxH) {
+    ch = maxH;
     cw = ch * aspect;
   }
 
   return {
-    width: clamp(Math.round(cw), MIN_CONTENT_W, MAX_CONTENT_W),
-    height: clamp(Math.round(ch), MIN_CONTENT_H, MAX_CONTENT_H) + safeChrome,
+    width: clamp(Math.round(cw), MIN_CONTENT_W, maxW),
+    height: clamp(Math.round(ch), MIN_CONTENT_H, maxH) + safeChrome,
   };
+}
+
+/**
+ * Compute next aspect-locked PhoneMirror window size on initial video stream,
+ * portrait-landscape orientation flip (preserving current content scale), or
+ * same-orientation aspect adjustment, clamped within 88% available screen area.
+ */
+export function computePhoneMirrorResize(opts: {
+  videoW: number;
+  videoH: number;
+  prevVideoW: number;
+  prevVideoH: number;
+  curWinW: number;
+  curWinH: number;
+  chromeH: number;
+  screen?: { availWidth?: number; availHeight?: number } | null;
+}): { width: number; height: number } {
+  const safeChrome = Number.isFinite(opts.chromeH) ? Math.max(0, Math.round(opts.chromeH)) : 0;
+  const bounds = computePhoneMirrorMaxBounds(safeChrome, opts.screen);
+  const curW = opts.curWinW > 0 ? opts.curWinW : 360;
+  const curH = opts.curWinH > safeChrome ? opts.curWinH : 824;
+
+  if (opts.prevVideoW === 0 || opts.prevVideoH === 0) {
+    const defaultW = opts.videoH >= opts.videoW ? Math.max(curW, 380) : Math.max(curW, 760);
+    const defaultH = opts.videoH >= opts.videoW ? Math.max(curH, 760) : Math.max(curH, 460);
+    return computeAspectLockedWindowSize(opts.videoW, opts.videoH, defaultW, defaultH, safeChrome, "auto", bounds);
+  }
+  if ((opts.prevVideoW > opts.prevVideoH) !== (opts.videoW > opts.videoH)) {
+    const curContentW = Math.max(MIN_CONTENT_W, curW);
+    const curContentH = Math.max(MIN_CONTENT_H, curH - safeChrome);
+    return computeAspectLockedWindowSize(
+      opts.videoW,
+      opts.videoH,
+      curContentH,
+      curContentW + safeChrome,
+      safeChrome,
+      "auto",
+      bounds,
+    );
+  }
+  return computeAspectLockedWindowSize(opts.videoW, opts.videoH, curW, curH, safeChrome, "width", bounds);
 }
 
 /**

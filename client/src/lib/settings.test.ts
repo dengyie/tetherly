@@ -5,6 +5,8 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { describe, expect, it } from "vitest";
 import Settings from "../routes/Settings.svelte";
 import { Api } from "./api/client";
+import { classifyRelayEndpoint, hasRelayTokenConfigured, toggleRelayTlsAddr } from "./relay";
+import { isUpdateTerminalTransition, patchUpdateStatusFromEvent } from "./updateStatus";
 import { MockTransport } from "./transport/mock";
 import type { Settings as SettingsData } from "./api/gen/api";
 import type { Transport } from "./transport/transport";
@@ -331,5 +333,147 @@ describe("settings page", () => {
     });
 
     await waitFor(() => expect(screen.getByRole("progressbar")).toBeTruthy());
+  });
+
+  it("classifies relay TLS vs plaintext TCP, warns when plaintext uses a token, and converts to relay+tls://", async () => {
+    expect(classifyRelayEndpoint("relay.example.com:45721")).toEqual({
+      configured: true,
+      transport: "plaintext",
+      hostPort: "relay.example.com:45721",
+    });
+    expect(classifyRelayEndpoint("relay+tls://relay.example.com:45722")).toEqual({
+      configured: true,
+      transport: "tls",
+      scheme: "relay+tls",
+      hostPort: "relay.example.com:45722",
+    });
+    expect(toggleRelayTlsAddr("relay.example.com:45721")).toBe("relay+tls://relay.example.com:45722");
+    expect(toggleRelayTlsAddr("relay+tls://relay.example.com:45722")).toBe("relay.example.com:45721");
+    expect(toggleRelayTlsAddr("http://bad.example.com:45721")).toBe("relay+tls://bad.example.com:45722");
+    expect(hasRelayTokenConfigured({ has_token: false }, "  ")).toBe(false);
+    expect(hasRelayTokenConfigured({ has_token: true }, "")).toBe(true);
+
+    const t = new MockTransport((method, path, body) => {
+      if (method === "GET" && path === "/api/v1/relay") {
+        return {
+          enabled: true,
+          addr: "relay.example.com:45721",
+          has_token: true,
+          connected: true,
+          last_error: null,
+        };
+      }
+      if (method === "PATCH" && path === "/api/v1/relay") {
+        const p = body as { addr?: string };
+        return {
+          enabled: true,
+          addr: p.addr ?? "relay+tls://relay.example.com:45722",
+          has_token: true,
+          connected: true,
+          last_error: null,
+        };
+      }
+      return {};
+    });
+
+    render(Settings, { data: settings(), api: new Api(t), transport: t });
+    await fireEvent.click(screen.getByRole("tab", { name: /网络与中继/ }));
+
+    expect(await screen.findByTestId("relay-transport-badge")).toBeTruthy();
+    expect(screen.getByTestId("relay-transport-badge").textContent?.trim()).toBe("明文 TCP");
+    expect(screen.getByTestId("relay-plaintext-token-warning")).toBeTruthy();
+
+    await fireEvent.click(screen.getByTestId("relay-tls-toggle"));
+    const addrInput = screen.getByLabelText("中继服务器地址") as HTMLInputElement;
+    expect(addrInput.value).toBe("relay+tls://relay.example.com:45722");
+    expect(screen.getByTestId("relay-transport-badge").textContent?.trim()).toBe("TLS 1.3");
+    expect(screen.queryByTestId("relay-plaintext-token-warning")).toBeNull();
+
+    await fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({
+        method: "PATCH",
+        path: "/api/v1/relay",
+        body: { addr: "relay+tls://relay.example.com:45722" },
+      }),
+    );
+  });
+
+  it("patches update status directly from update_status_changed SSE without GET storm during download", async () => {
+    expect(isUpdateTerminalTransition("downloading", "downloading")).toBe(false);
+    expect(isUpdateTerminalTransition("downloading", "verifying")).toBe(false);
+    expect(isUpdateTerminalTransition("downloading", "up_to_date")).toBe(true);
+    expect(isUpdateTerminalTransition("downloading", "error")).toBe(true);
+
+    let phase = "downloading";
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/system/update") {
+        return {
+          repo: "dengyie/tetherly",
+          current_version: "0.6.5",
+          phase,
+          auto_check: true,
+          auto_install: true,
+          check_interval_secs: 21600,
+          can_self_update: true,
+          update_available: phase !== "up_to_date",
+          latest_tag: "v0.6.6",
+          latest_version: "0.6.6",
+          active_asset: "tetherly-windows-x86_64.exe",
+          bytes_downloaded: 1024 * 1024,
+          bytes_total: 10 * 1024 * 1024,
+        };
+      }
+      return {};
+    });
+
+    render(Settings, { data: settings(), api: new Api(t), transport: t });
+    await fireEvent.click(screen.getByRole("tab", { name: /维护与更新/ }));
+    await waitFor(() => expect(screen.getByRole("progressbar")).toBeTruthy());
+    expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/system/update")).toHaveLength(1);
+
+    // Emit 10 rapid 250ms-style download progress SSE ticks
+    for (let i = 2; i <= 10; i += 1) {
+      t.emit({
+        id: i,
+        type: "diagnostic",
+        data: {
+          kind: "update_status_changed",
+          payload: {
+            phase: "downloading",
+            latest_tag: "v0.6.6",
+            latest_version: "0.6.6",
+            update_available: true,
+            bytes_downloaded: i * 1024 * 1024,
+            bytes_total: 10 * 1024 * 1024,
+          },
+        },
+      });
+    }
+    await waitFor(() => expect(screen.getByText(/10\.0 MB \/ 10\.0 MB/)).toBeTruthy());
+    // Still only the initial 1 GET!
+    expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/system/update")).toHaveLength(1);
+
+    // Terminal transition triggers exactly 1 refresh GET for full metadata
+    phase = "up_to_date";
+    t.emit({
+      id: 11,
+      type: "diagnostic",
+      data: {
+        kind: "update_status_changed",
+        payload: {
+          phase: "up_to_date",
+          latest_tag: "v0.6.6",
+          latest_version: "0.6.6",
+          update_available: false,
+          bytes_downloaded: 10 * 1024 * 1024,
+          bytes_total: 10 * 1024 * 1024,
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/system/update")).toHaveLength(2),
+    );
+    expect(patchUpdateStatusFromEvent(null, { phase: "downloading" })).toBeNull();
   });
 });

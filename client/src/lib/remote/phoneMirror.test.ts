@@ -3,6 +3,8 @@ import { WheelAccumulator } from "./keymap";
 import {
   buildPinchTouchEvents,
   computeAspectLockedWindowSize,
+  computePhoneMirrorMaxBounds,
+  computePhoneMirrorResize,
   DEVICE_ACTION,
   isMobilePlatform,
   loadPhoneMirrorSensitivity,
@@ -208,5 +210,64 @@ describe("phoneMirror helpers", () => {
     expect(
       scalePhoneDragPoint({ x: 9000, y: 1000 }, { x: 10000, y: 0 }, 1.5),
     ).toEqual({ x: 10000, y: 0 });
+  });
+
+  it("clamps PhoneMirror max bounds to 88% of screen.availWidth/availHeight for high-DPI 1080p", () => {
+    // Fallback when screen dimensions are 0 (e.g. default jsdom)
+    expect(computePhoneMirrorMaxBounds(80, { availWidth: 0, availHeight: 0 })).toEqual({
+      maxWidth: 1440,
+      maxHeight: 960,
+    });
+
+    // 1920x1080 @ 150% DPI scaling -> logical screen ~1280x693
+    const dpi150 = computePhoneMirrorMaxBounds(80, { availWidth: 1280, availHeight: 693 });
+    expect(dpi150).toEqual({
+      maxWidth: Math.floor(1280 * 0.88),
+      maxHeight: Math.floor(693 * 0.88) - 80,
+    });
+    expect(dpi150.maxHeight + 80).toBeLessThanOrEqual(Math.floor(693 * 0.88));
+  });
+
+  it("preserves user scale on portrait-landscape orientation flip and respects DPI clamp", () => {
+    // User resized portrait window to scaled content ~270x480 + 80 chrome = 270x560 on large screen
+    const toLandscape = computePhoneMirrorResize({
+      videoW: 1920,
+      videoH: 1080,
+      prevVideoW: 1080,
+      prevVideoH: 1920,
+      curWinW: 270,
+      curWinH: 560,
+      chromeH: 80,
+      screen: { availWidth: 2560, availHeight: 1400 },
+    });
+    // Preserves ~270px scaled height -> width ~480, total height 270+80=350 (NOT snapped back to 780x440!)
+    expect(toLandscape).toEqual({ width: 480, height: 350 });
+
+    // Flipping back to portrait from scaled landscape preserves ~270x480
+    const backToPortrait = computePhoneMirrorResize({
+      videoW: 1080,
+      videoH: 1920,
+      prevVideoW: 1920,
+      prevVideoH: 1080,
+      curWinW: toLandscape.width,
+      curWinH: toLandscape.height,
+      chromeH: 80,
+      screen: { availWidth: 2560, availHeight: 1400 },
+    });
+    expect(backToPortrait).toEqual({ width: 270, height: 560 });
+
+    // 1080p @ 150% DPI clamp constrains initial portrait window within 88% availHeight
+    const initial150 = computePhoneMirrorResize({
+      videoW: 1080,
+      videoH: 1920,
+      prevVideoW: 0,
+      prevVideoH: 0,
+      curWinW: 380,
+      curWinH: 800,
+      chromeH: 80,
+      screen: { availWidth: 1280, availHeight: 693 },
+    });
+    expect(initial150.height).toBeLessThanOrEqual(Math.floor(693 * 0.88));
+    expect(initial150.width).toBeGreaterThanOrEqual(240);
   });
 });

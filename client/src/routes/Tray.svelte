@@ -229,7 +229,11 @@
   }
 
   async function openTrayPairCard() {
-    trayPairBaselineIds = new Set(online.map((d) => d.id));
+    trayPairBaselineIds = new Set(
+      [...devices.byId.values()]
+        .filter((d) => d.trusted && !d.blocked)
+        .map((d) => d.id),
+    );
     trayPairOpen = true;
     reportHeight();
     if (!api || link !== "live" || trayPinBusy) return;

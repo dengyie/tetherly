@@ -267,5 +267,66 @@ describe("remote shared controllers (fileDrop & videoStream)", () => {
     stream.resetMetrics({ resetWebcodecsFallback: true });
     expect(stream.frameSeq).toBe(0);
     expect(stream.webcodecsFallback).toBe(false);
+    expect(stream.frameFreezeRecovering).toBe(false);
+  });
+
+  it("createRemoteVideoStream startFreezeWatchdog detects >4s freeze, zeroes FPS, requests 1 keyframe, and clears on frame", async () => {
+    vi.useFakeTimers();
+    try {
+      let frameResolvers: Array<(pkt: Uint8Array) => void> = [];
+      const screenKeyframe = vi.fn().mockResolvedValue({ ok: true });
+      const stream = createRemoteVideoStream({
+        getApi: () =>
+          ({
+            fetchScreenFrame: () =>
+              new Promise<Uint8Array>((resolve) => {
+                frameResolvers.push(resolve);
+              }),
+            screenKeyframe,
+          }) as never,
+      });
+
+      const canvas = document.createElement("canvas");
+      vi.spyOn(canvas, "getContext").mockReturnValue({
+        createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+        putImageData: vi.fn(),
+        clearRect: vi.fn(),
+      } as unknown as CanvasRenderingContext2D);
+
+      const stopWatchdog = stream.startFreezeWatchdog();
+      const stopPump = stream.startPump({
+        canvas,
+        peerId: "peer-freeze",
+        useH264: false,
+        isActive: () => true,
+      });
+
+      await vi.advanceTimersByTimeAsync(10);
+      frameResolvers.shift()!(makeRgbaPacket(1));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(stream.frameSeq).toBe(1);
+      expect(stream.frameFreezeRecovering).toBe(false);
+
+      // Advance past 4000ms freeze threshold without new frames
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(stream.frameFreezeRecovering).toBe(true);
+      expect(stream.measuredFps).toBe(0);
+      expect(screenKeyframe).toHaveBeenCalledTimes(1);
+
+      // Additional seconds while stalled do not spam keyframe requests
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(screenKeyframe).toHaveBeenCalledTimes(1);
+
+      // Next delivered frame clears freeze recovery state
+      frameResolvers.shift()!(makeRgbaPacket(2));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(stream.frameSeq).toBe(2);
+      expect(stream.frameFreezeRecovering).toBe(false);
+
+      stopPump();
+      stopWatchdog();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

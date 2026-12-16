@@ -50,6 +50,8 @@
     takePendingNav,
   } from "./lib/shell/bridge";
   import { parsePhoneMirrorHash } from "./lib/remote/phoneMirror";
+  import type { PairingDialPrefill } from "./lib/pairing";
+  import { isUpdateTerminalTransition, patchUpdateStatusFromEvent } from "./lib/updateStatus";
   import { formatOfflineReason, lastSeq, linkDetail, linkState, subscribeLinkDetail } from "./lib/stores/link";
   import { applyEvent, applySnapshot, deviceDisplayName, initialDevices, type DevicesState } from "./lib/stores/devices";
   import { applyEvent as sysEvent, applySnapshot as sysSnapshot, initialSystem, type SystemState } from "./lib/stores/system";
@@ -139,6 +141,10 @@
   let layoutTick = $state(0);
   let relayTick = $state(0);
   let updateTick = $state(0);
+  let displaysTick = $state(0);
+  let updateEventSeq = 0;
+  let updateEvent = $state<{ seq: number; payload: unknown } | null>(null);
+  let updateFetchInFlight = false;
   let updateInfo = $state<UpdateStatus | null>(null);
   let updateBannerDismissed = $state(false);
   let settingsInitialTab = $state<string | undefined>(undefined);
@@ -163,6 +169,7 @@
   let shortcutsOpen = $state(false);
   let pairModalOpen = $state(false);
   let pairModalTab = $state<"scan" | "dial">("scan");
+  let pairModalPrefill = $state<PairingDialPrefill | null>(null);
   let hotkeysData = $state<HotkeysConfigDto | null>(null);
   const coreChanged: Record<CoreSlice, number> = { system: 0, devices: 0, pairing: 0, input: 0 };
 
@@ -181,8 +188,9 @@
     }
   }
 
-  function openPairing(tab: "scan" | "dial" = "scan") {
+  function openPairing(tab: "scan" | "dial" = "scan", prefill: PairingDialPrefill | null = null) {
     pairModalTab = tab;
+    pairModalPrefill = prefill;
     pairModalOpen = true;
     mobileNavOpen = false;
   }
@@ -356,10 +364,17 @@
     if (!target) return;
     if (target.route === "remote") {
       openRemote(target.peer);
-    } else if (target.route === "pair") {
-      openPairing("scan");
-    } else if (target.route === "pair-dial") {
-      openPairing("dial");
+    } else if (target.route === "pair" || target.route === "pair-dial") {
+      const hasPrefill = Boolean(target.addrs || target.port || target.pin || target.name);
+      const prefill: PairingDialPrefill | null = hasPrefill
+        ? {
+            ...(target.addrs ? { addrs: target.addrs } : {}),
+            ...(target.port ? { port: target.port } : {}),
+            ...(target.pin ? { pin: target.pin } : {}),
+            ...(target.name ? { name: target.name } : {}),
+          }
+        : null;
+      openPairing(target.route === "pair-dial" || hasPrefill ? "dial" : "scan", prefill);
     } else if (nav.some((n) => n.id === target.route)) {
       page = target.route as Page;
       mobileNavOpen = false;
@@ -667,8 +682,21 @@
           } else if (diag.kind === "relay_status") {
             relayTick += 1;
           } else if (diag.kind === "update_status_changed") {
-            updateTick += 1;
-            if (!isTrayPanel && api) {
+            updateEventSeq += 1;
+            updateEvent = { seq: updateEventSeq, payload: diag.payload ?? null };
+            const prevPhase = updateInfo?.phase;
+            const patched = patchUpdateStatusFromEvent(updateInfo, diag.payload);
+            if (patched) {
+              updateInfo = patched;
+            }
+            if (
+              !isTrayPanel &&
+              !isPhoneMirror &&
+              api &&
+              !updateFetchInFlight &&
+              (updateInfo === null || isUpdateTerminalTransition(prevPhase, patched?.phase))
+            ) {
+              updateFetchInFlight = true;
               void api
                 .updateStatus()
                 .then((st) => {
@@ -676,7 +704,10 @@
                     updateInfo = st;
                   }
                 })
-                .catch(() => {});
+                .catch(() => {})
+                .finally(() => {
+                  updateFetchInFlight = false;
+                });
             }
           } else if (
             diag.kind === "remote_session" &&
@@ -691,6 +722,8 @@
             }
           } else if (diag.kind === "airplay_status" && payload && payload.running === false) {
             clearAirPlayMirrorSessions();
+          } else if (diag.kind === "screen_state_changed" && payload && payload.state === "displays_updated") {
+            displaysTick += 1;
           } else if (diag.kind === "screen_state_changed" && payload && payload.state === "idle") {
             if (typeof payload.session_id === "string" && payload.session_id) {
               handledMirrorSessionIds.delete(payload.session_id);
@@ -1155,6 +1188,7 @@
               linkState={$linkState}
               linkDetail={$linkDetail}
               initialPeer={pendingRemotePeer}
+              {displaysTick}
               onPeerConsumed={() => (pendingRemotePeer = null)}
               onActiveChange={(active: boolean) => {
                 remoteSessionActive = active;
@@ -1175,6 +1209,7 @@
               platform={system.system?.platform ?? null}
               {relayTick}
               {updateTick}
+              {updateEvent}
               initialTab={settingsInitialTab}
               onInitialTabConsumed={() => (settingsInitialTab = undefined)}
             />
@@ -1192,10 +1227,12 @@
       <PairingModal
         bind:open={pairModalOpen}
         initialTab={pairModalTab}
+        prefill={pairModalPrefill}
         {devices}
         {pairing}
         link={$linkState}
         {api}
+        onclose={() => (pairModalPrefill = null)}
         onOpenDevice={openDeviceDetail}
         onOpenPhoneMirror={(d) =>
           void openPhoneMirrorWindow({

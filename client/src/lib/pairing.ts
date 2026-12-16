@@ -1,5 +1,12 @@
 import type { DialRequest } from "./api/gen/api";
 
+export type PairingDialPrefill = {
+  addrs?: string;
+  port?: string;
+  pin?: string;
+  name?: string;
+};
+
 export function normalizeDialRequest(rawTarget: string, rawPin: string): DialRequest {
   const t = rawTarget.trim();
   const cleanedPin = rawPin.replace(/\s+/g, "");
@@ -11,6 +18,33 @@ export function normalizeDialRequest(rawTarget: string, rawPin: string): DialReq
     return { addr: t, peer: null, pin };
   }
   return { addr: null, peer: t, pin };
+}
+
+/**
+ * Format deep-link `addrs` (comma-separated candidates) + optional `port`
+ * into a pre-filled manual dial target without losing IPv6 brackets or explicit ports.
+ */
+export function buildPairDialTarget(addrs?: string | null, port?: string | null): string {
+  const first = (addrs ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .find(Boolean);
+  if (!first) return "";
+  const cleanPort = (port ?? "").trim().replace(/[^\d]/g, "");
+  if (!cleanPort) return first;
+  // Already bracketed IPv6 with port `[::1]:45717`
+  if (/^\[[^\]]+\]:\d+$/.test(first)) return first;
+  // Already IPv4 / host with explicit port `host:45717` (only one colon)
+  if (!first.startsWith("[") && /^[^:\s]+:\d+$/.test(first)) return first;
+  // Bare IPv6 address (multiple colons, not bracketed)
+  if (!first.startsWith("[") && first.includes(":")) {
+    return `[${first}]:${cleanPort}`;
+  }
+  // Bracketed IPv6 without port
+  if (/^\[[^\]]+\]$/.test(first)) {
+    return `${first}:${cleanPort}`;
+  }
+  return `${first}:${cleanPort}`;
 }
 
 /** Return whether a pairing URI embeds the shared relay credential. */

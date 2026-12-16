@@ -2376,4 +2376,288 @@ describe("app flows over MockTransport", () => {
       vi.useRealTimers();
     }
   });
+
+  it("PairingModal baselines ALL trusted peers (offline included) so waking laptop does not trigger false-positive banner, and pre-fills deep link without auto-dialing", async () => {
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    let pendingNav: string | null = "tetherly://pair?addrs=10.0.0.15&port=45718&pin=87654321&name=Studio-PC";
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string) => {
+          if (cmd === "link_state") return "live" as T;
+          if (cmd === "take_pending_nav") {
+            const out = pendingNav;
+            pendingNav = null;
+            return out as T;
+          }
+          return {} as T;
+        },
+      },
+      event: { listen: () => Promise.resolve(() => {}) },
+    };
+
+    try {
+      const t = new MockTransport((method, path, body) => {
+        if (method === "POST" && path === "/api/v1/pairing/dial") {
+          return { ok: true, addr: (body as { addr?: string })?.addr ?? "10.0.0.15:45718" };
+        }
+        return {};
+      });
+      location.hash = "";
+      const view = render(App, { transport: t });
+      t.setLinkState("live");
+      const offlineLaptop = device("d_offline", "OldLaptop", { online: false, trusted: true });
+      t.emit({ id: 1, type: "snapshot", data: snapshot([offlineLaptop]) });
+
+      // Deep link opens PairingModal on "dial" pre-filled with addrs:port + pin + name context, NEVER auto-dialing
+      await waitFor(() => expect(screen.getByTestId("pairing-modal")).toBeTruthy());
+      const targetInput = (await screen.findByLabelText("弹窗对端地址或设备 ID")) as HTMLInputElement;
+      const pinInput = screen.getByLabelText("弹窗配对 PIN 码") as HTMLInputElement;
+      expect(targetInput.value).toBe("10.0.0.15:45718");
+      expect(pinInput.value).toBe("87654321");
+      expect(screen.getByText(/Studio-PC/)).toBeTruthy();
+      expect(t.calls.some((c) => c.path === "/api/v1/pairing/dial")).toBe(false);
+
+      // Already-paired offline trusted laptop waking up while modal open must NOT show false-positive paired banner
+      t.emit({
+        id: 2,
+        type: "device.updated",
+        data: device("d_offline", "OldLaptop", { online: true, trusted: true }),
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(screen.queryByTestId("pairing-modal-success")).toBeNull();
+
+      // Explicit user submit dials and newly paired peer triggers completion banner
+      await fireEvent.click(screen.getByRole("button", { name: "发起配对连接" }));
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/pairing/dial",
+          body: { addr: "10.0.0.15:45718", peer: null, pin: "87654321" },
+        }),
+      );
+      t.emit({
+        id: 3,
+        type: "device.updated",
+        data: device("d_studio", "Studio-PC", { online: true, trusted: true, addr: "10.0.0.15" }),
+      });
+      const success = await screen.findByTestId("pairing-modal-success");
+      expect(success.textContent).toContain("Studio-PC");
+      view.unmount();
+    } finally {
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
+
+  it("App patches updateInfo from update_status_changed SSE ticks without duplicate /api/v1/system/update GET storm", async () => {
+    vi.useFakeTimers();
+    try {
+      let phase = "downloading";
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/system/update") {
+          return {
+            repo: "dengyie/tetherly",
+            current_version: "0.6.5",
+            phase,
+            auto_check: true,
+            auto_install: true,
+            check_interval_secs: 21600,
+            can_self_update: true,
+            update_available: true,
+            latest_tag: "v0.6.6",
+            latest_version: "0.6.6",
+            bytes_downloaded: 1024,
+            bytes_total: 10240,
+          };
+        }
+        return {};
+      });
+      location.hash = "";
+      const view = render(App, { transport: t });
+      t.setLinkState("live");
+      t.emit({ id: 1, type: "snapshot", data: snapshot([]) });
+
+      // Initial update probe fires at 1500ms
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/system/update")).toHaveLength(1);
+
+      // 8 download progress SSE ticks -> ZERO duplicate GET /api/v1/system/update requests
+      for (let i = 2; i <= 9; i += 1) {
+        t.emit({
+          id: i,
+          type: "diagnostic",
+          data: {
+            kind: "update_status_changed",
+            payload: {
+              phase: "downloading",
+              latest_tag: "v0.6.6",
+              latest_version: "0.6.6",
+              update_available: true,
+              bytes_downloaded: i * 1024,
+              bytes_total: 10240,
+            },
+          },
+        });
+      }
+      await vi.advanceTimersByTimeAsync(50);
+      expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/system/update")).toHaveLength(1);
+
+      // Terminal phase change fires one refresh GET
+      phase = "available";
+      t.emit({
+        id: 10,
+        type: "diagnostic",
+        data: {
+          kind: "update_status_changed",
+          payload: {
+            phase: "available",
+            latest_tag: "v0.6.6",
+            latest_version: "0.6.6",
+            update_available: true,
+            bytes_downloaded: 10240,
+            bytes_total: 10240,
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/system/update")).toHaveLength(2);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("PhoneMirror supports Quick Settings (5), Clipboard Sync, Preset switching, telemetry, !audioAvailable disable + frames_rx indicator, keyframe refresh, and drop progress", async () => {
+    const prevHash = location.hash;
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    let audioAvail = true;
+    let resolveStage!: (files: unknown[]) => void;
+    let dragHandler: ((e: { payload: { type: string; paths?: string[] } }) => void) | null = null;
+    location.hash = "#phone-mirror&peer=android-2&name=Pixel9&attach=1";
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string) => {
+          if (cmd === "stage_send_files") {
+            return await new Promise<T>((res) => {
+              resolveStage = res as (files: unknown[]) => void;
+            });
+          }
+          return {} as T;
+        },
+      },
+      event: {
+        listen() {
+          return Promise.resolve(() => {});
+        },
+      },
+      webview: {
+        getCurrentWebview: () => ({
+          onDragDropEvent(handler: (e: { payload: { type: string; paths?: string[] } }) => void) {
+            dragHandler = handler;
+            return Promise.resolve(() => {
+              dragHandler = null;
+            });
+          },
+        }),
+      },
+    };
+    try {
+      let preset = "smooth";
+      const t = new MockTransport((method, path, body) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_android_2",
+            peer_id: "android-2",
+            allow_control: true,
+            preset,
+            codec: "zstd",
+            rtt_ms: 12,
+            rx_frames: 10,
+            rx_bytes: 2048,
+          };
+        }
+        if (method === "GET" && path === "/api/v1/remote/session/audio") {
+          return {
+            enabled: audioAvail,
+            muted: false,
+            available: audioAvail,
+            backend: audioAvail ? "wasapi" : "unsupported",
+            frames_tx: 0,
+            frames_rx: audioAvail ? 15 : 0,
+          };
+        }
+        if (method === "PATCH" && path === "/api/v1/remote/session/preset") {
+          preset = (body as { preset?: string })?.preset ?? preset;
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_android_2",
+            peer_id: "android-2",
+            allow_control: true,
+            preset,
+          };
+        }
+        return { ok: true, sent: 1 };
+      });
+
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      await waitFor(() => expect(screen.getByTestId("mirror-telemetry-badge")).toBeTruthy());
+      expect(screen.getByTestId("mirror-telemetry-badge").textContent).toContain("12ms");
+      await waitFor(() => expect(screen.getByTestId("mirror-audio-active-dot")).toBeTruthy());
+
+      // Quick Settings action (5)
+      await fireEvent.click(screen.getByRole("button", { name: "快捷设置" }));
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/remote/session/input",
+          body: { events: [{ kind: "device_action", action: DEVICE_ACTION.QUICK_SETTINGS }] },
+        }),
+      );
+
+      // Clipboard Sync
+      await fireEvent.click(screen.getByTestId("mirror-clip-sync"));
+      await waitFor(() => expect(t.calls.some((c) => c.path === "/api/v1/clip/sync")).toBe(true));
+
+      // Quality Preset selector
+      const presetSelect = screen.getByTestId("mirror-preset-select") as HTMLSelectElement;
+      await fireEvent.change(presetSelect, { target: { value: "sharp" } });
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "PATCH",
+          path: "/api/v1/remote/session/preset",
+          body: { preset: "sharp" },
+        }),
+      );
+
+      // Manual keyframe refresh
+      const kfBefore = t.calls.filter((c) => c.path === "/api/v1/screen/keyframe").length;
+      await fireEvent.click(screen.getByTestId("mirror-refresh-btn"));
+      await waitFor(() =>
+        expect(t.calls.filter((c) => c.path === "/api/v1/screen/keyframe").length).toBeGreaterThan(kfBefore),
+      );
+
+      // Drop progress overlay while staging files
+      await waitFor(() => expect(dragHandler).not.toBeNull());
+      dragHandler!({ payload: { type: "drop", paths: ["C:\\temp\\app.apk"] } });
+      await waitFor(() => expect(screen.getByTestId("mirror-drop-progress")).toBeTruthy());
+      resolveStage([{ name: "app.apk", staged_rel: "1_app.apk", size: 512 }]);
+      await waitFor(() => expect(screen.queryByTestId("mirror-drop-progress")).toBeNull());
+      view.unmount();
+
+      // Re-mount with available=false -> mute button disabled with clear tooltip
+      audioAvail = false;
+      const view2 = render(PhoneMirror, { api: new Api(t), transport: t });
+      const muteBtn2 = (await screen.findByTestId("mirror-audio-mute")) as HTMLButtonElement;
+      await waitFor(() => expect(muteBtn2.disabled).toBe(true));
+      expect(muteBtn2.title).toContain("音频不可用");
+      view2.unmount();
+    } finally {
+      location.hash = prevHash;
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
 });

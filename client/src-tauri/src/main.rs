@@ -145,7 +145,7 @@ impl Daemon {
         .await?;
         if reply.status == 401 {
             let refreshed = self.refresh_token();
-            if refreshed != token {
+            if !refreshed.is_empty() && refreshed != token {
                 return proxy::request_bytes_with_timeouts(
                     self.port,
                     &refreshed,
@@ -231,37 +231,49 @@ pub async fn stage_send_files_into(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let mut out = Vec::with_capacity(paths.len());
-    for (idx, raw) in paths.iter().enumerate() {
-        let src = std::path::PathBuf::from(raw.trim());
-        let meta = tokio::fs::symlink_metadata(&src)
-            .await
-            .map_err(|e| format!("stat {}: {e}", src.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!("not a regular file: {}", src.display()));
+    let mut staged_paths: Vec<std::path::PathBuf> = Vec::with_capacity(paths.len());
+    let res: Result<Vec<StagedSendFile>, String> = async {
+        let mut out = Vec::with_capacity(paths.len());
+        for (idx, raw) in paths.iter().enumerate() {
+            let src = std::path::PathBuf::from(raw.trim());
+            let meta = tokio::fs::symlink_metadata(&src)
+                .await
+                .map_err(|e| format!("stat {}: {e}", src.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!("not a regular file: {}", src.display()));
+            }
+            let size = meta.len();
+            if size > MAX_FILE_BYTES {
+                return Err(format!("file exceeds 10 GiB limit: {}", src.display()));
+            }
+            let name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "file.bin".to_string());
+            let safe = sanitize_staged_basename(&name);
+            let staged_rel = format!("{stamp:x}_{}_{idx}_{safe}", std::process::id());
+            let dst = stage_dir.join(&staged_rel);
+            staged_paths.push(dst.clone());
+            tokio::fs::copy(&src, &dst)
+                .await
+                .map_err(|e| format!("stage copy {}: {e}", src.display()))?;
+            out.push(StagedSendFile {
+                name,
+                staged_rel,
+                size,
+            });
         }
-        let size = meta.len();
-        if size > MAX_FILE_BYTES {
-            return Err(format!("file exceeds 10 GiB limit: {}", src.display()));
-        }
-        let name = src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "file.bin".to_string());
-        let safe = sanitize_staged_basename(&name);
-        let staged_rel = format!("{stamp:x}_{}_{idx}_{safe}", std::process::id());
-        let dst = stage_dir.join(&staged_rel);
-        tokio::fs::copy(&src, &dst)
-            .await
-            .map_err(|e| format!("stage copy {}: {e}", src.display()))?;
-        out.push(StagedSendFile {
-            name,
-            staged_rel,
-            size,
-        });
+        Ok(out)
     }
-    Ok(out)
+    .await;
+    if let Err(err) = res {
+        for path in &staged_paths {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        return Err(err);
+    }
+    res
 }
 
 /// Read daemon discovery settings at startup. Called from `run` and tests.
@@ -1024,15 +1036,51 @@ fn forget_mirror_sessions_on_idle(
 
 fn nav_for_deep_link_url(url: &str) -> Option<trayui::PendingNav> {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("tetherly://pair") {
-        Some(trayui::PendingNav {
-            route: "pair".to_string(),
-            peer: None,
-        })
-    } else {
-        None
+    const SCHEME: &str = "tetherly://";
+    if trimmed.len() < SCHEME.len() || !trimmed[..SCHEME.len()].eq_ignore_ascii_case(SCHEME) {
+        return None;
     }
+    let after_scheme = &trimmed[SCHEME.len()..];
+    let without_frag = after_scheme.split('#').next().unwrap_or("");
+    let (raw_path, raw_query) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_frag, None),
+    };
+    let path = raw_path.trim_matches('/');
+    let base_route = if path.eq_ignore_ascii_case("pair") {
+        "pair"
+    } else if path.eq_ignore_ascii_case("dial") {
+        "pair-dial"
+    } else {
+        return None;
+    };
+    let kept: Vec<String> = raw_query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("addrs")
+                || key.eq_ignore_ascii_case("port")
+                || key.eq_ignore_ascii_case("pin")
+                || key.eq_ignore_ascii_case("name")
+            {
+                let val = v.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                Some(format!("{}={val}", key.to_ascii_lowercase()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let route = if kept.is_empty() {
+        base_route.to_string()
+    } else {
+        format!("{base_route}?{}", kept.join("&"))
+    };
+    Some(trayui::PendingNav { route, peer: None })
 }
 
 fn run() {
@@ -1686,6 +1734,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn stage_send_files_into_removes_partial_files_on_error() {
+        let root = std::env::temp_dir().join(format!(
+            "tetherly-shell-stage-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let src_dir = root.join("src");
+        let stage_dir = root.join("stage");
+        std::fs::create_dir_all(&src_dir).expect("create src_dir");
+
+        let ok_file = src_dir.join("first.txt");
+        std::fs::write(&ok_file, b"first-payload").expect("write ok_file");
+        let missing = src_dir.join("does-not-exist.txt");
+
+        let err = stage_send_files_into(
+            &stage_dir,
+            &[
+                ok_file.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .expect_err("staging with second missing file must fail");
+        assert!(err.contains("stat "));
+        let leftover: Vec<_> = std::fs::read_dir(&stage_dir)
+            .expect("read stage_dir")
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "failed staging must clean up all partial files, found {leftover:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn daemon_caches_token_until_explicit_refresh() {
         let _guard = token::tests::ENV_LOCK
@@ -1890,19 +1977,36 @@ mod tests {
     #[test]
     fn deep_link_pair_url_maps_to_pair_navigation() {
         assert_eq!(
-            nav_for_deep_link_url("tetherly://pair?addrs=192.168.1.10&port=45717&pin=12345678"),
+            nav_for_deep_link_url(
+                "tetherly://pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk&relay_token=skip"
+            ),
             Some(trayui::PendingNav {
-                route: "pair".to_string(),
+                route: "pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk".to_string(),
                 peer: None,
             })
         );
         assert_eq!(
             nav_for_deep_link_url("TETHERLY://PAIR?addrs=10.0.0.2"),
             Some(trayui::PendingNav {
+                route: "pair?addrs=10.0.0.2".to_string(),
+                peer: None,
+            })
+        );
+        assert_eq!(
+            nav_for_deep_link_url("tetherly://pair"),
+            Some(trayui::PendingNav {
                 route: "pair".to_string(),
                 peer: None,
             })
         );
+        assert_eq!(
+            nav_for_deep_link_url("tetherly://dial?addrs=10.0.0.9&pin=9988"),
+            Some(trayui::PendingNav {
+                route: "pair-dial?addrs=10.0.0.9&pin=9988".to_string(),
+                peer: None,
+            })
+        );
+        assert_eq!(nav_for_deep_link_url("tetherly://pair_other?x=1"), None);
         assert_eq!(nav_for_deep_link_url("tetherly://open"), None);
     }
 }

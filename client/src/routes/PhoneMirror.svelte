@@ -1,7 +1,7 @@
 <!-- 已查 awesome-ui v3.19.0 registry 无对应领域专属实时视频投屏小窗组件，周边控件全部复用 client/src/lib/ui 对应组件 -->
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import type { Device, RemoteInputItem, RemoteSessionStatus } from "../lib/api/gen/api";
+  import type { Device, RemoteInputItem, RemoteSessionAudioStatus, RemoteSessionStatus } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { deviceDisplayName } from "../lib/stores/devices";
   import { RemoteInputQueue } from "../lib/remote/inputQueue";
@@ -18,6 +18,8 @@
   import {
     buildPinchTouchEvents,
     computeAspectLockedWindowSize,
+    computePhoneMirrorMaxBounds,
+    computePhoneMirrorResize,
     DEVICE_ACTION,
     loadPhoneMirrorSensitivity,
     matchPhoneMirrorSensitivityPreset,
@@ -73,8 +75,21 @@
   let dragSensitivity = $state(initialSens.drag);
   let sensitivityOpen = $state(false);
   let audioMuted = $state(false);
+  let audioAvailable = $state(true);
+  let audioBackend = $state("");
+  let audioFramesRx = $state(0);
   let audioBusy = $state(false);
+  let preset = $state("smooth");
+  let presetBusy = $state(false);
+  let measuredKbps = $state(0);
   let canvasFocused = $state(false);
+
+  const MIRROR_PRESETS = [
+    { value: "auto", label: "自适应" },
+    { value: "smooth", label: "流畅" },
+    { value: "balanced", label: "均衡" },
+    { value: "sharp", label: "清晰" },
+  ] as const;
 
   let topBarEl = $state<HTMLElement | null>(null);
   let bottomBarEl = $state<HTMLElement | null>(null);
@@ -100,6 +115,8 @@
 
   let lastVideoW = 0;
   let lastVideoH = 0;
+  let prevTelemetryRxBytes = 0;
+  let prevTelemetryAtMs = 0;
   let selfResizeUntilMs = 0;
   let lastKnownWinW = typeof window !== "undefined" ? window.innerWidth : 360;
   let lastKnownWinH = typeof window !== "undefined" ? window.innerHeight : 824;
@@ -110,6 +127,7 @@
   const isAirPlay = $derived(activePeerId === "airplay");
   const readOnly = $derived(isAirPlay || status?.allow_control === false);
   const canControl = $derived(active && !readOnly);
+  const audioReceiving = $derived(active && audioAvailable && !audioMuted && audioFramesRx > 0);
   const activeSensitivityPreset = $derived(
     matchPhoneMirrorSensitivityPreset({ wheel: wheelSensitivity, drag: dragSensitivity }),
   );
@@ -363,22 +381,17 @@
       resizeTimer = null;
     }
 
-    const chromeH = currentChromeHeight();
     const curW = window.innerWidth || 360;
     const curH = window.innerHeight || 824;
-    let next: { width: number; height: number };
-
-    if (prevW === 0 || prevH === 0) {
-      const defaultW = videoH >= videoW ? Math.max(curW, 380) : Math.max(curW, 760);
-      const defaultH = videoH >= videoW ? Math.max(curH, 760) : Math.max(curH, 460);
-      next = computeAspectLockedWindowSize(videoW, videoH, defaultW, defaultH, chromeH, "auto");
-    } else if ((prevW > prevH) !== (videoW > videoH)) {
-      const targetW = videoH >= videoW ? 380 : 780;
-      const targetH = videoH >= videoW ? 800 : 440;
-      next = computeAspectLockedWindowSize(videoW, videoH, targetW, targetH, chromeH, "auto");
-    } else {
-      next = computeAspectLockedWindowSize(videoW, videoH, curW, curH, chromeH, "width");
-    }
+    const next = computePhoneMirrorResize({
+      videoW,
+      videoH,
+      prevVideoW: prevW,
+      prevVideoH: prevH,
+      curWinW: curW,
+      curWinH: curH,
+      chromeH: currentChromeHeight(),
+    });
 
     if (Math.abs(next.width - curW) > 6 || Math.abs(next.height - curH) > 6) {
       selfResizeUntilMs = Date.now() + 900;
@@ -441,6 +454,31 @@
     await closePhoneMirrorWindow();
   }
 
+  function applyRemoteAudioStatus(st: Partial<RemoteSessionAudioStatus> | null | undefined) {
+    if (!st || typeof st !== "object") return;
+    if (typeof st.muted === "boolean") audioMuted = st.muted;
+    if (typeof st.available === "boolean") audioAvailable = st.available;
+    if (typeof st.backend === "string") audioBackend = st.backend;
+    if (typeof st.frames_rx === "number" && Number.isFinite(st.frames_rx)) {
+      audioFramesRx = st.frames_rx;
+    }
+  }
+
+  function updateLiveTelemetry(rs: RemoteSessionStatus) {
+    status = rs;
+    if (typeof rs.preset === "string" && rs.preset) {
+      preset = rs.preset;
+    }
+    const now = Date.now();
+    const curBytes = typeof rs.rx_bytes === "number" ? rs.rx_bytes : 0;
+    if (prevTelemetryAtMs > 0 && now > prevTelemetryAtMs && curBytes >= prevTelemetryRxBytes) {
+      const dtSec = (now - prevTelemetryAtMs) / 1000;
+      measuredKbps = Math.round((curBytes - prevTelemetryRxBytes) / 1024 / dtSec);
+    }
+    prevTelemetryRxBytes = curBytes;
+    prevTelemetryAtMs = now;
+  }
+
   async function verifyRemoteMirrorEnded(expectedPeerId: string) {
     if (autoClosing || isAirPlay || busy || !active) return;
     const rs = await api.remoteSession().catch(() => null);
@@ -452,11 +490,20 @@
       rs.direction === "standard"
     ) {
       await handleRemoteMirrorEnded();
+      return;
     }
+    updateLiveTelemetry(rs);
+    void api.getRemoteSessionAudio().then(applyRemoteAudioStatus).catch(() => {});
   }
 
   function attachSession(nextStatus: RemoteSessionStatus) {
     status = nextStatus;
+    if (typeof nextStatus.preset === "string" && nextStatus.preset) {
+      preset = nextStatus.preset;
+    }
+    prevTelemetryRxBytes = typeof nextStatus.rx_bytes === "number" ? nextStatus.rx_bytes : 0;
+    prevTelemetryAtMs = Date.now();
+    measuredKbps = 0;
     if (nextStatus.allow_control === false || nextStatus.peer_id === "airplay") {
       clearInputQueueState();
     }
@@ -468,9 +515,7 @@
       void api.screenKeyframe().catch(() => {});
       void api
         .getRemoteSessionAudio()
-        .then((st) => {
-          if (typeof st?.muted === "boolean") audioMuted = st.muted;
-        })
+        .then(applyRemoteAudioStatus)
         .catch(() => {});
       if (nextStatus.allow_control !== false && nextStatus.peer_id !== "airplay") {
         queueMicrotask(() => focusStageInput());
@@ -924,16 +969,56 @@
   }
 
   async function toggleAudioMute() {
-    if (audioBusy) return;
+    if (audioBusy || !audioAvailable) return;
     audioBusy = true;
     const nextMuted = !audioMuted;
     try {
       const res = await api.patchRemoteSessionAudio({ muted: nextMuted });
-      audioMuted = typeof res?.muted === "boolean" ? res.muted : nextMuted;
+      applyRemoteAudioStatus({ ...res, muted: typeof res?.muted === "boolean" ? res.muted : nextMuted });
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error", 4000);
     } finally {
       audioBusy = false;
+    }
+  }
+
+  async function requestKeyframe() {
+    if (!active) return;
+    try {
+      await stream.requestKeyframe();
+      pushToast("已请求刷新画面", "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error", 4000);
+    }
+  }
+
+  async function syncClipboard() {
+    if (!active) return;
+    try {
+      await api.syncClip(activePeerId ? { peer: activePeerId } : {});
+      pushToast("已发送剪贴板同步请求", "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error", 4000);
+    }
+  }
+
+  async function onPresetChange(nextPreset: string) {
+    preset = nextPreset;
+    if (!active || presetBusy) return;
+    presetBusy = true;
+    try {
+      const nextStatus = await api.patchRemotePreset({ preset: nextPreset });
+      status = nextStatus;
+      if (nextStatus?.preset) preset = nextStatus.preset;
+      if (nextPreset !== "lossless") {
+        stream.clearFallback();
+        sessionGen += 1;
+      }
+      pushToast("画质预设已切换", "success");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error", 4000);
+    } finally {
+      presetBusy = false;
     }
   }
 
@@ -982,22 +1067,35 @@
     });
   });
 
-  // Sync screen audio mute state when session becomes active.
+  // Sync screen audio mute & availability state when session becomes active.
   $effect(() => {
     const isActive = active;
-    if (!isActive) return;
+    if (!isActive) {
+      audioAvailable = true;
+      audioBackend = "";
+      audioFramesRx = 0;
+      measuredKbps = 0;
+      return;
+    }
     let alive = true;
     void api
       .getRemoteSessionAudio()
       .then((st) => {
-        if (alive && typeof st?.muted === "boolean") {
-          audioMuted = st.muted;
-        }
+        if (alive) applyRemoteAudioStatus(st);
       })
       .catch(() => {});
     return () => {
       alive = false;
     };
+  });
+
+  // Shared 1s frame freeze watchdog (>4s stall -> decay FPS & request keyframe).
+  $effect(() => {
+    if (!active || pageHidden) {
+      stream.clearFreezeRecovery();
+      return;
+    }
+    return stream.startFreezeWatchdog();
   });
 
   // Dual-path frame pump: WebCodecs H.264 with automatic RGBA fallback.
@@ -1081,6 +1179,9 @@
         if (active) {
           if (rs && (!rs.active || rs.phase === "idle" || rs.peer_id !== "airplay")) {
             handleAirPlayStopped(airplaySt?.last_error);
+          } else if (rs) {
+            updateLiveTelemetry(rs);
+            void api.getRemoteSessionAudio().then(applyRemoteAudioStatus).catch(() => {});
           }
         } else if (rs?.active && rs.peer_id === "airplay") {
           attachSession(rs);
@@ -1251,13 +1352,15 @@
         const dh = Math.abs(curH - lastKnownWinH);
         if (dw <= 12 && dh <= 12) return;
         const basis: "width" | "height" = dw >= dh ? "width" : "height";
+        const chromeH = currentChromeHeight();
         const next = computeAspectLockedWindowSize(
           stream.frameWidth,
           stream.frameHeight,
           curW,
           curH,
-          currentChromeHeight(),
+          chromeH,
           basis,
+          computePhoneMirrorMaxBounds(chromeH),
         );
         if (Math.abs(next.width - curW) > 12 || Math.abs(next.height - curH) > 12) {
           selfResizeUntilMs = Date.now() + 900;
@@ -1392,8 +1495,11 @@
         </span>
       {/if}
       {#if active}
-        <span class="mono rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--fg-2)] border border-[var(--line-2)]">
-          {stream.measuredFps} FPS · {stream.decoderMode === "HW/WebCodecs" ? "H264" : "RGBA"}
+        <span
+          class="mono rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--fg-2)] border border-[var(--line-2)]"
+          data-testid="mirror-telemetry-badge"
+        >
+          {stream.measuredFps} FPS · {stream.decoderMode === "HW/WebCodecs" ? "H264" : "RGBA"}{#if measuredKbps > 0} · {measuredKbps} KB/s{/if}{#if status?.rtt_ms !== undefined && status?.rtt_ms !== null} · {status.rtt_ms}ms{/if}
         </span>
       {/if}
       {#if readOnly}
@@ -1403,7 +1509,44 @@
       {/if}
     </div>
 
-    <div class="flex shrink-0 items-center gap-1">
+    <div class="flex shrink-0 items-center gap-0.5">
+      <select
+        class="h-6 rounded border border-[var(--line)] bg-[var(--card)] px-1 text-[10.5px] text-[var(--fg)] outline-none"
+        aria-label="画质预设"
+        title="调整手机投屏画质与流畅度预设"
+        data-testid="mirror-preset-select"
+        value={preset}
+        disabled={!active || presetBusy}
+        onchange={(e) => void onPresetChange((e.currentTarget as HTMLSelectElement).value)}
+      >
+        {#each MIRROR_PRESETS as p (p.value)}
+          <option value={p.value}>{p.label}</option>
+        {/each}
+      </select>
+
+      <button
+        type="button"
+        class="icon"
+        data-testid="mirror-refresh-btn"
+        title="手动刷新关键帧画面"
+        aria-label="刷新画面"
+        disabled={!active}
+        onclick={() => void requestKeyframe()}
+      >
+        <Icon name="refresh" size={14} />
+      </button>
+
+      <button
+        type="button"
+        class="icon"
+        data-testid="mirror-clip-sync"
+        title="同步本机剪贴板到手机"
+        aria-label="同步剪贴板"
+        disabled={!active}
+        onclick={() => void syncClipboard()}
+      >
+        <Icon name="clipboard" size={14} />
+      </button>
       <button
         type="button"
         class="icon {alwaysOnTop ? 'text-[var(--accent)]' : ''}"
@@ -1554,12 +1697,18 @@
 
       <button
         type="button"
-        class="icon {audioMuted ? 'text-[var(--warn)]' : ''}"
+        class="icon relative {audioMuted ? 'text-[var(--warn)]' : ''} {!audioAvailable ? 'opacity-45 cursor-not-allowed' : ''}"
         data-testid="mirror-audio-mute"
-        title={audioMuted ? "电脑音频已静音（点击取消静音）" : "电脑播放手机音频中（点击静音）"}
-        aria-label={audioMuted ? "取消静音" : "静音"}
+        title={!audioAvailable
+          ? `手机音频不可用（${audioBackend || "当前后端不支持"}）`
+          : audioMuted
+            ? "电脑音频已静音（点击取消静音）"
+            : audioFramesRx > 0
+              ? `正在播放手机音频（已接收 ${audioFramesRx} 帧，点击静音）`
+              : "电脑播放手机音频中（点击静音）"}
+        aria-label={!audioAvailable ? "音频不可用" : audioMuted ? "取消静音" : "静音"}
         aria-pressed={audioMuted}
-        disabled={!active || audioBusy}
+        disabled={!active || audioBusy || !audioAvailable}
         onclick={() => void toggleAudioMute()}
       >
         <svg
@@ -1573,7 +1722,7 @@
           stroke-linejoin="round"
           aria-hidden="true"
         >
-          {#if audioMuted}
+          {#if audioMuted || !audioAvailable}
             <path d="M11 5 6 9H2v6h4l5 4V5Z" />
             <path d="m22 9-6 6" />
             <path d="m16 9 6 6" />
@@ -1583,6 +1732,12 @@
             <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
           {/if}
         </svg>
+        {#if audioReceiving}
+          <span
+            data-testid="mirror-audio-active-dot"
+            class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-400"
+          ></span>
+        {/if}
       </button>
 
       <button
@@ -1676,6 +1831,28 @@
       </div>
     {/if}
 
+    {#if fileDrop.sendingDropFiles}
+      <div
+        data-testid="mirror-drop-progress"
+        role="status"
+        aria-live="polite"
+        class="pointer-events-none absolute bottom-3 left-1/2 z-30 -translate-x-1/2 inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/15 bg-black/85 px-3 py-1.5 text-[11px] font-medium text-white shadow-lg backdrop-blur-xs"
+      >
+        <Icon name="upload" size={12} />
+        <span>正在准备并发送文件到 {displayPeerName}…</span>
+      </div>
+    {/if}
+
+    {#if stream.frameFreezeRecovering && !streamError && !airplayStopped}
+      <div
+        data-testid="mirror-freeze-indicator"
+        class="pointer-events-none absolute left-1/2 top-2 z-20 -translate-x-1/2 inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-400/40 bg-black/80 px-3 py-1 text-[11px] text-amber-200 backdrop-blur-xs"
+      >
+        <Icon name="refresh" size={11} />
+        <span>画面暂停 — 正在尝试恢复关键帧</span>
+      </div>
+    {/if}
+
     {#if streamError}
       <div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 bg-black/80 px-5 text-center text-white">
         <Icon name="alert-triangle" size={22} class="text-[var(--warn)]" />
@@ -1744,6 +1921,9 @@
     </button>
     <button type="button" class="icon" title="展开通知栏" aria-label="展开通知栏" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.NOTIFICATIONS)}>
       <Icon name="bell" size={14} />
+    </button>
+    <button type="button" class="icon" title="快捷设置面板" aria-label="快捷设置" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.QUICK_SETTINGS)}>
+      <Icon name="sliders" size={14} />
     </button>
     <button type="button" class="icon" title="电源 / 息屏" aria-label="电源 / 息屏" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.POWER)}>
       <Icon name="power" size={14} />
