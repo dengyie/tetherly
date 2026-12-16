@@ -1,8 +1,11 @@
 package app.tetherly
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.AudioTrack
@@ -69,11 +72,75 @@ object AudioPacketCodec {
 
 fun parseAudioPacket(bytes: ByteArray): AudioPacket? = AudioPacketCodec.parseAudioPacket(bytes)
 
+enum class AudioFocusDirective {
+    PLAY_FULL,
+    DUCK,
+    PAUSE_TRANSIENT,
+    PAUSE_PERMANENT,
+}
+
+data class AudioPlaybackState(
+    val shouldPlay: Boolean,
+    val effectiveVolume: Float,
+)
+
+/**
+ * Pure-Kotlin audio focus & lifecycle gain resolver for [RemoteAudioPlayer].
+ */
+object RdAudioFocusPolicy {
+    const val DUCK_VOLUME_SCALE = 0.25f
+
+    fun onFocusChanged(focusChange: Int): AudioFocusDirective? = when (focusChange) {
+        AudioManager.AUDIOFOCUS_GAIN,
+        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK -> AudioFocusDirective.PLAY_FULL
+        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> AudioFocusDirective.PAUSE_TRANSIENT
+        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> AudioFocusDirective.DUCK
+        AudioManager.AUDIOFOCUS_LOSS -> AudioFocusDirective.PAUSE_PERMANENT
+        else -> null
+    }
+
+    fun resolvePlaybackState(
+        userMuted: Boolean,
+        uiPaused: Boolean,
+        focusDirective: AudioFocusDirective,
+        userVolume: Float,
+    ): AudioPlaybackState {
+        val clampedVol = if (userVolume.isNaN() || userVolume.isInfinite()) {
+            1.0f
+        } else {
+            userVolume.coerceIn(0f, 1f)
+        }
+        if (userMuted || uiPaused) {
+            return AudioPlaybackState(shouldPlay = false, effectiveVolume = 0f)
+        }
+        return when (focusDirective) {
+            AudioFocusDirective.PLAY_FULL -> AudioPlaybackState(
+                shouldPlay = true,
+                effectiveVolume = clampedVol,
+            )
+            AudioFocusDirective.DUCK -> AudioPlaybackState(
+                shouldPlay = true,
+                effectiveVolume = clampedVol * DUCK_VOLUME_SCALE,
+            )
+            AudioFocusDirective.PAUSE_TRANSIENT,
+            AudioFocusDirective.PAUSE_PERMANENT -> AudioPlaybackState(
+                shouldPlay = false,
+                effectiveVolume = 0f,
+            )
+        }
+    }
+}
+
 /**
  * Low-latency `AudioTrack` player for desktop -> phone remote desktop PCM S16LE audio.
- * Fails gracefully on unsupported devices/hardware without throwing.
+ * Manages Android audio focus (`AudioFocusRequest` on API 26+) and UI pause/resume
+ * cleanly, and fails gracefully on unsupported devices/hardware without throwing.
  */
-class RemoteAudioPlayer {
+class RemoteAudioPlayer(
+    context: Context? = null,
+) {
+    private val appContext: Context? = context?.applicationContext
     private val lock = Any()
     private var track: AudioTrack? = null
     private var currentSampleRate: Int = 0
@@ -83,47 +150,132 @@ class RemoteAudioPlayer {
     private var muted: Boolean = false
 
     @Volatile
+    private var paused: Boolean = false
+
+    @Volatile
     private var volume: Float = 1.0f
 
     @Volatile
+    private var focusDirective: AudioFocusDirective = AudioFocusDirective.PLAY_FULL
+
+    @Volatile
     private var released: Boolean = false
+
+    private var focusAttempted: Boolean = false
+    private var audioFocusHeld: Boolean = false
+    private var focusRequestObj: Any? = null
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        handleAudioFocusChange(focusChange)
+    }
 
     fun setVolume(volume: Float) {
         val clamped = if (volume.isNaN() || volume.isInfinite()) 1.0f else volume.coerceIn(0f, 1f)
         this.volume = clamped
         synchronized(lock) {
-            val t = track ?: return
-            try {
-                t.setVolume(if (muted) 0f else clamped)
-            } catch (_: Throwable) {
-            }
+            applyPlaybackStateLocked()
         }
     }
 
     fun currentVolume(): Float = volume
 
+    internal fun effectiveVolume(): Float = synchronized(lock) {
+        RdAudioFocusPolicy.resolvePlaybackState(
+            userMuted = muted,
+            uiPaused = paused,
+            focusDirective = focusDirective,
+            userVolume = volume,
+        ).effectiveVolume
+    }
+
+    internal fun shouldPlayNow(): Boolean = synchronized(lock) {
+        !released && RdAudioFocusPolicy.resolvePlaybackState(
+            userMuted = muted,
+            uiPaused = paused,
+            focusDirective = focusDirective,
+            userVolume = volume,
+        ).shouldPlay
+    }
+
     fun setMuted(muted: Boolean) {
         this.muted = muted
-        synchronized(lock) {
-            val t = track ?: return
-            try {
-                t.setVolume(if (muted) 0f else volume)
-                if (muted) {
-                    t.pause()
-                    t.flush()
-                } else {
-                    t.play()
+        if (muted) {
+            abandonAudioFocus()
+        } else if (!paused && !released) {
+            val shouldRequest = synchronized(lock) {
+                if (focusDirective == AudioFocusDirective.PAUSE_PERMANENT) {
+                    focusDirective = AudioFocusDirective.PLAY_FULL
                 }
-            } catch (_: Throwable) {
+                focusAttempted = false
+                track != null
             }
+            if (shouldRequest) {
+                ensureAudioFocus()
+            }
+        }
+        synchronized(lock) {
+            applyPlaybackStateLocked()
+        }
+    }
+
+    fun pause() {
+        if (released) return
+        paused = true
+        abandonAudioFocus()
+        synchronized(lock) {
+            applyPlaybackStateLocked()
+        }
+    }
+
+    fun resume() {
+        if (released) return
+        paused = false
+        if (!muted) {
+            val shouldRequest = synchronized(lock) {
+                if (focusDirective == AudioFocusDirective.PAUSE_PERMANENT) {
+                    focusDirective = AudioFocusDirective.PLAY_FULL
+                }
+                focusAttempted = false
+                track != null
+            }
+            if (shouldRequest) {
+                ensureAudioFocus()
+            }
+        }
+        synchronized(lock) {
+            applyPlaybackStateLocked()
+        }
+    }
+
+    internal fun handleAudioFocusChange(focusChange: Int) {
+        val nextDirective = RdAudioFocusPolicy.onFocusChanged(focusChange) ?: return
+        var shouldAbandon = false
+        synchronized(lock) {
+            focusDirective = nextDirective
+            if (nextDirective == AudioFocusDirective.PAUSE_PERMANENT) {
+                audioFocusHeld = false
+                shouldAbandon = true
+            }
+            applyPlaybackStateLocked()
+        }
+        if (shouldAbandon) {
+            abandonAudioFocusPlatformOnly()
         }
     }
 
     fun writePacket(pkt: AudioPacket) {
-        if (released || muted || pkt.pcm.isEmpty()) return
+        if (released || muted || paused || pkt.pcm.isEmpty()) return
+        ensureAudioFocus()
         synchronized(lock) {
-            if (released || muted) return
-            val t = ensureTrackLocked(pkt.sampleRate, pkt.channels) ?: return
+            if (released) return
+            val state = RdAudioFocusPolicy.resolvePlaybackState(
+                userMuted = muted,
+                uiPaused = paused,
+                focusDirective = focusDirective,
+                userVolume = volume,
+            )
+            if (!state.shouldPlay) return
+            val t = ensureTrackLocked(pkt.sampleRate, pkt.channels, state) ?: return
             try {
                 t.write(pkt.pcm, 0, pkt.pcm.size)
             } catch (tErr: Throwable) {
@@ -139,9 +291,136 @@ class RemoteAudioPlayer {
             released = true
             releaseTrackLocked()
         }
+        abandonAudioFocus()
     }
 
-    private fun ensureTrackLocked(sampleRate: Int, channels: Int): AudioTrack? {
+    private fun ensureAudioFocus() {
+        val ctx = appContext ?: return
+        val shouldTry = synchronized(lock) {
+            if (released || muted || paused || audioFocusHeld || focusAttempted) {
+                false
+            } else {
+                focusAttempted = true
+                true
+            }
+        }
+        if (!shouldTry) return
+
+        val am = try {
+            ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        } catch (_: Throwable) {
+            null
+        } ?: return
+
+        try {
+            val result = if (Build.VERSION.SDK_INT >= 26) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setWillPauseWhenDucked(false)
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener(focusChangeListener)
+                    .build()
+                synchronized(lock) {
+                    focusRequestObj = req
+                }
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    focusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN,
+                )
+            }
+            synchronized(lock) {
+                when (result) {
+                    AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                        audioFocusHeld = true
+                        focusDirective = AudioFocusDirective.PLAY_FULL
+                    }
+                    AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                        audioFocusHeld = true
+                        focusDirective = AudioFocusDirective.PAUSE_TRANSIENT
+                    }
+                    else -> {
+                        audioFocusHeld = false
+                        focusDirective = AudioFocusDirective.PAUSE_TRANSIENT
+                    }
+                }
+                applyPlaybackStateLocked()
+            }
+        } catch (tErr: Throwable) {
+            Log.w(TAG, "requestAudioFocus failed: ${tErr.message}")
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        synchronized(lock) {
+            focusAttempted = false
+            audioFocusHeld = false
+        }
+        abandonAudioFocusPlatformOnly()
+    }
+
+    private fun abandonAudioFocusPlatformOnly() {
+        val ctx = appContext ?: return
+        val reqObj = synchronized(lock) {
+            val r = focusRequestObj
+            focusRequestObj = null
+            r
+        }
+        val am = try {
+            ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                val req = reqObj as? AudioFocusRequest
+                if (req != null) {
+                    am.abandonAudioFocusRequest(req)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(focusChangeListener)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun applyPlaybackStateLocked() {
+        val state = RdAudioFocusPolicy.resolvePlaybackState(
+            userMuted = muted,
+            uiPaused = paused,
+            focusDirective = focusDirective,
+            userVolume = volume,
+        )
+        val t = track ?: return
+        try {
+            t.setVolume(state.effectiveVolume)
+            if (state.shouldPlay) {
+                if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    t.play()
+                }
+            } else {
+                if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    t.pause()
+                }
+                t.flush()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun ensureTrackLocked(
+        sampleRate: Int,
+        channels: Int,
+        state: AudioPlaybackState,
+    ): AudioTrack? {
         if (track != null && currentSampleRate == sampleRate && currentChannels == channels) {
             return track
         }
@@ -177,8 +456,8 @@ class RemoteAudioPlayer {
                 builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             }
             val newTrack = builder.build()
-            newTrack.setVolume(if (muted) 0f else volume)
-            if (!muted) {
+            newTrack.setVolume(state.effectiveVolume)
+            if (state.shouldPlay) {
                 newTrack.play()
             }
             track = newTrack

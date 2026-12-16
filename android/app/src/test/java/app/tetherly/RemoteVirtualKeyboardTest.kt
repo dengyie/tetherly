@@ -52,4 +52,82 @@ class RemoteVirtualKeyboardTest {
         assertFalse(HardwareKeyStickyPolicy.shouldClearStickyAfterKey(0x43, KeyEvent.ACTION_UP, 0))
         assertTrue(HardwareKeyStickyPolicy.shouldClearStickyAfterKey(0x43, KeyEvent.ACTION_UP, 2))
     }
+
+    @Test
+    fun imeComposingStateMachineClearsStuckComposingAfterDeleteSurroundingText() {
+        val sm = ImeComposingStateMachine()
+        assertFalse(sm.isComposing)
+
+        assertEquals(true, sm.onSetComposingText("ni"))
+        assertTrue(sm.isComposing)
+
+        // Still composing when span remains and buffer is non-empty.
+        assertFalse(sm.onAfterDeleteSurroundingText(composingSpanStart = 0, editableEmpty = false))
+        assertTrue(sm.isComposing)
+
+        // Composing span removed -> clears composing even if non-composing text remains.
+        assertTrue(sm.onAfterDeleteSurroundingText(composingSpanStart = -1, editableEmpty = false))
+        assertFalse(sm.isComposing)
+
+        // Editable emptied -> clears composing even if span start wasn't cleared first.
+        assertEquals(true, sm.onSetComposingText("zh"))
+        assertTrue(sm.isComposing)
+        assertTrue(sm.onAfterDeleteSurroundingText(composingSpanStart = 0, editableEmpty = true))
+        assertFalse(sm.isComposing)
+
+        // Commit/finish transitions back to idle once.
+        assertEquals(true, sm.onSetComposingText("zhong"))
+        assertTrue(sm.onCommitOrFinish())
+        assertFalse(sm.onCommitOrFinish())
+    }
+
+    @Test
+    fun imeComposingStateMachinePairsControlKeyDownAndConsumesMatchingUp() {
+        val sm = ImeComposingStateMachine()
+
+        assertEquals(
+            ImeKeyDisposition.DISPATCH_DOWN,
+            sm.onControlKeyEvent(KeyEvent.KEYCODE_DEL, KeyEvent.ACTION_DOWN),
+        )
+        // Repeat down while held still pairs cleanly with the final ACTION_UP.
+        assertEquals(
+            ImeKeyDisposition.DISPATCH_DOWN,
+            sm.onControlKeyEvent(KeyEvent.KEYCODE_DEL, KeyEvent.ACTION_DOWN),
+        )
+        assertEquals(
+            ImeKeyDisposition.CONSUME_UP,
+            sm.onControlKeyEvent(KeyEvent.KEYCODE_DEL, KeyEvent.ACTION_UP),
+        )
+        // Already consumed -> no longer intercepts stray ACTION_UP.
+        assertEquals(
+            ImeKeyDisposition.FORWARD_SUPER,
+            sm.onControlKeyEvent(KeyEvent.KEYCODE_DEL, KeyEvent.ACTION_UP),
+        )
+
+        // While composing, control keys forward to super and don't record pending up.
+        sm.onSetComposingText("ni")
+        assertEquals(
+            ImeKeyDisposition.FORWARD_SUPER,
+            sm.onControlKeyEvent(KeyEvent.KEYCODE_DEL, KeyEvent.ACTION_DOWN),
+        )
+        sm.onCommitOrFinish()
+        assertEquals(
+            ImeKeyDisposition.FORWARD_SUPER,
+            sm.onControlKeyEvent(KeyEvent.KEYCODE_DEL, KeyEvent.ACTION_UP),
+        )
+    }
+
+    @Test
+    fun hardwareKeyDispatchTrackerRejectsUnpairedKeyUp() {
+        val tracker = HardwareKeyDispatchTracker()
+        assertFalse(tracker.consumeMatchingKeyUp(KeyEvent.KEYCODE_DEL))
+
+        tracker.onKeyDownDispatched(KeyEvent.KEYCODE_C)
+        assertTrue(tracker.consumeMatchingKeyUp(KeyEvent.KEYCODE_C))
+        assertFalse(tracker.consumeMatchingKeyUp(KeyEvent.KEYCODE_C))
+
+        tracker.onKeyDownDispatched(KeyEvent.KEYCODE_ENTER)
+        tracker.clear()
+        assertFalse(tracker.consumeMatchingKeyUp(KeyEvent.KEYCODE_ENTER))
+    }
 }

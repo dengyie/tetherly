@@ -40,7 +40,7 @@ class ScreenEncoder(
     initialWidth: Int,
     initialHeight: Int,
     private val initialDpi: Int,
-    private val maxLongSide: Int = 1600,
+    private var maxLongSide: Int = 1600,
     private var fps: Int = 30,
     private var bitrateKbps: Int = 3000,
     private val allowControl: Boolean = true,
@@ -262,7 +262,7 @@ class ScreenEncoder(
         scope.cancel()
     }
 
-    private fun applyDirective(dir: EncoderDirective) {
+    fun applyDirective(dir: EncoderDirective, newMaxLongSide: Int? = null) {
         if (dir.stop) {
             val shouldStop = synchronized(encoderLock) { running }
             if (shouldStop) {
@@ -286,8 +286,9 @@ class ScreenEncoder(
                 }
             }
             if (dir.bitrateKbps != null) {
-                val clampedBps = dir.bitrateKbps.coerceIn(200, 30_000) * 1000
-                bitrateKbps = clampedBps / 1000
+                val clampedKbps = MirrorEncoderPolicy.clampBitrateKbps(dir.bitrateKbps)
+                val clampedBps = clampedKbps * 1000
+                bitrateKbps = clampedKbps
                 if (activeCodec != null) {
                     try {
                         activeCodec.setParameters(
@@ -300,11 +301,11 @@ class ScreenEncoder(
                 }
             }
             if (dir.fps != null) {
-                val nextFps = dir.fps.coerceIn(5, 60)
+                val nextFps = MirrorEncoderPolicy.clampFps(dir.fps)
                 if (nextFps != fps) {
                     fps = nextFps
                     if (dir.bitrateKbps == null && activeCodec != null) {
-                        val scaledBps = (bitrateKbps.coerceIn(200, 30_000)) * 1000
+                        val scaledBps = MirrorEncoderPolicy.clampBitrateKbps(bitrateKbps) * 1000
                         try {
                             activeCodec.setParameters(
                                 Bundle().apply {
@@ -324,6 +325,15 @@ class ScreenEncoder(
                 if (nextScale != scalePct) {
                     scalePct = nextScale
                     scheduleReconfigure = true
+                }
+            }
+            if (newMaxLongSide != null) {
+                val nextMaxLongSide = MirrorEncoderPolicy.clampMaxLongSide(newMaxLongSide)
+                if (nextMaxLongSide != maxLongSide) {
+                    maxLongSide = nextMaxLongSide
+                    if (encodedWidth > 0 && encodedHeight > 0) {
+                        scheduleReconfigure = true
+                    }
                 }
             }
             if (scheduleReconfigure) {

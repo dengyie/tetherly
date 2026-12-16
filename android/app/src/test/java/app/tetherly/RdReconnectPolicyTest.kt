@@ -94,4 +94,48 @@ class RdReconnectPolicyTest {
         assertEquals(0.0f, Prefs.clampVolume(-0.5f), 0.001f)
         assertEquals(1.0f, Prefs.clampVolume(1.5f), 0.001f)
     }
+
+    @Test
+    fun pollBackoffPolicyGatesInactiveStatesAndFastNullPolls() {
+        assertFalse(RdPollBackoffPolicy.shouldPoll(-1))
+        assertFalse(RdPollBackoffPolicy.shouldPoll(RdReconnectPolicy.RD_IDLE))
+        assertFalse(RdPollBackoffPolicy.shouldPoll(RdReconnectPolicy.RD_CONNECTING))
+        assertTrue(RdPollBackoffPolicy.shouldPoll(RdReconnectPolicy.RD_STREAMING))
+        assertTrue(RdPollBackoffPolicy.shouldPoll(RdReconnectPolicy.RD_CONTROLLING))
+        assertFalse(RdPollBackoffPolicy.shouldPoll(RdReconnectPolicy.RD_ERROR))
+
+        // Inactive states always back off 100ms.
+        assertEquals(
+            RdPollBackoffPolicy.INACTIVE_DELAY_MS,
+            RdPollBackoffPolicy.nextDelayMs(RdReconnectPolicy.RD_IDLE, receivedPacket = false, elapsedMs = 0L),
+        )
+        assertEquals(
+            RdPollBackoffPolicy.INACTIVE_DELAY_MS,
+            RdPollBackoffPolicy.nextDelayMs(RdReconnectPolicy.RD_ERROR, receivedPacket = false, elapsedMs = 250L),
+        )
+
+        // Active streaming + fast null (< 20ms) backs off 50ms to prevent busy-spin.
+        assertEquals(
+            RdPollBackoffPolicy.FAST_NULL_BACKOFF_MS,
+            RdPollBackoffPolicy.nextDelayMs(RdReconnectPolicy.RD_STREAMING, receivedPacket = false, elapsedMs = 0L),
+        )
+        assertEquals(
+            RdPollBackoffPolicy.FAST_NULL_BACKOFF_MS,
+            RdPollBackoffPolicy.nextDelayMs(RdReconnectPolicy.RD_CONTROLLING, receivedPacket = false, elapsedMs = 19L),
+        )
+
+        // Active streaming + normal blocking timeout (>= 20ms) or packet received returns 0ms delay.
+        assertEquals(
+            0L,
+            RdPollBackoffPolicy.nextDelayMs(RdReconnectPolicy.RD_STREAMING, receivedPacket = false, elapsedMs = 20L),
+        )
+        assertEquals(
+            0L,
+            RdPollBackoffPolicy.nextDelayMs(RdReconnectPolicy.RD_STREAMING, receivedPacket = false, elapsedMs = 250L),
+        )
+        assertEquals(
+            0L,
+            RdPollBackoffPolicy.nextDelayMs(RdReconnectPolicy.RD_STREAMING, receivedPacket = true, elapsedMs = 1L),
+        )
+    }
 }

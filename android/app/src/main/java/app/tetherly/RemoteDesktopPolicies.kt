@@ -147,6 +147,34 @@ class RdBackPressPolicy(
     }
 }
 
+/**
+ * Pure-Kotlin polling backoff policy for `RemoteDesktopActivity`'s H.264/audio loops.
+ *
+ * Prevents 100% CPU busy-spinning when `rdState` is not actively streaming (`2..3`)
+ * or when native polling returns `null` immediately without blocking for the requested
+ * timeout window.
+ */
+object RdPollBackoffPolicy {
+    const val INACTIVE_DELAY_MS = 100L
+    const val FAST_NULL_THRESHOLD_MS = 20L
+    const val FAST_NULL_BACKOFF_MS = 50L
+
+    fun shouldPoll(rdState: Int): Boolean =
+        rdState in RdReconnectPolicy.RD_STREAMING..RdReconnectPolicy.RD_CONTROLLING
+
+    fun nextDelayMs(
+        rdState: Int,
+        receivedPacket: Boolean,
+        elapsedMs: Long,
+    ): Long {
+        if (!shouldPoll(rdState)) return INACTIVE_DELAY_MS
+        if (!receivedPacket && elapsedMs < FAST_NULL_THRESHOLD_MS) {
+            return FAST_NULL_BACKOFF_MS
+        }
+        return 0L
+    }
+}
+
 data class RemoteStreamStats(
     val fps: Float,
     val kbps: Int,

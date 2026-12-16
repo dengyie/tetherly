@@ -40,4 +40,50 @@ class ForegroundKeepStateMachineTest {
         assertFalse(machine.markTimedOut())
         assertEquals(ForegroundKeepState.STOPPED, machine.state)
     }
+
+    @Test
+    fun visibilityPolicyKeepsForegroundTrueAcrossActivitySwitch() {
+        val policy = ForegroundVisibilityPolicy()
+        assertFalse(policy.isUiForeground)
+        assertEquals(0, policy.resumedCount)
+
+        // MainActivity resumes.
+        assertTrue(policy.onActivityResumed(101))
+        assertTrue(policy.isUiForeground)
+        assertEquals(1, policy.resumedCount)
+
+        // RemoteDesktopActivity resumes while MainActivity is still stopping.
+        assertTrue(policy.onActivityResumed(202))
+        assertTrue(policy.isUiForeground)
+        assertEquals(2, policy.resumedCount)
+
+        // MainActivity pauses and is destroyed -> RemoteDesktopActivity keeps uiForeground == true!
+        assertTrue(policy.onActivityPaused(101))
+        assertTrue(policy.isUiForeground)
+        assertEquals(1, policy.resumedCount)
+        assertTrue(policy.onActivityDestroyed(101))
+        assertEquals(1, policy.resumedCount)
+
+        // RemoteDesktopActivity pauses -> app goes to background.
+        assertFalse(policy.onActivityPaused(202))
+        assertFalse(policy.isUiForeground)
+        assertEquals(0, policy.resumedCount)
+    }
+
+    @Test
+    fun visibilityPolicyHandlesDuplicateResumeAndUnpairedPauseSafely() {
+        val policy = ForegroundVisibilityPolicy()
+
+        assertFalse(policy.onActivityPaused(999))
+        assertEquals(0, policy.resumedCount)
+
+        assertTrue(policy.onActivityResumed(101))
+        assertTrue(policy.onActivityResumed(101))
+        assertEquals(1, policy.resumedCount)
+
+        // Destroy without pause cleans up cleanly.
+        assertFalse(policy.onActivityDestroyed(101))
+        assertFalse(policy.isUiForeground)
+        assertEquals(0, policy.resumedCount)
+    }
 }
