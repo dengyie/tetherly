@@ -2,9 +2,9 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | **已拍板；TLS client/server transport、Desktop/Android wiring 与四通道 Noise 本地回归已完成；staging 和实机验收未完成** |
-| 日期 | 2026-12-11 |
-| 实现里程碑 | TLS client PR #58（`fab71ff`）、server PR #61（`49330a3`）、Desktop/Android 接线 PR #63（`2110bba`）、四通道 Noise 回归 PR #65（`371d993`）；发布/验收状态统一见 `STATUS.md` |
+| 状态 | **已拍板；TLS client/server transport、Desktop/Android/iOS wiring、指标与 CLI（PR #105）及四通道 Noise 本地回归已完成；staging 和实机验收未完成** |
+| 日期 | 2026-12-11（状态同步至 2026-12-18） |
+| 实现里程碑 | TLS client PR #58（`fab71ff`）、server PR #61（`49330a3`）、Desktop/Android 接线 PR #63（`2110bba`）、四通道 Noise 回归 PR #65（`371d993`）、staging 回滚/脱敏测试 PR #73（`28ed5bb`）、Wave 2 加固 PR #78（`cb2bb22`）、Wave 5 跨端安全提示/指标与 CLI（PR #100 `7559fb8`、PR #101 `58a7303`、PR #103 `4552dde`、PR #105 `90cf0ec`）；发布/验收状态统一见 `STATUS.md` |
 | 关联 | [`STATUS.md`](../STATUS.md)、[`DEVELOPMENT.md`](../DEVELOPMENT.md)、[ADR-140](140-mobile-projection-and-remote-control.md) |
 
 ## 1. 背景与证据
@@ -100,4 +100,4 @@
 
 ## 6. 当前结论
 
-本 ADR 的决策和边界已落地到 client/server transport 与业务接线：`RelayStream`、TLS 1.3 client/server config、标准 DNS/IP 校验、证书失败、no-downgrade、双监听 bridge fixture、relay API 的 TLS register→dial→accept implementation path 回归、Desktop/Android relay wiring 和 pairing/storage 保留均已完成；这不等于 TLS relay 已完整可用。当前线上 relay 继续按 `deploy/relay/README.md` 的受信任加密网络/隧道要求运行；没有 staging rollback 和现场证据前，不新增 Release 资产或生产部署。下一轮是 staging 和设备验收，并保持旧 listener 可回滚。
+本 ADR 的决策和边界已落地到 client/server transport 与业务接线：`RelayStream`、TLS 1.3 client/server config、标准 DNS/IP 校验、证书失败、no-downgrade、双监听 bridge fixture、relay API 的 TLS register→dial→accept implementation path 回归、Desktop/Android/iOS relay wiring、明文/`relay_token` 配对安全确认与告警（PR #100/#101/#103），以及 PR #105（`90cf0ec`）新增的 `tetherly_relay` plain/TLS 分面 Prometheus 计数器（含握手失败/超时与限连丢弃、32 并发 metrics 连接上限）与无凭据回显的 `tetherly relay status/config` CLI；这不等于 TLS relay 已完整可用。`v0.6.17` 尚未打 tag 发布，当前线上 relay 继续按 `deploy/relay/README.md` 的受信任加密网络/隧道要求运行；没有 staging rollback 和现场设备证据前，不新增 Release 资产或生产部署。下一轮是 staging 和实体 Android/iOS 设备验收，并保持旧 listener 可回滚。

@@ -400,6 +400,30 @@ object NativeBridge {
         }
     }
 
+    fun takeHandoffsJson(): String {
+        if (!isLoaded) return "[]"
+        return safeString { nativeTakeHandoffs() }.ifBlank { "[]" }
+    }
+
+    fun takeHandoffs(): List<ReceivedHandoff> =
+        DesktopParityPolicy.parseHandoffsJson(takeHandoffsJson())
+
+    fun mediaStateJson(): String {
+        if (!isLoaded) return ""
+        return safeString { nativeMediaState() }
+    }
+
+    fun mediaState(): RemoteMediaState? =
+        DesktopParityPolicy.parseMediaStateJson(mediaStateJson())
+
+    fun takeLocateEventsJson(): String {
+        if (!isLoaded) return "[]"
+        return safeString { nativeTakeLocateEvents() }.ifBlank { "[]" }
+    }
+
+    fun takeLocateEvents(): List<LocateEvent> =
+        DesktopParityPolicy.parseLocateEventsJson(takeLocateEventsJson())
+
     fun setRdAudioEnabled(enabled: Boolean) {
         if (!isLoaded) return
         try {
@@ -772,6 +796,9 @@ object NativeBridge {
     private external fun nativeSendFile(path: String, displayName: String): String
     private external fun nativeSendHandoff(url: String, title: String): Boolean
     private external fun nativeSendMediaCommand(command: String): Boolean
+    private external fun nativeTakeHandoffs(): String
+    private external fun nativeMediaState(): String
+    private external fun nativeTakeLocateEvents(): String
     private external fun nativeRdSetAudioEnabled(enabled: Boolean)
 
     private external fun nativeRdStart(preset: String): String

@@ -140,7 +140,7 @@ object ShareIntentPolicy {
             return UrlValidationResult.Invalid("网址长度超过 $MAX_HANDOFF_URL_BYTES 字节上限")
         }
         for (ch in trimmed) {
-            if (ch.code <= 0x1F || ch.code == 0x7F || ch == ' ' || ch == '\\') {
+            if (ch.code <= 0x1F || ch.code == 0x7F || ch.isWhitespace() || ch == '\\' || Character.isISOControl(ch)) {
                 return UrlValidationResult.Invalid("网址包含非法空白或控制字符")
             }
         }
