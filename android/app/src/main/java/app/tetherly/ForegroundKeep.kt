@@ -4,15 +4,25 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
@@ -174,6 +184,15 @@ class ForegroundKeep : Service() {
                 nm.createNotificationChannel(
                     NotificationChannel(CH_ALERTS, "Tetherly 传输与投屏请求", NotificationManager.IMPORTANCE_HIGH),
                 )
+                val locateChannel = NotificationChannel(
+                    CH_LOCATE,
+                    "Tetherly 查找手机响铃",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                }
+                nm.createNotificationChannel(locateChannel)
             }
             val open = PendingIntent.getActivity(
                 this, 0, Intent(this, MainActivity::class.java),
@@ -205,6 +224,11 @@ class ForegroundKeep : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_LOCATE) {
+            val reqId = intent.getStringExtra(EXTRA_LOCATE_REQUEST_ID)
+            stopLocate(applicationContext, reqId)
+            return if (lifecycle.state == ForegroundKeepState.RUNNING) START_STICKY else START_NOT_STICKY
+        }
         // Android 15 may call the two-argument onTimeout() for dataSync.
         // START_STICKY also covers process death; the state gate prevents a
         // stale command from attaching a second native session after stop().
@@ -245,6 +269,8 @@ class ForegroundKeep : Service() {
     }
 
     override fun onDestroy() {
+        stopLocate(applicationContext, null)
+        handoffNotifPool.clear()
         stopBackgroundPolling()
         ioScope.cancel()
         unregisterClipboardWatcher()
@@ -314,8 +340,11 @@ class ForegroundKeep : Service() {
         val session = TetherlyApp.instance.session
         val state = session.state()
         if (state != 2) {
-            if (!mainForeground && session.activeOutboundStagedPaths().isNotEmpty()) {
-                session.reconcileOutboundStagedTransfers(NativeBridge.fileTransfers())
+            if (!mainForeground) {
+                if (session.activeOutboundStagedPaths().isNotEmpty()) {
+                    session.reconcileOutboundStagedTransfers(NativeBridge.fileTransfers())
+                }
+                pollParityInBackground(session)
             }
             return
         }
@@ -360,6 +389,60 @@ class ForegroundKeep : Service() {
                 }
             }
         }
+
+        pollParityInBackground(session)
+    }
+
+    private fun pollParityInBackground(session: NodeSession) {
+        val parity = session.pollInboundDesktopParity(inForeground = false)
+        val shouldNotify = ForegroundNotificationPolicy.shouldPostAlertNotification(mainForeground)
+
+        if (parity.newHandoffs.isNotEmpty() && shouldNotify) {
+            for (handoff in parity.newHandoffs) {
+                notifyReceivedHandoff(handoff)
+            }
+        }
+
+        if (parity.locateStarted != null) {
+            startLocateAlarm(
+                ctx = applicationContext,
+                alert = parity.locateStarted,
+                postNotification = shouldNotify,
+            )
+        } else if (parity.locateStopped) {
+            stopLocate(applicationContext, null)
+        } else {
+            val activeAlert = parity.snapshot.activeLocateAlert
+            if (activeAlert != null && shouldNotify && LocateAlarmController.isActiveFor(activeAlert.requestId)) {
+                ensureLocateNotificationPosted(applicationContext, activeAlert)
+            }
+        }
+    }
+
+    private fun notifyReceivedHandoff(handoff: ReceivedHandoff) {
+        val validUrl = DesktopParityPolicy.validateInboundHttpUrl(handoff.url) ?: return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val notifId = handoffNotifPool.allocate(handoff.id)
+        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(validUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            notifId,
+            viewIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val title = handoff.title.ifBlank { "收到来自电脑的网页链接" }
+        val n = NotificationCompat.Builder(this, CH_ALERTS)
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentTitle(title)
+            .setContentText(validUrl)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        nm.notify(notifId, n)
     }
 
     private fun notifyPullMirrorRequest(req: PullMirrorRequest) {
@@ -433,11 +516,23 @@ class ForegroundKeep : Service() {
     companion object {
         private const val CH = "tetherly"
         private const val CH_ALERTS = "tetherly_alerts"
+        private const val CH_LOCATE = "tetherly_locate"
         private const val NOTIFICATION_ID = 1
         private const val PULL_NOTIF_ID = 10
+        private const val LOCATE_NOTIF_ID = 20
+        private const val LOCATE_STOP_REQ_CODE = 21
         private const val FILE_NOTIF_BASE_ID = 100
+        private const val HANDOFF_NOTIF_BASE_ID = 200
         private const val BG_POLL_MS = 1_500L
         private const val RESTART_DELAY_MS = 1_000L
+        const val ACTION_STOP_LOCATE = "app.tetherly.action.STOP_LOCATE"
+        const val EXTRA_LOCATE_REQUEST_ID = "locate_request_id"
+        private val handoffNotifPool = BoundedNotificationIdPool(
+            baseId = HANDOFF_NOTIF_BASE_ID,
+            capacity = DesktopParityPolicy.MAX_HANDOFF_NOTIFICATIONS,
+        )
+        @Volatile
+        private var postedLocateNotifRequestId: String? = null
         private val lifecycle = ForegroundKeepStateMachine()
         private val stopRequested = AtomicBoolean(false)
 
@@ -486,9 +581,309 @@ class ForegroundKeep : Service() {
             RestartCoordinator.cancel()
             stopRequested.set(true)
             lifecycle.markStopped()
+            stopLocate(ctx.applicationContext, null)
             TetherlyApp.instance.session.stop()
             ctx.stopService(Intent(ctx, ForegroundKeep::class.java))
         }
+
+        fun startLocateAlarm(
+            ctx: Context,
+            alert: LocateAlertState,
+            postNotification: Boolean,
+        ) {
+            val app = ctx.applicationContext
+            LocateAlarmController.start(app, alert) { expiredReqId ->
+                cancelLocateNotification(app, expiredReqId)
+                try {
+                    TetherlyApp.instance.session.dismissLocateAlert(expiredReqId)
+                } catch (_: Throwable) {
+                }
+            }
+            if (postNotification) {
+                postLocateNotification(app, alert)
+            }
+        }
+
+        fun stopLocate(ctx: Context, requestId: String? = null) {
+            val app = ctx.applicationContext
+            val stopped = LocateAlarmController.stop(requestId)
+            val cleanReqId = requestId?.trim().orEmpty()
+            if (stopped || cleanReqId.isEmpty() || postedLocateNotifRequestId == cleanReqId) {
+                cancelLocateNotification(app, requestId)
+            }
+            try {
+                TetherlyApp.instance.session.dismissLocateAlert(requestId)
+            } catch (_: Throwable) {
+            }
+        }
+
+        private fun ensureLocateNotificationPosted(ctx: Context, alert: LocateAlertState) {
+            if (postedLocateNotifRequestId == alert.requestId) return
+            postLocateNotification(ctx, alert)
+        }
+
+        private fun postLocateNotification(ctx: Context, alert: LocateAlertState) {
+            val app = ctx.applicationContext
+            val nm = app.getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CH_LOCATE) == null) {
+                val ch = NotificationChannel(
+                    CH_LOCATE,
+                    "Tetherly 查找手机响铃",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                }
+                nm.createNotificationChannel(ch)
+            }
+            val openIntent = Intent(app, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val openPi = PendingIntent.getActivity(
+                app,
+                LOCATE_NOTIF_ID,
+                openIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val stopIntent = Intent(app, LocateStopReceiver::class.java).apply {
+                action = ACTION_STOP_LOCATE
+                putExtra(EXTRA_LOCATE_REQUEST_ID, alert.requestId)
+            }
+            val stopPi = PendingIntent.getBroadcast(
+                app,
+                LOCATE_STOP_REQ_CODE,
+                stopIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val body = alert.message.ifBlank { "电脑端正在请求响铃定位此设备" }
+            val n = NotificationCompat.Builder(app, CH_LOCATE)
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setContentTitle("正在响铃查找手机")
+                .setContentText(body)
+                .setContentIntent(openPi)
+                .addAction(android.R.drawable.ic_media_pause, "停止响铃", stopPi)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .build()
+            postedLocateNotifRequestId = alert.requestId
+            nm.notify(LOCATE_NOTIF_ID, n)
+        }
+
+        private fun cancelLocateNotification(ctx: Context, requestId: String? = null) {
+            val cleanReqId = requestId?.trim().orEmpty()
+            if (cleanReqId.isNotEmpty() &&
+                postedLocateNotifRequestId != null &&
+                postedLocateNotifRequestId != cleanReqId
+            ) {
+                return
+            }
+            postedLocateNotifRequestId = null
+            val nm = ctx.applicationContext.getSystemService(NotificationManager::class.java) ?: return
+            nm.cancel(LOCATE_NOTIF_ID)
+        }
+    }
+
+    private object LocateAlarmController {
+        private val lock = Any()
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private var generation = 0L
+        private var activeRequestId: String? = null
+        private var activeRingtone: Ringtone? = null
+        private var activeVibrator: Vibrator? = null
+        private var timeoutRunnable: Runnable? = null
+        private var loopWatchRunnable: Runnable? = null
+
+        fun isActiveFor(requestId: String): Boolean = synchronized(lock) {
+            activeRequestId == requestId
+        }
+
+        fun start(
+            ctx: Context,
+            alert: LocateAlertState,
+            onTimeoutExpired: (String) -> Unit,
+        ) {
+            val app = ctx.applicationContext
+            val durationSecs = DesktopParityPolicy.clampLocateDurationSecs(alert.durationSecs)
+            val durationMs = durationSecs * 1_000L
+
+            val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val ringerMode = try {
+                audioManager?.ringerMode
+            } catch (_: Throwable) {
+                null
+            }
+            val playAudio = DesktopParityPolicy.shouldPlayLocateAudio(alert.overrideSilent, ringerMode)
+            val playVibrate = DesktopParityPolicy.shouldVibrateLocate(alert.overrideSilent, ringerMode)
+
+            val alarmAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+
+            synchronized(lock) {
+                stopLocked()
+                val gen = ++generation
+                activeRequestId = alert.requestId
+
+                if (playAudio) {
+                    val ringtone = acquireAlarmRingtone(app, alarmAttrs)
+                    activeRingtone = ringtone
+                    if (ringtone != null) {
+                        try {
+                            if (Build.VERSION.SDK_INT >= 28) {
+                                ringtone.isLooping = true
+                            }
+                            ringtone.play()
+                        } catch (_: Throwable) {
+                            releaseRingtoneLocked()
+                        }
+                    }
+                    if (activeRingtone != null && Build.VERSION.SDK_INT < 28) {
+                        val watcher = object : Runnable {
+                            override fun run() {
+                                synchronized(lock) {
+                                    if (generation != gen) return
+                                    val rt = activeRingtone ?: return
+                                    try {
+                                        if (!rt.isPlaying) {
+                                            rt.play()
+                                        }
+                                    } catch (_: Throwable) {
+                                    }
+                                    mainHandler.postDelayed(this, 1_000L)
+                                }
+                            }
+                        }
+                        loopWatchRunnable = watcher
+                        mainHandler.postDelayed(watcher, 1_000L)
+                    }
+                }
+
+                if (playVibrate) {
+                    val vibrator = acquireVibrator(app)
+                    if (vibrator != null && vibrator.hasVibrator()) {
+                        activeVibrator = vibrator
+                        try {
+                            val effect = VibrationEffect.createWaveform(longArrayOf(0L, 600L, 400L), 0)
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                val vibAttrs = VibrationAttributes.Builder()
+                                    .setUsage(VibrationAttributes.USAGE_ALARM)
+                                    .build()
+                                vibrator.vibrate(effect, vibAttrs)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                vibrator.vibrate(effect, alarmAttrs)
+                            }
+                        } catch (_: Throwable) {
+                            cancelVibratorLocked()
+                        }
+                    }
+                }
+
+                val expiry = Runnable {
+                    val expiredReqId = synchronized(lock) {
+                        if (generation != gen) return@Runnable
+                        val reqId = activeRequestId
+                        stopLocked()
+                        reqId
+                    }
+                    if (expiredReqId != null) {
+                        onTimeoutExpired(expiredReqId)
+                    }
+                }
+                timeoutRunnable = expiry
+                mainHandler.postDelayed(expiry, durationMs)
+            }
+        }
+
+        fun stop(requestId: String? = null): Boolean {
+            val cleanId = requestId?.trim().orEmpty()
+            synchronized(lock) {
+                if (activeRequestId == null && activeRingtone == null && activeVibrator == null) {
+                    return false
+                }
+                if (cleanId.isNotEmpty() && activeRequestId != null && activeRequestId != cleanId) {
+                    return false
+                }
+                stopLocked()
+                return true
+            }
+        }
+
+        private fun stopLocked() {
+            generation++
+            activeRequestId = null
+            timeoutRunnable?.let(mainHandler::removeCallbacks)
+            timeoutRunnable = null
+            loopWatchRunnable?.let(mainHandler::removeCallbacks)
+            loopWatchRunnable = null
+            releaseRingtoneLocked()
+            cancelVibratorLocked()
+        }
+
+        private fun releaseRingtoneLocked() {
+            val rt = activeRingtone
+            activeRingtone = null
+            if (rt != null) {
+                try {
+                    if (rt.isPlaying) {
+                        rt.stop()
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        private fun cancelVibratorLocked() {
+            val vib = activeVibrator
+            activeVibrator = null
+            if (vib != null) {
+                try {
+                    vib.cancel()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        private fun acquireAlarmRingtone(ctx: Context, alarmAttrs: AudioAttributes): Ringtone? {
+            val candidateTypes = intArrayOf(
+                RingtoneManager.TYPE_ALARM,
+                RingtoneManager.TYPE_RINGTONE,
+                RingtoneManager.TYPE_NOTIFICATION,
+            )
+            for (type in candidateTypes) {
+                val uri = try {
+                    RingtoneManager.getDefaultUri(type)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                val rt = try {
+                    RingtoneManager.getRingtone(ctx, uri)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                try {
+                    rt.audioAttributes = alarmAttrs
+                } catch (_: Throwable) {
+                }
+                return rt
+            }
+            return null
+        }
+
+        private fun acquireVibrator(ctx: Context): Vibrator? =
+            try {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    ctx.getSystemService(VibratorManager::class.java)?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    ctx.getSystemService(Vibrator::class.java)
+                }
+            } catch (_: Throwable) {
+                null
+            }
     }
 
     private object RestartCoordinator {
@@ -518,5 +913,14 @@ class ForegroundKeep : Service() {
             pending?.let(handler::removeCallbacks)
             pending = null
         }
+    }
+}
+
+/** Handles the "停止响铃" action button from the Find-My-Phone notification. */
+class LocateStopReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != ForegroundKeep.ACTION_STOP_LOCATE) return
+        val reqId = intent.getStringExtra(ForegroundKeep.EXTRA_LOCATE_REQUEST_ID)
+        ForegroundKeep.stopLocate(context.applicationContext, reqId)
     }
 }

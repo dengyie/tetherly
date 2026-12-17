@@ -1,9 +1,13 @@
 package app.tetherly
 
 import android.content.Context
+import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.ArrayDeque
@@ -50,6 +54,16 @@ class NodeSession(ctx: Context) {
     private val queueLock = Any()
     private val bufferedPullRequests = ArrayDeque<PullMirrorRequest>()
     private val bufferedReceivedFiles = ArrayDeque<ReceivedFile>()
+    private val inboundCoordinator = DesktopInboundCoordinator()
+
+    private val _receivedHandoffs = MutableStateFlow<List<ReceivedHandoff>>(emptyList())
+    val receivedHandoffs: StateFlow<List<ReceivedHandoff>> = _receivedHandoffs.asStateFlow()
+
+    private val _mediaState = MutableStateFlow<RemoteMediaState?>(null)
+    val mediaState: StateFlow<RemoteMediaState?> = _mediaState.asStateFlow()
+
+    private val _activeLocateAlert = MutableStateFlow<LocateAlertState?>(null)
+    val activeLocateAlert: StateFlow<LocateAlertState?> = _activeLocateAlert.asStateFlow()
 
     /** Local device_id, or "unavailable" before the first successful attach. */
     val identity: String
@@ -100,9 +114,54 @@ class NodeSession(ctx: Context) {
         if (err.isEmpty()) {
             deviceId = NativeBridge.deviceId()
             started = true
+            publishInboundSnapshot(inboundCoordinator.clearMediaState())
             networkMonitor.start()
         }
         return err
+    }
+
+    private fun publishInboundSnapshot(snap: DesktopInboundCoordinator.InboundSnapshot) {
+        _receivedHandoffs.value = snap.handoffs
+        _mediaState.value = snap.mediaState
+        _activeLocateAlert.value = snap.activeLocateAlert
+    }
+
+    /**
+     * Polls inbound Desktop -> Mobile URL handoffs, media state, and locate events,
+     * updates session StateFlows, and deduplicates foreground `auto_open` per handoff ID.
+     */
+    fun pollInboundDesktopParity(
+        inForeground: Boolean,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+    ): DesktopInboundCoordinator.InboundPollResult {
+        val connected = state() == 2
+        val handoffs = NativeBridge.takeHandoffs()
+        val media = if (connected) NativeBridge.mediaState() else null
+        val locateEvents = NativeBridge.takeLocateEvents()
+        val outcome = inboundCoordinator.ingestPoll(
+            handoffs = handoffs,
+            mediaState = media,
+            locateEvents = locateEvents,
+            sessionConnected = connected,
+            allowAutoOpenInForeground = inForeground,
+            nowElapsedMs = nowElapsedMs,
+        )
+        publishInboundSnapshot(outcome.snapshot)
+        return outcome
+    }
+
+    fun dismissHandoff(id: String) {
+        publishInboundSnapshot(inboundCoordinator.dismissHandoff(id))
+    }
+
+    fun clearAllHandoffs() {
+        publishInboundSnapshot(inboundCoordinator.clearAllHandoffs())
+    }
+
+    fun dismissLocateAlert(requestId: String? = null): Boolean {
+        val (cleared, snap) = inboundCoordinator.dismissLocateAlert(requestId)
+        publishInboundSnapshot(snap)
+        return cleared
     }
 
     fun listHosts(): List<SavedHost> = NativeBridge.listHosts(dataDir.absolutePath)
@@ -279,6 +338,8 @@ class NodeSession(ctx: Context) {
         clipboardSyncGuard.reset()
         networkMonitor.stop()
         NativeBridge.stop()
+        publishInboundSnapshot(inboundCoordinator.resetTransientState())
+        ForegroundKeep.stopLocate(app, null)
         val leftover = outboundStagedCache.clearAll()
         outboundStagedPaths.clear()
         if (leftover.isNotEmpty()) {

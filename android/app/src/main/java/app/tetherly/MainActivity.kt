@@ -361,6 +361,9 @@ private fun TetherlyMainScreen(
     val accessibilityRunning by TetherlyInputService.isRunning.collectAsState()
     val proEngineState by ProEngineManager.state.collectAsState()
     val updateUiState by AndroidUpdater.state.collectAsState()
+    val receivedHandoffs by session.receivedHandoffs.collectAsState()
+    val remoteMediaState by session.mediaState.collectAsState()
+    val activeLocateAlert by session.activeLocateAlert.collectAsState()
 
     var connState by remember { mutableIntStateOf(session.state()) }
     var activeAddr by remember { mutableStateOf(session.activeAddr()) }
@@ -1182,6 +1185,7 @@ private fun TetherlyMainScreen(
                 val pullReqs = session.takePullMirrorRequests()
                 val rxFiles = session.takeReceivedFiles()
                 val transfers = NativeBridge.fileTransfers()
+                val parity = session.pollInboundDesktopParity(inForeground = true)
                 session.reconcileOutboundStagedTransfers(
                     transfers = transfers,
                     protectedQueuePaths = pendingProtectedSnapshot,
@@ -1196,6 +1200,7 @@ private fun TetherlyMainScreen(
                     pullRequests = pullReqs,
                     receivedFiles = rxFiles,
                     fileTransfers = transfers,
+                    parity = parity,
                 )
             }
             if (poll.state != connState) {
@@ -1325,6 +1330,21 @@ private fun TetherlyMainScreen(
                     }
                 }
             }
+            for (handoff in poll.parity.autoOpenHandoffs) {
+                val err = openValidatedBrowserUrl(context, handoff.url)
+                if (err != null) {
+                    scope.launch { snackbarHostState.showSnackbar(err) }
+                }
+            }
+            if (poll.parity.locateStarted != null) {
+                ForegroundKeep.startLocateAlarm(
+                    ctx = context,
+                    alert = poll.parity.locateStarted,
+                    postNotification = false,
+                )
+            } else if (poll.parity.locateStopped) {
+                ForegroundKeep.stopLocate(context, null)
+            }
             delay(
                 if (poll.fileTransfers.any { it.state == "receiving" || it.state == "sending" }) {
                     500L
@@ -1382,11 +1402,25 @@ private fun TetherlyMainScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(innerPadding),
         ) {
+            activeLocateAlert?.let { alert ->
+                LocateAlertBanner(
+                    alert = alert,
+                    onStopRing = { ForegroundKeep.stopLocate(context, alert.requestId) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
             // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1660,6 +1694,32 @@ private fun TetherlyMainScreen(
                             }
                         }
                     }
+                }
+            }
+
+            if (receivedHandoffs.isNotEmpty()) {
+                InboundHandoffsCard(
+                    handoffs = receivedHandoffs,
+                    onOpen = { handoff ->
+                        val err = openValidatedBrowserUrl(context, handoff.url)
+                        if (err != null) {
+                            scope.launch { snackbarHostState.showSnackbar(err) }
+                        } else {
+                            session.dismissHandoff(handoff.id)
+                        }
+                    },
+                    onDismiss = { handoff -> session.dismissHandoff(handoff.id) },
+                    onDismissAll = { session.clearAllHandoffs() },
+                )
+            }
+
+            if (connState == 2) {
+                remoteMediaState?.let { media ->
+                    NowPlayingCard(
+                        media = media,
+                        lastFeedback = lastMediaFeedback,
+                        onSendCommand = { cmd, label -> triggerMediaCommand(cmd, label) },
+                    )
                 }
             }
 
@@ -2299,6 +2359,7 @@ private fun TetherlyMainScreen(
             )
 
             Spacer(Modifier.height(16.dp))
+        }
         }
     }
 
@@ -3617,6 +3678,7 @@ private data class MainPollSnapshot(
     val pullRequests: List<PullMirrorRequest>,
     val receivedFiles: List<ReceivedFile>,
     val fileTransfers: List<FileTransferStatus>,
+    val parity: DesktopInboundCoordinator.InboundPollResult,
 )
 
 internal object RelaySecurityPolicy {
@@ -4913,6 +4975,345 @@ private fun VirtualDisplayAppPickerDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LocateAlertBanner(
+    alert: LocateAlertState,
+    onStopRing: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.error),
+        shadowElevation = 6.dp,
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = "🔔 正在响铃查找手机（最长 ${alert.durationSecs} 秒）",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Text(
+                    text = alert.message.ifBlank { "电脑端正在请求响铃定位此设备" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Button(
+                onClick = onStopRing,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Text("停止响铃", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun InboundHandoffsCard(
+    handoffs: List<ReceivedHandoff>,
+    onOpen: (ReceivedHandoff) -> Unit,
+    onDismiss: (ReceivedHandoff) -> Unit,
+    onDismissAll: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "收到来自电脑的网页链接 (${handoffs.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                if (handoffs.size > 1) {
+                    TextButton(
+                        onClick = onDismissAll,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text("全部忽略", fontSize = 12.sp)
+                    }
+                }
+            }
+            handoffs.forEach { handoff ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (handoff.title.isNotBlank()) {
+                            Text(
+                                text = handoff.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = handoff.url,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = { onDismiss(handoff) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("忽略", fontSize = 12.sp)
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Button(
+                                onClick = { onOpen(handoff) },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text("打开", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NowPlayingCard(
+    media: RemoteMediaState,
+    lastFeedback: String?,
+    onSendCommand: (command: String, label: String) -> Unit,
+) {
+    val stateLabel = when (media.state) {
+        MediaPlaybackState.PLAYING -> "播放中"
+        MediaPlaybackState.PAUSED -> "已暂停"
+        MediaPlaybackState.STOPPED -> "已停止"
+    }
+    val stateColor = when (media.state) {
+        MediaPlaybackState.PLAYING -> Color(0xFF2E7D32)
+        MediaPlaybackState.PAUSED -> Color(0xFFEF6C00)
+        MediaPlaybackState.STOPPED -> Color(0xFF78909C)
+    }
+    val subtitle = DesktopParityPolicy.formatMediaSubtitle(media)
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "桌面正在播放",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (media.playerId.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Text(
+                                text = media.playerId,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = stateColor.copy(alpha = 0.14f),
+                ) {
+                    Text(
+                        text = stateLabel,
+                        color = stateColor,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = media.title.ifBlank { "未在播放" },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle.isNotEmpty()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (media.durationMs > 0L) {
+                val fraction = (media.positionMs.toFloat() / media.durationMs.toFloat()).coerceIn(0f, 1f)
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = DesktopParityPolicy.formatMediaDurationMs(media.positionMs),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = DesktopParityPolicy.formatMediaDurationMs(media.durationMs),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val volumeText = if (media.muted) {
+                    "音量 ${media.volumePercent}% · 已静音"
+                } else {
+                    "音量 ${media.volumePercent}%"
+                }
+                Text(
+                    text = volumeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!lastFeedback.isNullOrBlank()) {
+                    Text(
+                        text = lastFeedback,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilledTonalButton(
+                    enabled = media.canPrevious,
+                    onClick = { onSendCommand("previous", "上一曲") },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text("⏮ 上一曲", fontSize = 11.sp)
+                }
+                Button(
+                    enabled = media.canPlayPause,
+                    onClick = {
+                        val label = if (media.state == MediaPlaybackState.PLAYING) "暂停" else "播放"
+                        onSendCommand("play_pause", label)
+                    },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        if (media.state == MediaPlaybackState.PLAYING) "⏸ 暂停" else "▶ 播放",
+                        fontSize = 11.sp,
+                    )
+                }
+                FilledTonalButton(
+                    enabled = media.canNext,
+                    onClick = { onSendCommand("next", "下一曲") },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text("⏭ 下一曲", fontSize = 11.sp)
+                }
+                OutlinedButton(
+                    onClick = { onSendCommand("volume_down", "音量-") },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text("🔉 -", fontSize = 11.sp)
+                }
+                OutlinedButton(
+                    onClick = { onSendCommand("volume_up", "音量+") },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text("🔊 +", fontSize = 11.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val label = if (media.muted) "取消静音" else "静音"
+                        onSendCommand("mute", label)
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text(if (media.muted) "🔊 取消静音" else "🔇 静音", fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
 private fun openInboxFile(ctx: Context, entry: InboxFileEntry): String? {
     if (!entry.file.exists()) return "文件不存在: ${entry.name}"
     val mime = InboxFilePolicy.detectMimeType(entry.name) { ext ->
@@ -4930,6 +5331,23 @@ private fun openInboxFile(ctx: Context, entry: InboxFileEntry): String? {
         "未找到可打开 ${entry.name} 的应用"
     } catch (t: Throwable) {
         "打开失败: ${t.message ?: "unknown"}"
+    }
+}
+
+private fun openValidatedBrowserUrl(ctx: Context, rawUrl: String): String? {
+    val validUrl = DesktopParityPolicy.validateInboundHttpUrl(rawUrl)
+        ?: return "链接地址无效或不受支持（仅支持 http/https）"
+    return try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(validUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(intent)
+        null
+    } catch (_: ActivityNotFoundException) {
+        "未找到可打开网页的浏览器应用"
+    } catch (t: Throwable) {
+        "打开网页失败: ${t.message ?: "unknown"}"
     }
 }
 
