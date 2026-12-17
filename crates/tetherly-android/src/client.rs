@@ -7,18 +7,21 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tetherly_core::frame::{
-    decode_unix_ms, ping, pong, CapsUpdate, ClipSet, FileDecision, FileDone, FileOffer, InnerFrame,
-    NotifyReply, FILE_REVERSE_PULL_MAGIC, TYPE_CAPS_UPDATE, TYPE_CLIP_SET, TYPE_FILE_OFFER,
-    TYPE_NOTIFY_REPLY, TYPE_PING, TYPE_PONG, TYPE_REMOTE_SESSION_CLOSE,
-    TYPE_REMOTE_SESSION_REQUEST, TYPE_REMOTE_SESSION_RESP,
+    decode_unix_ms, ping, pong, CapsUpdate, ClipSet, FileDecision, FileDone, FileMeta, FileOffer,
+    InnerFrame, NotifyReply, ResourceHandoffFrame, FILE_REVERSE_PULL_MAGIC, FILE_STREAM_CAP,
+    HANDOFF_TITLE_MAX, TYPE_CAPS_UPDATE, TYPE_CLIP_SET, TYPE_FILE_ACCEPT, TYPE_FILE_DONE,
+    TYPE_FILE_OFFER, TYPE_FILE_REJECT, TYPE_MEDIA_STATE, TYPE_NOTIFY_REPLY, TYPE_PING, TYPE_PONG,
+    TYPE_REMOTE_SESSION_CLOSE, TYPE_REMOTE_SESSION_REQUEST, TYPE_REMOTE_SESSION_RESP,
 };
+use tetherly_core::handoff::ResourceHandoffValidator;
 use tetherly_core::input_tunnel::InputTunnelValidator;
 use tetherly_core::liveness::Liveness;
+use tetherly_core::media::{MediaCommand, MediaCommandFrame, MediaStateFrame};
 use tetherly_core::ports::{Clock, MemoryTrustStore, SystemClock};
 use tetherly_core::session::LockoutTable;
 use tetherly_core::{
@@ -26,10 +29,11 @@ use tetherly_core::{
     RemoteSessionDirection, RemoteSessionRequestFrame, RemoteSessionRespFrame, TcpLimiter,
     FILE_MAX, FILE_TOKEN_TTL_MS, SCREEN_AUDIO_CAP,
 };
-use tetherly_crypto::file_token;
 use tetherly_crypto::identity::Identity;
+use tetherly_crypto::{counter_nonce, file_token, FileCipher};
 use tetherly_net::filechan::{
-    read_header_with_timeout, recv_chunks_to_sink, recv_digest_trailer, FILE_HEADER_TIMEOUT,
+    read_header_with_timeout, recv_chunks_to_sink, recv_digest_trailer, send_digest_trailer,
+    send_stream_from_with_progress, CHUNK, FILE_CHUNK_TIMEOUT, FILE_HEADER_TIMEOUT,
 };
 use tetherly_net::relay::{relay_dial, RelayChannel, RelayStream};
 use tetherly_net::session::{
@@ -37,7 +41,7 @@ use tetherly_net::session::{
     INPUT_PORT, SCREEN_PORT,
 };
 use tetherly_net::NetError;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{info, warn};
@@ -77,6 +81,11 @@ const PENDING_FILE_MAX: usize = 64;
 const MAX_CONCURRENT_FILE_RX: usize = 8;
 const MAX_TRACKED_FILE_TRANSFERS: usize = 64;
 const MAX_RTT_SAMPLE_MS: u64 = 60_000;
+const DEFAULT_MEDIA_VOLUME_PCT: u8 = 50;
+const MEDIA_VOLUME_STEP_PCT: u8 = 10;
+
+static NEXT_OUTBOUND_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONTROL_CMD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Compute bounded round-trip time from echoed ping `sent_ms` and current `now_ms`.
 /// Guards against zero timestamps, backwards clock skew, and stale outliers.
@@ -113,12 +122,14 @@ impl ReceivedFile {
     }
 }
 
-/// Active or recent inbound file transfer progress/state snapshot.
+/// Active or recent inbound/outbound file transfer progress/state snapshot.
 #[derive(Debug, Clone)]
 pub struct FileTransferStatus {
     pub transfer_id: String,
+    pub direction: String,
     pub file_name: String,
     pub bytes_received: u64,
+    pub bytes_transferred: u64,
     pub total_bytes: u64,
     pub state: String,
     pub error: Option<String>,
@@ -130,12 +141,32 @@ impl FileTransferStatus {
     pub fn to_json_value(&self) -> serde_json::Value {
         serde_json::json!({
             "transfer_id": self.transfer_id,
+            "direction": self.direction,
             "file_name": self.file_name,
             "bytes_received": self.bytes_received,
+            "bytes_transferred": self.bytes_transferred,
             "total_bytes": self.total_bytes,
             "state": self.state,
             "error": self.error,
         })
+    }
+}
+
+/// Canonical JSON formatter for `tetherly_send_file` / `nativeSendFile`.
+pub(crate) fn send_file_result_to_json(res: Result<String, String>) -> String {
+    match res {
+        Ok(tid) => serde_json::json!({
+            "ok": true,
+            "transfer_id": tid,
+            "error": "",
+        })
+        .to_string(),
+        Err(err) => serde_json::json!({
+            "ok": false,
+            "transfer_id": "",
+            "error": err,
+        })
+        .to_string(),
     }
 }
 
@@ -144,6 +175,9 @@ struct FileTransferContext {
     received_files: Arc<Mutex<VecDeque<ReceivedFile>>>,
     file_transfers: Arc<Mutex<VecDeque<FileTransferStatus>>>,
     outbound_tx: mpsc::Sender<InnerFrame>,
+    stop: Arc<AtomicBool>,
+    stop_notify: Arc<tokio::sync::Notify>,
+    rx_sem: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -155,6 +189,16 @@ struct PendingFileOffer {
     inbox_dir: PathBuf,
     sha256_trailer: bool,
     created_at: Instant,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Clone)]
+struct PendingOutboundFile {
+    path: PathBuf,
+    size: u64,
+    digest_bytes: [u8; 32],
+    sha256_trailer: bool,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
 }
@@ -262,10 +306,12 @@ pub struct SessionHandle {
     clip_seq: Arc<AtomicU64>,
     /// Completed inbound files/APKs waiting for UI notification/install.
     received_files: Arc<Mutex<VecDeque<ReceivedFile>>>,
-    /// Active & recent inbound file transfer progress/error/cancel statuses.
+    /// Active & recent inbound/outbound file transfer progress/error/cancel statuses.
     file_transfers: Arc<Mutex<VecDeque<FileTransferStatus>>>,
-    /// Pending accepted file offers waiting on the data channel.
+    /// Pending accepted inbound file offers waiting on the data channel.
     pending_files: Arc<Mutex<HashMap<String, PendingFileOffer>>>,
+    /// Pending outbound file offers waiting for peer decision (`FileAccept`/`FileReject`).
+    pending_out: Arc<Mutex<HashMap<String, PendingOutboundFile>>>,
     /// Inbound desktop-initiated `PullMirror` requests.
     pull_mirror_requests: Arc<Mutex<Vec<RemoteSessionRequestFrame>>>,
     /// Pending `RemoteSessionRespFrame`s indexed by `session_id`.
@@ -278,8 +324,12 @@ pub struct SessionHandle {
     active_addr: Arc<Mutex<Option<SocketAddr>>>,
     active_route: Arc<Mutex<Option<ActiveRoute>>>,
     peer_ports: Arc<Mutex<PeerPorts>>,
+    peer_caps: Arc<Mutex<Vec<String>>>,
     peer_platform: Arc<Mutex<Option<String>>>,
     rtt_ms: Arc<AtomicI64>,
+    control_epoch: Arc<AtomicU64>,
+    session_drop_notify: Arc<tokio::sync::Notify>,
+    media_volume_pct: Arc<AtomicU8>,
     network_changed: Arc<AtomicBool>,
     network_notify: Arc<tokio::sync::Notify>,
     promote_notify: Arc<tokio::sync::Notify>,
@@ -312,6 +362,241 @@ impl SessionHandle {
             return false;
         };
         self.send_control_frame(frame)
+    }
+
+    /// Send a URL/resource handoff request (`http://` or `https://` only) to the connected peer.
+    pub fn send_handoff(&self, url: &str, title: Option<&str>) -> bool {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return false;
+        }
+        let Ok(sanitized) = ResourceHandoffValidator::validate(trimmed, None) else {
+            return false;
+        };
+        let clean_title = sanitize_handoff_title(title.unwrap_or(""));
+        let now_ms = SystemClock.unix_ms();
+        let seq = NEXT_CONTROL_CMD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("ho_{now_ms}_{seq}");
+        let Ok(handoff) = ResourceHandoffFrame::new(id, sanitized.url, clean_title, true, now_ms)
+        else {
+            return false;
+        };
+        let Ok(frame) = handoff.to_frame() else {
+            return false;
+        };
+        self.send_control_frame(frame)
+    }
+
+    /// Send a remote media playback/volume control command to the connected peer.
+    pub fn send_media_command(&self, command: &str) -> bool {
+        let cmd = match command.trim().to_ascii_lowercase().as_str() {
+            "play" => MediaCommand::Play,
+            "pause" => MediaCommand::Pause,
+            "play_pause" | "playpause" => MediaCommand::PlayPause,
+            "stop" => MediaCommand::Stop,
+            "next" => MediaCommand::Next,
+            "previous" | "prev" => MediaCommand::Previous,
+            "mute" | "toggle_mute" => MediaCommand::ToggleMute,
+            "volume_up" | "vol_up" => MediaCommand::SetVolume {
+                volume_percent: step_media_volume(
+                    &self.media_volume_pct,
+                    i16::from(MEDIA_VOLUME_STEP_PCT),
+                ),
+            },
+            "volume_down" | "vol_down" => MediaCommand::SetVolume {
+                volume_percent: step_media_volume(
+                    &self.media_volume_pct,
+                    -i16::from(MEDIA_VOLUME_STEP_PCT),
+                ),
+            },
+            _ => return false,
+        };
+        let now_ms = SystemClock.unix_ms();
+        let seq = NEXT_CONTROL_CMD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("mc_{now_ms}_{seq}");
+        let Ok(frame) = MediaCommandFrame::new(id, cmd, None, now_ms).and_then(|f| f.to_frame())
+        else {
+            return false;
+        };
+        self.send_control_frame(frame)
+    }
+
+    /// Initiate an outbound Mobile -> Desktop file transfer for `path`.
+    /// Computes streaming SHA-256 off-thread via `spawn_blocking`, sends `TYPE_FILE_OFFER`,
+    /// and streams encrypted `TFL2` chunks once the peer replies `TYPE_FILE_ACCEPT`.
+    pub fn send_file(&self, path: &Path, display_name: Option<&str>) -> Result<String, String> {
+        if self.stop.load(Ordering::Acquire)
+            || self.connected_peer().is_none()
+            || self.active_route().is_none()
+        {
+            return Err("no active control session".to_string());
+        }
+        let meta = std::fs::metadata(path).map_err(|e| format!("open file metadata: {e}"))?;
+        if !meta.is_file() {
+            return Err("path is not a regular file".to_string());
+        }
+        let size = meta.len();
+        if size > FILE_MAX {
+            return Err(format!("file exceeds max size ({FILE_MAX} bytes)"));
+        }
+
+        let raw_name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "file.bin".to_string());
+        let file_name = sanitize_inbound_filename(&raw_name);
+        let tid = allocate_outbound_transfer_id(self.identity.device_id().as_str(), &file_name);
+        let (cancel_flag, cancel_notify) =
+            register_outbound_file_transfer(&self.file_transfers, &tid, &file_name, size);
+
+        let path_owned = path.to_path_buf();
+        let tid_bg = tid.clone();
+        let file_transfers_bg = self.file_transfers.clone();
+        let pending_out_bg = self.pending_out.clone();
+        let outbound_tx_bg = self.outbound_tx.clone();
+        let peer_caps_bg = self.peer_caps.clone();
+        let state_bg = self.state.clone();
+        let stop_bg = self.stop.clone();
+        let epoch_ref_bg = self.control_epoch.clone();
+        let created_epoch = self.control_epoch();
+        let cf_bg = cancel_flag.clone();
+        let cn_bg = cancel_notify.clone();
+
+        self.runtime.spawn(async move {
+            let cf_hash = cf_bg.clone();
+            let stop_hash = stop_bg.clone();
+            let hash_path = path_owned.clone();
+            let hash_res = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut f = std::fs::File::open(&hash_path).map_err(|e| e.to_string())?;
+                let mut hasher = IncrementalSha256::new();
+                let mut buf = vec![0u8; CHUNK];
+                loop {
+                    if cf_hash.load(Ordering::Acquire) {
+                        return Err("transfer cancelled".to_string());
+                    }
+                    if stop_hash.load(Ordering::Acquire) {
+                        return Err("detached".to_string());
+                    }
+                    let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Ok::<[u8; 32], String>(hasher.finalize_bytes())
+            })
+            .await
+            .map_err(|e| format!("hash task panicked: {e}"))
+            .and_then(|inner| inner);
+
+            let digest_bytes = match hash_res {
+                Ok(d) => d,
+                Err(e) => {
+                    finish_transfer_error_or_cancelled(&file_transfers_bg, &tid_bg, &cf_bg, &e);
+                    return;
+                }
+            };
+
+            if cf_bg.load(Ordering::Acquire) {
+                mark_file_transfer_cancelled(&file_transfers_bg, &tid_bg);
+                return;
+            }
+            let still_connected = matches!(
+                *state_bg.lock().unwrap_or_else(|e| e.into_inner()),
+                Inner::Connected(_)
+            );
+            if stop_bg.load(Ordering::Acquire)
+                || !still_connected
+                || epoch_ref_bg.load(Ordering::Acquire) != created_epoch
+            {
+                finish_transfer_error_or_cancelled(
+                    &file_transfers_bg,
+                    &tid_bg,
+                    &cf_bg,
+                    "session disconnected",
+                );
+                return;
+            }
+
+            let sha256_trailer = {
+                let caps = peer_caps_bg.lock().unwrap_or_else(|e| e.into_inner());
+                caps.iter()
+                    .any(|c| c == FILE_STREAM_CAP || c == "file_stream")
+            };
+            let offer_sha = hex_lower(&digest_bytes);
+            let pending_entry = PendingOutboundFile {
+                path: path_owned,
+                size,
+                digest_bytes,
+                sha256_trailer,
+                cancel_flag: cf_bg.clone(),
+                cancel_notify: cn_bg.clone(),
+            };
+            {
+                let mut guard = pending_out_bg.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.len() >= PENDING_FILE_MAX {
+                    if let Some(evicted_key) = guard.keys().next().cloned() {
+                        if let Some(evicted) = guard.remove(&evicted_key) {
+                            finish_transfer_error_or_cancelled(
+                                &file_transfers_bg,
+                                &evicted_key,
+                                &evicted.cancel_flag,
+                                "outbound offer evicted",
+                            );
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                guard.insert(tid_bg.clone(), pending_entry);
+            }
+
+            let offer = FileOffer {
+                transfer_id: tid_bg.clone(),
+                files: vec![FileMeta {
+                    name: file_name,
+                    size,
+                    sha256: offer_sha,
+                    bundle: None,
+                    sha256_trailer,
+                }],
+            };
+            let Ok(frame) = offer.to_frame() else {
+                pending_out_bg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&tid_bg);
+                finish_transfer_error_or_cancelled(
+                    &file_transfers_bg,
+                    &tid_bg,
+                    &cf_bg,
+                    "encode file offer failed",
+                );
+                return;
+            };
+            if outbound_tx_bg.try_send(frame).is_err() {
+                pending_out_bg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&tid_bg);
+                finish_transfer_error_or_cancelled(
+                    &file_transfers_bg,
+                    &tid_bg,
+                    &cf_bg,
+                    "outbound control queue full",
+                );
+            }
+        });
+
+        Ok(tid)
     }
 
     /// Queue any control-plane frame onto the active 45717 session.
@@ -370,20 +655,20 @@ impl SessionHandle {
         serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
     }
 
-    /// Cancel an active inbound file transfer by `transfer_id` and remove incomplete `.part` state.
+    /// Cancel an active inbound or outbound file transfer by `transfer_id` and remove incomplete state.
     pub fn cancel_file_transfer(&self, transfer_id: &str) -> bool {
         let tid = transfer_id.trim();
         if tid.is_empty() {
             return false;
         }
-        let cancelled = {
+        let cancelled_dir = {
             let mut guard = self
                 .file_transfers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let Some(entry) = guard
                 .iter_mut()
-                .find(|t| t.transfer_id == tid && t.state == "receiving")
+                .find(|t| t.transfer_id == tid && (t.state == "receiving" || t.state == "sending"))
             else {
                 return false;
             };
@@ -391,15 +676,32 @@ impl SessionHandle {
             entry.cancel_notify.notify_waiters();
             entry.state = "cancelled".to_string();
             entry.error = None;
-            true
+            Some(entry.direction.clone())
         };
-        if cancelled {
+        if let Some(dir) = cancelled_dir {
             self.pending_files
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(tid);
+            self.pending_out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(tid);
+            if dir == "outbound" {
+                if let Ok(rej) = (FileDecision {
+                    transfer_id: tid.to_string(),
+                    resume_from: None,
+                    reverse_pull: false,
+                })
+                .reject_frame()
+                {
+                    let _ = self.send_control_frame(rej);
+                }
+            }
+            true
+        } else {
+            false
         }
-        cancelled
     }
 
     /// Drain desktop-initiated `PullMirror` requests received since the last call.
@@ -591,10 +893,20 @@ impl SessionHandle {
         }
     }
 
+    pub fn control_epoch(&self) -> u64 {
+        self.control_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn session_drop_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.session_drop_notify.clone()
+    }
+
     /// Notify the transport worker that network interfaces or reachability changed:
     /// wakes reconnect backoff immediately, resets direct/LAN promotion probes,
-    /// and sends an immediate keepalive ping when connected.
+    /// invalidates subchannels via control_epoch bump, and sends an immediate keepalive ping.
     pub fn on_network_changed(&self) {
+        self.control_epoch.fetch_add(1, Ordering::AcqRel);
+        self.session_drop_notify.notify_waiters();
         self.network_changed.store(true, Ordering::Release);
         self.network_notify.notify_waiters();
         self.promote_notify.notify_waiters();
@@ -737,6 +1049,8 @@ impl AndroidClient {
         let received_files = Arc::new(Mutex::new(VecDeque::new()));
         let file_transfers = Arc::new(Mutex::new(VecDeque::new()));
         let pending_files = Arc::new(Mutex::new(HashMap::new()));
+        let pending_out = Arc::new(Mutex::new(HashMap::new()));
+        let file_rx_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_RX));
         let pull_mirror_requests = Arc::new(Mutex::new(Vec::new()));
         let remote_resps = Arc::new(Mutex::new(VecDeque::new()));
         let remote_resp_notify = Arc::new(tokio::sync::Notify::new());
@@ -745,8 +1059,12 @@ impl AndroidClient {
         let active_addr = Arc::new(Mutex::new(None));
         let active_route = Arc::new(Mutex::new(None));
         let peer_ports = Arc::new(Mutex::new(PeerPorts::default()));
+        let peer_caps = Arc::new(Mutex::new(Vec::new()));
         let peer_platform = Arc::new(Mutex::new(None));
         let rtt_ms = Arc::new(AtomicI64::new(-1));
+        let control_epoch = Arc::new(AtomicU64::new(0));
+        let session_drop_notify = Arc::new(tokio::sync::Notify::new());
+        let media_volume_pct = Arc::new(AtomicU8::new(DEFAULT_MEDIA_VOLUME_PCT));
         let network_changed = Arc::new(AtomicBool::new(false));
         let network_notify = Arc::new(tokio::sync::Notify::new());
         let promote_notify = Arc::new(tokio::sync::Notify::new());
@@ -762,6 +1080,7 @@ impl AndroidClient {
             received_files: received_files.clone(),
             file_transfers: file_transfers.clone(),
             pending_files: pending_files.clone(),
+            pending_out: pending_out.clone(),
             pull_mirror_requests: pull_mirror_requests.clone(),
             remote_resps: remote_resps.clone(),
             remote_resp_notify: remote_resp_notify.clone(),
@@ -771,8 +1090,12 @@ impl AndroidClient {
             active_addr: active_addr.clone(),
             active_route: active_route.clone(),
             peer_ports: peer_ports.clone(),
+            peer_caps: peer_caps.clone(),
             peer_platform: peer_platform.clone(),
             rtt_ms: rtt_ms.clone(),
+            control_epoch: control_epoch.clone(),
+            session_drop_notify: session_drop_notify.clone(),
+            media_volume_pct: media_volume_pct.clone(),
             network_changed: network_changed.clone(),
             network_notify: network_notify.clone(),
             promote_notify: promote_notify.clone(),
@@ -800,8 +1123,12 @@ impl AndroidClient {
             active_addr,
             active_route,
             peer_ports,
+            peer_caps,
             peer_platform,
             rtt_ms,
+            control_epoch,
+            session_drop_notify,
+            media_volume_pct,
             network_changed,
             network_notify,
             stop,
@@ -818,6 +1145,8 @@ impl AndroidClient {
             remote_close_notify,
             bound_file_port: Arc::new(Mutex::new(None)),
             pending_files,
+            pending_out,
+            file_rx_sem,
             learned_lan_addrs: Arc::new(Mutex::new(Vec::new())),
             preferred_direct_addr: Arc::new(Mutex::new(None)),
             promote_notify,
@@ -945,7 +1274,10 @@ fn apply_caps_ports(ports: &mut PeerPorts, caps: &[String]) {
     if let Some(p) = parse_port_cap(caps, "inputport=") {
         ports.input_port = p;
     }
-    if let Some(p) = parse_port_cap(caps, "fileport=") {
+    if let Some(p) = caps.iter().find_map(|c| {
+        c.strip_prefix("fileport=")
+            .and_then(|s| s.parse::<u16>().ok())
+    }) {
         ports.file_port = p;
     }
 }
@@ -965,8 +1297,12 @@ struct Worker {
     active_addr: Arc<Mutex<Option<SocketAddr>>>,
     active_route: Arc<Mutex<Option<ActiveRoute>>>,
     peer_ports: Arc<Mutex<PeerPorts>>,
+    peer_caps: Arc<Mutex<Vec<String>>>,
     peer_platform: Arc<Mutex<Option<String>>>,
     rtt_ms: Arc<AtomicI64>,
+    control_epoch: Arc<AtomicU64>,
+    session_drop_notify: Arc<tokio::sync::Notify>,
+    media_volume_pct: Arc<AtomicU8>,
     network_changed: Arc<AtomicBool>,
     network_notify: Arc<tokio::sync::Notify>,
     stop: Arc<AtomicBool>,
@@ -983,6 +1319,8 @@ struct Worker {
     remote_close_notify: Arc<tokio::sync::Notify>,
     bound_file_port: Arc<Mutex<Option<u16>>>,
     pending_files: Arc<Mutex<HashMap<String, PendingFileOffer>>>,
+    pending_out: Arc<Mutex<HashMap<String, PendingOutboundFile>>>,
+    file_rx_sem: Arc<Semaphore>,
     learned_lan_addrs: Arc<Mutex<Vec<SocketAddr>>>,
     preferred_direct_addr: Arc<Mutex<Option<SocketAddr>>>,
     promote_notify: Arc<tokio::sync::Notify>,
@@ -1053,10 +1391,129 @@ impl Worker {
             received_files: self.received_files.clone(),
             file_transfers: self.file_transfers.clone(),
             outbound_tx: self.outbound_tx.clone(),
+            stop: self.stop.clone(),
+            stop_notify: self.stop_notify.clone(),
+            rx_sem: self.file_rx_sem.clone(),
         }
     }
 
+    fn bump_control_epoch(&self) {
+        self.control_epoch.fetch_add(1, Ordering::AcqRel);
+        self.session_drop_notify.notify_waiters();
+    }
+
+    fn merge_peer_caps(&self, caps: &[String]) {
+        let mut guard = self.peer_caps.lock().unwrap_or_else(|e| e.into_inner());
+        for cap in caps {
+            if !guard.iter().any(|existing| existing == cap) {
+                guard.push(cap.clone());
+            }
+        }
+    }
+
+    fn prune_expired_pending_files(&self) {
+        let ttl = Duration::from_millis(FILE_TOKEN_TTL_MS);
+        let now = Instant::now();
+        let expired: Vec<(String, PendingFileOffer)> = {
+            let mut guard = self.pending_files.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, v)| now.saturating_duration_since(v.created_at) >= ttl)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| guard.remove(&k).map(|v| (k, v)))
+                .collect()
+        };
+        for (tid, offer) in expired {
+            offer.cancel_notify.notify_waiters();
+            finish_transfer_error_or_cancelled(
+                &self.file_transfers,
+                &tid,
+                &offer.cancel_flag,
+                "offer expired",
+            );
+        }
+    }
+
+    fn cleanup_on_session_drop(&self, outbound_rx: &mut mpsc::Receiver<InnerFrame>) {
+        let pending_in: Vec<(String, PendingFileOffer)> = {
+            let mut guard = self.pending_files.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        for (tid, offer) in pending_in {
+            offer.cancel_notify.notify_waiters();
+            finish_transfer_error_or_cancelled(
+                &self.file_transfers,
+                &tid,
+                &offer.cancel_flag,
+                "session disconnected",
+            );
+        }
+
+        let pending_out: Vec<(String, PendingOutboundFile)> = {
+            let mut guard = self.pending_out.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        for (tid, out) in pending_out {
+            out.cancel_notify.notify_waiters();
+            finish_transfer_error_or_cancelled(
+                &self.file_transfers,
+                &tid,
+                &out.cancel_flag,
+                "session disconnected",
+            );
+        }
+
+        // Any active inbound/outbound transfer bound to this dropped session cannot
+        // complete control-plane FileDone or receive further control signals.
+        {
+            let mut guard = self
+                .file_transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for entry in guard.iter_mut() {
+                if entry.state == "receiving" || entry.state == "sending" {
+                    entry.cancel_notify.notify_waiters();
+                    if entry.cancel_flag.load(Ordering::Acquire) {
+                        entry.state = "cancelled".to_string();
+                        entry.error = None;
+                    } else {
+                        entry.state = "failed".to_string();
+                        entry.error = Some("session disconnected".to_string());
+                    }
+                }
+            }
+        }
+
+        // Drain stale session-scoped outbound frames so a reconnected Noise session
+        // never transmits old FileAccept/FileOffer/RemoteSession/Clip/Handoff/Media frames.
+        let mut drained = 0usize;
+        while outbound_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        if drained > 0 {
+            tracing::debug!(
+                drained,
+                "drained stale outbound control frames on disconnect"
+            );
+        }
+    }
+
+    async fn drain_file_rx_on_shutdown(&self) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.file_rx_sem.acquire_many(MAX_CONCURRENT_FILE_RX as u32),
+        )
+        .await;
+    }
+
     async fn run_loop(&self, mut outbound_rx: mpsc::Receiver<InnerFrame>) {
+        self.run_loop_inner(&mut outbound_rx).await;
+        self.drain_file_rx_on_shutdown().await;
+    }
+
+    async fn run_loop_inner(&self, outbound_rx: &mut mpsc::Receiver<InnerFrame>) {
         if self.addrs.is_empty() && self.relay.is_none() {
             self.set(Inner::Error("no target addresses".to_string()));
             return;
@@ -1072,8 +1529,6 @@ impl Worker {
                 listener,
                 self.pending_files.clone(),
                 self.file_transfer_ctx(),
-                self.stop.clone(),
-                self.stop_notify.clone(),
             );
         } else {
             warn!("android failed to bind local file receive port");
@@ -1115,6 +1570,12 @@ impl Worker {
                     *self.peer_platform.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(sess.peer_hello.platform.clone());
                     {
+                        let mut caps = self.peer_caps.lock().unwrap_or_else(|e| e.into_inner());
+                        *caps = sess.peer_hello.caps.clone();
+                    }
+                    self.media_volume_pct
+                        .store(DEFAULT_MEDIA_VOLUME_PCT, Ordering::Release);
+                    {
                         let mut ports = self.peer_ports.lock().unwrap_or_else(|e| e.into_inner());
                         *ports = PeerPorts::default();
                         apply_caps_ports(&mut ports, &sess.peer_hello.caps);
@@ -1122,10 +1583,16 @@ impl Worker {
                     self.promote_requested.store(false, Ordering::Release);
                     self.set(Inner::Connected(peer));
                     backoff = RECONNECT_MIN;
-                    let outcome = self.serve(&mut sess, &mut outbound_rx, is_relayed).await;
+                    let outcome = self.serve(&mut sess, outbound_rx, is_relayed).await;
                     self.rtt_ms.store(-1, Ordering::Release);
                     *self.active_addr.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     *self.active_route.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.peer_caps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    self.cleanup_on_session_drop(outbound_rx);
+                    self.bump_control_epoch();
                     match outcome {
                         Ok(()) => {
                             immediate_retry = self.promote_requested.swap(false, Ordering::AcqRel);
@@ -1407,20 +1874,33 @@ impl Worker {
     }
 
     fn register_pending_file(&self, transfer_id: String, offer: PendingFileOffer) {
-        let ttl = Duration::from_millis(FILE_TOKEN_TTL_MS);
-        let now = Instant::now();
-        let mut guard = self.pending_files.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, v| now.saturating_duration_since(v.created_at) < ttl);
-        if guard.len() >= PENDING_FILE_MAX {
-            if let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.created_at)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
+        self.prune_expired_pending_files();
+        let evicted: Option<(String, PendingFileOffer)> = {
+            let mut guard = self.pending_files.lock().unwrap_or_else(|e| e.into_inner());
+            let mut evicted = None;
+            if guard.len() >= PENDING_FILE_MAX {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(old_offer) = guard.remove(&oldest_key) {
+                        evicted = Some((oldest_key, old_offer));
+                    }
+                }
             }
+            guard.insert(transfer_id, offer);
+            evicted
+        };
+        if let Some((evicted_tid, old_offer)) = evicted {
+            old_offer.cancel_notify.notify_waiters();
+            finish_transfer_error_or_cancelled(
+                &self.file_transfers,
+                &evicted_tid,
+                &old_offer.cancel_flag,
+                "offer evicted",
+            );
         }
-        guard.insert(transfer_id, offer);
     }
 
     async fn handle_file_offer(
@@ -1451,7 +1931,15 @@ impl Worker {
             .bound_file_port
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let use_reverse_pull = is_relayed || bound_port.is_none();
+        let peer_file_port = self
+            .peer_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file_port;
+        // Prefer TFLR reverse-pull whenever peer_file_port > 0 (avoids carrier/NAT
+        // inbound TCP blocks), falling back to our bound listener only when
+        // !is_relayed && peer_file_port == 0.
+        let use_reverse_pull = is_relayed || peer_file_port > 0 || bound_port.is_none();
         let pull_route = if use_reverse_pull {
             self.active_route
                 .lock()
@@ -1504,11 +1992,6 @@ impl Worker {
             if let Ok(accept) = FileDecision::accept_reverse_pull(tid.clone(), None).accept_frame()
             {
                 sess.send_bounded(accept).await?;
-                let peer_file_port = self
-                    .peer_ports
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .file_port;
                 let ctx = self.file_transfer_ctx();
                 tokio::spawn(async move {
                     if let Err(e) =
@@ -1572,6 +2055,7 @@ impl Worker {
                         let mut ports = self.peer_ports.lock().unwrap_or_else(|e| e.into_inner());
                         apply_caps_ports(&mut ports, &update.caps);
                     }
+                    self.merge_peer_caps(&update.caps);
                     self.update_learned_lan_addrs(&update.caps);
                     if !*caps_sent {
                         if let Some(caps_frame) = self.build_caps_update_frame() {
@@ -1582,12 +2066,37 @@ impl Worker {
                 }
                 Err(e) => warn!(%e, "malformed caps.update dropped"),
             },
+            TYPE_MEDIA_STATE => match MediaStateFrame::from_payload(&frame.payload) {
+                Ok(st) => {
+                    self.media_volume_pct
+                        .store(st.volume_percent.min(100), Ordering::Release);
+                }
+                Err(e) => warn!(%e, "malformed media.state dropped"),
+            },
             TYPE_FILE_OFFER => match FileOffer::from_payload(&frame.payload) {
                 Ok(offer) => {
                     self.handle_file_offer(sess, offer, caps_sent, is_relayed)
                         .await?
                 }
                 Err(e) => warn!(%e, "malformed file.offer dropped"),
+            },
+            TYPE_FILE_ACCEPT => match FileDecision::from_payload(&frame.payload) {
+                Ok(dec) => {
+                    self.handle_outbound_file_accept(sess, dec).await?;
+                }
+                Err(e) => warn!(%e, "malformed file.accept dropped"),
+            },
+            TYPE_FILE_REJECT => match FileDecision::from_payload(&frame.payload) {
+                Ok(dec) => {
+                    self.handle_outbound_file_reject(&dec.transfer_id);
+                }
+                Err(e) => warn!(%e, "malformed file.reject dropped"),
+            },
+            TYPE_FILE_DONE => match FileDone::from_payload(&frame.payload) {
+                Ok(done) => {
+                    self.handle_outbound_file_done(&done.transfer_id);
+                }
+                Err(e) => warn!(%e, "malformed file.done dropped"),
             },
             TYPE_REMOTE_SESSION_REQUEST => {
                 match RemoteSessionRequestFrame::from_payload(&frame.payload) {
@@ -1648,6 +2157,8 @@ impl Worker {
         let preferred_direct = self.preferred_direct_addr.clone();
         let promote_requested = self.promote_requested.clone();
         let promote_notify = self.promote_notify.clone();
+        let control_epoch = self.control_epoch.clone();
+        let session_drop_notify = self.session_drop_notify.clone();
         let stop = self.stop.clone();
 
         let jh = tokio::spawn(async move {
@@ -1670,6 +2181,8 @@ impl Worker {
                     info!(%sa, "lan/overlay probe succeeded; promoting relayed session to direct");
                     *preferred_direct.lock().unwrap_or_else(|e| e.into_inner()) = Some(sa);
                     promote_requested.store(true, Ordering::Release);
+                    control_epoch.fetch_add(1, Ordering::AcqRel);
+                    session_drop_notify.notify_waiters();
                     promote_notify.notify_one();
                     set.abort_all();
                     break;
@@ -1801,6 +2314,7 @@ impl Worker {
                     self.spawn_lan_promotion_probe(&probe_in_flight, &probe_seq, &mut probe_abort);
                 }
                 _ = heartbeat.tick() => {
+                    self.prune_expired_pending_files();
                     let now_mono = clock.monotonic_ms();
                     if liveness.is_expired(now_mono) {
                         if let Some(h) = probe_abort.take() {
@@ -1810,6 +2324,172 @@ impl Worker {
                     }
                     sess.send_bounded(ping(clock.unix_ms())).await?;
                 }
+            }
+        }
+    }
+
+    async fn handle_outbound_file_accept(
+        &self,
+        sess: &mut ActiveSession,
+        dec: FileDecision,
+    ) -> Result<(), NetError> {
+        let tid = dec.transfer_id.trim().to_string();
+        let Some(out) = self
+            .pending_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tid)
+        else {
+            return Ok(());
+        };
+        if out.cancel_flag.load(Ordering::Acquire) {
+            mark_file_transfer_cancelled(&self.file_transfers, &tid);
+            return Ok(());
+        }
+        let start = dec.resume_from.unwrap_or(0);
+        if start > out.size || (start < out.size && start % CHUNK as u64 != 0) {
+            finish_transfer_error_or_cancelled(
+                &self.file_transfers,
+                &tid,
+                &out.cancel_flag,
+                "invalid resume offset",
+            );
+            send_file_reject(sess, &tid).await?;
+            return Ok(());
+        }
+        if start == out.size && out.size > 0 {
+            let mut guard = self
+                .file_transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard
+                .iter_mut()
+                .find(|t| t.transfer_id == tid && t.direction == "outbound")
+            {
+                if entry.state != "cancelled" {
+                    entry.bytes_transferred = out.size;
+                    entry.state = "completed".to_string();
+                    entry.error = None;
+                }
+            }
+            return Ok(());
+        }
+
+        let Some(route) = self
+            .active_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            finish_transfer_error_or_cancelled(
+                &self.file_transfers,
+                &tid,
+                &out.cancel_flag,
+                "session disconnected",
+            );
+            return Ok(());
+        };
+        let peer_file_port = self
+            .peer_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file_port;
+        let token = file_token(sess.handshake_hash(), tid.as_bytes());
+        if start > 0 {
+            update_outbound_transfer_progress(&self.file_transfers, &tid, start);
+        }
+
+        let file_transfers = self.file_transfers.clone();
+        let stop = self.stop.clone();
+        let stop_notify = self.stop_notify.clone();
+        let control_epoch_ref = self.control_epoch.clone();
+        let drop_notify = self.session_drop_notify.clone();
+        let expected_epoch = self.control_epoch.load(Ordering::Acquire);
+
+        tokio::spawn(async move {
+            if let Err(e) = upload_outbound_file(
+                route,
+                peer_file_port,
+                tid.clone(),
+                out.clone(),
+                token,
+                start,
+                file_transfers.clone(),
+                stop,
+                stop_notify,
+                control_epoch_ref,
+                drop_notify,
+                expected_epoch,
+            )
+            .await
+            {
+                warn!(transfer = %tid, %e, "outbound mobile file send failed");
+                finish_transfer_error_or_cancelled(
+                    &file_transfers,
+                    &tid,
+                    &out.cancel_flag,
+                    &e.to_string(),
+                );
+            }
+        });
+        Ok(())
+    }
+
+    fn handle_outbound_file_reject(&self, transfer_id: &str) {
+        let tid = transfer_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        let removed = self
+            .pending_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tid);
+        if let Some(out) = removed {
+            out.cancel_notify.notify_waiters();
+        }
+        let mut guard = self
+            .file_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard
+            .iter_mut()
+            .find(|t| t.transfer_id == tid && t.direction == "outbound")
+        {
+            if entry.state == "sending" {
+                entry.cancel_notify.notify_waiters();
+                if entry.cancel_flag.load(Ordering::Acquire) {
+                    entry.state = "cancelled".to_string();
+                    entry.error = None;
+                } else {
+                    entry.state = "failed".to_string();
+                    entry.error = Some("rejected by peer".to_string());
+                }
+            }
+        }
+    }
+
+    fn handle_outbound_file_done(&self, transfer_id: &str) {
+        let tid = transfer_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        self.pending_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tid);
+        let mut guard = self
+            .file_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard
+            .iter_mut()
+            .find(|t| t.transfer_id == tid && t.direction == "outbound")
+        {
+            if entry.state == "sending" {
+                entry.bytes_transferred = entry.total_bytes;
+                entry.state = "completed".to_string();
+                entry.error = None;
             }
         }
     }
@@ -1830,18 +2510,60 @@ async fn send_file_reject(sess: &mut ActiveSession, tid: &str) -> Result<(), Net
     Ok(())
 }
 
-fn register_file_transfer(
+fn step_media_volume(vol: &AtomicU8, delta: i16) -> u8 {
+    let mut cur = vol.load(Ordering::Acquire);
+    loop {
+        let clamped = cur.min(100) as i16;
+        let next = (clamped + delta).clamp(0, 100) as u8;
+        match vol.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn sanitize_handoff_title(raw: &str) -> String {
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if cleaned.len() <= HANDOFF_TITLE_MAX {
+        return cleaned;
+    }
+    let mut end = HANDOFF_TITLE_MAX;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_string()
+}
+
+fn allocate_outbound_transfer_id(device_id: &str, file_name: &str) -> String {
+    let seq = NEXT_OUTBOUND_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_us = SystemClock.unix_us();
+    let mut hasher = IncrementalSha256::new();
+    hasher.update(device_id.as_bytes());
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&now_us.to_le_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(file_name.as_bytes());
+    let digest = hasher.finalize_bytes();
+    format!("tr_{}", hex_lower(&digest[..8]))
+}
+
+fn insert_file_transfer_status(
     file_transfers: &Mutex<VecDeque<FileTransferStatus>>,
     transfer_id: &str,
+    direction: &str,
     file_name: &str,
     total_bytes: u64,
+    initial_state: &str,
 ) -> (Arc<AtomicBool>, Arc<tokio::sync::Notify>) {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_notify = Arc::new(tokio::sync::Notify::new());
     let mut guard = file_transfers.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|t| t.transfer_id != transfer_id);
     while guard.len() >= MAX_TRACKED_FILE_TRANSFERS {
-        if let Some(pos) = guard.iter().position(|t| t.state != "receiving") {
+        if let Some(pos) = guard
+            .iter()
+            .position(|t| t.state != "receiving" && t.state != "sending")
+        {
             guard.remove(pos);
         } else {
             guard.pop_front();
@@ -1849,15 +2571,49 @@ fn register_file_transfer(
     }
     guard.push_back(FileTransferStatus {
         transfer_id: transfer_id.to_string(),
+        direction: direction.to_string(),
         file_name: file_name.to_string(),
         bytes_received: 0,
+        bytes_transferred: 0,
         total_bytes,
-        state: "receiving".to_string(),
+        state: initial_state.to_string(),
         error: None,
         cancel_flag: cancel_flag.clone(),
         cancel_notify: cancel_notify.clone(),
     });
     (cancel_flag, cancel_notify)
+}
+
+fn register_file_transfer(
+    file_transfers: &Mutex<VecDeque<FileTransferStatus>>,
+    transfer_id: &str,
+    file_name: &str,
+    total_bytes: u64,
+) -> (Arc<AtomicBool>, Arc<tokio::sync::Notify>) {
+    insert_file_transfer_status(
+        file_transfers,
+        transfer_id,
+        "inbound",
+        file_name,
+        total_bytes,
+        "receiving",
+    )
+}
+
+fn register_outbound_file_transfer(
+    file_transfers: &Mutex<VecDeque<FileTransferStatus>>,
+    transfer_id: &str,
+    file_name: &str,
+    total_bytes: u64,
+) -> (Arc<AtomicBool>, Arc<tokio::sync::Notify>) {
+    insert_file_transfer_status(
+        file_transfers,
+        transfer_id,
+        "outbound",
+        file_name,
+        total_bytes,
+        "sending",
+    )
 }
 
 fn update_file_transfer_progress(
@@ -1870,7 +2626,23 @@ fn update_file_transfer_progress(
         .iter_mut()
         .find(|t| t.transfer_id == transfer_id && t.state == "receiving")
     {
-        entry.bytes_received = bytes_received.min(entry.total_bytes);
+        let clamped = bytes_received.min(entry.total_bytes);
+        entry.bytes_received = clamped;
+        entry.bytes_transferred = clamped;
+    }
+}
+
+fn update_outbound_transfer_progress(
+    file_transfers: &Mutex<VecDeque<FileTransferStatus>>,
+    transfer_id: &str,
+    bytes_transferred: u64,
+) {
+    let mut guard = file_transfers.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard
+        .iter_mut()
+        .find(|t| t.transfer_id == transfer_id && t.state == "sending")
+    {
+        entry.bytes_transferred = bytes_transferred.min(entry.total_bytes);
     }
 }
 
@@ -1904,20 +2676,144 @@ fn finish_transfer_error_or_cancelled(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn upload_outbound_file(
+    route: ActiveRoute,
+    peer_file_port: u16,
+    transfer_id: String,
+    offer: PendingOutboundFile,
+    token: [u8; 32],
+    start: u64,
+    file_transfers: Arc<Mutex<VecDeque<FileTransferStatus>>>,
+    stop: Arc<AtomicBool>,
+    stop_notify: Arc<tokio::sync::Notify>,
+    control_epoch: Arc<AtomicU64>,
+    drop_notify: Arc<tokio::sync::Notify>,
+    expected_epoch: u64,
+) -> Result<(), NetError> {
+    let cancel_fut = offer.cancel_notify.notified();
+    tokio::pin!(cancel_fut);
+    cancel_fut.as_mut().enable();
+    let stop_fut = stop_notify.notified();
+    tokio::pin!(stop_fut);
+    stop_fut.as_mut().enable();
+    let drop_fut = drop_notify.notified();
+    tokio::pin!(drop_fut);
+    drop_fut.as_mut().enable();
+
+    if offer.cancel_flag.load(Ordering::Acquire) {
+        return Err(NetError::File("transfer cancelled".into()));
+    }
+    if stop.load(Ordering::Acquire) {
+        return Err(NetError::File("detached".into()));
+    }
+    if control_epoch.load(Ordering::Acquire) != expected_epoch {
+        return Err(NetError::File("session disconnected".into()));
+    }
+
+    let mut stream = tokio::select! {
+        biased;
+        _ = &mut cancel_fut => return Err(NetError::File("transfer cancelled".into())),
+        _ = &mut stop_fut => return Err(NetError::File("detached".into())),
+        _ = &mut drop_fut => {
+            if control_epoch.load(Ordering::Acquire) != expected_epoch {
+                return Err(NetError::File("session disconnected".into()));
+            }
+            return Err(NetError::File("session disconnected".into()));
+        }
+        res = async {
+            match route {
+                ActiveRoute::Relayed {
+                    relay_addr,
+                    target_device_id,
+                    relay_token,
+                } => {
+                    let (stream, _) = relay_dial(
+                        &relay_addr,
+                        &target_device_id,
+                        RelayChannel::File,
+                        relay_token.as_deref(),
+                        CONNECT_TIMEOUT,
+                    )
+                    .await?;
+                    Ok::<_, NetError>(stream)
+                }
+                ActiveRoute::Direct(control_addr) => {
+                    if peer_file_port == 0 {
+                        return Err(NetError::File("peer file port unavailable".into()));
+                    }
+                    let target = SocketAddr::new(control_addr.ip(), peer_file_port);
+                    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
+                        .await
+                        .map_err(|_| NetError::Timeout)??;
+                    let _ = tcp.set_nodelay(true);
+                    Ok(RelayStream::Plain(tcp))
+                }
+            }
+        } => res?,
+    };
+
+    let mut file = tokio::fs::File::open(&offer.path).await?;
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+    }
+    let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, file);
+
+    let tid_cb = transfer_id.clone();
+    let transfers_cb = file_transfers.clone();
+    let cf_cb = offer.cancel_flag.clone();
+    let stop_cb = stop.clone();
+    let total = offer.size;
+
+    let send_fut = async {
+        send_stream_from_with_progress(
+            &mut reader,
+            &mut stream,
+            &token,
+            &transfer_id,
+            total,
+            start,
+            move |chan_offset, chunk_len| {
+                if cf_cb.load(Ordering::Acquire) {
+                    return Err(NetError::File("transfer cancelled".into()));
+                }
+                if stop_cb.load(Ordering::Acquire) {
+                    return Err(NetError::File("detached".into()));
+                }
+                let sent = chan_offset.saturating_add(chunk_len as u64).min(total);
+                update_outbound_transfer_progress(&transfers_cb, &tid_cb, sent);
+                Ok(())
+            },
+        )
+        .await?;
+        if offer.sha256_trailer {
+            send_digest_trailer(&mut stream, &token, &transfer_id, &offer.digest_bytes).await?;
+        }
+        stream.flush().await?;
+        Ok::<(), NetError>(())
+    };
+
+    tokio::select! {
+        biased;
+        _ = &mut cancel_fut => Err(NetError::File("transfer cancelled".into())),
+        _ = &mut stop_fut => Err(NetError::File("detached".into())),
+        _ = &mut drop_fut => Err(NetError::File("session disconnected".into())),
+        res = send_fut => res,
+    }
+}
+
 fn spawn_file_listener(
     listener: TcpListener,
     pending_files: Arc<Mutex<HashMap<String, PendingFileOffer>>>,
     ctx: FileTransferContext,
-    stop: Arc<AtomicBool>,
-    stop_notify: Arc<tokio::sync::Notify>,
 ) {
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_RX));
+    let permits = ctx.rx_sem.clone();
     tokio::spawn(async move {
         loop {
-            let stop_fut = stop_notify.notified();
+            let stop_fut = ctx.stop_notify.notified();
             tokio::pin!(stop_fut);
             stop_fut.as_mut().enable();
-            if stop.load(Ordering::Acquire) {
+            if ctx.stop.load(Ordering::Acquire) {
                 break;
             }
             tokio::select! {
@@ -1978,45 +2874,62 @@ async fn pull_file_over_route_inner(
     offer: PendingFileOffer,
     ctx: FileTransferContext,
 ) -> Result<(), NetError> {
-    let mut stream = {
-        let cancel_fut = offer.cancel_notify.notified();
-        tokio::pin!(cancel_fut);
-        cancel_fut.as_mut().enable();
-        if offer.cancel_flag.load(Ordering::Acquire) {
-            return Err(NetError::File("transfer cancelled".into()));
-        }
+    let cancel_notify = offer.cancel_notify.clone();
+    let stop_notify = ctx.stop_notify.clone();
+    let cancel_fut = cancel_notify.notified();
+    tokio::pin!(cancel_fut);
+    cancel_fut.as_mut().enable();
+    let stop_fut = stop_notify.notified();
+    tokio::pin!(stop_fut);
+    stop_fut.as_mut().enable();
 
-        tokio::select! {
-            biased;
-            _ = &mut cancel_fut => return Err(NetError::File("transfer cancelled".into())),
-            res = async {
-                match route {
-                    ActiveRoute::Relayed {
-                        relay_addr,
-                        target_device_id,
-                        relay_token,
-                    } => {
-                        let (stream, _) = relay_dial(
-                            &relay_addr,
-                            &target_device_id,
-                            RelayChannel::File,
-                            relay_token.as_deref(),
-                            CONNECT_TIMEOUT,
-                        )
-                        .await?;
-                        Ok::<_, NetError>(stream)
-                    }
-                    ActiveRoute::Direct(control_addr) => {
-                        let target = SocketAddr::new(control_addr.ip(), peer_file_port);
-                        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
-                            .await
-                            .map_err(|_| NetError::Timeout)??;
-                        let _ = stream.set_nodelay(true);
-                        Ok(RelayStream::Plain(stream))
-                    }
-                }
-            } => res?,
+    if offer.cancel_flag.load(Ordering::Acquire) {
+        return Err(NetError::File("transfer cancelled".into()));
+    }
+    if ctx.stop.load(Ordering::Acquire) {
+        return Err(NetError::File("detached".into()));
+    }
+
+    let _permit = tokio::select! {
+        biased;
+        _ = &mut cancel_fut => return Err(NetError::File("transfer cancelled".into())),
+        _ = &mut stop_fut => return Err(NetError::File("detached".into())),
+        p = ctx.rx_sem.clone().acquire_owned() => {
+            p.map_err(|_| NetError::File("file rx semaphore closed".into()))?
         }
+    };
+
+    let mut stream = tokio::select! {
+        biased;
+        _ = &mut cancel_fut => return Err(NetError::File("transfer cancelled".into())),
+        _ = &mut stop_fut => return Err(NetError::File("detached".into())),
+        res = async {
+            match route {
+                ActiveRoute::Relayed {
+                    relay_addr,
+                    target_device_id,
+                    relay_token,
+                } => {
+                    let (stream, _) = relay_dial(
+                        &relay_addr,
+                        &target_device_id,
+                        RelayChannel::File,
+                        relay_token.as_deref(),
+                        CONNECT_TIMEOUT,
+                    )
+                    .await?;
+                    Ok::<_, NetError>(stream)
+                }
+                ActiveRoute::Direct(control_addr) => {
+                    let target = SocketAddr::new(control_addr.ip(), peer_file_port);
+                    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
+                        .await
+                        .map_err(|_| NetError::Timeout)??;
+                    let _ = stream.set_nodelay(true);
+                    Ok(RelayStream::Plain(stream))
+                }
+            }
+        } => res?,
     };
 
     let tid_bytes = transfer_id.as_bytes();
@@ -2027,10 +2940,51 @@ async fn pull_file_over_route_inner(
     req.extend_from_slice(&tid_len.to_be_bytes());
     req.extend_from_slice(tid_bytes);
     req.extend_from_slice(&0u64.to_be_bytes());
-    stream.write_all(&req).await?;
-    stream.flush().await?;
+    tokio::select! {
+        biased;
+        _ = &mut cancel_fut => return Err(NetError::File("transfer cancelled".into())),
+        _ = &mut stop_fut => return Err(NetError::File("detached".into())),
+        res = async {
+            stream.write_all(&req).await?;
+            stream.flush().await?;
+            Ok::<_, NetError>(())
+        } => res?,
+    };
 
     receive_file_from_stream(stream, transfer_id, offer, ctx).await
+}
+
+async fn read_first_chunk_authenticated<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    transfer_id: &str,
+    total: u64,
+    token: &[u8; 32],
+) -> Result<Vec<u8>, NetError> {
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(FILE_CHUNK_TIMEOUT, stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| NetError::Timeout)??;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > CHUNK + 64 {
+        return Err(NetError::TooLarge);
+    }
+    let mut ct = vec![0u8; len];
+    tokio::time::timeout(FILE_CHUNK_TIMEOUT, stream.read_exact(&mut ct))
+        .await
+        .map_err(|_| NetError::Timeout)??;
+    let cipher = FileCipher::new(token);
+    let mut aad = Vec::with_capacity(transfer_id.len() + 8);
+    aad.extend_from_slice(transfer_id.as_bytes());
+    aad.extend_from_slice(&0u64.to_le_bytes());
+    let mut pt = Vec::with_capacity(len.min(CHUNK));
+    cipher.open_into(&counter_nonce(1), &aad, &ct, &mut pt)?;
+    if pt.is_empty()
+        || (pt.len() as u64) > total
+        || ((pt.len() as u64) < total && pt.len() != CHUNK)
+    {
+        return Err(NetError::Handshake);
+    }
+    Ok(pt)
 }
 
 async fn handle_inbound_file_stream(
@@ -2039,15 +2993,90 @@ async fn handle_inbound_file_stream(
     ctx: FileTransferContext,
 ) -> Result<(), NetError> {
     let _ = stream.set_nodelay(true);
-    let (transfer_id, total, start) =
-        read_header_with_timeout(&mut stream, FILE_HEADER_TIMEOUT).await?;
+    let stop_notify = ctx.stop_notify.clone();
+    let stop_fut = stop_notify.notified();
+    tokio::pin!(stop_fut);
+    stop_fut.as_mut().enable();
+    if ctx.stop.load(Ordering::Acquire) {
+        return Err(NetError::File("detached".into()));
+    }
+
+    let (transfer_id, total, start) = tokio::select! {
+        biased;
+        _ = &mut stop_fut => return Err(NetError::File("detached".into())),
+        hdr = read_header_with_timeout(&mut stream, FILE_HEADER_TIMEOUT) => hdr?,
+    };
+
+    // Peek offer WITHOUT removing it so an unauthenticated probe cannot delete
+    // a legitimate PendingFileOffer before chunk-1 AEAD authentication passes.
+    let peeked = {
+        let guard = pending_files.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&transfer_id).cloned()
+    }
+    .ok_or_else(|| NetError::File("unknown transfer".into()))?;
+
+    let ttl = Duration::from_millis(FILE_TOKEN_TTL_MS);
+    if Instant::now().saturating_duration_since(peeked.created_at) >= ttl {
+        pending_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&transfer_id);
+        finish_transfer_error_or_cancelled(
+            &ctx.file_transfers,
+            &transfer_id,
+            &peeked.cancel_flag,
+            "offer expired",
+        );
+        return Err(NetError::File("offer expired".into()));
+    }
+    if peeked.cancel_flag.load(Ordering::Acquire) {
+        pending_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&transfer_id);
+        mark_file_transfer_cancelled(&ctx.file_transfers, &transfer_id);
+        return Err(NetError::File("transfer cancelled".into()));
+    }
+
+    if start != 0 || total != peeked.size || total > FILE_MAX {
+        return Err(NetError::Handshake);
+    }
+
+    let (first_chunk, pre_trailer) = if total > 0 {
+        let pt = tokio::select! {
+            biased;
+            _ = &mut stop_fut => return Err(NetError::File("detached".into())),
+            res = read_first_chunk_authenticated(&mut stream, &transfer_id, total, &peeked.token) => res?,
+        };
+        (Some(pt), None)
+    } else if peeked.sha256_trailer {
+        let tr = tokio::select! {
+            biased;
+            _ = &mut stop_fut => return Err(NetError::File("detached".into())),
+            res = recv_digest_trailer(&mut stream, &peeked.token, &transfer_id) => res?,
+        };
+        (None, Some(tr))
+    } else {
+        (None, None)
+    };
+
     let offer = {
         let mut guard = pending_files.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&transfer_id)
     }
     .ok_or_else(|| NetError::File("unknown transfer".into()))?;
 
-    receive_file_after_header(stream, transfer_id, total, start, offer, ctx).await
+    receive_file_after_header_with_prefix(
+        stream,
+        transfer_id,
+        total,
+        start,
+        offer,
+        ctx,
+        first_chunk,
+        pre_trailer,
+    )
+    .await
 }
 
 async fn receive_file_from_stream<S>(
@@ -2081,16 +3110,20 @@ where
         );
         return Err(NetError::Handshake);
     }
-    receive_file_after_header(stream, transfer_id, total, start, offer, ctx).await
+    receive_file_after_header_with_prefix(stream, transfer_id, total, start, offer, ctx, None, None)
+        .await
 }
 
-async fn receive_file_after_header<S>(
+#[allow(clippy::too_many_arguments)]
+async fn receive_file_after_header_with_prefix<S>(
     mut stream: S,
     transfer_id: String,
     total: u64,
     start: u64,
     offer: PendingFileOffer,
     ctx: FileTransferContext,
+    first_chunk: Option<Vec<u8>>,
+    pre_trailer: Option<[u8; 32]>,
 ) -> Result<(), NetError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2100,6 +3133,15 @@ where
     if offer.cancel_flag.load(Ordering::Acquire) {
         mark_file_transfer_cancelled(&ctx.file_transfers, &transfer_id);
         return Err(NetError::File("transfer cancelled".into()));
+    }
+    if ctx.stop.load(Ordering::Acquire) {
+        finish_transfer_error_or_cancelled(
+            &ctx.file_transfers,
+            &transfer_id,
+            &offer.cancel_flag,
+            "detached",
+        );
+        return Err(NetError::File("detached".into()));
     }
 
     if start != 0 || total != offer.size || total > FILE_MAX {
@@ -2134,6 +3176,20 @@ where
         .take(48)
         .collect();
     let part_path = offer.inbox_dir.join(format!(".{safe_tid}.{seq}.part"));
+    struct PartFileCleanup(Option<PathBuf>);
+    impl PartFileCleanup {
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+    impl Drop for PartFileCleanup {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut part_cleanup = PartFileCleanup(Some(part_path.clone()));
     let mut part_file = match tokio::fs::File::create(&part_path).await {
         Ok(f) => f,
         Err(e) => {
@@ -2150,33 +3206,56 @@ where
     let cancel_fut = offer.cancel_notify.notified();
     tokio::pin!(cancel_fut);
     cancel_fut.as_mut().enable();
+    let stop_fut = ctx.stop_notify.notified();
+    tokio::pin!(stop_fut);
+    stop_fut.as_mut().enable();
     let recv_res = if offer.cancel_flag.load(Ordering::Acquire) {
         Err(NetError::File("transfer cancelled".into()))
+    } else if ctx.stop.load(Ordering::Acquire) {
+        Err(NetError::File("detached".into()))
     } else {
         let tid_cb = transfer_id.clone();
         let file_transfers_cb = ctx.file_transfers.clone();
         let cancel_flag_cb = offer.cancel_flag.clone();
+        let stop_flag_cb = ctx.stop.clone();
         let recv_fut = async {
-            let computed_digest = recv_chunks_to_sink(
-                &mut stream,
-                &mut part_file,
-                &offer.token,
-                &transfer_id,
-                total,
-                start,
-                FILE_MAX,
-                IncrementalSha256::new(),
-                move |chan_offset, chunk_len| {
-                    if cancel_flag_cb.load(Ordering::Acquire) {
-                        return Err(NetError::File("transfer cancelled".into()));
-                    }
-                    let bytes = chan_offset.saturating_add(chunk_len as u64).min(total);
-                    update_file_transfer_progress(&file_transfers_cb, &tid_cb, bytes);
-                    Ok(())
-                },
-            )
-            .await?;
-            let expected_trailer = if offer.sha256_trailer {
+            let mut hasher = IncrementalSha256::new();
+            let mut offset = start;
+            if let Some(chunk1) = first_chunk {
+                hasher.update(&chunk1);
+                part_file.write_all(&chunk1).await?;
+                offset = chunk1.len() as u64;
+                update_file_transfer_progress(&file_transfers_cb, &tid_cb, offset.min(total));
+            }
+            let computed_digest = if offset < total {
+                recv_chunks_to_sink(
+                    &mut stream,
+                    &mut part_file,
+                    &offer.token,
+                    &transfer_id,
+                    total,
+                    offset,
+                    FILE_MAX,
+                    hasher,
+                    move |chan_offset, chunk_len| {
+                        if cancel_flag_cb.load(Ordering::Acquire) {
+                            return Err(NetError::File("transfer cancelled".into()));
+                        }
+                        if stop_flag_cb.load(Ordering::Acquire) {
+                            return Err(NetError::File("detached".into()));
+                        }
+                        let bytes = chan_offset.saturating_add(chunk_len as u64).min(total);
+                        update_file_transfer_progress(&file_transfers_cb, &tid_cb, bytes);
+                        Ok(())
+                    },
+                )
+                .await?
+            } else {
+                hasher.finalize_bytes()
+            };
+            let expected_trailer = if let Some(tr) = pre_trailer {
+                Some(tr)
+            } else if offer.sha256_trailer {
                 Some(recv_digest_trailer(&mut stream, &offer.token, &transfer_id).await?)
             } else {
                 None
@@ -2188,6 +3267,7 @@ where
         tokio::select! {
             biased;
             _ = &mut cancel_fut => Err(NetError::File("transfer cancelled".into())),
+            _ = &mut stop_fut => Err(NetError::File("detached".into())),
             res = recv_fut => res,
         }
     };
@@ -2261,6 +3341,7 @@ where
         );
         return Err(NetError::Io(e));
     }
+    part_cleanup.disarm();
 
     let cancelled_during_commit = {
         let mut guard = ctx.file_transfers.lock().unwrap_or_else(|e| e.into_inner());
@@ -2271,6 +3352,7 @@ where
                 true
             } else {
                 entry.bytes_received = total;
+                entry.bytes_transferred = total;
                 entry.state = "completed".to_string();
                 entry.error = None;
                 false
@@ -2488,6 +3570,9 @@ mod tests {
             received_files: received_files.clone(),
             file_transfers: file_transfers.clone(),
             outbound_tx: outbound_tx.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+            rx_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_RX)),
         };
         let (mut writer, reader) = tokio::io::duplex(64 * 1024);
         let payload_bad = payload.clone();
@@ -2678,6 +3763,9 @@ mod tests {
             received_files: received_files.clone(),
             file_transfers: file_transfers.clone(),
             outbound_tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+            rx_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_RX)),
         };
 
         let tid = "tr_cancel_mid".to_string();
@@ -2807,6 +3895,9 @@ mod tests {
             received_files: received_files.clone(),
             file_transfers: file_transfers.clone(),
             outbound_tx: tx2,
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+            rx_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_RX)),
         };
         receive_file_from_stream(r_ok, tid_ok.clone(), offer_ok, ctx2)
             .await
@@ -2822,5 +3913,274 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_caps_ports_parses_zero_fileport_without_breaking_screen_or_input() {
+        let mut ports = PeerPorts::default();
+        assert_eq!(ports.file_port, FILE_PORT);
+        apply_caps_ports(
+            &mut ports,
+            &[
+                "screenport=0".into(),
+                "inputport=46001".into(),
+                "fileport=0".into(),
+            ],
+        );
+        assert_eq!(ports.screen_port, SCREEN_PORT);
+        assert_eq!(ports.input_port, 46001);
+        assert_eq!(ports.file_port, 0);
+
+        apply_caps_ports(&mut ports, &["fileport=45818".into()]);
+        assert_eq!(ports.file_port, 45818);
+    }
+
+    #[tokio::test]
+    async fn inbound_probe_bad_header_or_mac_preserves_pending_offer() {
+        use tetherly_core::hex_sha256;
+        use tetherly_net::filechan::{send_chunks_from, FILE_MAGIC_V2};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-android-probe-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inbox_dir = dir.join("inbox");
+        let payload = b"secret-inbound-file-payload".to_vec();
+        let sha = hex_sha256(&payload);
+        let token = [0x33u8; 32];
+        let tid = "tr_probe_guard".to_string();
+
+        let received_files = Arc::new(Mutex::new(VecDeque::new()));
+        let file_transfers = Arc::new(Mutex::new(VecDeque::new()));
+        let pending_files = Arc::new(Mutex::new(HashMap::new()));
+        let (outbound_tx, _outbound_rx) = mpsc::channel(8);
+        let ctx = FileTransferContext {
+            received_files: received_files.clone(),
+            file_transfers: file_transfers.clone(),
+            outbound_tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+            rx_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_RX)),
+        };
+
+        let (cancel_flag, cancel_notify) =
+            register_file_transfer(&file_transfers, &tid, "secret.bin", payload.len() as u64);
+        pending_files.lock().unwrap().insert(
+            tid.clone(),
+            PendingFileOffer {
+                file_name: "secret.bin".into(),
+                size: payload.len() as u64,
+                expected_sha256: sha,
+                token,
+                inbox_dir: inbox_dir.clone(),
+                sha256_trailer: false,
+                created_at: Instant::now(),
+                cancel_flag,
+                cancel_notify,
+            },
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let write_lp = |buf: &[u8]| {
+            let mut v = Vec::with_capacity(4 + buf.len());
+            v.extend_from_slice(&(buf.len() as u32).to_be_bytes());
+            v.extend_from_slice(buf);
+            v
+        };
+
+        // 1) Probe with wrong size must fail without removing pending offer.
+        let srv1 = listener.accept();
+        let cli1 = async {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            c.write_all(&FILE_MAGIC_V2).await.unwrap();
+            c.write_all(&write_lp(tid.as_bytes())).await.unwrap();
+            c.write_all(&write_lp(&(payload.len() as u64 + 1).to_be_bytes()))
+                .await
+                .unwrap();
+            c.write_all(&write_lp(&0u64.to_be_bytes())).await.unwrap();
+        };
+        let (acc1, _) = tokio::join!(srv1, cli1);
+        let err1 = handle_inbound_file_stream(acc1.unwrap().0, pending_files.clone(), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, NetError::Handshake));
+        assert!(pending_files.lock().unwrap().contains_key(&tid));
+        assert_eq!(file_transfers.lock().unwrap()[0].state, "receiving");
+
+        // 2) Probe with forged AEAD ciphertext must fail without removing pending offer.
+        let srv2 = listener.accept();
+        let cli2 = async {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            c.write_all(&FILE_MAGIC_V2).await.unwrap();
+            c.write_all(&write_lp(tid.as_bytes())).await.unwrap();
+            c.write_all(&write_lp(&(payload.len() as u64).to_be_bytes()))
+                .await
+                .unwrap();
+            c.write_all(&write_lp(&0u64.to_be_bytes())).await.unwrap();
+            c.write_all(&write_lp(&[0x55u8; 40])).await.unwrap();
+        };
+        let (acc2, _) = tokio::join!(srv2, cli2);
+        let err2 = handle_inbound_file_stream(acc2.unwrap().0, pending_files.clone(), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            pending_files.lock().unwrap().contains_key(&tid),
+            "got {err2:?}"
+        );
+        assert_eq!(file_transfers.lock().unwrap()[0].state, "receiving");
+
+        // 3) Real authenticated peer stream immediately following succeeds.
+        let srv3 = listener.accept();
+        let payload_srv = payload.clone();
+        let cli3 = async move {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            send_chunks_from(
+                &mut c,
+                &token,
+                "tr_probe_guard",
+                payload_srv.len() as u64,
+                0,
+                &payload_srv,
+            )
+            .await
+            .unwrap();
+        };
+        let (acc3, _) = tokio::join!(srv3, cli3);
+        handle_inbound_file_stream(acc3.unwrap().0, pending_files.clone(), ctx.clone())
+            .await
+            .unwrap();
+        assert!(!pending_files.lock().unwrap().contains_key(&tid));
+        assert_eq!(file_transfers.lock().unwrap()[0].state, "completed");
+        assert_eq!(received_files.lock().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_or_evicted_pending_file_offer_transitions_to_failed() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-android-pending-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let file_transfers = Arc::new(Mutex::new(VecDeque::new()));
+        let pending_files = Arc::new(Mutex::new(HashMap::new()));
+        let (outbound_tx, _outbound_rx) = mpsc::channel(8);
+
+        let id = Identity::from_secrets([0x21; 32], [0x22; 32]);
+        let worker = Worker {
+            identity: Arc::new(id),
+            data_dir: dir.clone(),
+            host_id: None,
+            name: Arc::new("Phone".into()),
+            platform: Arc::new("android".into()),
+            trust: Arc::new(Mutex::new(MemoryTrustStore::default())),
+            addrs: Vec::new(),
+            relay: None,
+            pin: None,
+            once: true,
+            state: Arc::new(Mutex::new(Inner::Idle)),
+            active_addr: Arc::new(Mutex::new(None)),
+            active_route: Arc::new(Mutex::new(None)),
+            peer_ports: Arc::new(Mutex::new(PeerPorts::default())),
+            peer_caps: Arc::new(Mutex::new(Vec::new())),
+            peer_platform: Arc::new(Mutex::new(None)),
+            rtt_ms: Arc::new(AtomicI64::new(-1)),
+            control_epoch: Arc::new(AtomicU64::new(0)),
+            session_drop_notify: Arc::new(tokio::sync::Notify::new()),
+            media_volume_pct: Arc::new(AtomicU8::new(DEFAULT_MEDIA_VOLUME_PCT)),
+            network_changed: Arc::new(AtomicBool::new(false)),
+            network_notify: Arc::new(tokio::sync::Notify::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+            outbound_tx,
+            inbox: Arc::new(Mutex::new(Vec::new())),
+            clips: Arc::new(Mutex::new(Vec::new())),
+            received_files: Arc::new(Mutex::new(VecDeque::new())),
+            file_transfers: file_transfers.clone(),
+            pull_mirror_requests: Arc::new(Mutex::new(Vec::new())),
+            remote_resps: Arc::new(Mutex::new(VecDeque::new())),
+            remote_resp_notify: Arc::new(tokio::sync::Notify::new()),
+            remote_closes: Arc::new(Mutex::new(VecDeque::new())),
+            remote_close_notify: Arc::new(tokio::sync::Notify::new()),
+            bound_file_port: Arc::new(Mutex::new(None)),
+            pending_files: pending_files.clone(),
+            pending_out: Arc::new(Mutex::new(HashMap::new())),
+            file_rx_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_RX)),
+            learned_lan_addrs: Arc::new(Mutex::new(Vec::new())),
+            preferred_direct_addr: Arc::new(Mutex::new(None)),
+            promote_notify: Arc::new(tokio::sync::Notify::new()),
+            promote_requested: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 1) Fill PENDING_FILE_MAX entries, then register one more pending offer so
+        // the oldest offer (`tr_evict_0`) is evicted and marked failed in file_transfers.
+        for i in 0..PENDING_FILE_MAX {
+            let tid = format!("tr_evict_{i}");
+            let (cf, cn) = register_file_transfer(&file_transfers, &tid, "f.bin", 10);
+            worker.register_pending_file(
+                tid,
+                PendingFileOffer {
+                    file_name: "f.bin".into(),
+                    size: 10,
+                    expected_sha256: "00".repeat(32),
+                    token: [0u8; 32],
+                    inbox_dir: dir.join("inbox"),
+                    sha256_trailer: false,
+                    created_at: Instant::now() + Duration::from_millis(i as u64),
+                    cancel_flag: cf,
+                    cancel_notify: cn,
+                },
+            );
+        }
+        worker.register_pending_file(
+            "tr_evict_extra".to_string(),
+            PendingFileOffer {
+                file_name: "extra.bin".into(),
+                size: 10,
+                expected_sha256: "00".repeat(32),
+                token: [0u8; 32],
+                inbox_dir: dir.join("inbox"),
+                sha256_trailer: false,
+                created_at: Instant::now() + Duration::from_millis(PENDING_FILE_MAX as u64),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+        {
+            let g = file_transfers.lock().unwrap();
+            let ev0 = g.iter().find(|t| t.transfer_id == "tr_evict_0").unwrap();
+            assert_eq!(ev0.state, "failed");
+            assert_eq!(ev0.error.as_deref(), Some("offer evicted"));
+        }
+
+        // 2) Insert an already-expired offer -> prune transitions it to failed ("offer expired").
+        let tid_exp = "tr_expired_unit".to_string();
+        let (cf_e, cn_e) = register_file_transfer(&file_transfers, &tid_exp, "exp.bin", 10);
+        pending_files.lock().unwrap().insert(
+            tid_exp.clone(),
+            PendingFileOffer {
+                file_name: "exp.bin".into(),
+                size: 10,
+                expected_sha256: "11".repeat(32),
+                token: [0u8; 32],
+                inbox_dir: dir.join("inbox"),
+                sha256_trailer: false,
+                created_at: Instant::now() - Duration::from_millis(FILE_TOKEN_TTL_MS + 1000),
+                cancel_flag: cf_e,
+                cancel_notify: cn_e,
+            },
+        );
+        worker.prune_expired_pending_files();
+        {
+            let g = file_transfers.lock().unwrap();
+            let exp_st = g.iter().find(|t| t.transfer_id == tid_exp).unwrap();
+            assert_eq!(exp_st.state, "failed");
+            assert_eq!(exp_st.error.as_deref(), Some("offer expired"));
+        }
+        assert!(!pending_files.lock().unwrap().contains_key(&tid_exp));
     }
 }

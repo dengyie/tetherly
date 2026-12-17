@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tetherly_core::frame::{decode_unix_ms, pong, InnerFrame, TYPE_PING};
+use tetherly_core::frame::{decode_unix_ms, ping, pong, InnerFrame, TYPE_PING};
 use tetherly_core::input_tunnel::InputTunnelValidator;
+use tetherly_core::liveness::Liveness;
 use tetherly_core::ports::{Clock, SystemClock};
 use tetherly_core::session::LockoutTable;
 use tetherly_core::{
@@ -36,6 +37,8 @@ const TEARDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
 const OUTBOUND_SLOT_CAP: usize = 2;
 const AUDIO_OUTBOUND_CAP: usize = 32;
 const INPUT_INBOX_CAP: usize = 256;
+const SUBCHANNEL_PING_INTERVAL: Duration = Duration::from_secs(5);
+const SUBCHANNEL_LIVENESS_DEADLINE: Duration = Duration::from_secs(15);
 
 static NEXT_MIRROR_SID: AtomicU64 = AtomicU64::new(1);
 
@@ -516,6 +519,9 @@ async fn run_mirror_host_inner(
     is_pull: bool,
     mut audio_rx: mpsc::Receiver<InnerFrame>,
 ) -> Result<(), String> {
+    let initial_epoch = session.control_epoch();
+    let drop_notify = session.session_drop_notify();
+
     if is_pull {
         let resp = RemoteSessionRespFrame {
             session_id: session_id.to_string(),
@@ -557,10 +563,19 @@ async fn run_mirror_host_inner(
             send_close(session, session_id, "mirror stopped");
             return Ok(());
         }
+        let drop_fut = drop_notify.notified();
+        tokio::pin!(drop_fut);
+        drop_fut.as_mut().enable();
+        if session.control_epoch() != initial_epoch {
+            return Err("control session dropped".to_string());
+        }
         let resp = tokio::select! {
             _ = &mut stop_fut => {
                 send_close(session, session_id, "mirror stopped");
                 return Ok(());
+            }
+            _ = &mut drop_fut => {
+                return Err("control session dropped".to_string());
             }
             res = session.wait_remote_resp(session_id, SIGNAL_TIMEOUT) => res,
         };
@@ -607,10 +622,19 @@ async fn run_mirror_host_inner(
         send_close(session, session_id, "mirror stopped");
         return Ok(());
     }
+    let drop_fut = drop_notify.notified();
+    tokio::pin!(drop_fut);
+    drop_fut.as_mut().enable();
+    if session.control_epoch() != initial_epoch {
+        return Err("control session dropped".to_string());
+    }
     let mut screen_sess = tokio::select! {
         _ = &mut stop_fut => {
             send_close(session, session_id, "mirror stopped");
             return Ok(());
+        }
+        _ = &mut drop_fut => {
+            return Err("control session dropped".to_string());
         }
         res = dial_subchannel(session, RelayChannel::Screen, ports.screen_port, &screen_cfg, &peer_id) => match res {
             Ok(s) => s,
@@ -653,10 +677,21 @@ async fn run_mirror_host_inner(
             send_close(session, session_id, "mirror stopped");
             return Ok(());
         }
+        let drop_fut = drop_notify.notified();
+        tokio::pin!(drop_fut);
+        drop_fut.as_mut().enable();
+        if session.control_epoch() != initial_epoch {
+            send_close(session, session_id, "control session dropped");
+            return Err("control session dropped".to_string());
+        }
         tokio::select! {
             _ = &mut stop_fut => {
                 send_close(session, session_id, "mirror stopped");
                 return Ok(());
+            }
+            _ = &mut drop_fut => {
+                send_close(session, session_id, "control session dropped");
+                return Err("control session dropped".to_string());
             }
             res = dial_subchannel(session, RelayChannel::Input, ports.input_port, &input_cfg, &peer_id) => match res {
                 Ok(s) => Some(s),
@@ -677,6 +712,21 @@ async fn run_mirror_host_inner(
     shared.state.store(MIRROR_STREAMING, Ordering::Release);
 
     let close_notify = session.remote_close_notify();
+    let clock = SystemClock;
+    let start_mono = clock.monotonic_ms();
+    let mut screen_liveness = Liveness::with(
+        SUBCHANNEL_PING_INTERVAL,
+        SUBCHANNEL_LIVENESS_DEADLINE,
+        start_mono,
+    );
+    let mut input_liveness = Liveness::with(
+        SUBCHANNEL_PING_INTERVAL,
+        SUBCHANNEL_LIVENESS_DEADLINE,
+        start_mono,
+    );
+    let mut liveness_tick = tokio::time::interval(SUBCHANNEL_PING_INTERVAL);
+    liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    liveness_tick.tick().await;
     let mut seq: u64 = 1;
     let mut fatal_err: Option<String> = None;
 
@@ -739,6 +789,14 @@ async fn run_mirror_host_inner(
             break;
         }
 
+        let drop_fut = drop_notify.notified();
+        tokio::pin!(drop_fut);
+        drop_fut.as_mut().enable();
+        if session.control_epoch() != initial_epoch {
+            fatal_err = Some("control session dropped".to_string());
+            break;
+        }
+
         let close_fut = close_notify.notified();
         tokio::pin!(close_fut);
         close_fut.as_mut().enable();
@@ -763,6 +821,12 @@ async fn run_mirror_host_inner(
             _ = &mut stop_fut => {
                 break;
             }
+            _ = &mut drop_fut => {
+                if session.control_epoch() != initial_epoch {
+                    fatal_err = Some("control session dropped".to_string());
+                    break;
+                }
+            }
             _ = &mut close_fut => {
                 if session.take_remote_close(session_id) {
                     break;
@@ -771,6 +835,7 @@ async fn run_mirror_host_inner(
             inp_rx = recv_optional_input(&mut input_sess) => {
                 match inp_rx {
                     Ok(frame) => {
+                        input_liveness.on_inbound(clock.monotonic_ms());
                         if frame.ty == TYPE_PING {
                             let ts = decode_unix_ms(&frame.payload).unwrap_or(0);
                             if let Some(ref mut inp) = input_sess {
@@ -801,6 +866,7 @@ async fn run_mirror_host_inner(
             scr_rx = screen_sess.recv_inner() => {
                 match scr_rx {
                     Ok(frame) => {
+                        screen_liveness.on_inbound(clock.monotonic_ms());
                         match handle_mirror_screen_inbound(shared, &mut screen_sess, frame).await {
                             Ok(true) => break,
                             Ok(false) => {}
@@ -812,6 +878,28 @@ async fn run_mirror_host_inner(
                     }
                     Err(e) => {
                         fatal_err = Some(format!("mirror screen channel closed: {e}"));
+                        break;
+                    }
+                }
+            }
+            _ = liveness_tick.tick() => {
+                let now_mono = clock.monotonic_ms();
+                if screen_liveness.is_expired(now_mono) {
+                    fatal_err = Some("mirror screen channel liveness timed out".to_string());
+                    break;
+                }
+                if input_sess.is_some() && input_liveness.is_expired(now_mono) {
+                    fatal_err = Some("mirror input channel liveness timed out".to_string());
+                    break;
+                }
+                let ts = clock.unix_ms();
+                if let Err(e) = screen_sess.send_bounded(ping(ts)).await {
+                    fatal_err = Some(format!("mirror screen ping failed: {e}"));
+                    break;
+                }
+                if let Some(ref mut inp) = input_sess {
+                    if let Err(e) = inp.send_bounded(ping(ts)).await {
+                        fatal_err = Some(format!("mirror input ping failed: {e}"));
                         break;
                     }
                 }

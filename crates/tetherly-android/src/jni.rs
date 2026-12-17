@@ -18,10 +18,12 @@ use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use tetherly_core::NotifyPush;
 
-use crate::client::{load_or_create_device_id, AndroidClient, RelayTarget, SessionHandle};
+use crate::client::{
+    load_or_create_device_id, send_file_result_to_json, AndroidClient, RelayTarget, SessionHandle,
+};
 use crate::mirror_host::{MirrorHostConfig, MirrorHostHandle, MIRROR_IDLE};
 use crate::qr::{parse_pair_uri, PairUri};
-use crate::rd_viewer::{RemoteViewerHandle, RD_IDLE};
+use crate::rd_viewer::{set_audio_enabled, RemoteViewerHandle, RD_IDLE};
 use crate::store::{delete_host, load_hosts, upsert_host, SavedHost};
 
 /// The one live session. `nativeAttach`/`nativeAttachMulti` replaces it; `nativeStop` clears it.
@@ -1138,4 +1140,87 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeMirrorPushAudio<'loc
             JNI_FALSE
         }
     })
+}
+
+/// Start a Mobile -> Desktop file transfer from local `path`.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeSendFile<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    display_name: JString<'local>,
+) -> JString<'local> {
+    jni_guard(JString::default(), || {
+        let path_str = read(&mut env, &path);
+        let disp_raw = read(&mut env, &display_name);
+        let disp_opt = if disp_raw.trim().is_empty() {
+            None
+        } else {
+            Some(disp_raw)
+        };
+        let res = if path_str.trim().is_empty() {
+            Err("path must not be empty".to_string())
+        } else {
+            match clone_session() {
+                Some(sess) => sess.send_file(Path::new(&path_str), disp_opt.as_deref()),
+                None => Err("no active control session".to_string()),
+            }
+        };
+        new_jstring(&mut env, &send_file_result_to_json(res))
+    })
+}
+
+/// Send an HTTP/HTTPS URL handoff request to the connected peer.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeSendHandoff<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    url: JString<'local>,
+    title: JString<'local>,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let url_str = read(&mut env, &url);
+        let title_raw = read(&mut env, &title);
+        let title_opt = if title_raw.trim().is_empty() {
+            None
+        } else {
+            Some(title_raw)
+        };
+        let ok = clone_session().is_some_and(|s| s.send_handoff(&url_str, title_opt.as_deref()));
+        if ok {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+/// Send a remote media command to the connected peer.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeSendMediaCommand<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    command: JString<'local>,
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        let cmd = read(&mut env, &command);
+        let ok = clone_session().is_some_and(|s| s.send_media_command(&cmd));
+        if ok {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+/// Enable or disable remote-desktop audio capability on subsequent RD sessions.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRdSetAudioEnabled(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    enabled: jboolean,
+) {
+    jni_guard((), || {
+        set_audio_enabled(enabled != 0);
+    });
 }
