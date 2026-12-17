@@ -95,7 +95,7 @@ pub struct ActiveSession {
     replay: ReplayGuard,
     /// Everything needed to rebuild a fresh IK handshake in band. `snow` 0.9
     /// `TransportState` has no `rekey()`, so the SSOT mandates a new IK
-    /// handshake (same static keys) after 2^16 messages or 3600s.
+    /// handshake (same static keys) after 2^24 messages or 3600s.
     rekey: RekeyContext,
     /// In-flight rekey. `send_inner`/`recv_inner` run inside `select!`, which
     /// may cancel them at an await; a rekey therefore cannot be a single
@@ -104,6 +104,8 @@ pub struct ActiveSession {
     /// Frames the peer sent under the old transport while our rekey handshake
     /// was in flight. Drained by `recv_inner` before reading the wire again.
     pending: VecDeque<InnerFrame>,
+    /// Total encoded frame bytes currently buffered in `pending`.
+    pending_bytes: usize,
     /// Encoded wire bytes committed for sending but not yet accepted by the
     /// socket. Once a frame is encrypted its nonce is spent, so it must reach
     /// the wire whole even if the future writing it is cancelled; every send
@@ -118,7 +120,13 @@ pub struct ActiveSession {
 const OUTBOX_RETAIN: usize = 512 * 1024;
 
 /// Maximum number of old-transport frames buffered while awaiting a rekey reply.
-const MAX_REKEY_PENDING_FRAMES: usize = 128;
+const MAX_REKEY_PENDING_FRAMES: usize = 4096;
+/// Maximum total bytes of old-transport frames buffered while awaiting a rekey reply.
+const MAX_REKEY_PENDING_BYTES: usize = 32 * 1024 * 1024;
+
+fn pending_frame_bytes(frame: &InnerFrame) -> usize {
+    std::mem::size_of::<u8>() + std::mem::size_of::<u64>() + frame.payload.len()
+}
 
 /// Static material for an in-band rekey. `Identity` and `Hello` are cheap to
 /// clone and the values are fixed for the whole session.
@@ -240,7 +248,7 @@ impl ActiveSession {
         let frame = loop {
             // Frames the peer sent under the old transport while a rekey was
             // in flight are already decrypted and ordered; deliver them first.
-            if let Some(frame) = self.pending.pop_front() {
+            if let Some(frame) = self.pop_pending() {
                 break frame;
             }
             let (tag, body) = self.tagged_reader.read_tagged(&mut self.reader).await?;
@@ -278,7 +286,7 @@ impl ActiveSession {
         if !self.outbox.is_empty() || self.rekey_due(unix_now()) {
             return Ok(None);
         }
-        let frame = if let Some(frame) = self.pending.pop_front() {
+        let frame = if let Some(frame) = self.pop_pending() {
             frame
         } else {
             let Some(body) = self.tagged_reader.try_read_tagged_data(&mut self.reader)? else {
@@ -340,13 +348,10 @@ impl ActiveSession {
                     return Ok(());
                 }
                 TAG_DATA => {
-                    if self.pending.len() >= MAX_REKEY_PENDING_FRAMES {
-                        return Err(NetError::Handshake);
-                    }
                     // Old-transport frame racing ahead of the peer's `m2`:
                     // decrypt under the old transport, deliver after the swap.
                     let plain = self.transport.decrypt(&body)?;
-                    self.pending.push_back(InnerFrame::decode(&plain)?);
+                    self.push_pending(InnerFrame::decode(&plain)?)?;
                 }
                 _ => return Err(NetError::Handshake),
             }
@@ -386,11 +391,31 @@ impl ActiveSession {
     }
 
     /// Test-only: force the transport to be "due for rekey" so the in-band
-    /// rekey can be exercised without sending 2^16 frames. Production must
+    /// rekey can be exercised without sending 2^24 frames. Production must
     /// never call this.
     #[doc(hidden)]
     pub fn debug_force_rekey_due(&mut self) {
         self.transport.debug_force_rekey_due();
+    }
+
+    fn push_pending(&mut self, frame: InnerFrame) -> Result<(), NetError> {
+        let bytes = pending_frame_bytes(&frame);
+        if self.pending.len() >= MAX_REKEY_PENDING_FRAMES
+            || self.pending_bytes.saturating_add(bytes) > MAX_REKEY_PENDING_BYTES
+        {
+            return Err(NetError::Handshake);
+        }
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        self.pending.push_back(frame);
+        Ok(())
+    }
+
+    fn pop_pending(&mut self) -> Option<InnerFrame> {
+        let frame = self.pending.pop_front()?;
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_sub(pending_frame_bytes(&frame));
+        Some(frame)
     }
 
     pub fn peer_is_desktop(&self) -> bool {
@@ -823,6 +848,7 @@ async fn finish_noise(
         },
         rekey_state: None,
         pending: VecDeque::new(),
+        pending_bytes: 0,
         outbox: Vec::new(),
         outbox_sent: 0,
     })
@@ -835,4 +861,81 @@ pub async fn serve_pong_once(session: &mut ActiveSession) -> Result<(), NetError
         session.send_inner(pong(ts)).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn test_cfg(seed: u8, name: &str) -> SessionConfig {
+        SessionConfig {
+            identity: Identity::from_secrets([seed; 32], [seed.wrapping_add(1); 32]),
+            name: name.into(),
+            platform: "linux".into(),
+            trust: Arc::new(Mutex::new(MemoryTrustStore::default())),
+            lockout: Arc::new(Mutex::new(LockoutTable::default())),
+            tcp_limiter: Arc::new(Mutex::new(TcpLimiter::default())),
+            pin: Some(tetherly_core::pin::parse_pin("25170394").unwrap()),
+            pin_created_ms: SystemClock.unix_ms(),
+            clock: Arc::new(SystemClock),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            hello_override: None,
+            resume_only: false,
+            screen_only: false,
+            caps: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn rekey_preserves_300_plus_in_flight_frames_in_order() {
+        const BURST_FRAMES: u64 = 350;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (burst_sent_tx, burst_sent_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let mut sess = accept_session(stream, peer, &test_cfg(0x41, "server"))
+                .await
+                .unwrap();
+            for seq in 0..BURST_FRAMES {
+                sess.send_inner(ping(seq)).await.unwrap();
+            }
+            let _ = burst_sent_tx.send(());
+
+            // Now read the initiator's post-rekey ping (triggers accept_rekey_start on m1).
+            let final_ping = sess.recv_inner().await.unwrap();
+            assert_eq!(final_ping.ty, TYPE_PING);
+            assert_eq!(decode_unix_ms(&final_ping.payload), Some(9_999));
+            sess.send_inner(pong(9_999)).await.unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut sess = dial_session(stream, addr, &test_cfg(0x51, "client"))
+            .await
+            .unwrap();
+        burst_sent_rx.await.unwrap();
+
+        // Trigger initiator rekey while 350 old-transport frames are already queued in flight.
+        sess.debug_force_rekey_due();
+        for expected in 0..BURST_FRAMES {
+            let frame = sess.recv_inner().await.unwrap();
+            assert_eq!(frame.ty, TYPE_PING);
+            assert_eq!(
+                decode_unix_ms(&frame.payload),
+                Some(expected),
+                "in-flight frame delivered out of order during rekey"
+            );
+        }
+        assert_eq!(sess.pending.len(), 0);
+        assert_eq!(sess.pending_bytes, 0);
+
+        sess.send_inner(ping(9_999)).await.unwrap();
+        let reply = sess.recv_inner().await.unwrap();
+        assert_eq!(reply.ty, TYPE_PONG);
+        assert_eq!(decode_unix_ms(&reply.payload), Some(9_999));
+
+        server.await.unwrap();
+    }
 }

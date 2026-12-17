@@ -856,6 +856,88 @@ impl Node {
     }
 }
 
+const ACTION_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
+#[cfg(windows)]
+trait IntoOwnedWinPipe {
+    fn into_owned_win_handle(self) -> std::io::Result<std::os::windows::io::OwnedHandle>;
+}
+
+#[cfg(windows)]
+impl IntoOwnedWinPipe for tokio::process::ChildStdout {
+    fn into_owned_win_handle(self) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+        self.into_owned_handle()
+    }
+}
+
+#[cfg(windows)]
+impl IntoOwnedWinPipe for tokio::process::ChildStderr {
+    fn into_owned_win_handle(self) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+        self.into_owned_handle()
+    }
+}
+
+/// Drain a Windows pipe on one blocking task so large noisy outputs do not
+/// incur thousands of per-chunk `AsyncRead` blocking-pool round-trips.
+#[cfg(windows)]
+async fn read_pipe_bounded<R: IntoOwnedWinPipe>(
+    pipe: Option<R>,
+    cap: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let Some(pipe) = pipe else {
+        return Ok(Vec::new());
+    };
+    let handle = pipe.into_owned_win_handle()?;
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::from(handle);
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                Err(e) => return Err(e),
+            };
+            if kept.len() < cap {
+                let take = (cap - kept.len()).min(n);
+                kept.extend_from_slice(&buf[..take]);
+            }
+        }
+        Ok(kept)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))?
+}
+
+#[cfg(not(windows))]
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    cap: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let Some(mut pipe) = pipe else {
+        return Ok(Vec::new());
+    };
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < cap {
+            let take = (cap - kept.len()).min(n);
+            kept.extend_from_slice(&buf[..take]);
+        }
+    }
+    Ok(kept)
+}
+
 /// Run an action command under its timeout. On Windows when running as
 /// `LocalSystem`, execute under the interactive console user's Medium-IL token
 /// (failing closed if no user session is active) rather than spawning children
@@ -881,18 +963,73 @@ async fn run_action_command(
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string()))));
     }
-    let fut = tokio::process::Command::new(command)
-        .args(args)
-        .kill_on_drop(true)
-        .output();
+    let fut = async {
+        let mut child = tokio::process::Command::new(command)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_pipe_bounded(stdout, ACTION_OUTPUT_CAP_BYTES),
+            read_pipe_bounded(stderr, ACTION_OUTPUT_CAP_BYTES),
+            child.wait(),
+        );
+        let status = status_res?;
+        Ok(std::process::Output {
+            status,
+            stdout: out_res?,
+            stderr: err_res?,
+        })
+    };
     tokio::time::timeout(timeout, fut).await
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn noisy_action_command_output_is_bounded_and_completes() {
+        let mut rnd = [0u8; 8];
+        getrandom::getrandom(&mut rnd).unwrap();
+        let payload_path = std::env::temp_dir().join(format!(
+            "tetherly-action-noisy-{}-{:x}.txt",
+            std::process::id(),
+            u64::from_le_bytes(rnd)
+        ));
+        let noisy_bytes = 11 * 1024 * 1024usize;
+        std::fs::write(&payload_path, vec![b'A'; noisy_bytes]).unwrap();
+
+        #[cfg(windows)]
+        let (cmd, args) = (
+            "cmd",
+            vec![
+                "/C".to_string(),
+                "type".to_string(),
+                payload_path.to_string_lossy().into_owned(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (cmd, args) = ("cat", vec![payload_path.to_string_lossy().into_owned()]);
+
+        let res = super::run_action_command(cmd, &args, std::time::Duration::from_secs(10)).await;
+        let _ = std::fs::remove_file(&payload_path);
+
+        let output = res
+            .expect("noisy command must complete within timeout")
+            .expect("noisy command execution must succeed");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), super::ACTION_OUTPUT_CAP_BYTES);
+        assert!(output.stderr.len() <= super::ACTION_OUTPUT_CAP_BYTES);
+        assert!(output.stdout.iter().all(|&b| b == b'A'));
+    }
+
     /// v0.2.49 review: the action timeout reported "timed out" but left the
     /// child running (as SYSTEM on Windows) forever. Dropping the timed-out
     /// future must kill the process.
+    #[cfg(unix)]
     #[tokio::test]
     async fn timed_out_action_command_is_killed() {
         let marker = std::env::temp_dir().join(format!(

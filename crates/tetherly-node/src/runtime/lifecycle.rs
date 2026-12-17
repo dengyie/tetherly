@@ -311,6 +311,9 @@ impl Node {
             ping_waiters: Mutex::new(HashMap::new()),
             pending_out: Mutex::new(HashMap::new()),
             active_transfers: Mutex::new(HashMap::new()),
+            in_flight_inbound: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(test)]
+            test_chunk_idle_ms: AtomicU64::new(crate::runtime::files::TEST_CHUNK_IDLE_INERT_MS),
             deduplicated: Mutex::new(HashMap::new()),
             transfer_cancels: Mutex::new(HashMap::new()),
             transfer_stats: Mutex::new(TransferStats::default()),
@@ -432,6 +435,7 @@ impl Node {
             screen_peer_recording: std::sync::atomic::AtomicBool::new(false),
             screen_start_refused: std::sync::atomic::AtomicBool::new(false),
             screen_start_ticket: std::sync::atomic::AtomicU64::new(0),
+            screen_start_lock: AsyncMutex::new(()),
             screen_playback: Mutex::new(None),
             screen_last_frame: Mutex::new(None),
             screen_last_h264: Mutex::new(std::collections::VecDeque::new()),
@@ -3199,6 +3203,7 @@ mod tests {
                     updated_ms: 1,
                     resume_offset: None,
                     is_resumed: false,
+                    last_progress_emit_ms: 0,
                 },
             );
             node.shared.outbox_engine.lock().unwrap().push(OutboxEntry {
@@ -3266,6 +3271,7 @@ mod tests {
                 updated_ms: 1,
                 resume_offset: None,
                 is_resumed: false,
+                last_progress_emit_ms: 0,
             },
         );
         node.shared.outbox_engine.lock().unwrap().push(OutboxEntry {

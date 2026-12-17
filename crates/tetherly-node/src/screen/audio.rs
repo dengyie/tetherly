@@ -208,6 +208,319 @@ pub const TARGET_AUDIO_CHANNELS: u8 = 2;
 pub const AUDIO_CHUNK_BYTES: usize =
     (TARGET_AUDIO_SAMPLE_RATE as usize / 50) * (TARGET_AUDIO_CHANNELS as usize) * 2;
 
+#[inline]
+fn decode_mix_sample(slice: &[u8], is_float: bool) -> f32 {
+    if is_float {
+        let v = f32::from_le_bytes(slice[..4].try_into().unwrap());
+        if v.is_finite() {
+            v.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        let s = i16::from_le_bytes(slice[..2].try_into().unwrap());
+        (s as f32) / 32768.0
+    }
+}
+
+#[inline]
+fn f32_to_s16le(sample: f32) -> [u8; 2] {
+    let s = (sample.clamp(-1.0, 1.0) * 32767.0)
+        .round()
+        .clamp(-32768.0, 32767.0) as i16;
+    s.to_le_bytes()
+}
+
+/// Stateful continuous linear audio resampler carrying exact rational phase and
+/// the previous packet's boundary stereo sample across successive 10-20 ms chunks.
+#[derive(Debug, Clone)]
+pub struct LinearResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    idx: isize,
+    frac_num: u64,
+    prev: [f32; 2],
+    has_prev: bool,
+}
+
+impl Default for LinearResampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinearResampler {
+    pub fn new() -> Self {
+        Self {
+            src_rate: 0,
+            dst_rate: 0,
+            idx: 0,
+            frac_num: 0,
+            prev: [0.0, 0.0],
+            has_prev: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.src_rate = 0;
+        self.dst_rate = 0;
+        self.idx = 0;
+        self.frac_num = 0;
+        self.prev = [0.0, 0.0];
+        self.has_prev = false;
+    }
+
+    fn prepare(&mut self, src_rate: u32, dst_rate: u32) {
+        if self.src_rate != src_rate || self.dst_rate != dst_rate {
+            self.src_rate = src_rate;
+            self.dst_rate = dst_rate;
+            self.idx = 0;
+            self.frac_num = 0;
+            self.prev = [0.0, 0.0];
+            self.has_prev = false;
+        }
+    }
+
+    fn step_frames<R, E>(
+        &mut self,
+        src_frames: usize,
+        src_rate: u32,
+        dst_rate: u32,
+        max_out_frames: usize,
+        read_lr: R,
+        mut emit: E,
+    ) -> usize
+    where
+        R: Fn(usize) -> [f32; 2],
+        E: FnMut([f32; 2]),
+    {
+        if src_frames == 0 || src_rate == 0 || dst_rate == 0 || max_out_frames == 0 {
+            return 0;
+        }
+        self.prepare(src_rate, dst_rate);
+        if src_rate == dst_rate {
+            let count = src_frames.min(max_out_frames);
+            for i in 0..count {
+                emit(read_lr(i));
+            }
+            self.prev = read_lr(src_frames - 1);
+            self.has_prev = true;
+            self.idx = 0;
+            self.frac_num = 0;
+            return count;
+        }
+
+        let src_u = src_rate as u64;
+        let dst_u = dst_rate as u64;
+        let dst_f = dst_rate as f32;
+        let last_idx = (src_frames - 1) as isize;
+        let mut emitted = 0usize;
+
+        while emitted < max_out_frames {
+            if self.idx > last_idx || (self.idx == last_idx && self.frac_num > 0) {
+                break;
+            }
+            let sample = if self.idx < 0 {
+                let a = if self.has_prev { self.prev } else { read_lr(0) };
+                let b = read_lr(0);
+                let frac = (self.frac_num as f32) / dst_f;
+                [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
+            } else if self.idx == last_idx {
+                read_lr(last_idx as usize)
+            } else {
+                let i0 = self.idx as usize;
+                let a = read_lr(i0);
+                let b = read_lr(i0 + 1);
+                let frac = (self.frac_num as f32) / dst_f;
+                [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
+            };
+            emit(sample);
+            emitted += 1;
+
+            let num = self.frac_num + src_u;
+            self.idx += (num / dst_u) as isize;
+            self.frac_num = num % dst_u;
+        }
+
+        self.prev = read_lr(src_frames - 1);
+        self.has_prev = true;
+        self.idx -= src_frames as isize;
+        emitted
+    }
+
+    /// Stateful mix-format -> 48 kHz stereo S16LE conversion across chunks.
+    pub fn convert_mix_samples_to_48k_stereo_s16le(
+        &mut self,
+        input: &[u8],
+        src_rate: u32,
+        src_channels: u8,
+        is_float: bool,
+    ) -> Vec<u8> {
+        if input.is_empty() || src_rate == 0 || src_channels == 0 {
+            return Vec::new();
+        }
+        let ch = src_channels as usize;
+        let bps = if is_float { 4 } else { 2 };
+        let frame_bytes = ch * bps;
+        let frame_count = input.len() / frame_bytes;
+        if frame_count == 0 {
+            return Vec::new();
+        }
+        let est_frames =
+            ((frame_count as u64 * TARGET_AUDIO_SAMPLE_RATE as u64) / src_rate as u64) + 2;
+        let mut out = Vec::with_capacity((est_frames as usize) * 4);
+        let read_lr = |f: usize| -> [f32; 2] {
+            let base = f * frame_bytes;
+            let l = decode_mix_sample(&input[base..], is_float);
+            let r = if ch >= 2 {
+                decode_mix_sample(&input[base + bps..], is_float)
+            } else {
+                l
+            };
+            [l, r]
+        };
+        self.step_frames(
+            frame_count,
+            src_rate,
+            TARGET_AUDIO_SAMPLE_RATE,
+            usize::MAX,
+            read_lr,
+            |lr| {
+                out.extend_from_slice(&f32_to_s16le(lr[0]));
+                out.extend_from_slice(&f32_to_s16le(lr[1]));
+            },
+        );
+        out
+    }
+
+    /// Stateful S16LE -> render mix-format conversion across chunks.
+    pub fn convert_s16le_to_render_format(
+        &mut self,
+        pcm: &[u8],
+        src_rate: u32,
+        src_channels: u8,
+        dst_rate: u32,
+        dst_channels: u8,
+        dst_is_float: bool,
+    ) -> Vec<u8> {
+        if pcm.is_empty()
+            || src_rate == 0
+            || src_channels == 0
+            || dst_rate == 0
+            || dst_channels == 0
+        {
+            return Vec::new();
+        }
+        let sc = src_channels as usize;
+        let dc = dst_channels as usize;
+        let src_frames = pcm.len() / (sc * 2);
+        if src_frames == 0 {
+            return Vec::new();
+        }
+        let est_frames = ((src_frames as u64 * dst_rate as u64) / src_rate as u64) + 2;
+        let sample_bytes = if dst_is_float { 4 } else { 2 };
+        let mut out = Vec::with_capacity((est_frames as usize) * dc * sample_bytes);
+        let read_lr = |f: usize| -> [f32; 2] {
+            let base = f * sc * 2;
+            let l = decode_mix_sample(&pcm[base..], false);
+            let r = if sc >= 2 {
+                decode_mix_sample(&pcm[base + 2..], false)
+            } else {
+                l
+            };
+            [l, r]
+        };
+        self.step_frames(
+            src_frames,
+            src_rate,
+            dst_rate,
+            usize::MAX,
+            read_lr,
+            |[l, r]| {
+                for c in 0..dc {
+                    let v = match c {
+                        0 => l,
+                        1 => r,
+                        _ => 0.0,
+                    }
+                    .clamp(-1.0, 1.0);
+                    if dst_is_float {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    } else {
+                        out.extend_from_slice(&f32_to_s16le(v));
+                    }
+                }
+            },
+        );
+        out
+    }
+
+    /// Zero-allocation stateful converter for real-time audio callbacks.
+    pub fn convert_coreaudio_buffers_to_48k_stereo_s16le_into(
+        &mut self,
+        buffers: &[&[u8]],
+        src_rate: u32,
+        src_channels: u8,
+        is_float: bool,
+        is_non_interleaved: bool,
+        out: &mut [u8],
+    ) -> usize {
+        if buffers.is_empty() || src_rate == 0 || src_channels == 0 || out.len() < 4 {
+            return 0;
+        }
+        let bps = if is_float { 4 } else { 2 };
+        let ch = src_channels as usize;
+        let frame_bytes = ch * bps;
+        let (left, right, src_frames) = if !is_non_interleaved {
+            let buf0 = buffers[0];
+            let frames = buf0.len() / frame_bytes;
+            (buf0, buf0, frames)
+        } else {
+            let l = buffers[0];
+            let r = if buffers.len() >= 2 { buffers[1] } else { l };
+            let frames = l.len().min(r.len()) / bps;
+            (l, r, frames)
+        };
+        if src_frames == 0 {
+            return 0;
+        }
+        let max_out_frames = out.len() / 4;
+        let read_lr = |frame_idx: usize| -> [f32; 2] {
+            if !is_non_interleaved {
+                let base = frame_idx * frame_bytes;
+                let l = decode_mix_sample(&left[base..], is_float);
+                let r = if ch >= 2 {
+                    decode_mix_sample(&left[base + bps..], is_float)
+                } else {
+                    l
+                };
+                [l, r]
+            } else {
+                let off = frame_idx * bps;
+                [
+                    decode_mix_sample(&left[off..], is_float),
+                    decode_mix_sample(&right[off..], is_float),
+                ]
+            }
+        };
+        let mut idx = 0usize;
+        let emitted = self.step_frames(
+            src_frames,
+            src_rate,
+            TARGET_AUDIO_SAMPLE_RATE,
+            max_out_frames,
+            read_lr,
+            |lr| {
+                let dst = idx * 4;
+                out[dst..dst + 2].copy_from_slice(&f32_to_s16le(lr[0]));
+                out[dst + 2..dst + 4].copy_from_slice(&f32_to_s16le(lr[1]));
+                idx += 1;
+            },
+        );
+        emitted * 4
+    }
+}
+
 /// Convert raw WASAPI mix-format samples (IEEE float32 or S16LE PCM, arbitrary
 /// channel count and sample rate) into 48 kHz stereo S16LE PCM bytes.
 pub fn convert_mix_samples_to_48k_stereo_s16le(
@@ -792,7 +1105,7 @@ mod win_wasapi {
         }
 
         pub fn stop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Release);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
@@ -805,52 +1118,123 @@ mod win_wasapi {
         }
     }
 
-    fn run_loopback_capture(
-        tx: tokio::sync::mpsc::Sender<ScreenAudioFrame>,
-        stop: Arc<AtomicBool>,
-    ) {
-        let _com = match ComInitGuard::init_mta() {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::warn!(%e, "wasapi loopback: CoInitializeEx failed; audio capture disabled");
-                return;
-            }
-        };
+    const WASAPI_BACKOFF_MIN: Duration = Duration::from_millis(200);
+    const WASAPI_BACKOFF_MAX: Duration = Duration::from_secs(2);
+    const AUDCLNT_E_NOT_INITIALIZED_CODE: i32 = 0x8889_0001_u32 as i32;
+    const AUDCLNT_E_DEVICE_INVALIDATED_CODE: i32 = 0x8889_0004_u32 as i32;
+    const AUDCLNT_E_ENDPOINT_CREATE_FAILED_CODE: i32 = 0x8889_000F_u32 as i32;
+    const AUDCLNT_E_SERVICE_NOT_RUNNING_CODE: i32 = 0x8889_0010_u32 as i32;
+    const AUDCLNT_E_RESOURCES_INVALIDATED_CODE: i32 = 0x8889_0026_u32 as i32;
+    const HRESULT_ERROR_NOT_FOUND_CODE: i32 = 0x8007_0490_u32 as i32;
 
-        // SAFETY: COM MTA initialized above; enumerating default render endpoint.
+    fn is_recoverable_wasapi_hresult(code: i32) -> bool {
+        matches!(
+            code,
+            AUDCLNT_E_DEVICE_INVALIDATED_CODE
+                | AUDCLNT_E_ENDPOINT_CREATE_FAILED_CODE
+                | AUDCLNT_E_SERVICE_NOT_RUNNING_CODE
+                | AUDCLNT_E_RESOURCES_INVALIDATED_CODE
+                | AUDCLNT_E_NOT_INITIALIZED_CODE
+                | HRESULT_ERROR_NOT_FOUND_CODE
+        )
+    }
+
+    fn sleep_backoff_interruptible(stop: &AtomicBool, delay: Duration) -> bool {
+        let step = Duration::from_millis(10);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < delay {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            let slice = (delay - elapsed).min(step);
+            std::thread::sleep(slice);
+            elapsed += slice;
+        }
+        !stop.load(Ordering::Acquire)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CaptureSessionExit {
+        Stopped,
+        DeviceInvalidated { made_progress: bool },
+    }
+
+    fn run_loopback_recovery_loop<F>(
+        tx: &tokio::sync::mpsc::Sender<ScreenAudioFrame>,
+        stop: &AtomicBool,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+        mut run_once: F,
+    ) where
+        F: FnMut(&tokio::sync::mpsc::Sender<ScreenAudioFrame>, &AtomicBool) -> CaptureSessionExit,
+    {
+        let mut backoff = initial_backoff;
+        while !stop.load(Ordering::Acquire) && !tx.is_closed() {
+            match run_once(tx, stop) {
+                CaptureSessionExit::Stopped => break,
+                CaptureSessionExit::DeviceInvalidated { made_progress } => {
+                    if made_progress {
+                        backoff = initial_backoff;
+                    }
+                    if !sleep_backoff_interruptible(stop, backoff) {
+                        break;
+                    }
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                }
+            }
+        }
+    }
+
+    fn run_loopback_capture_once(
+        tx: &tokio::sync::mpsc::Sender<ScreenAudioFrame>,
+        stop: &AtomicBool,
+        seq: &mut u64,
+        started: Instant,
+    ) -> CaptureSessionExit {
+        // SAFETY: COM MTA initialized on caller thread; enumerating default render endpoint.
         let enumerator: IMMDeviceEnumerator =
             match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(%e, "wasapi loopback: IMMDeviceEnumerator unavailable");
-                    return;
+                    return CaptureSessionExit::DeviceInvalidated {
+                        made_progress: false,
+                    };
                 }
             };
         let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
             Ok(d) => d,
             Err(e) => {
-                tracing::info!(%e, "wasapi loopback: no default render endpoint; audio capture disabled");
-                return;
+                tracing::info!(%e, "wasapi loopback: no default render endpoint; will retry");
+                return CaptureSessionExit::DeviceInvalidated {
+                    made_progress: false,
+                };
             }
         };
         let audio_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(%e, "wasapi loopback: Activate(IAudioClient) failed");
-                return;
+                return CaptureSessionExit::DeviceInvalidated {
+                    made_progress: false,
+                };
             }
         };
         let mix_ptr = match unsafe { audio_client.GetMixFormat() } {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(%e, "wasapi loopback: GetMixFormat failed");
-                return;
+                return CaptureSessionExit::DeviceInvalidated {
+                    made_progress: false,
+                };
             }
         };
         let _mix_guard = MixFormatGuard(mix_ptr);
         let Some(mix) = (unsafe { parse_mix_format(mix_ptr) }) else {
-            tracing::warn!("wasapi loopback: unsupported mix format; audio capture disabled");
-            return;
+            tracing::warn!("wasapi loopback: unsupported mix format; will retry");
+            return CaptureSessionExit::DeviceInvalidated {
+                made_progress: false,
+            };
         };
 
         if let Err(e) = unsafe {
@@ -864,35 +1248,47 @@ mod win_wasapi {
             )
         } {
             tracing::warn!(%e, "wasapi loopback: Initialize failed");
-            return;
+            return CaptureSessionExit::DeviceInvalidated {
+                made_progress: false,
+            };
         }
         let capture_client: IAudioCaptureClient = match unsafe { audio_client.GetService() } {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(%e, "wasapi loopback: GetService(IAudioCaptureClient) failed");
-                return;
+                return CaptureSessionExit::DeviceInvalidated {
+                    made_progress: false,
+                };
             }
         };
         if let Err(e) = unsafe { audio_client.Start() } {
             tracing::warn!(%e, "wasapi loopback: Start failed");
-            return;
+            return CaptureSessionExit::DeviceInvalidated {
+                made_progress: false,
+            };
         }
 
-        let started = Instant::now();
-        let mut seq: u64 = 1;
+        let mut resampler = LinearResampler::new();
         let mut pending_pcm: Vec<u8> = Vec::with_capacity(AUDIO_CHUNK_BYTES * 2);
+        let mut made_progress = false;
 
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(10));
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 break;
             }
             loop {
                 let packet_frames = match unsafe { capture_client.GetNextPacketSize() } {
                     Ok(n) => n,
                     Err(e) => {
-                        tracing::info!(%e, "wasapi loopback: capture stream ended");
-                        return;
+                        tracing::info!(
+                            %e,
+                            code = e.code().0,
+                            recoverable = is_recoverable_wasapi_hresult(e.code().0),
+                            "wasapi loopback: capture stream interrupted"
+                        );
+                        let _ = unsafe { audio_client.Stop() };
+                        return CaptureSessionExit::DeviceInvalidated { made_progress };
                     }
                 };
                 if packet_frames == 0 {
@@ -904,8 +1300,9 @@ mod win_wasapi {
                 if let Err(e) = unsafe {
                     capture_client.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                 } {
-                    tracing::info!(%e, "wasapi loopback: GetBuffer ended");
-                    return;
+                    tracing::info!(%e, code = e.code().0, "wasapi loopback: GetBuffer ended");
+                    let _ = unsafe { audio_client.Stop() };
+                    return CaptureSessionExit::DeviceInvalidated { made_progress };
                 }
                 if num_frames > 0 && !data_ptr.is_null() {
                     let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
@@ -913,7 +1310,7 @@ mod win_wasapi {
                         let byte_len = (num_frames as usize).saturating_mul(mix.frame_bytes);
                         // SAFETY: WASAPI guarantees `data_ptr` is valid for `byte_len` bytes until ReleaseBuffer.
                         let slice = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                        let converted = convert_mix_samples_to_48k_stereo_s16le(
+                        let converted = resampler.convert_mix_samples_to_48k_stereo_s16le(
                             slice,
                             mix.sample_rate,
                             mix.channels,
@@ -923,31 +1320,57 @@ mod win_wasapi {
                     }
                 }
                 if let Err(e) = unsafe { capture_client.ReleaseBuffer(num_frames) } {
-                    tracing::info!(%e, "wasapi loopback: ReleaseBuffer ended");
-                    return;
+                    tracing::info!(%e, code = e.code().0, "wasapi loopback: ReleaseBuffer ended");
+                    let _ = unsafe { audio_client.Stop() };
+                    return CaptureSessionExit::DeviceInvalidated { made_progress };
                 }
 
                 while pending_pcm.len() >= AUDIO_CHUNK_BYTES {
                     let chunk: Vec<u8> = pending_pcm.drain(..AUDIO_CHUNK_BYTES).collect();
                     let pts_us = started.elapsed().as_micros() as u64;
                     let frame = ScreenAudioFrame {
-                        seq,
+                        seq: *seq,
                         pts_us,
                         sample_rate: TARGET_AUDIO_SAMPLE_RATE,
                         channels: TARGET_AUDIO_CHANNELS,
                         codec: AUDIO_CODEC_PCM_S16LE,
                         pcm: chunk,
                     };
-                    seq = seq.saturating_add(1);
+                    *seq = seq.saturating_add(1);
+                    made_progress = true;
                     if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
                         tx.try_send(frame)
                     {
-                        return;
+                        let _ = unsafe { audio_client.Stop() };
+                        return CaptureSessionExit::Stopped;
                     }
                 }
             }
         }
         let _ = unsafe { audio_client.Stop() };
+        CaptureSessionExit::Stopped
+    }
+
+    fn run_loopback_capture(
+        tx: tokio::sync::mpsc::Sender<ScreenAudioFrame>,
+        stop: Arc<AtomicBool>,
+    ) {
+        let _com = match ComInitGuard::init_mta() {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(%e, "wasapi loopback: CoInitializeEx failed; audio capture disabled");
+                return;
+            }
+        };
+        let started = Instant::now();
+        let mut seq: u64 = 1;
+        run_loopback_recovery_loop(
+            &tx,
+            &stop,
+            WASAPI_BACKOFF_MIN,
+            WASAPI_BACKOFF_MAX,
+            |tx, stop| run_loopback_capture_once(tx, stop, &mut seq, started),
+        );
     }
 
     /// Windows WASAPI shared-mode audio render player on a dedicated OS thread.
@@ -1029,25 +1452,85 @@ mod win_wasapi {
     enum RenderWrite {
         Wrote(usize),
         BufferFull,
-        Fatal,
+        DeviceInvalidated,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RenderSessionExit {
+        Stopped,
+        DeviceInvalidated { made_progress: bool },
+    }
+
+    fn sleep_player_backoff_interruptible(
+        rx: &mpsc::Receiver<ScreenAudioFrame>,
+        stop: &AtomicBool,
+        delay: Duration,
+    ) -> bool {
+        let step = Duration::from_millis(10);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < delay {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            loop {
+                match rx.try_recv() {
+                    Ok(_) => {}
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return false,
+                }
+            }
+            let slice = (delay - elapsed).min(step);
+            std::thread::sleep(slice);
+            elapsed += slice;
+        }
+        !stop.load(Ordering::Acquire)
+    }
+
+    fn run_player_recovery_loop<F>(
+        rx: &mpsc::Receiver<ScreenAudioFrame>,
+        stop: &AtomicBool,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+        mut run_once: F,
+    ) where
+        F: FnMut(&mpsc::Receiver<ScreenAudioFrame>, &AtomicBool) -> RenderSessionExit,
+    {
+        let mut backoff = initial_backoff;
+        while !stop.load(Ordering::Acquire) {
+            match run_once(rx, stop) {
+                RenderSessionExit::Stopped => break,
+                RenderSessionExit::DeviceInvalidated { made_progress } => {
+                    if made_progress {
+                        backoff = initial_backoff;
+                    }
+                    if !sleep_player_backoff_interruptible(rx, stop, backoff) {
+                        break;
+                    }
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                }
+            }
+        }
     }
 
     fn drive_audio_player_loop<F>(
-        rx: mpsc::Receiver<ScreenAudioFrame>,
+        rx: &mpsc::Receiver<ScreenAudioFrame>,
         stop: &AtomicBool,
         mix: MixFormatInfo,
         mut write_chunk: F,
-    ) where
+    ) -> RenderSessionExit
+    where
         F: FnMut(&[u8], usize) -> RenderWrite,
     {
+        let mut resampler = LinearResampler::new();
+        let mut made_progress = false;
         'play_loop: while !stop.load(Ordering::Acquire) {
             let Ok(frame) = rx.recv() else {
-                break;
+                return RenderSessionExit::Stopped;
             };
             if stop.load(Ordering::Acquire) {
-                break;
+                return RenderSessionExit::Stopped;
             }
-            let rendered = convert_s16le_to_render_format(
+            let rendered = resampler.convert_s16le_to_render_format(
                 &frame.pcm,
                 frame.sample_rate,
                 frame.channels,
@@ -1063,7 +1546,7 @@ mod win_wasapi {
             let mut retries = 0u8;
             while offset_frames < total_frames {
                 if stop.load(Ordering::Acquire) {
-                    break 'play_loop;
+                    return RenderSessionExit::Stopped;
                 }
                 let src_off = offset_frames * mix.frame_bytes;
                 let remaining = total_frames - offset_frames;
@@ -1071,6 +1554,9 @@ mod win_wasapi {
                     RenderWrite::Wrote(written) => {
                         retries = 0;
                         offset_frames += written;
+                        if written > 0 {
+                            made_progress = true;
+                        }
                     }
                     RenderWrite::BufferFull => {
                         retries = retries.saturating_add(1);
@@ -1082,62 +1568,65 @@ mod win_wasapi {
                             break 'play_loop;
                         }
                     }
-                    RenderWrite::Fatal => break 'play_loop,
+                    RenderWrite::DeviceInvalidated => {
+                        return RenderSessionExit::DeviceInvalidated { made_progress };
+                    }
                 }
             }
         }
+        RenderSessionExit::Stopped
     }
 
-    fn run_audio_player(rx: mpsc::Receiver<ScreenAudioFrame>, stop: Arc<AtomicBool>) {
+    fn run_audio_player_once(
+        rx: &mpsc::Receiver<ScreenAudioFrame>,
+        stop: &AtomicBool,
+    ) -> RenderSessionExit {
         if stop.load(Ordering::Acquire) {
-            return;
+            return RenderSessionExit::Stopped;
         }
-        let _com = match ComInitGuard::init_mta() {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::warn!(%e, "wasapi player: CoInitializeEx failed; audio playback disabled");
-                drain_only(rx, &stop);
-                return;
-            }
-        };
         let enumerator: IMMDeviceEnumerator =
             match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(%e, "wasapi player: IMMDeviceEnumerator unavailable");
-                    drain_only(rx, &stop);
-                    return;
+                    return RenderSessionExit::DeviceInvalidated {
+                        made_progress: false,
+                    };
                 }
             };
         let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
             Ok(d) => d,
             Err(e) => {
-                tracing::info!(%e, "wasapi player: no default render endpoint; dropping inbound audio");
-                drain_only(rx, &stop);
-                return;
+                tracing::info!(%e, "wasapi player: no default render endpoint; will retry");
+                return RenderSessionExit::DeviceInvalidated {
+                    made_progress: false,
+                };
             }
         };
         let audio_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(%e, "wasapi player: Activate(IAudioClient) failed");
-                drain_only(rx, &stop);
-                return;
+                return RenderSessionExit::DeviceInvalidated {
+                    made_progress: false,
+                };
             }
         };
         let mix_ptr = match unsafe { audio_client.GetMixFormat() } {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(%e, "wasapi player: GetMixFormat failed");
-                drain_only(rx, &stop);
-                return;
+                return RenderSessionExit::DeviceInvalidated {
+                    made_progress: false,
+                };
             }
         };
         let _mix_guard = MixFormatGuard(mix_ptr);
         let Some(mix) = (unsafe { parse_mix_format(mix_ptr) }) else {
-            tracing::warn!("wasapi player: unsupported mix format; dropping inbound audio");
-            drain_only(rx, &stop);
-            return;
+            tracing::warn!("wasapi player: unsupported mix format; will retry");
+            return RenderSessionExit::DeviceInvalidated {
+                made_progress: false,
+            };
         };
 
         if let Err(e) = unsafe {
@@ -1151,28 +1640,32 @@ mod win_wasapi {
             )
         } {
             tracing::warn!(%e, "wasapi player: Initialize failed");
-            drain_only(rx, &stop);
-            return;
+            return RenderSessionExit::DeviceInvalidated {
+                made_progress: false,
+            };
         }
         let buffer_frames = match unsafe { audio_client.GetBufferSize() } {
             Ok(n) => n,
             Err(_) => {
-                drain_only(rx, &stop);
-                return;
+                return RenderSessionExit::DeviceInvalidated {
+                    made_progress: false,
+                };
             }
         };
         let render_client: IAudioRenderClient = match unsafe { audio_client.GetService() } {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(%e, "wasapi player: GetService(IAudioRenderClient) failed");
-                drain_only(rx, &stop);
-                return;
+                return RenderSessionExit::DeviceInvalidated {
+                    made_progress: false,
+                };
             }
         };
         if let Err(e) = unsafe { audio_client.Start() } {
             tracing::warn!(%e, "wasapi player: Start failed");
-            drain_only(rx, &stop);
-            return;
+            return RenderSessionExit::DeviceInvalidated {
+                made_progress: false,
+            };
         }
         tracing::info!(
             rate = mix.sample_rate,
@@ -1182,10 +1675,18 @@ mod win_wasapi {
             "wasapi player started"
         );
 
-        drive_audio_player_loop(rx, &stop, mix, |src, remaining| {
+        let exit = drive_audio_player_loop(rx, stop, mix, |src, remaining| {
             let padding = match unsafe { audio_client.GetCurrentPadding() } {
                 Ok(p) => p,
-                Err(_) => return RenderWrite::Fatal,
+                Err(e) => {
+                    tracing::info!(
+                        %e,
+                        code = e.code().0,
+                        recoverable = is_recoverable_wasapi_hresult(e.code().0),
+                        "wasapi player: GetCurrentPadding interrupted"
+                    );
+                    return RenderWrite::DeviceInvalidated;
+                }
             };
             let avail = buffer_frames.saturating_sub(padding) as usize;
             let write_frames = remaining.min(avail);
@@ -1201,15 +1702,43 @@ mod win_wasapi {
                             std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, write_bytes);
                         }
                     }
-                    if unsafe { render_client.ReleaseBuffer(write_frames as u32, 0) }.is_err() {
-                        return RenderWrite::Fatal;
+                    if let Err(e) = unsafe { render_client.ReleaseBuffer(write_frames as u32, 0) } {
+                        tracing::info!(
+                            %e,
+                            code = e.code().0,
+                            recoverable = is_recoverable_wasapi_hresult(e.code().0),
+                            "wasapi player: ReleaseBuffer interrupted"
+                        );
+                        return RenderWrite::DeviceInvalidated;
                     }
                     RenderWrite::Wrote(write_frames)
                 }
-                Err(_) => RenderWrite::Fatal,
+                Err(_) => RenderWrite::DeviceInvalidated,
             }
         });
         let _ = unsafe { audio_client.Stop() };
+        exit
+    }
+
+    fn run_audio_player(rx: mpsc::Receiver<ScreenAudioFrame>, stop: Arc<AtomicBool>) {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let _com = match ComInitGuard::init_mta() {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(%e, "wasapi player: CoInitializeEx failed; audio playback disabled");
+                drain_only(rx, &stop);
+                return;
+            }
+        };
+        run_player_recovery_loop(
+            &rx,
+            &stop,
+            WASAPI_BACKOFF_MIN,
+            WASAPI_BACKOFF_MAX,
+            run_audio_player_once,
+        );
     }
 
     #[cfg(test)]
@@ -1230,7 +1759,7 @@ mod win_wasapi {
 
             let player = WasapiAudioPlayer::start_with_runner(move |rx, stop| {
                 let mut signalled = false;
-                drive_audio_player_loop(rx, &stop, mix, |_src, _remaining| {
+                let _ = drive_audio_player_loop(&rx, &stop, mix, |_src, _remaining| {
                     attempts_worker.fetch_add(1, Ordering::Relaxed);
                     if !signalled {
                         signalled = true;
@@ -1264,6 +1793,124 @@ mod win_wasapi {
             assert!(
                 attempts.load(Ordering::Relaxed) <= 8,
                 "drop must stop after at most the in-flight frame instead of draining all 32 queued frames"
+            );
+        }
+
+        #[test]
+        fn wasapi_device_invalidated_recovery_reinitializes_capture_and_render_and_aborts_fast() {
+            assert!(is_recoverable_wasapi_hresult(
+                AUDCLNT_E_DEVICE_INVALIDATED_CODE
+            ));
+
+            // 1. Capture worker recovers across DeviceInvalidated failures with backoff and delivers frames.
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<ScreenAudioFrame>(4);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let capture_attempts = Arc::new(AtomicUsize::new(0));
+            let capture_attempts_c = Arc::clone(&capture_attempts);
+            let t = std::thread::spawn(move || {
+                run_loopback_recovery_loop(
+                    &tx,
+                    &stop_c,
+                    Duration::from_millis(15),
+                    Duration::from_millis(60),
+                    move |tx, stop| {
+                        let n = capture_attempts_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n <= 2 {
+                            return CaptureSessionExit::DeviceInvalidated {
+                                made_progress: false,
+                            };
+                        }
+                        let _ = tx.try_send(ScreenAudioFrame {
+                            seq: n as u64,
+                            pts_us: 1000,
+                            sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+                            channels: TARGET_AUDIO_CHANNELS,
+                            codec: AUDIO_CODEC_PCM_S16LE,
+                            pcm: vec![0u8; AUDIO_CHUNK_BYTES],
+                        });
+                        stop.store(true, Ordering::Release);
+                        CaptureSessionExit::Stopped
+                    },
+                );
+            });
+            let frame = rx
+                .blocking_recv()
+                .expect("recovered capture must deliver frame");
+            assert_eq!(frame.seq, 3);
+            t.join().unwrap();
+            assert_eq!(capture_attempts.load(Ordering::SeqCst), 3);
+
+            // 2. Render worker recovers after DeviceInvalidated and renders queued audio on reinit.
+            let (r_tx, r_rx) = mpsc::sync_channel::<ScreenAudioFrame>(8);
+            let r_stop = Arc::new(AtomicBool::new(false));
+            let r_stop_w = Arc::clone(&r_stop);
+            let render_attempts = Arc::new(AtomicUsize::new(0));
+            let render_attempts_w = Arc::clone(&render_attempts);
+            let rendered_frames = Arc::new(AtomicUsize::new(0));
+            let rendered_frames_w = Arc::clone(&rendered_frames);
+            let (done_tx, done_rx) = mpsc::channel();
+            let mix = MixFormatInfo {
+                sample_rate: 48_000,
+                channels: 2,
+                is_float: false,
+                frame_bytes: 4,
+            };
+            let rt = std::thread::spawn(move || {
+                run_player_recovery_loop(
+                    &r_rx,
+                    &r_stop_w,
+                    Duration::from_millis(15),
+                    Duration::from_millis(60),
+                    move |rx, stop| {
+                        let attempt = render_attempts_w.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            return RenderSessionExit::DeviceInvalidated {
+                                made_progress: false,
+                            };
+                        }
+                        drive_audio_player_loop(rx, stop, mix, |_src, remaining| {
+                            rendered_frames_w.fetch_add(remaining, Ordering::SeqCst);
+                            let _ = done_tx.send(());
+                            RenderWrite::Wrote(remaining)
+                        })
+                    },
+                );
+            });
+            // Send after first backoff tick so recovery sees queued playback frame.
+            std::thread::sleep(Duration::from_millis(30));
+            r_tx.send(ScreenAudioFrame {
+                seq: 1,
+                pts_us: 20_000,
+                sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+                channels: TARGET_AUDIO_CHANNELS,
+                codec: AUDIO_CODEC_PCM_S16LE,
+                pcm: vec![1u8; AUDIO_CHUNK_BYTES],
+            })
+            .unwrap();
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            r_stop.store(true, Ordering::Release);
+            drop(r_tx);
+            rt.join().unwrap();
+            assert!(render_attempts.load(Ordering::SeqCst) >= 2);
+            assert!(rendered_frames.load(Ordering::SeqCst) > 0);
+
+            // 3. Fast abort when stopped mid-backoff (2s backoff aborts promptly on stop).
+            let stop_fast = Arc::new(AtomicBool::new(false));
+            let stop_fast_w = Arc::clone(&stop_fast);
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let j = std::thread::spawn(move || {
+                let _ = ready_tx.send(());
+                sleep_backoff_interruptible(&stop_fast_w, Duration::from_secs(2));
+            });
+            ready_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            let stop_signaled_at = Instant::now();
+            stop_fast.store(true, Ordering::Release);
+            j.join().unwrap();
+            assert!(
+                stop_signaled_at.elapsed() < Duration::from_millis(500),
+                "backoff sleep must abort promptly on stop"
             );
         }
     }
@@ -1494,7 +2141,7 @@ mod mac_audio {
         }
 
         pub fn stop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Release);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
@@ -1513,6 +2160,7 @@ mod mac_audio {
         is_float: bool,
         is_non_interleaved: bool,
         started: Instant,
+        resampler: LinearResampler,
         scratch_pcm: Box<[u8]>,
         ring: Arc<SpscByteRing>,
         stop: Arc<AtomicBool>,
@@ -1572,14 +2220,16 @@ mod mac_audio {
             }
             return 0;
         }
-        let written = convert_coreaudio_buffers_to_48k_stereo_s16le_into(
-            &slices[..slice_count],
-            state.sample_rate,
-            state.channels,
-            state.is_float,
-            state.is_non_interleaved,
-            &mut state.scratch_pcm,
-        );
+        let written = state
+            .resampler
+            .convert_coreaudio_buffers_to_48k_stereo_s16le_into(
+                &slices[..slice_count],
+                state.sample_rate,
+                state.channels,
+                state.is_float,
+                state.is_non_interleaved,
+                &mut state.scratch_pcm,
+            );
         if written > 0 && !state.ring.push_exact(&state.scratch_pcm[..written]) {
             state.telemetry.record_channel_full_drop();
         }
@@ -1835,6 +2485,7 @@ mod mac_audio {
             is_float,
             is_non_interleaved,
             started,
+            resampler: LinearResampler::new(),
             scratch_pcm: vec![0u8; AUDIO_CHUNK_BYTES * 16].into_boxed_slice(),
             ring: Arc::clone(&ring),
             stop: Arc::clone(&stop),
@@ -1926,6 +2577,7 @@ mod mac_audio {
 
     struct PlayerShared {
         ring: SpscByteRing,
+        resampler: std::sync::Mutex<LinearResampler>,
         stopped: AtomicBool,
         started: Instant,
         telemetry: AudioCallbackTelemetry,
@@ -1992,6 +2644,7 @@ mod mac_audio {
         pub fn start() -> Self {
             let shared = Arc::new(PlayerShared {
                 ring: SpscByteRing::with_min_capacity(AUDIO_CHUNK_BYTES * 10),
+                resampler: std::sync::Mutex::new(LinearResampler::new()),
                 stopped: AtomicBool::new(false),
                 started: Instant::now(),
                 telemetry: AudioCallbackTelemetry::from_env(),
@@ -2067,7 +2720,8 @@ mod mac_audio {
             {
                 &frame.pcm
             } else {
-                converted = convert_mix_samples_to_48k_stereo_s16le(
+                let mut resampler = self.shared.resampler.lock().expect("resampler");
+                converted = resampler.convert_mix_samples_to_48k_stereo_s16le(
                     &frame.pcm,
                     frame.sample_rate,
                     frame.channels,
@@ -2125,18 +2779,22 @@ mod mac_audio {
 mod non_win_stub {
     use super::*;
 
-    pub struct DesktopAudioCapture;
+    pub struct DesktopAudioCapture {
+        _tx: Option<tokio::sync::mpsc::Sender<ScreenAudioFrame>>,
+    }
 
     impl DesktopAudioCapture {
         pub fn is_supported() -> bool {
             false
         }
 
-        pub fn start(_tx: tokio::sync::mpsc::Sender<ScreenAudioFrame>) -> Self {
-            Self
+        pub fn start(tx: tokio::sync::mpsc::Sender<ScreenAudioFrame>) -> Self {
+            Self { _tx: Some(tx) }
         }
 
-        pub fn stop(&mut self) {}
+        pub fn stop(&mut self) {
+            self._tx.take();
+        }
     }
 
     pub struct DesktopAudioPlayer;
@@ -2570,5 +3228,52 @@ mod tests {
         );
         assert_eq!(written_mono, expected_mono.len());
         assert_eq!(&out_mono[..written_mono], &expected_mono[..]);
+    }
+
+    #[test]
+    fn stateful_linear_resampler_keeps_44100_sine_wave_continuous_across_packets() {
+        // 440 Hz sine wave split into 10 ms packets (441 frames @ 44.1 kHz) resampled to 48 kHz.
+        let mut resampler = LinearResampler::new();
+        let src_rate = 44_100u32;
+        let freq_hz = 440.0f64;
+        let amp = 0.7f64;
+        let packet_frames = 441usize;
+        let num_packets = 12usize;
+        let mut all_pcm = Vec::new();
+
+        for pkt in 0..num_packets {
+            let mut input = Vec::with_capacity(packet_frames * 4);
+            for i in 0..packet_frames {
+                let global_n = pkt * packet_frames + i;
+                let s = (amp
+                    * (2.0 * std::f64::consts::PI * freq_hz * (global_n as f64)
+                        / (src_rate as f64))
+                        .sin()) as f32;
+                input.extend_from_slice(&s.to_le_bytes());
+            }
+            let out = resampler.convert_mix_samples_to_48k_stereo_s16le(&input, src_rate, 1, true);
+            assert!(!out.is_empty());
+            all_pcm.extend_from_slice(&out);
+        }
+
+        // Convert emitted 48 kHz stereo left-channel samples back to normalized f64 and verify no
+        // adjacent-sample discontinuity exceeds theoretical max slope of 440 Hz @ 48 kHz.
+        let samples: Vec<f64> = all_pcm
+            .chunks_exact(4)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32767.0)
+            .collect();
+        let max_theoretical_step =
+            amp * (2.0 * std::f64::consts::PI * freq_hz / (TARGET_AUDIO_SAMPLE_RATE as f64));
+        let mut max_observed_step = 0.0f64;
+        for w in samples.windows(2) {
+            let diff = (w[1] - w[0]).abs();
+            if diff > max_observed_step {
+                max_observed_step = diff;
+            }
+        }
+        assert!(
+            max_observed_step <= max_theoretical_step * 1.15,
+            "boundary discontinuity detected: max_observed={max_observed_step:.5}, theoretical_step={max_theoretical_step:.5}"
+        );
     }
 }

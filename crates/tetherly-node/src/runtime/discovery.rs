@@ -599,6 +599,30 @@ impl Node {
             }
         }
 
+        // 4. Blind-relay fallback when direct paths were absent or unreachable.
+        if let Some((relay_addr, relay_token)) = self.active_relay_endpoint() {
+            let target_id = self
+                .resolve_peer(trimmed)
+                .map(|d| d.to_string())
+                .ok()
+                .or_else(|| DeviceId::parse(trimmed).ok().map(|d| d.to_string()));
+            if let Some(peer_device_id) = target_id {
+                if peer_device_id != self.shared.identity.device_id().as_str() {
+                    if let Ok(sa) = self
+                        .dial_relay_with_pin(
+                            &peer_device_id,
+                            one_shot_pin,
+                            &relay_addr,
+                            relay_token.as_deref(),
+                        )
+                        .await
+                    {
+                        return Ok(sa);
+                    }
+                }
+            }
+        }
+
         Err(tetherly_net::NetError::Discovery(format!(
             "unable to resolve or reach peer target '{trimmed}'"
         )))
@@ -1532,17 +1556,40 @@ impl Node {
                             candidates.push(addr);
                         }
                     }
-                    if candidates.is_empty() {
+                    let relay_endpoint = node.active_relay_endpoint();
+                    if candidates.is_empty() && relay_endpoint.is_none() {
                         continue;
                     }
                     dialed += 1;
+                    let mut connected = false;
                     for addr in candidates {
                         match node.dial(addr).await {
                             Ok(()) => {
                                 any_ok = true;
+                                connected = true;
                                 break;
                             }
                             Err(e) => debug!(%e, %addr, peer = %peer.device_id, "reconnect"),
+                        }
+                    }
+                    if !connected {
+                        if let Some((relay_addr, relay_token)) = relay_endpoint {
+                            match node
+                                .dial_relay_with_pin(
+                                    peer.device_id.as_str(),
+                                    None,
+                                    &relay_addr,
+                                    relay_token.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    any_ok = true;
+                                }
+                                Err(e) => {
+                                    debug!(%e, peer = %peer.device_id, "relay reconnect");
+                                }
+                            }
                         }
                     }
                 }
@@ -1593,6 +1640,62 @@ impl Node {
             let _ = remember_route(&self.shared.cfg.data_dir, &peer_id_str, &addr.to_string());
         }
         Ok(())
+    }
+
+    pub(super) async fn dial_relay_with_pin(
+        &self,
+        peer_device_id: &str,
+        one_shot_pin: Option<[u8; 8]>,
+        relay_addr: &str,
+        relay_token: Option<&str>,
+    ) -> Result<SocketAddr, tetherly_net::NetError> {
+        if let Ok(target_id) = DeviceId::parse(peer_device_id) {
+            if self
+                .shared
+                .live
+                .lock()
+                .expect("live")
+                .contains_key(&target_id)
+            {
+                let sa = self
+                    .shared
+                    .live
+                    .lock()
+                    .expect("live")
+                    .get(&target_id)
+                    .map(|p| p.addr)
+                    .unwrap_or_else(|| SocketAddr::from(([127, 254, 0, 1], 45717)));
+                return Ok(sa);
+            }
+        }
+        let (stream, addr) = tetherly_net::relay::relay_dial(
+            relay_addr,
+            peer_device_id,
+            tetherly_net::relay::RelayChannel::Control,
+            relay_token,
+            tetherly_net::relay::RELAY_HANDSHAKE_TIMEOUT,
+        )
+        .await?;
+        let (cfg, used_shared_pin) = self.session_config_snapshot_trust(false, one_shot_pin);
+        let sess = match dial_session(stream, addr, &cfg).await {
+            Ok(s) => s,
+            Err(e) => {
+                self.shared.telemetry.record_handshake_failed();
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.commit_outbound_session(&sess, addr, used_shared_pin) {
+            self.shared.telemetry.record_handshake_failed();
+            return Err(e);
+        }
+        let _ = self
+            .attach_with_direction_and_path(
+                sess,
+                super::SessionDirection::Outbound,
+                Some(tetherly_core::PathKind::Relay),
+            )
+            .await;
+        Ok(addr)
     }
 
     /// Background overlay scan dial: never consumes/exposes an active pairing

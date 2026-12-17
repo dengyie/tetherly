@@ -753,7 +753,20 @@ pub(crate) fn move_dir_into(src: &Path, dir: &Path, name: &str) -> std::io::Resu
         if candidate.exists() {
             continue;
         }
-        return std::fs::rename(src, &candidate).map(|()| candidate);
+        match std::fs::rename(src, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                ) || (cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && candidate.exists()) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
     }
     unreachable!("u32 counter exhausted")
 }
@@ -1269,5 +1282,45 @@ mod tests {
         assert_eq!(tetherly_core::hex_lower(&digest), packed.sha256);
 
         let _ = std::fs::remove_dir_all(src.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_move_dir_into_resolves_name_collisions() {
+        let root = temp("move-collide");
+        let dest_dir = root.join("inbox");
+        let src_a = root.join("src_a");
+        let src_b = root.join("src_b");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        std::fs::write(src_a.join("marker.txt"), b"from_a").unwrap();
+        std::fs::write(src_b.join("marker.txt"), b"from_b").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (b1, d1) = (std::sync::Arc::clone(&barrier), dest_dir.clone());
+        let (b2, d2) = (std::sync::Arc::clone(&barrier), dest_dir.clone());
+
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            move_dir_into(&src_a, &d1, "bundle")
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            move_dir_into(&src_b, &d2, "bundle")
+        });
+
+        let mut paths = vec![t1.join().unwrap().unwrap(), t2.join().unwrap().unwrap()];
+        paths.sort();
+        let expected_a = dest_dir.join("bundle");
+        let expected_b = dest_dir.join("bundle (1)");
+        assert_eq!(paths, vec![expected_a.clone(), expected_b.clone()]);
+
+        let mut contents = vec![
+            std::fs::read(expected_a.join("marker.txt")).unwrap(),
+            std::fs::read(expected_b.join("marker.txt")).unwrap(),
+        ];
+        contents.sort();
+        assert_eq!(contents, vec![b"from_a".to_vec(), b"from_b".to_vec()]);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
