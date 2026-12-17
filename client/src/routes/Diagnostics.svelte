@@ -25,7 +25,7 @@
   } from "../lib/shell/bridge";
   import { formatOfflineReason } from "../lib/stores/link";
   import { bytes, uptime, whenMs } from "../lib/fmt";
-  import { pushToast, withToast } from "../lib/ui/toast";
+  import { pushToast, withAdminToast, withToast } from "../lib/ui/toast";
   import AgentErrorRecovery from "../lib/ui/AgentErrorRecovery.svelte";
   import AlertBanner from "../lib/ui/AlertBanner.svelte";
   import CodeBlock from "../lib/ui/CodeBlock.svelte";
@@ -241,26 +241,28 @@
 
   async function applyFilter() {
     busy = true;
-    const ok = await withToast(
+    const ok = await withAdminToast(
       () =>
         api.setLogLevel({ filter: filterInput }).then((res) => {
           activeLogLevel = res;
           return res;
         }),
       "日志级别已应用",
+      "调整日志级别",
     );
     busy = false;
     if (ok) await refresh();
   }
   async function resetFilter() {
     busy = true;
-    const ok = await withToast(
+    const ok = await withAdminToast(
       () =>
         api.setLogLevel({ reset: true }).then((res) => {
           activeLogLevel = res;
           return res;
         }),
       "已恢复默认日志级别",
+      "恢复默认日志级别",
     );
     busy = false;
     if (ok) {
@@ -352,7 +354,7 @@
 <Tabs
   bind:activeId={tab}
   tabs={[
-    { id: "logs", label: "实时日志", icon: "terminal", badge: logs?.lines.length || undefined },
+    { id: "logs", label: "实时日志", icon: "terminal", badge: logs?.lines?.length || undefined },
     { id: "doctor", label: "系统自检", icon: "activity", badge: doctor ? (doctor.warn_count + doctor.fail_count) || undefined : undefined },
     { id: "input", label: "键鼠追踪", icon: "cursor" },
     { id: "sse", label: "实时事件流", icon: "bolt", badge: sseEvents.length || undefined },
@@ -369,7 +371,7 @@
       <div class="list">
         {#if diag}
           <div class="row compact"><div class="main name">当前 seq</div><span class="val mono">{diag.event_seq}</span></div>
-          <div class="row compact"><div class="main name">旧路由命中 <span class="dim font-normal">迁移监控</span></div><span class="val mono">{diag.legacy_routes.length}</span></div>
+          <div class="row compact"><div class="main name">旧路由命中 <span class="dim font-normal">迁移监控</span></div><span class="val mono">{diag.legacy_routes?.length ?? 0}</span></div>
         {:else}
           <div class="empty">{busy ? "加载中…" : "等待数据…"}</div>
         {/if}
@@ -394,7 +396,7 @@
     </div>
   </div>
 
-  <div class="list-title">日志尾部 <span class="acts dim">{logs?.lines.length ?? 0} 行</span></div>
+  <div class="list-title">日志尾部 <span class="acts dim">{logs?.lines?.length ?? 0} 行</span></div>
   <LiveTailLogConsole lines={parsedLogLines} sources={logSources} bind:liveTail onrefresh={() => void refresh()} />
 {:else if tab === "doctor"}
   <div class="list-title">

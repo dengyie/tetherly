@@ -4,13 +4,13 @@
   import type { InputState } from "../lib/stores/input";
   import { cursorAway, isDriven, isDriving, peerName } from "../lib/stores/input";
   import type { PairingState } from "../lib/stores/pairing";
-  import type { Inbox, LinkPath, PinGrant, Transfers } from "../lib/api/gen/api";
+  import type { Activity, FileOffers, Inbox, LinkPath, PinGrant, Transfers } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qr";
   import type { LinkState } from "../lib/transport/transport";
   import { isTauri, reconnectDaemon, restartDaemonService, type LinkDetail } from "../lib/shell/bridge";
   import { formatOfflineReason } from "../lib/stores/link";
-  import { bytes, uptime } from "../lib/fmt";
+  import { bytes, uptime, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
   import { copyToClipboard, pairUriContainsRelayToken } from "../lib/pairing";
   import AgentErrorRecovery from "../lib/ui/AgentErrorRecovery.svelte";
@@ -29,6 +29,8 @@
     input,
     pairing,
     transfers = null,
+    offers = null,
+    activity = null,
     inbox = null,
     link = "live" as LinkState,
     linkDetail = null as LinkDetail | null,
@@ -36,6 +38,10 @@
     onRemote,
     onDevices,
     onOpenPairing,
+    onOffersChanged,
+    onActivityChanged,
+    onTransfers,
+    onActivity,
     onLayout,
     onOpenDiagnostics,
     onReconnect,
@@ -47,6 +53,8 @@
     input: InputState;
     pairing: PairingState;
     transfers?: Transfers | null;
+    offers?: FileOffers | null;
+    activity?: Activity | null;
     inbox?: Inbox | null;
     link?: LinkState;
     linkDetail?: LinkDetail | null;
@@ -54,6 +62,10 @@
     onRemote?: (peerId?: string) => void;
     onDevices?: (peerId: string) => void;
     onOpenPairing?: (tab?: "scan" | "dial") => void;
+    onOffersChanged?: () => void;
+    onActivityChanged?: () => void;
+    onTransfers?: () => void;
+    onActivity?: () => void;
     onLayout?: () => void;
     onOpenDiagnostics?: () => void;
     onReconnect?: () => void | Promise<void>;
@@ -87,7 +99,49 @@
   let clipBusy = $state(false);
   let renamingLocal = $state(false);
   let recoveryBusy = $state(false);
+  let actionBusyKey = $state<string | null>(null);
   let pinInputEl: HTMLInputElement | undefined = $state();
+
+  const pendingOffers = $derived(offers?.offers ?? []);
+  const pendingHandoffs = $derived((activity?.handoffs ?? []).filter((h) => h.status === "pending"));
+  const totalPendingActions = $derived(pendingOffers.length + pendingHandoffs.length);
+  const topPendingActions = $derived.by(() => {
+    const items: Array<
+      | { kind: "offer"; ts: number; offer: (typeof pendingOffers)[number] }
+      | { kind: "handoff"; ts: number; handoff: (typeof pendingHandoffs)[number] }
+    > = [
+      ...pendingOffers.map((offer) => ({ kind: "offer" as const, ts: offer.offered_ms, offer })),
+      ...pendingHandoffs.map((handoff) => ({ kind: "handoff" as const, ts: handoff.received_ms, handoff })),
+    ];
+    items.sort((a, b) => b.ts - a.ts);
+    return items.slice(0, 3);
+  });
+
+  async function decidePendingOffer(transferId: string, filename: string, accept: boolean) {
+    actionBusyKey = `offer:${transferId}`;
+    try {
+      const ok = await withToast(
+        () => (accept ? api.acceptOffer({ id: transferId }) : api.rejectOffer({ id: transferId })),
+        accept ? `已开始接收 ${filename}` : `已拒绝 ${filename}`,
+      );
+      if (ok) onOffersChanged?.();
+    } finally {
+      actionBusyKey = null;
+    }
+  }
+
+  async function actPendingHandoff(id: string, open: boolean) {
+    actionBusyKey = `handoff:${id}`;
+    try {
+      const ok = await withToast(
+        () => (open ? api.openHandoff({ id }) : api.dismissHandoff({ id })),
+        open ? "已打开接力链接" : "已忽略接力链接",
+      );
+      if (ok) onActivityChanged?.();
+    } finally {
+      actionBusyKey = null;
+    }
+  }
   let totalWindowSecs = $state(180);
   let remainingSecs = $state(0);
 
@@ -314,6 +368,80 @@
   </div>
 </div>
 
+{#if topPendingActions.length > 0}
+  <div data-testid="overview-actionable-issues">
+    <div class="list-title">
+      <span class="flex items-center gap-1.5">
+        <span>待处理事项</span>
+        <span class="badge badge-warn">{totalPendingActions}</span>
+      </span>
+      <span class="acts flex items-center gap-2">
+        {#if pendingOffers.length > 0 && onTransfers}
+          <button type="button" class="btn btn-sm btn-text" onclick={() => onTransfers?.()}>查看全部传输</button>
+        {/if}
+        {#if pendingHandoffs.length > 0 && onActivity}
+          <button type="button" class="btn btn-sm btn-text" onclick={() => onActivity?.()}>查看全部动态</button>
+        {/if}
+      </span>
+    </div>
+    <div class="list">
+      {#each topPendingActions as item (item.kind === "offer" ? `o:${item.offer.transfer_id}` : `h:${item.handoff.id}`)}
+        {#if item.kind === "offer"}
+          <div class="row hov flex-wrap" data-testid="overview-pending-offer">
+            <span class="ic text-amber-500"><Icon name="inbox" size={15} /></span>
+            <div class="main min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="name truncate">{item.offer.filename}</span>
+                <span class="badge badge-warn text-[10px]">文件传输</span>
+              </div>
+              <div class="sub truncate">来自 {item.offer.peer_alias || item.offer.peer} · {bytes(item.offer.size)} · {whenMs(item.offer.offered_ms)}</div>
+            </div>
+            <div class="acts">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={actionBusyKey === `offer:${item.offer.transfer_id}`}
+                onclick={() => void decidePendingOffer(item.offer.transfer_id, item.offer.filename, true)}
+              >接收</button>
+              <button
+                type="button"
+                class="btn btn-sm btn-text btn-danger"
+                disabled={actionBusyKey === `offer:${item.offer.transfer_id}`}
+                onclick={() => void decidePendingOffer(item.offer.transfer_id, item.offer.filename, false)}
+              >拒绝</button>
+            </div>
+          </div>
+        {:else}
+          <div class="row hov flex-wrap" data-testid="overview-pending-handoff">
+            <span class="ic text-[var(--accent)]"><Icon name="external-link" size={15} /></span>
+            <div class="main min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="name truncate">{item.handoff.title || item.handoff.url}</span>
+                <span class="badge badge-accent text-[10px]">链接接力</span>
+              </div>
+              <div class="sub truncate">来自 {item.handoff.sender_alias || item.handoff.sender_id} · {whenMs(item.handoff.received_ms)}</div>
+            </div>
+            <div class="acts">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={actionBusyKey === `handoff:${item.handoff.id}`}
+                onclick={() => void actPendingHandoff(item.handoff.id, true)}
+              >打开</button>
+              <button
+                type="button"
+                class="btn btn-sm btn-text"
+                disabled={actionBusyKey === `handoff:${item.handoff.id}`}
+                onclick={() => void actPendingHandoff(item.handoff.id, false)}
+              >忽略</button>
+            </div>
+          </div>
+        {/if}
+      {/each}
+    </div>
+  </div>
+{/if}
+
 <div class="grid gap-x-4 lg:grid-cols-2">
   <div>
     <div class="list-title">本机</div>
@@ -411,21 +539,27 @@
               </button>
             </div>
             <div class="sub mt-1">在另一台设备上输入此 PIN 完成配对</div>
-            {#if qrSvg && pinGrantMeta?.pair_uri}
+            {#if pinGrantMeta?.pair_uri}
               <div class="mt-3 flex flex-col items-center gap-2" data-testid="pair-qr-panel">
-                <div class="bg-white p-2.5 rounded-lg inline-flex shadow-xs">
-                  <svg
-                    width="148"
-                    height="148"
-                    viewBox="0 0 {qrSvg.viewBoxSize} {qrSvg.viewBoxSize}"
-                    shape-rendering="crispEdges"
-                    role="img"
-                    aria-label="手机扫码配对二维码"
-                    class="text-black"
-                  >
-                    <path d={qrSvg.path} fill="currentColor" />
-                  </svg>
-                </div>
+                {#if qrSvg}
+                  <div class="bg-white p-2.5 rounded-lg inline-flex shadow-xs">
+                    <svg
+                      width="148"
+                      height="148"
+                      viewBox="0 0 {qrSvg.viewBoxSize} {qrSvg.viewBoxSize}"
+                      shape-rendering="crispEdges"
+                      role="img"
+                      aria-label="手机扫码配对二维码"
+                      class="text-black"
+                    >
+                      <path d={qrSvg.path} fill="currentColor" />
+                    </svg>
+                  </div>
+                {:else}
+                  <div class="text-xs text-[var(--muted)]" data-testid="pair-qr-fallback">
+                    配对链接过长，无法生成二维码图形；请点击下方「复制配对链接」后手动发送。
+                  </div>
+                {/if}
                 {#if pinGrantMeta.addrs && pinGrantMeta.addrs.length > 0}
                   <div class="flex flex-wrap items-center justify-center gap-1 text-[11px] text-[var(--muted)]">
                     <span>候选地址：</span>

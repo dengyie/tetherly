@@ -1,0 +1,12 @@
+{
+  "$schema": "gen/schemas/desktop-schema.json",
+  "identifier": "save-snapshot",
+  "description": "Allow PNG screenshot exports only on main and phone-mirror windows, never tray-panel.",
+  "windows": [
+    "main",
+    "phone-mirror"
+  ],
+  "permissions": [
+    "allow-save-snapshot-png"
+  ]
+}

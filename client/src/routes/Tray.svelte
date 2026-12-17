@@ -68,7 +68,7 @@
 
 <script lang="ts">
   // Menubar panel (§6.3 / §225): frameless 380-wide popover in Tauri / daemon NSPanel.
-  import type { Device, PinGrant, RemoteSessionStatus, System } from "../lib/api/gen/api";
+  import type { Device, FileOffers, PinGrant, RemoteSessionStatus, System } from "../lib/api/gen/api";
   import {
     deviceDisplayName,
     effectiveAlias,
@@ -100,12 +100,14 @@
     input,
     pairing = initialPairing(),
     transfers,
+    offers = null,
     settings,
     system = null,
     link,
     linkDetail = null,
     api,
     onRefresh,
+    onOffersChanged,
     onReconnect,
     onRestartDaemon,
     onSystemRenamed,
@@ -115,12 +117,14 @@
     input: InputState;
     pairing?: PairingState;
     transfers: TransfersState;
+    offers?: FileOffers | null;
     settings: SettingsState;
     system?: System | null;
     link: LinkState;
     linkDetail?: LinkDetail | null;
     api: Api | null;
     onRefresh?: () => void;
+    onOffersChanged?: () => void;
     onReconnect?: () => void | Promise<void>;
     onRestartDaemon?: () => void | Promise<void>;
     onSystemRenamed?: (name: string) => void;
@@ -131,6 +135,7 @@
   const activeTransfers = $derived(
     transfers.transfers?.transfers.filter((t) => t.phase === "transferring" || t.phase === "verifying") ?? [],
   );
+  const pendingOffers = $derived(offers?.offers ?? []);
   const paused = $derived(!!settings.settings && !settings.settings.general.advertise);
 
   const away = $derived(cursorAway(input.input));
@@ -320,6 +325,7 @@
   $effect(() => {
     void trayPairOpen;
     void trayPin;
+    void pendingOffers.length;
     reportHeight();
   });
 
@@ -567,6 +573,27 @@
 
   const pct = (t: { transferred: number; total: number }) => (t.total > 0 ? Math.floor((t.transferred / t.total) * 100) : 0);
   let cancellingTransferId = $state<string | null>(null);
+  let offerBusyId = $state<string | null>(null);
+  async function decideTrayOffer(transferId: string, filename: string, accept: boolean) {
+    if (!api || link !== "live" || offerBusyId) return;
+    offerBusyId = transferId;
+    actionError = null;
+    try {
+      if (accept) {
+        await api.acceptOffer({ id: transferId });
+      } else {
+        await api.rejectOffer({ id: transferId });
+      }
+      showStatus(accept ? `已开始接收 ${filename}` : `已拒绝 ${filename}`);
+      onOffersChanged?.();
+      onRefresh?.();
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
+    } finally {
+      offerBusyId = null;
+      reportHeight();
+    }
+  }
   async function cancelTrayTransfer(transferId: string) {
     if (!api || link !== "live" || cancellingTransferId) return;
     cancellingTransferId = transferId;
@@ -889,6 +916,10 @@
                     <path d={trayQrSvg.path} fill="currentColor" />
                   </svg>
                 </div>
+              {:else if trayPinGrant?.pair_uri}
+                <div class="text-[11px] text-[var(--muted)]" data-testid="tray-pair-qr-fallback">
+                  配对链接过长，请点击右上角「大窗口」复制配对链接或直接输入 PIN。
+                </div>
               {/if}
               {#if trayQrContainsRelayToken}
                 <div class="w-full text-left" data-testid="tray-pair-relay-token-warning">
@@ -974,6 +1005,35 @@
           {/each}
         {/if}
       </section>
+
+      {#if pendingOffers.length > 0}
+        <section class="list" data-testid="tray-offers">
+          <div class="list-title">待接收文件 <span class="badge badge-warn">{pendingOffers.length}</span></div>
+          {#each pendingOffers as o (o.transfer_id)}
+            <div class="row hov flex-wrap" data-testid="tray-offer">
+              <span class="ic text-amber-500"><Icon name="inbox" size={14} /></span>
+              <div class="main min-w-0">
+                <div class="name truncate">{o.filename}</div>
+                <div class="sub truncate">{o.peer_alias || o.peer} · {bytes(o.size)}</div>
+              </div>
+              <div class="acts">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={!api || link !== "live" || offerBusyId === o.transfer_id}
+                  onclick={() => void decideTrayOffer(o.transfer_id, o.filename, true)}
+                >接收</button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-text text-red-500"
+                  disabled={!api || link !== "live" || offerBusyId === o.transfer_id}
+                  onclick={() => void decideTrayOffer(o.transfer_id, o.filename, false)}
+                >拒绝</button>
+              </div>
+            </div>
+          {/each}
+        </section>
+      {/if}
 
       <section class="list">
         <div class="list-title">传输</div>

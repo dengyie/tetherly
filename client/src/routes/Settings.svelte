@@ -5,7 +5,9 @@
     ClipPolicyDto,
     Device,
     GestureMapDto,
+    HandoffPolicyDto,
     HotkeysConfigDto,
+    MediaPolicyDto,
     NotifyConfigReportDto,
     NotifyDndMode,
     PeerHotkeyBindingDto,
@@ -15,6 +17,7 @@
     UpdateStatus,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { openExternalUrl } from "../lib/shell/bridge";
   import type { Transport } from "../lib/transport/transport";
   import {
     TauriTransport,
@@ -32,7 +35,7 @@
     toggleRelayTlsAddr,
   } from "../lib/relay";
   import { isUpdateTerminalTransition, patchUpdateStatusFromEvent } from "../lib/updateStatus";
-  import { pushToast, withToast } from "../lib/ui/toast";
+  import { pushToast, withAdminToast, withToast } from "../lib/ui/toast";
   import AlertBanner from "../lib/ui/AlertBanner.svelte";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import HotkeyRecorder from "../lib/ui/HotkeyRecorder.svelte";
@@ -80,6 +83,8 @@
   let hotkeysBusy = $state(false);
   let clipPolicy = $state<ClipPolicyDto | null>(null);
   let autoAccept = $state<AutoAcceptPolicyDto | null>(null);
+  let handoffPolicy = $state<HandoffPolicyDto | null>(null);
+  let mediaPolicy = $state<MediaPolicyDto | null>(null);
   let notifyCfg = $state<NotifyConfigReportDto | null>(null);
   let shellPrefs = $state<ShellPrefs | null>(null);
   let autostart = $state<boolean | null>(null);
@@ -87,6 +92,8 @@
   let autostartBridge: Pick<Transport, "autostartGet" | "autostartSet"> | null = null;
   let clipAutoClearDraft = $state<string | number>("0");
   let maxFileMbDraft = $state<string | number>("");
+  let handoffMaxEntriesDraft = $state<string | number>("32");
+  let mediaMaxVolumeDraft = $state<string | number>("100");
   let confirmAction: "restart" | "shutdown" | "apply_update" | null = $state(null);
 
   let relay = $state<RelayStatus | null>(null);
@@ -143,10 +150,12 @@
 
   async function loadPolicies() {
     if (tab !== "policies") return;
-    const [aa, cp, nc] = await Promise.all([
+    const [aa, cp, nc, hp, mp] = await Promise.all([
       api.autoAcceptPolicy().catch(() => null),
       api.clipPolicy().catch(() => null),
       api.notifyConfig().catch(() => null),
+      api.handoffPolicy().catch(() => null),
+      api.mediaPolicy().catch(() => null),
     ]);
     if (aa) {
       autoAccept = aa;
@@ -157,6 +166,39 @@
       clipAutoClearDraft = String(cp.auto_clear_timeout_secs ?? 0);
     }
     if (nc) notifyCfg = nc;
+    if (hp && typeof hp.action === "string") {
+      handoffPolicy = hp;
+      handoffMaxEntriesDraft = String(hp.max_inbox_entries ?? 32);
+    }
+    if (mp && typeof mp.mode === "string") {
+      mediaPolicy = mp;
+      mediaMaxVolumeDraft = String(mp.max_volume_limit ?? 100);
+    }
+  }
+
+  async function saveHandoffMaxEntries() {
+    const entries = Math.min(500, Math.max(1, Math.floor(Number(handoffMaxEntriesDraft) || 32)));
+    await withToast(
+      () =>
+        api.patchHandoffPolicy({ max_inbox_entries: entries }).then((hp) => {
+          handoffPolicy = hp;
+          handoffMaxEntriesDraft = String(hp.max_inbox_entries ?? entries);
+        }),
+      `接力收件箱保留上限已设为 ${entries} 条`,
+    );
+  }
+
+  async function saveMediaMaxVolume() {
+    const raw = Number(mediaMaxVolumeDraft);
+    const limit = Math.min(100, Math.max(0, Math.round(Number.isFinite(raw) ? raw : 100)));
+    await withToast(
+      () =>
+        api.patchMediaPolicy({ max_volume_limit: limit }).then((mp) => {
+          mediaPolicy = mp;
+          mediaMaxVolumeDraft = String(mp.max_volume_limit ?? limit);
+        }),
+      `远端最大允许音量已设为 ${limit}%`,
+    );
   }
 
   async function saveClipAutoClear() {
@@ -234,6 +276,9 @@
   const relayTokenEffective = $derived(hasRelayTokenConfigured(relay, relayTokenDraft));
   const showPlaintextTokenWarning = $derived(
     relayEndpointInfo.configured && relayEndpointInfo.transport === "plaintext" && relayTokenEffective,
+  );
+  const showPlaintextNoTokenWarning = $derived(
+    relayEndpointInfo.configured && relayEndpointInfo.transport === "plaintext" && !relayTokenEffective,
   );
 
   function switchRelayTlsDraft(enableTls?: boolean) {
@@ -573,9 +618,9 @@
     const act = confirmAction;
     confirmAction = null;
     if (act === "restart") {
-      await withToast(() => api.restartSystem(), "Daemon 重启指令已下发");
+      await withAdminToast(() => api.restartSystem(), "Daemon 重启指令已下发", "重启 Daemon 服务");
     } else if (act === "shutdown") {
-      await withToast(() => api.shutdownSystem(), "Daemon 正在关闭");
+      await withAdminToast(() => api.shutdownSystem(), "Daemon 正在关闭", "关闭 Daemon 服务");
     } else if (act === "apply_update") {
       const tag = updateTagDraft.trim() || updateStatus?.latest_tag || undefined;
       updateBusy = true;
@@ -901,7 +946,7 @@
 
   <div class="list-title">桌面通知与免打扰</div>
   <div class="list">
-    {#if !notifyCfg}
+    {#if !notifyCfg?.config}
       <div class="empty">加载通知策略…</div>
     {:else}
       <div class="row">
@@ -963,6 +1008,115 @@
       <div class="row compact"><div class="main name">累计自动接收数</div><span class="val mono">{autoAccept.auto_accepted_count}</span></div>
     </div>
   {/if}
+
+  <div class="list-title">链接接力策略</div>
+  <div class="list">
+    {#if !handoffPolicy}
+      <div class="empty">加载接力策略…</div>
+    {:else}
+      <div class="row">
+        <div class="main"><div class="name">接力到达处理方式</div><div class="sub">收到其他设备投递的网页链接时的默认行为。</div></div>
+        <select
+          class="field"
+          aria-label="接力到达处理方式"
+          value={handoffPolicy.action}
+          onchange={(e) =>
+            void withToast(
+              () => api.patchHandoffPolicy({ action: e.currentTarget.value }).then((hp) => (handoffPolicy = hp)),
+              "接力策略已更新",
+            )}
+        >
+          <option value="auto_open">自动打开 (auto_open)</option>
+          <option value="prompt_only">仅弹窗待确认 (prompt_only)</option>
+          <option value="save_only">仅存收件箱 (save_only)</option>
+          <option value="disabled">禁用接收 (disabled)</option>
+        </select>
+      </div>
+      <form
+        class="row"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void saveHandoffMaxEntries();
+        }}
+      >
+        <div class="main">
+          <label class="name" for="handoff-max-entries">接力收件箱保留上限</label>
+          <div class="sub">最多保留最近多少条历史/待处理接力记录（1–500）。</div>
+        </div>
+        <input
+          id="handoff-max-entries"
+          type="number"
+          min="1"
+          max="500"
+          step="1"
+          class="input w-24 mono"
+          aria-label="接力收件箱保留上限"
+          bind:value={handoffMaxEntriesDraft}
+        />
+        <button type="submit" class="btn btn-sm">应用</button>
+      </form>
+    {/if}
+  </div>
+
+  <div class="list-title">远端媒体控制策略</div>
+  <div class="list">
+    {#if !mediaPolicy}
+      <div class="empty">加载媒体控制策略…</div>
+    {:else}
+      <div class="row">
+        <div class="main"><div class="name">媒体遥控权限</div><div class="sub">控制已配对设备是否可以遥控本机播放与音量。</div></div>
+        <select
+          class="field"
+          aria-label="远端媒体控制权限"
+          value={mediaPolicy.mode}
+          onchange={(e) =>
+            void withToast(
+              () => api.patchMediaPolicy({ mode: e.currentTarget.value }).then((mp) => (mediaPolicy = mp)),
+              "媒体控制权限已更新",
+            )}
+        >
+          <option value="allow">允许直接控制 (allow)</option>
+          <option value="prompt_only">仅提醒确认 (prompt_only)</option>
+          <option value="disabled">禁用遥控 (disabled)</option>
+        </select>
+      </div>
+      <form
+        class="row"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void saveMediaMaxVolume();
+        }}
+      >
+        <div class="main">
+          <label class="name" for="media-max-vol">最大允许音量上限（%）</label>
+          <div class="sub">限制远端设备将本机音量调高的最高百分比（0–100）。</div>
+        </div>
+        <input
+          id="media-max-vol"
+          type="number"
+          min="0"
+          max="100"
+          step="5"
+          class="input w-24 mono"
+          aria-label="远端最大允许音量上限"
+          bind:value={mediaMaxVolumeDraft}
+        />
+        <button type="submit" class="btn btn-sm">应用</button>
+      </form>
+      <div class="row">
+        <div class="main"><div class="name">允许远端调整播放进度</div><div class="sub">允许或禁止对端发送快进 / 跳转进度命令。</div></div>
+        <Switch
+          checked={mediaPolicy.allow_seek}
+          label="允许远端调整播放进度"
+          onchange={(v) =>
+            void withToast(
+              () => api.patchMediaPolicy({ allow_seek: v }).then((mp) => (mediaPolicy = mp)),
+              "媒体进度控制策略已更新",
+            )}
+        />
+      </div>
+    {/if}
+  </div>
 {:else if tab === "network"}
   <div class="list-title">
     自建 E2E 盲中继（tetherly-relay）
@@ -1021,6 +1175,16 @@
             tone="warning"
             title="明文 TCP 连接下配置了鉴权 Token"
             description="Token 将在未加密 TCP 连接中传输，存在凭据泄露风险；建议改用 relay+tls://host:45722 启用 TLS 1.3。"
+            actionText="转为 relay+tls://"
+            onaction={() => switchRelayTlsDraft(true)}
+          />
+        </div>
+      {:else if showPlaintextNoTokenWarning}
+        <div class="px-3.5 py-2" data-testid="relay-plaintext-warning">
+          <AlertBanner
+            tone="warning"
+            title="中继服务器使用明文 TCP（未启用 TLS）"
+            description="尽管端到端负载仍加密，但连接中继的控制信令与地址信息处于明文传输状态；公网环境建议改用 relay+tls://host:45722 启用 TLS 1.3。"
             actionText="转为 relay+tls://"
             onaction={() => switchRelayTlsDraft(true)}
           />
@@ -1219,7 +1383,18 @@
           <div class="flex w-full items-center justify-between gap-2">
             <span class="name">版本说明</span>
             {#if updateStatus.release_url}
-              <a class="link text-[11.5px]" href={updateStatus.release_url} target="_blank" rel="noreferrer">
+              <a
+                class="link text-[11.5px]"
+                href={updateStatus.release_url}
+                target="_blank"
+                rel="noreferrer"
+                onclick={(e) => {
+                  if (isTauri() && updateStatus?.release_url) {
+                    e.preventDefault();
+                    void withToast(() => openExternalUrl(updateStatus!.release_url!));
+                  }
+                }}
+              >
                 GitHub Release <Icon name="external-link" size={11} />
               </a>
             {/if}

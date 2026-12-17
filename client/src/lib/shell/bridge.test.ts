@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildPairDialTarget, parsePairDialTargets } from "../pairing";
+import { buildPairDialTarget, pairUriContainsRelayToken, parsePairDialTargets } from "../pairing";
 import {
   getLinkState,
   getNativeFullscreen,
@@ -160,20 +160,36 @@ describe("shell bridge helpers (nav + native fullscreen)", () => {
     expect(buildPairDialTarget("192.168.1.10:45999", "45718")).toBe("192.168.1.10:45999");
     expect(buildPairDialTarget("fe80::1", "45717")).toBe("[fe80::1]:45717");
     expect(buildPairDialTarget("", "45717")).toBe("");
-    expect(parsePairDialTargets("192.168.1.10, [fe80::1], 10.0.0.2, 192.168.1.10", "45718", "198.51.100.9:45718")).toEqual([
+    expect(
+      parsePairDialTargets(
+        "192.168.1.10, [fe80::1], 10.0.0.2, 192.168.1.10",
+        "45718",
+        "tdev_01JABCDEF0123456789",
+      ),
+    ).toEqual([
       "192.168.1.10:45718",
       "[fe80::1]:45718",
       "10.0.0.2:45718",
-      "198.51.100.9:45718",
+      "tdev_01JABCDEF0123456789",
     ]);
+    expect(buildPairDialTarget("", "45717", "tdev_relay_only")).toBe("tdev_relay_only");
     expect(parseNavTarget("tetherly://open")).toEqual({ route: "overview" });
     expect(parseNavTarget("tetherly://open?route=devices")).toEqual({ route: "devices" });
-    expect(parseNavTarget("tetherly://pair?addrs=1.2.3.4&relay=5.6.7.8:45718&pin=9999")).toEqual({
+    expect(
+      parseNavTarget(
+        "tetherly://pair?addrs=1.2.3.4&relay=relay%2Btls%3A%2F%2Frelay.example.com%3A45718&device_id=tdev_abc123&pin=9999",
+      ),
+    ).toEqual({
       route: "pair",
       addrs: "1.2.3.4",
-      relay: "5.6.7.8:45718",
+      relay: "relay+tls://relay.example.com:45718",
+      device_id: "tdev_abc123",
       pin: "9999",
     });
+    expect(pairUriContainsRelayToken("tetherly://pair?pin=12345678&relay_token=secret123")).toBe(true);
+    expect(pairUriContainsRelayToken("tetherly://pair?pin=12345678&relay_token=")).toBe(false);
+    expect(pairUriContainsRelayToken("tetherly://pair?pin=12345678&relay_token=%20")).toBe(false);
+    expect(pairUriContainsRelayToken("tetherly://pair?pin=12345678")).toBe(false);
   });
 
   it("threads DPR-normalized drop coordinates via listenFileDrops and invokes pickSendFiles / getLinkState", async () => {

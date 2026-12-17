@@ -29,10 +29,10 @@ pub fn daemon_data_dir() -> PathBuf {
 }
 
 /// Read the API token minted by the daemon. `TETHERLY_API_TOKEN` overrides,
-/// matching the CLI. Otherwise prefer the §4.4 client token
-/// (`<data_dir>/client.token`, Write tier) the Windows SYSTEM daemon mints
-/// for the interactive user, falling back to the daemon token
-/// (`api.token`, Admin) that macOS user-session daemons rely on.
+/// matching the CLI. Otherwise prefer the full daemon token
+/// (`<data_dir>/api.token`, Admin) when readable, falling back to the §4.4
+/// client token (`<data_dir>/client.token`, Write tier) that the Windows
+/// SYSTEM service mints for the interactive user.
 pub fn read_api_token() -> std::io::Result<String> {
     if let Ok(t) = std::env::var("TETHERLY_API_TOKEN") {
         if !t.is_empty() {

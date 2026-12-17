@@ -6,7 +6,7 @@ import { isTauri, type TauriBridge } from "../transport/tauri";
 import { pushToast } from "../ui/toast";
 
 export type PeerFileDropApi = Pick<Api, "sendClientFile" | "sendFile"> &
-  Partial<Pick<Api, "cancelTransfer" | "transfers">>;
+  Partial<Pick<Api, "cancelTransfer" | "transfers" | "outbox">>;
 
 export type ActiveDropTransfer = {
   transferId: string;
@@ -24,6 +24,8 @@ export type PeerFileDropOptions = {
   onSent?: (names: string[]) => void;
   formatSent?: (names: string[]) => string;
   oversizedHint?: string;
+  pollIntervalMs?: number;
+  offerGraceMs?: number;
 };
 
 type QueuedDropBatch =
@@ -91,9 +93,30 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
     }
   }
 
-  async function watchTrackedTransfers(api: PeerFileDropApi, transferIds: string[]): Promise<void> {
-    if (transferIds.length === 0 || typeof api.transfers !== "function" || cancelRequested) return;
-    const pending = new Set(transferIds);
+  type TrackedSendEntry = {
+    id: string;
+    name: string;
+    size: number;
+  };
+
+  async function watchTrackedTransfers(
+    api: PeerFileDropApi,
+    entries: TrackedSendEntry[],
+  ): Promise<{ succeeded: string[]; failed: Array<{ name: string; error: string }> }> {
+    const succeeded: string[] = [];
+    const failed: Array<{ name: string; error: string }> = [];
+    if (entries.length === 0) return { succeeded, failed };
+    if (typeof api.transfers !== "function" || cancelRequested) {
+      return { succeeded: entries.map((e) => e.name), failed };
+    }
+
+    const pending = new Map<string, TrackedSendEntry>(entries.map((e) => [e.id, e]));
+    const pollMs = Math.max(0, opts.pollIntervalMs ?? 350);
+    const maxOfferGraceMs = Math.max(pollMs, opts.offerGraceMs ?? 30_000);
+    const startMs = Date.now();
+    let seenInStore = false;
+    let emptyPollMisses = 0;
+
     while (pending.size > 0 && !cancelRequested) {
       let snapshot;
       try {
@@ -104,23 +127,107 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
       if (!snapshot || !Array.isArray(snapshot.transfers)) {
         break;
       }
-      const activeMatch = snapshot.transfers.find(
-        (t) => pending.has(t.transfer_id) && (t.phase === "transferring" || t.phase === "verifying"),
-      );
-      if (!activeMatch) {
+
+      let foundAnyMatch = false;
+      for (const [id, entry] of [...pending.entries()]) {
+        const match = snapshot.transfers.find((t) => t.transfer_id === id);
+        if (!match) continue;
+        foundAnyMatch = true;
+        seenInStore = true;
+        if (match.phase === "completed") {
+          succeeded.push(entry.name);
+          completedFiles += 1;
+          sentBytes += match.total > 0 ? match.total : entry.size;
+          pending.delete(id);
+        } else if (match.phase === "failed") {
+          failed.push({
+            name: entry.name,
+            error: match.error?.trim() || "对端拒绝接收或传输失败",
+          });
+          pending.delete(id);
+        } else {
+          updateProgressFromTransfer(match);
+        }
+      }
+
+      if (pending.size === 0 || cancelRequested) break;
+
+      let outboxPending = false;
+      if (!foundAnyMatch && typeof api.outbox === "function") {
+        try {
+          const ob = await api.outbox();
+          if (ob && Array.isArray(ob.entries)) {
+            for (const [id, entry] of [...pending.entries()]) {
+              const obMatch = ob.entries.find((e) => e.transfer_id === id);
+              if (!obMatch) continue;
+              foundAnyMatch = true;
+              seenInStore = true;
+              if (obMatch.status === "sent") {
+                succeeded.push(entry.name);
+                completedFiles += 1;
+                sentBytes += obMatch.size > 0 ? obMatch.size : entry.size;
+                pending.delete(id);
+              } else if (obMatch.status === "failed" || obMatch.status === "cancelled") {
+                failed.push({
+                  name: entry.name,
+                  error:
+                    obMatch.error?.trim() ||
+                    (obMatch.status === "cancelled" ? "传输已取消" : "对端拒绝接收或传输失败"),
+                });
+                pending.delete(id);
+              } else if (obMatch.status === "pending") {
+                outboxPending = true;
+              }
+            }
+          }
+        } catch {
+          // ignore transient outbox query errors
+        }
+      }
+
+      if (pending.size === 0 || cancelRequested) break;
+
+      if (!foundAnyMatch && !seenInStore) {
+        emptyPollMisses += 1;
+        if (emptyPollMisses >= 2) {
+          // Neither transfers nor outbox recorded the ID (e.g. instant synchronous completion or unit mock).
+          for (const entry of pending.values()) {
+            succeeded.push(entry.name);
+            completedFiles += 1;
+            sentBytes += entry.size;
+          }
+          pending.clear();
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, 80)));
+        continue;
+      }
+
+      if (!foundAnyMatch && seenInStore) {
+        // Previously tracked transfer left active store without terminal entry.
         break;
       }
-      updateProgressFromTransfer(activeMatch);
-      await new Promise((resolve) => setTimeout(resolve, 350));
+
+      if (outboxPending && Date.now() - startMs >= maxOfferGraceMs) {
+        for (const entry of pending.values()) {
+          failed.push({ name: entry.name, error: "等待对端确认超时，请在「传输」页查看状态" });
+        }
+        pending.clear();
+        break;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
+
+    return { succeeded, failed };
   }
 
   async function processPathsBatch(batch: Extract<QueuedDropBatch, { kind: "paths" }>): Promise<void> {
     const api = opts.getApi();
     const tauriBridge = isTauri() ? (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ : undefined;
-    const succeeded: string[] = [];
+    const immediateSucceeded: string[] = [];
     const failed: Array<{ name: string; error: string }> = [];
-    const createdIds: string[] = [];
+    const trackedEntries: TrackedSendEntry[] = [];
 
     if (tauriBridge?.core?.invoke) {
       totalFiles = Math.max(totalFiles, batch.paths.length);
@@ -144,20 +251,21 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
             name: item.name,
             staged_rel: item.staged_rel,
           });
-          succeeded.push(item.name);
-          sentBytes += item.size ?? 0;
-          completedFiles += 1;
-          if (rep?.transfer_id) {
-            createdIds.push(rep.transfer_id);
+          if (rep?.transfer_id && typeof api.transfers === "function") {
+            trackedEntries.push({ id: rep.transfer_id, name: item.name, size: item.size ?? 0 });
             trackedTransferIds = [...trackedTransferIds, rep.transfer_id];
             activeTransfer = {
               transferId: rep.transfer_id,
               filename: item.name,
-              transferred: item.size ?? 0,
+              transferred: 0,
               total: item.size ?? 0,
               speedBps: 0,
-              percent: totalBytes > 0 ? Math.min(100, Math.round((sentBytes / totalBytes) * 100)) : 0,
+              percent: 0,
             };
+          } else {
+            immediateSucceeded.push(item.name);
+            sentBytes += item.size ?? 0;
+            completedFiles += 1;
           }
         } catch (err) {
           failed.push({
@@ -174,10 +282,8 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
         currentFileName = path;
         try {
           const rep = await api.sendFile({ peer: batch.peerId, path });
-          succeeded.push(path);
-          completedFiles += 1;
-          if (rep?.transfer_id) {
-            createdIds.push(rep.transfer_id);
+          if (rep?.transfer_id && typeof api.transfers === "function") {
+            trackedEntries.push({ id: rep.transfer_id, name: rep.name || path, size: rep.size ?? 0 });
             trackedTransferIds = [...trackedTransferIds, rep.transfer_id];
             activeTransfer = {
               transferId: rep.transfer_id,
@@ -187,6 +293,9 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
               speedBps: 0,
               percent: 0,
             };
+          } else {
+            immediateSucceeded.push(path);
+            completedFiles += 1;
           }
         } catch (err) {
           failed.push({
@@ -197,12 +306,14 @@ export function createPeerFileDrop(opts: PeerFileDropOptions) {
       }
     }
 
-    if (!cancelRequested && createdIds.length > 0) {
-      await watchTrackedTransfers(api, createdIds);
-    }
+    const watched =
+      !cancelRequested && trackedEntries.length > 0
+        ? await watchTrackedTransfers(api, trackedEntries)
+        : { succeeded: [], failed: [] };
+
     if (!cancelRequested) {
-      emitSent(succeeded);
-      for (const item of failed.slice(0, 3)) {
+      emitSent([...immediateSucceeded, ...watched.succeeded]);
+      for (const item of [...failed, ...watched.failed].slice(0, 3)) {
         pushToast(`${item.name} 发送失败：${item.error}`, "error", 6000);
       }
     }

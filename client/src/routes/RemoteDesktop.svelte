@@ -199,6 +199,19 @@
   let imeInputEl = $state<HTMLTextAreaElement | null>(null);
   let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
   let fsHudHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let toolbarPointerDown = false;
+  let toolbarPointerTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function markToolbarPointerDown(e: Event) {
+    const t = e.target;
+    if (!(t instanceof Element) || !t.closest("button, [role='switch']")) return;
+    toolbarPointerDown = true;
+    if (toolbarPointerTimer !== null) clearTimeout(toolbarPointerTimer);
+    toolbarPointerTimer = setTimeout(() => {
+      toolbarPointerTimer = null;
+      toolbarPointerDown = false;
+    }, 120);
+  }
   const MOUSE_BUTTON_MASKS = [1, 2, 4, 8, 16] as const;
   // Track in-flight mouse buttons (`1 | 2 | 4 | 8 | 16`) so missed pointerup (WKWebView) can be closed safely.
   let heldMouseButtons = 0;
@@ -1470,6 +1483,15 @@
       return;
     }
 
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1 && e.key.charCodeAt(0) > 0x7f) {
+      if (down) {
+        sendImmediate([{ kind: "text", text: e.key }]);
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+
     const vk = domCodeToWinVk(e.code);
     if (vk === null) return;
     e.preventDefault();
@@ -1498,7 +1520,7 @@
 
   function onCanvasFocusOut(e: FocusEvent) {
     const next = e.relatedTarget as Node | null;
-    if (next && (next === canvasEl || next === imeInputEl)) return;
+    if (toolbarPointerDown || (next && (next === canvasEl || next === imeInputEl))) return;
     isImeComposing = false;
     canvasFocused = false;
     spaceHeld = false;
@@ -2267,7 +2289,7 @@
     : "flex min-h-0 flex-1 flex-col gap-2.5"}
 >
   {#if !isFullscreen}
-    <section class="panel flex flex-col gap-2.5">
+    <section class="panel flex flex-col gap-2.5" onpointerdown={markToolbarPointerDown}>
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
           <select
@@ -2526,6 +2548,7 @@
           role="toolbar"
           aria-label="移动端快捷操作栏"
           data-testid="mobile-quick-actions"
+          onpointerdown={markToolbarPointerDown}
         >
           <span class="mr-1 inline-flex items-center gap-1 text-[11.5px] text-[var(--muted)]">
             <Icon name="smartphone" size={13} />手机控制
@@ -2707,6 +2730,7 @@
           tabindex="-1"
           data-testid="fullscreen-hud"
           class="pointer-events-auto flex flex-wrap items-center gap-2 rounded-full border border-white/15 bg-[#151821]/90 px-3.5 py-1.5 text-xs text-white shadow-2xl backdrop-blur-md"
+          onpointerdown={markToolbarPointerDown}
           onmouseenter={() => {
             fsHudHover = true;
             clearFsHudTimer();

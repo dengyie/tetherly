@@ -51,6 +51,8 @@ import type {
   HandoffInboxActionReport,
   HandoffInboxActionRequest,
   HandoffInboxClearReport,
+  HandoffPolicyDto,
+  HandoffPolicyPatch,
   HandoffSendReport,
   HandoffSendRequest,
   Health,
@@ -80,6 +82,11 @@ import type {
   LogLevel,
   LogLevelRequest,
   LogTail,
+  MediaCommandReport,
+  MediaCommandRequest,
+  MediaPolicyDto,
+  MediaPolicyPatch,
+  MediaState,
   MessageClearReport,
   MessageHistory,
   MessageSendReport,
@@ -584,8 +591,17 @@ export class Api {
     return this.t.request("DELETE", "/api/v1/messages", {});
   }
 
-  handoffInbox(): Promise<HandoffInbox> {
-    return this.t.request("GET", "/api/v1/handoff/inbox");
+  handoffInbox(status?: string): Promise<HandoffInbox> {
+    const q = new URLSearchParams();
+    if (status?.trim()) q.set("status", status.trim());
+    const qs = q.toString();
+    return this.t.request("GET", qs ? `/api/v1/handoff/inbox?${qs}` : "/api/v1/handoff/inbox");
+  }
+  handoffPolicy(): Promise<HandoffPolicyDto> {
+    return this.t.request("GET", "/api/v1/handoff/policy");
+  }
+  patchHandoffPolicy(patch: HandoffPolicyPatch): Promise<HandoffPolicyDto> {
+    return this.t.request("PATCH", "/api/v1/handoff/policy", patch);
   }
   sendHandoff(req: HandoffSendRequest): Promise<HandoffSendReport> {
     return this.t.request("POST", "/api/v1/handoff/send", req);
@@ -687,6 +703,21 @@ export class Api {
   }
   resetTrafficMetrics(): Promise<TrafficTelemetry> {
     return this.t.request("PATCH", "/api/v1/diagnostics/metrics", {});
+  }
+  mediaState(peer?: string): Promise<MediaState> {
+    const q = new URLSearchParams();
+    if (peer?.trim()) q.set("peer", peer.trim());
+    const qs = q.toString();
+    return this.t.request("GET", qs ? `/api/v1/media/state?${qs}` : "/api/v1/media/state");
+  }
+  sendMediaCommand(req: MediaCommandRequest): Promise<MediaCommandReport> {
+    return this.t.request("POST", "/api/v1/media/command", req);
+  }
+  mediaPolicy(): Promise<MediaPolicyDto> {
+    return this.t.request("GET", "/api/v1/media/policy");
+  }
+  patchMediaPolicy(patch: MediaPolicyPatch): Promise<MediaPolicyDto> {
+    return this.t.request("PATCH", "/api/v1/media/policy", patch);
   }
   audit(limit = 100): Promise<AuditTrail> {
     return this.t.request("GET", `/api/v1/audit?limit=${limit}`);

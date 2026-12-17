@@ -1,14 +1,18 @@
-// Compact ISO/IEC 18004 Byte-mode QR Code generator (Versions 1–10, Error Correction Level M).
+// Compact ISO/IEC 18004 Byte-mode QR Code generator (Versions 1–10 EC-M, dynamic EC-L fallback Versions 10–20).
 // Zero external dependencies; outputs deterministic row-major boolean matrices and crisp SVG paths.
+
+export type QrEcLevel = "M" | "L";
 
 export type QrMatrix = {
   size: number;
   version: number;
+  ecLevel: QrEcLevel;
   modules: boolean[];
 };
 
 type VersionSpec = {
   version: number;
+  ecLevel: QrEcLevel;
   totalDataCw: number;
   ecPerBlock: number;
   g1Blocks: number;
@@ -18,19 +22,36 @@ type VersionSpec = {
   alignment: readonly number[];
 };
 
-// ISO/IEC 18004 Table 9 — Versions 1..10, Error Correction Level M.
-const VERSION_SPECS: readonly VersionSpec[] = [
-  { version: 1, totalDataCw: 16, ecPerBlock: 10, g1Blocks: 1, g1DataCw: 16, g2Blocks: 0, g2DataCw: 0, alignment: [] },
-  { version: 2, totalDataCw: 28, ecPerBlock: 16, g1Blocks: 1, g1DataCw: 28, g2Blocks: 0, g2DataCw: 0, alignment: [6, 18] },
-  { version: 3, totalDataCw: 44, ecPerBlock: 26, g1Blocks: 1, g1DataCw: 44, g2Blocks: 0, g2DataCw: 0, alignment: [6, 22] },
-  { version: 4, totalDataCw: 64, ecPerBlock: 18, g1Blocks: 2, g1DataCw: 32, g2Blocks: 0, g2DataCw: 0, alignment: [6, 26] },
-  { version: 5, totalDataCw: 86, ecPerBlock: 24, g1Blocks: 2, g1DataCw: 43, g2Blocks: 0, g2DataCw: 0, alignment: [6, 30] },
-  { version: 6, totalDataCw: 108, ecPerBlock: 16, g1Blocks: 4, g1DataCw: 27, g2Blocks: 0, g2DataCw: 0, alignment: [6, 34] },
-  { version: 7, totalDataCw: 124, ecPerBlock: 18, g1Blocks: 4, g1DataCw: 31, g2Blocks: 0, g2DataCw: 0, alignment: [6, 22, 38] },
-  { version: 8, totalDataCw: 154, ecPerBlock: 22, g1Blocks: 2, g1DataCw: 38, g2Blocks: 2, g2DataCw: 39, alignment: [6, 24, 42] },
-  { version: 9, totalDataCw: 182, ecPerBlock: 22, g1Blocks: 3, g1DataCw: 36, g2Blocks: 2, g2DataCw: 37, alignment: [6, 26, 46] },
-  { version: 10, totalDataCw: 216, ecPerBlock: 26, g1Blocks: 4, g1DataCw: 43, g2Blocks: 1, g2DataCw: 44, alignment: [6, 28, 50] },
+// ISO/IEC 18004 Table 9 — Versions 1..10, Error Correction Level M (up to 213 UTF-8 bytes).
+const VERSION_SPECS_M: readonly VersionSpec[] = [
+  { version: 1, ecLevel: "M", totalDataCw: 16, ecPerBlock: 10, g1Blocks: 1, g1DataCw: 16, g2Blocks: 0, g2DataCw: 0, alignment: [] },
+  { version: 2, ecLevel: "M", totalDataCw: 28, ecPerBlock: 16, g1Blocks: 1, g1DataCw: 28, g2Blocks: 0, g2DataCw: 0, alignment: [6, 18] },
+  { version: 3, ecLevel: "M", totalDataCw: 44, ecPerBlock: 26, g1Blocks: 1, g1DataCw: 44, g2Blocks: 0, g2DataCw: 0, alignment: [6, 22] },
+  { version: 4, ecLevel: "M", totalDataCw: 64, ecPerBlock: 18, g1Blocks: 2, g1DataCw: 32, g2Blocks: 0, g2DataCw: 0, alignment: [6, 26] },
+  { version: 5, ecLevel: "M", totalDataCw: 86, ecPerBlock: 24, g1Blocks: 2, g1DataCw: 43, g2Blocks: 0, g2DataCw: 0, alignment: [6, 30] },
+  { version: 6, ecLevel: "M", totalDataCw: 108, ecPerBlock: 16, g1Blocks: 4, g1DataCw: 27, g2Blocks: 0, g2DataCw: 0, alignment: [6, 34] },
+  { version: 7, ecLevel: "M", totalDataCw: 124, ecPerBlock: 18, g1Blocks: 4, g1DataCw: 31, g2Blocks: 0, g2DataCw: 0, alignment: [6, 22, 38] },
+  { version: 8, ecLevel: "M", totalDataCw: 154, ecPerBlock: 22, g1Blocks: 2, g1DataCw: 38, g2Blocks: 2, g2DataCw: 39, alignment: [6, 24, 42] },
+  { version: 9, ecLevel: "M", totalDataCw: 182, ecPerBlock: 22, g1Blocks: 3, g1DataCw: 36, g2Blocks: 2, g2DataCw: 37, alignment: [6, 26, 46] },
+  { version: 10, ecLevel: "M", totalDataCw: 216, ecPerBlock: 26, g1Blocks: 4, g1DataCw: 43, g2Blocks: 1, g2DataCw: 44, alignment: [6, 28, 50] },
 ];
+
+// ISO/IEC 18004 Table 9 — Versions 10..20, Error Correction Level L (fallback for >213 up to 858 UTF-8 bytes).
+const VERSION_SPECS_L: readonly VersionSpec[] = [
+  { version: 10, ecLevel: "L", totalDataCw: 274, ecPerBlock: 18, g1Blocks: 2, g1DataCw: 68, g2Blocks: 2, g2DataCw: 69, alignment: [6, 28, 50] },
+  { version: 11, ecLevel: "L", totalDataCw: 324, ecPerBlock: 20, g1Blocks: 4, g1DataCw: 81, g2Blocks: 0, g2DataCw: 0, alignment: [6, 30, 54] },
+  { version: 12, ecLevel: "L", totalDataCw: 370, ecPerBlock: 24, g1Blocks: 2, g1DataCw: 92, g2Blocks: 2, g2DataCw: 93, alignment: [6, 32, 58] },
+  { version: 13, ecLevel: "L", totalDataCw: 428, ecPerBlock: 26, g1Blocks: 4, g1DataCw: 107, g2Blocks: 0, g2DataCw: 0, alignment: [6, 34, 62] },
+  { version: 14, ecLevel: "L", totalDataCw: 461, ecPerBlock: 30, g1Blocks: 3, g1DataCw: 115, g2Blocks: 1, g2DataCw: 116, alignment: [6, 26, 46, 66] },
+  { version: 15, ecLevel: "L", totalDataCw: 523, ecPerBlock: 22, g1Blocks: 5, g1DataCw: 87, g2Blocks: 1, g2DataCw: 88, alignment: [6, 26, 48, 70] },
+  { version: 16, ecLevel: "L", totalDataCw: 589, ecPerBlock: 24, g1Blocks: 5, g1DataCw: 98, g2Blocks: 1, g2DataCw: 99, alignment: [6, 26, 50, 74] },
+  { version: 17, ecLevel: "L", totalDataCw: 647, ecPerBlock: 28, g1Blocks: 1, g1DataCw: 107, g2Blocks: 5, g2DataCw: 108, alignment: [6, 30, 54, 78] },
+  { version: 18, ecLevel: "L", totalDataCw: 721, ecPerBlock: 30, g1Blocks: 5, g1DataCw: 120, g2Blocks: 1, g2DataCw: 121, alignment: [6, 30, 56, 82] },
+  { version: 19, ecLevel: "L", totalDataCw: 795, ecPerBlock: 28, g1Blocks: 3, g1DataCw: 113, g2Blocks: 4, g2DataCw: 114, alignment: [6, 30, 58, 86] },
+  { version: 20, ecLevel: "L", totalDataCw: 861, ecPerBlock: 28, g1Blocks: 3, g1DataCw: 107, g2Blocks: 5, g2DataCw: 108, alignment: [6, 34, 62, 90] },
+];
+
+const VERSION_SPECS: readonly VersionSpec[] = [...VERSION_SPECS_M, ...VERSION_SPECS_L];
 
 const GF_EXP = new Uint8Array(512);
 const GF_LOG = new Uint8Array(256);
@@ -171,9 +192,10 @@ function interleaveCodewords(dataCw: Uint8Array, spec: VersionSpec): number[] {
   return out;
 }
 
-function computeFormatBits(maskPattern: number): number {
-  // EC Level M = 00
-  const data = maskPattern & 0b111;
+function computeFormatBits(maskPattern: number, ecLevel: QrEcLevel): number {
+  // ISO/IEC 18004 Table 25: EC Level M = 00, EC Level L = 01
+  const ecIndicator = ecLevel === "L" ? 0b01 : 0b00;
+  const data = (ecIndicator << 3) | (maskPattern & 0b111);
   let rem = data << 10;
   const gen = 0x537;
   for (let bit = 14; bit >= 10; bit -= 1) {
@@ -248,8 +270,8 @@ function reserveFormatAndDark(modules: boolean[], isFunc: boolean[], size: numbe
   modules[darkIdx] = true;
 }
 
-function writeFormatInfo(modules: boolean[], size: number, maskPattern: number): void {
-  const bits = computeFormatBits(maskPattern);
+function writeFormatInfo(modules: boolean[], size: number, maskPattern: number, ecLevel: QrEcLevel): void {
+  const bits = computeFormatBits(maskPattern, ecLevel);
   // Top-left format strip (bits 14 down to 0)
   const coordsA: Array<[number, number]> = [
     [8, 0],
@@ -447,8 +469,9 @@ function computePenaltyScore(modules: boolean[], size: number): number {
 }
 
 /**
- * Encode `text` as a UTF-8 Byte-mode QR Code matrix (Versions 1–10, Error Correction Level M).
- * Returns `null` when `text` is empty or exceeds Version 10 EC-M capacity (213 UTF-8 bytes).
+ * Encode `text` as a UTF-8 Byte-mode QR Code matrix (Versions 1–10 EC-M, falling back dynamically
+ * to EC-L across Versions 10–20 for payloads >213 bytes).
+ * Returns `null` when `text` is empty or exceeds Version 20 EC-L capacity (858 UTF-8 bytes).
  */
 export function encodeQrMatrix(text: string): QrMatrix | null {
   if (!text) return null;
@@ -537,7 +560,7 @@ export function encodeQrMatrix(text: string): QrMatrix | null {
         }
       }
     }
-    writeFormatInfo(candidate, size, mask);
+    writeFormatInfo(candidate, size, mask, spec.ecLevel);
     const penalty = computePenaltyScore(candidate, size);
     if (penalty < bestPenalty) {
       bestPenalty = penalty;
@@ -545,7 +568,7 @@ export function encodeQrMatrix(text: string): QrMatrix | null {
     }
   }
 
-  return { size, version: spec.version, modules: bestModules };
+  return { size, version: spec.version, ecLevel: spec.ecLevel, modules: bestModules };
 }
 
 /**

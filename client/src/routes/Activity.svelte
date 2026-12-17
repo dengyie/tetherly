@@ -41,6 +41,15 @@
   let replyOpenId = $state<string | null>(null);
   let replyDrafts = $state<Record<string, string>>({});
   let busy = $state(false);
+  let localActivityOverride = $state<Activity | null>(null);
+  let lastDataProp: Activity | null = null;
+  $effect(() => {
+    if (data !== lastDataProp) {
+      lastDataProp = data;
+      localActivityOverride = null;
+    }
+  });
+  const effectiveData = $derived(localActivityOverride ?? data);
 
   $effect(() => {
     if (targetPeer && !onlinePeers.some((d) => d.id === targetPeer)) {
@@ -50,7 +59,7 @@
     }
   });
 
-  const activeCandidates = $derived(notifyCandidates?.candidates ?? data?.candidates ?? []);
+  const activeCandidates = $derived(notifyCandidates?.candidates ?? effectiveData?.candidates ?? []);
   const latestOtpCandidate = $derived.by(() => {
     const otps = activeCandidates.filter((c) => c.has_otp);
     otps.sort((a, b) => (b.created_ms ?? 0) - (a.created_ms ?? 0));
@@ -82,7 +91,7 @@
         if (cc) clipContent = cc;
         if (ch) clipHistory = ch;
       } else if (tab === "comms") {
-        const [mh, hi] = await Promise.all([api.messages().catch(() => null), api.handoffInbox().catch(() => null)]);
+        const [mh, hi] = await Promise.all([api.messages().catch(() => null), api.handoffInbox("pending").catch(() => null)]);
         if (disposed) return;
         if (mh) msgHistory = mh;
         if (hi) handoffInbox = hi;
@@ -222,9 +231,45 @@
     }
   }
 
-  function copyLocalText(text: string) {
-    if (typeof navigator === "undefined" || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(text).then(() => pushToast("已复制到剪贴板", "success"));
+  function copyLocalText(text: string, msg = "已复制到剪贴板") {
+    void copyToClipboard(text).then((ok) => {
+      pushToast(ok ? msg : "复制到剪贴板失败", ok ? "success" : "warning");
+    });
+  }
+
+  async function handleHandoffAction(id: string, open: boolean) {
+    if (!api || busy) return;
+    busy = true;
+    try {
+      await withToast(
+        async () => {
+          if (open) {
+            await api.openHandoff({ id });
+          } else {
+            await api.dismissHandoff({ id });
+          }
+          const [hi, act] = await Promise.all([
+            api.handoffInbox("pending").catch(() => null),
+            api.activity().catch(() => null),
+          ]);
+          if (disposed) return;
+          if (hi) handoffInbox = hi;
+          if (act && Array.isArray(act.handoffs)) {
+            localActivityOverride = act;
+          } else if (effectiveData) {
+            localActivityOverride = {
+              ...effectiveData,
+              handoffs: effectiveData.handoffs.map((h) =>
+                h.id === id ? { ...h, status: open ? "opened" : "dismissed" } : h,
+              ),
+            };
+          }
+        },
+        open ? "已打开接力链接" : "已忽略接力链接",
+      );
+    } finally {
+      busy = false;
+    }
   }
 
   const statusLabel: Record<string, string> = {
@@ -238,8 +283,8 @@
   const tabs = $derived([
     { id: "all", label: "全部动态", icon: "activity" },
     { id: "clipboard", label: "剪贴板同步", icon: "clipboard" },
-    { id: "comms", label: "消息与接力", icon: "message", badge: (data?.messages.length ?? 0) + (data?.handoffs.length ?? 0) || undefined },
-    { id: "notify", label: "通知与验证码", icon: "bell", badge: data?.candidates.length || undefined },
+    { id: "comms", label: "消息与接力", icon: "message", badge: (effectiveData?.messages.length ?? 0) + (effectiveData?.handoffs.length ?? 0) || undefined },
+    { id: "notify", label: "通知与验证码", icon: "bell", badge: effectiveData?.candidates.length || undefined },
   ]);
 </script>
 
@@ -354,12 +399,12 @@
     </div>
 
     <div>
-      <div class="list-title">直连消息 <span class="acts dim">{data?.messages.length ?? 0}</span></div>
+      <div class="list-title">直连消息 <span class="acts dim">{effectiveData?.messages.length ?? 0}</span></div>
       <div class="list">
-        {#if (data?.messages.length ?? 0) === 0}
+        {#if (effectiveData?.messages.length ?? 0) === 0}
           <EmptyState compact icon="send" title="暂无消息记录" />
         {:else}
-          {#each data?.messages ?? [] as m (m.id)}
+          {#each effectiveData?.messages ?? [] as m (m.id)}
             <div class="row hov">
               <span class="badge shrink-0">{m.direction === "inbound" ? "收" : "发"}</span>
               <div class="main">
@@ -374,19 +419,28 @@
     </div>
 
     <div>
-      <div class="list-title">资源投递 <span class="acts dim">{data?.handoffs.length ?? 0}</span></div>
+      <div class="list-title">资源投递 <span class="acts dim">{effectiveData?.handoffs.length ?? 0}</span></div>
       <div class="list">
-        {#if (data?.handoffs.length ?? 0) === 0}
+        {#if (effectiveData?.handoffs.length ?? 0) === 0}
           <EmptyState compact icon="external-link" title="暂无来自其他设备的链接投递" />
         {:else}
-          {#each data?.handoffs ?? [] as h (h.id)}
-            <div class="row hov">
+          {#each effectiveData?.handoffs ?? [] as h (h.id)}
+            <div class="row hov flex-wrap" data-testid="handoff-row">
               <span class="ic"><Icon name="external-link" size={15} /></span>
-              <div class="main">
-                <div class="name truncate">{h.title || h.url}</div>
-                <div class="sub">{h.sender_alias || h.sender_id} · {whenMs(h.received_ms)}</div>
+              <div class="main min-w-0">
+                <div class="flex items-center gap-2">
+                  <span class="name truncate">{h.title || h.url}</span>
+                  <span class="badge {statusTone[h.status] ?? ''}">{statusLabel[h.status] ?? h.status}</span>
+                </div>
+                <div class="sub truncate">{h.sender_alias || h.sender_id} · {h.url} · {whenMs(h.received_ms)}</div>
               </div>
-              <span class="badge {statusTone[h.status] ?? ''}">{statusLabel[h.status] ?? h.status}</span>
+              <div class="acts flex items-center gap-1.5">
+                {#if api && h.status === "pending"}
+                  <button type="button" class="btn btn-sm btn-primary" data-testid="handoff-open-btn" disabled={busy} onclick={() => void handleHandoffAction(h.id, true)}>打开</button>
+                  <button type="button" class="btn btn-sm btn-text" data-testid="handoff-dismiss-btn" disabled={busy} onclick={() => void handleHandoffAction(h.id, false)}>忽略</button>
+                {/if}
+                <button type="button" class="btn btn-sm" data-testid="handoff-copy-btn" onclick={() => copyLocalText(h.url, "接力链接已复制")}>复制链接</button>
+              </div>
             </div>
           {/each}
         {/if}
@@ -428,7 +482,7 @@
 
   <div class="list-title">历史记录 <span class="acts dim">{clipHistory?.total ?? 0}</span></div>
   <div class="list">
-    {#if !clipHistory || clipHistory.entries.length === 0}
+    {#if !clipHistory?.entries?.length}
       <EmptyState compact icon="clipboard" title="暂无剪贴板历史" />
     {:else}
       {#each clipHistory.entries as entry (entry.seq)}
@@ -462,14 +516,14 @@
       <div class="list-title">
         消息记录
         <span class="acts flex items-center gap-2 dim">
-          <span>{msgHistory?.total ?? data?.messages.length ?? 0}</span>
-          {#if api && (msgHistory?.messages.length || data?.messages.length)}
+          <span>{msgHistory?.total ?? effectiveData?.messages.length ?? 0}</span>
+          {#if api && (msgHistory?.messages.length || effectiveData?.messages.length)}
             <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.clearMessages(), "消息记录已清空").then(refreshSecondary)}>清空</button>
           {/if}
         </span>
       </div>
       <div class="list">
-        {#each msgHistory?.messages ?? data?.messages ?? [] as m (m.id)}
+        {#each msgHistory?.messages ?? effectiveData?.messages ?? [] as m (m.id)}
           <div class="row compact hov">
             <span class="badge shrink-0">{m.direction === "inbound" ? "收" : "发"}</span>
             <div class="main">
@@ -493,11 +547,20 @@
         </form>
       </div>
       <div class="list-title">
-        接力收件箱
+        待处理接力收件箱
         <span class="acts flex items-center gap-2 dim">
-          <span>{handoffInbox?.count ?? data?.handoffs.length ?? 0}</span>
-          {#if api && (handoffInbox?.entries.length || data?.handoffs.length)}
-            <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.clearHandoffInbox(), "接力收件箱已清空").then(refreshSecondary)}>清空</button>
+          <span>{handoffInbox?.count ?? effectiveData?.handoffs.filter((h) => h.status === "pending").length ?? 0}</span>
+          {#if api && (handoffInbox?.entries.length || effectiveData?.handoffs.length)}
+            <button
+              type="button"
+              class="btn btn-sm btn-text"
+              onclick={() =>
+                void withToast(() => api!.clearHandoffInbox(), "接力收件箱已清空").then(async () => {
+                  await refreshSecondary();
+                  const act = await api!.activity().catch(() => null);
+                  if (act && Array.isArray(act.handoffs)) localActivityOverride = act;
+                })}
+            >清空</button>
           {/if}
         </span>
       </div>
@@ -505,36 +568,38 @@
         {#if handoffInbox}
           {#each handoffInbox.entries as h (h.id)}
             <div class="row hov flex-wrap">
-              <div class="main">
+              <div class="main min-w-0">
                 <div class="name truncate">{h.title || h.url}</div>
-                <div class="sub">{h.from_alias || h.from_peer} · {whenMs(h.received_at_ms)}</div>
+                <div class="sub truncate">{h.from_alias || h.from_peer} · {h.url} · {whenMs(h.received_at_ms)}</div>
               </div>
               {#if api}
-                <div class="acts">
-                  <button type="button" class="btn btn-sm btn-primary" onclick={() => void withToast(() => api!.openHandoff({ id: h.id })).then(refreshSecondary)}>打开</button>
-                  <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.dismissHandoff({ id: h.id })).then(refreshSecondary)}>忽略</button>
+                <div class="acts flex items-center gap-1.5">
+                  <button type="button" class="btn btn-sm btn-primary" disabled={busy} onclick={() => void handleHandoffAction(h.id, true)}>打开</button>
+                  <button type="button" class="btn btn-sm" onclick={() => copyLocalText(h.url, "接力链接已复制")}>复制链接</button>
+                  <button type="button" class="btn btn-sm btn-text" disabled={busy} onclick={() => void handleHandoffAction(h.id, false)}>忽略</button>
                 </div>
               {/if}
             </div>
           {:else}
-            <EmptyState compact icon="external-link" title="暂无接力记录" />
+            <EmptyState compact icon="external-link" title="暂无待处理接力" />
           {/each}
         {:else}
-          {#each data?.handoffs ?? [] as h (h.id)}
+          {#each (effectiveData?.handoffs ?? []).filter((h) => h.status === "pending") as h (h.id)}
             <div class="row hov flex-wrap">
-              <div class="main">
+              <div class="main min-w-0">
                 <div class="name truncate">{h.title || h.url}</div>
-                <div class="sub">{h.sender_alias || h.sender_id} · {whenMs(h.received_ms)}</div>
+                <div class="sub truncate">{h.sender_alias || h.sender_id} · {h.url} · {whenMs(h.received_ms)}</div>
               </div>
-              {#if api && h.status === "pending"}
-                <div class="acts">
-                  <button type="button" class="btn btn-sm btn-primary" onclick={() => void withToast(() => api!.openHandoff({ id: h.id })).then(refreshSecondary)}>打开</button>
-                  <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.dismissHandoff({ id: h.id })).then(refreshSecondary)}>忽略</button>
+              {#if api}
+                <div class="acts flex items-center gap-1.5">
+                  <button type="button" class="btn btn-sm btn-primary" disabled={busy} onclick={() => void handleHandoffAction(h.id, true)}>打开</button>
+                  <button type="button" class="btn btn-sm" onclick={() => copyLocalText(h.url, "接力链接已复制")}>复制链接</button>
+                  <button type="button" class="btn btn-sm btn-text" disabled={busy} onclick={() => void handleHandoffAction(h.id, false)}>忽略</button>
                 </div>
               {/if}
             </div>
           {:else}
-            <EmptyState compact icon="external-link" title="暂无接力记录" />
+            <EmptyState compact icon="external-link" title="暂无待处理接力" />
           {/each}
         {/if}
       </div>

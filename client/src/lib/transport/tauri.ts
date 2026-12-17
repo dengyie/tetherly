@@ -84,6 +84,21 @@ export function listenTrayShown(cb: () => void): () => void {
   );
 }
 
+export function listenTrayError(cb: (message: string) => void): () => void {
+  return listenChannel(
+    "tetherly://tray-error",
+    (raw) => {
+      if (typeof raw === "string" && raw.trim()) return raw.trim();
+      if (raw && typeof raw === "object" && typeof (raw as { message?: unknown }).message === "string") {
+        const msg = (raw as { message: string }).message.trim();
+        return msg || null;
+      }
+      return null;
+    },
+    cb,
+  );
+}
+
 export function listenSyncClip(cb: () => void): () => void {
   return listenChannel(
     "tetherly://sync-clip",

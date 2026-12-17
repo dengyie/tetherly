@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-snapshot-png"
+description = "Enables the save_snapshot_png command without any pre-configured scope."
+commands.allow = ["save_snapshot_png"]
+
+[[permission]]
+identifier = "deny-save-snapshot-png"
+description = "Denies the save_snapshot_png command without any pre-configured scope."
+commands.deny = ["save_snapshot_png"]

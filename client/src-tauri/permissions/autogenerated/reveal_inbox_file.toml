@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reveal-inbox-file"
+description = "Enables the reveal_inbox_file command without any pre-configured scope."
+commands.allow = ["reveal_inbox_file"]
+
+[[permission]]
+identifier = "deny-reveal-inbox-file"
+description = "Denies the reveal_inbox_file command without any pre-configured scope."
+commands.deny = ["reveal_inbox_file"]

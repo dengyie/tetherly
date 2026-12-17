@@ -5,19 +5,20 @@
 import { expect, test } from "@playwright/test";
 
 test.beforeEach(async ({ page }) => {
+  await page.request.post("/__e2e/reset");
   await page.goto("/next/");
   await expect(page.getByText("e2e-mac")).toBeVisible();
 });
 
 test("flow: loads, connects the stream and renders the overview", async ({ page }) => {
-  await expect(page.getByText("E2E-WIN")).toBeVisible();
+  await expect(page.getByTestId("overview-online-device").getByText("E2E-WIN")).toBeVisible();
   await expect(page.getByText(/0\.2\.58/)).toBeVisible();
   // linkState goes live once the SSE stream delivered the snapshot
   await expect(page.locator("header .link")).toHaveText("", { timeout: 5000 });
 });
 
 test("flow: activity page renders the four feeds from the event stream", async ({ page }) => {
-  await page.getByRole("button", { name: "动态" }).click();
+  await page.getByRole("button", { name: "动态", exact: true }).click();
   await expect(page.getByText("Your login code")).toBeVisible();
   await expect(page.getByText("hello from e2e")).toBeVisible();
   await expect(page.getByText("a page")).toBeVisible();
@@ -82,4 +83,26 @@ test("flow: in-client pairing modal renders QR/PIN and tray quick-pair works", a
   await expect(page.getByTestId("tray-pair-card")).toBeVisible();
   await expect(page.getByTestId("tray-pair-qr")).toBeVisible();
   await expect(page.getByTestId("tray-pair-pin")).toHaveText("84920193");
+});
+
+test("flow: overview surfaces pending offer & handoff and activity open/dismiss updates live", async ({ page }) => {
+  // Overview surfaces pending offer ("invoice.pdf") and pending handoff ("a page")
+  const issues = page.getByTestId("overview-actionable-issues");
+  await expect(issues).toBeVisible();
+  await expect(issues).toContainText("invoice.pdf");
+  await expect(issues).toContainText("a page");
+
+  // Accept pending offer from Overview
+  await page.getByTestId("overview-pending-offer").getByRole("button", { name: "接收" }).click();
+  await expect(page.getByText("已开始接收 invoice.pdf")).toBeVisible();
+  await expect(page.getByTestId("overview-pending-offer")).toHaveCount(0);
+
+  // Navigate to Activity and open pending handoff directly from "all" tab
+  await page.locator("aside").getByRole("button", { name: "动态", exact: true }).click();
+  const row = page.getByTestId("handoff-row").first();
+  await expect(row).toContainText("a page");
+  await row.getByTestId("handoff-open-btn").click();
+  await expect(page.getByText("已打开接力链接")).toBeVisible();
+  await expect(row).toContainText("已打开");
+  await expect(row.getByTestId("handoff-open-btn")).toHaveCount(0);
 });

@@ -2,6 +2,7 @@ import type { Api } from "../api/client";
 import { parseBinaryFrame } from "./keymap";
 import { runH264FramePump, runScreenFramePump } from "./pump";
 import { WebCodecsH264Player } from "./webcodecs";
+import { isTauri, saveSnapshotPng } from "../shell/bridge";
 import { pushToast } from "../ui/toast";
 
 export type VideoStreamApi = Pick<
@@ -173,26 +174,38 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     const canvasFirst = snapOpts.canvasFirst ?? "webcodecs";
 
-    const exportCanvasPng = (): boolean => {
+    const exportCanvasPng = async (): Promise<boolean> => {
       if (!snapOpts.canvas || frameWidth <= 0) return false;
+      const filename = `${prefix}-${peerSlug}-${stamp}.png`;
       const dataUrl = snapOpts.canvas.toDataURL("image/png");
-      triggerDownloadUrl(dataUrl, `${prefix}-${peerSlug}-${stamp}.png`);
+      if (isTauri()) {
+        const b64 = dataUrl.replace(/^data:image\/png;base64,/, "");
+        const savedPath = await saveSnapshotPng(filename, b64);
+        if (savedPath) {
+          pushToast(`已保存截图至 ${savedPath}`, "success");
+          return true;
+        }
+      }
+      triggerDownloadUrl(dataUrl, filename);
       pushToast(snapOpts.canvasToast ?? "已保存画布截图 (PNG)", "success");
       return true;
     };
 
     if (canvasFirst === "webcodecs" && decoderMode === "HW/WebCodecs" && snapOpts.canvas && frameWidth > 0) {
       try {
-        return exportCanvasPng();
-      } catch {
-        pushToast("当前画布暂不支持导出截图", "warning");
+        return await exportCanvasPng();
+      } catch (e) {
+        pushToast(
+          isTauri() ? `保存截图失败：${e instanceof Error ? e.message : String(e)}` : "当前画布暂不支持导出截图",
+          "warning",
+        );
         return false;
       }
     }
 
     if (canvasFirst === "always" && snapOpts.canvas && frameWidth > 0) {
       try {
-        return exportCanvasPng();
+        return await exportCanvasPng();
       } catch {
         // fallback to server snapshot below
       }
@@ -204,10 +217,18 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
         const isBmp = snap.format?.toLowerCase().includes("bmp");
         const ext = isBmp ? "bmp" : "png";
         const mime = isBmp ? "image/bmp" : "image/png";
+        const filename = `${prefix}-${peerSlug}-${stamp}.${ext}`;
+        if (isTauri() && !isBmp) {
+          const savedPath = await saveSnapshotPng(filename, snap.data_base64);
+          if (savedPath) {
+            pushToast(`已保存截图至 ${savedPath}`, "success");
+            return true;
+          }
+        }
         const blob = base64ToBlob(snap.data_base64, mime);
         const url = URL.createObjectURL(blob);
         try {
-          triggerDownloadUrl(url, `${prefix}-${peerSlug}-${stamp}.${ext}`);
+          triggerDownloadUrl(url, filename);
         } finally {
           setTimeout(() => URL.revokeObjectURL(url), 1000);
         }
@@ -220,9 +241,12 @@ export function createRemoteVideoStream(opts: RemoteVideoStreamOptions) {
 
     if (canvasFirst === "webcodecs" && snapOpts.canvas && frameWidth > 0) {
       try {
-        return exportCanvasPng();
-      } catch {
-        // ignore canvas export error
+        return await exportCanvasPng();
+      } catch (e) {
+        if (isTauri()) {
+          pushToast(`保存截图失败：${e instanceof Error ? e.message : String(e)}`, "warning");
+          return false;
+        }
       }
     }
 

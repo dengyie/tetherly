@@ -39,6 +39,7 @@
     isTauri,
     listenNavigateAsync,
     listenSyncClip,
+    listenTrayError,
     listenTrayShown,
     listenWindowVisibility,
   } from "./lib/transport/tauri";
@@ -71,7 +72,15 @@
     type CoreSlice,
     type HydratedSection,
   } from "./lib/stores/hydrate";
-  import type { Device, HotkeysConfigDto, Snapshot, UpdateStatus } from "./lib/api/gen/api";
+  import type {
+    AirPlayStatus,
+    Device,
+    FileOffers,
+    HotkeysConfigDto,
+    MediaStateDto,
+    Snapshot,
+    UpdateStatus,
+  } from "./lib/api/gen/api";
   import { Api } from "./lib/api/client";
   import type { Transport } from "./lib/transport/transport";
   import { formatChordForDisplay } from "./lib/ui/hotkeys";
@@ -135,12 +144,18 @@
   let pairing: PairingState = $state.raw(initialPairing());
   let input: InputState = $state.raw(initialInput());
   let transfers: TransfersState = $state.raw(initialTransfers());
+  let offers: FileOffers = $state.raw({ count: 0, offers: [], auto_accept_trusted: false });
+  let mediaStates = $state.raw<
+    Record<string, { peer_id: string; peer_alias?: string; state: Partial<MediaStateDto>; seq: number }>
+  >({});
+  let mediaStateSeq = 0;
+  let airplayEventSeq = 0;
+  let airplayEvent = $state<{ seq: number; payload: Partial<AirPlayStatus> } | null>(null);
   let shelfTick = $state(0);
   let transfersTick = $state(0);
   let activityTick = $state(0);
   let layoutTick = $state(0);
   let relayTick = $state(0);
-  let updateTick = $state(0);
   let displaysTick = $state(0);
   let updateEventSeq = 0;
   let updateEvent = $state<{ seq: number; payload: unknown } | null>(null);
@@ -359,13 +374,30 @@
     page = "devices";
     mobileNavOpen = false;
   }
-  function handleNavRoute(raw: string | { route?: unknown; peer?: unknown; addrs?: unknown; port?: unknown; pin?: unknown; name?: unknown; relay?: unknown } | null | undefined) {
+  function handleNavRoute(
+    raw:
+      | string
+      | {
+          route?: unknown;
+          peer?: unknown;
+          addrs?: unknown;
+          port?: unknown;
+          pin?: unknown;
+          name?: unknown;
+          relay?: unknown;
+          device_id?: unknown;
+        }
+      | null
+      | undefined,
+  ) {
     const target = parseNavTarget(raw);
     if (!target) return;
     if (target.route === "remote") {
       openRemote(target.peer);
     } else if (target.route === "pair" || target.route === "pair-dial") {
-      const hasPrefill = Boolean(target.addrs || target.port || target.pin || target.name || target.relay);
+      const hasPrefill = Boolean(
+        target.addrs || target.port || target.pin || target.name || target.relay || target.device_id,
+      );
       const prefill: PairingDialPrefill | null = hasPrefill
         ? {
             ...(target.addrs ? { addrs: target.addrs } : {}),
@@ -373,6 +405,7 @@
             ...(target.pin ? { pin: target.pin } : {}),
             ...(target.name ? { name: target.name } : {}),
             ...(target.relay ? { relay: target.relay } : {}),
+            ...(target.device_id ? { device_id: target.device_id } : {}),
           }
         : null;
       openPairing(target.route === "pair-dial" || hasPrefill ? "dial" : "scan", prefill);
@@ -382,7 +415,9 @@
     }
   }
   let refreshImpl: (() => void) | null = null;
+  let refreshOffersImpl: (() => void) | null = null;
   const refreshTray = () => refreshImpl?.();
+  const refreshOffersNow = () => refreshOffersImpl?.();
 
   async function handleReconnect() {
     if (isTauri()) {
@@ -510,7 +545,44 @@
     let updateProbeTimer: ReturnType<typeof setTimeout> | null = null;
     let lastSectionsHydrateMs = 0;
     let nextSseUid = 0;
-    let lastTransferSig = "";
+    let lastTransferPhaseSig = "";
+    let lastTransferByteSig = "";
+    let offersFetchSeq = 0;
+    let offersInFlight = false;
+    let offersQueued = false;
+    let lastOffersSig = "";
+    const refreshOffers = () => {
+      if (stopped) return;
+      if (offersInFlight) {
+        offersQueued = true;
+        return;
+      }
+      const seq = ++offersFetchSeq;
+      offersInFlight = true;
+      void client
+        .offers()
+        .then((rep) => {
+          if (!stopped && seq === offersFetchSeq && rep && Array.isArray(rep.offers)) {
+            const nextSig = `${rep.count}:${rep.offers.map((o) => o.transfer_id).join(",")}`;
+            offers = rep;
+            if (nextSig !== lastOffersSig) {
+              lastOffersSig = nextSig;
+              transfersTick += 1;
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (seq === offersFetchSeq) {
+            offersInFlight = false;
+            if (offersQueued && !stopped) {
+              offersQueued = false;
+              refreshOffers();
+            }
+          }
+        });
+    };
+    refreshOffersImpl = refreshOffers;
     const targetSections: readonly HydratedSection[] | undefined = isTrayPanel
       ? (["settings", "transfers"] as const)
       : undefined;
@@ -571,6 +643,7 @@
         return;
       }
       lastSectionsHydrateMs = now;
+      refreshOffers();
       hydrationInFlight += 1;
       void hydrateSections(
         client,
@@ -650,6 +723,9 @@
         apply(ev);
         if (ev.type === "snapshot") {
           handledMirrorSessionIds.clear();
+          mediaStates = {};
+          lastTransferPhaseSig = "";
+          lastTransferByteSig = "";
         }
         if (!isTrayPanel && ev.type === "diagnostic" && ev.data && typeof ev.data === "object") {
           const diag = ev.data as { kind?: unknown; payload?: unknown };
@@ -657,7 +733,29 @@
             diag.payload && typeof diag.payload === "object"
               ? (diag.payload as Record<string, unknown>)
               : null;
-          if (diag.kind === "remote_mirror_requested" && payload) {
+          if (diag.kind === "media_state_changed" && payload) {
+            const peerId = typeof payload.peer_id === "string" ? payload.peer_id : "";
+            if (peerId) {
+              mediaStateSeq += 1;
+              mediaStates = {
+                ...mediaStates,
+                [peerId]: {
+                  peer_id: peerId,
+                  peer_alias: typeof payload.peer_alias === "string" ? payload.peer_alias : undefined,
+                  seq: mediaStateSeq,
+                  state: {
+                    player_id: typeof payload.player_id === "string" ? payload.player_id : undefined,
+                    state: typeof payload.state === "string" ? payload.state : undefined,
+                    title: typeof payload.title === "string" ? payload.title : undefined,
+                    artist: typeof payload.artist === "string" ? payload.artist : undefined,
+                    volume_percent: typeof payload.volume_percent === "number" ? payload.volume_percent : undefined,
+                    muted: typeof payload.muted === "boolean" ? payload.muted : undefined,
+                    timestamp_ms: typeof payload.timestamp_ms === "number" ? payload.timestamp_ms : undefined,
+                  },
+                },
+              };
+            }
+          } else if (diag.kind === "remote_mirror_requested" && payload) {
             const sessionId = typeof payload.session_id === "string" ? payload.session_id : "";
             const peerId = typeof payload.peer_id === "string" ? payload.peer_id : "";
             const rawName = typeof payload.peer_name === "string" ? payload.peer_name.trim() : "";
@@ -710,22 +808,28 @@
                   updateFetchInFlight = false;
                 });
             }
-          } else if (
-            diag.kind === "remote_session" &&
-            payload &&
-            (payload.active === false || payload.phase === "idle" || payload.state === "idle")
-          ) {
-            if (typeof payload.session_id === "string" && payload.session_id) {
-              handledMirrorSessionIds.delete(payload.session_id);
+          } else if (diag.kind === "remote_session" && payload) {
+            if (payload.active === true) {
+              remoteSessionActive = true;
+            } else if (payload.active === false || payload.phase === "idle" || payload.state === "idle") {
+              remoteSessionActive = false;
+              if (typeof payload.session_id === "string" && payload.session_id) {
+                handledMirrorSessionIds.delete(payload.session_id);
+              }
+              if (payload.peer_id === "airplay") {
+                clearAirPlayMirrorSessions();
+              }
             }
-            if (payload.peer_id === "airplay") {
+          } else if (diag.kind === "airplay_status" && payload) {
+            airplayEventSeq += 1;
+            airplayEvent = { seq: airplayEventSeq, payload: payload as Partial<AirPlayStatus> };
+            if (payload.running === false) {
               clearAirPlayMirrorSessions();
             }
-          } else if (diag.kind === "airplay_status" && payload && payload.running === false) {
-            clearAirPlayMirrorSessions();
           } else if (diag.kind === "screen_state_changed" && payload && payload.state === "displays_updated") {
             displaysTick += 1;
           } else if (diag.kind === "screen_state_changed" && payload && payload.state === "idle") {
+            remoteSessionActive = false;
             if (typeof payload.session_id === "string" && payload.session_id) {
               handledMirrorSessionIds.delete(payload.session_id);
             }
@@ -740,7 +844,10 @@
           typeof ev.data === "object"
         ) {
           const rs = ev.data as Record<string, unknown>;
-          if (rs.active === false || rs.phase === "idle" || rs.state === "idle") {
+          if (rs.active === true) {
+            remoteSessionActive = true;
+          } else if (rs.active === false || rs.phase === "idle" || rs.state === "idle") {
+            remoteSessionActive = false;
             if (typeof rs.session_id === "string" && rs.session_id) {
               handledMirrorSessionIds.delete(rs.session_id);
             }
@@ -750,16 +857,32 @@
           }
         }
         if (isShelfInvalidation(ev)) shelfTick += 1;
+        if (ev.type === "invalidated" && ev.data && typeof ev.data === "object") {
+          const topic = (ev.data as { topic?: unknown }).topic;
+          if (topic === "clipboard" || topic === "activity") {
+            activityTick += 1;
+          } else if (topic === "transfers") {
+            transfersTick += 1;
+            refreshOffers();
+          }
+        }
         if (ev.type === "snapshot" || sec === "transfers" || ev.type === "transfers.changed") {
           if (ev.type === "transfers.changed") {
             const list = transfers.transfers?.transfers ?? [];
-            const sig = `${transfers.transfers?.active_count ?? 0}:${transfers.transfers?.terminal_count ?? 0}:${list.map((x) => `${x.transfer_id}:${x.phase}`).join(",")}`;
-            if (sig !== lastTransferSig) {
-              lastTransferSig = sig;
+            const phaseSig = `${transfers.transfers?.active_count ?? 0}:${transfers.transfers?.terminal_count ?? 0}:${list.map((x) => `${x.transfer_id}:${x.phase}`).join(",")}`;
+            const byteSig = `${phaseSig}|${list.map((x) => `${x.transferred}:${x.updated_ms}`).join(",")}`;
+            const activeCount = transfers.transfers?.active_count ?? 0;
+            if (phaseSig !== lastTransferPhaseSig || byteSig === lastTransferByteSig || activeCount === 0) {
               transfersTick += 1;
             }
+            refreshOffers();
+            lastTransferPhaseSig = phaseSig;
+            lastTransferByteSig = byteSig;
           } else {
             transfersTick += 1;
+            if (sec === "transfers") {
+              refreshOffers();
+            }
           }
         }
         if (ev.type === "snapshot" || sec === "activity" || ev.type === "activity.changed") {
@@ -883,11 +1006,14 @@
       isTauri() && !isTrayPanel
         ? listenSyncClip(() => {
             pushToast("已从托盘触发剪贴板同步", "info");
-            if (page === "activity") {
-              activityTick += 1;
-            }
+            activityTick += 1;
           })
         : null;
+    const unsubTrayError = isTauri()
+      ? listenTrayError((msg) => {
+          pushToast(msg, "error", 6000);
+        })
+      : null;
     const unsubLinkDetail = isTauri() ? subscribeLinkDetail() : null;
     let unsubNav: (() => void) | null = null;
     if (isTauri() && !isTrayPanel) {
@@ -913,6 +1039,7 @@
     return () => {
       stopped = true;
       refreshImpl = null;
+      refreshOffersImpl = null;
       if (coreHydrateTimer !== null) clearTimeout(coreHydrateTimer);
       if (updateProbeTimer !== null) clearTimeout(updateProbeTimer);
       if (typeof document !== "undefined") {
@@ -921,6 +1048,7 @@
       unsubVis?.();
       unsubTrayShown?.();
       unsubSyncClip?.();
+      unsubTrayError?.();
       unsubLinkDetail?.();
       unsubNav?.();
       unsubscribe();
@@ -978,6 +1106,8 @@
   const activeTransfers = $derived(
     transfers.transfers?.transfers.filter((t) => t.phase === "transferring" || t.phase === "verifying").length ?? 0,
   );
+  const pendingOffersCount = $derived(offers.offers.length);
+  const transfersBadgeCount = $derived(activeTransfers + pendingOffersCount);
   const inboxCount = $derived(inbox.inbox?.count ?? 0);
   const unreadActivityCount = $derived(
     (activity.activity?.messages.filter((m) => !m.read).length ?? 0) +
@@ -998,12 +1128,14 @@
       {input}
       {pairing}
       {transfers}
+      {offers}
       {settings}
       system={system.system}
       link={$linkState}
       linkDetail={$linkDetail}
       {api}
       onRefresh={refreshTray}
+      onOffersChanged={refreshOffersNow}
       onReconnect={handleReconnect}
       onRestartDaemon={handleRestartDaemon}
       onSystemRenamed={applySystemRenamed}
@@ -1038,7 +1170,7 @@
               {n.label}
               {#if n.id === "devices" && onlineCount > 0}<span class="cnt" aria-hidden="true">{onlineCount}</span>{/if}
               {#if n.id === "remote" && isRemoteSessionLive}<span class="dot ml-auto" data-state="online" title="远程桌面会话进行中" data-testid="remote-live-dot"></span>{/if}
-              {#if n.id === "transfers" && activeTransfers > 0}<span class="cnt" aria-hidden="true">{activeTransfers}</span>{/if}
+              {#if n.id === "transfers" && transfersBadgeCount > 0}<span class="cnt" aria-hidden="true">{transfersBadgeCount}</span>{/if}
               {#if n.id === "inbox" && inboxCount > 0}<span class="cnt" aria-hidden="true">{inboxCount}</span>{/if}
               {#if n.id === "activity" && unreadActivityCount > 0}<span class="cnt" aria-hidden="true">{unreadActivityCount}</span>{/if}
             </button>
@@ -1153,6 +1285,8 @@
               {input}
               {pairing}
               transfers={transfers.transfers}
+              {offers}
+              activity={activity.activity}
               inbox={inbox.inbox}
               link={$linkState}
               linkDetail={$linkDetail}
@@ -1160,6 +1294,19 @@
               onRemote={openRemote}
               onDevices={openDeviceDetail}
               onOpenPairing={openPairing}
+              onOffersChanged={refreshOffersNow}
+              onActivityChanged={() => {
+                activityTick += 1;
+                refreshTray();
+              }}
+              onTransfers={() => {
+                page = "transfers";
+                mobileNavOpen = false;
+              }}
+              onActivity={() => {
+                page = "activity";
+                mobileNavOpen = false;
+              }}
               onLayout={() => {
                 page = "layout";
                 mobileNavOpen = false;
@@ -1176,6 +1323,8 @@
             <Devices
               list={[...devices.byId.values()]}
               {api}
+              {mediaStates}
+              {airplayEvent}
               onRemote={openRemote}
               onOpenPairing={openPairing}
               initialDeviceId={pendingDeviceId}
@@ -1196,7 +1345,14 @@
               }}
             />
           {:else if page === "transfers" && api}
-            <Transfers data={transfers.transfers} devices={[...devices.byId.values()]} {api} {shelfTick} domainTick={transfersTick} />
+            <Transfers
+              data={transfers.transfers}
+              devices={[...devices.byId.values()]}
+              {api}
+              {shelfTick}
+              domainTick={transfersTick}
+              onOffersChanged={refreshOffersNow}
+            />
           {:else if page === "inbox" && api}
             <Inbox data={inbox.inbox} {api} />
           {:else if page === "activity" && api}
@@ -1209,7 +1365,6 @@
               devices={[...devices.byId.values()]}
               platform={system.system?.platform ?? null}
               {relayTick}
-              {updateTick}
               {updateEvent}
               initialTab={settingsInitialTab}
               onInitialTabConsumed={() => (settingsInitialTab = undefined)}

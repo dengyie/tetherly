@@ -3,6 +3,7 @@
   import type { Api } from "../lib/api/client";
   import { bytes, whenSecs } from "../lib/fmt";
   import { withToast } from "../lib/ui/toast";
+  import { revealInboxFile } from "../lib/shell/bridge";
   import { isTauri } from "../lib/transport/tauri";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import Icon from "../lib/ui/Icon.svelte";
@@ -39,7 +40,7 @@
 
   async function downloadInBrowser(name: string) {
     if (isTauri()) {
-      await run(name, () => api.openInboxDir(), "已在文件管理器打开收件箱目录");
+      await run(name, () => revealInboxFile(name), `已在文件管理器中定位 ${name}`);
       return;
     }
     busyName = name;

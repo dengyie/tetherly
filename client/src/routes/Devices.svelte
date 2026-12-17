@@ -7,15 +7,17 @@
     DisplayVirtualStatus,
     LinkPath,
     LocalActionDto,
+    MediaStateDto,
     PeerProfilePatch,
     RemoteActionDto,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import type { Transport } from "../lib/transport/transport";
   import { deviceDisplayName, effectiveAlias, validateDisplayName } from "../lib/stores/devices";
   import { normalizeDialRequest } from "../lib/pairing";
   import { supportsPhoneMirror } from "../lib/remote/phoneMirror";
   import { openPhoneMirrorWindow } from "../lib/shell/bridge";
-  import { pushToast, withToast } from "../lib/ui/toast";
+  import { pushToast, withAdminToast, withToast } from "../lib/ui/toast";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
   import EditableHeading from "../lib/ui/EditableHeading.svelte";
   import SideDrawer from "../lib/ui/SideDrawer.svelte";
@@ -28,6 +30,9 @@
   let {
     list,
     api,
+    transport = null,
+    mediaStates = undefined,
+    airplayEvent = undefined,
     onRemote,
     onOpenPairing,
     initialDeviceId = null,
@@ -35,6 +40,9 @@
   }: {
     list: Device[];
     api: Api;
+    transport?: Transport | null;
+    mediaStates?: Record<string, { peer_id: string; peer_alias?: string; state: Partial<MediaStateDto>; seq: number }>;
+    airplayEvent?: { seq: number; payload: Partial<AirPlayStatus> } | null;
     onRemote?: (peerId: string) => void;
     onOpenPairing?: (tab?: "scan" | "dial") => void;
     initialDeviceId?: string | null;
@@ -56,8 +64,15 @@
   let airplay = $state<AirPlayStatus | null>(null);
   let airplayBusy = $state(false);
   let airplayNameDraft = $state("");
+  let airplayBinaryPathDraft = $state("");
   let airplayNameSynced = $state(false);
-  const airplayRunning = $derived(Boolean(airplay?.running));
+  let airplayPathSynced = $state(false);
+
+  let fetchedMediaByPeer = $state<Record<string, MediaStateDto | null>>({});
+  let sseMediaByPeer = $state<Record<string, { state: Partial<MediaStateDto>; seq: number }>>({});
+  let standaloneMediaSeq = 0;
+  let mediaBusyPeer = $state<string | null>(null);
+  const queriedMediaPeers = new Set<string>();
 
   let virtualDisplay = $state<DisplayVirtualStatus | null>(null);
   let virtualDisplayBusy = $state(false);
@@ -160,15 +175,19 @@
     const args = newActionArgs.trim() ? newActionArgs.trim().split(/\s+/) : [];
     actionsBusy = true;
     try {
-      await withToast(async () => {
-        const rep = await api.addLocalAction({ id, name, command, args });
-        if (rep && Array.isArray(rep.actions)) localActionsList = rep.actions;
-        newActionId = "";
-        newActionName = "";
-        newActionCmd = "";
-        newActionArgs = "";
-        return rep;
-      }, `已添加本机动作：${name}`);
+      await withAdminToast(
+        async () => {
+          const rep = await api.addLocalAction({ id, name, command, args });
+          if (rep && Array.isArray(rep.actions)) localActionsList = rep.actions;
+          newActionId = "";
+          newActionName = "";
+          newActionCmd = "";
+          newActionArgs = "";
+          return rep;
+        },
+        `已添加本机动作：${name}`,
+        "添加本机快捷键动作",
+      );
     } finally {
       actionsBusy = false;
     }
@@ -178,11 +197,15 @@
     if (actionsBusy) return;
     actionsBusy = true;
     try {
-      await withToast(async () => {
-        const rep = await api.removeLocalAction(id);
-        if (rep && Array.isArray(rep.actions)) localActionsList = rep.actions;
-        return rep;
-      }, `已移除本机动作 ${id}`);
+      await withAdminToast(
+        async () => {
+          const rep = await api.removeLocalAction(id);
+          if (rep && Array.isArray(rep.actions)) localActionsList = rep.actions;
+          return rep;
+        },
+        `已移除本机动作 ${id}`,
+        "移除本机快捷键动作",
+      );
     } finally {
       actionsBusy = false;
     }
@@ -212,14 +235,39 @@
       .catch(() => {});
   });
 
+  function applyAirplayStatus(st: AirPlayStatus) {
+    airplay = st;
+    if (!airplayNameSynced && typeof st.service_name === "string") {
+      airplayNameDraft = st.service_name;
+      airplayNameSynced = true;
+    }
+    if (!airplayPathSynced && typeof st.binary_path === "string" && st.binary_path) {
+      airplayBinaryPathDraft = st.binary_path;
+      airplayPathSynced = true;
+    }
+  }
+
+  function applyAirplayEventPayload(payload: Partial<AirPlayStatus>) {
+    applyAirplayStatus({
+      available: Boolean(airplay?.available),
+      running: false,
+      service_name: airplayNameDraft.trim() || "Tetherly AirPlay",
+      frames_rx: 0,
+      width: 0,
+      height: 0,
+      ...airplay,
+      ...payload,
+    });
+  }
+
   async function loadAirplay(syncName = false) {
     try {
       const st = await api.airplayStatus();
-      airplay = st;
-      if ((!airplayNameSynced || syncName) && typeof st.service_name === "string") {
-        airplayNameDraft = st.service_name;
-        airplayNameSynced = true;
+      if (syncName) {
+        airplayNameSynced = false;
+        airplayPathSynced = false;
       }
+      applyAirplayStatus(st);
     } catch {
       // Keep non-blocking when sidecar endpoint is unavailable.
     }
@@ -231,35 +279,119 @@
     void refreshActionsPanel(false);
   });
 
+  let prevAirplayEventSeq = 0;
   $effect(() => {
-    if (!airplayRunning) return;
+    const ev = airplayEvent;
+    if (!ev || ev.seq === prevAirplayEventSeq) return;
+    prevAirplayEventSeq = ev.seq;
+    applyAirplayEventPayload(ev.payload);
+  });
+
+  $effect(() => {
+    if (airplayEvent !== undefined || !transport) return;
     let disposed = false;
-    let inFlight = false;
-    const timer = setInterval(() => {
-      if (disposed || inFlight) return;
-      inFlight = true;
-      void loadAirplay(false).finally(() => {
-        inFlight = false;
-      });
-    }, 2000);
+    const unsub = transport.subscribe(
+      null,
+      (ev) => {
+        if (disposed || ev.type !== "diagnostic" || !ev.data || typeof ev.data !== "object") return;
+        const diag = ev.data as { kind?: unknown; payload?: unknown };
+        const payload =
+          diag.payload && typeof diag.payload === "object"
+            ? (diag.payload as Record<string, unknown>)
+            : null;
+        if (!payload) return;
+        if (diag.kind === "airplay_status") {
+          applyAirplayEventPayload(payload as Partial<AirPlayStatus>);
+        } else if (diag.kind === "media_state_changed") {
+          const peerId = typeof payload.peer_id === "string" ? payload.peer_id : "";
+          if (!peerId) return;
+          standaloneMediaSeq += 1;
+          sseMediaByPeer = {
+            ...sseMediaByPeer,
+            [peerId]: {
+              seq: standaloneMediaSeq,
+              state: {
+                player_id: typeof payload.player_id === "string" ? payload.player_id : undefined,
+                state: typeof payload.state === "string" ? payload.state : undefined,
+                title: typeof payload.title === "string" ? payload.title : undefined,
+                artist: typeof payload.artist === "string" ? payload.artist : undefined,
+                volume_percent: typeof payload.volume_percent === "number" ? payload.volume_percent : undefined,
+                muted: typeof payload.muted === "boolean" ? payload.muted : undefined,
+                timestamp_ms: typeof payload.timestamp_ms === "number" ? payload.timestamp_ms : undefined,
+              },
+            },
+          };
+        }
+      },
+      () => {},
+    );
     return () => {
       disposed = true;
-      clearInterval(timer);
+      unsub();
     };
   });
+
+  $effect(() => {
+    if (typeof api.mediaState !== "function") return;
+    for (const d of trusted) {
+      if (!d.online || queriedMediaPeers.has(d.id)) continue;
+      queriedMediaPeers.add(d.id);
+      void api
+        .mediaState(d.id)
+        .then((rep) => {
+          if (rep && rep.state && typeof rep.state === "object") {
+            fetchedMediaByPeer = { ...fetchedMediaByPeer, [d.id]: rep.state };
+          }
+        })
+        .catch(() => {});
+    }
+  });
+
+  function mediaForPeer(peerId: string): Partial<MediaStateDto> | null {
+    const base = fetchedMediaByPeer[peerId];
+    const fromProp = mediaStates?.[peerId]?.state;
+    const fromLocal = sseMediaByPeer[peerId]?.state;
+    const overlay = fromProp ?? fromLocal;
+    if (!base && !overlay) return null;
+    return { ...(base ?? {}), ...(overlay ?? {}) };
+  }
+
+  async function sendPeerMedia(
+    peerId: string,
+    command: "play" | "pause" | "play_pause" | "prev" | "next" | "volume" | "toggle_mute",
+    volume?: number,
+  ) {
+    if (mediaBusyPeer === peerId || typeof api.sendMediaCommand !== "function") return;
+    mediaBusyPeer = peerId;
+    try {
+      const ok = await withToast(
+        () => api.sendMediaCommand({ peer: peerId, command, ...(volume !== undefined ? { volume } : {}) }),
+      );
+      if (ok && typeof api.mediaState === "function") {
+        const rep = await api.mediaState(peerId).catch(() => null);
+        if (rep?.state) {
+          fetchedMediaByPeer = { ...fetchedMediaByPeer, [peerId]: rep.state };
+        }
+      }
+    } finally {
+      mediaBusyPeer = null;
+    }
+  }
 
   async function handleStartAirplay() {
     if (airplayBusy) return;
     airplayBusy = true;
     try {
       const name = airplayNameDraft.trim();
+      const binPath = airplayBinaryPathDraft.trim();
       await withToast(async () => {
-        const st = await api.startAirplay(name ? { service_name: name } : {});
-        airplay = st;
-        if (typeof st.service_name === "string" && st.service_name) {
-          airplayNameDraft = st.service_name;
-          airplayNameSynced = true;
-        }
+        const st = await api.startAirplay({
+          ...(name ? { service_name: name } : {}),
+          ...(binPath ? { binary_path: binPath } : {}),
+        });
+        airplayNameSynced = false;
+        airplayPathSynced = false;
+        applyAirplayStatus(st);
       }, "AirPlay 2 接收器已启动");
     } finally {
       airplayBusy = false;
@@ -584,13 +716,20 @@
             aria-label="AirPlay 广播名称"
             class="input w-40"
             bind:value={airplayNameDraft}
-            disabled={airplayBusy || !binaryFound}
+            disabled={airplayBusy}
             placeholder="Tetherly AirPlay"
+          />
+          <input
+            aria-label="uxplay 可执行文件路径"
+            class="input w-48 mono"
+            bind:value={airplayBinaryPathDraft}
+            disabled={airplayBusy}
+            placeholder="可选：uxplay 路径"
           />
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            disabled={airplayBusy || !binaryFound}
+            disabled={airplayBusy || (!binaryFound && !airplayBinaryPathDraft.trim())}
             onclick={() => void handleStartAirplay()}
           >
             <Icon name="play" size={12} />启动 AirPlay
@@ -745,6 +884,79 @@
           <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => block(d)}>屏蔽</button>
           <button type="button" class="btn btn-sm btn-text btn-danger" disabled={busyIds.has(d.id)} onclick={() => (confirmForget = d)}>忘记</button>
         </div>
+        {#if d.online}
+          {@const ms = mediaForPeer(d.id)}
+          {#if ms}
+            {@const isPlaying = ms.state === "playing"}
+            {@const curVol = typeof ms.volume_percent === "number" ? ms.volume_percent : 50}
+            <div
+              class="mt-1.5 flex w-full flex-wrap items-center justify-between gap-2 border-t border-[var(--line-2)] pt-1.5 text-[11.5px]"
+              data-testid="device-media-bar"
+            >
+              <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                <span class="badge {isPlaying ? 'badge-ok' : ''} shrink-0">
+                  {isPlaying ? "播放中" : ms.state === "paused" ? "已暂停" : "已停止"}
+                </span>
+                <span class="truncate font-medium text-[var(--fg)]">
+                  {ms.title ? (ms.artist ? `${ms.title} — ${ms.artist}` : ms.title) : "正在播放媒体"}
+                </span>
+                <span class="mono shrink-0 text-[var(--muted)]">
+                  {ms.muted ? "静音" : `${curVol}%`}
+                </span>
+              </div>
+              <div class="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  class="icon"
+                  aria-label="上一曲 {deviceDisplayName(d)}"
+                  title="上一曲"
+                  disabled={mediaBusyPeer === d.id}
+                  onclick={() => void sendPeerMedia(d.id, "prev")}
+                ><Icon name="chevron-left" size={13} /></button>
+                <button
+                  type="button"
+                  class="icon"
+                  aria-label="{isPlaying ? '暂停' : '播放'} {deviceDisplayName(d)}"
+                  title={isPlaying ? "暂停" : "播放"}
+                  disabled={mediaBusyPeer === d.id}
+                  onclick={() => void sendPeerMedia(d.id, "play_pause")}
+                ><Icon name={isPlaying ? "pause" : "play"} size={13} /></button>
+                <button
+                  type="button"
+                  class="icon"
+                  aria-label="下一曲 {deviceDisplayName(d)}"
+                  title="下一曲"
+                  disabled={mediaBusyPeer === d.id}
+                  onclick={() => void sendPeerMedia(d.id, "next")}
+                ><Icon name="chevron-right" size={13} /></button>
+                <button
+                  type="button"
+                  class="icon"
+                  aria-label="降低音量 {deviceDisplayName(d)}"
+                  title="音量 -"
+                  disabled={mediaBusyPeer === d.id}
+                  onclick={() => void sendPeerMedia(d.id, "volume", Math.max(0, curVol - 10))}
+                ><Icon name="volume-down" size={13} /></button>
+                <button
+                  type="button"
+                  class="icon"
+                  aria-label="提高音量 {deviceDisplayName(d)}"
+                  title="音量 +"
+                  disabled={mediaBusyPeer === d.id}
+                  onclick={() => void sendPeerMedia(d.id, "volume", Math.min(100, curVol + 10))}
+                ><Icon name="volume-up" size={13} /></button>
+                <button
+                  type="button"
+                  class="icon {ms.muted ? 'text-[var(--err)]' : ''}"
+                  aria-label="静音切换 {deviceDisplayName(d)}"
+                  title={ms.muted ? "取消静音" : "静音"}
+                  disabled={mediaBusyPeer === d.id}
+                  onclick={() => void sendPeerMedia(d.id, "toggle_mute")}
+                ><Icon name="ban" size={13} /></button>
+              </div>
+            </div>
+          {/if}
+        {/if}
       </div>
     {/each}
   {/if}
