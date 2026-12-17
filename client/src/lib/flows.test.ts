@@ -15,13 +15,15 @@ import PairingModal from "../lib/ui/PairingModal.svelte";
 import { Api } from "./api/client";
 import { MockTransport } from "../lib/transport/mock";
 import type { TauriBridge } from "./transport/tauri";
+import { ApiError } from "./transport/transport";
 import type { Device, Snapshot } from "../lib/api/gen/api";
 import { initialDevices } from "./stores/devices";
 import { initialInput, peerName } from "./stores/input";
 import { initialPairing } from "./stores/pairing";
 import { initialSystem } from "./stores/system";
 import { DEVICE_ACTION, TOUCH_ACTION } from "./remote/phoneMirror";
-import { clearToasts } from "./ui/toast";
+import { clearToasts, toasts } from "./ui/toast";
+import { get } from "svelte/store";
 
 afterEach(() => {
   (globalThis as { __TAURI__?: unknown }).__TAURI__ = undefined;
@@ -172,6 +174,7 @@ describe("app flows over MockTransport", () => {
       if (path === "/api/v1/settings") return settings;
       if (path === "/api/v1/layout") return layout;
       if (path === "/api/v1/transfers") return { active_count: 0, terminal_count: 0, transfers: [], stats: {} };
+      if (path === "/api/v1/offers") return { count: 0, offers: [] };
       if (path === "/api/v1/inbox") return { count: 0, total_bytes: 0, files: [] };
       if (path === "/api/v1/activity") return { candidates: [], replies: [], messages: [], handoffs: [] };
       return {};
@@ -183,6 +186,7 @@ describe("app flows over MockTransport", () => {
         "/api/v1/activity",
         "/api/v1/inbox",
         "/api/v1/layout",
+        "/api/v1/offers",
         "/api/v1/settings",
         "/api/v1/transfers",
       ]),
@@ -1126,67 +1130,85 @@ describe("app flows over MockTransport", () => {
     await waitFor(() => expect(execMock).toHaveBeenCalledWith("copy"));
   });
 
-  it("Devices: AirPlay card offers 打开投屏小窗 and polls /api/v1/airplay every 2s while running", async () => {
-    vi.useFakeTimers();
-    try {
-      let framesRx = 12;
-      let running = true;
-      const mirrorOpens: Array<Record<string, unknown>> = [];
-      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
-        core: {
-          invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
-            if (cmd === "open_phone_mirror" && args) mirrorOpens.push(args);
-            return {} as T;
-          },
+  it("Devices: AirPlay card offers 打开投屏小窗 and updates via airplay_status SSE without 2s polling", async () => {
+    const mirrorOpens: Array<Record<string, unknown>> = [];
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "open_phone_mirror" && args) mirrorOpens.push(args);
+          return {} as T;
         },
-        event: {
-          listen: () => Promise.resolve(() => {}),
+      },
+      event: {
+        listen: () => Promise.resolve(() => {}),
+      },
+    };
+
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/airplay") {
+        return {
+          available: true,
+          running: true,
+          service_name: "LivingRoom",
+          rtp_port: 5000,
+          frames_rx: 12,
+          width: 1170,
+          height: 2532,
+        };
+      }
+      return {};
+    });
+
+    const view = render(Devices, { list: [], api: new Api(t), transport: t });
+    const openBtn = await screen.findByRole("button", { name: /打开投屏小窗/ });
+    expect(screen.getByText("12")).toBeTruthy();
+
+    await fireEvent.click(openBtn);
+    expect(mirrorOpens).toHaveLength(1);
+    expect(mirrorOpens[0]).toMatchObject({
+      peerId: "airplay",
+      peerName: "LivingRoom",
+      width: 1170,
+      height: 2532,
+      autoAttach: true,
+    });
+
+    t.emit({
+      id: 2,
+      type: "diagnostic",
+      data: {
+        kind: "airplay_status",
+        payload: {
+          available: true,
+          running: true,
+          service_name: "LivingRoom",
+          rtp_port: 5000,
+          frames_rx: 24,
+          width: 1170,
+          height: 2532,
         },
-      };
+      },
+    });
+    await waitFor(() => expect(screen.getByText("24")).toBeTruthy());
 
-      const t = new MockTransport((method, path) => {
-        if (method === "GET" && path === "/api/v1/airplay") {
-          return {
-            available: true,
-            running,
-            service_name: "LivingRoom",
-            rtp_port: 5000,
-            frames_rx: framesRx,
-            width: 1170,
-            height: 2532,
-          };
-        }
-        return {};
-      });
-
-      const view = render(Devices, { list: [], api: new Api(t) });
-      await vi.advanceTimersByTimeAsync(10);
-      const openBtn = screen.getByRole("button", { name: /打开投屏小窗/ });
-      expect(screen.getByText("12")).toBeTruthy();
-
-      await fireEvent.click(openBtn);
-      expect(mirrorOpens).toHaveLength(1);
-      expect(mirrorOpens[0]).toMatchObject({
-        peerId: "airplay",
-        peerName: "LivingRoom",
-        width: 1170,
-        height: 2532,
-        autoAttach: true,
-      });
-
-      framesRx = 24;
-      await vi.advanceTimersByTimeAsync(2050);
-      expect(screen.getByText("24")).toBeTruthy();
-
-      running = false;
-      await vi.advanceTimersByTimeAsync(2050);
-      const callsBeforeUnmount = t.calls.filter((c) => c.path === "/api/v1/airplay").length;
-      await vi.advanceTimersByTimeAsync(4100);
-      expect(t.calls.filter((c) => c.path === "/api/v1/airplay").length).toBe(callsBeforeUnmount);
-      view.unmount();
-    } finally {
-      vi.useRealTimers();
-    }
+    t.emit({
+      id: 3,
+      type: "diagnostic",
+      data: {
+        kind: "airplay_status",
+        payload: {
+          available: true,
+          running: false,
+          service_name: "LivingRoom",
+          frames_rx: 24,
+          width: 1170,
+          height: 2532,
+        },
+      },
+    });
+    await waitFor(() => expect(screen.getByText("未启动")).toBeTruthy());
+    expect(t.calls.filter((c) => c.path === "/api/v1/airplay")).toHaveLength(1);
+    view.unmount();
   });
 
   it("PhoneMirror: handles AirPlay connect/reconnect without startRemoteSession, disables drag-drop, shows mode banner, and cleans up on teardown", async () => {
@@ -2662,16 +2684,20 @@ describe("app flows over MockTransport", () => {
     }
   });
 
-  it("PairingModal tries all comma-separated addrs + relay candidates on dial failure", async () => {
+  it("PairingModal tries all comma-separated addrs + device_id fallback (never raw relay) and warns on relay mismatch", async () => {
     const dialed: string[] = [];
     const t = new MockTransport((method, path, body) => {
+      if (method === "GET" && path === "/api/v1/relay/status") {
+        return { enabled: false, connected: false, addr: "", has_token: false };
+      }
       if (method === "POST" && path === "/api/v1/pairing/dial") {
-        const addr = (body as { addr?: string })?.addr ?? "";
-        dialed.push(addr);
-        if (addr !== "198.51.100.7:45718") {
-          throw new Error(`unreachable: ${addr}`);
+        const b = (body as { addr?: string | null; peer?: string | null }) ?? {};
+        const target = b.addr ?? b.peer ?? "";
+        dialed.push(target);
+        if (target !== "tdev_relay_peer_1") {
+          throw new Error(`unreachable: ${target}`);
         }
-        return { ok: true, peer: "peer-new" };
+        return { ok: true, addr: "relay:tdev_relay_peer_1" };
       }
       return {};
     });
@@ -2680,7 +2706,13 @@ describe("app flows over MockTransport", () => {
       props: {
         open: true,
         initialTab: "dial",
-        prefill: { addrs: "10.0.0.1, 10.0.0.2", port: "45717", pin: "12345678", relay: "198.51.100.7:45718" },
+        prefill: {
+          addrs: "10.0.0.1, 10.0.0.2",
+          port: "45717",
+          pin: "12345678",
+          relay: "relay+tls://198.51.100.7:45718",
+          device_id: "tdev_relay_peer_1",
+        },
         devices: initialDevices(),
         pairing: initialPairing(),
         link: "live",
@@ -2688,9 +2720,10 @@ describe("app flows over MockTransport", () => {
       },
     });
 
+    expect(await screen.findByText(/本机盲中继未启用/)).toBeTruthy();
     const submit = await screen.findByRole("button", { name: /配对连接|发起连接|拨号/ });
     await fireEvent.click(submit);
-    await waitFor(() => expect(dialed).toEqual(["10.0.0.1:45717", "10.0.0.2:45717", "198.51.100.7:45718"]));
+    await waitFor(() => expect(dialed).toEqual(["10.0.0.1:45717", "10.0.0.2:45717", "tdev_relay_peer_1"]));
     view.unmount();
   });
 
@@ -3033,6 +3066,574 @@ describe("app flows over MockTransport", () => {
       Object.defineProperty(window, "innerWidth", { value: prevW, configurable: true });
       location.hash = prevHash;
       (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
+
+  it("App shell: refreshes offers when transfers.changed has unchanged counts, includes offers in badge, handles clipboard invalidation, tray-error toast, and screen_state_changed idle", async () => {
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    const snap = snapshot([device("d1", "Peer-1")]);
+    let offerCalls = 0;
+    let clipCalls = 0;
+    let currentOffers = [
+      {
+        transfer_id: "off-1",
+        filename: "spec.pdf",
+        total_bytes: 1024,
+        resume_from: 0,
+        source: "peer",
+        peer: "d1",
+        peer_alias: "Peer-1",
+        size: 1024,
+        sha256: "abc",
+        timestamp_ms: 1000,
+        offered_ms: 1000,
+      },
+    ];
+    let remoteActive = true;
+
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "link_state") return "live" as T;
+          if (cmd === "daemon_info") return { port: 45716 } as T;
+          if (cmd === "api") {
+            const path = String(args?.path ?? "");
+            if (path === "/api/v1/system") return { status: 200, body: snap.system } as T;
+            if (path === "/api/v1/devices") return { status: 200, body: snap.devices } as T;
+            if (path === "/api/v1/pairing") return { status: 200, body: snap.pairing } as T;
+            if (path === "/api/v1/input") return { status: 200, body: snap.input } as T;
+            if (path === "/api/v1/offers") {
+              offerCalls += 1;
+              return { status: 200, body: { count: currentOffers.length, offers: currentOffers, auto_accept_trusted: false } } as T;
+            }
+            if (path === "/api/v1/transfers") {
+              return {
+                status: 200,
+                body: { active_count: 1, terminal_count: 0, transfers: [], stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 } },
+              } as T;
+            }
+            if (path === "/api/v1/activity") {
+              return { status: 200, body: { candidates: [], replies: [], messages: [], handoffs: [] } } as T;
+            }
+            if (path === "/api/v1/clip/status") {
+              clipCalls += 1;
+              return { status: 200, body: { inbound_count: clipCalls, outbound_count: 0, bytes: 12 } } as T;
+            }
+            if (path === "/api/v1/clip") {
+              return { status: 200, body: { kind: "text", text: "" } } as T;
+            }
+            if (path.startsWith("/api/v1/clip/history")) {
+              return { status: 200, body: { total: 0, entries: [] } } as T;
+            }
+            if (path === "/api/v1/remote/session") {
+              return { status: 200, body: { active: remoteActive, peer_id: remoteActive ? "d1" : undefined } } as T;
+            }
+            return { status: 200, body: {} } as T;
+          }
+          return {} as T;
+        },
+      },
+      event: {
+        listen(event, handler) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    location.hash = "";
+    const view = render(App);
+
+    const transfersBtn = await screen.findByRole("button", { name: /^传输/ });
+    await waitFor(() => expect(transfersBtn.textContent).toContain("1"));
+    expect(screen.getByTestId("remote-live-dot")).toBeTruthy();
+
+    for (const h of listeners.get("tetherly://event") ?? []) {
+      h({
+        payload: {
+          seq: 2,
+          type: "transfers.changed",
+          data: {
+            active_count: 1,
+            terminal_count: 0,
+            transfers: [{ transfer_id: "t1", peer: "d1", direction: "inbound", filename: "a.bin", total: 100, transferred: 50, speed_bps: 10, phase: "transferring", error: null, started_ms: 0, updated_ms: 1 }],
+            stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 },
+          },
+        },
+      });
+    }
+    await waitFor(() => expect(transfersBtn.textContent).toContain("2"));
+
+    const offersBefore = offerCalls;
+    currentOffers = [
+      ...currentOffers,
+      {
+        transfer_id: "off-2",
+        filename: "notes.txt",
+        total_bytes: 128,
+        resume_from: 0,
+        source: "peer",
+        peer: "d1",
+        peer_alias: "Peer-1",
+        size: 128,
+        sha256: "def",
+        timestamp_ms: 1001,
+        offered_ms: 1001,
+      },
+    ];
+    // Second transfers.changed keeps active_count=1 and terminal_count=0 unchanged -> must still refresh offers
+    for (const h of listeners.get("tetherly://event") ?? []) {
+      h({
+        payload: {
+          seq: 3,
+          type: "transfers.changed",
+          data: {
+            active_count: 1,
+            terminal_count: 0,
+            transfers: [{ transfer_id: "t1", peer: "d1", direction: "inbound", filename: "a.bin", total: 100, transferred: 80, speed_bps: 10, phase: "transferring", error: null, started_ms: 0, updated_ms: 2 }],
+            stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 },
+          },
+        },
+      });
+    }
+    await waitFor(() => expect(offerCalls).toBeGreaterThan(offersBefore));
+    await waitFor(() => expect(transfersBtn.textContent).toContain("3"));
+
+    // invalidated clipboard bumps activityTick and refreshes Activity clipboard tab
+    await fireEvent.click(screen.getByRole("button", { name: /动态/ }));
+    await fireEvent.click(await screen.findByRole("tab", { name: "剪贴板同步" }));
+    await waitFor(() => expect(clipCalls).toBeGreaterThanOrEqual(1));
+    const clipBefore = clipCalls;
+    for (const h of listeners.get("tetherly://event") ?? []) {
+      h({ payload: { seq: 4, type: "invalidated", data: { topic: "clipboard" } } });
+    }
+    await waitFor(() => expect(clipCalls).toBeGreaterThan(clipBefore));
+
+    // tray-error event surfaces toast
+    for (const h of listeners.get("tetherly://tray-error") ?? []) {
+      h({ payload: "托盘动作失败：权限不足" });
+    }
+    await waitFor(() => expect(screen.getByText("托盘动作失败：权限不足")).toBeTruthy());
+
+    // screen_state_changed idle clears remote-live-dot
+    remoteActive = false;
+    for (const h of listeners.get("tetherly://event") ?? []) {
+      h({ payload: { seq: 5, type: "diagnostic", data: { kind: "screen_state_changed", payload: { state: "idle" } } } });
+    }
+    await waitFor(() => expect(screen.queryByTestId("remote-live-dot")).toBeNull());
+    view.unmount();
+  });
+
+  it("Tray panel: renders pending file offers and handles Accept/Reject", async () => {
+    const prevHash = location.hash;
+    location.hash = "#tray";
+    try {
+      const offerList = [
+        {
+          transfer_id: "off-tray-1",
+          filename: "photo.jpg",
+          total_bytes: 2048,
+          resume_from: 0,
+          source: "peer",
+          peer: "d1",
+          peer_alias: "手机",
+          size: 2048,
+          sha256: "aaa",
+          timestamp_ms: 1000,
+          offered_ms: 1000,
+        },
+      ];
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/offers") {
+          return { count: offerList.length, offers: offerList, auto_accept_trusted: false };
+        }
+        return { ok: true };
+      });
+      const view = render(App, { transport: t });
+      t.setLinkState("live");
+      t.emit({ id: 1, type: "snapshot", data: snapshot([device("d1", "Phone")]) });
+
+      const card = await screen.findByTestId("tray-offers");
+      expect(card.textContent).toContain("photo.jpg");
+      await fireEvent.click(screen.getByRole("button", { name: "接收" }));
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/offers/accept", body: { id: "off-tray-1" } }),
+      );
+      await fireEvent.click(screen.getByRole("button", { name: "拒绝" }));
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/offers/reject", body: { id: "off-tray-1" } }),
+      );
+      view.unmount();
+    } finally {
+      location.hash = prevHash;
+    }
+  });
+
+  it("Activity: fetches pending handoffs via ?status=pending and handles Open/Copy/Dismiss directly on all tab", async () => {
+    const handoffStatuses = new Map<string, string>([
+      ["h1", "pending"],
+      ["h2", "pending"],
+    ]);
+    const t = new MockTransport((method, path, body) => {
+      const currentHandoffs = [
+        {
+          id: "h1",
+          sender_id: "d1",
+          sender_alias: "Pixel",
+          url: "https://example.com/doc",
+          title: "Design Doc",
+          status: (handoffStatuses.get("h1") ?? "pending") as "pending" | "opened" | "dismissed",
+          received_ms: 1000,
+          opened_ms: handoffStatuses.get("h1") === "opened" ? 1050 : null,
+        },
+        {
+          id: "h2",
+          sender_id: "d1",
+          sender_alias: "Pixel",
+          url: "https://example.com/spec",
+          title: "API Spec",
+          status: (handoffStatuses.get("h2") ?? "pending") as "pending" | "opened" | "dismissed",
+          received_ms: 1001,
+          opened_ms: null,
+        },
+      ];
+      if (method === "GET" && path === "/api/v1/handoff/inbox?status=pending") {
+        const entries = currentHandoffs
+          .filter((e) => e.status === "pending")
+          .map((e) => ({
+            id: e.id,
+            url: e.url,
+            title: e.title,
+            peer: e.sender_id,
+            peer_alias: e.sender_alias,
+            status: e.status,
+            created_ms: e.received_ms,
+          }));
+        return { total: entries.length, returned: entries.length, entries };
+      }
+      if (method === "GET" && path === "/api/v1/activity") {
+        return { candidates: [], replies: [], messages: [], handoffs: currentHandoffs };
+      }
+      if (method === "POST" && (path === "/api/v1/handoff/inbox/open" || path === "/api/v1/handoff/inbox/dismiss")) {
+        const id = (body as { id?: string })?.id ?? "";
+        if (id) handoffStatuses.set(id, path.endsWith("open") ? "opened" : "dismissed");
+        return { ok: true };
+      }
+      return { candidates: [], replies: [], messages: [], handoffs: [] };
+    });
+
+    const api = new Api(t);
+    const view = render(Activity, {
+      props: {
+        data: {
+          candidates: [],
+          replies: [],
+          messages: [],
+          handoffs: [
+            {
+              id: "h1",
+              sender_id: "d1",
+              sender_alias: "Pixel",
+              url: "https://example.com/doc",
+              title: "Design Doc",
+              status: "pending",
+              received_ms: 1000,
+              opened_ms: null,
+            },
+            {
+              id: "h2",
+              sender_id: "d1",
+              sender_alias: "Pixel",
+              url: "https://example.com/spec",
+              title: "API Spec",
+              status: "pending",
+              received_ms: 1001,
+              opened_ms: null,
+            },
+          ],
+        },
+        devices: [device("d1", "Pixel")],
+        api,
+      },
+    });
+
+    await fireEvent.click(screen.getByRole("tab", { name: /消息与接力/ }));
+    await waitFor(() => expect(t.calls.some((c) => c.path === "/api/v1/handoff/inbox?status=pending")).toBe(true));
+    await fireEvent.click(screen.getByRole("tab", { name: "全部动态" }));
+    expect(screen.getAllByTestId("handoff-row")[0].textContent).toContain("https://example.com/doc");
+
+    await fireEvent.click(screen.getAllByTestId("handoff-copy-btn")[0]);
+    await fireEvent.click(screen.getAllByTestId("handoff-open-btn")[0]);
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/handoff/inbox/open", body: { id: "h1" } }),
+    );
+    await waitFor(() => expect(screen.getAllByTestId("handoff-dismiss-btn")).toHaveLength(1));
+    await fireEvent.click(screen.getAllByTestId("handoff-dismiss-btn")[0]);
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/handoff/inbox/dismiss", body: { id: "h2" } }),
+    );
+    expect(t.calls.filter((c) => c.path === "/api/v1/activity").length).toBeGreaterThanOrEqual(2);
+    expect(t.calls.filter((c) => c.path === "/api/v1/handoff/inbox?status=pending").length).toBeGreaterThanOrEqual(3);
+    view.unmount();
+  });
+
+  it("Transfers: Tauri submitDirectSend delegates to stage_send_files + POST /api/v1/transfers/client and clears sendPath", async () => {
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    const stagedCalls: string[][] = [];
+    try {
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+        core: {
+          invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === "stage_send_files") {
+              const paths = (args?.paths as string[]) ?? [];
+              stagedCalls.push(paths);
+              return [{ name: "report.zip", staged_rel: "staged_0", size: 42 }] as T;
+            }
+            return {} as T;
+          },
+        },
+        event: {
+          listen: () => Promise.resolve(() => {}),
+        },
+      };
+
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/offers") return { count: 0, offers: [], auto_accept_trusted: false };
+        if (method === "GET" && path === "/api/v1/shelf") return { total: 0, entries: [] };
+        if (method === "GET" && path === "/api/v1/inbox") return { count: 0, files: [] };
+        if (method === "GET" && path === "/api/v1/outbox") return { total: 0, returned: 0, entries: [] };
+        if (method === "GET" && path === "/api/v1/policy/auto-accept") return { enabled: false };
+        return { ok: true };
+      });
+      const d1 = device("d1", "Peer-1", { online: true });
+      const view = render(Transfers, {
+        props: {
+          data: { active_count: 0, terminal_count: 0, transfers: [], stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 } },
+          devices: [d1],
+          api: new Api(t),
+        },
+      });
+
+      const input = screen.getByLabelText("本机文件路径") as HTMLInputElement;
+      await fireEvent.input(input, { target: { value: "C:\\temp\\report.zip" } });
+      await fireEvent.click(screen.getByRole("button", { name: "发送路径" }));
+
+      await waitFor(() => expect(stagedCalls).toEqual([["C:\\temp\\report.zip"]]));
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/transfers/client",
+          body: { name: "report.zip", staged_rel: "staged_0", peer: "d1" },
+        }),
+      );
+      expect(t.calls.some((c) => c.path === "/api/v1/send")).toBe(false);
+      await waitFor(() => expect(input.value).toBe(""));
+      view.unmount();
+    } finally {
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
+
+  it("Devices & Diagnostics: handles media_state_changed SSE + media commands and shows Chinese Admin 403 error message", async () => {
+    const t = new MockTransport((method, path) => {
+      if ((method === "POST" && path === "/api/v1/action/local") || (method === "PATCH" && path === "/api/v1/diagnostics/log-level")) {
+        throw new ApiError(403, "forbidden", "admin token required");
+      }
+      if (method === "GET" && path === "/api/v1/media/state") {
+        return { peer: "d1", title: "Midnight Rain", artist: "Artist", state: "playing", volume: 55, muted: false };
+      }
+      if (method === "GET" && path === "/api/v1/diagnostics") {
+        return { ok: true, event_seq: 1, legacy_routes: [] };
+      }
+      if (method === "GET" && path.startsWith("/api/v1/diagnostics/logs")) return { lines: [] };
+      if (method === "GET" && path === "/api/v1/diagnostics/log-level") return { filter: "info", baseline: "info" };
+      return { ok: true };
+    });
+
+    const d1 = device("d1", "Desktop-1", { online: true });
+    const devView = render(Devices, {
+      props: {
+        list: [d1],
+        api: new Api(t),
+        transport: t,
+        mediaStates: {
+          d1: { peer_id: "d1", state: { title: "Song One", artist: "Band", state: "paused", volume_percent: 40, muted: false }, seq: 1 },
+        },
+      },
+    });
+
+    const bar = await screen.findByTestId("device-media-bar");
+    expect(bar.textContent).toContain("Song One");
+    await fireEvent.click(screen.getByLabelText("播放 Desktop-1"));
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/media/command", body: { peer: "d1", command: "play_pause" } }),
+    );
+
+    // Admin 403 on action/local
+    await fireEvent.input(screen.getByLabelText("本机动作 ID"), { target: { value: "lock" } });
+    await fireEvent.input(screen.getByLabelText("本机动作命令"), { target: { value: "rundll32" } });
+    await fireEvent.click(screen.getByRole("button", { name: "添加本机动作" }));
+    await waitFor(() => expect(get(toasts).some((m) => m.type === "error" && m.message.includes("api.token"))).toBe(true));
+    devView.unmount();
+    clearToasts();
+
+    const diagView = render(Diagnostics, { props: { api: new Api(t) } });
+    await fireEvent.input(screen.getByLabelText("日志过滤器"), { target: { value: "debug" } });
+    const applyLogBtn = screen.getByRole("button", { name: "应用" }) as HTMLButtonElement;
+    await waitFor(() => expect(applyLogBtn.disabled).toBe(false));
+    await fireEvent.click(applyLogBtn);
+    await waitFor(() => expect(get(toasts).some((m) => m.type === "error" && m.message.includes("api.token"))).toBe(true));
+    diagView.unmount();
+  });
+
+  it("Overview: shows actionable offers/handoffs card and preserves copy link & relay_token warning for >213B and >858B URIs", async () => {
+    const longUri = `tetherly://pair?addrs=${"192.168.100.1,".repeat(14)}192.168.100.2&pin=123456&device_id=dev_123456&relay=relay%2Btls%3A%2F%2Frelay.example.com%3A45721&relay_token=tok_secret`;
+    const hugeUri = `tetherly://pair?addrs=${"192.168.100.1,".repeat(65)}192.168.100.2&pin=123456&relay_token=tok_secret`;
+    expect(new TextEncoder().encode(longUri).length).toBeGreaterThan(213);
+    expect(new TextEncoder().encode(longUri).length).toBeLessThanOrEqual(858);
+    expect(new TextEncoder().encode(hugeUri).length).toBeGreaterThan(858);
+
+    let grantUri = longUri;
+    const t = new MockTransport((method, path) => {
+      if (method === "POST" && path === "/api/v1/pairing/pin/rotate") {
+        return { pin: "123456", expires_in_secs: 120, pair_uri: grantUri };
+      }
+      return { ok: true };
+    });
+
+    const dState = initialDevices();
+    const view = render(Overview, {
+      props: {
+        devices: dState,
+        system: initialSystem(),
+        input: initialInput(),
+        pairing: initialPairing(),
+        offers: {
+          count: 1,
+          auto_accept_trusted: false,
+          offers: [
+            {
+              transfer_id: "ov-off-1",
+              filename: "archive.zip",
+              total_bytes: 512,
+              resume_from: 0,
+              source: "peer",
+              peer: "d1",
+              size: 512,
+              sha256: "x",
+              timestamp_ms: 100,
+              offered_ms: 100,
+            },
+          ],
+        },
+        activity: {
+          candidates: [],
+          replies: [],
+          messages: [],
+          handoffs: [
+            {
+              id: "ov-h1",
+              sender_id: "d1",
+              sender_alias: "d1",
+              url: "https://tetherly.dev",
+              title: "Docs",
+              status: "pending",
+              received_ms: 100,
+              opened_ms: null,
+            },
+          ],
+        },
+        api: new Api(t),
+      },
+    });
+
+    const issues = screen.getByTestId("overview-actionable-issues");
+    expect(issues.textContent).toContain("archive.zip");
+    expect(issues.textContent).toContain("Docs");
+    await fireEvent.click(screen.getByRole("button", { name: "接收" }));
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/offers/accept", body: { id: "ov-off-1" } }),
+    );
+
+    await fireEvent.click(screen.getByRole("button", { name: "生成 PIN" }));
+    await waitFor(() => expect(screen.getByLabelText("手机扫码配对二维码")).toBeTruthy());
+    expect(screen.getByTestId("pair-qr-relay-token-warning")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "复制配对链接" })).toBeTruthy();
+
+    grantUri = hugeUri;
+    await fireEvent.click(screen.getByRole("button", { name: "轮换" }));
+    await waitFor(() => expect(screen.getByTestId("pair-qr-fallback")).toBeTruthy());
+    expect(screen.getByTestId("pair-qr-relay-token-warning")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "复制配对链接" })).toBeTruthy();
+    view.unmount();
+  });
+
+  it("PhoneMirror: routes CJK punctuation via text input, exposes sensitivity sliders + APP_SWITCH in portrait, and suppresses release_all on toolbar blur", async () => {
+    const prevHash = location.hash;
+    const prevW = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 360, configurable: true });
+    location.hash = "#phone-mirror&peer=phone-1&name=Phone&attach=1";
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_phone",
+            peer_id: "phone-1",
+            allow_control: true,
+            codec: "rgba",
+            rx_frames: 1,
+            rx_bytes: 100,
+            message: "streaming",
+            timestamp_ms: 1,
+          };
+        }
+        return { ok: true, sent: 1 };
+      });
+      t.setLinkState("live");
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      await waitFor(() => expect((screen.getByRole("button", { name: "切换上一应用" }) as HTMLButtonElement).disabled).toBe(false));
+
+      // Portrait moreOpen exposes wheel and drag sensitivity sliders
+      await fireEvent.click(screen.getByTestId("mirror-more-btn"));
+      expect(screen.getByLabelText("滚轮滑动灵敏度")).toBeTruthy();
+      expect(screen.getByLabelText("鼠标拖拽滑动灵敏度")).toBeTruthy();
+
+      // Bottom toolbar APP_SWITCH button sends DEVICE_ACTION.APP_SWITCH (11)
+      await fireEvent.click(screen.getByRole("button", { name: "切换上一应用" }));
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/remote/session/input",
+          body: { events: [{ kind: "device_action", action: DEVICE_ACTION.APP_SWITCH }] },
+        }),
+      );
+
+      // Non-composing CJK punctuation on stage reaches text input
+      const stage = view.container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      expect(stage).toBeTruthy();
+      await fireEvent.keyDown(stage, { key: "，", code: "Comma" });
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/remote/session/input",
+          body: { events: [{ kind: "text", text: "，" }] },
+        }),
+      );
+
+      // Toolbar pointerdown + focusout(relatedTarget: null) suppresses spurious release_all
+      const callsBeforeBlur = t.calls.length;
+      const toolbar = screen.getByRole("toolbar", { name: "手机硬件与导航按键" });
+      await fireEvent.pointerDown(toolbar);
+      await fireEvent.focusOut(stage, { relatedTarget: null });
+      expect(t.calls.slice(callsBeforeBlur).some((c) => JSON.stringify(c.body).includes("release_all"))).toBe(false);
+      view.unmount();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: prevW, configurable: true });
+      location.hash = prevHash;
     }
   });
 });

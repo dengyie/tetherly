@@ -2,7 +2,7 @@
   import type { AutoAcceptPolicyDto, Device, FileOffers, Outbox, Shelf, ShelfItem, Transfers } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { bytes, whenMs } from "../lib/fmt";
-  import { pushToast, withToast } from "../lib/ui/toast";
+  import { pushToast, withAdminToast, withToast } from "../lib/ui/toast";
   import { listenFileDrops, type DropPosition } from "../lib/shelf";
   import { pickSendFiles, stageSendFiles } from "../lib/shell/bridge";
   import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
@@ -21,12 +21,14 @@
     api,
     shelfTick = 0,
     domainTick = 0,
+    onOffersChanged,
   }: {
     data: Transfers | null;
     devices?: Device[];
     api: Api;
     shelfTick?: number;
     domainTick?: number;
+    onOffersChanged?: () => void;
   } = $props();
 
   const onlinePeers = $derived(devices.filter((d) => d.trusted && !d.blocked && d.online));
@@ -152,12 +154,12 @@
     );
   }
 
-  async function sendNativePaths(paths: string[]) {
-    if (disposed || paths.length === 0 || sending) return;
+  async function sendNativePaths(paths: string[]): Promise<boolean> {
+    if (disposed || paths.length === 0 || sending) return false;
     sending = true;
     try {
       const staged = await stageSendFiles(paths);
-      if (disposed) return;
+      if (disposed) return false;
       let okCount = 0;
       const errors: string[] = [];
       for (const item of staged) {
@@ -181,8 +183,16 @@
         }
         await loadAll();
       }
+      return okCount > 0 && errors.length === 0;
     } catch (e) {
-      if (!disposed) pushToast(e instanceof Error ? e.message : String(e), "error", 5000);
+      if (!disposed) {
+        const raw = e instanceof Error ? e.message : String(e);
+        const msg = /allowlist/i.test(raw)
+          ? "出于安全策略限制，桌面端请点击「选择文件…」或直接将文件拖入此区域授权后再发送。"
+          : raw;
+        pushToast(msg, "error", 5500);
+      }
+      return false;
     } finally {
       sending = false;
     }
@@ -226,14 +236,28 @@
   async function submitDirectSend() {
     const path = sendPath.trim();
     if (disposed || !path || sending) return;
+    if (isTauri()) {
+      const sent = await sendNativePaths([path]);
+      if (!disposed && sent) {
+        sendPath = "";
+      }
+      return;
+    }
     sending = true;
-    await withToast(async () => {
-      await api.sendFile({ path, peer: sendPeer || undefined });
-      if (disposed) return;
-      sendPath = "";
-      await loadAll();
-    }, "已发起文件发送");
-    sending = false;
+    try {
+      await withAdminToast(
+        async () => {
+          await api.sendFile({ path, peer: sendPeer || undefined });
+          if (disposed) return;
+          sendPath = "";
+          await loadAll();
+        },
+        "已发起文件发送",
+        "直接发送本机路径文件",
+      );
+    } finally {
+      sending = false;
+    }
   }
 
   async function sendClientFiles(files: File[]) {
@@ -266,6 +290,7 @@
       if (accept) await api.acceptOffer({ all: true });
       else await api.rejectOffer({ all: true });
       await loadAll();
+      onOffersChanged?.();
     }, accept ? `已接收 ${list.length} 个传入文件` : `已拒绝 ${list.length} 个传入文件`);
   }
 
@@ -295,12 +320,14 @@
     run(`acc:${id}`, async () => {
       await api.acceptOffer({ id });
       await loadAll();
+      onOffersChanged?.();
     }, `已接收 ${filename}`);
 
   const rejectOffer = (id: string, filename: string) =>
     run(`rej:${id}`, async () => {
       await api.rejectOffer({ id });
       await loadAll();
+      onOffersChanged?.();
     }, `已拒绝 ${filename}`);
 
   const resendOutbox = (id: string, filename: string) =>
@@ -396,7 +423,7 @@
     <FileDropzone
       maxSizeMb={MAX_INLINE_TRANSFER_MB}
       disabled={sending}
-      hint={isTauri() ? "拖拽或点击选择文件（≤ 16 MiB 直传，大文件请填上方本机路径自动分片缓存）" : "拖拽或点击选择文件上传（单文件上限 16 MiB）"}
+      hint={isTauri() ? "拖拽或点击选择文件（≤ 16 MiB 快捷直传；大文件请点击上方「选择文件…」或直接拖入此处发送）" : "拖拽或点击选择文件上传（单文件上限 16 MiB）"}
       onfiles={(accepted) => void sendClientFiles(accepted)}
       onreject={(rej) => pushToast(`${rej[0].name} 超过 16 MiB 直传上限`, "warning")}
     />

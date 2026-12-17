@@ -63,7 +63,27 @@
   let dialPinEl: HTMLInputElement | undefined = $state();
   let dialBusy = $state(false);
   let prefillPeerName = $state("");
+  let relayMismatchWarning = $state<string | null>(null);
   let dialedTargetOnSubmit = $state<string | null>(null);
+
+  async function verifyPrefillRelay(expectedRelay: string) {
+    if (link !== "live" || typeof api.relayStatus !== "function") {
+      relayMismatchWarning = null;
+      return;
+    }
+    try {
+      const rs = await api.relayStatus();
+      if (!rs.enabled) {
+        relayMismatchWarning = `配对链接指定了盲中继（${expectedRelay}），但本机盲中继未启用；若直连失败请在「设置 → 网络」启用同一中继服务器。`;
+      } else if ((rs.addr ?? "").trim() !== expectedRelay) {
+        relayMismatchWarning = `配对链接指定的中继为 ${expectedRelay}，与本机当前配置（${rs.addr?.trim() || "未填写"}）不一致；跨网中继配对要求双方使用同一中继。`;
+      } else {
+        relayMismatchWarning = null;
+      }
+    } catch {
+      relayMismatchWarning = null;
+    }
+  }
 
   // Baseline ALL trusted (non-blocked) peer IDs so an already-paired offline device
   // waking up never falsely triggers "已成功配对并连接".
@@ -154,7 +174,13 @@
       wasOpen = true;
       lastAppliedPrefill = curPrefill;
       const hasPrefill = Boolean(
-        curPrefill && (curPrefill.addrs || curPrefill.port || curPrefill.pin || curPrefill.name || curPrefill.relay),
+        curPrefill &&
+          (curPrefill.addrs ||
+            curPrefill.port ||
+            curPrefill.pin ||
+            curPrefill.name ||
+            curPrefill.relay ||
+            curPrefill.device_id),
       );
       const targetTab = hasPrefill || initialTab === "dial" ? "dial" : "scan";
       tab = targetTab;
@@ -179,15 +205,22 @@
         );
       }
       if (hasPrefill && curPrefill) {
-        dialCandidateTargets = parsePairDialTargets(curPrefill.addrs, curPrefill.port, curPrefill.relay);
-        dialTarget = dialCandidateTargets[0] ?? buildPairDialTarget(curPrefill.addrs, curPrefill.port);
+        dialCandidateTargets = parsePairDialTargets(curPrefill.addrs, curPrefill.port, curPrefill.device_id);
+        dialTarget = dialCandidateTargets[0] ?? buildPairDialTarget(curPrefill.addrs, curPrefill.port, curPrefill.device_id);
         dialPin = curPrefill.pin?.trim() ?? "";
         prefillPeerName = curPrefill.name?.trim() ?? "";
+        const expectedRelay = curPrefill.relay?.trim() ?? "";
+        if (expectedRelay) {
+          void verifyPrefillRelay(expectedRelay);
+        } else {
+          relayMismatchWarning = null;
+        }
       } else if (openingFresh) {
         dialCandidateTargets = [];
         dialTarget = "";
         dialPin = "";
         prefillPeerName = "";
+        relayMismatchWarning = null;
       }
       if (targetTab === "scan" && link === "live") {
         void ensurePinArmed();
@@ -202,6 +235,7 @@
       dialTarget = "";
       dialPin = "";
       prefillPeerName = "";
+      relayMismatchWarning = null;
       dialedTargetOnSubmit = null;
     }
   });
@@ -489,6 +523,10 @@
                     <path d={qrSvg.path} fill="currentColor" />
                   </svg>
                 </div>
+              {:else if pinGrant?.pair_uri}
+                <div class="text-xs text-[var(--muted)]" data-testid="pairing-modal-qr-fallback">
+                  配对链接过长，无法生成二维码图形；请点击下方「复制配对链接」分享给对端设备。
+                </div>
               {/if}
 
               <div class="flex items-center justify-center gap-2">
@@ -601,6 +639,9 @@
                 输入对端局域网 / EasyTier 地址（如 10.126.126.13）及对方屏幕上显示的 8 位 PIN。
               {/if}
             </div>
+            {#if relayMismatchWarning}
+              <AlertBanner tone="warning" title="中继配置提示" description={relayMismatchWarning} />
+            {/if}
             <div class="flex flex-wrap gap-2">
               <input
                 aria-label="弹窗对端地址或设备 ID"

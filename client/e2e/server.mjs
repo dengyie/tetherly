@@ -89,51 +89,97 @@ const snapshot = {
   input: { seat: "local", channel_open: false, peer: null, role: null, cursor_here: true },
 };
 
-const activity = {
-  candidates: [
+let activity = createActivity();
+let pendingOffers = createOffers();
+
+function createOffers() {
+  return [
     {
-      id: "c1",
+      transfer_id: "o1",
+      filename: "invoice.pdf",
+      total_bytes: 4096,
+      resume_from: 0,
       source: "d1",
-      app_id: "com.bank",
-      app_name: "Bank",
-      uid: "42",
-      title: "Your login code",
-      has_otp: true,
-      created_ms: Date.now() - 5000,
-      expires_ms: Date.now() + 60000,
-      actions: ["open"],
-    },
-  ],
-  replies: [],
-  messages: [
-    {
-      id: "m1",
       peer: "d1",
-      direction: "inbound",
-      text: "hello from e2e",
-      timestamp_ms: Date.now() - 1000,
-      read: false,
+      peer_alias: "E2E-WIN",
+      size: 4096,
+      sha256: "abc",
+      timestamp_ms: Date.now() - 3000,
+      offered_ms: Date.now() - 3000,
     },
-  ],
-  handoffs: [
-    {
-      id: "h1",
-      sender_id: "d1",
-      sender_alias: "E2E-WIN",
-      url: "https://example.test/page",
-      title: "a page",
-      status: "pending",
-      received_ms: Date.now() - 2000,
-      opened_ms: null,
-    },
-  ],
-};
+  ];
+}
+
+function createActivity() {
+  return {
+    candidates: [
+      {
+        id: "c1",
+        source: "d1",
+        app_id: "com.bank",
+        app_name: "Bank",
+        uid: "42",
+        title: "Your login code",
+        has_otp: true,
+        created_ms: Date.now() - 5000,
+        expires_ms: Date.now() + 60000,
+        actions: ["open"],
+      },
+    ],
+    replies: [],
+    messages: [
+      {
+        id: "m1",
+        peer: "d1",
+        direction: "inbound",
+        text: "hello from e2e",
+        timestamp_ms: Date.now() - 1000,
+        read: false,
+      },
+    ],
+    handoffs: [
+      {
+        id: "h1",
+        sender_id: "d1",
+        sender_alias: "E2E-WIN",
+        url: "https://example.test/page",
+        title: "a page",
+        status: "pending",
+        received_ms: Date.now() - 2000,
+        opened_ms: null,
+      },
+    ],
+  };
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}
 
 let seq = 1;
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
   const p = url.pathname;
+
+  if (p === "/__e2e/reset" && req.method === "POST") {
+    activity = createActivity();
+    pendingOffers = createOffers();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
 
   if (p === "/api/v1/events") {
     res.writeHead(200, {
@@ -251,6 +297,65 @@ const server = http.createServer((req, res) => {
   if (p === "/api/v1/display/virtual") {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ active: false, policy: { enabled: true, allow_hosting: true, allow_remote_extend: true, max_resolution_width: 3840, max_resolution_height: 2160, max_fps: 60, idle_timeout_secs: 300, allowed_groups: [], allowed_tags: [], allowed_types: [] }, timestamp_ms: 1 }));
+    return;
+  }
+  if (p === "/api/v1/offers" && req.method === "GET") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ count: pendingOffers.length, auto_accept_trusted: false, offers: pendingOffers }));
+    return;
+  }
+  if ((p === "/api/v1/offers/accept" || p === "/api/v1/offers/reject") && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const accepted = p.endsWith("/accept");
+    const targetId = body?.id;
+    const matched = body?.all ? pendingOffers : pendingOffers.filter((o) => o.transfer_id === targetId);
+    pendingOffers = body?.all ? [] : pendingOffers.filter((o) => o.transfer_id !== targetId);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        accepted,
+        accepted_count: accepted ? matched.length : 0,
+        rejected_count: accepted ? 0 : matched.length,
+        total_evaluated: matched.length,
+        decisions: matched.map((o) => ({
+          accepted,
+          action: accepted ? "accept" : "reject",
+          transfer_id: o.transfer_id,
+          peer: o.peer,
+          filename: o.filename,
+          total_bytes: o.total_bytes,
+          resume_from: 0,
+          timestamp_ms: Date.now(),
+        })),
+      }),
+    );
+    return;
+  }
+  if (p === "/api/v1/handoff/inbox" && req.method === "GET") {
+    const statusFilter = url.searchParams.get("status");
+    const entries = activity.handoffs
+      .filter((h) => !statusFilter || h.status === statusFilter)
+      .map((h) => ({
+        id: h.id,
+        from_peer: h.sender_id,
+        from_alias: h.sender_alias,
+        url: h.url,
+        title: h.title,
+        status: h.status,
+        received_at_ms: h.received_ms,
+      }));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ count: entries.length, entries }));
+    return;
+  }
+  if ((p === "/api/v1/handoff/inbox/open" || p === "/api/v1/handoff/inbox/dismiss") && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const nextStatus = p.endsWith("/open") ? "opened" : "dismissed";
+    activity.handoffs = activity.handoffs.map((h) =>
+      h.id === body?.id ? { ...h, status: nextStatus, opened_ms: nextStatus === "opened" ? Date.now() : h.opened_ms } : h,
+    );
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, id: body?.id ?? "", status: nextStatus }));
     return;
   }
   if (p === "/api/v1/action/local" || p === "/api/v1/action/history") {

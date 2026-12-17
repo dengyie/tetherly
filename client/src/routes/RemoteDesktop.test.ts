@@ -1555,4 +1555,51 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       vi.useRealTimers();
     }
   });
+
+  it("routes non-composing CJK punctuation keys to text events and suppresses release_all blur when clicking toolbar", async () => {
+    stubCanvas2D();
+    const session = makeSession();
+    const transport = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/remote/session") return session;
+      if (method === "GET" && path === "/api/v1/screen/displays") return { active_display_id: 0, displays: [], switches_count: 0, last_switch_us: 0 };
+      if (method === "GET" && path === "/api/v1/screen") return makeScreenStatus();
+      return { ok: true, sent: 1 };
+    });
+    let sentFrame = false;
+    transport.fetchFrame = (_a, _t, signal) => {
+      if (!sentFrame) {
+        sentFrame = true;
+        return Promise.resolve(makeRgbaPacket(1, 1280, 720));
+      }
+      return new Promise((resolve) => {
+        signal?.addEventListener("abort", () => resolve(null), { once: true });
+      });
+    };
+    transport.setLinkState("live");
+
+    const { container, unmount } = render(RemoteDesktop, {
+      props: { devices: [peerDevice], api: new Api(transport), transport },
+    });
+    let canvas!: HTMLCanvasElement;
+    await waitFor(() => {
+      canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      expect(canvas).toBeTruthy();
+    });
+
+    await fireEvent.keyDown(canvas, { key: "，", code: "Comma" });
+    await waitFor(() =>
+      expect(transport.calls).toContainEqual({
+        method: "POST",
+        path: "/api/v1/remote/session/input",
+        body: { events: [{ kind: "text", text: "，" }] },
+      }),
+    );
+
+    const callsBeforeBlur = transport.calls.length;
+    const fullscreenBtn = screen.getByRole("button", { name: "全屏" });
+    await fireEvent.pointerDown(fullscreenBtn);
+    await fireEvent.focusOut(canvas, { relatedTarget: null });
+    expect(transport.calls.slice(callsBeforeBlur).some((c) => JSON.stringify(c.body).includes("release_all"))).toBe(false);
+    unmount();
+  });
 });

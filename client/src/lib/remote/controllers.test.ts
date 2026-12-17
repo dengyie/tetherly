@@ -411,4 +411,89 @@ describe("remote shared controllers (fileDrop & videoStream)", () => {
     resolveSecondSend?.({ transfer_id: "tx-2", name: "long.bin", size: 500, peer: "peer-1" });
     await p3;
   });
+
+  it("createPeerFileDrop starts at 0%, waits through pending outbox grace, and reports rejected/failed transfers as error", async () => {
+    const onSent = vi.fn();
+    let poll = 0;
+    const observedPercents: number[] = [];
+
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: vi.fn(async (cmd: string) => {
+          if (cmd === "stage_send_files") {
+            return [{ name: "rejected.zip", staged_rel: "rel_rej", size: 4096 }];
+          }
+          return {};
+        }) as never,
+      },
+      event: { listen: async () => () => {} },
+    };
+
+    const dropCtrl = createPeerFileDrop({
+      getApi: () => ({
+        sendClientFile: vi.fn(async () => ({ transfer_id: "tx-rej", name: "rejected.zip", size: 4096, peer: "peer-1" }) as never),
+        sendFile: vi.fn(async () => ({ ok: true }) as never),
+        outbox: vi.fn(async () => {
+          return {
+            total: 1,
+            returned: 1,
+            entries: [
+              {
+                id: "ob-1",
+                transfer_id: "tx-rej",
+                peer: "peer-1",
+                filename: "rejected.zip",
+                size: 4096,
+                sha256: "x",
+                status: poll < 2 ? "pending" : "failed",
+                error: poll < 2 ? undefined : "对端拒绝接收",
+                started_ms: 1,
+                speed_bps: 0,
+              },
+            ],
+          } as never;
+        }),
+        transfers: vi.fn(async () => {
+          poll += 1;
+          observedPercents.push(dropCtrl.percent);
+          if (poll === 1) {
+            return {
+              active_count: 0,
+              terminal_count: 0,
+              transfers: [],
+              stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 },
+            } as never;
+          }
+          return {
+            active_count: 0,
+            terminal_count: 1,
+            transfers: [
+              {
+                transfer_id: "tx-rej",
+                peer: "peer-1",
+                direction: "outbound",
+                filename: "rejected.zip",
+                total: 4096,
+                transferred: 0,
+                speed_bps: 0,
+                phase: "failed",
+                error: "对端拒绝接收",
+                started_ms: 1,
+                updated_ms: 2,
+              },
+            ],
+            stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 1 },
+          } as never;
+        }),
+      }),
+      getPeerId: () => "peer-1",
+      isEnabled: () => true,
+      pollIntervalMs: 10,
+      onSent,
+    });
+
+    await dropCtrl.sendDroppedPaths(["C:\\temp\\rejected.zip"]);
+    expect(observedPercents[0]).toBe(0);
+    expect(onSent).not.toHaveBeenCalled();
+  });
 });

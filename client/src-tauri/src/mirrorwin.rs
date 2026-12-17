@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use tauri::{Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
 pub const MIRROR_LABEL: &str = "phone-mirror";
-const DEFAULT_CHROME_HEIGHT_PX: f64 = 84.0;
+const DEFAULT_CHROME_HEIGHT_PX: f64 = 76.0;
 const MIRROR_PEER_CHANNEL: &str = "tetherly://mirror-peer";
 
 static OPEN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -196,6 +196,7 @@ pub fn build_mirror_hash(peer_id: &str, peer_name: Option<&str>, auto_attach: bo
 }
 
 /// Physical pixel rectangle for monitor bounds clamping.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalBounds {
     pub x: i32,
@@ -208,6 +209,7 @@ pub struct PhysicalBounds {
 /// logical `(target_w, target_h)` at `scale` while keeping its center anchored
 /// and clamping directly against monitor physical bounds (only clamping `>= 0`
 /// when no monitor is returned).
+#[cfg(any(windows, test))]
 pub fn centered_resize_origin_px(
     old_pos_px: (i32, i32),
     old_size_px: (u32, u32),
@@ -242,6 +244,33 @@ pub fn centered_resize_origin_px(
     (clamped_x.round() as i32, clamped_y.round() as i32)
 }
 
+/// Clamp requested logical `(width, height)` against both hard window limits
+/// `(240..=1600, 260..=1200)` and the current monitor's logical bounds so
+/// multi-monitor DPI mixes never push the floating window off-screen.
+pub fn clamp_logical_size_to_monitor(
+    width: f64,
+    height: f64,
+    monitor_size_px: Option<(u32, u32)>,
+    scale: f64,
+) -> (f64, f64) {
+    let safe_scale = if scale.is_finite() {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    let (mon_max_w, mon_max_h) = match monitor_size_px {
+        Some((mw, mh)) if mw > 0 && mh > 0 => (
+            ((f64::from(mw) / safe_scale) * 0.96).clamp(240.0, 1600.0),
+            ((f64::from(mh) / safe_scale) * 0.94).clamp(260.0, 1200.0),
+        ),
+        _ => (1600.0, 1200.0),
+    };
+    (
+        width.clamp(240.0, mon_max_w),
+        height.clamp(260.0, mon_max_h),
+    )
+}
+
 fn resize_keeping_center<R: Runtime>(
     w: &tauri::WebviewWindow<R>,
     width: f64,
@@ -258,30 +287,71 @@ fn resize_keeping_center<R: Runtime>(
         .or_else(|| mon.as_ref().map(|m| m.scale_factor()))
         .unwrap_or(1.0)
         .max(0.5);
-    if let (Ok(pos), Ok(size)) = (w.outer_position(), w.inner_size()) {
-        let bounds = mon.as_ref().map(|m| {
-            let mp = m.position();
-            let ms = m.size();
-            PhysicalBounds {
-                x: mp.x,
-                y: mp.y,
-                width: ms.width,
-                height: ms.height,
+    let monitor_px = mon.as_ref().map(|m| {
+        let ms = m.size();
+        (ms.width, ms.height)
+    });
+    let (w_clamped, h_clamped) = clamp_logical_size_to_monitor(width, height, monitor_px, scale);
+
+    #[cfg(windows)]
+    {
+        let pos_opt = if let (Ok(pos), Ok(size)) = (w.outer_position(), w.inner_size()) {
+            let bounds = mon.as_ref().map(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                PhysicalBounds {
+                    x: mp.x,
+                    y: mp.y,
+                    width: ms.width,
+                    height: ms.height,
+                }
+            });
+            Some(centered_resize_origin_px(
+                (pos.x, pos.y),
+                (size.width, size.height),
+                (w_clamped, h_clamped),
+                scale,
+                bounds,
+            ))
+        } else {
+            None
+        };
+
+        if let Ok(raw) = w.hwnd() {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+            };
+            let hwnd = HWND(raw.0);
+            let phys_w = (w_clamped * scale).round().clamp(1.0, 16384.0) as i32;
+            let phys_h = (h_clamped * scale).round().clamp(1.0, 16384.0) as i32;
+            let (x, y, flags) = match pos_opt {
+                Some((px, py)) => (px, py, SWP_NOZORDER | SWP_NOACTIVATE),
+                None => (0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+            };
+            if unsafe { SetWindowPos(hwnd, None, x, y, phys_w, phys_h, flags) }.is_ok() {
+                return Ok(());
             }
-        });
-        let (new_x, new_y) = centered_resize_origin_px(
-            (pos.x, pos.y),
-            (size.width, size.height),
-            (width, height),
-            scale,
-            bounds,
-        );
-        let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-            new_x, new_y,
-        )));
-    }
-    w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(width, height)))
+        }
+
+        if let Some((new_x, new_y)) = pos_opt {
+            let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                new_x, new_y,
+            )));
+        }
+        w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            w_clamped, h_clamped,
+        )))
         .map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(windows))]
+    {
+        w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            w_clamped, h_clamped,
+        )))
+        .map_err(|e| e.to_string())
+    }
 }
 
 fn build_mirror_window(
@@ -341,7 +411,19 @@ pub async fn open_phone_mirror(
     let attach = auto_attach.unwrap_or(false);
     let src_w = width.unwrap_or(0);
     let src_h = height.unwrap_or(0);
-    let (win_w, win_h) = compute_mirror_window_size(src_w, src_h, DEFAULT_CHROME_HEIGHT_PX);
+    let (raw_w, raw_h) = compute_mirror_window_size(src_w, src_h, DEFAULT_CHROME_HEIGHT_PX);
+    let (win_w, win_h) = match app.primary_monitor().ok().flatten() {
+        Some(mon) => {
+            let ms = mon.size();
+            clamp_logical_size_to_monitor(
+                raw_w,
+                raw_h,
+                Some((ms.width, ms.height)),
+                mon.scale_factor(),
+            )
+        }
+        None => clamp_logical_size_to_monitor(raw_w, raw_h, None, 1.0),
+    };
     let title = match clean_name.as_deref() {
         Some(n) => format!("{n} · Tetherly"),
         None => "Phone Mirror · Tetherly".to_string(),
@@ -382,18 +464,16 @@ pub async fn open_phone_mirror(
 }
 
 /// Resize the floating phone mirror window while keeping its logical center
-/// anchored.
+/// anchored and clamping to the active monitor bounds.
 #[tauri::command]
 pub fn resize_phone_mirror(app: tauri::AppHandle, width: f64, height: f64) -> Result<(), String> {
     if !width.is_finite() || !height.is_finite() {
         return Err("width and height must be finite numbers".to_string());
     }
-    let w_clamped = width.clamp(240.0, 1600.0);
-    let h_clamped = height.clamp(260.0, 1200.0);
     let Some(win) = app.get_webview_window(MIRROR_LABEL) else {
         return Ok(());
     };
-    resize_keeping_center(&win, w_clamped, h_clamped)
+    resize_keeping_center(&win, width, height)
 }
 
 /// Toggle whether the floating phone mirror window stays above other windows.
@@ -428,6 +508,30 @@ mod tests {
         assert_eq!(compute_mirror_window_size(0, 0, 84.0), (360.0, 824.0));
         assert_eq!(compute_mirror_window_size(0, 1920, 84.0), (360.0, 824.0));
         assert_eq!(compute_mirror_window_size(1080, 0, -20.0), (360.0, 740.0));
+        assert_eq!(
+            compute_mirror_window_size(0, 0, DEFAULT_CHROME_HEIGHT_PX),
+            (360.0, 816.0)
+        );
+        assert_eq!(
+            compute_mirror_window_size(1080, 2400, DEFAULT_CHROME_HEIGHT_PX),
+            (324.0, 796.0)
+        );
+    }
+
+    #[test]
+    fn clamp_logical_size_respects_monitor_bounds() {
+        // 1366x768 @ 1x caps height below 722 and preserves >=240x260 lower floor.
+        let (w, h) = clamp_logical_size_to_monitor(1000.0, 950.0, Some((1366, 768)), 1.0);
+        assert!((w - 1000.0).abs() < 0.01);
+        assert!((h - 768.0 * 0.94).abs() < 0.01);
+        assert_eq!(
+            clamp_logical_size_to_monitor(100.0, 100.0, Some((1366, 768)), 1.0),
+            (240.0, 260.0)
+        );
+        // 3840x2160 @ 2x -> 1920x1080 logical -> capped at global 1600x1015.2
+        let (w4k, h4k) = clamp_logical_size_to_monitor(2000.0, 1200.0, Some((3840, 2160)), 2.0);
+        assert!((w4k - 1600.0).abs() < 0.01);
+        assert!((h4k - 1080.0 * 0.94).abs() < 0.01);
     }
 
     #[test]

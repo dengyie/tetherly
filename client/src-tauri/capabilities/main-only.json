@@ -1,0 +1,17 @@
+{
+  "$schema": "gen/schemas/desktop-schema.json",
+  "identifier": "main-only",
+  "description": "Privileged shell controls (daemon service restart, local log reads, autostart, fullscreen, shell prefs, external HTTPS links, inbox reveal) restricted strictly to the main window.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-restart-daemon-service",
+    "allow-read-local-logs",
+    "allow-set-autostart",
+    "allow-set-fullscreen",
+    "allow-set-shell-prefs",
+    "allow-open-external-url",
+    "allow-reveal-inbox-file"
+  ]
+}

@@ -520,11 +520,11 @@ pub fn notice_for(
         "activity.changed" => {
             // Collect identities of items worth surfacing THIS frame. Ids
             // may be absent in degenerate payloads: fall back to content
-            // identity (text/url) so malformed entries still dedup by value.
-            let id_of = |x: &serde_json::Value, alt: &str| -> String {
+            // identity (`text`/`url`) so malformed entries still dedup by value.
+            let id_of = |x: &serde_json::Value, prefix: &str, field: &str| -> String {
                 match x["id"].as_str() {
-                    Some(id) => format!("{alt}:{id}"),
-                    None => format!("{alt}:~{}", x[alt]),
+                    Some(id) if !id.is_empty() => format!("{prefix}:{id}"),
+                    _ => format!("{prefix}:~{}", x[field]),
                 }
             };
             let mut fresh_msgs: Vec<&serde_json::Value> = Vec::new();
@@ -534,7 +534,7 @@ pub fn notice_for(
                 .unwrap_or(&[])
             {
                 if m["read"] == false {
-                    let key = id_of(m, "msg");
+                    let key = id_of(m, "msg", "text");
                     if seen.insert(key) {
                         fresh_msgs.push(m);
                     }
@@ -546,8 +546,8 @@ pub fn notice_for(
                 .map(Vec::as_slice)
                 .unwrap_or(&[])
             {
-                if h["opened_ms"].is_null() {
-                    let key = id_of(h, "hand");
+                if h["status"].as_str() == Some("pending") && h["opened_ms"].is_null() {
+                    let key = id_of(h, "hand", "url");
                     if seen.insert(key) {
                         fresh_handoffs.push(h);
                     }
@@ -570,6 +570,50 @@ pub fn notice_for(
         }
         _ => None,
     }
+}
+
+/// Build an OS notification banner when genuinely new pending incoming file
+/// offers arrive (`GET /api/v1/offers`), deduplicated across republishes by
+/// [`NoticeSeen`].
+pub fn offer_notice_for(data: &serde_json::Value, seen: &mut NoticeSeen) -> Option<Notice> {
+    let offers = data["offers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut fresh: Vec<&serde_json::Value> = Vec::new();
+    for o in offers {
+        if o["expired"].as_bool() == Some(true) {
+            continue;
+        }
+        let key = match o["transfer_id"].as_str() {
+            Some(id) if !id.is_empty() => format!("offer:{id}"),
+            _ => format!("offer:~{}:{}", o["peer"], o["filename"]),
+        };
+        if seen.insert(key) {
+            fresh.push(o);
+        }
+    }
+    if fresh.is_empty() {
+        return None;
+    }
+    let body = if fresh.len() == 1 {
+        let o = fresh[0];
+        let from = o["peer_alias"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| o["peer"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("对端设备");
+        let name = o["filename"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("文件");
+        format!("{from} 请求发送：{name}")
+    } else {
+        format!("{} 个待接收文件请求", fresh.len())
+    };
+    Some(Notice {
+        title: "Tetherly".into(),
+        body,
+    })
 }
 
 #[cfg(test)]
@@ -884,7 +928,7 @@ mod tests {
                 {"id": "m1", "read": false, "text": "hi"},
                 {"id": "m2", "read": true, "text": "old"}
             ],
-            "handoffs": [{"id": "h1", "opened_ms": null, "url": "https://x"}]
+            "handoffs": [{"id": "h1", "status": "pending", "opened_ms": null, "url": "https://x"}]
         });
         let mut seen = NoticeSeen::new();
         let n = notice_for(false, "activity.changed", &data, &mut seen).expect("unread exists");
@@ -892,7 +936,7 @@ mod tests {
         // Everything read/opened: silent.
         let quiet = json!({
             "messages": [{"id": "m1", "read": true}],
-            "handoffs": [{"id": "h1", "opened_ms": 123}]
+            "handoffs": [{"id": "h1", "status": "opened", "opened_ms": 123}]
         });
         assert!(notice_for(false, "activity.changed", &quiet, &mut seen).is_none());
         // Unrelated events never notify.
@@ -912,7 +956,7 @@ mod tests {
                     {"id": "m1", "read": false, "text": "hi"},
                     extra
                 ],
-                "handoffs": [{"id": "h1", "opened_ms": null, "url": "https://x"}]
+                "handoffs": [{"id": "h1", "status": "pending", "opened_ms": null, "url": "https://x"}]
             })
         };
         let mut seen = NoticeSeen::new();
@@ -963,13 +1007,80 @@ mod tests {
         let new_hand = json!({
             "messages": [{"id": "m1", "read": false}],
             "handoffs": [
-                {"id": "h1", "opened_ms": 999, "url": "u"},
-                {"id": "h2", "opened_ms": null, "url": "u2"}
+                {"id": "h1", "status": "opened", "opened_ms": 999, "url": "u"},
+                {"id": "h2", "status": "pending", "opened_ms": null, "url": "u2"}
             ]
         });
         let n = notice_for(false, "activity.changed", &new_hand, &mut seen)
             .expect("new handoff notifies");
         assert_eq!(n.body, "1 个待打开的接续");
+    }
+
+    #[test]
+    fn activity_dismissed_and_rejected_handoffs_do_not_notify() {
+        let mut seen = NoticeSeen::new();
+        let data = json!({
+            "messages": [],
+            "handoffs": [
+                {"id": "h-dis", "status": "dismissed", "opened_ms": null, "url": "https://a"},
+                {"id": "h-rej", "status": "rejected", "opened_ms": null, "url": "https://b"}
+            ]
+        });
+        assert!(notice_for(false, "activity.changed", &data, &mut seen).is_none());
+
+        let with_pending = json!({
+            "messages": [],
+            "handoffs": [
+                {"id": "h-dis", "status": "dismissed", "opened_ms": null, "url": "https://a"},
+                {"id": "h-rej", "status": "rejected", "opened_ms": null, "url": "https://b"},
+                {"id": "h-pend", "status": "pending", "opened_ms": null, "url": "https://c"}
+            ]
+        });
+        let n = notice_for(false, "activity.changed", &with_pending, &mut seen)
+            .expect("pending handoff notifies once");
+        assert_eq!(n.body, "1 个待打开的接续");
+        assert!(notice_for(false, "activity.changed", &with_pending, &mut seen).is_none());
+    }
+
+    #[test]
+    fn activity_id_fallback_distinguishes_distinct_texts_and_urls() {
+        let mut seen = NoticeSeen::new();
+        let frame = json!({
+            "messages": [
+                {"read": false, "text": "hello"},
+                {"read": false, "text": "world"}
+            ],
+            "handoffs": [
+                {"status": "pending", "opened_ms": null, "url": "https://one.example"},
+                {"status": "pending", "opened_ms": null, "url": "https://two.example"}
+            ]
+        });
+        let n = notice_for(false, "activity.changed", &frame, &mut seen).expect("both items count");
+        assert_eq!(n.body, "2 条新消息，2 个待打开的接续");
+        assert!(notice_for(false, "activity.changed", &frame, &mut seen).is_none());
+    }
+
+    #[test]
+    fn offer_notice_deduplicates_pending_offers() {
+        let mut seen = NoticeSeen::new();
+        let single = json!({
+            "offers": [
+                {"transfer_id": "tx-1", "filename": "photo.png", "peer": "p1", "peer_alias": "Pixel 9"}
+            ]
+        });
+        let n1 = offer_notice_for(&single, &mut seen).expect("single offer notifies");
+        assert_eq!(n1.body, "Pixel 9 请求发送：photo.png");
+        assert!(offer_notice_for(&single, &mut seen).is_none());
+
+        let more = json!({
+            "offers": [
+                {"transfer_id": "tx-1", "filename": "photo.png", "peer": "p1", "peer_alias": "Pixel 9"},
+                {"transfer_id": "tx-2", "filename": "a.zip", "peer": "p1"},
+                {"transfer_id": "tx-3", "filename": "b.zip", "peer": "p2"}
+            ]
+        });
+        let n2 = offer_notice_for(&more, &mut seen).expect("two new offers notify");
+        assert_eq!(n2.body, "2 个待接收文件请求");
     }
 
     #[test]

@@ -6,6 +6,7 @@ export type PairingDialPrefill = {
   pin?: string;
   name?: string;
   relay?: string;
+  device_id?: string;
 };
 
 export function normalizeDialRequest(rawTarget: string, rawPin: string): DialRequest {
@@ -46,13 +47,15 @@ export function formatPairAddress(addr: string, port?: string | null): string {
 }
 
 /**
- * Parse all comma-separated candidate `addrs` (+ optional `port` and `relay` fallback)
+ * Parse all comma-separated candidate `addrs` (+ optional `port` and `deviceId` fallback)
  * into deduplicated dial targets in preference order.
+ * Raw relay server URLs (`relay+tls://...`) are intentionally excluded because
+ * `/api/v1/pairing/dial` dials a peer's `DeviceId` via the relay rather than the relay URL itself.
  */
 export function parsePairDialTargets(
   addrs?: string | null,
   port?: string | null,
-  relay?: string | null,
+  deviceId?: string | null,
 ): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -66,25 +69,30 @@ export function parsePairDialTargets(
   for (const part of (addrs ?? "").split(",")) {
     pushUnique(part, port);
   }
-  if (relay && relay.trim()) {
-    pushUnique(relay, null);
+  if (deviceId && deviceId.trim()) {
+    pushUnique(deviceId, null);
   }
   return out;
 }
 
 /**
- * Format deep-link `addrs` (comma-separated candidates) + optional `port`
+ * Format deep-link `addrs` (comma-separated candidates) + optional `port` / `deviceId`
  * into a pre-filled manual dial target without losing IPv6 brackets or explicit ports.
  */
-export function buildPairDialTarget(addrs?: string | null, port?: string | null): string {
-  return parsePairDialTargets(addrs, port)[0] ?? "";
+export function buildPairDialTarget(
+  addrs?: string | null,
+  port?: string | null,
+  deviceId?: string | null,
+): string {
+  return parsePairDialTargets(addrs, port, deviceId)[0] ?? "";
 }
 
-/** Return whether a pairing URI embeds the shared relay credential. */
+/** Return whether a pairing URI embeds a non-empty shared relay credential. */
 export function pairUriContainsRelayToken(uri: string | null | undefined): boolean {
   if (!uri) return false;
   try {
-    return new URL(uri).searchParams.has("relay_token");
+    const tok = new URL(uri).searchParams.get("relay_token");
+    return Boolean(tok && tok.trim().length > 0);
   } catch {
     return false;
   }

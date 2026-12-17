@@ -133,10 +133,24 @@
   let lastVideoH = 0;
   let prevTelemetryRxBytes = 0;
   let prevTelemetryAtMs = 0;
-  let selfResizeUntilMs = 0;
+  let expectedSelfResize: { w: number; h: number; expiresAt: number } | null = null;
+  let toolbarPointerDown = false;
+  let toolbarPointerTimer: ReturnType<typeof setTimeout> | null = null;
+  let airplayMissingBinary = $state(false);
   let lastKnownWinW = typeof window !== "undefined" ? window.innerWidth : 360;
   let lastKnownWinH = typeof window !== "undefined" ? window.innerHeight : 824;
   let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function markToolbarPointerDown(e: Event) {
+    const t = e.target;
+    if (!(t instanceof Element) || !t.closest("button, select")) return;
+    toolbarPointerDown = true;
+    if (toolbarPointerTimer !== null) clearTimeout(toolbarPointerTimer);
+    toolbarPointerTimer = setTimeout(() => {
+      toolbarPointerTimer = null;
+      toolbarPointerDown = false;
+    }, 120);
+  }
 
   const active = $derived(Boolean(status?.active));
   const activePeerId = $derived((status?.active && status.peer_id) || targetPeerId);
@@ -438,7 +452,11 @@
     });
 
     if (Math.abs(next.width - curW) > 6 || Math.abs(next.height - curH) > 6) {
-      selfResizeUntilMs = Date.now() + 900;
+      expectedSelfResize = {
+        w: Math.round(next.width),
+        h: Math.round(next.height),
+        expiresAt: Date.now() + 1500,
+      };
       lastKnownWinW = next.width;
       lastKnownWinH = next.height;
       void resizePhoneMirrorWindow(next.width, next.height);
@@ -606,9 +624,18 @@
       if (peerId === "airplay") {
         let airplaySt = await api.airplayStatus();
         if (epoch !== sessionEpoch) return;
+        airplayMissingBinary = !airplaySt.available;
+        if (!airplaySt.available) {
+          status = null;
+          streamError =
+            airplaySt.last_error?.trim() ||
+            "未检测到 uxplay 接收器：请先安装 uxplay 并将其加入系统 PATH，或在「设备 → AirPlay 2 接收器」中指定可执行文件路径。";
+          return;
+        }
         if (!airplaySt.running) {
           airplaySt = await api.startAirplay();
           if (epoch !== sessionEpoch) return;
+          airplayMissingBinary = !airplaySt.available;
         }
         if (!airplaySt.running) {
           status = null;
@@ -952,6 +979,15 @@
       return;
     }
 
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1 && e.key.charCodeAt(0) > 0x7f) {
+      if (down) {
+        sendImmediate([{ kind: "text", text: e.key }]);
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+
     const vk = domCodeToWinVk(e.code);
     if (vk === null) return;
     e.preventDefault();
@@ -997,10 +1033,11 @@
   function onCanvasFocusOut(e: FocusEvent) {
     const next = e.relatedTarget as Node | null;
     if (
-      next &&
-      (next === canvasEl ||
-        next === imeInputEl ||
-        (next instanceof HTMLButtonElement && bottomBarEl?.contains(next)))
+      toolbarPointerDown ||
+      (next &&
+        (next === canvasEl ||
+          next === imeInputEl ||
+          (next instanceof HTMLButtonElement && (bottomBarEl?.contains(next) || topBarEl?.contains(next)))))
     ) {
       return;
     }
@@ -1426,13 +1463,33 @@
 
     const onWinResize = () => {
       syncCompactHeader();
-      if (Date.now() < selfResizeUntilMs || stream.frameWidth <= 0 || stream.frameHeight <= 0) return;
+      if (stream.frameWidth <= 0 || stream.frameHeight <= 0) return;
+      if (expectedSelfResize && Date.now() < expectedSelfResize.expiresAt) {
+        const curW = window.innerWidth;
+        const curH = window.innerHeight;
+        if (Math.abs(curW - expectedSelfResize.w) <= 8 && Math.abs(curH - expectedSelfResize.h) <= 8) {
+          expectedSelfResize = null;
+          lastKnownWinW = curW;
+          lastKnownWinH = curH;
+          return;
+        }
+      } else {
+        expectedSelfResize = null;
+      }
       if (resizeTimer !== null) clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         resizeTimer = null;
-        if (Date.now() < selfResizeUntilMs || stream.frameWidth <= 0 || stream.frameHeight <= 0) return;
+        if (stream.frameWidth <= 0 || stream.frameHeight <= 0) return;
         const curW = window.innerWidth;
         const curH = window.innerHeight;
+        if (expectedSelfResize && Date.now() < expectedSelfResize.expiresAt) {
+          if (Math.abs(curW - expectedSelfResize.w) <= 8 && Math.abs(curH - expectedSelfResize.h) <= 8) {
+            expectedSelfResize = null;
+            lastKnownWinW = curW;
+            lastKnownWinH = curH;
+            return;
+          }
+        }
         const dw = Math.abs(curW - lastKnownWinW);
         const dh = Math.abs(curH - lastKnownWinH);
         if (dw <= 12 && dh <= 12) return;
@@ -1448,7 +1505,11 @@
           computePhoneMirrorMaxBounds(chromeH),
         );
         if (Math.abs(next.width - curW) > 12 || Math.abs(next.height - curH) > 12) {
-          selfResizeUntilMs = Date.now() + 900;
+          expectedSelfResize = {
+            w: Math.round(next.width),
+            h: Math.round(next.height),
+            expiresAt: Date.now() + 1500,
+          };
           lastKnownWinW = next.width;
           lastKnownWinH = next.height;
           void resizePhoneMirrorWindow(next.width, next.height);
@@ -1551,6 +1612,7 @@
     return () => {
       disposed = true;
       if (resizeTimer !== null) clearTimeout(resizeTimer);
+      if (toolbarPointerTimer !== null) clearTimeout(toolbarPointerTimer);
       pinchCoalescer.dispose();
       headerRo?.disconnect();
       unlistenMirrorPeer?.();
@@ -1581,6 +1643,7 @@
     bind:this={topBarEl}
     data-tauri-drag-region
     class="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--line)] bg-[var(--card-2)] px-2"
+    onpointerdown={markToolbarPointerDown}
   >
     <div class="flex min-w-[64px] flex-1 items-center gap-1.5 overflow-hidden" data-tauri-drag-region>
       <span class="dot shrink-0" data-state={statusDotState}></span>
@@ -1978,7 +2041,7 @@
                     disabled={!active || audioBusy || !audioAvailable}
                     onclick={() => void toggleAudioMute()}
                   >
-                    <Icon name={audioMuted || !audioAvailable ? "volume-off" : "volume-2"} size={12} />
+                    <Icon name={audioMuted || !audioAvailable ? "ban" : "volume-up"} size={12} />
                     {!audioAvailable ? "音频不可用" : audioMuted ? "取消静音" : "静音"}
                     {#if audioReceiving}
                       <span data-testid="mirror-audio-active-dot" class="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
@@ -2038,7 +2101,12 @@
                 {/if}
 
                 <div class="flex flex-col gap-1.5 border-t border-[var(--line-2)] pt-2">
-                  <span class="text-[11px] font-medium text-[var(--fg-2)]">滑动灵敏度</span>
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] font-medium text-[var(--fg-2)]">滑动灵敏度</span>
+                    <span class="mono text-[10px] text-[var(--muted)]">
+                      {wheelSensitivity.toFixed(1)}x / {dragSensitivity.toFixed(2)}x
+                    </span>
+                  </div>
                   <SegmentedControl
                     size="sm"
                     fullWidth={true}
@@ -2047,6 +2115,42 @@
                     options={sensitivityPresetOptions}
                     onchange={(v) => selectSensitivityPreset(v)}
                   />
+                  {#if !readOnly}
+                    <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px]">
+                      <span class="text-[var(--fg-2)]">滚轮灵敏度</span>
+                      <span class="mono font-medium">{wheelSensitivity.toFixed(1)}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={PHONE_WHEEL_SENSITIVITY_MIN}
+                      max={PHONE_WHEEL_SENSITIVITY_MAX}
+                      step="0.1"
+                      value={wheelSensitivity}
+                      oninput={(e) =>
+                        applySensitivity(
+                          Number((e.currentTarget as HTMLInputElement).value),
+                          dragSensitivity,
+                        )}
+                      aria-label="滚轮滑动灵敏度"
+                    />
+                    <div class="flex items-center justify-between gap-2 text-[11px]">
+                      <span class="text-[var(--fg-2)]">拖拽灵敏度</span>
+                      <span class="mono font-medium">{dragSensitivity.toFixed(2)}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={PHONE_DRAG_SENSITIVITY_MIN}
+                      max={PHONE_DRAG_SENSITIVITY_MAX}
+                      step="0.05"
+                      value={dragSensitivity}
+                      oninput={(e) =>
+                        applySensitivity(
+                          wheelSensitivity,
+                          Number((e.currentTarget as HTMLInputElement).value),
+                        )}
+                      aria-label="鼠标拖拽滑动灵敏度"
+                    />
+                  {/if}
                 </div>
               </div>
             </div>
@@ -2194,8 +2298,13 @@
     {#if streamError}
       <div class="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2.5 bg-black/80 px-5 text-center text-white">
         <Icon name="alert-triangle" size={22} class="text-[var(--warn)]" />
-        <div class="text-xs font-medium">手机投屏连接中断</div>
+        <div class="text-xs font-medium">{airplayMissingBinary ? "未检测到 AirPlay 接收器 (uxplay)" : "手机投屏连接中断"}</div>
         <div class="max-w-[280px] text-[11px] text-white/75">{streamError}</div>
+        {#if airplayMissingBinary || /uxplay|not found|找不到/i.test(streamError)}
+          <div class="max-w-[280px] rounded-lg bg-white/10 px-2.5 py-1.5 text-left text-[10.5px] leading-relaxed text-white/80" data-testid="airplay-uxplay-guide">
+            macOS: <code class="mono">brew install uxplay</code> · Linux: 安装 <code class="mono">uxplay</code> 包，或在主窗口「设备 → AirPlay 2 接收器」填入完整路径后重试。
+          </div>
+        {/if}
         <button
           type="button"
           class="btn btn-sm btn-primary"
@@ -2238,6 +2347,7 @@
     role="toolbar"
     aria-label="手机硬件与导航按键"
     aria-disabled={readOnly}
+    onpointerdown={markToolbarPointerDown}
   >
     <button type="button" class="icon" title="返回" aria-label="返回" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.BACK)}>
       <Icon name="chevron-left" size={15} />
@@ -2247,6 +2357,9 @@
     </button>
     <button type="button" class="icon" title="多任务 / 最近应用" aria-label="最近应用" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.RECENTS)}>
       <Icon name="layers" size={14} />
+    </button>
+    <button type="button" class="icon" title="切回上一应用" aria-label="切换上一应用" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.APP_SWITCH)}>
+      <Icon name="arrows-sort" size={14} />
     </button>
     <button type="button" class="icon" title="旋转屏幕" aria-label="旋转屏幕" disabled={!canControl} onclick={() => sendDeviceAction(DEVICE_ACTION.ROTATE)}>
       <Icon name="rotate-cw" size={14} />

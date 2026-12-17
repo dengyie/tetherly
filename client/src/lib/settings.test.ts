@@ -476,4 +476,58 @@ describe("settings page", () => {
     );
     expect(patchUpdateStatusFromEvent(null, { phase: "downloading" })).toBeNull();
   });
+
+  it("loads & patches handoff/media policies, warns on plaintext relay without token, and explains Admin 403", async () => {
+    const t = new MockTransport((method, path, body) => {
+      if (method === "GET" && path === "/api/v1/clip/policy") {
+        return { mode: "auto", sensitive_guard: false, allowed_groups: [], allowed_tags: [], allowed_types: [], max_payload_bytes: 1048576, auto_synced_out_count: 0, auto_synced_in_count: 0, sensitive_blocked_count: 0 };
+      }
+      if (method === "GET" && path === "/api/v1/notify/config") {
+        return { config: { banners_enabled: true, dnd_mode: "off", mask_otp: true, allowed_apps: [], blocked_apps: [] }, dnd: null };
+      }
+      if (method === "GET" && path === "/api/v1/handoff/policy") {
+        return { action: "prompt_only", allowed_groups: [], allowed_tags: [], allowed_types: [], max_inbox_entries: 32 };
+      }
+      if (method === "PATCH" && path === "/api/v1/handoff/policy") {
+        return { action: "prompt_only", allowed_groups: [], allowed_tags: [], allowed_types: [], max_inbox_entries: 32, ...(body as Record<string, unknown>) };
+      }
+      if (method === "GET" && path === "/api/v1/media/policy") {
+        return { mode: "allow", allowed_groups: [], allowed_tags: [], allowed_types: [], max_volume_limit: 80, allow_seek: true };
+      }
+      if (method === "PATCH" && path === "/api/v1/media/policy") {
+        return { mode: "allow", allowed_groups: [], allowed_tags: [], allowed_types: [], max_volume_limit: 80, allow_seek: true, ...(body as Record<string, unknown>) };
+      }
+      if (method === "GET" && path === "/api/v1/relay") {
+        return { enabled: true, addr: "relay.example.com:45721", has_token: false, connected: true, last_error: null };
+      }
+      if (method === "POST" && path === "/api/v1/system/restart") {
+        throw Object.assign(new Error("forbidden"), { status: 403, code: "forbidden" });
+      }
+      return {};
+    });
+
+    render(Settings, { data: settings(), api: new Api(t), transport: t });
+    await fireEvent.click(screen.getByRole("tab", { name: /同步与通知策略/ }));
+    const handoffSel = (await screen.findByLabelText("接力到达处理方式")) as HTMLSelectElement;
+    expect(handoffSel.value).toBe("prompt_only");
+    handoffSel.value = "auto_open";
+    await fireEvent.change(handoffSel);
+    expect(t.calls).toContainEqual({ method: "PATCH", path: "/api/v1/handoff/policy", body: { action: "auto_open" } });
+
+    const mediaModeSel = screen.getByLabelText("远端媒体控制权限") as HTMLSelectElement;
+    mediaModeSel.value = "disabled";
+    await fireEvent.change(mediaModeSel);
+    expect(t.calls).toContainEqual({ method: "PATCH", path: "/api/v1/media/policy", body: { mode: "disabled" } });
+
+    await fireEvent.click(screen.getByRole("tab", { name: /网络与中继/ }));
+    expect(await screen.findByTestId("relay-plaintext-warning")).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("tab", { name: /维护与更新/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "重启 Daemon" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "立即重启" }));
+    await waitFor(() => expect(t.calls.some((c) => c.path === "/api/v1/system/restart")).toBe(true));
+    const { toasts } = await import("./ui/toast");
+    const { get } = await import("svelte/store");
+    await waitFor(() => expect(get(toasts).some((m) => m.type === "error" && m.message.includes("api.token"))).toBe(true));
+  });
 });

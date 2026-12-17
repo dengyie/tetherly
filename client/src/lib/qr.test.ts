@@ -15,12 +15,12 @@ function expectFinderAt(m: QrMatrix, top: number, left: number): void {
   }
 }
 
-describe("qr generator (ISO/IEC 18004 Byte-mode, EC-M, V1-V10)", () => {
-  it("returns null for empty or overlong strings", () => {
+describe("qr generator (ISO/IEC 18004 Byte-mode, EC-M V1-V10 + dynamic EC-L V10-V20)", () => {
+  it("returns null for empty or overlong strings exceeding V20 EC-L capacity (858 bytes)", () => {
     expect(encodeQrMatrix("")).toBeNull();
-    expect(encodeQrMatrix("a".repeat(214))).toBeNull();
-    // Multibyte UTF-8 exceeding 213 bytes returns null
-    expect(encodeQrMatrix("测".repeat(72))).toBeNull();
+    expect(encodeQrMatrix("a".repeat(859))).toBeNull();
+    // Multibyte UTF-8 exceeding 858 bytes returns null (287 * 3 = 861 bytes)
+    expect(encodeQrMatrix("测".repeat(287))).toBeNull();
   });
 
   it("selects appropriate versions across V1..V8 and verifies structural invariants", () => {
@@ -75,7 +75,39 @@ describe("qr generator (ISO/IEC 18004 Byte-mode, EC-M, V1-V10)", () => {
     const m1 = encodeQrMatrix(utf8Uri);
     const m2 = encodeQrMatrix(utf8Uri);
     expect(m1).not.toBeNull();
+    expect(m1?.ecLevel).toBe("M");
     expect(m1).toEqual(m2);
+  });
+
+  it("falls back dynamically to EC-L across V10..V20 for payloads > 213 bytes up to 858 bytes", () => {
+    const longRelayPairUri =
+      "tetherly://pair?addrs=192.168.1.10%2C%5Bfe80%3A%3A1a2b%3A3c4d%3A5e6f%3A7890%5D&port=45717&pin=25170394&name=Work-Station-CN&device_id=tdev_01JABCDEF0123456789ABCDEFG&relay=relay%2Btls%3A%2F%2Frelay.example.com%3A45718&relay_token=rtok_super_secret_token_payload_0123456789abcdef";
+    expect(new TextEncoder().encode(longRelayPairUri).length).toBeGreaterThan(213);
+    const mLong = encodeQrMatrix(longRelayPairUri);
+    expect(mLong).not.toBeNull();
+    expect(mLong?.ecLevel).toBe("L");
+    expect(mLong?.version).toBeGreaterThanOrEqual(10);
+    expect(mLong?.version).toBeLessThanOrEqual(20);
+    if (mLong) {
+      expect(mLong.size).toBe(mLong.version * 4 + 17);
+      expect(mLong.modules).toHaveLength(mLong.size * mLong.size);
+      expectFinderAt(mLong, 0, 0);
+      expectFinderAt(mLong, 0, mLong.size - 7);
+      expectFinderAt(mLong, mLong.size - 7, 0);
+      expect(moduleAt(mLong, 4 * mLong.version + 9, 8)).toBe(true);
+    }
+
+    // 214 bytes -> V10 EC-L; 858 bytes -> V20 EC-L
+    const v10L = encodeQrMatrix("b".repeat(214));
+    expect(v10L?.version).toBe(10);
+    expect(v10L?.ecLevel).toBe("L");
+    expect(v10L?.size).toBe(57);
+
+    const v20Max = encodeQrMatrix("c".repeat(858));
+    expect(v20Max?.version).toBe(20);
+    expect(v20Max?.ecLevel).toBe("L");
+    expect(v20Max?.size).toBe(97);
+    expect(v20Max?.modules).toHaveLength(97 * 97);
   });
 
   it("renders valid SVG path and viewBox with quiet zone", () => {

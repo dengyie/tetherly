@@ -693,6 +693,298 @@ async fn stage_send_files(
     stage_send_files_with_allowlist_into(&stage_dir, &allowlist, &paths).await
 }
 
+const MAX_SNAPSHOT_BYTES: usize = 24 * 1024 * 1024;
+const MAX_SNAPSHOT_B64_BYTES: usize = 33 * 1024 * 1024;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn sanitize_snapshot_filename(raw: &str) -> String {
+    let leaf = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("tetherly-snapshot");
+    let without_ext = if leaf.len() >= 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".png") {
+        &leaf[..leaf.len() - 4]
+    } else {
+        leaf
+    };
+    let mut stem = String::new();
+    for ch in without_ext.chars() {
+        if stem.len() >= 88 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            stem.push(ch);
+        } else {
+            stem.push('_');
+        }
+    }
+    let clean_stem = stem.trim_matches(['.', '_']);
+    if clean_stem.is_empty() {
+        "tetherly-snapshot.png".to_string()
+    } else {
+        format!("{clean_stem}.png")
+    }
+}
+
+fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("empty base64 payload".to_string());
+    }
+    if trimmed.len() > MAX_SNAPSHOT_B64_BYTES {
+        return Err("snapshot payload exceeds size limit".to_string());
+    }
+    let mut clean: Vec<u8> = Vec::with_capacity(trimmed.len());
+    for b in trimmed.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        clean.push(b);
+    }
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return Err("invalid base64 length".to_string());
+    }
+    let decode_val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == clean.len();
+        let pad_count = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        if pad_count > 2 || (pad_count > 0 && !is_last) {
+            return Err("invalid base64 padding".to_string());
+        }
+        let a = decode_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let b = decode_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let c = if pad_count >= 2 {
+            0
+        } else {
+            decode_val(chunk[2]).ok_or_else(|| "invalid base64 character".to_string())?
+        };
+        let d = if pad_count >= 1 {
+            0
+        } else {
+            decode_val(chunk[3]).ok_or_else(|| "invalid base64 character".to_string())?
+        };
+        if out.len() + 3 > MAX_SNAPSHOT_BYTES {
+            return Err("decoded PNG exceeds 24 MiB limit".to_string());
+        }
+        out.push((a << 2) | (b >> 4));
+        if pad_count < 2 {
+            out.push((b << 4) | (c >> 2));
+        }
+        if pad_count < 1 {
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn save_snapshot_png_into(
+    dir: &std::path::Path,
+    filename: &str,
+    data_base64: &str,
+) -> Result<std::path::PathBuf, String> {
+    let bytes = decode_base64_strict(data_base64)?;
+    if bytes.len() < PNG_MAGIC.len() || &bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
+        return Err("snapshot data is not a valid PNG image".to_string());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create snapshot dir: {e}"))?;
+    let safe_name = sanitize_snapshot_filename(filename);
+    let stem = safe_name.strip_suffix(".png").unwrap_or(&safe_name);
+    let mut dst = dir.join(&safe_name);
+    let mut suffix = 1u32;
+    while dst.exists() && suffix < 1000 {
+        dst = dir.join(format!("{stem}-{suffix}.png"));
+        suffix += 1;
+    }
+    std::fs::write(&dst, &bytes).map_err(|e| format!("write snapshot file: {e}"))?;
+    Ok(dst)
+}
+
+fn validate_external_https_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("URL must be non-empty and <= 2048 bytes".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\')
+    }) {
+        return Err("URL contains forbidden characters".to_string());
+    }
+    let Some(prefix) = trimmed.get(..8) else {
+        return Err("only https:// URLs are permitted".to_string());
+    };
+    if !prefix.eq_ignore_ascii_case("https://") {
+        return Err("only https:// URLs are permitted".to_string());
+    }
+    let rest = &trimmed[8..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.starts_with('.')
+        || authority.ends_with('.')
+    {
+        return Err("URL host is missing or invalid".to_string());
+    }
+    Ok(format!("https://{rest}"))
+}
+
+fn resolve_safe_inbox_file_path(
+    inbox_dir: &std::path::Path,
+    name: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let clean = name.trim();
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains(['/', '\\', ':', '\0'])
+        || clean.chars().any(char::is_control)
+    {
+        return Err("invalid inbox filename".to_string());
+    }
+    let canon_dir =
+        std::fs::canonicalize(inbox_dir).map_err(|e| format!("inbox dir unavailable: {e}"))?;
+    let candidate = canon_dir.join(clean);
+    let meta = std::fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("inbox file unavailable: {e}"))?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err("inbox item must be a regular non-symlink file".to_string());
+    }
+    let canon_file =
+        std::fs::canonicalize(&candidate).map_err(|e| format!("resolve inbox file: {e}"))?;
+    if canon_file.parent() != Some(canon_dir.as_path()) || !canon_file.starts_with(&canon_dir) {
+        return Err("inbox path escapes inbox directory".to_string());
+    }
+    Ok((canon_dir, canon_file))
+}
+
+#[tauri::command]
+async fn save_snapshot_png(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    filename: String,
+    data_base64: String,
+) -> Result<String, String> {
+    if window.label() == trayui::TRAY_PANEL_LABEL {
+        return Err("save_snapshot_png is not permitted from tray-panel".into());
+    }
+    let target_dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .filter(|p| p.is_dir())
+        .or_else(|| app.path().picture_dir().ok().map(|p| p.join("Tetherly")))
+        .unwrap_or_else(|| token::daemon_data_dir().join("snapshots"));
+    let saved = tokio::task::spawn_blocking(move || {
+        save_snapshot_png_into(&target_dir, &filename, &data_base64)
+    })
+    .await
+    .map_err(|e| format!("snapshot save task failed: {e}"))??;
+    Ok(saved.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn open_external_url(window: tauri::WebviewWindow, url: String) -> Result<(), String> {
+    if window.label() != trayui::MAIN_LABEL {
+        return Err("open_external_url is only permitted from main window".into());
+    }
+    let safe_url = validate_external_https_url(&url)?;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", &safe_url])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("open URL failed: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&safe_url)
+                .spawn()
+                .map_err(|e| format!("open URL failed: {e}"))?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&safe_url)
+                .spawn()
+                .map_err(|e| format!("open URL failed: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("open URL task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn reveal_inbox_file(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, Daemon>,
+    name: String,
+) -> Result<(), String> {
+    if window.label() != trayui::MAIN_LABEL {
+        return Err("reveal_inbox_file is only permitted from main window".into());
+    }
+    let inbox_dir = match daemon.request("GET", "/api/v1/storage", None).await {
+        Ok(r) if r.status == 200 => r.body["inbox_dir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| token::daemon_data_dir().join("inbox")),
+        _ => token::daemon_data_dir().join("inbox"),
+    };
+    let (canon_dir, canon_file) =
+        tokio::task::spawn_blocking(move || resolve_safe_inbox_file_path(&inbox_dir, &name))
+            .await
+            .map_err(|e| format!("resolve inbox file task failed: {e}"))??;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let _ = &canon_dir;
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", canon_file.display()))
+                .spawn()
+                .map_err(|e| format!("reveal file failed: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = &canon_dir;
+            std::process::Command::new("open")
+                .args(["-R"])
+                .arg(&canon_file)
+                .spawn()
+                .map_err(|e| format!("reveal file failed: {e}"))?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = &canon_file;
+            std::process::Command::new("xdg-open")
+                .arg(&canon_dir)
+                .spawn()
+                .map_err(|e| format!("reveal folder failed: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("reveal file task failed: {e}"))?
+}
+
 /// The current SSE connection state, PULLED by the SPA right after it
 /// subscribes. Tauri emits are broadcast-and-forget and the WebView's JS
 /// listeners register long after the loopback SSE handshake — the opening
@@ -832,6 +1124,39 @@ fn spawn_detached_daemon(candidate: &std::path::Path, method: &str) -> RestartOu
     }
 }
 
+#[cfg(any(windows, test))]
+fn is_windows_schtasks_access_denied(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    combined.contains("access is denied")
+        || combined.contains("requires elevation")
+        || combined.contains("elevation")
+        || stderr.contains("拒绝访问")
+        || stdout.contains("拒绝访问")
+        || stderr.contains("没有权限")
+        || stdout.contains("没有权限")
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_system_launcher_failure(
+    task_name: &str,
+    stderr: &str,
+    stdout: &str,
+    query_exists_or_denied: bool,
+) -> Option<RestartOutcome> {
+    if task_name != "TetherlySystemLauncher" {
+        return None;
+    }
+    if is_windows_schtasks_access_denied(stderr, stdout) || query_exists_or_denied {
+        return Some(RestartOutcome {
+            ok: false,
+            method: "schtasks:access_denied".to_string(),
+            message: "检测到系统服务计划任务 TetherlySystemLauncher，当前普通权限无法直接重启（需要 UAC 管理员权限）。请以管理员身份通过「任务计划程序」/「服务」重启，或在桌面提示提权后重试；为避免端口与凭证冲突，已阻止拉起重复的用户态 Daemon。"
+                .to_string(),
+        });
+    }
+    None
+}
+
 fn restart_daemon_os_blocking() -> RestartOutcome {
     use std::process::Command;
 
@@ -855,12 +1180,38 @@ fn restart_daemon_os_blocking() -> RestartOutcome {
                 }
                 Ok(out) => {
                     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     tracing::debug!(
                         task_name,
                         code = ?out.status.code(),
                         stderr,
                         "schtasks /Run did not succeed"
                     );
+                    let query_exists_or_denied = if task_name == "TetherlySystemLauncher" {
+                        match Command::new("schtasks")
+                            .args(["/Query", "/TN", task_name])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output()
+                        {
+                            Ok(q) => {
+                                let q_err = String::from_utf8_lossy(&q.stderr);
+                                let q_out = String::from_utf8_lossy(&q.stdout);
+                                q.status.success()
+                                    || is_windows_schtasks_access_denied(&q_err, &q_out)
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if let Some(outcome) = classify_windows_system_launcher_failure(
+                        task_name,
+                        &stderr,
+                        &stdout,
+                        query_exists_or_denied,
+                    ) {
+                        return outcome;
+                    }
                 }
                 Err(e) => {
                     tracing::debug!(task_name, error = %e, "schtasks spawn failed");
@@ -1480,6 +1831,7 @@ fn nav_for_deep_link_url(url: &str) -> Option<trayui::PendingNav> {
                 || key.eq_ignore_ascii_case("pin")
                 || key.eq_ignore_ascii_case("name")
                 || key.eq_ignore_ascii_case("relay")
+                || key.eq_ignore_ascii_case("device_id")
             {
                 kept.push(format!("{}={val}", key.to_ascii_lowercase()));
             }
@@ -1536,6 +1888,82 @@ async fn stop_mirror_session_on_os_close(app: &AppHandle, mirror_peer: &str) {
     {
         tracing::warn!("stop mirror session on OS close failed: {err}");
     }
+}
+
+fn show_notice_if_enabled(app: &AppHandle, notice: tray::Notice) {
+    let cached = app.state::<BannerSwitchCache>().get();
+    match cached {
+        BANNER_OFF => {}
+        BANNER_ON => {
+            use tauri_plugin_notification::NotificationExt;
+            let _ = app
+                .notification()
+                .builder()
+                .title(notice.title)
+                .body(notice.body)
+                .show();
+        }
+        _ => {
+            let notify_app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let d = notify_app.state::<Daemon>();
+                let enabled = matches!(
+                    d.request("GET", "/api/v1/notify/config", None).await,
+                    Ok(r) if r.status == 200 && tray::notices_enabled(&r.body)
+                );
+                notify_app.state::<BannerSwitchCache>().set(enabled);
+                if enabled {
+                    use tauri_plugin_notification::NotificationExt;
+                    let _ = notify_app
+                        .notification()
+                        .builder()
+                        .title(notice.title)
+                        .body(notice.body)
+                        .show();
+                }
+            });
+        }
+    }
+}
+
+fn schedule_offer_notice_check(
+    app: &AppHandle,
+    notice_seen: &std::sync::Arc<std::sync::Mutex<tray::NoticeSeen>>,
+    in_flight: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    queued: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    if in_flight.swap(true, Ordering::SeqCst) {
+        queued.store(true, Ordering::SeqCst);
+        return;
+    }
+    let offer_app = app.clone();
+    let seen = notice_seen.clone();
+    let flag = in_flight.clone();
+    let req_queued = queued.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            req_queued.store(false, Ordering::SeqCst);
+            let d = offer_app.state::<Daemon>();
+            if let Ok(r) = d.request("GET", "/api/v1/offers", None).await {
+                if r.status == 200 {
+                    let offer_notice = seen
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| tray::offer_notice_for(&r.body, &mut s));
+                    if let Some(n) = offer_notice {
+                        show_notice_if_enabled(&offer_app, n);
+                    }
+                }
+            }
+            if !req_queued.load(Ordering::SeqCst) {
+                flag.store(false, Ordering::SeqCst);
+                if !req_queued.swap(false, Ordering::SeqCst) || flag.swap(true, Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 fn run() {
@@ -1655,6 +2083,9 @@ fn run() {
             take_pending_nav,
             stage_send_files,
             pick_send_files,
+            save_snapshot_png,
+            open_external_url,
+            reveal_inbox_file,
             get_shell_prefs,
             set_shell_prefs,
             mirrorwin::open_phone_mirror,
@@ -1685,7 +2116,10 @@ fn run() {
                 }
             }
             let port = handle.state::<Daemon>().port;
-            let notice_seen = std::sync::Mutex::new(tray::NoticeSeen::new());
+            let notice_seen = std::sync::Arc::new(std::sync::Mutex::new(tray::NoticeSeen::new()));
+            let offer_fetch_in_flight =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let offer_fetch_queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
             let tray = TrayUi::build(&handle).map_err(|e| format!("tray init: {e}"))?;
             handle.manage(tray);
@@ -1838,39 +2272,17 @@ fn run() {
                             )
                         });
                     if let Some(notice) = notice {
-                        let cached = app.state::<BannerSwitchCache>().get();
-                        match cached {
-                            BANNER_OFF => {}
-                            BANNER_ON => {
-                                use tauri_plugin_notification::NotificationExt;
-                                let _ = app
-                                    .notification()
-                                    .builder()
-                                    .title(notice.title)
-                                    .body(notice.body)
-                                    .show();
-                            }
-                            _ => {
-                                let notify_app = app.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    let d = notify_app.state::<Daemon>();
-                                    let enabled = matches!(
-                                        d.request("GET", "/api/v1/notify/config", None).await,
-                                        Ok(r) if r.status == 200 && tray::notices_enabled(&r.body)
-                                    );
-                                    notify_app.state::<BannerSwitchCache>().set(enabled);
-                                    if enabled {
-                                        use tauri_plugin_notification::NotificationExt;
-                                        let _ = notify_app
-                                            .notification()
-                                            .builder()
-                                            .title(notice.title)
-                                            .body(notice.body)
-                                            .show();
-                                    }
-                                });
-                            }
-                        }
+                        show_notice_if_enabled(app, notice);
+                    }
+                    let offers_invalidated = frame.ty == "invalidated"
+                        && frame.data.get("topic").and_then(|v| v.as_str()) == Some("transfers");
+                    if frame.ty == "transfers.changed" || offers_invalidated {
+                        schedule_offer_notice_check(
+                            app,
+                            &notice_seen,
+                            &offer_fetch_in_flight,
+                            &offer_fetch_queued,
+                        );
                     }
                     true
                 },
@@ -2537,10 +2949,10 @@ mod tests {
     fn deep_link_pair_url_maps_to_pair_navigation() {
         assert_eq!(
             nav_for_deep_link_url(
-                "tetherly://pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk&relay=1.2.3.4:45718&relay_token=skip"
+                "tetherly://pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk&relay=relay%2Btls%3A%2F%2F1.2.3.4%3A45718&device_id=tdev_abc123&relay_token=skip"
             ),
             Some(trayui::PendingNav {
-                route: "pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk&relay=1.2.3.4:45718".to_string(),
+                route: "pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk&relay=relay%2Btls%3A%2F%2F1.2.3.4%3A45718&device_id=tdev_abc123".to_string(),
                 peer: None,
             })
         );
@@ -2596,5 +3008,152 @@ mod tests {
         assert!(arg_is_deep_link("TETHERLY://PAIR?addrs=10.0.0.2"));
         assert!(!arg_is_deep_link("https://example.com"));
         assert_eq!(nav_for_deep_link_url("tetherly://pair_other?x=1"), None);
+    }
+
+    #[test]
+    fn windows_system_launcher_access_denied_aborts_user_spawn() {
+        let out = classify_windows_schtasks_failure_check();
+        assert!(out.is_some());
+        let outcome = out.unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.method, "schtasks:access_denied");
+        assert!(outcome.message.contains("UAC"));
+    }
+
+    fn classify_windows_schtasks_failure_check() -> Option<RestartOutcome> {
+        classify_windows_system_launcher_failure(
+            "TetherlySystemLauncher",
+            "ERROR: Access is denied.",
+            "",
+            false,
+        )
+    }
+
+    #[test]
+    fn save_snapshot_png_validates_png_header_and_sanitizes_path() {
+        let root = std::env::temp_dir().join(format!(
+            "tetherly-snap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut png_bytes = PNG_MAGIC.to_vec();
+        png_bytes.extend_from_slice(b"IHDR-dummy");
+        // Base64 of "\x89PNG\r\n\x1a\nIHDR-dummy"
+        let b64 = "iVBORw0KGgo=iVBORw0KGgo=";
+        assert!(decode_base64_strict(b64).is_err());
+
+        // Real valid base64 of PNG_MAGIC + "IHDR":
+        let valid_b64 = "iVBORw0KGgoAAAANSUhEUg==";
+        let saved = save_snapshot_png_into(&root, "../../evil/snap shot?.png", valid_b64)
+            .expect("valid PNG saves");
+        assert_eq!(saved.parent(), Some(root.as_path()));
+        let fname = saved.file_name().unwrap().to_string_lossy();
+        assert!(fname.ends_with(".png"));
+        assert!(!fname.contains(".."));
+        assert!(!fname.contains('/'));
+        assert!(std::fs::read(&saved).unwrap().starts_with(PNG_MAGIC));
+
+        // Second save with same sanitized name writes collision-free suffixed file
+        let saved2 = save_snapshot_png_into(&root, "../../evil/snap shot?.png", valid_b64)
+            .expect("second save gets unique suffix");
+        assert_ne!(saved, saved2);
+
+        // Non-PNG bytes ("hello") must be rejected
+        assert!(save_snapshot_png_into(&root, "bad.png", "aGVsbG8=").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_https_url_and_inbox_file_validation_enforces_strict_allowlist() {
+        assert_eq!(
+            validate_external_https_url("HTTPS://github.com/dengyie/tetherly/releases?v=1")
+                .unwrap(),
+            "https://github.com/dengyie/tetherly/releases?v=1"
+        );
+        assert!(validate_external_https_url("http://example.com").is_err());
+        assert!(validate_external_https_url("javascript:alert(1)").is_err());
+        assert!(validate_external_https_url("file:///etc/passwd").is_err());
+        assert!(validate_external_https_url("https://example.com/a b").is_err());
+        assert!(validate_external_https_url("https://example.com/\"q\"").is_err());
+        assert!(validate_external_https_url("https://").is_err());
+
+        let root = std::env::temp_dir().join(format!(
+            "tetherly-inbox-reveal-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("report.pdf"), b"pdf").unwrap();
+        let (_dir, file) =
+            resolve_safe_inbox_file_path(&root, "report.pdf").expect("valid inbox file");
+        assert_eq!(file.file_name().unwrap().to_string_lossy(), "report.pdf");
+        assert!(resolve_safe_inbox_file_path(&root, "../secret").is_err());
+        assert!(resolve_safe_inbox_file_path(&root, "a/b.txt").is_err());
+        assert!(resolve_safe_inbox_file_path(&root, "missing.pdf").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capability_manifests_enforce_least_privilege_boundaries() {
+        let default_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("parse default.json");
+        let main_only_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/main-only.json"))
+                .expect("parse main-only.json");
+        let send_files_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/send-files.json"))
+                .expect("parse send-files.json");
+        let snapshot_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/save-snapshot.json"))
+                .expect("parse save-snapshot.json");
+
+        fn perms_of(v: &serde_json::Value) -> Vec<&str> {
+            v["permissions"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default()
+        }
+        fn windows_of(v: &serde_json::Value) -> Vec<&str> {
+            v["windows"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default()
+        }
+
+        let main_only_perms = [
+            "allow-restart-daemon-service",
+            "allow-read-local-logs",
+            "allow-set-autostart",
+            "allow-set-fullscreen",
+            "allow-set-shell-prefs",
+            "allow-open-external-url",
+            "allow-reveal-inbox-file",
+        ];
+        let def_p = perms_of(&default_cap);
+        for p in main_only_perms {
+            assert!(
+                !def_p.contains(&p),
+                "default.json must not grant main-only permission {p}"
+            );
+            assert!(
+                perms_of(&main_only_cap).contains(&p),
+                "main-only.json missing {p}"
+            );
+        }
+        assert!(!def_p.contains(&"allow-save-snapshot-png"));
+        assert!(!def_p.contains(&"allow-stage-send-files"));
+        assert!(!def_p.contains(&"allow-pick-send-files"));
+
+        assert_eq!(windows_of(&main_only_cap), vec!["main"]);
+        assert_eq!(windows_of(&send_files_cap), vec!["main", "phone-mirror"]);
+        assert_eq!(windows_of(&snapshot_cap), vec!["main", "phone-mirror"]);
+        assert!(perms_of(&snapshot_cap).contains(&"allow-save-snapshot-png"));
     }
 }

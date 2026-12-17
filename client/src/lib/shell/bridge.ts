@@ -391,6 +391,7 @@ export type ParsedNavTarget = {
   pin?: string;
   name?: string;
   relay?: string;
+  device_id?: string;
 };
 
 function extractNavQueryFields(params: URLSearchParams): Omit<ParsedNavTarget, "route"> {
@@ -401,19 +402,21 @@ function extractNavQueryFields(params: URLSearchParams): Omit<ParsedNavTarget, "
   const pin = params.get("pin")?.trim();
   const name = params.get("name")?.trim();
   const relay = params.get("relay")?.trim();
+  const deviceId = params.get("device_id")?.trim();
   if (peer) out.peer = peer;
   if (addrs) out.addrs = addrs;
   if (port) out.port = port;
   if (pin) out.pin = pin;
   if (name) out.name = name;
   if (relay) out.relay = relay;
+  if (deviceId) out.device_id = deviceId;
   return out;
 }
 
 /**
  * Parse a pending navigation route or `tetherly://` deep link returned by
  * `takePendingNav()` or `tetherly://navigate` into a normalized target object
- * (including `addrs`/`port`/`pin`/`name`/`relay` query params for pair deep links),
+ * (including `addrs`/`port`/`pin`/`name`/`relay`/`device_id` query params for pair deep links),
  * returning `null` for empty or unrecognized inputs.
  */
 export function parseNavTarget(
@@ -427,6 +430,7 @@ export function parseNavTarget(
         pin?: unknown;
         name?: unknown;
         relay?: unknown;
+        device_id?: unknown;
       }
     | null
     | undefined,
@@ -437,7 +441,7 @@ export function parseNavTarget(
     const nested = parseNavTarget(raw.route.trim());
     if (!nested) return null;
     const merged: ParsedNavTarget = { ...nested };
-    for (const key of ["peer", "addrs", "port", "pin", "name", "relay"] as const) {
+    for (const key of ["peer", "addrs", "port", "pin", "name", "relay", "device_id"] as const) {
       const val = raw[key];
       if (typeof val === "string" && val.trim() && !merged[key]) {
         merged[key] = val.trim();
@@ -474,6 +478,7 @@ export function parseNavTarget(
           pin: params.get("pin") ?? undefined,
           name: params.get("name") ?? undefined,
           relay: params.get("relay") ?? undefined,
+          device_id: params.get("device_id") ?? undefined,
         });
       }
       if (first === "open") {
@@ -559,4 +564,36 @@ export async function listenNativeFullscreen(cb: (fullscreen: boolean) => void):
   } catch {
     return () => {};
   }
+}
+
+/** Persist a base64-encoded PNG screenshot into Downloads/Pictures via Tauri shell. Returns null outside Tauri. */
+export async function saveSnapshotPng(filename: string, dataBase64: string): Promise<string | null> {
+  const bridge = getTauriBridge();
+  if (!bridge) return null;
+  return await bridge.core.invoke<string>("save_snapshot_png", { filename, dataBase64 });
+}
+
+/** Open a verified `https://` external URL via Tauri shell (falls back to `window.open` outside Tauri). */
+export async function openExternalUrl(url: string): Promise<void> {
+  const bridge = getTauriBridge();
+  if (bridge) {
+    await bridge.core.invoke<void>("open_external_url", { url });
+    return;
+  }
+  if (typeof window !== "undefined") {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") {
+      throw new Error("仅支持打开 HTTPS 外部链接");
+    }
+    window.open(parsed.toString(), "_blank", "noopener,noreferrer");
+  }
+}
+
+/** Reveal a received inbox file in the OS file manager via Tauri shell. */
+export async function revealInboxFile(name: string): Promise<void> {
+  const bridge = getTauriBridge();
+  if (!bridge) {
+    throw new Error("仅桌面客户端支持在文件管理器中定位收件箱文件");
+  }
+  await bridge.core.invoke<void>("reveal_inbox_file", { name });
 }
