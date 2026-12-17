@@ -78,7 +78,7 @@ class Prefs(ctx: Context) {
         const val DEFAULT_ORIENTATION = "auto"
         const val MIN_SENSITIVITY = 0.4f
         const val MAX_SENSITIVITY = 2.5f
-        val VALID_PRESETS = setOf("ultra_smooth", "smooth", "balanced", "sharp")
+        val VALID_PRESETS = setOf("auto", "ultra_smooth", "smooth", "balanced", "sharp", "lossless")
         val VALID_ORIENTATIONS = setOf("auto", "portrait", "landscape")
 
         fun normalizePreset(raw: String?): String {

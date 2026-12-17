@@ -162,8 +162,10 @@ class RemoteAudioPlayer(
     private var released: Boolean = false
 
     private var focusAttempted: Boolean = false
+    private var nextFocusRetryAtMs: Long = 0L
     private var audioFocusHeld: Boolean = false
     private var focusRequestObj: Any? = null
+    internal var clockMs: () -> Long = { SystemClock.uptimeMillis() }
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         handleAudioFocusChange(focusChange)
@@ -207,6 +209,7 @@ class RemoteAudioPlayer(
                     focusDirective = AudioFocusDirective.PLAY_FULL
                 }
                 focusAttempted = false
+                nextFocusRetryAtMs = 0L
                 track != null
             }
             if (shouldRequest) {
@@ -236,6 +239,7 @@ class RemoteAudioPlayer(
                     focusDirective = AudioFocusDirective.PLAY_FULL
                 }
                 focusAttempted = false
+                nextFocusRetryAtMs = 0L
                 track != null
             }
             if (shouldRequest) {
@@ -296,21 +300,18 @@ class RemoteAudioPlayer(
 
     private fun ensureAudioFocus() {
         val ctx = appContext ?: return
-        val shouldTry = synchronized(lock) {
-            if (released || muted || paused || audioFocusHeld || focusAttempted) {
-                false
-            } else {
-                focusAttempted = true
-                true
-            }
-        }
-        if (!shouldTry) return
+        val nowMs = clockMs()
+        if (!beginAudioFocusAttempt(nowMs)) return
 
         val am = try {
             ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         } catch (_: Throwable) {
             null
-        } ?: return
+        }
+        if (am == null) {
+            recordAudioFocusFailure(nowMs)
+            return
+        }
 
         try {
             val result = if (Build.VERSION.SDK_INT >= 26) {
@@ -336,31 +337,60 @@ class RemoteAudioPlayer(
                     AudioManager.AUDIOFOCUS_GAIN,
                 )
             }
-            synchronized(lock) {
-                when (result) {
-                    AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
-                        audioFocusHeld = true
-                        focusDirective = AudioFocusDirective.PLAY_FULL
-                    }
-                    AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
-                        audioFocusHeld = true
-                        focusDirective = AudioFocusDirective.PAUSE_TRANSIENT
-                    }
-                    else -> {
-                        audioFocusHeld = false
-                        focusDirective = AudioFocusDirective.PAUSE_TRANSIENT
-                    }
-                }
-                applyPlaybackStateLocked()
-            }
+            applyAudioFocusRequestResult(result, nowMs)
         } catch (tErr: Throwable) {
             Log.w(TAG, "requestAudioFocus failed: ${tErr.message}")
+            recordAudioFocusFailure(nowMs)
+        }
+    }
+
+    internal fun beginAudioFocusAttempt(nowMs: Long = clockMs()): Boolean = synchronized(lock) {
+        if (released || muted || paused || audioFocusHeld || focusAttempted || nowMs < nextFocusRetryAtMs) {
+            false
+        } else {
+            focusAttempted = true
+            true
+        }
+    }
+
+    internal fun applyAudioFocusRequestResult(result: Int, nowMs: Long = clockMs()) {
+        synchronized(lock) {
+            when (result) {
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                    audioFocusHeld = true
+                    focusDirective = AudioFocusDirective.PLAY_FULL
+                    nextFocusRetryAtMs = 0L
+                }
+                AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                    audioFocusHeld = true
+                    focusDirective = AudioFocusDirective.PAUSE_TRANSIENT
+                    nextFocusRetryAtMs = 0L
+                }
+                else -> {
+                    audioFocusHeld = false
+                    focusDirective = AudioFocusDirective.PAUSE_TRANSIENT
+                    focusAttempted = false
+                    nextFocusRetryAtMs = nowMs + FOCUS_RETRY_COOLDOWN_MS
+                }
+            }
+            applyPlaybackStateLocked()
+        }
+    }
+
+    internal fun recordAudioFocusFailure(nowMs: Long = clockMs()) {
+        synchronized(lock) {
+            audioFocusHeld = false
+            focusDirective = AudioFocusDirective.PAUSE_TRANSIENT
+            focusAttempted = false
+            nextFocusRetryAtMs = nowMs + FOCUS_RETRY_COOLDOWN_MS
+            applyPlaybackStateLocked()
         }
     }
 
     private fun abandonAudioFocus() {
         synchronized(lock) {
             focusAttempted = false
+            nextFocusRetryAtMs = 0L
             audioFocusHeld = false
         }
         abandonAudioFocusPlatformOnly()
@@ -489,6 +519,7 @@ class RemoteAudioPlayer(
 
     companion object {
         private const val TAG = "TetherlyAudioPlayer"
+        const val FOCUS_RETRY_COOLDOWN_MS = 2_000L
     }
 }
 
@@ -601,24 +632,18 @@ class MirrorAudioCapture(
         stopped.set(true)
         val record = audioRecord
         audioRecord = null
-        if (record != null) {
-            try {
-                record.stop()
-            } catch (_: Throwable) {
-            }
-            try {
-                record.release()
-            } catch (_: Throwable) {
-            }
-        }
         val t = workerThread
         workerThread = null
-        if (t != null && t !== Thread.currentThread()) {
-            try {
-                t.join(250)
-            } catch (_: Throwable) {
-            }
-        }
+        executeAudioStopSequence(
+            stopRecord = { record?.stop() },
+            joinWorker = { timeoutMs ->
+                if (t != null && t !== Thread.currentThread()) {
+                    t.join(timeoutMs)
+                }
+            },
+            releaseRecord = { record?.release() },
+            joinTimeoutMs = STOP_JOIN_TIMEOUT_MS,
+        )
         Log.i(TAG, "MirrorAudioCapture stopped (pushed=$framesPushed)")
     }
 
@@ -627,5 +652,26 @@ class MirrorAudioCapture(
         private const val SAMPLE_RATE = 48_000
         private const val CHANNELS = 2
         private const val CHUNK_BYTES = 3840 // 20 ms at 48kHz stereo S16LE
+        const val STOP_JOIN_TIMEOUT_MS = 500L
+
+        internal fun executeAudioStopSequence(
+            stopRecord: () -> Unit,
+            joinWorker: (Long) -> Unit,
+            releaseRecord: () -> Unit,
+            joinTimeoutMs: Long = STOP_JOIN_TIMEOUT_MS,
+        ) {
+            try {
+                stopRecord()
+            } catch (_: Throwable) {
+            }
+            try {
+                joinWorker(joinTimeoutMs)
+            } catch (_: Throwable) {
+            }
+            try {
+                releaseRecord()
+            } catch (_: Throwable) {
+            }
+        }
     }
 }

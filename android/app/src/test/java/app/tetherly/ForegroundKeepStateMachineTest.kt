@@ -84,6 +84,39 @@ class ForegroundKeepStateMachineTest {
         // Destroy without pause cleans up cleanly.
         assertFalse(policy.onActivityDestroyed(101))
         assertFalse(policy.isUiForeground)
+        assertFalse(policy.isMainForeground)
         assertEquals(0, policy.resumedCount)
+    }
+
+    @Test
+    fun mainActivityVisibilityIsTrackedSeparatelyFromRemoteDesktopActivity() {
+        val policy = ForegroundVisibilityPolicy()
+
+        // MainActivity active -> suppress both clip polling and alert notifications in ForegroundKeep.
+        policy.onActivityResumed(activityKey = 101, isMainActivity = true)
+        assertTrue(policy.isUiForeground)
+        assertTrue(policy.isMainForeground)
+        assertFalse(ForegroundNotificationPolicy.shouldPollClipsInService(policy.isUiForeground))
+        assertFalse(ForegroundNotificationPolicy.shouldPollAlertsInService(policy.isMainForeground))
+        assertFalse(ForegroundNotificationPolicy.shouldPostAlertNotification(policy.isMainForeground))
+
+        // User opens RemoteDesktopActivity and MainActivity pauses ->
+        // uiForeground stays true (RD handles clips), while mainForeground becomes false so
+        // ForegroundKeep still polls & notifies incoming files and PullMirror requests!
+        policy.onActivityResumed(activityKey = 202, isMainActivity = false)
+        policy.onActivityPaused(101)
+        assertTrue(policy.isUiForeground)
+        assertFalse(policy.isMainForeground)
+        assertFalse(ForegroundNotificationPolicy.shouldPollClipsInService(policy.isUiForeground))
+        assertTrue(ForegroundNotificationPolicy.shouldPollAlertsInService(policy.isMainForeground))
+        assertTrue(ForegroundNotificationPolicy.shouldPostAlertNotification(policy.isMainForeground))
+
+        // RemoteDesktopActivity pauses -> background polls both clips and alerts.
+        policy.onActivityPaused(202)
+        assertFalse(policy.isUiForeground)
+        assertFalse(policy.isMainForeground)
+        assertTrue(ForegroundNotificationPolicy.shouldPollClipsInService(policy.isUiForeground))
+        assertTrue(ForegroundNotificationPolicy.shouldPollAlertsInService(policy.isMainForeground))
+        assertTrue(ForegroundNotificationPolicy.shouldPostAlertNotification(policy.isMainForeground))
     }
 }

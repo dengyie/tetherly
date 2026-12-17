@@ -104,4 +104,33 @@ class CodecPoliciesTest {
             ),
         )
     }
+
+    @Test
+    fun decoderRecoveryBackoffBoundsRetriesAndResetsOnSuccess() {
+        val backoff = DecoderRecoveryBackoff(baseBackoffMs = 250L, maxBackoffMs = 4_000L)
+        assertTrue(backoff.canAttemptConfigure(1_000L))
+
+        val f1 = backoff.onFailure(1_000L)
+        assertTrue(f1.shouldRequestKeyframe)
+        assertEquals(1_250L, f1.nextAttemptAllowedAtMs)
+        assertFalse(backoff.canAttemptConfigure(1_249L))
+        assertTrue(backoff.canAttemptConfigure(1_250L))
+
+        // Failure inside cooldown suppresses duplicate keyframe spam and doubles delay.
+        val f2 = backoff.onFailure(1_100L)
+        assertFalse(f2.shouldRequestKeyframe)
+        assertEquals(1_600L, f2.nextAttemptAllowedAtMs)
+
+        // Subsequent failures cap at maxBackoffMs (4000ms).
+        backoff.onFailure(2_000L) // +1000
+        backoff.onFailure(3_000L) // +2000
+        val f5 = backoff.onFailure(5_000L) // +4000
+        assertEquals(9_000L, f5.nextAttemptAllowedAtMs)
+        val f6 = backoff.onFailure(9_000L) // still capped at +4000
+        assertEquals(13_000L, f6.nextAttemptAllowedAtMs)
+
+        backoff.reset()
+        assertEquals(0, backoff.consecutiveFailures)
+        assertTrue(backoff.canAttemptConfigure(9_001L))
+    }
 }

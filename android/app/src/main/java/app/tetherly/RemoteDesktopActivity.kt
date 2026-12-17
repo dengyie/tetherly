@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.graphics.SurfaceTexture
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
@@ -82,7 +84,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
@@ -117,14 +123,24 @@ private const val VK_RETURN = 0x0D
 private const val VK_SHIFT = 0x10
 private const val VK_CONTROL = 0x11
 private const val VK_MENU = 0x12
+private const val VK_PAUSE = 0x13
 private const val VK_ESCAPE = 0x1B
 private const val VK_SPACE = 0x20
 private const val VK_LEFT = 0x25
 private const val VK_UP = 0x26
 private const val VK_RIGHT = 0x27
 private const val VK_DOWN = 0x28
+private const val VK_SNAPSHOT = 0x2C
 private const val VK_DELETE = 0x2E
 private const val VK_LWIN = 0x5B
+private const val VK_APPS = 0x5D
+private const val VK_MULTIPLY = 0x6A
+private const val VK_ADD = 0x6B
+private const val VK_SUBTRACT = 0x6D
+private const val VK_DECIMAL = 0x6E
+private const val VK_DIVIDE = 0x6F
+private const val VK_NUMLOCK = 0x90
+private const val VK_SCROLL = 0x91
 
 /**
  * Fullscreen remote desktop viewer & controller Activity.
@@ -139,7 +155,12 @@ class RemoteDesktopActivity : ComponentActivity() {
     }
 
     private val stopped = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val keyDispatchTracker = HardwareKeyDispatchTracker()
+    private val externalPointerPolicy = ExternalPointerPolicy()
+    private val overlayBounds = HashMap<String, FloatArray>()
+    private var pointerOwnedByOverlay: Boolean = false
+    private var pointerOwnedByCanvas: Boolean = false
 
     // Updated by Compose layout so external mouse events map accurately.
     @Volatile var viewportWidthPx: Float = 0f
@@ -152,6 +173,10 @@ class RemoteDesktopActivity : ComponentActivity() {
     @Volatile var imeComposing: Boolean = false
     @Volatile var imeVisible: Boolean = false
     @Volatile var stickyModifiersMask: Int = 0
+    @Volatile var scrollSensitivity: Float = 1.0f
+    @Volatile var naturalScroll: Boolean = false
+    @Volatile var localModalOpen: Boolean = false
+    @Volatile var onExternalCursorMoved: ((Int, Int) -> Unit)? = null
     @Volatile var onStickyModifiersCleared: (() -> Unit)? = null
     @Volatile var onHostStopCleanup: (() -> Unit)? = null
     @Volatile var onHostStartResume: (() -> Unit)? = null
@@ -191,7 +216,8 @@ class RemoteDesktopActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        keyDispatchTracker.clear()
+        releaseHeldPhysicalKeys()
+        releaseExternalPointerButtons()
         if (stickyModifiersMask != 0) {
             releaseModifierKeys(stickyModifiersMask)
             stickyModifiersMask = 0
@@ -203,15 +229,73 @@ class RemoteDesktopActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && !imeVisible) hideSystemBars()
+        if (!hasFocus) {
+            releaseHeldPhysicalKeys()
+            releaseExternalPointerButtons()
+        } else if (!imeVisible) {
+            hideSystemBars()
+        }
     }
 
     override fun onDestroy() {
+        onExternalCursorMoved = null
         onStickyModifiersCleared = null
         onHostStopCleanup = null
         onHostStartResume = null
         stopRemoteDesktop()
         super.onDestroy()
+    }
+
+    fun runOnMainThread(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    fun registerOverlayBounds(key: String, left: Float, top: Float, right: Float, bottom: Float) {
+        overlayBounds[key] = floatArrayOf(left, top, right, bottom)
+    }
+
+    fun unregisterOverlayBounds(key: String) {
+        overlayBounds.remove(key)
+    }
+
+    private fun isPointInsideOverlay(x: Float, y: Float): Boolean {
+        for (rect in overlayBounds.values) {
+            if (x >= rect[0] && x <= rect[2] && y >= rect[1] && y <= rect[3]) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun releaseHeldPhysicalKeys() {
+        for (vk in keyDispatchTracker.drainHeldVks()) {
+            NativeBridge.rdSendKey(vk, false, 0)
+        }
+    }
+
+    private fun releaseExternalPointerButtons() {
+        pointerOwnedByOverlay = false
+        pointerOwnedByCanvas = false
+        for ((mask, down) in externalPointerPolicy.releaseAll()) {
+            NativeBridge.rdSendButton(mask, down)
+        }
+    }
+
+    private fun applyExternalPointerResult(res: ExternalPointerDispatchResult) {
+        res.moveTo?.let { (rx, ry) ->
+            NativeBridge.rdSendMove(rx, ry)
+            onExternalCursorMoved?.invoke(rx, ry)
+        }
+        for ((mask, down) in res.buttonTransitions) {
+            NativeBridge.rdSendButton(mask, down)
+        }
+        res.wheelDelta?.let { (dx, dy) ->
+            NativeBridge.rdSendWheel(dx, dy)
+        }
     }
 
     fun restoreImmersiveSystemBars() {
@@ -227,6 +311,8 @@ class RemoteDesktopActivity : ComponentActivity() {
 
     private fun stopRemoteDesktop() {
         if (stopped.compareAndSet(false, true)) {
+            releaseHeldPhysicalKeys()
+            releaseExternalPointerButtons()
             releaseModifierKeys(stickyModifiersMask)
             stickyModifiersMask = 0
             NativeBridge.rdStop()
@@ -243,7 +329,7 @@ class RemoteDesktopActivity : ComponentActivity() {
         if (vk != null && (!isVirtual || isNonPrintableControlKey(event.keyCode))) {
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> {
-                    keyDispatchTracker.onKeyDownDispatched(event.keyCode)
+                    keyDispatchTracker.onKeyDownDispatched(event.keyCode, vk)
                     val currentSticky = stickyModifiersMask
                     val mods = buildModsFromKeyEvent(event) or currentSticky
                     NativeBridge.rdSendKey(vk, true, mods)
@@ -268,49 +354,84 @@ class RemoteDesktopActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val toolType = if (ev.pointerCount > 0) ev.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+        if (!ExternalPointerPolicy.isExternalPointerDevice(ev.source, toolType)) {
+            return super.dispatchTouchEvent(ev)
+        }
+        val overOverlay = localModalOpen || isPointInsideOverlay(ev.x, ev.y)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (overOverlay && !pointerOwnedByCanvas) {
+                    pointerOwnedByOverlay = true
+                    return super.dispatchTouchEvent(ev)
+                }
+                pointerOwnedByOverlay = false
+                pointerOwnedByCanvas = true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pointerOwnedByOverlay) {
+                    return super.dispatchTouchEvent(ev)
+                }
+                if (!pointerOwnedByCanvas && overOverlay) {
+                    return super.dispatchTouchEvent(ev)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                if (pointerOwnedByOverlay) {
+                    if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        pointerOwnedByOverlay = false
+                    }
+                    return super.dispatchTouchEvent(ev)
+                }
+            }
+        }
+        val res = externalPointerPolicy.onTouchEvent(
+            actionMasked = ev.actionMasked,
+            buttonState = ev.buttonState,
+            toolType = toolType,
+            remotePoint = mapViewPointToRemote(ev.x, ev.y),
+        )
+        applyExternalPointerResult(res)
+        if ((ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) &&
+            !externalPointerPolicy.hasActivePress()
+        ) {
+            pointerOwnedByCanvas = false
+        }
+        return if (res.consumed) true else super.dispatchTouchEvent(ev)
+    }
+
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        val fromPointerDevice = ev.isFromSource(InputDevice.SOURCE_MOUSE) ||
-            ev.isFromSource(InputDevice.SOURCE_STYLUS) ||
-            ev.isFromSource(InputDevice.SOURCE_TRACKBALL)
-        if (!fromPointerDevice) {
+        val toolType = if (ev.pointerCount > 0) ev.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+        if (!ExternalPointerPolicy.isExternalPointerDevice(ev.source, toolType)) {
+            return super.dispatchGenericMotionEvent(ev)
+        }
+        if (pointerOwnedByOverlay) {
+            return super.dispatchGenericMotionEvent(ev)
+        }
+        val overOverlay = localModalOpen || isPointInsideOverlay(ev.x, ev.y)
+        if (!pointerOwnedByCanvas && !externalPointerPolicy.hasActivePress() && overOverlay) {
             return super.dispatchGenericMotionEvent(ev)
         }
 
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE -> {
-                mapViewPointToRemote(ev.x, ev.y)?.let { (rx, ry) ->
-                    NativeBridge.rdSendMove(rx, ry)
-                }
-                return true
-            }
-            MotionEvent.ACTION_SCROLL -> {
-                val dx = (ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).roundToInt()
-                val dy = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).roundToInt()
-                if (dx != 0 || dy != 0) {
-                    NativeBridge.rdSendWheel(dx, dy)
-                }
-                return true
-            }
-            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
-                val mask = when (ev.actionButton) {
-                    MotionEvent.BUTTON_PRIMARY -> 1
-                    MotionEvent.BUTTON_SECONDARY -> 2
-                    MotionEvent.BUTTON_TERTIARY -> 4
-                    else -> 0
-                }
-                if (mask != 0) {
-                    mapViewPointToRemote(ev.x, ev.y)?.let { (rx, ry) ->
-                        NativeBridge.rdSendMove(rx, ry)
-                    }
-                    NativeBridge.rdSendButton(
-                        mask,
-                        ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS,
-                    )
-                    return true
-                }
-            }
+        if (ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
+            pointerOwnedByCanvas = true
         }
-        return super.dispatchGenericMotionEvent(ev)
+        val res = externalPointerPolicy.onGenericMotionEvent(
+            actionMasked = ev.actionMasked,
+            actionButton = ev.actionButton,
+            buttonState = ev.buttonState,
+            hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL),
+            vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL),
+            remotePoint = mapViewPointToRemote(ev.x, ev.y),
+            scrollSensitivity = scrollSensitivity,
+            naturalScroll = naturalScroll,
+        )
+        applyExternalPointerResult(res)
+        if (ev.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE && !externalPointerPolicy.hasActivePress()) {
+            pointerOwnedByCanvas = false
+        }
+        return if (res.consumed) true else super.dispatchGenericMotionEvent(ev)
     }
 
     private fun mapViewPointToRemote(viewX: Float, viewY: Float): Pair<Int, Int>? {
@@ -336,7 +457,7 @@ private fun RemoteDesktopScreen(
     val density = LocalDensity.current
     val prefs = remember(context) { Prefs(context) }
     val session = TetherlyApp.instance.session
-    val peerPlatform = remember { session.peerPlatform().lowercase() }
+    var peerPlatform by remember { mutableStateOf(session.peerPlatform().lowercase()) }
     val isMacPeer = peerPlatform.contains("mac") || peerPlatform.contains("darwin")
 
     var preset by remember { mutableStateOf(Prefs.normalizePreset(initialPreset)) }
@@ -411,12 +532,21 @@ private fun RemoteDesktopScreen(
 
     var controlMode by remember { mutableStateOf(controller.mode) }
 
-    // Synchronize sticky modifiers and IME visibility with Activity.
+    // Synchronize sticky modifiers, scroll settings, modal state, and IME visibility with Activity.
     LaunchedEffect(stickyMods) {
         activity.stickyModifiersMask = stickyMods
     }
+    LaunchedEffect(scrollSensitivity, naturalScroll, showDisplayMenu) {
+        activity.scrollSensitivity = scrollSensitivity
+        activity.naturalScroll = naturalScroll
+        activity.localModalOpen = showDisplayMenu
+    }
 
     DisposableEffect(activity) {
+        activity.onExternalCursorMoved = { rx, ry ->
+            controller.setCursorPosition(rx, ry)
+            renderTick++
+        }
         activity.onStickyModifiersCleared = { stickyMods = 0 }
         activity.onHostStopCleanup = {
             controller.cancelDirectTouch()
@@ -431,6 +561,7 @@ private fun RemoteDesktopScreen(
             }
         }
         onDispose {
+            activity.onExternalCursorMoved = null
             activity.onStickyModifiersCleared = null
             activity.onHostStopCleanup = null
             activity.onHostStartResume = null
@@ -591,12 +722,16 @@ private fun RemoteDesktopScreen(
                 val sessState = session.state()
                 val route = session.routeKind()
                 val rttMs = NativeBridge.rttMs()
+                val plat = session.peerPlatform().lowercase()
                 val disp = if (st in 2..3) NativeBridge.rdDisplays() else null
                 val clips = session.takeClips()
-                RdPollSnapshot(st, err, sessState, route, rttMs, disp, clips)
+                RdPollSnapshot(st, err, sessState, route, rttMs, plat, disp, clips)
             }
             rdState = pollResult.rdState
             rdError = pollResult.rdError
+            if (pollResult.peerPlatform.isNotEmpty() && pollResult.peerPlatform != peerPlatform) {
+                peerPlatform = pollResult.peerPlatform
+            }
 
             val nowMs = SystemClock.uptimeMillis()
             val snap = pollResult.displays
@@ -749,6 +884,8 @@ private fun RemoteDesktopScreen(
     LaunchedEffect(reconnectSeq) {
         withContext(Dispatchers.IO) {
             var lastGen = 0L
+            var lastStreamW = 0
+            var lastStreamH = 0
             while (isActive) {
                 if (!RdPollBackoffPolicy.shouldPoll(NativeBridge.rdState())) {
                     delay(RdPollBackoffPolicy.INACTIVE_DELAY_MS)
@@ -766,9 +903,16 @@ private fun RemoteDesktopScreen(
                         discontinuity = pkt.discontinuity,
                     )
                     if (pkt.width > 0 && pkt.height > 0 &&
-                        (pkt.width != remoteSize.first || pkt.height != remoteSize.second)
+                        (pkt.width != lastStreamW || pkt.height != lastStreamH)
                     ) {
-                        remoteSize = pkt.width to pkt.height
+                        lastStreamW = pkt.width
+                        lastStreamH = pkt.height
+                        val nextSize = pkt.width to pkt.height
+                        withContext(Dispatchers.Main.immediate) {
+                            if (remoteSize != nextSize) {
+                                remoteSize = nextSize
+                            }
+                        }
                     }
                     synchronized(decoderLock) {
                         val dec = activeDecoder
@@ -927,7 +1071,11 @@ private fun RemoteDesktopScreen(
                                             surface = surf,
                                             onResolutionChanged = { w, h ->
                                                 if (w > 0 && h > 0) {
-                                                    remoteSize = w to h
+                                                    activity.runOnMainThread {
+                                                        if (remoteSize.first != w || remoteSize.second != h) {
+                                                            remoteSize = w to h
+                                                        }
+                                                    }
                                                 }
                                             },
                                             onRequestKeyframe = {
@@ -987,7 +1135,18 @@ private fun RemoteDesktopScreen(
                                 longPressTimeoutMs = longPressTimeoutMs,
                             )
                             awaitEachGesture {
-                                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                var firstDown: PointerInputChange
+                                while (true) {
+                                    val candidate = awaitFirstDown(requireUnconsumed = false)
+                                    if (candidate.type == PointerType.Touch) {
+                                        firstDown = candidate
+                                        break
+                                    }
+                                    // Non-touch pointers (Mouse/Stylus) are routed via Activity MotionEvent dispatch.
+                                    do {
+                                        val ev = awaitPointerEvent()
+                                    } while (ev.changes.any { it.pressed && it.type != PointerType.Touch })
+                                }
                                 val downTimeMs = SystemClock.uptimeMillis()
                                 val timerPlan = gestureState.onDown(
                                     pos = GesturePoint(firstDown.position.x, firstDown.position.y),
@@ -1018,7 +1177,9 @@ private fun RemoteDesktopScreen(
                                 try {
                                     while (true) {
                                         val event = awaitPointerEvent()
-                                        val pressed = event.changes.filter { it.pressed }
+                                        val pressed = event.changes.filter {
+                                            it.pressed && it.type == PointerType.Touch
+                                        }
                                         val frameRes = gestureState.onPointerFrame(
                                             pressed = pressed.map {
                                                 GesturePoint(it.position.x, it.position.y)
@@ -1115,7 +1276,8 @@ private fun RemoteDesktopScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .statusBarsPadding()
-                        .padding(top = 12.dp),
+                        .padding(top = 12.dp)
+                        .trackOverlayBounds(activity, "topStatus"),
                     shape = RoundedCornerShape(999.dp),
                     color = Color(0xCC161B22),
                     tonalElevation = 4.dp,
@@ -1158,7 +1320,8 @@ private fun RemoteDesktopScreen(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .statusBarsPadding()
-                        .padding(start = 12.dp, top = 12.dp),
+                        .padding(start = 12.dp, top = 12.dp)
+                        .trackOverlayBounds(activity, "topControls"),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1235,7 +1398,8 @@ private fun RemoteDesktopScreen(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .statusBarsPadding()
-                        .padding(end = 12.dp, top = 56.dp),
+                        .padding(end = 12.dp, top = 56.dp)
+                        .trackOverlayBounds(activity, "statsHud"),
                     shape = RoundedCornerShape(10.dp),
                     color = Color(0xBF0F141B),
                     tonalElevation = 4.dp,
@@ -1281,6 +1445,7 @@ private fun RemoteDesktopScreen(
                             ),
                         )
                     }
+                    .trackOverlayBounds(activity, "floatingControl")
                     .pointerInput(containerW, containerH) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
@@ -1506,33 +1671,35 @@ private fun RemoteDesktopScreen(
                                 }
                             }
 
-                            // Quality preset selector (excludes lossless Zstd)
+                            // Quality preset selector (all H.264 presets matching Rust rd_viewer)
                             Text(
                                 text = "画质预设",
                                 color = Color(0xFF9BA7B4),
                                 style = MaterialTheme.typography.labelSmall,
                             )
-                            Row(
+                            Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                listOf(
-                                    "ultra_smooth" to "超流畅",
-                                    "smooth" to "流畅",
-                                    "balanced" to "均衡",
-                                    "sharp" to "高清",
-                                ).forEach { (key, label) ->
-                                    FilterChip(
-                                        selected = preset == key,
-                                        onClick = {
-                                            preset = key
-                                            prefs.remoteDesktopPreset = key
-                                            NativeBridge.rdSetPreset(key)
-                                            statusBanner = "画质: $label"
-                                        },
-                                        label = { Text(label, fontSize = 11.sp) },
-                                        modifier = Modifier.weight(1f),
-                                    )
+                                ExternalPointerPolicy.RD_QUALITY_PRESETS.chunked(3).forEach { rowPresets ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        rowPresets.forEach { (key, label) ->
+                                            FilterChip(
+                                                selected = preset == key,
+                                                onClick = {
+                                                    preset = key
+                                                    prefs.remoteDesktopPreset = key
+                                                    NativeBridge.rdSetPreset(key)
+                                                    statusBanner = "画质: $label"
+                                                },
+                                                label = { Text(label, fontSize = 11.sp) },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
@@ -1758,7 +1925,9 @@ private fun RemoteDesktopScreen(
                     activity.imeComposing = false
                 },
                 isMacPeer = isMacPeer,
-                modifier = Modifier.align(Alignment.BottomCenter),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .trackOverlayBounds(activity, "imeBar"),
             )
 
             // Built-in simulated PC virtual keyboard (Esc / F1-F12 / QWERTY / Ctrl / Alt / Win)
@@ -1774,10 +1943,28 @@ private fun RemoteDesktopScreen(
                         showImeBar = true
                     },
                     onClose = { showVirtualKeyboard = false },
-                    modifier = Modifier.align(Alignment.BottomCenter),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .trackOverlayBounds(activity, "pcKeyboard"),
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun Modifier.trackOverlayBounds(
+    activity: RemoteDesktopActivity,
+    key: String,
+): Modifier {
+    DisposableEffect(activity, key) {
+        onDispose {
+            activity.unregisterOverlayBounds(key)
+        }
+    }
+    return this.onGloballyPositioned { coords ->
+        val rect = coords.boundsInWindow()
+        activity.registerOverlayBounds(key, rect.left, rect.top, rect.right, rect.bottom)
     }
 }
 
@@ -1857,6 +2044,7 @@ private fun isNonPrintableControlKey(keyCode: Int): Boolean = when (keyCode) {
     KeyEvent.KEYCODE_NUMPAD_ENTER,
     KeyEvent.KEYCODE_ESCAPE,
     KeyEvent.KEYCODE_TAB,
+    KeyEvent.KEYCODE_INSERT,
     KeyEvent.KEYCODE_DPAD_LEFT,
     KeyEvent.KEYCODE_DPAD_UP,
     KeyEvent.KEYCODE_DPAD_RIGHT,
@@ -1865,14 +2053,30 @@ private fun isNonPrintableControlKey(keyCode: Int): Boolean = when (keyCode) {
     KeyEvent.KEYCODE_MOVE_END,
     KeyEvent.KEYCODE_PAGE_UP,
     KeyEvent.KEYCODE_PAGE_DOWN,
+    KeyEvent.KEYCODE_NUM_LOCK,
+    KeyEvent.KEYCODE_SYSRQ,
+    KeyEvent.KEYCODE_SCROLL_LOCK,
+    KeyEvent.KEYCODE_BREAK,
+    KeyEvent.KEYCODE_MENU,
     in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> true
     else -> false
 }
 
-private fun androidKeyCodeToVk(keyCode: Int): Int? = when (keyCode) {
+internal fun androidKeyCodeToVk(keyCode: Int): Int? = when (keyCode) {
     in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x41 + (keyCode - KeyEvent.KEYCODE_A)
     in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 0x30 + (keyCode - KeyEvent.KEYCODE_0)
+    in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> 0x60 + (keyCode - KeyEvent.KEYCODE_NUMPAD_0)
     in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0x70 + (keyCode - KeyEvent.KEYCODE_F1)
+    KeyEvent.KEYCODE_NUMPAD_MULTIPLY -> VK_MULTIPLY
+    KeyEvent.KEYCODE_NUMPAD_ADD -> VK_ADD
+    KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> VK_SUBTRACT
+    KeyEvent.KEYCODE_NUMPAD_DOT -> VK_DECIMAL
+    KeyEvent.KEYCODE_NUMPAD_DIVIDE -> VK_DIVIDE
+    KeyEvent.KEYCODE_NUM_LOCK -> VK_NUMLOCK
+    KeyEvent.KEYCODE_SYSRQ -> VK_SNAPSHOT
+    KeyEvent.KEYCODE_SCROLL_LOCK -> VK_SCROLL
+    KeyEvent.KEYCODE_BREAK -> VK_PAUSE
+    KeyEvent.KEYCODE_MENU -> VK_APPS
     KeyEvent.KEYCODE_SPACE -> VK_SPACE
     KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> VK_RETURN
     KeyEvent.KEYCODE_DEL -> VK_BACK
@@ -1913,6 +2117,7 @@ private data class RdPollSnapshot(
     val sessionState: Int,
     val routeKind: String,
     val rttMs: Int,
+    val peerPlatform: String,
     val displays: DisplaysSnapshot?,
     val clips: List<String>,
 )
@@ -1926,14 +2131,29 @@ internal object HardwareKeyStickyPolicy {
 }
 
 internal class HardwareKeyDispatchTracker {
-    private val downKeyCodes = HashSet<Int>()
+    private val downKeyCodes = LinkedHashMap<Int, Int>()
 
-    fun onKeyDownDispatched(keyCode: Int) {
-        downKeyCodes.add(keyCode)
+    fun onKeyDownDispatched(
+        keyCode: Int,
+        vk: Int = androidKeyCodeToVk(keyCode) ?: 0,
+    ) {
+        downKeyCodes[keyCode] = vk
     }
 
     fun consumeMatchingKeyUp(keyCode: Int): Boolean =
-        downKeyCodes.remove(keyCode)
+        downKeyCodes.remove(keyCode) != null
+
+    fun drainHeldVks(): List<Int> {
+        if (downKeyCodes.isEmpty()) return emptyList()
+        val vks = LinkedHashSet<Int>()
+        for (vk in downKeyCodes.values) {
+            if (vk != 0) {
+                vks.add(vk)
+            }
+        }
+        downKeyCodes.clear()
+        return vks.toList()
+    }
 
     fun clear() {
         downKeyCodes.clear()

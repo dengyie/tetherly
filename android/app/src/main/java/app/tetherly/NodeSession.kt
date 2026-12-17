@@ -1,8 +1,13 @@
 package app.tetherly
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android session controller: hands the persisted identity + target addresses
@@ -19,6 +24,9 @@ class NodeSession(ctx: Context) {
     private val prefs = Prefs(app)
     private val dataDir = File(app.filesDir, "tetherly").also { it.mkdirs() }
     private val networkMonitor = NetworkTransitionMonitor(app)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val outboundStagedCache = OutboundStagedCacheTracker()
+    val outboundStagedPaths: ConcurrentHashMap<String, String> = ConcurrentHashMap()
 
     @Volatile
     private var deviceId: String = ""
@@ -199,10 +207,56 @@ class NodeSession(ctx: Context) {
 
     fun fileTransfers(): List<FileTransferStatus> = NativeBridge.fileTransfers()
 
+    fun activeOutboundStagedPaths(): Set<String> = outboundStagedCache.activePathsSnapshot()
+
+    fun trackOutboundStagedPath(transferId: String, stagedPath: String) {
+        val cleanId = transferId.trim()
+        val cleanPath = stagedPath.trim()
+        if (cleanId.isNotEmpty() && cleanPath.isNotEmpty() &&
+            ShareIntentPolicy.isInsideOutboundCache(app.cacheDir, cleanPath)
+        ) {
+            outboundStagedCache.track(cleanId, cleanPath)
+            outboundStagedPaths[cleanId] = cleanPath
+        }
+    }
+
+    fun reconcileOutboundStagedTransfers(
+        transfers: List<FileTransferStatus>,
+        protectedQueuePaths: Set<String> = emptySet(),
+    ): Int {
+        val expired = outboundStagedCache.reconcileTransfers(
+            transfers = transfers,
+            sessionActive = started,
+        )
+        syncOutboundPathsMap()
+        if (expired.isEmpty()) return 0
+        val deletable = expired.filter { it !in protectedQueuePaths }
+        return ShareIntentPolicy.deleteOutboundFiles(app.cacheDir, deletable)
+    }
+
+    fun deleteOutboundStagedFile(path: String) {
+        if (!ShareIntentPolicy.isInsideOutboundCache(app.cacheDir, path)) return
+        if (path in outboundStagedCache.activePathsSnapshot()) return
+        ioScope.launch {
+            ShareIntentPolicy.deleteOutboundFiles(app.cacheDir, listOf(path))
+        }
+    }
+
+    private fun syncOutboundPathsMap() {
+        val current = outboundStagedCache.activeMappingSnapshot()
+        outboundStagedPaths.keys.retainAll(current.keys)
+        outboundStagedPaths.putAll(current)
+    }
+
     fun cancelFileTransfer(transferId: String): Boolean = NativeBridge.cancelFileTransfer(transferId)
 
-    fun sendFile(path: String, displayName: String = ""): SendFileResult =
-        NativeBridge.sendFile(path, displayName)
+    fun sendFile(path: String, displayName: String = ""): SendFileResult {
+        val res = NativeBridge.sendFile(path, displayName)
+        if (res.ok && res.transferId.isNotBlank()) {
+            trackOutboundStagedPath(res.transferId, path)
+        }
+        return res
+    }
 
     fun sendHandoff(url: String, title: String = ""): Boolean =
         NativeBridge.sendHandoff(url, title)
@@ -225,6 +279,13 @@ class NodeSession(ctx: Context) {
         clipboardSyncGuard.reset()
         networkMonitor.stop()
         NativeBridge.stop()
+        val leftover = outboundStagedCache.clearAll()
+        outboundStagedPaths.clear()
+        if (leftover.isNotEmpty()) {
+            ioScope.launch {
+                ShareIntentPolicy.deleteOutboundFiles(app.cacheDir, leftover)
+            }
+        }
     }
 
     /** Cold-start gate: reconnect automatically only after a prior pairing. */

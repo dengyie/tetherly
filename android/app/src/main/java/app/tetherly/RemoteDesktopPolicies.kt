@@ -1,5 +1,7 @@
 package app.tetherly
 
+import android.view.InputDevice
+import android.view.MotionEvent
 import java.util.ArrayDeque
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -319,5 +321,226 @@ class RemoteStreamStatsTracker(
                 break
             }
         }
+    }
+}
+
+internal data class ExternalPointerDispatchResult(
+    val consumed: Boolean,
+    val moveTo: Pair<Int, Int>? = null,
+    val buttonTransitions: List<Pair<Int, Boolean>> = emptyList(),
+    val wheelDelta: Pair<Int, Int>? = null,
+)
+
+/**
+ * Pure-Kotlin policy for external physical pointer devices (`SOURCE_MOUSE`,
+ * `SOURCE_STYLUS`, `SOURCE_TRACKBALL`, `SOURCE_TOUCHPAD`).
+ *
+ * Android delivers `ACTION_DOWN` / `ACTION_MOVE` / `ACTION_UP` to
+ * `dispatchTouchEvent` while simultaneously delivering `ACTION_BUTTON_PRESS` /
+ * `ACTION_BUTTON_RELEASE` / `ACTION_HOVER_MOVE` / `ACTION_SCROLL` to
+ * `dispatchGenericMotionEvent`. Tracking a single deduplicated button mask
+ * prevents double-clicks and mouse-drag corruption while supporting side
+ * buttons (`BUTTON_BACK` / `BUTTON_FORWARD`) and user scroll preferences.
+ */
+internal class ExternalPointerPolicy {
+    var pressedMask: Int = 0
+        private set
+
+    private var synthesizedStylusPrimary: Boolean = false
+
+    fun hasActivePress(): Boolean = pressedMask != 0
+
+    fun onTouchEvent(
+        actionMasked: Int,
+        buttonState: Int,
+        toolType: Int,
+        remotePoint: Pair<Int, Int>?,
+    ): ExternalPointerDispatchResult {
+        return when (actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                var targetMask = mapButtonStateToMask(buttonState)
+                if (targetMask == 0 && isStylusTool(toolType)) {
+                    synthesizedStylusPrimary = true
+                    targetMask = TouchTrackpadController.BTN_LEFT
+                } else {
+                    synthesizedStylusPrimary = false
+                }
+                val transitions = transitionMask(targetMask)
+                ExternalPointerDispatchResult(
+                    consumed = true,
+                    moveTo = remotePoint,
+                    buttonTransitions = transitions,
+                )
+            }
+            MotionEvent.ACTION_MOVE -> {
+                var targetMask = mapButtonStateToMask(buttonState)
+                if (synthesizedStylusPrimary) {
+                    targetMask = targetMask or TouchTrackpadController.BTN_LEFT
+                }
+                val transitions = transitionMask(targetMask)
+                ExternalPointerDispatchResult(
+                    consumed = true,
+                    moveTo = remotePoint,
+                    buttonTransitions = transitions,
+                )
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                synthesizedStylusPrimary = false
+                val targetMask = mapButtonStateToMask(buttonState)
+                val transitions = transitionMask(targetMask)
+                ExternalPointerDispatchResult(
+                    consumed = true,
+                    moveTo = remotePoint,
+                    buttonTransitions = transitions,
+                )
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                synthesizedStylusPrimary = false
+                val transitions = transitionMask(0)
+                ExternalPointerDispatchResult(
+                    consumed = true,
+                    moveTo = null,
+                    buttonTransitions = transitions,
+                )
+            }
+            else -> ExternalPointerDispatchResult(consumed = false)
+        }
+    }
+
+    fun onGenericMotionEvent(
+        actionMasked: Int,
+        actionButton: Int,
+        buttonState: Int,
+        hScroll: Float,
+        vScroll: Float,
+        remotePoint: Pair<Int, Int>?,
+        scrollSensitivity: Float = 1.0f,
+        naturalScroll: Boolean = false,
+    ): ExternalPointerDispatchResult {
+        return when (actionMasked) {
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_MOVE -> ExternalPointerDispatchResult(
+                consumed = true,
+                moveTo = remotePoint,
+            )
+            MotionEvent.ACTION_HOVER_EXIT -> ExternalPointerDispatchResult(consumed = true)
+            MotionEvent.ACTION_SCROLL -> {
+                val safeSens = Prefs.clampSensitivity(scrollSensitivity)
+                val sign = if (naturalScroll) -1f else 1f
+                val safeH = if (hScroll.isFinite()) hScroll else 0f
+                val safeV = if (vScroll.isFinite()) vScroll else 0f
+                val dx = (safeH * WHEEL_DELTA_UNIT * safeSens * sign).roundToInt()
+                val dy = (safeV * WHEEL_DELTA_UNIT * safeSens * sign).roundToInt()
+                ExternalPointerDispatchResult(
+                    consumed = true,
+                    wheelDelta = if (dx != 0 || dy != 0) dx to dy else null,
+                )
+            }
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                val btnBit = mapActionButtonToMask(actionButton)
+                if (btnBit == 0) {
+                    ExternalPointerDispatchResult(consumed = false)
+                } else {
+                    val targetMask = pressedMask or btnBit or mapButtonStateToMask(buttonState)
+                    val transitions = transitionMask(targetMask)
+                    ExternalPointerDispatchResult(
+                        consumed = true,
+                        moveTo = remotePoint,
+                        buttonTransitions = transitions,
+                    )
+                }
+            }
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                val btnBit = mapActionButtonToMask(actionButton)
+                if (btnBit == 0) {
+                    ExternalPointerDispatchResult(consumed = false)
+                } else {
+                    val targetMask = pressedMask and btnBit.inv()
+                    val transitions = transitionMask(targetMask)
+                    ExternalPointerDispatchResult(
+                        consumed = true,
+                        moveTo = remotePoint,
+                        buttonTransitions = transitions,
+                    )
+                }
+            }
+            else -> ExternalPointerDispatchResult(consumed = false)
+        }
+    }
+
+    fun releaseAll(): List<Pair<Int, Boolean>> {
+        synthesizedStylusPrimary = false
+        return transitionMask(0)
+    }
+
+    private fun transitionMask(targetMask: Int): List<Pair<Int, Boolean>> {
+        val oldMask = pressedMask
+        if (oldMask == targetMask) return emptyList()
+        pressedMask = targetMask
+        val out = ArrayList<Pair<Int, Boolean>>(2)
+        for (bit in BUTTON_BITS) {
+            val wasDown = (oldMask and bit) != 0
+            val nowDown = (targetMask and bit) != 0
+            if (wasDown != nowDown) {
+                out.add(bit to nowDown)
+            }
+        }
+        return out
+    }
+
+    companion object {
+        private const val WHEEL_DELTA_UNIT = 120f
+        private val BUTTON_BITS = intArrayOf(
+            TouchTrackpadController.BTN_LEFT,
+            TouchTrackpadController.BTN_RIGHT,
+            TouchTrackpadController.BTN_MIDDLE,
+            TouchTrackpadController.BTN_X1,
+            TouchTrackpadController.BTN_X2,
+        )
+
+        val RD_QUALITY_PRESETS: List<Pair<String, String>> = listOf(
+            "auto" to "自动",
+            "ultra_smooth" to "超流畅",
+            "smooth" to "流畅",
+            "balanced" to "均衡",
+            "sharp" to "高清",
+            "lossless" to "无损",
+        )
+
+        fun isExternalPointerDevice(source: Int, toolType: Int = MotionEvent.TOOL_TYPE_UNKNOWN): Boolean {
+            if ((source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                (source and InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS ||
+                (source and InputDevice.SOURCE_TRACKBALL) == InputDevice.SOURCE_TRACKBALL ||
+                (source and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+            ) {
+                return true
+            }
+            return toolType == MotionEvent.TOOL_TYPE_MOUSE ||
+                toolType == MotionEvent.TOOL_TYPE_STYLUS ||
+                toolType == MotionEvent.TOOL_TYPE_ERASER
+        }
+
+        fun mapActionButtonToMask(actionButton: Int): Int = when (actionButton) {
+            MotionEvent.BUTTON_PRIMARY -> TouchTrackpadController.BTN_LEFT
+            MotionEvent.BUTTON_SECONDARY -> TouchTrackpadController.BTN_RIGHT
+            MotionEvent.BUTTON_TERTIARY -> TouchTrackpadController.BTN_MIDDLE
+            MotionEvent.BUTTON_BACK -> TouchTrackpadController.BTN_X1
+            MotionEvent.BUTTON_FORWARD -> TouchTrackpadController.BTN_X2
+            else -> 0
+        }
+
+        fun mapButtonStateToMask(buttonState: Int): Int {
+            var mask = 0
+            if ((buttonState and MotionEvent.BUTTON_PRIMARY) != 0) mask = mask or TouchTrackpadController.BTN_LEFT
+            if ((buttonState and MotionEvent.BUTTON_SECONDARY) != 0) mask = mask or TouchTrackpadController.BTN_RIGHT
+            if ((buttonState and MotionEvent.BUTTON_TERTIARY) != 0) mask = mask or TouchTrackpadController.BTN_MIDDLE
+            if ((buttonState and MotionEvent.BUTTON_BACK) != 0) mask = mask or TouchTrackpadController.BTN_X1
+            if ((buttonState and MotionEvent.BUTTON_FORWARD) != 0) mask = mask or TouchTrackpadController.BTN_X2
+            return mask
+        }
+
+        private fun isStylusTool(toolType: Int): Boolean =
+            toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
     }
 }

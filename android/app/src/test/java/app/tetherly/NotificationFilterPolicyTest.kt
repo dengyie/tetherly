@@ -53,8 +53,12 @@ class NotificationFilterPolicyTest {
     @Test
     fun foregroundNotificationPolicySuppressesDuplicateBackgroundAlerts() {
         assertTrue(ForegroundNotificationPolicy.shouldPollInService(uiForeground = false))
-        assertTrue(ForegroundNotificationPolicy.shouldPostAlertNotification(uiForeground = false))
+        assertTrue(ForegroundNotificationPolicy.shouldPollClipsInService(uiForeground = false))
+        assertTrue(ForegroundNotificationPolicy.shouldPollAlertsInService(mainForeground = false))
+        assertTrue(ForegroundNotificationPolicy.shouldPostAlertNotification(mainForeground = false))
         assertFalse(ForegroundNotificationPolicy.shouldPollInService(uiForeground = true))
-        assertFalse(ForegroundNotificationPolicy.shouldPostAlertNotification(uiForeground = true))
+        assertFalse(ForegroundNotificationPolicy.shouldPollClipsInService(uiForeground = true))
+        assertFalse(ForegroundNotificationPolicy.shouldPollAlertsInService(mainForeground = true))
+        assertFalse(ForegroundNotificationPolicy.shouldPostAlertNotification(mainForeground = true))
     }
 }

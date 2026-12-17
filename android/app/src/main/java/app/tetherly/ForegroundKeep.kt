@@ -90,19 +90,24 @@ internal class ForegroundKeepStateMachine {
 
 internal object ForegroundNotificationPolicy {
     fun shouldPollInService(uiForeground: Boolean): Boolean = !uiForeground
-    fun shouldPostAlertNotification(uiForeground: Boolean): Boolean = !uiForeground
+    fun shouldPollClipsInService(uiForeground: Boolean): Boolean = !uiForeground
+    fun shouldPollAlertsInService(mainForeground: Boolean): Boolean = !mainForeground
+    fun shouldPostAlertNotification(mainForeground: Boolean): Boolean = !mainForeground
 }
 
 /**
- * Pure-Kotlin active resumed-Activity tracker feeding [ForegroundKeep.setUiForeground].
+ * Pure-Kotlin active resumed-Activity tracker feeding [ForegroundKeep.setUiVisibility].
  *
- * Tracks distinct resumed activity keys so switching directly from `MainActivity`
- * into `RemoteDesktopActivity` keeps `uiForeground == true` without stale `onStop`
- * callbacks or unpaired pauses dropping it to `false`.
+ * Tracks distinct resumed activity keys AND tracks `MainActivity` separately so:
+ * - Switching between `MainActivity` and `RemoteDesktopActivity` keeps `uiForeground == true`
+ *   (clipboard stays owned by the active UI activity),
+ * - While `mainForeground == false` inside `RemoteDesktopActivity` so `ForegroundKeep`
+ *   continues polling and posting notifications for incoming files and PullMirror requests.
  */
 internal class ForegroundVisibilityPolicy {
     private val lock = Any()
     private val resumedActivityKeys = HashSet<Int>()
+    private val resumedMainKeys = HashSet<Int>()
 
     val resumedCount: Int
         get() = synchronized(lock) { resumedActivityKeys.size }
@@ -110,9 +115,15 @@ internal class ForegroundVisibilityPolicy {
     val isUiForeground: Boolean
         get() = synchronized(lock) { resumedActivityKeys.isNotEmpty() }
 
-    fun onActivityResumed(activityKey: Int): Boolean {
+    val isMainForeground: Boolean
+        get() = synchronized(lock) { resumedMainKeys.isNotEmpty() }
+
+    fun onActivityResumed(activityKey: Int, isMainActivity: Boolean = false): Boolean {
         synchronized(lock) {
             resumedActivityKeys.add(activityKey)
+            if (isMainActivity) {
+                resumedMainKeys.add(activityKey)
+            }
             return resumedActivityKeys.isNotEmpty()
         }
     }
@@ -120,6 +131,7 @@ internal class ForegroundVisibilityPolicy {
     fun onActivityPaused(activityKey: Int): Boolean {
         synchronized(lock) {
             resumedActivityKeys.remove(activityKey)
+            resumedMainKeys.remove(activityKey)
             return resumedActivityKeys.isNotEmpty()
         }
     }
@@ -127,6 +139,7 @@ internal class ForegroundVisibilityPolicy {
     fun onActivityDestroyed(activityKey: Int): Boolean {
         synchronized(lock) {
             resumedActivityKeys.remove(activityKey)
+            resumedMainKeys.remove(activityKey)
             return resumedActivityKeys.isNotEmpty()
         }
     }
@@ -134,6 +147,7 @@ internal class ForegroundVisibilityPolicy {
     fun reset() {
         synchronized(lock) {
             resumedActivityKeys.clear()
+            resumedMainKeys.clear()
         }
     }
 }
@@ -298,29 +312,41 @@ class ForegroundKeep : Service() {
 
     private fun pollBackgroundSessionEvents() {
         val session = TetherlyApp.instance.session
-        if (session.state() != 2) return
+        val state = session.state()
+        if (state != 2) {
+            if (!mainForeground && session.activeOutboundStagedPaths().isNotEmpty()) {
+                session.reconcileOutboundStagedTransfers(NativeBridge.fileTransfers())
+            }
+            return
+        }
 
         val prefs = Prefs(this)
         if (prefs.pin.isNotEmpty()) {
             prefs.pin = ""
         }
 
-        if (!ForegroundNotificationPolicy.shouldPollInService(uiForeground)) {
+        if (ForegroundNotificationPolicy.shouldPollClipsInService(uiForeground)) {
+            val clips = session.takeClips()
+            val latestClip = clips.lastOrNull { it.isNotEmpty() }
+            if (latestClip != null && session.tryMarkRemoteClipApplied(latestClip)) {
+                mainHandler.post {
+                    clipboardManager?.setPrimaryClip(ClipData.newPlainText("Tetherly", latestClip))
+                }
+            }
+        }
+
+        if (!ForegroundNotificationPolicy.shouldPollAlertsInService(mainForeground)) {
             return
         }
 
-        val clips = session.takeClips()
-        val latestClip = clips.lastOrNull { it.isNotEmpty() }
-        if (latestClip != null && session.tryMarkRemoteClipApplied(latestClip)) {
-            mainHandler.post {
-                clipboardManager?.setPrimaryClip(ClipData.newPlainText("Tetherly", latestClip))
-            }
+        if (session.activeOutboundStagedPaths().isNotEmpty()) {
+            session.reconcileOutboundStagedTransfers(NativeBridge.fileTransfers())
         }
 
         val pullReqs = NativeBridge.takePullMirrorRequests()
         if (pullReqs.isNotEmpty()) {
             session.enqueuePullMirrorRequests(pullReqs)
-            if (ForegroundNotificationPolicy.shouldPostAlertNotification(uiForeground)) {
+            if (ForegroundNotificationPolicy.shouldPostAlertNotification(mainForeground)) {
                 notifyPullMirrorRequest(pullReqs.last())
             }
         }
@@ -328,7 +354,7 @@ class ForegroundKeep : Service() {
         val rxFiles = NativeBridge.takeReceivedFiles()
         if (rxFiles.isNotEmpty()) {
             session.enqueueReceivedFiles(rxFiles)
-            if (ForegroundNotificationPolicy.shouldPostAlertNotification(uiForeground)) {
+            if (ForegroundNotificationPolicy.shouldPostAlertNotification(mainForeground)) {
                 for (file in rxFiles) {
                     notifyReceivedFile(file)
                 }
@@ -418,8 +444,19 @@ class ForegroundKeep : Service() {
         @Volatile
         private var uiForeground: Boolean = false
 
+        @Volatile
+        private var mainForeground: Boolean = false
+
         fun setUiForeground(foreground: Boolean) {
             uiForeground = foreground
+            if (!foreground) {
+                mainForeground = false
+            }
+        }
+
+        fun setUiVisibility(uiForeground: Boolean, mainForeground: Boolean) {
+            this.uiForeground = uiForeground
+            this.mainForeground = mainForeground
         }
 
         /** Current service lifecycle, safe to read from the Compose poller. */

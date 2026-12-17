@@ -71,6 +71,7 @@ android {
         viewBinding = false
         compose = true
         aidl = true
+        buildConfig = true
     }
     testOptions {
         unitTests.isReturnDefaultValues = true

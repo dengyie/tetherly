@@ -18,6 +18,8 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+import app.tetherly.AndroidProHelper
+import app.tetherly.BuildConfig
 import app.tetherly.RemoteInputCmd
 import app.tetherly.ReverseGesturePlanner
 import app.tetherly.TetherlyApp
@@ -68,6 +70,8 @@ object ProEngineManager {
 
     @Volatile
     private var bindingInProgress: Boolean = false
+
+    private var serviceConnectGen: Long = 0L
 
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -120,24 +124,49 @@ object ProEngineManager {
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val iface = ITetherlyProService.Stub.asInterface(binder)
+            val connectGen: Long
             synchronized(this@ProEngineManager) {
                 bindingInProgress = false
                 if (iface == null) {
                     clearBoundState("Pro 服务接口绑定为空")
                     return
                 }
-                coordinator.onConnected(iface)
+                connectGen = ++serviceConnectGen
             }
             val ctx = appContext
-            val pingRes = try {
-                iface.ping()
-            } catch (t: Throwable) {
-                "err:${t.message}"
+            val pingCheck = ProEngineStatusPolicy.verifyPing(iface)
+            if (!pingCheck.ok) {
+                val argsToUnbind = synchronized(this@ProEngineManager) {
+                    if (connectGen != serviceConnectGen) {
+                        null
+                    } else {
+                        clearBoundState("Pro 引擎握手失败: ${pingCheck.detail}")
+                        activeUserServiceArgs
+                    }
+                }
+                if (argsToUnbind != null) {
+                    try {
+                        Shizuku.unbindUserService(argsToUnbind, this, true)
+                    } catch (_: Throwable) {
+                    }
+                }
+                return
             }
+            val pingRes = pingCheck.detail
             synchronized(this@ProEngineManager) {
-                if (coordinator.currentService() !== iface || !coordinator.isReady()) {
+                if (connectGen != serviceConnectGen) {
                     return
                 }
+                val binderAlive = try {
+                    iface.asBinder().isBinderAlive
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!binderAlive) {
+                    clearBoundState("Pro 服务已断开")
+                    return
+                }
+                coordinator.onConnected(iface)
                 _state.update {
                     it.copy(
                         shizukuRunning = true,
@@ -209,7 +238,8 @@ object ProEngineManager {
     fun requestPermissionAndBind(): Boolean {
         val running = isBinderAlive()
         if (!running) {
-            refreshStatus("Shizuku 未运行，请先启动 Shizuku")
+            val installed = appContext?.let { AndroidProHelper.isShizukuInstalled(it) } ?: false
+            refreshStatus(ProEngineStatusPolicy.shizukuUnavailableMessage(installed))
             return false
         }
         return if (hasShizukuPermission()) {
@@ -246,7 +276,7 @@ object ProEngineManager {
             .daemon(false)
             .processNameSuffix("tetherly_pro")
             .debuggable(false)
-            .version(1)
+            .version(BuildConfig.VERSION_CODE)
         activeUserServiceArgs = args
         bindingInProgress = true
         try {
@@ -259,12 +289,33 @@ object ProEngineManager {
 
     @Synchronized
     fun unbindService() {
-        val args = activeUserServiceArgs ?: return
-        try {
-            Shizuku.unbindUserService(args, serviceConnection, true)
-        } catch (_: Throwable) {
+        val args = activeUserServiceArgs
+        activeUserServiceArgs = null
+        if (args != null) {
+            try {
+                Shizuku.unbindUserService(args, serviceConnection, true)
+            } catch (_: Throwable) {
+            }
         }
-        clearBoundState("Pro 引擎已停止")
+        clearBoundState("Pro 引擎已断开")
+    }
+
+    fun restartService(): Boolean {
+        unbindService()
+        val running = isBinderAlive()
+        if (!running) {
+            val installed = appContext?.let { AndroidProHelper.isShizukuInstalled(it) } ?: false
+            refreshStatus(ProEngineStatusPolicy.shizukuUnavailableMessage(installed))
+            return false
+        }
+        if (!hasShizukuPermission()) {
+            return requestPermissionAndBind()
+        }
+        refreshStatus("正在重启 Pro 引擎...")
+        mainHandler.postDelayed({
+            ensureServiceBound()
+        }, 200L)
+        return true
     }
 
     fun grantProjectMedia(): Boolean {
@@ -426,6 +477,7 @@ object ProEngineManager {
 
     @Synchronized
     private fun clearBoundState(message: String) {
+        serviceConnectGen++
         bindingInProgress = false
         coordinator.clearBoundState()
         val running = isBinderAlive()
@@ -1188,5 +1240,38 @@ internal class ProInputDispatcher(
         }
         // 2. Fallback for virtual displays or disabled Accessibility: serialized clipboard + KEYCODE_PASTE.
         clipboardPasteHandler(ctx, svc, displayId, text)
+    }
+}
+
+internal data class ProPingResult(
+    val ok: Boolean,
+    val detail: String,
+)
+
+internal object ProEngineStatusPolicy {
+    fun shizukuUnavailableMessage(shizukuInstalled: Boolean): String =
+        if (shizukuInstalled) {
+            "Shizuku 未启动，请先打开 Shizuku 并启动服务"
+        } else {
+            "未安装 Shizuku，请先安装并启动 Shizuku"
+        }
+
+    fun verifyPing(iface: ITetherlyProService?): ProPingResult {
+        if (iface == null) {
+            return ProPingResult(ok = false, detail = "服务接口为空")
+        }
+        val raw = try {
+            iface.ping()
+        } catch (t: Throwable) {
+            return ProPingResult(ok = false, detail = t.message ?: t.javaClass.simpleName)
+        }
+        val clean = raw?.trim().orEmpty()
+        if (!clean.startsWith("ok", ignoreCase = true)) {
+            return ProPingResult(
+                ok = false,
+                detail = clean.ifEmpty { "空响应" },
+            )
+        }
+        return ProPingResult(ok = true, detail = clean)
     }
 }

@@ -15,13 +15,16 @@ class TetherlyApp : Application() {
         override fun onActivityStarted(activity: Activity) = Unit
 
         override fun onActivityResumed(activity: Activity) {
-            val fg = visibilityPolicy.onActivityResumed(System.identityHashCode(activity))
-            ForegroundKeep.setUiForeground(fg)
+            visibilityPolicy.onActivityResumed(
+                activityKey = System.identityHashCode(activity),
+                isMainActivity = activity is MainActivity,
+            )
+            syncVisibility()
         }
 
         override fun onActivityPaused(activity: Activity) {
-            val fg = visibilityPolicy.onActivityPaused(System.identityHashCode(activity))
-            ForegroundKeep.setUiForeground(fg)
+            visibilityPolicy.onActivityPaused(System.identityHashCode(activity))
+            syncVisibility()
         }
 
         override fun onActivityStopped(activity: Activity) = Unit
@@ -29,8 +32,15 @@ class TetherlyApp : Application() {
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
         override fun onActivityDestroyed(activity: Activity) {
-            val fg = visibilityPolicy.onActivityDestroyed(System.identityHashCode(activity))
-            ForegroundKeep.setUiForeground(fg)
+            visibilityPolicy.onActivityDestroyed(System.identityHashCode(activity))
+            syncVisibility()
+        }
+
+        private fun syncVisibility() {
+            ForegroundKeep.setUiVisibility(
+                uiForeground = visibilityPolicy.isUiForeground,
+                mainForeground = visibilityPolicy.isMainForeground,
+            )
         }
     }
 

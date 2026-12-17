@@ -80,13 +80,21 @@ class RdReconnectPolicyTest {
     }
 
     @Test
-    fun prefsNormalizationSupportsAllowedPresetsAndExcludesLossless() {
+    fun prefsNormalizationSupportsAllRdPresetsIncludingAutoAndLossless() {
+        assertEquals("auto", Prefs.normalizePreset("auto"))
         assertEquals("ultra_smooth", Prefs.normalizePreset("ultra_smooth"))
         assertEquals("smooth", Prefs.normalizePreset("smooth"))
         assertEquals("balanced", Prefs.normalizePreset("balanced"))
         assertEquals("sharp", Prefs.normalizePreset("sharp"))
-        assertEquals("smooth", Prefs.normalizePreset("lossless"))
+        assertEquals("lossless", Prefs.normalizePreset("lossless"))
+        assertEquals("lossless", Prefs.normalizePreset("  LOSSLESS "))
+        assertEquals("auto", Prefs.normalizePreset(" AUTO "))
+        assertEquals("smooth", Prefs.normalizePreset("unknown_preset"))
         assertEquals("smooth", Prefs.normalizePreset(""))
+        assertEquals(
+            Prefs.VALID_PRESETS,
+            ExternalPointerPolicy.RD_QUALITY_PRESETS.map { it.first }.toSet(),
+        )
 
         assertEquals(0.4f, Prefs.clampSensitivity(0.1f), 0.001f)
         assertEquals(2.5f, Prefs.clampSensitivity(9.0f), 0.001f)

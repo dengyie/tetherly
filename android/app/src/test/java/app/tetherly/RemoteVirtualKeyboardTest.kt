@@ -130,4 +130,37 @@ class RemoteVirtualKeyboardTest {
         tracker.clear()
         assertFalse(tracker.consumeMatchingKeyUp(KeyEvent.KEYCODE_ENTER))
     }
+
+    @Test
+    fun androidKeyCodeToVkCoversNumpadAndSystemKeysAndDrainsHeldVks() {
+        // Numpad 0..9 and operators
+        for (i in 0..9) {
+            assertEquals(0x60 + i, androidKeyCodeToVk(KeyEvent.KEYCODE_NUMPAD_0 + i))
+        }
+        assertEquals(0x6A, androidKeyCodeToVk(KeyEvent.KEYCODE_NUMPAD_MULTIPLY))
+        assertEquals(0x6B, androidKeyCodeToVk(KeyEvent.KEYCODE_NUMPAD_ADD))
+        assertEquals(0x6D, androidKeyCodeToVk(KeyEvent.KEYCODE_NUMPAD_SUBTRACT))
+        assertEquals(0x6E, androidKeyCodeToVk(KeyEvent.KEYCODE_NUMPAD_DOT))
+        assertEquals(0x6F, androidKeyCodeToVk(KeyEvent.KEYCODE_NUMPAD_DIVIDE))
+        assertEquals(0x0D, androidKeyCodeToVk(KeyEvent.KEYCODE_NUMPAD_ENTER))
+        assertEquals(0x90, androidKeyCodeToVk(KeyEvent.KEYCODE_NUM_LOCK))
+
+        // System keys
+        assertEquals(0x2C, androidKeyCodeToVk(KeyEvent.KEYCODE_SYSRQ))
+        assertEquals(0x91, androidKeyCodeToVk(KeyEvent.KEYCODE_SCROLL_LOCK))
+        assertEquals(0x13, androidKeyCodeToVk(KeyEvent.KEYCODE_BREAK))
+        assertEquals(0x5D, androidKeyCodeToVk(KeyEvent.KEYCODE_MENU))
+
+        // Held keys drain once cleanly for focus loss / onStop release.
+        val tracker = HardwareKeyDispatchTracker()
+        tracker.onKeyDownDispatched(KeyEvent.KEYCODE_CTRL_LEFT)
+        tracker.onKeyDownDispatched(KeyEvent.KEYCODE_CTRL_RIGHT)
+        tracker.onKeyDownDispatched(KeyEvent.KEYCODE_NUMPAD_5)
+        tracker.onKeyDownDispatched(KeyEvent.KEYCODE_SYSRQ)
+        assertTrue(tracker.consumeMatchingKeyUp(KeyEvent.KEYCODE_SYSRQ))
+
+        assertEquals(listOf(0x11, 0x65), tracker.drainHeldVks())
+        assertTrue(tracker.drainHeldVks().isEmpty())
+        assertFalse(tracker.consumeMatchingKeyUp(KeyEvent.KEYCODE_CTRL_LEFT))
+    }
 }

@@ -95,6 +95,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -206,7 +208,7 @@ class MainActivity : ComponentActivity() {
                 rejected += 1
             }
         }
-        val sharedText = if (acceptedUris.isEmpty() && rejected == 0) {
+        val sharedText = if (ShareIntentPolicy.shouldExtractFallbackSharedText(acceptedUris.size)) {
             extractSharedText(intent)
         } else {
             null
@@ -418,6 +420,16 @@ private fun TetherlyMainScreen(
     fun updatePendingShareItems(next: List<ShareIntentPolicy.PendingShareItem>) {
         pendingShareSerialized = ShareIntentPolicy.serializePendingItems(next)
     }
+
+    LaunchedEffect(Unit) {
+        val pendingProtected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
+        withContext(Dispatchers.IO) {
+            ShareIntentPolicy.pruneStaleCacheFiles(
+                cacheDir = context.cacheDir,
+                protectedPaths = pendingProtected + session.activeOutboundStagedPaths(),
+            )
+        }
+    }
     var pendingShareBusy by remember { mutableStateOf(false) }
     var showUrlHandoffDialog by rememberSaveable { mutableStateOf(false) }
     var prefillHandoffUrl by rememberSaveable { mutableStateOf("") }
@@ -591,10 +603,14 @@ private fun TetherlyMainScreen(
     fun autoPairFromUri(uri: String) {
         scope.launch {
             val parsed = withContext(Dispatchers.IO) { session.parsePairUri(uri) }
-            if (!parsed.ok || parsed.pin.isBlank() || (parsed.addrs.isEmpty() && parsed.relayServer.isNullOrBlank())) {
-                Log.w(
+            if (!parsed.ok ||
+                parsed.pin.isBlank() ||
+                (parsed.addrs.isEmpty() && parsed.relayServer.isNullOrBlank()) ||
+                RelaySecurityPolicy.shouldRequirePairConfirmation(parsed)
+            ) {
+                Log.i(
                     TAG,
-                    "autoPairFromUri: incomplete URI (ok=${parsed.ok}, addrs=${parsed.addrs.size}, hasRelay=${!parsed.relayServer.isNullOrBlank()}, hasPin=${parsed.pin.isNotBlank()})",
+                    "autoPairFromUri: routing to confirmation dialog (ok=${parsed.ok}, addrs=${parsed.addrs.size}, hasRelay=${!parsed.relayServer.isNullOrBlank()}, hasToken=${RelaySecurityPolicy.hasRelayToken(parsed.relayToken)}, plaintextRelay=${RelaySecurityPolicy.isPlaintextRelay(parsed.relayServer)}, hasPin=${parsed.pin.isNotBlank()})",
                 )
                 prefillPairUri = uri
                 showAddHostDialog = true
@@ -807,22 +823,35 @@ private fun TetherlyMainScreen(
             scope.launch { snackbarHostState.showSnackbar("投屏请求已取消或过期") }
             return
         }
-        if (proVirtualDisplayMode && proEngineState.serviceBound) {
-            if (pullSessionId.isNotEmpty()) {
-                PullMirrorTracker.markRejectedOrSuperseded(pullSessionId)
-            }
-            ProjectionService.startVirtualDisplay(
-                ctx = context,
-                maxLongSide = selectedResolution.maxLongSide,
-                fps = selectedMirrorFps,
-                bitrateKbps = selectedResolution.bitrateKbps,
-                allowControl = allowCtrl,
-                pullSessionId = pullSessionId,
-                launchPackage = proVirtualDisplayPackage.trim(),
-                orientation = proVirtualDisplayOrientation,
+        when (
+            VirtualDisplayFallbackPolicy.evaluate(
+                proVirtualDisplayMode = proVirtualDisplayMode,
+                proServiceBound = proEngineState.serviceBound,
             )
-            scope.launch { snackbarHostState.showSnackbar("已启动 Pro 独立虚拟副屏投屏") }
-            return
+        ) {
+            VirtualDisplayLaunchMode.VIRTUAL_DISPLAY -> {
+                if (pullSessionId.isNotEmpty()) {
+                    PullMirrorTracker.markRejectedOrSuperseded(pullSessionId)
+                }
+                ProjectionService.startVirtualDisplay(
+                    ctx = context,
+                    maxLongSide = selectedResolution.maxLongSide,
+                    fps = selectedMirrorFps,
+                    bitrateKbps = selectedResolution.bitrateKbps,
+                    allowControl = allowCtrl,
+                    pullSessionId = pullSessionId,
+                    launchPackage = proVirtualDisplayPackage.trim(),
+                    orientation = proVirtualDisplayOrientation,
+                )
+                scope.launch { snackbarHostState.showSnackbar("已启动 Pro 独立虚拟副屏投屏（无内部音频）") }
+                return
+            }
+            VirtualDisplayLaunchMode.FALLBACK_STANDARD -> {
+                scope.launch {
+                    snackbarHostState.showSnackbar("Pro 引擎未连接，独立虚拟副屏已回退为标准投屏（将请求系统录屏授权）")
+                }
+            }
+            VirtualDisplayLaunchMode.STANDARD -> Unit
         }
         val willAskAudioPerm = Build.VERSION.SDK_INT >= 29 &&
             !hasRecordAudioPermission(context) &&
@@ -888,6 +917,7 @@ private fun TetherlyMainScreen(
         var filesSent = 0
         val failedItems = ArrayList<ShareIntentPolicy.PendingShareItem>()
         var firstError: String? = null
+        val pendingProtected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
 
         val refreshedTransfers = withContext(Dispatchers.IO) {
             for (item in items) {
@@ -915,7 +945,14 @@ private fun TetherlyMainScreen(
                         if (res.ok) {
                             filesSent += 1
                         } else {
-                            failedItems.add(item)
+                            if (ShareIntentPolicy.isRetryableSendFileError(res.error)) {
+                                failedItems.add(item)
+                            } else {
+                                ShareIntentPolicy.deleteOutboundFiles(
+                                    context.cacheDir,
+                                    listOf(staged.absolutePath),
+                                )
+                            }
                             if (firstError == null) {
                                 firstError = res.error.ifBlank { "发送文件失败: ${item.displayName}" }
                             }
@@ -923,7 +960,13 @@ private fun TetherlyMainScreen(
                     }
                 }
             }
-            NativeBridge.fileTransfers()
+            val transfers = NativeBridge.fileTransfers()
+            val retryPaths = ShareIntentPolicy.protectedCachePaths(failedItems)
+            session.reconcileOutboundStagedTransfers(
+                transfers = transfers,
+                protectedQueuePaths = pendingProtected + retryPaths,
+            )
+            transfers
         }
         fileTransfers = refreshedTransfers
 
@@ -953,9 +996,13 @@ private fun TetherlyMainScreen(
         pickerTargetHostId = null
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            val protected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
+            val pendingProtected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
             val stageResult = withContext(Dispatchers.IO) {
-                stageContentUrisOnIo(context, uris, protected)
+                stageContentUrisOnIo(
+                    ctx = context,
+                    uris = uris,
+                    protectedPaths = pendingProtected + session.activeOutboundStagedPaths(),
+                )
             }
             if (stageResult.items.isEmpty()) {
                 val msg = stageResult.errors.firstOrNull() ?: "未能读取所选文件"
@@ -1057,9 +1104,13 @@ private fun TetherlyMainScreen(
         }
 
         if (payload.streamUris.isNotEmpty()) {
-            val protected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
+            val pendingProtected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
             val staged = withContext(Dispatchers.IO) {
-                stageContentUrisOnIo(context, payload.streamUris, protected)
+                stageContentUrisOnIo(
+                    ctx = context,
+                    uris = payload.streamUris,
+                    protectedPaths = pendingProtected + session.activeOutboundStagedPaths(),
+                )
             }
             extractedItems.addAll(staged.items)
             errors.addAll(staged.errors)
@@ -1120,6 +1171,7 @@ private fun TetherlyMainScreen(
             allHosts = savedHosts,
         )
         while (isActive) {
+            val pendingProtectedSnapshot = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
             val poll = withContext(Dispatchers.IO) {
                 val st = session.state()
                 val addr = session.activeAddr()
@@ -1130,6 +1182,10 @@ private fun TetherlyMainScreen(
                 val pullReqs = session.takePullMirrorRequests()
                 val rxFiles = session.takeReceivedFiles()
                 val transfers = NativeBridge.fileTransfers()
+                session.reconcileOutboundStagedTransfers(
+                    transfers = transfers,
+                    protectedQueuePaths = pendingProtectedSnapshot,
+                )
                 MainPollSnapshot(
                     state = st,
                     addr = addr,
@@ -1480,13 +1536,12 @@ private fun TetherlyMainScreen(
                         }
                     },
                     onDiscard = {
-                        val discardedPaths = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
+                        val discardedPaths = ShareIntentPolicy.protectedCachePaths(pendingShareItems) -
+                            session.activeOutboundStagedPaths()
                         updatePendingShareItems(emptyList())
                         if (discardedPaths.isNotEmpty()) {
                             scope.launch(Dispatchers.IO) {
-                                discardedPaths.forEach { path ->
-                                    runCatching { File(path).delete() }
-                                }
+                                ShareIntentPolicy.deleteOutboundFiles(context.cacheDir, discardedPaths)
                             }
                         }
                     },
@@ -2095,6 +2150,25 @@ private fun TetherlyMainScreen(
                         proStatus = withContext(Dispatchers.IO) { AndroidProHelper.inspect(context) }
                     }
                 },
+                onRestartPro = {
+                    if (projectionRunning && proEngineState.virtualDisplayId > 0) {
+                        ProjectionService.stop(context)
+                    }
+                    ProEngineManager.restartService()
+                    scope.launch {
+                        proStatus = withContext(Dispatchers.IO) { AndroidProHelper.inspect(context) }
+                    }
+                },
+                onDisconnectPro = {
+                    if (projectionRunning && proEngineState.virtualDisplayId > 0) {
+                        ProjectionService.stop(context)
+                    }
+                    ProEngineManager.unbindService()
+                    scope.launch {
+                        proStatus = withContext(Dispatchers.IO) { AndroidProHelper.inspect(context) }
+                        snackbarHostState.showSnackbar("已断开 Pro 引擎")
+                    }
+                },
                 onGrantProjectMedia = {
                     scope.launch {
                         val (ok, inspected) = withContext(Dispatchers.IO) {
@@ -2136,16 +2210,26 @@ private fun TetherlyMainScreen(
                 onSendFiles = { launchFilePicker(null) },
                 onRefresh = {
                     refreshInbox()
+                    val pendingProtected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
                     scope.launch {
-                        fileTransfers = withContext(Dispatchers.IO) { NativeBridge.fileTransfers() }
+                        fileTransfers = withContext(Dispatchers.IO) {
+                            val transfers = NativeBridge.fileTransfers()
+                            session.reconcileOutboundStagedTransfers(transfers, pendingProtected)
+                            transfers
+                        }
                     }
                 },
                 onCancelTransfer = { transfer ->
+                    val pendingProtected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
                     scope.launch {
                         val ok = withContext(Dispatchers.IO) {
                             NativeBridge.cancelFileTransfer(transfer.transferId)
                         }
-                        fileTransfers = withContext(Dispatchers.IO) { NativeBridge.fileTransfers() }
+                        fileTransfers = withContext(Dispatchers.IO) {
+                            val transfers = NativeBridge.fileTransfers()
+                            session.reconcileOutboundStagedTransfers(transfers, pendingProtected)
+                            transfers
+                        }
                         val label = transfer.fileName.ifBlank { transfer.transferId }
                         val dirAction = if (transfer.isOutbound) "发送" else "接收"
                         snackbarHostState.showSnackbar(
@@ -2631,13 +2715,15 @@ private fun SavedHostCard(
                             fontWeight = FontWeight.SemiBold,
                         )
                         if (!host.relayServer.isNullOrBlank()) {
+                            val isTls = RelaySecurityPolicy.isTlsRelay(host.relayServer)
+                            val badgeColor = if (isTls) Color(0xFF2E7D32) else Color(0xFFEF6C00)
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
-                                color = Color(0xFFEF6C00).copy(alpha = 0.14f),
+                                color = badgeColor.copy(alpha = 0.14f),
                             ) {
                                 Text(
-                                    text = "Relay",
-                                    color = Color(0xFFEF6C00),
+                                    text = if (isTls) "Relay TLS" else "Relay (明文)",
+                                    color = badgeColor,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -2772,9 +2858,11 @@ private fun AddPairHostDialog(
     var pin by rememberSaveable(initialPairUri) { mutableStateOf("") }
     var relayServer by rememberSaveable(initialPairUri) { mutableStateOf("") }
     var relayToken by rememberSaveable(initialPairUri) { mutableStateOf("") }
+    var showRelayToken by rememberSaveable(initialPairUri) { mutableStateOf(false) }
     var deviceId by rememberSaveable(initialPairUri) { mutableStateOf("") }
     var dialogError by rememberSaveable(initialPairUri) { mutableStateOf<String?>(null) }
     var prefilledUriApplied by rememberSaveable(initialPairUri) { mutableStateOf("") }
+    var parsingClipboard by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialPairUri) {
@@ -2840,12 +2928,24 @@ private fun AddPairHostDialog(
                                 fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
+                            val relayDisplay = when {
+                                relayServer.isBlank() -> "无"
+                                RelaySecurityPolicy.isTlsRelay(relayServer) -> "$relayServer (TLS)"
+                                else -> "$relayServer (明文)"
+                            }
                             Text(
-                                text = "中继 Relay: ${relayServer.ifBlank { "无" }}",
+                                text = "中继 Relay: $relayDisplay",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
+                            if (RelaySecurityPolicy.hasRelayToken(relayToken)) {
+                                Text(
+                                    text = "中继凭据: 包含 relay_token (已隐藏)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
                             if (deviceId.isNotBlank()) {
                                 Text(
                                     text = "设备 ID: $deviceId",
@@ -2858,6 +2958,20 @@ private fun AddPairHostDialog(
                     }
                 }
 
+                if (RelaySecurityPolicy.hasRelayToken(relayToken)) {
+                    RelaySecurityWarningCard(
+                        title = "⚠️ 链接包含中继凭据 (relay_token)",
+                        body = "relay_token 为服务端共享凭据，请仅在来源可信且通过加密渠道获得该配对信息时保存，切勿泄露或转发给他人。",
+                    )
+                }
+
+                if (RelaySecurityPolicy.isPlaintextRelay(relayServer)) {
+                    RelaySecurityWarningCard(
+                        title = "⚠️ 明文中继传输 (未使用 relay+tls://)",
+                        body = "当前 Relay 地址未启用 relay+tls://，中继控制指令与 relay_token 将以明文 TCP 发送；公网请改用 relay+tls://host:45722 或仅在受信任隧道中使用。",
+                    )
+                }
+
                 Button(
                     onClick = onOpenScanner,
                     modifier = Modifier.fillMaxWidth(),
@@ -2867,6 +2981,7 @@ private fun AddPairHostDialog(
 
                 // Quick paste tetherly://pair?... URI
                 OutlinedButton(
+                    enabled = !parsingClipboard && !saving,
                     onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         val clip = cm.primaryClip
@@ -2879,24 +2994,31 @@ private fun AddPairHostDialog(
                         if (clip.isEmpty()) {
                             dialogError = "剪贴板为空，请先在电脑端复制配对链接"
                         } else {
-                            val parsed = session.parsePairUri(clip)
-                            if (parsed.ok) {
-                                if (parsed.name.isNotBlank()) name = parsed.name
-                                addrsText = parsed.addrs.joinToString(", ")
-                                if (parsed.port in 1..65535) portText = parsed.port.toString()
-                                if (parsed.pin.isNotBlank()) pin = parsed.pin
-                                if (!parsed.relayServer.isNullOrBlank()) relayServer = parsed.relayServer
-                                if (!parsed.relayToken.isNullOrBlank()) relayToken = parsed.relayToken
-                                if (!parsed.deviceId.isNullOrBlank()) deviceId = parsed.deviceId
-                                dialogError = null
-                            } else {
-                                dialogError = parsed.error.ifBlank { "无法解析配对 URI" }
+                            parsingClipboard = true
+                            scope.launch {
+                                try {
+                                    val parsed = withContext(Dispatchers.IO) { session.parsePairUri(clip) }
+                                    if (parsed.ok) {
+                                        if (parsed.name.isNotBlank()) name = parsed.name
+                                        addrsText = parsed.addrs.joinToString(", ")
+                                        if (parsed.port in 1..65535) portText = parsed.port.toString()
+                                        if (parsed.pin.isNotBlank()) pin = parsed.pin
+                                        if (!parsed.relayServer.isNullOrBlank()) relayServer = parsed.relayServer
+                                        if (!parsed.relayToken.isNullOrBlank()) relayToken = parsed.relayToken
+                                        if (!parsed.deviceId.isNullOrBlank()) deviceId = parsed.deviceId
+                                        dialogError = null
+                                    } else {
+                                        dialogError = parsed.error.ifBlank { "无法解析配对 URI" }
+                                    }
+                                } finally {
+                                    parsingClipboard = false
+                                }
                             }
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("从剪贴板解析 tetherly://pair 链接")
+                    Text(if (parsingClipboard) "正在解析剪贴板链接..." else "从剪贴板解析 tetherly://pair 链接")
                 }
 
                 // Live LAN discovery peers
@@ -2984,7 +3106,7 @@ private fun AddPairHostDialog(
                     value = relayServer,
                     onValueChange = { relayServer = it.trim() },
                     label = { Text("Relay 服务器地址") },
-                    placeholder = { Text("relay.example.com:45721") },
+                    placeholder = { Text("relay+tls://relay.example.com:45722") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -2994,6 +3116,17 @@ private fun AddPairHostDialog(
                     onValueChange = { relayToken = it.trim() },
                     label = { Text("Relay Token（可选）") },
                     singleLine = true,
+                    visualTransformation = if (showRelayToken) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    trailingIcon = {
+                        TextButton(onClick = { showRelayToken = !showRelayToken }) {
+                            Text(if (showRelayToken) "隐藏" else "显示", fontSize = 12.sp)
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -3110,6 +3243,8 @@ private fun ProModeCard(
     onOpenAppPicker: () -> Unit,
     onLaunchAppNow: () -> Unit,
     onRequestAndBindShizuku: () -> Unit,
+    onRestartPro: () -> Unit,
+    onDisconnectPro: () -> Unit,
     onGrantProjectMedia: () -> Unit,
     onRefresh: () -> Unit,
     onCopyAdb: () -> Unit,
@@ -3135,14 +3270,29 @@ private fun ProModeCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            val shizukuRunAlive = status.shizukuRunning || engineState.shizukuRunning
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PermissionPill("Shizuku 运行", status.shizukuRunning || engineState.shizukuRunning)
+                PermissionPill("Shizuku 安装", status.shizukuInstalled)
+                PermissionPill("Shizuku 运行", shizukuRunAlive)
                 PermissionPill("Shizuku 授权", engineState.shizukuGranted)
                 PermissionPill("PRO 引擎在线", engineState.serviceBound)
                 PermissionPill("PROJECT_MEDIA", status.projectMediaAllowed)
+            }
+            if (!status.shizukuInstalled) {
+                Text(
+                    text = "未安装 Shizuku：请先安装 Shizuku 应用后再启用 Pro 模式。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFEF6C00),
+                )
+            } else if (!shizukuRunAlive) {
+                Text(
+                    text = "Shizuku 已安装但未启动：请先打开 Shizuku 并激活服务。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFEF6C00),
+                )
             }
             if (engineState.lastMessage.isNotBlank()) {
                 Text(
@@ -3189,7 +3339,7 @@ private fun ProModeCard(
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        text = "在后台新建虚拟副屏并只投影给电脑，手机前台可正常做其他事",
+                        text = "在后台新建虚拟副屏并只投影给电脑，手机前台可正常做其他事（不支持捕获内部音频）",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -3203,6 +3353,18 @@ private fun ProModeCard(
             }
 
             if (virtualDisplayMode) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "音频说明：独立虚拟副屏不经过系统 MediaProjection，投屏期间不会转发手机内部音频，声音仍保留在手机扬声器。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
                 OutlinedTextField(
                     value = virtualDisplayPackage,
                     onValueChange = onChangeVirtualDisplayPackage,
@@ -3252,8 +3414,17 @@ private fun ProModeCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Button(onClick = onRequestAndBindShizuku) {
-                    Text(if (engineState.serviceBound) "Pro 引擎已连接" else "授权并启动 Pro 引擎")
+                if (engineState.serviceBound) {
+                    FilledTonalButton(onClick = onRestartPro) {
+                        Text("重启 Pro 引擎")
+                    }
+                    OutlinedButton(onClick = onDisconnectPro) {
+                        Text("断开 Pro 引擎")
+                    }
+                } else {
+                    Button(onClick = onRequestAndBindShizuku) {
+                        Text("授权并启动 Pro 引擎")
+                    }
                 }
                 if (engineState.serviceBound && !status.projectMediaAllowed) {
                     FilledTonalButton(onClick = onGrantProjectMedia) {
@@ -3447,6 +3618,71 @@ private data class MainPollSnapshot(
     val receivedFiles: List<ReceivedFile>,
     val fileTransfers: List<FileTransferStatus>,
 )
+
+internal object RelaySecurityPolicy {
+    fun hasRelayToken(relayToken: String?): Boolean =
+        !relayToken.isNullOrBlank()
+
+    fun isTlsRelay(relayServer: String?): Boolean {
+        val clean = relayServer?.trim().orEmpty()
+        return clean.startsWith("relay+tls://", ignoreCase = true)
+    }
+
+    fun isPlaintextRelay(relayServer: String?): Boolean {
+        val clean = relayServer?.trim().orEmpty()
+        return clean.isNotEmpty() && !isTlsRelay(clean)
+    }
+
+    fun shouldRequirePairConfirmation(parsed: PairUriResult): Boolean =
+        hasRelayToken(parsed.relayToken) || isPlaintextRelay(parsed.relayServer)
+}
+
+internal enum class VirtualDisplayLaunchMode {
+    VIRTUAL_DISPLAY,
+    FALLBACK_STANDARD,
+    STANDARD,
+}
+
+internal object VirtualDisplayFallbackPolicy {
+    fun evaluate(
+        proVirtualDisplayMode: Boolean,
+        proServiceBound: Boolean,
+    ): VirtualDisplayLaunchMode = when {
+        proVirtualDisplayMode && proServiceBound -> VirtualDisplayLaunchMode.VIRTUAL_DISPLAY
+        proVirtualDisplayMode -> VirtualDisplayLaunchMode.FALLBACK_STANDARD
+        else -> VirtualDisplayLaunchMode.STANDARD
+    }
+}
+
+@Composable
+private fun RelaySecurityWarningCard(
+    title: String,
+    body: String,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+        }
+    }
+}
 
 internal object MainScreenHostMatcher {
     fun parseEndpoint(raw: String): Pair<String, Int?>? {
@@ -4378,6 +4614,7 @@ private fun EditHostDialog(
     var autoConnect by rememberSaveable(host.id) { mutableStateOf(host.autoConnect) }
     var relayServer by rememberSaveable(host.id) { mutableStateOf(host.relayServer.orEmpty()) }
     var relayToken by rememberSaveable(host.id) { mutableStateOf(host.relayToken.orEmpty()) }
+    var showRelayToken by rememberSaveable(host.id) { mutableStateOf(false) }
     var deviceId by rememberSaveable(host.id) { mutableStateOf(host.deviceId.orEmpty()) }
     var dialogError by rememberSaveable(host.id) { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
@@ -4429,6 +4666,7 @@ private fun EditHostDialog(
                     value = relayServer,
                     onValueChange = { relayServer = it.trim() },
                     label = { Text("Relay 服务器地址（可选）") },
+                    placeholder = { Text("relay+tls://relay.example.com:45722") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -4437,8 +4675,31 @@ private fun EditHostDialog(
                     onValueChange = { relayToken = it.trim() },
                     label = { Text("Relay Token（可选）") },
                     singleLine = true,
+                    visualTransformation = if (showRelayToken) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    trailingIcon = {
+                        TextButton(onClick = { showRelayToken = !showRelayToken }) {
+                            Text(if (showRelayToken) "隐藏" else "显示", fontSize = 12.sp)
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (RelaySecurityPolicy.hasRelayToken(relayToken)) {
+                    RelaySecurityWarningCard(
+                        title = "⚠️ 已配置 relay_token 共享凭据",
+                        body = "该凭据用于访问中继服务器，请妥善保管并勿泄露给不可信方。",
+                    )
+                }
+                if (RelaySecurityPolicy.isPlaintextRelay(relayServer)) {
+                    RelaySecurityWarningCard(
+                        title = "⚠️ 明文中继传输 (未使用 relay+tls://)",
+                        body = "公网建议改用 relay+tls://host:45722；明文地址仅限受信任加密隧道内使用。",
+                    )
+                }
                 OutlinedTextField(
                     value = deviceId,
                     onValueChange = { deviceId = it.trim() },

@@ -268,4 +268,95 @@ class ShareIntentPolicyTest {
         assertFalse(ShareIntentPolicy.isValidMediaCommand("rewind"))
         assertNull(ShareIntentPolicy.normalizeMediaCommand("rm -rf"))
     }
+
+    @Test
+    fun outboundStagedCacheTrackerProtectsActiveUploadsAndCleansTerminalTransfers() {
+        val cacheDir = Files.createTempDirectory("tetherly-outbound-tracker").toFile()
+        try {
+            val outDir = ShareIntentPolicy.outboundCacheDir(cacheDir).apply { mkdirs() }
+            val nowMs = 10_000_000_000L
+            val activeFile = File(outDir, "active_old.bin").apply {
+                writeBytes(byteArrayOf(1, 2, 3))
+                setLastModified(nowMs - ShareIntentPolicy.STALE_CACHE_MAX_AGE_MS - 120_000L)
+            }
+            val doneFile = File(outDir, "done.bin").apply { writeBytes(byteArrayOf(4)) }
+            val failedFile = File(outDir, "failed.bin").apply { writeBytes(byteArrayOf(5)) }
+            val cancelledFile = File(outDir, "cancelled.bin").apply { writeBytes(byteArrayOf(6)) }
+            val outsideFile = File(cacheDir, "outside.bin").apply { writeBytes(byteArrayOf(7)) }
+
+            val tracker = OutboundStagedCacheTracker(missingTransferGraceMs = 10_000L)
+            tracker.track("tr-active", activeFile.absolutePath, nowMs = 1_000L)
+            tracker.track("tr-done", doneFile.absolutePath, nowMs = 1_000L)
+            tracker.track("tr-failed", failedFile.absolutePath, nowMs = 1_000L)
+            tracker.track("tr-cancel", cancelledFile.absolutePath, nowMs = 1_000L)
+
+            // Active >24h staged file MUST survive pruneStaleCacheFiles when protected.
+            val pruned = ShareIntentPolicy.pruneStaleCacheFiles(
+                cacheDir = cacheDir,
+                nowMs = nowMs,
+                protectedPaths = tracker.activePathsSnapshot(),
+            )
+            assertEquals(0, pruned)
+            assertTrue(activeFile.exists())
+
+            // Reconcile terminal states and keep active upload untouched.
+            val toDelete = tracker.reconcileTransfers(
+                transfers = listOf(
+                    FileTransferStatus("tr-active", "active_old.bin", 0L, 3L, "sending", direction = "outbound"),
+                    FileTransferStatus("tr-done", "done.bin", 0L, 1L, "completed", direction = "outbound"),
+                    FileTransferStatus("tr-failed", "failed.bin", 0L, 1L, "failed", "rejected", direction = "outbound"),
+                    FileTransferStatus("tr-cancel", "cancelled.bin", 0L, 1L, "cancelled", direction = "outbound"),
+                ),
+                sessionActive = true,
+                nowMs = 2_000L,
+            )
+            assertEquals(
+                setOf(doneFile.absolutePath, failedFile.absolutePath, cancelledFile.absolutePath),
+                toDelete.toSet(),
+            )
+            assertEquals(setOf(activeFile.absolutePath), tracker.activePathsSnapshot())
+
+            // Guardrail: deleteOutboundFiles deletes only files inside cacheDir/outbound_share.
+            val deleted = ShareIntentPolicy.deleteOutboundFiles(
+                cacheDir,
+                toDelete + outsideFile.absolutePath,
+            )
+            assertEquals(3, deleted)
+            assertFalse(doneFile.exists())
+            assertFalse(failedFile.exists())
+            assertFalse(cancelledFile.exists())
+            assertTrue("files outside outbound_share must never be deleted", outsideFile.exists())
+
+            // Poll-vs-sendFile race: newly tracked transfer missing within grace window is kept.
+            val raceFile = File(outDir, "race.bin").apply { writeBytes(byteArrayOf(9)) }
+            tracker.track("tr-race", raceFile.absolutePath, nowMs = 5_000L)
+            assertTrue(
+                tracker.reconcileTransfers(
+                    transfers = listOf(
+                        FileTransferStatus("tr-active", "active_old.bin", 0L, 3L, "sending", direction = "outbound"),
+                    ),
+                    sessionActive = true,
+                    nowMs = 5_500L,
+                ).isEmpty(),
+            )
+            assertTrue("tr-active missing after previously seen IS cleaned up", tracker.reconcileTransfers(emptyList(), sessionActive = true, nowMs = 6_000L).contains(activeFile.absolutePath))
+
+            // After grace expires, un-seen missing entry cleans up too.
+            val afterGrace = tracker.reconcileTransfers(emptyList(), sessionActive = true, nowMs = 16_000L)
+            assertEquals(listOf(raceFile.absolutePath), afterGrace)
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun retryableSendFileErrorAndFallbackSharedTextCheckWorkCleanly() {
+        assertTrue(ShareIntentPolicy.isRetryableSendFileError("no active control session"))
+        assertTrue(ShareIntentPolicy.isRetryableSendFileError("session disconnected"))
+        assertFalse(ShareIntentPolicy.isRetryableSendFileError("path is not a regular file"))
+        assertFalse(ShareIntentPolicy.isRetryableSendFileError(null))
+
+        assertTrue(ShareIntentPolicy.shouldExtractFallbackSharedText(acceptedUriCount = 0))
+        assertFalse(ShareIntentPolicy.shouldExtractFallbackSharedText(acceptedUriCount = 1))
+    }
 }
