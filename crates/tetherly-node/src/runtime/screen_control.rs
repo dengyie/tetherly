@@ -16,6 +16,7 @@ impl Node {
     /// into `Allowed`; nothing a peer sends can reach it.
     pub fn screen_allow(&self) {
         self.shared.screen_engine.lock().expect("screen").allow();
+        self.shared.screen_audio().wake.notify_one();
         let peer = self
             .shared
             .screen_peer
@@ -59,6 +60,7 @@ impl Node {
     /// Revoke local consent; any queued frames are dropped.
     pub fn screen_revoke(&self) {
         self.shared.screen_engine.lock().expect("screen").revoke();
+        self.shared.screen_audio().wake.notify_one();
         let peer = self
             .shared
             .screen_peer
@@ -105,17 +107,45 @@ impl Node {
     /// surfaces it as an error so callers (e.g. the ADR-138 session start) can
     /// roll back deterministically.
     pub async fn screen_start(&self) -> Result<(), CoreError> {
+        let _flight_guard = self.shared.screen_start_lock.lock().await;
         self.shared
             .screen_start_refused
             .store(false, std::sync::atomic::Ordering::SeqCst);
         // Open the refusal window (ticket → odd) BEFORE sending Start and
-        // close it (ticket → even) on every exit path. The wire pump only
-        // latches a refusal Stop-reply while the window is open, so a leftover
-        // refusal from the previous screen channel — its teardown racing this
-        // start — cannot poison this attempt's verdict (m6_7 CI race).
+        // close it (ticket → even) on every exit path, including future drops.
+        let prev = self
+            .shared
+            .screen_start_ticket
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let opened_ticket = if prev % 2 == 0 {
+            prev.wrapping_add(1)
+        } else {
+            prev.wrapping_add(2)
+        };
         self.shared
             .screen_start_ticket
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            .store(opened_ticket, std::sync::atomic::Ordering::SeqCst);
+        struct ScreenStartTicketGuard<'a> {
+            shared: &'a super::Shared,
+            opened_ticket: u64,
+        }
+        impl Drop for ScreenStartTicketGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.shared.screen_start_ticket.compare_exchange(
+                    self.opened_ticket,
+                    self.opened_ticket.wrapping_add(1),
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                self.shared
+                    .screen_start_refused
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _ticket_guard = ScreenStartTicketGuard {
+            shared: &self.shared,
+            opened_ticket,
+        };
         debug_assert!(
             self.shared
                 .screen_start_ticket
@@ -124,19 +154,7 @@ impl Node {
                 == 1,
             "screen_start window must open odd"
         );
-        let result = self.send_screen_control(ControlMsg::Start).await;
-        if let Err(err) = result {
-            // Every exit closes the refusal window. A failed enqueue must not
-            // leave an odd ticket that allows a stale Stop to poison a later
-            // start attempt.
-            self.shared
-                .screen_start_ticket
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.shared
-                .screen_start_refused
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            return Err(err);
-        }
+        self.send_screen_control(ControlMsg::Start).await?;
         // Give the host's reply a beat to round-trip before the caller reads
         // the latch (poll, not sleep-guess: exit early on refusal).
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
@@ -158,14 +176,8 @@ impl Node {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         };
-        // Close the refusal window (ticket → even) — after this, any Stop
-        // reply from this or a stale channel is ignored by the pump latch.
-        self.shared
-            .screen_start_ticket
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.shared
-            .screen_start_refused
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Explicit drop closes the ticket window before broadcasting final state.
+        drop(_ticket_guard);
         let peer = self
             .shared
             .screen_peer
@@ -276,9 +288,12 @@ impl Node {
             .screen_start_ticket
             .load(std::sync::atomic::Ordering::SeqCst);
         if ticket % 2 == 1 {
-            self.shared
-                .screen_start_ticket
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.shared.screen_start_ticket.compare_exchange(
+                ticket,
+                ticket.wrapping_add(1),
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
         }
         self.shared.screen_sink.close();
         send_result?;

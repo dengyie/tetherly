@@ -586,6 +586,12 @@ struct Shared {
     ping_waiters: Mutex<HashMap<DeviceId, Vec<oneshot::Sender<u64>>>>,
     pending_out: Mutex<HashMap<String, OutboundFile>>,
     active_transfers: Mutex<HashMap<String, ActiveTransfer>>,
+    /// Inbound transfers currently streaming to disk, guarded by RAII to
+    /// prevent duplicate/replayed connections from cancelling or truncating `.part`.
+    in_flight_inbound: Mutex<std::collections::HashSet<String>>,
+    /// Test-only per-node chunk idle cap (replaces global `TEST_CHUNK_IDLE_MS`).
+    #[cfg(test)]
+    pub(crate) test_chunk_idle_ms: AtomicU64,
     /// v0.3.1: inbound transfer ids satisfied from a local copy → when.
     deduplicated: Mutex<HashMap<String, u64>>,
     transfer_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
@@ -746,6 +752,9 @@ struct Shared {
     /// leftover refusal reply from a PREVIOUS screen channel (teardown racing
     /// a new session's Start) must not poison the new attempt's verdict.
     screen_start_ticket: std::sync::atomic::AtomicU64,
+    /// Single-flight serializer for `screen_start()` so concurrent starts cannot
+    /// collide on the odd/even `screen_start_ticket` parity protocol.
+    screen_start_lock: AsyncMutex<()>,
     /// Active screen session in-container playback session (ADR-102).
     screen_playback: Mutex<Option<ScreenPlaybackSession>>,
     /// Most recent uncompressed screen frame presented or grabbed for snapshots (ADR-103).
@@ -1382,6 +1391,12 @@ pub(crate) struct ScreenAudioState {
     pub(crate) muted: AtomicBool,
     pub(crate) frames_tx: AtomicU64,
     pub(crate) frames_rx: AtomicU64,
+    pub(crate) capture_active: AtomicBool,
+    pub(crate) capture_starts: AtomicU64,
+    pub(crate) capture_stops: AtomicU64,
+    pub(crate) wake: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) force_capture_supported_for_test: AtomicBool,
     pub(crate) backend: Mutex<String>,
 }
 
@@ -1393,6 +1408,12 @@ impl Default for ScreenAudioState {
             muted: AtomicBool::new(false),
             frames_tx: AtomicU64::new(0),
             frames_rx: AtomicU64::new(0),
+            capture_active: AtomicBool::new(false),
+            capture_starts: AtomicU64::new(0),
+            capture_stops: AtomicU64::new(0),
+            wake: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            force_capture_supported_for_test: AtomicBool::new(false),
             backend: Mutex::new(backend.to_string()),
         }
     }
@@ -2095,6 +2116,7 @@ pub(crate) mod tests {
                 updated_ms: 200,
                 resume_offset: None,
                 is_resumed: false,
+                last_progress_emit_ms: 0,
             },
         );
 
@@ -2121,6 +2143,7 @@ pub(crate) mod tests {
                     updated_ms: (i as u64) * 10 + 5,
                     resume_offset: None,
                     is_resumed: false,
+                    last_progress_emit_ms: 0,
                 },
             );
         }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Noise_IK_25519_ChaChaPoly_BLAKE2s.
 //!
-//! `snow` 0.9 `TransportState` has no `rekey()`. After 2^16 transport messages
+//! `snow` 0.9 `TransportState` has no `rekey()`. After 2^24 transport messages
 //! or 3600s, rebuild a fresh IK handshake (same static keys). Do not invent a
 //! custom rekey.
 
@@ -12,7 +12,7 @@ use snow::{Builder, HandshakeState, TransportState};
 use tetherly_core::hello::Hello;
 
 pub const NOISE_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
-pub const REKEY_AFTER_MSGS: u64 = 1 << 16;
+pub const REKEY_AFTER_MSGS: u64 = 1 << 24;
 pub const REKEY_AFTER_SECS: u64 = 3600;
 
 pub fn prologue(hello_a: &Hello, hello_b: &Hello) -> Result<[u8; 32], CryptoError> {

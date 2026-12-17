@@ -400,6 +400,74 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn read_and_open_chunk<R: AsyncRead + Unpin>(
+    r: &mut R,
+    cipher: &FileCipher,
+    aad: &mut [u8],
+    id_len: usize,
+    chan_offset: u64,
+    total: u64,
+    chunk_timeout: Duration,
+    ct_buf: &mut Vec<u8>,
+    pt_buf: &mut Vec<u8>,
+) -> Result<usize, NetError> {
+    timed_read_len_prefixed_into(r, chunk_timeout, ct_buf).await?;
+    let counter = chan_offset / CHUNK as u64 + 1;
+    let nonce = counter_nonce(counter);
+    update_chunk_aad(aad, id_len, chan_offset);
+    cipher.open_into(&nonce, aad, ct_buf, pt_buf)?;
+    let chunk_len = pt_buf.len();
+    if chunk_len == 0 {
+        return Err(NetError::Handshake);
+    }
+    let next_received = chan_offset + chunk_len as u64;
+    if next_received > total {
+        return Err(NetError::TooLarge);
+    }
+    if next_received < total && chunk_len != CHUNK {
+        return Err(NetError::Handshake);
+    }
+    Ok(chunk_len)
+}
+
+/// Read and AEAD-decrypt the first encrypted data chunk at byte offset
+/// `start` without creating or mutating any local destination state.
+pub async fn recv_first_chunk<R: AsyncRead + Unpin>(
+    r: &mut R,
+    token: &[u8; 32],
+    expected_id: &str,
+    total: u64,
+    start: u64,
+    max_size: u64,
+    chunk_timeout: Duration,
+) -> Result<Vec<u8>, NetError> {
+    if total > max_size {
+        return Err(NetError::TooLarge);
+    }
+    if start >= total || start % CHUNK as u64 != 0 {
+        return Err(NetError::Handshake);
+    }
+    let cipher = FileCipher::new(token);
+    let mut aad = init_chunk_aad(expected_id);
+    let id_len = expected_id.len();
+    let mut ct_buf = Vec::with_capacity(CHUNK + 16);
+    let mut pt_buf = Vec::with_capacity(CHUNK);
+    read_and_open_chunk(
+        r,
+        &cipher,
+        &mut aad,
+        id_len,
+        start,
+        total,
+        chunk_timeout,
+        &mut ct_buf,
+        &mut pt_buf,
+    )
+    .await?;
+    Ok(pt_buf)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn recv_chunks_after_header_inner<R, F>(
     r: &mut R,
     token: &[u8; 32],
@@ -426,23 +494,19 @@ where
     let mut ct_buf = Vec::with_capacity(CHUNK + 16);
     let mut pt_buf = Vec::with_capacity(CHUNK);
     while (out.len() as u64) < total {
-        timed_read_len_prefixed_into(r, FILE_CHUNK_TIMEOUT, &mut ct_buf).await?;
         let chan_offset = out.len() as u64;
-        let counter = chan_offset / CHUNK as u64 + 1;
-        let nonce = counter_nonce(counter);
-        update_chunk_aad(&mut aad, id_len, chan_offset);
-        cipher.open_into(&nonce, &aad, &ct_buf, &mut pt_buf)?;
-        let chunk_len = pt_buf.len();
-        if chunk_len == 0 {
-            return Err(NetError::Handshake);
-        }
-        let next_len = out.len() as u64 + chunk_len as u64;
-        if next_len > total {
-            return Err(NetError::TooLarge);
-        }
-        if next_len < total && chunk_len != CHUNK {
-            return Err(NetError::Handshake);
-        }
+        read_and_open_chunk(
+            r,
+            &cipher,
+            &mut aad,
+            id_len,
+            chan_offset,
+            total,
+            FILE_CHUNK_TIMEOUT,
+            &mut ct_buf,
+            &mut pt_buf,
+        )
+        .await?;
         out.extend_from_slice(&pt_buf);
         on_chunk(out, out.len() as u64)?;
     }
@@ -524,23 +588,20 @@ where
     let mut pt_buf = Vec::with_capacity(CHUNK);
     let mut received = start;
     while received < total {
-        timed_read_len_prefixed_into(r, FILE_CHUNK_TIMEOUT, &mut ct_buf).await?;
         let chan_offset = received;
-        let counter = chan_offset / CHUNK as u64 + 1;
-        let nonce = counter_nonce(counter);
-        update_chunk_aad(&mut aad, id_len, chan_offset);
-        cipher.open_into(&nonce, &aad, &ct_buf, &mut pt_buf)?;
-        let chunk_len = pt_buf.len();
-        if chunk_len == 0 {
-            return Err(NetError::Handshake);
-        }
+        let chunk_len = read_and_open_chunk(
+            r,
+            &cipher,
+            &mut aad,
+            id_len,
+            chan_offset,
+            total,
+            FILE_CHUNK_TIMEOUT,
+            &mut ct_buf,
+            &mut pt_buf,
+        )
+        .await?;
         let next_received = received + chunk_len as u64;
-        if next_received > total {
-            return Err(NetError::TooLarge);
-        }
-        if next_received < total && chunk_len != CHUNK {
-            return Err(NetError::Handshake);
-        }
         hasher.update(&pt_buf);
         timed_write_all(w, &pt_buf, FILE_CHUNK_TIMEOUT).await?;
         received = next_received;
@@ -616,8 +677,18 @@ pub async fn recv_digest_trailer<R: AsyncRead + Unpin>(
     token: &[u8; 32],
     expected_id: &str,
 ) -> Result<[u8; 32], NetError> {
+    recv_digest_trailer_with_timeout(r, token, expected_id, FILE_CHUNK_TIMEOUT).await
+}
+
+/// Read the record [`send_digest_trailer`] wrote with an explicit idle deadline.
+pub async fn recv_digest_trailer_with_timeout<R: AsyncRead + Unpin>(
+    r: &mut R,
+    token: &[u8; 32],
+    expected_id: &str,
+    timeout: Duration,
+) -> Result<[u8; 32], NetError> {
     let mut ct = Vec::with_capacity(48);
-    timed_read_len_prefixed_into(r, FILE_CHUNK_TIMEOUT, &mut ct).await?;
+    timed_read_len_prefixed_into(r, timeout, &mut ct).await?;
     let pt = aead_open(
         token,
         &counter_nonce(TRAILER_COUNTER),

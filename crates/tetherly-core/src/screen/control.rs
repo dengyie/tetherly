@@ -339,6 +339,15 @@ pub(super) const CONTROL_TAG_AT: usize = 5;
 pub(super) const CONTROL_SEQ_AT: usize = 6;
 
 impl ControlMsg {
+    /// Only `Start`, `Stop`, and `Ack` are permitted on the screen channel
+    /// before local consent has been granted (`Allowed` or `Streaming`).
+    pub fn is_pre_consent_allowed(self) -> bool {
+        matches!(
+            self,
+            ControlMsg::Start | ControlMsg::Stop | ControlMsg::Ack { .. }
+        )
+    }
+
     pub(super) fn tag(self) -> u8 {
         match self {
             ControlMsg::Start => 0,

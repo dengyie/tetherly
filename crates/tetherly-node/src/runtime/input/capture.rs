@@ -48,17 +48,22 @@ impl Node {
         // ClipHint (the client counts it without touching the cursor) and
         // rebuild on a dead queue instead of trusting the slot.
         if self.input_channel_open_sync() {
-            let live_ip = self
+            let (live_ip, live_is_relay) = self
                 .shared
                 .live
                 .lock()
                 .expect("live")
                 .get(peer)
-                .map(|p| p.addr.ip());
+                .map(|p| (p.addr.ip(), p.path == tetherly_core::PathKind::Relay))
+                .map_or((None, false), |(ip, r)| (Some(ip), r));
             let connected_ip = *self.shared.input_out_ip.lock().expect("input_out_ip");
-            let ip_matches = match (connected_ip, live_ip) {
-                (Some(c), Some(l)) => c == l,
-                _ => true,
+            let ip_matches = if live_is_relay {
+                true
+            } else {
+                match (connected_ip, live_ip) {
+                    (Some(c), Some(l)) => c == l,
+                    _ => true,
+                }
             };
             let same_peer = ip_matches
                 && self
@@ -125,19 +130,23 @@ impl Node {
         }
         let _reset_dialing = ResetDialing(&self.shared.input_dialing);
 
-        let addr = {
+        let port = {
             let live = self.shared.live.lock().expect("live");
             let p = live
                 .get(peer)
                 .ok_or(tetherly_net::NetError::InputRequiresTrust)?;
-            let port = p.input_port.ok_or(tetherly_net::NetError::Handshake)?;
-            SocketAddr::new(p.addr.ip(), port)
+            match p.path {
+                tetherly_core::PathKind::Relay => p.input_port.unwrap_or(0),
+                _ => p.input_port.ok_or(tetherly_net::NetError::Handshake)?,
+            }
         };
         if self.embedded_remote_session_peer().as_deref() == Some(peer.as_str()) {
             return Err(tetherly_net::NetError::Handshake);
         }
-        let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
-        crate::platform::configure_low_latency_input_tcp(&stream);
+        let (stream, addr) = self
+            .dial_channel_stream(peer, tetherly_net::relay::RelayChannel::Input, port)
+            .await?;
+        stream.configure_low_latency_input();
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.handshake_timeout = super::RECONNECT_CONNECT_TIMEOUT;

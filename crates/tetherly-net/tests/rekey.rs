@@ -338,8 +338,8 @@ async fn initiator_rejects_rekey_pending_overflow() {
         let mut tr_reader = TaggedReader::new();
         let (tag, _) = tr_reader.read_tagged(&mut r).await.unwrap();
         assert_eq!(tag, TAG_REKEY);
-        // Flood > MAX_REKEY_PENDING_FRAMES (128) old-transport frames without sending m2.
-        for i in 1..=130u64 {
+        // Flood > MAX_REKEY_PENDING_FRAMES (4096) old-transport frames without sending m2.
+        for i in 1..=4100u64 {
             let mut f = ping(i);
             f.msg_id = i;
             let ct = tr.encrypt(&f.encode().unwrap()).unwrap();

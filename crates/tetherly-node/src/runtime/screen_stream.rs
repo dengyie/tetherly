@@ -51,6 +51,75 @@ fn caps_advertise_h264(caps: &[String]) -> bool {
     })
 }
 
+enum ScreenAudioCaptureSlot {
+    Real {
+        _cap: crate::screen::audio::DesktopAudioCapture,
+    },
+    #[cfg(test)]
+    Simulated {
+        _tx: mpsc::Sender<tetherly_core::ScreenAudioFrame>,
+    },
+}
+
+fn should_run_screen_audio_capture(
+    supported: bool,
+    peer_supports_audio: bool,
+    state: ScreenState,
+    enabled: bool,
+    muted: bool,
+) -> bool {
+    supported && peer_supports_audio && state.is_streaming() && enabled && !muted
+}
+
+async fn sync_screen_audio_capture(
+    node: &Node,
+    peer_supports_audio: bool,
+    audio_capture: &mut Option<ScreenAudioCaptureSlot>,
+    audio_rx: &mut mpsc::Receiver<tetherly_core::ScreenAudioFrame>,
+) {
+    let st = node.shared.screen_audio();
+    #[cfg(test)]
+    let forced_for_test = st.force_capture_supported_for_test.load(Ordering::Acquire);
+    #[cfg(test)]
+    let supported = crate::screen::audio::DesktopAudioCapture::is_supported() || forced_for_test;
+    #[cfg(not(test))]
+    let supported = crate::screen::audio::DesktopAudioCapture::is_supported();
+    let want = should_run_screen_audio_capture(
+        supported,
+        peer_supports_audio,
+        node.screen_state(),
+        st.enabled.load(Ordering::Acquire),
+        st.muted.load(Ordering::Acquire),
+    );
+    if want && audio_capture.is_none() {
+        let (cap_tx, cap_rx) = mpsc::channel::<tetherly_core::ScreenAudioFrame>(32);
+        *audio_rx = cap_rx;
+        #[cfg(test)]
+        let slot = if forced_for_test {
+            ScreenAudioCaptureSlot::Simulated { _tx: cap_tx }
+        } else {
+            ScreenAudioCaptureSlot::Real {
+                _cap: crate::screen::audio::DesktopAudioCapture::start(cap_tx),
+            }
+        };
+        #[cfg(not(test))]
+        let slot = ScreenAudioCaptureSlot::Real {
+            _cap: crate::screen::audio::DesktopAudioCapture::start(cap_tx),
+        };
+        *audio_capture = Some(slot);
+        st.capture_active.store(true, Ordering::Release);
+        st.capture_starts.fetch_add(1, Ordering::Relaxed);
+    } else if !want && audio_capture.is_some() {
+        let cap = audio_capture.take();
+        let (_, idle_rx) = mpsc::channel::<tetherly_core::ScreenAudioFrame>(1);
+        *audio_rx = idle_rx;
+        st.capture_active.store(false, Ordering::Release);
+        st.capture_stops.fetch_add(1, Ordering::Relaxed);
+        // Dispatch blocking thread join off async loop without stalling unmute/control select!
+        drop(tokio::task::spawn_blocking(move || drop(cap)));
+    }
+}
+
 impl Node {
     pub fn remote_session_audio_status(&self) -> tetherly_api::RemoteSessionAudioStatus {
         let st = self.shared.screen_audio();
@@ -72,11 +141,12 @@ impl Node {
     ) -> tetherly_api::RemoteSessionAudioStatus {
         let st = self.shared.screen_audio();
         if let Some(enabled) = patch.enabled {
-            st.enabled.store(enabled, Ordering::Relaxed);
+            st.enabled.store(enabled, Ordering::Release);
         }
         if let Some(muted) = patch.muted {
-            st.muted.store(muted, Ordering::Relaxed);
+            st.muted.store(muted, Ordering::Release);
         }
+        st.wake.notify_one();
         self.remote_session_audio_status()
     }
 
@@ -326,23 +396,27 @@ impl Node {
     /// host responds to our `Start`. Real capture is Manual-required.
     pub async fn open_screen(&self, peer: &DeviceId) -> Result<(), tetherly_net::NetError> {
         self.clear_screen_last_error();
-        let addr = {
+        let port = {
             let live = self.shared.live.lock().expect("live");
             let p = live
                 .get(peer)
                 .ok_or(tetherly_net::NetError::ScreenRequiresTrust)?;
-            let port = p.screen_port.ok_or(tetherly_net::NetError::Handshake)?;
-            SocketAddr::new(p.addr.ip(), port)
-        };
-        let stream = match super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                self.set_screen_last_error(format!("screen channel connect failed: {e}"));
-                return Err(e.into());
+            match p.path {
+                tetherly_core::PathKind::Relay => p.screen_port.unwrap_or(0),
+                _ => p.screen_port.ok_or(tetherly_net::NetError::Handshake)?,
             }
         };
-        let _ = stream.set_nodelay(true);
+        let (stream, addr) = match self
+            .dial_channel_stream(peer, tetherly_net::relay::RelayChannel::Screen, port)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.set_screen_last_error(format!("screen channel connect failed: {e}"));
+                return Err(e);
+            }
+        };
+        stream.configure_screen_tcp();
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.screen_only = true;
@@ -598,15 +672,17 @@ impl Node {
         // engine. The session's send/recv is the wire; the pump task below
         // produces frames on the timer.
         tokio::spawn(async move {
-            let (audio_tx, mut audio_rx) = mpsc::channel::<tetherly_core::ScreenAudioFrame>(32);
-            let mut audio_capture_open =
-                peer_supports_audio && crate::screen::audio::DesktopAudioCapture::is_supported();
-            let audio_capture = if audio_capture_open {
-                Some(crate::screen::audio::DesktopAudioCapture::start(audio_tx))
-            } else {
-                drop(audio_tx);
-                None
-            };
+            let (_idle_tx, mut audio_rx) = mpsc::channel::<tetherly_core::ScreenAudioFrame>(1);
+            let mut audio_capture: Option<ScreenAudioCaptureSlot> = None;
+            let audio_st = node.shared.screen_audio();
+            audio_st.capture_active.store(false, Ordering::Release);
+            sync_screen_audio_capture(
+                &node,
+                peer_supports_audio,
+                &mut audio_capture,
+                &mut audio_rx,
+            )
+            .await;
             let mut audio_player: Option<crate::screen::audio::DesktopAudioPlayer> = None;
             let close_reason: &'static str;
             loop {
@@ -617,7 +693,16 @@ impl Node {
                             break;
                         }
                     }
-                    audio_chunk = audio_rx.recv(), if audio_capture_open => {
+                    _ = audio_st.wake.notified() => {
+                        sync_screen_audio_capture(
+                            &node,
+                            peer_supports_audio,
+                            &mut audio_capture,
+                            &mut audio_rx,
+                        )
+                        .await;
+                    }
+                    audio_chunk = audio_rx.recv(), if audio_capture.is_some() => {
                         match audio_chunk {
                             Some(chunk) => {
                                 let Some(audio_out_tx) = audio_tx_slot.upgrade() else {
@@ -631,7 +716,6 @@ impl Node {
                                     .expect("screen")
                                     .state()
                                     .is_streaming();
-                                let audio_st = node.shared.screen_audio();
                                 let active = audio_st.enabled.load(Ordering::Relaxed)
                                     && !audio_st.muted.load(Ordering::Relaxed);
                                 if streaming && active {
@@ -643,7 +727,11 @@ impl Node {
                                 }
                             }
                             None => {
-                                audio_capture_open = false;
+                                if let Some(cap) = audio_capture.take() {
+                                    audio_st.capture_active.store(false, Ordering::Release);
+                                    audio_st.capture_stops.fetch_add(1, Ordering::Relaxed);
+                                    drop(tokio::task::spawn_blocking(move || drop(cap)));
+                                }
                             }
                         }
                     }
@@ -704,52 +792,68 @@ impl Node {
                                     continue;
                                 }
                                 if frame.ty == tetherly_core::TYPE_SCREEN_ANNOTATION {
+                                    if !matches!(
+                                        node.screen_state(),
+                                        ScreenState::Allowed | ScreenState::Streaming
+                                    ) {
+                                        warn!(peer = %peer_id, "ignoring pre-consent screen annotation frame");
+                                        continue;
+                                    }
                                     if let Ok(msg) = tetherly_core::ScreenAnnotationMsg::from_frame(&frame) {
                                         match msg {
                                             tetherly_core::ScreenAnnotationMsg::Add(item) => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                let _ = wb.add_item(item);
-                                                node.shared.screen_annotation_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    let _ = wb.add_item(item);
+                                                    node.shared.screen_annotation_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Remove { id } => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                wb.active_items_mut().retain(|it| it.id != id);
-                                                *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    wb.active_items_mut().retain(|it| it.id != id);
+                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Undo { author } => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                let a_opt = if author.is_empty() { None } else { Some(author.as_str()) };
-                                                let undone = wb.undo(a_opt);
-                                                if undone.is_some() {
-                                                    node.shared.screen_whiteboard_undo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    let a_opt = if author.is_empty() { None } else { Some(author.as_str()) };
+                                                    let undone = wb.undo(a_opt);
+                                                    if undone.is_some() {
+                                                        node.shared.screen_whiteboard_undo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                        *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                    }
                                                 }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Redo { author } => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                let a_opt = if author.is_empty() { None } else { Some(author.as_str()) };
-                                                let redone = wb.redo(a_opt);
-                                                if redone.is_some() {
-                                                    node.shared.screen_whiteboard_redo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    let a_opt = if author.is_empty() { None } else { Some(author.as_str()) };
+                                                    let redone = wb.redo(a_opt);
+                                                    if redone.is_some() {
+                                                        node.shared.screen_whiteboard_redo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                        *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                    }
                                                 }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Clear => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                if wb.policy().allow_peer_clear {
+                                                if !wb.policy().read_only && wb.policy().allow_peer_clear {
                                                     wb.clear();
                                                     node.shared.screen_annotations.write().unwrap().clear();
                                                 }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Snapshot(snapshot) => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                let _ = wb.import_snapshot(snapshot, true);
-                                                *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    let _ = wb.import_snapshot(snapshot, true);
+                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Policy(policy) => {
-                                                let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                wb.set_policy(policy);
+                                                warn!(peer = %peer_id, ?policy, "host ignored peer ScreenAnnotationMsg::Policy override");
                                             }
                                         }
                                     }
@@ -810,6 +914,14 @@ impl Node {
                                     continue;
                                 }
                                 if let Ok(msg) = ControlMsg::from_frame(&frame) {
+                                    if !matches!(
+                                        node.screen_state(),
+                                        ScreenState::Allowed | ScreenState::Streaming
+                                    ) && !msg.is_pre_consent_allowed()
+                                    {
+                                        warn!(peer = %peer_id, ?msg, "ignoring pre-consent screen control message");
+                                        continue;
+                                    }
                                     let now_us = node.shared.clock.unix_us();
                                     if matches!(msg, ControlMsg::KeyframeRequest) {
                                         node.shared.screen_source.force_idr();
@@ -854,11 +966,12 @@ impl Node {
                                         node.reset_screen_encoder_to_cfg();
                                     }
                                     if let ControlMsg::SetWatermarkState { enabled, host_enforced } = msg {
-                                        let mut cfg = node.shared.screen_watermark.write().unwrap();
-                                        cfg.enabled = enabled;
-                                        cfg.host_enforced = host_enforced;
-                                        node.shared.screen_peer_watermark_enforced.store(host_enforced, std::sync::atomic::Ordering::Relaxed);
-                                        tracing::info!(enabled, host_enforced, "host updated screen watermark state from peer");
+                                        warn!(
+                                            peer = %peer_id,
+                                            enabled,
+                                            host_enforced,
+                                            "host ignored peer SetWatermarkState override"
+                                        );
                                     }
                                     if matches!(msg, ControlMsg::ResetLatencyProfile) {
                                         *node.shared.screen_latency_stats.lock().expect("latency stats") = {
@@ -906,34 +1019,38 @@ impl Node {
                                         }
                                         ControlMsg::ClearAnnotations => {
                                             let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                            if wb.policy().allow_peer_clear {
+                                            if !wb.policy().read_only && wb.policy().allow_peer_clear {
                                                 wb.clear();
                                                 node.shared.screen_annotations.write().unwrap().clear();
                                             }
                                         }
                                         ControlMsg::WhiteboardUndo { author_hash } => {
                                             let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                            let undone = if *author_hash == 0 {
-                                                wb.undo(None)
-                                            } else {
-                                                let target = wb
-                                                    .active_items()
-                                                    .iter()
-                                                    .rfind(|it| tetherly_core::hash_author(&it.author) == *author_hash)
-                                                    .map(|it| it.author.clone());
-                                                wb.undo(target.as_deref())
-                                            };
-                                            if undone.is_some() {
-                                                node.shared.screen_whiteboard_undo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                            if !wb.policy().read_only {
+                                                let undone = if *author_hash == 0 {
+                                                    wb.undo(None)
+                                                } else {
+                                                    let target = wb
+                                                        .active_items()
+                                                        .iter()
+                                                        .rfind(|it| tetherly_core::hash_author(&it.author) == *author_hash)
+                                                        .map(|it| it.author.clone());
+                                                    wb.undo(target.as_deref())
+                                                };
+                                                if undone.is_some() {
+                                                    node.shared.screen_whiteboard_undo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                }
                                             }
                                         }
                                         ControlMsg::WhiteboardRedo { author_hash: _ } => {
                                             let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                            let redone = wb.redo(None);
-                                            if redone.is_some() {
-                                                node.shared.screen_whiteboard_redo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                            if !wb.policy().read_only {
+                                                let redone = wb.redo(None);
+                                                if redone.is_some() {
+                                                    node.shared.screen_whiteboard_redo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                }
                                             }
                                         }
                                         ControlMsg::SetWhiteboardPolicy {
@@ -941,12 +1058,13 @@ impl Node {
                                             allow_peer_clear,
                                             max_items,
                                         } => {
-                                            let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                            wb.set_policy(tetherly_core::WhiteboardPolicy {
-                                                read_only: *read_only,
-                                                allow_peer_clear: *allow_peer_clear,
-                                                max_items: *max_items,
-                                            });
+                                            warn!(
+                                                peer = %peer_id,
+                                                read_only,
+                                                allow_peer_clear,
+                                                max_items,
+                                                "host ignored peer SetWhiteboardPolicy override"
+                                            );
                                         }
                                         ControlMsg::SetScreenRoi { x, y, w, h } => {
                                             let mut roi = node.shared.screen_roi.write().unwrap();
@@ -1461,6 +1579,13 @@ impl Node {
                                         cur_state,
                                         ScreenState::Allowed | ScreenState::Streaming
                                     );
+                                    sync_screen_audio_capture(
+                                        &node,
+                                        peer_supports_audio,
+                                        &mut audio_capture,
+                                        &mut audio_rx,
+                                    )
+                                    .await;
                                     if cur_state.is_streaming() {
                                         if prev_state != ScreenState::Streaming {
                                             *node.shared.screen_prev_frame.lock().expect("prev frame") = None;
@@ -1566,6 +1691,10 @@ impl Node {
             // Drop synchronous OS audio threads off async workers after releasing
             // `screen_peer` ownership.
             if audio_capture.is_some() || audio_player.is_some() {
+                if audio_capture.is_some() {
+                    audio_st.capture_active.store(false, Ordering::Release);
+                    audio_st.capture_stops.fetch_add(1, Ordering::Relaxed);
+                }
                 let _ = tokio::task::spawn_blocking(move || {
                     let _cleanup = (audio_capture, audio_player);
                 })
@@ -2342,52 +2471,68 @@ impl Node {
                                     continue;
                                 }
                                 if frame.ty == tetherly_core::TYPE_SCREEN_ANNOTATION {
+                                    if !matches!(
+                                        node.screen_state(),
+                                        ScreenState::Allowed | ScreenState::Streaming
+                                    ) {
+                                        warn!(peer = %peer_id, "ignoring pre-consent screen annotation frame");
+                                        continue;
+                                    }
                                     if let Ok(msg) = tetherly_core::ScreenAnnotationMsg::from_frame(&frame) {
                                         match msg {
                                             tetherly_core::ScreenAnnotationMsg::Add(item) => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                let _ = wb.add_item(item);
-                                                node.shared.screen_annotation_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    let _ = wb.add_item(item);
+                                                    node.shared.screen_annotation_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Remove { id } => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                wb.active_items_mut().retain(|it| it.id != id);
-                                                *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    wb.active_items_mut().retain(|it| it.id != id);
+                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Undo { author } => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                let a_opt = if author.is_empty() { None } else { Some(author.as_str()) };
-                                                let undone = wb.undo(a_opt);
-                                                if undone.is_some() {
-                                                    node.shared.screen_whiteboard_undo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    let a_opt = if author.is_empty() { None } else { Some(author.as_str()) };
+                                                    let undone = wb.undo(a_opt);
+                                                    if undone.is_some() {
+                                                        node.shared.screen_whiteboard_undo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                        *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                    }
                                                 }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Redo { author } => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                let a_opt = if author.is_empty() { None } else { Some(author.as_str()) };
-                                                let redone = wb.redo(a_opt);
-                                                if redone.is_some() {
-                                                    node.shared.screen_whiteboard_redo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    let a_opt = if author.is_empty() { None } else { Some(author.as_str()) };
+                                                    let redone = wb.redo(a_opt);
+                                                    if redone.is_some() {
+                                                        node.shared.screen_whiteboard_redo_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                        *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                    }
                                                 }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Clear => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                if wb.policy().allow_peer_clear {
+                                                if !wb.policy().read_only && wb.policy().allow_peer_clear {
                                                     wb.clear();
                                                     node.shared.screen_annotations.write().unwrap().clear();
                                                 }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Snapshot(snapshot) => {
                                                 let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                let _ = wb.import_snapshot(snapshot, true);
-                                                *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                if !wb.policy().read_only {
+                                                    let _ = wb.import_snapshot(snapshot, true);
+                                                    *node.shared.screen_annotations.write().unwrap() = wb.active_items().to_vec();
+                                                }
                                             }
                                             tetherly_core::ScreenAnnotationMsg::Policy(policy) => {
-                                                let mut wb = node.shared.screen_whiteboard.write().unwrap();
-                                                wb.set_policy(policy);
+                                                warn!(peer = %peer_id, ?policy, "host ignored peer ScreenAnnotationMsg::Policy override");
                                             }
                                         }
                                     }
@@ -8208,6 +8353,407 @@ mod wave2_track1_tests {
         let _ = release_tx.send(());
         teardown_task.await.unwrap();
         viewer.shutdown();
+        let _ = std::fs::remove_dir_all(&dir_v);
+    }
+
+    async fn setup_paired_screen_session(
+        tag: &str,
+        host_caps: Vec<String>,
+        viewer_caps: Vec<String>,
+    ) -> (Node, std::path::PathBuf, Node, std::path::PathBuf) {
+        let (host, dir_h) = start_test_node(&format!("{tag}-host"));
+        let (viewer, dir_v) = start_test_node(&format!("{tag}-viewer"));
+        host.shared
+            .trust
+            .lock()
+            .unwrap()
+            .put(TrustedPeer {
+                device_id: viewer.identity().device_id().clone(),
+                id_pk: *viewer.identity().id_pk(),
+                n_pk: *viewer.identity().n_pk(),
+                alias: "viewer".into(),
+                paired_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+        viewer
+            .shared
+            .trust
+            .lock()
+            .unwrap()
+            .put(TrustedPeer {
+                device_id: host.identity().device_id().clone(),
+                id_pk: *host.identity().id_pk(),
+                n_pk: *host.identity().n_pk(),
+                alias: "host".into(),
+                paired_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        host.shared.live.lock().unwrap().insert(
+            viewer.identity().device_id().clone(),
+            crate::runtime::LivePeer {
+                device_id: viewer.identity().device_id().clone(),
+                name: "viewer".into(),
+                platform: "windows".into(),
+                addr,
+                handshake_hash: [0u8; 32],
+                file_port: None,
+                input_port: None,
+                screen_port: None,
+                caps: viewer_caps.clone(),
+                path: tetherly_core::PathKind::Lan,
+                rtt_ms: None,
+                last_seen_ms: 1,
+            },
+        );
+        let _ = host_caps;
+
+        let host_handle = host.clone_handle();
+        let accept_task = tokio::spawn(async move {
+            let (stream, peer_addr) = listener.accept().await.unwrap();
+            host_handle.accept_screen(stream, peer_addr).await.unwrap();
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = stream.set_nodelay(true);
+        let mut cfg = viewer.session_config_inner(true);
+        cfg.pin = None;
+        cfg.screen_only = true;
+        cfg.caps = Some(viewer_caps);
+        let sess = dial_session(stream, addr, &cfg).await.unwrap();
+        viewer.attach_screen_client(sess).await;
+        accept_task.await.unwrap();
+
+        (host, dir_h, viewer, dir_v)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn host_rejects_pre_consent_control_mutations_and_policy_overrides() {
+        let (host, dir_h, viewer, dir_v) = setup_paired_screen_session(
+            "policy-gate",
+            vec!["screen".into()],
+            vec!["screen".into(), tetherly_core::SCREEN_DISPLAYS_CAP.into()],
+        )
+        .await;
+
+        host.screen_set_displays(vec![
+            ScreenDisplayInfo::new(0, "Primary", 1920, 1080, 100, true, true),
+            ScreenDisplayInfo::new(1, "Secondary", 1280, 720, 100, false, false),
+        ]);
+        host.screen_enable_watermark(true).await.unwrap();
+        host.screen_whiteboard_set_policy(tetherly_core::WhiteboardPolicy {
+            read_only: true,
+            allow_peer_clear: false,
+            max_items: 16,
+        })
+        .await
+        .unwrap();
+
+        // 1. Pre-consent mutations must all be ignored on the host.
+        assert_eq!(host.screen_state(), ScreenState::Requested);
+        viewer.screen_set_privacy_mode(true, true).await.unwrap();
+        let _ = viewer
+            .send_screen_control(ControlMsg::SetScreenRoi {
+                x: 10,
+                y: 20,
+                w: 300,
+                h: 200,
+            })
+            .await;
+        let _ = viewer
+            .send_screen_control(ControlMsg::SwitchDisplay { display_id: 1 })
+            .await;
+        let _ = viewer
+            .send_screen_control(ControlMsg::SetWatermarkState {
+                enabled: false,
+                host_enforced: false,
+            })
+            .await;
+        let _ = viewer
+            .send_screen_control(ControlMsg::SetWhiteboardPolicy {
+                read_only: false,
+                allow_peer_clear: true,
+                max_items: 100,
+            })
+            .await;
+        let _ = viewer
+            .send_screen_frame_raw(
+                tetherly_core::ScreenAnnotationMsg::Policy(tetherly_core::WhiteboardPolicy {
+                    read_only: false,
+                    allow_peer_clear: true,
+                    max_items: 100,
+                })
+                .to_frame()
+                .unwrap(),
+            )
+            .await;
+        let _ = viewer
+            .send_screen_frame_raw(
+                tetherly_core::ScreenAnnotationMsg::Add(tetherly_core::AnnotationItem {
+                    id: 1,
+                    author: "viewer".into(),
+                    kind: tetherly_core::AnnotationKind::Stroke {
+                        points: vec![(10, 10)],
+                    },
+                    color_rgb: [255, 0, 0],
+                    thickness: 2,
+                    alpha: 230,
+                    ttl_ms: 0,
+                    created_at_ms: 1,
+                })
+                .to_frame()
+                .unwrap(),
+            )
+            .await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!host.screen_privacy_report().enabled);
+        assert!(!host.shared.screen_roi.read().unwrap().active);
+        assert_eq!(host.screen_active_display_id(), 0);
+        assert!(host.screen_watermark_report().enabled);
+        assert!(host.screen_watermark_report().host_enforced);
+        assert!(host.screen_whiteboard_get_policy().read_only);
+        assert!(host.shared.screen_annotations.read().unwrap().is_empty());
+
+        // 2. Grant consent + start streaming: privacy toggle now works, while host_enforced
+        // watermark and read-only whiteboard policy remain immutable to viewer overrides.
+        host.screen_allow();
+        viewer.screen_start().await.unwrap();
+        assert_eq!(host.screen_state(), ScreenState::Streaming);
+
+        viewer.screen_set_privacy_mode(true, true).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !host.screen_privacy_report().enabled {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("allowed viewer SetPrivacyMode must apply on host");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let _ = viewer
+            .send_screen_control(ControlMsg::SetWatermarkState {
+                enabled: false,
+                host_enforced: false,
+            })
+            .await;
+        let _ = viewer
+            .send_screen_control(ControlMsg::SetWhiteboardPolicy {
+                read_only: false,
+                allow_peer_clear: true,
+                max_items: 99,
+            })
+            .await;
+        let _ = viewer
+            .send_screen_frame_raw(
+                tetherly_core::ScreenAnnotationMsg::Policy(tetherly_core::WhiteboardPolicy {
+                    read_only: false,
+                    allow_peer_clear: true,
+                    max_items: 99,
+                })
+                .to_frame()
+                .unwrap(),
+            )
+            .await;
+        let _ = viewer
+            .send_screen_frame_raw(
+                tetherly_core::ScreenAnnotationMsg::Add(tetherly_core::AnnotationItem {
+                    id: 2,
+                    author: "viewer".into(),
+                    kind: tetherly_core::AnnotationKind::Stroke {
+                        points: vec![(20, 20)],
+                    },
+                    color_rgb: [255, 0, 0],
+                    thickness: 2,
+                    alpha: 230,
+                    ttl_ms: 0,
+                    created_at_ms: 2,
+                })
+                .to_frame()
+                .unwrap(),
+            )
+            .await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let wm = host.screen_watermark_report();
+        assert!(
+            wm.enabled && wm.host_enforced,
+            "viewer must not disable host_enforced watermark: {wm:?}"
+        );
+        let pol = host.screen_whiteboard_get_policy();
+        assert!(
+            pol.read_only && !pol.allow_peer_clear,
+            "viewer must not weaken whiteboard policy: {pol:?}"
+        );
+        assert!(host.shared.screen_annotations.read().unwrap().is_empty());
+
+        let _ = viewer.screen_stop_reported().await;
+        host.shutdown();
+        viewer.shutdown();
+        let _ = std::fs::remove_dir_all(&dir_h);
+        let _ = std::fs::remove_dir_all(&dir_v);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn screen_start_serializes_concurrent_calls_and_resets_ticket_on_cancel() {
+        let (node, dir) = start_test_node("start-guard");
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        *node.shared.screen_ctl.lock().await = Some(tx);
+
+        // 1. Cancelled screen_start future must reset the odd ticket window via Drop.
+        {
+            let fut = node.screen_start();
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(30), &mut fut).await;
+        }
+        assert_eq!(
+            node.shared
+                .screen_start_ticket
+                .load(std::sync::atomic::Ordering::SeqCst)
+                % 2,
+            0,
+            "cancelled screen_start must restore even ticket parity"
+        );
+        assert!(!node
+            .shared
+            .screen_start_refused
+            .load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. Concurrent screen_start calls must serialize cleanly without panicking.
+        let n1 = node.clone_handle();
+        let n2 = node.clone_handle();
+        let (r1, r2) = tokio::join!(n1.screen_start(), n2.screen_start());
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(
+            node.shared
+                .screen_start_ticket
+                .load(std::sync::atomic::Ordering::SeqCst)
+                % 2,
+            0
+        );
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn screen_audio_capture_is_lazy_until_streaming_and_stops_on_mute_or_revoke() {
+        let (host, dir_h, viewer, dir_v) = setup_paired_screen_session(
+            "lazy-audio",
+            vec!["screen".into(), tetherly_core::SCREEN_AUDIO_CAP.into()],
+            vec!["screen".into(), tetherly_core::SCREEN_AUDIO_CAP.into()],
+        )
+        .await;
+
+        let audio_st = host.shared.screen_audio();
+        audio_st
+            .force_capture_supported_for_test
+            .store(true, std::sync::atomic::Ordering::Release);
+        audio_st.wake.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // Pre-consent: capture MUST stay inactive and zero starts.
+        assert!(!audio_st
+            .capture_active
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            audio_st
+                .capture_starts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Grant consent + Start streaming -> capture starts lazily.
+        host.screen_allow();
+        viewer.screen_start().await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !audio_st
+            .capture_active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("capture did not start once streaming");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            audio_st
+                .capture_starts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // Mute -> capture stops off-thread.
+        host.patch_remote_session_audio(tetherly_api::RemoteSessionAudioPatch {
+            enabled: None,
+            muted: Some(true),
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while audio_st
+            .capture_active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("capture did not stop when muted");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            audio_st
+                .capture_stops
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // Unmute -> restarts lazily.
+        host.patch_remote_session_audio(tetherly_api::RemoteSessionAudioPatch {
+            enabled: None,
+            muted: Some(false),
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !audio_st
+            .capture_active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("capture did not restart when unmuted");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            audio_st
+                .capture_starts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+
+        // Revoke -> stops capture.
+        host.screen_revoke();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while audio_st
+            .capture_active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("capture did not stop on screen_revoke");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            audio_st
+                .capture_stops
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 2
+        );
+
+        let _ = viewer.screen_stop_reported().await;
+        host.shutdown();
+        viewer.shutdown();
+        let _ = std::fs::remove_dir_all(&dir_h);
         let _ = std::fs::remove_dir_all(&dir_v);
     }
 }

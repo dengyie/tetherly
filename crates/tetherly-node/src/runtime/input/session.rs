@@ -55,16 +55,20 @@ impl Node {
             }
         }
 
-        let addr = {
+        let port = {
             let live = self.shared.live.lock().expect("live");
             let p = live
                 .get(peer)
                 .ok_or(tetherly_net::NetError::InputRequiresTrust)?;
-            let port = p.input_port.ok_or(tetherly_net::NetError::Handshake)?;
-            SocketAddr::new(p.addr.ip(), port)
+            match p.path {
+                tetherly_core::PathKind::Relay => p.input_port.unwrap_or(0),
+                _ => p.input_port.ok_or(tetherly_net::NetError::Handshake)?,
+            }
         };
-        let stream = super::connect_with_timeout(addr, super::RECONNECT_CONNECT_TIMEOUT).await?;
-        crate::platform::configure_low_latency_input_tcp(&stream);
+        let (stream, addr) = self
+            .dial_channel_stream(peer, tetherly_net::relay::RelayChannel::Input, port)
+            .await?;
+        stream.configure_low_latency_input();
         let mut cfg = self.session_config_inner(true);
         cfg.pin = None;
         cfg.handshake_timeout = super::RECONNECT_CONNECT_TIMEOUT;
