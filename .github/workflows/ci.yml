@@ -73,6 +73,7 @@ jobs:
       - name: clippy tetherly-shell
         run: cargo clippy --manifest-path client/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: lint shell scripts
+        shell: bash
         run: |
           for f in scripts/*.sh; do
             bash -n "$f"
