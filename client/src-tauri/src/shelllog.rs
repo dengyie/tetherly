@@ -5,9 +5,15 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::Arc;
 
 /// Rotate once the log passes this size (keeps one `.1` generation).
 pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Bounded capacity for [`NonBlockingLogWriter`] so log bursts drop excess
+/// lines instead of blocking Tokio or UI threads.
+pub const LOG_QUEUE_CAPACITY: usize = 512;
 const ROTATE_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Per-platform log file: macOS `~/Library/Logs/Tetherly/shell.log`,
@@ -179,6 +185,84 @@ pub fn open() -> Option<(PathBuf, RotatingLogFile)> {
     let path = default_log_path()?;
     let writer = RotatingLogFile::open_at_with_limit(path.clone(), MAX_BYTES)?;
     Some((path, writer))
+}
+
+/// Bounded non-blocking [`tracing_subscriber::fmt::MakeWriter`] backed by a
+/// dedicated `"tetherly-shell-log"` background thread. Callers enqueue log
+/// buffers via `try_send` and drop excess lines when saturated instead of
+/// blocking Tokio or main-thread event handlers on disk I/O.
+pub struct NonBlockingLogWriter {
+    tx: SyncSender<Vec<u8>>,
+    dropped: Arc<AtomicU64>,
+}
+
+/// Per-event [`Write`] handle produced by [`NonBlockingLogWriter`].
+pub struct NonBlockingLogGuard<'a> {
+    tx: &'a SyncSender<Vec<u8>>,
+    dropped: &'a AtomicU64,
+}
+
+impl NonBlockingLogWriter {
+    pub fn new(file: RotatingLogFile) -> Self {
+        Self::spawn_with_capacity(file, LOG_QUEUE_CAPACITY).0
+    }
+
+    pub(crate) fn spawn_with_capacity<W: Write + Send + 'static>(
+        mut writer: W,
+        capacity: usize,
+    ) -> (Self, Option<std::thread::JoinHandle<()>>) {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(capacity.max(1));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let handle = std::thread::Builder::new()
+            .name("tetherly-shell-log".to_string())
+            .spawn(move || {
+                while let Ok(chunk) = rx.recv() {
+                    let _ = writer.write_all(&chunk);
+                    while let Ok(next) = rx.try_recv() {
+                        let _ = writer.write_all(&next);
+                    }
+                    let _ = writer.flush();
+                }
+            })
+            .ok();
+        (Self { tx, dropped }, handle)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl Write for NonBlockingLogGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.tx.try_send(buf.to_vec()) {
+            Ok(()) => Ok(buf.len()),
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+            Err(TrySendError::Disconnected(_)) => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingLogWriter {
+    type Writer = NonBlockingLogGuard<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        NonBlockingLogGuard {
+            tx: &self.tx,
+            dropped: &self.dropped,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -392,5 +476,88 @@ mod tests {
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_blocking_log_writer_writes_on_named_thread_and_drops_when_full() {
+        use std::sync::{Condvar, Mutex};
+        use tracing_subscriber::fmt::MakeWriter as _;
+
+        struct GatedWriter {
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            out: Arc<Mutex<Vec<u8>>>,
+            flushes: Arc<AtomicU64>,
+            thread_name: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Write for GatedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let (lock, cvar) = &*self.gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cvar.wait(open).unwrap();
+                }
+                if let Ok(mut name) = self.thread_name.lock() {
+                    if name.is_none() {
+                        *name = std::thread::current().name().map(ToString::to_string);
+                    }
+                }
+                self.out.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let flushes = Arc::new(AtomicU64::new(0));
+        let thread_name = Arc::new(Mutex::new(None));
+        let mock = GatedWriter {
+            gate: gate.clone(),
+            out: out.clone(),
+            flushes: flushes.clone(),
+            thread_name: thread_name.clone(),
+        };
+
+        let (writer, handle) = NonBlockingLogWriter::spawn_with_capacity(mock, 2);
+        let handle = handle.expect("background log thread spawned");
+
+        // Saturate channel (capacity 2 + 1 possibly pulled by worker waiting on gate):
+        // all writes must return immediately without blocking on the gated writer.
+        let started = std::time::Instant::now();
+        for i in 0..16 {
+            let mut g = writer.make_writer();
+            g.write_all(format!("line-{i}\n").as_bytes()).unwrap();
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "non-blocking log writes must never stall on slow sink"
+        );
+        let dropped = writer.dropped_count();
+        assert!(
+            dropped >= 12,
+            "expected excess lines dropped, got {dropped}"
+        );
+
+        // Unblock worker, close channel, and verify remaining buffered lines flushed.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        drop(writer);
+        handle.join().unwrap();
+
+        assert_eq!(
+            thread_name.lock().unwrap().as_deref(),
+            Some("tetherly-shell-log")
+        );
+        let written = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(written.contains("line-0\n"));
+        assert!(flushes.load(Ordering::Relaxed) >= 1);
     }
 }

@@ -958,4 +958,162 @@ describe("tray panel compact route", () => {
       }),
     );
   });
+
+  it("gates remoteSession and resize IPC while Tauri tray is hidden and flushes coalesced refresh + tray-dirty on show", async () => {
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    const trayActions: Array<Record<string, unknown>> = [];
+    (globalThis as { tetherlyTray?: unknown }).tetherlyTray = {
+      postMessage: (m: string) => trayActions.push(JSON.parse(m) as Record<string, unknown>),
+    };
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: <T>(cmd: string): Promise<T> => {
+          if (cmd === "link_state") return Promise.resolve("live" as T);
+          if (cmd === "daemon_link_detail") {
+            return Promise.resolve({ state: "live", reason: null, last_error: null, since_ms: 1 } as T);
+          }
+          return Promise.resolve({} as T);
+        },
+      },
+      event: {
+        listen(event: string, handler: (e: { payload: unknown }) => void) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    const emitTauri = (event: string, payload: unknown) => {
+      for (const h of listeners.get(event) ?? []) h({ payload });
+    };
+
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return { active: false };
+        }
+        return {};
+      });
+      location.hash = "#tray";
+      const { container } = render(App, { transport: t });
+
+      for (const sel of [".tp-top", ".tp-stack", ".tp-foot"]) {
+        const el = container.querySelector(sel) as HTMLElement | null;
+        if (el) Object.defineProperty(el, "offsetHeight", { value: 120, configurable: true });
+      }
+
+      t.setLinkState("live");
+      t.emit({ id: 1, type: "snapshot", data: snapshot([device("d1", "PC")]) });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // While panel is hidden in Tauri: ZERO /api/v1/remote/session fetches & ZERO resize IPCs
+      expect(t.calls.filter((c) => c.path === "/api/v1/remote/session")).toHaveLength(0);
+      expect(trayActions.filter((a) => a.action === "resize")).toHaveLength(0);
+
+      // Role transition + tray-dirty while hidden still triggers zero work immediately
+      t.emit({
+        id: 2,
+        type: "input.changed",
+        data: { seat: "remote", channel_open: true, peer: "d1", role: "driver", cursor_here: false },
+      });
+      emitTauri("tray-dirty", {});
+      await new Promise((r) => setTimeout(r, 40));
+      expect(t.calls.filter((c) => c.path === "/api/v1/remote/session")).toHaveLength(0);
+      expect(trayActions.filter((a) => a.action === "resize")).toHaveLength(0);
+
+      // Becoming visible via tray-visibility triggers one coalesced refresh + resize IPC
+      emitTauri("tray-visibility", { visible: true });
+      await waitFor(() => expect(trayActions.filter((a) => a.action === "resize")).toHaveLength(1));
+      await waitFor(() => expect(t.calls.filter((c) => c.path === "/api/v1/remote/session")).toHaveLength(1));
+
+      // Hiding again re-gates role changes until shown again
+      emitTauri("tray-visibility", { visible: false });
+      t.emit({
+        id: 3,
+        type: "input.changed",
+        data: { seat: "local", channel_open: false, peer: null, role: "free", cursor_here: true },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(t.calls.filter((c) => c.path === "/api/v1/remote/session")).toHaveLength(1);
+    } finally {
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
+
+  it("renders degraded-injection banner when input.inject_degraded is true and opens Diagnostics Input tab", async () => {
+    const actions: Array<Record<string, unknown>> = [];
+    (globalThis as { tetherlyTray?: unknown }).tetherlyTray = {
+      postMessage: (m: string) => actions.push(JSON.parse(m) as Record<string, unknown>),
+    };
+    const t = mountTray();
+    t.setLinkState("live");
+    t.emit({ id: 1, type: "snapshot", data: snapshot([], { ...localInput, inject_degraded: true }) });
+
+    const banner = await screen.findByTestId("tray-inject-degraded-banner");
+    expect(banner.textContent).toContain("SendInput");
+    expect(banner.textContent).toContain("SetCursorPos");
+
+    await fireEvent.click(screen.getByTestId("tray-inject-diag-btn"));
+    expect(actions).toContainEqual({ action: "open-main", route: "diagnostics?tab=input" });
+  });
+
+  it("ignores window blur and document visibilitychange in Tauri mode, honoring tray-visibility instead", async () => {
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: <T>(cmd: string): Promise<T> => {
+          if (cmd === "link_state") return Promise.resolve("live" as T);
+          if (cmd === "daemon_link_detail") {
+            return Promise.resolve({ state: "live", reason: null, last_error: null, since_ms: 1 } as T);
+          }
+          return Promise.resolve({} as T);
+        },
+      },
+      event: {
+        listen(event: string, handler: (e: { payload: unknown }) => void) {
+          let set = listeners.get(event);
+          if (!set) listeners.set(event, (set = new Set()));
+          set.add(handler);
+          return Promise.resolve(() => set!.delete(handler));
+        },
+      },
+    };
+    const emitTauri = (event: string, payload: unknown) => {
+      for (const h of listeners.get(event) ?? []) h({ payload });
+    };
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          return { active: false };
+        }
+        return {};
+      });
+      location.hash = "#tray";
+      render(App, { transport: t });
+      t.setLinkState("live");
+      t.emit({ id: 1, type: "snapshot", data: snapshot([device("d1", "WIN-PC")]) });
+
+      emitTauri("tray-visibility", { visible: true });
+      const renameBtn = await screen.findByRole("button", { name: "重命名 WIN-PC" });
+      await fireEvent.click(renameBtn);
+      await screen.findByRole("textbox");
+
+      // Transient WebView2 / NonactivatingPanel blur or hidden state must NOT cancel inline rename in Tauri mode
+      await fireEvent(window, new Event("blur"));
+      await fireEvent(document, new Event("visibilitychange"));
+      expect(screen.getByRole("textbox")).toBeTruthy();
+
+      // Authoritative Tauri tray-visibility false DOES cancel inline rename
+      emitTauri("tray-visibility", { visible: false });
+      await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+    } finally {
+      hiddenSpy.mockRestore();
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
 });

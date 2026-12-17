@@ -663,50 +663,93 @@ pub fn convert_s16le_to_render_format(
     out
 }
 
-/// Lock-free, pre-allocated single-producer single-consumer byte ring buffer
-/// backed by a power-of-two boxed slice. Real-time audio callbacks push or pop
-/// with `Acquire`/`Release` atomic cursor ordering and zero heap allocations.
+/// Lock-free single-producer / single-consumer circular byte buffer.
+///
+/// Split ownership (`SpscProducer` + `SpscConsumer`, both `Send + !Sync`) makes
+/// single-writer / single-reader invariants enforceable in safe Rust, with
+/// `Acquire`/`Release` cursor ordering and zero heap allocations per callback.
 #[derive(Debug)]
-pub struct SpscByteRing {
-    ptr: std::ptr::NonNull<u8>,
+struct SpscRingInner {
+    buf: Box<[std::cell::UnsafeCell<u8>]>,
     cap: usize,
     mask: usize,
     head: AtomicUsize,
     tail: AtomicUsize,
 }
 
-// SAFETY: Single-producer / single-consumer protocol guarantees disjoint access
-// to `[tail .. head + cap)` (producer) and `[head .. tail)` (consumer) ordered
-// by `Acquire`/`Release` loads/stores on `head` and `tail`.
-unsafe impl Send for SpscByteRing {}
-unsafe impl Sync for SpscByteRing {}
+// SAFETY: `spsc_byte_ring()` issues exactly one `!Sync` `SpscProducer` and one
+// `!Sync` `SpscConsumer`. Producer only mutates `[tail .. head + cap)` via
+// `UnsafeCell::raw_get` and publishes via `tail.store(..., Release)`; consumer
+// only reads `[head .. tail)` synchronized via `tail.load(Acquire)` and commits
+// via `head.store(..., Release)`. No aliasing `&[u8]` / `&mut [u8]` slices over
+// backing ring storage are ever created.
+unsafe impl Send for SpscRingInner {}
+unsafe impl Sync for SpscRingInner {}
 
-impl SpscByteRing {
-    /// Allocate a power-of-two ring buffer with capacity at least `min_bytes`.
-    pub fn with_min_capacity(min_bytes: usize) -> Self {
-        let cap = min_bytes.max(2).next_power_of_two();
-        let raw = Box::into_raw(vec![0u8; cap].into_boxed_slice());
-        // SAFETY: `Box::into_raw` always yields a non-null pointer.
-        let ptr = unsafe { std::ptr::NonNull::new_unchecked(raw.cast::<u8>()) };
-        Self {
-            ptr,
-            cap,
-            mask: cap - 1,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-        }
+impl SpscRingInner {
+    #[inline]
+    fn len(&self) -> usize {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        tail.wrapping_sub(head)
     }
 
     #[inline]
-    pub fn capacity(&self) -> usize {
+    fn capacity(&self) -> usize {
         self.cap
+    }
+}
+
+/// Exclusive producer endpoint for an SPSC PCM byte ring (`Send + !Sync`).
+#[derive(Debug)]
+pub struct SpscProducer {
+    inner: std::sync::Arc<SpscRingInner>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+/// Exclusive consumer endpoint for an SPSC PCM byte ring (`Send + !Sync`).
+#[derive(Debug)]
+pub struct SpscConsumer {
+    inner: std::sync::Arc<SpscRingInner>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+/// Allocate a power-of-two SPSC byte ring with capacity at least `min_bytes`
+/// and return its unique `(SpscProducer, SpscConsumer)` endpoint pair.
+pub fn spsc_byte_ring(min_bytes: usize) -> (SpscProducer, SpscConsumer) {
+    let cap = min_bytes.max(2).next_power_of_two();
+    let buf: Box<[std::cell::UnsafeCell<u8>]> = (0..cap)
+        .map(|_| std::cell::UnsafeCell::new(0u8))
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let inner = std::sync::Arc::new(SpscRingInner {
+        buf,
+        cap,
+        mask: cap - 1,
+        head: AtomicUsize::new(0),
+        tail: AtomicUsize::new(0),
+    });
+    (
+        SpscProducer {
+            inner: std::sync::Arc::clone(&inner),
+            _not_sync: std::marker::PhantomData,
+        },
+        SpscConsumer {
+            inner,
+            _not_sync: std::marker::PhantomData,
+        },
+    )
+}
+
+impl SpscProducer {
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
-        tail.wrapping_sub(head)
+        self.inner.len()
     }
 
     #[inline]
@@ -715,109 +758,124 @@ impl SpscByteRing {
     }
 
     /// # Safety
-    /// Caller must ensure at least `data.len()` bytes are free starting at `tail`
-    /// and that no other producer writes concurrently.
+    /// Caller must hold exclusive producer access (`&mut self`) and ensure
+    /// at least `data.len()` free bytes starting at `tail`.
     #[inline]
-    unsafe fn write_at(&self, tail: usize, data: &[u8]) {
+    unsafe fn write_at(&mut self, tail: usize, data: &[u8]) {
         let n = data.len();
-        let start = tail & self.mask;
-        let first = n.min(self.cap - start);
+        let start = tail & self.inner.mask;
+        let first = n.min(self.inner.cap - start);
         let second = n - first;
-        // SAFETY: Caller guarantees `[tail .. tail + n)` is free and disjoint from consumer reads.
+        let base = self.inner.buf.as_ptr();
+        // SAFETY: `[tail .. tail + n)` is free and disjoint from `[head .. tail)`,
+        // and `&mut self` + `!Sync` guarantees no concurrent producer writes.
         unsafe {
-            std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(start), first)
-                .copy_from_slice(&data[..first]);
+            let dst1 = std::cell::UnsafeCell::raw_get(base.add(start));
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst1, first);
             if second > 0 {
-                std::slice::from_raw_parts_mut(self.ptr.as_ptr(), second)
-                    .copy_from_slice(&data[first..n]);
+                let dst2 = std::cell::UnsafeCell::raw_get(base);
+                std::ptr::copy_nonoverlapping(data.as_ptr().add(first), dst2, second);
             }
         }
-        self.tail.store(tail.wrapping_add(n), Ordering::Release);
+        self.inner
+            .tail
+            .store(tail.wrapping_add(n), Ordering::Release);
     }
 
     /// Push up to free capacity, dropping any trailing bytes that do not fit.
     /// Returns the number of bytes written.
-    pub fn push(&self, data: &[u8]) -> usize {
+    pub fn push(&mut self, data: &[u8]) -> usize {
         if data.is_empty() {
             return 0;
         }
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
+        let tail = self.inner.tail.load(Ordering::Acquire);
+        let head = self.inner.head.load(Ordering::Acquire);
         let used = tail.wrapping_sub(head);
-        let free = self.cap.saturating_sub(used);
+        let free = self.inner.cap.saturating_sub(used);
         let n = data.len().min(free);
         if n == 0 {
             return 0;
         }
-        // SAFETY: `n <= free`, and single-producer protocol prevents concurrent writers.
+        // SAFETY: `n <= free`, exclusive producer via `&mut self`.
         unsafe { self.write_at(tail, &data[..n]) };
         n
     }
 
     /// Push `data` atomically only if all bytes fit, otherwise drop the whole
     /// chunk so multi-byte PCM frame alignment is never split.
-    pub fn push_exact(&self, data: &[u8]) -> bool {
+    pub fn push_exact(&mut self, data: &[u8]) -> bool {
         if data.is_empty() {
             return true;
         }
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
+        let tail = self.inner.tail.load(Ordering::Acquire);
+        let head = self.inner.head.load(Ordering::Acquire);
         let used = tail.wrapping_sub(head);
-        let free = self.cap.saturating_sub(used);
+        let free = self.inner.cap.saturating_sub(used);
         if free < data.len() {
             return false;
         }
-        // SAFETY: `data.len() <= free`, and single-producer protocol prevents concurrent writers.
+        // SAFETY: `data.len() <= free`, exclusive producer via `&mut self`.
         unsafe { self.write_at(tail, data) };
         true
     }
+}
+
+impl SpscConsumer {
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
     /// Pop up to `out.len()` bytes into `out`, returning the number of bytes read.
-    pub fn pop(&self, out: &mut [u8]) -> usize {
+    pub fn pop(&mut self, out: &mut [u8]) -> usize {
         if out.is_empty() {
             return 0;
         }
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.inner.head.load(Ordering::Acquire);
+        let tail = self.inner.tail.load(Ordering::Acquire);
         let avail = tail.wrapping_sub(head);
         let n = out.len().min(avail);
         if n == 0 {
             return 0;
         }
-        let start = head & self.mask;
-        let first = n.min(self.cap - start);
+        let start = head & self.inner.mask;
+        let first = n.min(self.inner.cap - start);
         let second = n - first;
-        // SAFETY: `[head .. head + n)` was published by producer's `Release` store to `tail`.
+        let base = self.inner.buf.as_ptr();
+        // SAFETY: `[head .. head + n)` was published by producer's `Release` store
+        // to `tail`, and `&mut self` + `!Sync` guarantees exclusive consumer reads.
         unsafe {
-            out[..first].copy_from_slice(std::slice::from_raw_parts(
-                self.ptr.as_ptr().add(start),
-                first,
-            ));
+            let src1 = std::cell::UnsafeCell::raw_get(base.add(start)).cast_const();
+            std::ptr::copy_nonoverlapping(src1, out.as_mut_ptr(), first);
             if second > 0 {
-                out[first..n]
-                    .copy_from_slice(std::slice::from_raw_parts(self.ptr.as_ptr(), second));
+                let src2 = std::cell::UnsafeCell::raw_get(base).cast_const();
+                std::ptr::copy_nonoverlapping(src2, out.as_mut_ptr().add(first), second);
             }
         }
-        self.head.store(head.wrapping_add(n), Ordering::Release);
+        self.inner
+            .head
+            .store(head.wrapping_add(n), Ordering::Release);
         n
     }
 
     /// Pop up to `out.len()` bytes into `out`, zero-filling any remaining tail on
     /// underflow. Returns the number of PCM bytes popped from the ring.
-    pub fn pop_or_zero(&self, out: &mut [u8]) -> usize {
+    pub fn pop_or_zero(&mut self, out: &mut [u8]) -> usize {
         let read = self.pop(out);
         if read < out.len() {
             out[read..].fill(0);
         }
         read
-    }
-}
-
-impl Drop for SpscByteRing {
-    fn drop(&mut self) {
-        let slice_ptr = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.cap);
-        // SAFETY: `self.ptr` and `self.cap` reconstruct the exact `Box<[u8]>` leaked in `with_min_capacity`.
-        unsafe { drop(Box::from_raw(slice_ptr)) };
     }
 }
 
@@ -2162,7 +2220,7 @@ mod mac_audio {
         started: Instant,
         resampler: LinearResampler,
         scratch_pcm: Box<[u8]>,
-        ring: Arc<SpscByteRing>,
+        ring_tx: SpscProducer,
         stop: Arc<AtomicBool>,
         telemetry: Arc<AudioCallbackTelemetry>,
     }
@@ -2215,7 +2273,7 @@ mod mac_audio {
                     since_start_us,
                     duration_us,
                     0,
-                    state.ring.len() as u64,
+                    state.ring_tx.len() as u64,
                 );
             }
             return 0;
@@ -2230,7 +2288,7 @@ mod mac_audio {
                 state.is_non_interleaved,
                 &mut state.scratch_pcm,
             );
-        if written > 0 && !state.ring.push_exact(&state.scratch_pcm[..written]) {
+        if written > 0 && !state.ring_tx.push_exact(&state.scratch_pcm[..written]) {
             state.telemetry.record_channel_full_drop();
         }
         if let Some(cb_start) = cb_start {
@@ -2242,7 +2300,7 @@ mod mac_audio {
                 since_start_us,
                 duration_us,
                 0,
-                state.ring.len() as u64,
+                state.ring_tx.len() as u64,
             );
         }
         0
@@ -2477,7 +2535,7 @@ mod mac_audio {
         }
 
         let started = Instant::now();
-        let ring = Arc::new(SpscByteRing::with_min_capacity(AUDIO_CHUNK_BYTES * 10));
+        let (ring_tx, mut ring_rx) = spsc_byte_ring(AUDIO_CHUNK_BYTES * 10);
         let telemetry = Arc::new(AudioCallbackTelemetry::from_env());
         let state = Box::new(TapIoState {
             sample_rate: asbd.m_sample_rate.round() as u32,
@@ -2487,7 +2545,7 @@ mod mac_audio {
             started,
             resampler: LinearResampler::new(),
             scratch_pcm: vec![0u8; AUDIO_CHUNK_BYTES * 16].into_boxed_slice(),
-            ring: Arc::clone(&ring),
+            ring_tx,
             stop: Arc::clone(&stop),
             telemetry: Arc::clone(&telemetry),
         });
@@ -2510,9 +2568,9 @@ mod mac_audio {
         if start_status == 0 {
             let mut seq: u64 = 1;
             while !stop.load(Ordering::Acquire) {
-                while ring.len() >= AUDIO_CHUNK_BYTES && !stop.load(Ordering::Acquire) {
+                while ring_rx.len() >= AUDIO_CHUNK_BYTES && !stop.load(Ordering::Acquire) {
                     let mut chunk = vec![0u8; AUDIO_CHUNK_BYTES];
-                    if ring.pop(&mut chunk) < AUDIO_CHUNK_BYTES {
+                    if ring_rx.pop(&mut chunk) < AUDIO_CHUNK_BYTES {
                         break;
                     }
                     let frame = ScreenAudioFrame {
@@ -2576,18 +2634,22 @@ mod mac_audio {
     }
 
     struct PlayerShared {
-        ring: SpscByteRing,
         resampler: std::sync::Mutex<LinearResampler>,
         stopped: AtomicBool,
         started: Instant,
         telemetry: AudioCallbackTelemetry,
     }
 
+    struct AqPlayerContext {
+        ring_rx: SpscConsumer,
+        shared: Arc<PlayerShared>,
+    }
+
     struct SendAq(AudioQueueRef);
     unsafe impl Send for SendAq {}
 
-    struct SendSharedRaw(*const PlayerShared);
-    unsafe impl Send for SendSharedRaw {}
+    struct SendCtxRaw(*mut AqPlayerContext);
+    unsafe impl Send for SendCtxRaw {}
 
     unsafe extern "C" fn aq_output_callback(
         in_user_data: *mut c_void,
@@ -2597,11 +2659,11 @@ mod mac_audio {
         if in_user_data.is_null() || in_buf.is_null() {
             return;
         }
-        let shared = unsafe { &*(in_user_data as *const PlayerShared) };
-        if shared.stopped.load(Ordering::Acquire) {
+        let ctx = unsafe { &mut *(in_user_data as *mut AqPlayerContext) };
+        if ctx.shared.stopped.load(Ordering::Acquire) {
             return;
         }
-        let telemetry_enabled = shared.telemetry.is_enabled();
+        let telemetry_enabled = ctx.shared.telemetry.is_enabled();
         let cb_start = telemetry_enabled.then(Instant::now);
         let mut pending_bytes: u64 = 0;
         let cap = unsafe { (*in_buf).m_audio_data_bytes_capacity as usize };
@@ -2609,21 +2671,21 @@ mod mac_audio {
         if cap > 0 && !data_ptr.is_null() {
             let out = unsafe { std::slice::from_raw_parts_mut(data_ptr, cap) };
             if telemetry_enabled {
-                pending_bytes = shared.ring.len() as u64;
+                pending_bytes = ctx.ring_rx.len() as u64;
             }
-            let read = shared.ring.pop_or_zero(out);
+            let read = ctx.ring_rx.pop_or_zero(out);
             if read < cap && telemetry_enabled {
-                shared.telemetry.record_underrun((cap - read) as u64);
+                ctx.shared.telemetry.record_underrun((cap - read) as u64);
             }
             unsafe { (*in_buf).m_audio_data_byte_size = cap as u32 };
         }
         let _ = unsafe { AudioQueueEnqueueBuffer(in_aq, in_buf, 0, null()) };
         if let Some(cb_start) = cb_start {
             let since_start_us = cb_start
-                .saturating_duration_since(shared.started)
+                .saturating_duration_since(ctx.shared.started)
                 .as_micros() as u64;
             let duration_us = cb_start.elapsed().as_micros() as u64;
-            shared
+            ctx.shared
                 .telemetry
                 .record_callback(since_start_us, duration_us, 0, pending_bytes);
         }
@@ -2632,8 +2694,9 @@ mod mac_audio {
     /// macOS AudioToolbox `AudioQueue` 48 kHz stereo S16LE output player.
     pub struct DesktopAudioPlayer {
         aq: Option<SendAq>,
+        producer: std::sync::Mutex<SpscProducer>,
         shared: Arc<PlayerShared>,
-        raw_shared: Option<SendSharedRaw>,
+        ctx_raw: Option<SendCtxRaw>,
     }
 
     impl DesktopAudioPlayer {
@@ -2642,8 +2705,8 @@ mod mac_audio {
         }
 
         pub fn start() -> Self {
+            let (ring_tx, ring_rx) = spsc_byte_ring(AUDIO_CHUNK_BYTES * 10);
             let shared = Arc::new(PlayerShared {
-                ring: SpscByteRing::with_min_capacity(AUDIO_CHUNK_BYTES * 10),
                 resampler: std::sync::Mutex::new(LinearResampler::new()),
                 stopped: AtomicBool::new(false),
                 started: Instant::now(),
@@ -2661,13 +2724,16 @@ mod mac_audio {
                 m_bits_per_channel: 16,
                 m_reserved: 0,
             };
-            let raw_ptr = Arc::into_raw(Arc::clone(&shared));
+            let ctx_ptr = Box::into_raw(Box::new(AqPlayerContext {
+                ring_rx,
+                shared: Arc::clone(&shared),
+            }));
             let mut aq: AudioQueueRef = null_mut();
             let status = unsafe {
                 AudioQueueNewOutput(
                     &asbd,
                     aq_output_callback,
-                    raw_ptr.cast::<c_void>().cast_mut(),
+                    ctx_ptr.cast::<c_void>(),
                     null(),
                     null(),
                     0,
@@ -2676,11 +2742,12 @@ mod mac_audio {
             };
             if status != 0 || aq.is_null() {
                 tracing::warn!(status, "coreaudio player: AudioQueueNewOutput failed");
-                unsafe { drop(Arc::from_raw(raw_ptr)) };
+                unsafe { drop(Box::from_raw(ctx_ptr)) };
                 return Self {
                     aq: None,
+                    producer: std::sync::Mutex::new(ring_tx),
                     shared,
-                    raw_shared: None,
+                    ctx_raw: None,
                 };
             }
             for _ in 0..3 {
@@ -2705,8 +2772,9 @@ mod mac_audio {
             }
             Self {
                 aq: Some(SendAq(aq)),
+                producer: std::sync::Mutex::new(ring_tx),
                 shared,
-                raw_shared: Some(SendSharedRaw(raw_ptr)),
+                ctx_raw: Some(SendCtxRaw(ctx_ptr)),
             }
         }
 
@@ -2732,8 +2800,10 @@ mod mac_audio {
             if pcm.is_empty() {
                 return;
             }
-            if !self.shared.ring.push_exact(pcm) && self.shared.telemetry.is_enabled() {
-                self.shared.telemetry.record_overflow_drop(pcm.len() as u64);
+            if let Ok(mut tx) = self.producer.lock() {
+                if !tx.push_exact(pcm) && self.shared.telemetry.is_enabled() {
+                    self.shared.telemetry.record_overflow_drop(pcm.len() as u64);
+                }
             }
         }
     }
@@ -2747,8 +2817,8 @@ mod mac_audio {
                     let _ = AudioQueueDispose(aq, 1);
                 }
             }
-            if let Some(SendSharedRaw(ptr)) = self.raw_shared.take() {
-                unsafe { drop(Arc::from_raw(ptr)) };
+            if let Some(SendCtxRaw(ptr)) = self.ctx_raw.take() {
+                unsafe { drop(Box::from_raw(ptr)) };
             }
             if self.shared.telemetry.is_enabled() {
                 let snap = self
@@ -3065,87 +3135,86 @@ mod tests {
 
     #[test]
     fn spsc_ring_capacity_is_power_of_two_and_meets_minimum() {
-        let ring = SpscByteRing::with_min_capacity(AUDIO_CHUNK_BYTES * 10);
-        assert!(ring.capacity().is_power_of_two());
-        assert!(ring.capacity() >= AUDIO_CHUNK_BYTES * 10);
-        assert!(ring.is_empty());
-        assert_eq!(ring.len(), 0);
+        let (tx, rx) = spsc_byte_ring(AUDIO_CHUNK_BYTES * 10);
+        assert!(tx.capacity().is_power_of_two());
+        assert!(tx.capacity() >= AUDIO_CHUNK_BYTES * 10);
+        assert_eq!(tx.capacity(), rx.capacity());
+        assert!(tx.is_empty());
+        assert!(rx.is_empty());
+        assert_eq!(rx.len(), 0);
     }
 
     #[test]
     fn spsc_ring_wrap_around_preserves_byte_order() {
-        let ring = SpscByteRing::with_min_capacity(64);
-        assert_eq!(ring.capacity(), 64);
+        let (mut tx, mut rx) = spsc_byte_ring(64);
+        assert_eq!(tx.capacity(), 64);
 
         let first: Vec<u8> = (0..48u8).collect();
-        assert_eq!(ring.push(&first), 48);
-        assert_eq!(ring.len(), 48);
+        assert_eq!(tx.push(&first), 48);
+        assert_eq!(rx.len(), 48);
 
         let mut out1 = vec![0u8; 40];
-        assert_eq!(ring.pop(&mut out1), 40);
+        assert_eq!(rx.pop(&mut out1), 40);
         assert_eq!(out1, &first[..40]);
-        assert_eq!(ring.len(), 8);
+        assert_eq!(rx.len(), 8);
 
         // Next write wraps across the end of the 64-byte slice.
         let second: Vec<u8> = (100..150u8).collect();
-        assert_eq!(ring.push(&second), 50);
-        assert_eq!(ring.len(), 58);
+        assert_eq!(tx.push(&second), 50);
+        assert_eq!(rx.len(), 58);
 
         let mut out2 = vec![0u8; 58];
-        assert_eq!(ring.pop(&mut out2), 58);
+        assert_eq!(rx.pop(&mut out2), 58);
         assert_eq!(&out2[..8], &first[40..48]);
         assert_eq!(&out2[8..], &second[..]);
-        assert!(ring.is_empty());
+        assert!(rx.is_empty());
     }
 
     #[test]
     fn spsc_ring_full_drop_bounds_buffer_and_keeps_existing_data() {
-        let ring = SpscByteRing::with_min_capacity(16);
-        assert_eq!(ring.capacity(), 16);
+        let (mut tx, mut rx) = spsc_byte_ring(16);
+        assert_eq!(tx.capacity(), 16);
 
         let init: Vec<u8> = (1..=12u8).collect();
-        assert!(ring.push_exact(&init));
+        assert!(tx.push_exact(&init));
         // Only 4 bytes free: push_exact drops the 8-byte frame cleanly without splitting.
         let oversized = [99u8; 8];
-        assert!(!ring.push_exact(&oversized));
-        assert_eq!(ring.len(), 12);
+        assert!(!tx.push_exact(&oversized));
+        assert_eq!(rx.len(), 12);
 
         // Partial `push` writes up to remaining capacity (4 bytes) and drops the rest.
         let tail = [20u8, 21, 22, 23, 24, 25];
-        assert_eq!(ring.push(&tail), 4);
-        assert_eq!(ring.len(), 16);
-        assert_eq!(ring.push(&[77u8; 4]), 0);
+        assert_eq!(tx.push(&tail), 4);
+        assert_eq!(tx.len(), 16);
+        assert_eq!(tx.push(&[77u8; 4]), 0);
 
         let mut out = [0u8; 16];
-        assert_eq!(ring.pop(&mut out), 16);
+        assert_eq!(rx.pop(&mut out), 16);
         assert_eq!(&out[..12], &init[..]);
         assert_eq!(&out[12..], &[20u8, 21, 22, 23]);
-        assert!(ring.is_empty());
+        assert!(rx.is_empty());
     }
 
     #[test]
     fn spsc_ring_underflow_silence_zero_fills_missing_tail() {
-        let ring = SpscByteRing::with_min_capacity(32);
+        let (mut tx, mut rx) = spsc_byte_ring(32);
 
         let mut empty_buf = [0xFFu8; 16];
-        assert_eq!(ring.pop_or_zero(&mut empty_buf), 0);
+        assert_eq!(rx.pop_or_zero(&mut empty_buf), 0);
         assert_eq!(empty_buf, [0u8; 16]);
 
         let data = [1u8, 2, 3, 4, 5, 6];
-        assert_eq!(ring.push(&data), 6);
+        assert_eq!(tx.push(&data), 6);
         let mut partial_buf = [0xAAu8; 16];
-        assert_eq!(ring.pop_or_zero(&mut partial_buf), 6);
+        assert_eq!(rx.pop_or_zero(&mut partial_buf), 6);
         assert_eq!(&partial_buf[..6], &data);
         assert_eq!(&partial_buf[6..], &[0u8; 10]);
     }
 
     #[test]
     fn spsc_ring_concurrent_producer_consumer_preserves_stream() {
-        use std::sync::Arc;
-
-        let ring = Arc::new(SpscByteRing::with_min_capacity(AUDIO_CHUNK_BYTES * 10));
+        let (mut tx, mut rx) = spsc_byte_ring(AUDIO_CHUNK_BYTES * 10);
         let total_bytes = 512 * 1024usize;
-        let producer_ring = Arc::clone(&ring);
 
         let producer = std::thread::spawn(move || {
             let mut sent = 0usize;
@@ -3155,7 +3224,7 @@ mod tests {
                 for (i, slot) in chunk[..n].iter_mut().enumerate() {
                     *slot = ((sent + i).wrapping_mul(31) ^ ((sent + i) >> 8)) as u8;
                 }
-                let wrote = producer_ring.push(&chunk[..n]);
+                let wrote = tx.push(&chunk[..n]);
                 if wrote == 0 {
                     std::thread::yield_now();
                 } else {
@@ -3167,7 +3236,7 @@ mod tests {
         let mut received = 0usize;
         let mut scratch = [0u8; 1_024];
         while received < total_bytes {
-            let n = ring.pop(&mut scratch);
+            let n = rx.pop(&mut scratch);
             if n == 0 {
                 std::thread::yield_now();
                 continue;
@@ -3180,7 +3249,7 @@ mod tests {
             received += n;
         }
         producer.join().expect("producer panicked");
-        assert!(ring.is_empty());
+        assert!(rx.is_empty());
     }
 
     #[test]

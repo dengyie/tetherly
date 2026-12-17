@@ -887,6 +887,26 @@ impl<'a> PartFileGuard<'a> {
     fn defuse(&mut self) {
         self.path = None;
     }
+
+    async fn cleanup_async(&mut self) {
+        let Some(p) = self.path.take() else {
+            return;
+        };
+        for attempt in 0..5 {
+            match tokio::fs::remove_file(p).await {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e)
+                    if attempt < 4
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5) | Some(32))) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(_) => return,
+            }
+        }
+    }
 }
 
 impl Drop for PartFileGuard<'_> {
@@ -1258,12 +1278,21 @@ impl Node {
             node: self.clone_handle(),
         };
         let mut stop = self.shared.shutdown.subscribe();
-        tokio::select! {
-            biased;
-            _ = super::wait_for_shutdown(&mut stop) => {
-                self.set_update_phase_error("update aborted: node shutting down".to_string());
+        let timed_out = {
+            let inner = self.run_update_apply_inner(explicit_tag, include_shell, force);
+            tokio::pin!(inner);
+            tokio::select! {
+                biased;
+                _ = super::wait_for_shutdown(&mut stop) => {
+                    tokio::time::timeout(Duration::from_secs(2), &mut inner)
+                        .await
+                        .is_err()
+                }
+                _ = &mut inner => false,
             }
-            _ = self.run_update_apply_inner(explicit_tag, include_shell, force) => {}
+        };
+        if timed_out {
+            self.set_update_phase_error("update aborted: node shutting down".to_string());
         }
     }
 
@@ -1506,6 +1535,11 @@ impl Node {
                     return;
                 }
 
+                if *self.shared.shutdown.borrow() {
+                    self.set_update_phase_error("update aborted: node shutting down".to_string());
+                    return;
+                }
+
                 {
                     let mut st = self.shared.update_state.lock().expect("update_state");
                     st.phase = UpdatePhase::Verifying;
@@ -1551,6 +1585,11 @@ impl Node {
             self.set_update_phase_error("missing verified daemon binary after download".into());
             return;
         };
+
+        if *self.shared.shutdown.borrow() {
+            self.set_update_phase_error("update aborted: node shutting down".to_string());
+            return;
+        }
 
         // Install companions & optional desktop shell before hot-swapping daemon.
         {
@@ -1638,37 +1677,48 @@ impl Node {
         let ext = if cfg!(windows) { ".exe" } else { "" };
         let staged_daemon = updates_dir.join(format!("tetherly-{}{}", meta.tag_name, ext));
         let staged_tmp = updates_dir.join(format!("tetherly-{}.staged.tmp", meta.tag_name));
-        let _ = std::fs::remove_file(&staged_tmp);
-        if let Err(e) = std::fs::copy(&daemon_download, &staged_tmp) {
-            let _ = std::fs::remove_file(&staged_tmp);
-            self.set_update_phase_error(format!("failed staging daemon binary: {e}"));
-            return;
-        }
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&staged_tmp) {
-            let _ = f.sync_all();
-            drop(f);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&staged_tmp, std::fs::Permissions::from_mode(0o755));
-        }
-        if let Err(e) = std::fs::rename(&staged_tmp, &staged_daemon) {
-            let _ = std::fs::remove_file(&staged_tmp);
-            self.set_update_phase_error(format!("failed finalizing staged daemon binary: {e}"));
-            return;
-        }
-        if let Err(e) = crate::store::verify_system_security_if_needed(&staged_daemon) {
-            let _ = std::fs::remove_file(&staged_daemon);
-            self.set_update_phase_error(format!(
-                "staged daemon binary failed security verification: {e}"
-            ));
+        let daemon_download_bg = daemon_download.clone();
+        let staged_tmp_bg = staged_tmp.clone();
+        let staged_daemon_bg = staged_daemon.clone();
+        let stage_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let _ = std::fs::remove_file(&staged_tmp_bg);
+            std::fs::copy(&daemon_download_bg, &staged_tmp_bg).map_err(|e| {
+                let _ = std::fs::remove_file(&staged_tmp_bg);
+                format!("failed staging daemon binary: {e}")
+            })?;
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&staged_tmp_bg) {
+                let _ = f.sync_all();
+                drop(f);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &staged_tmp_bg,
+                    std::fs::Permissions::from_mode(0o755),
+                );
+            }
+            std::fs::rename(&staged_tmp_bg, &staged_daemon_bg).map_err(|e| {
+                let _ = std::fs::remove_file(&staged_tmp_bg);
+                format!("failed finalizing staged daemon binary: {e}")
+            })?;
+            crate::store::verify_system_security_if_needed(&staged_daemon_bg).map_err(|e| {
+                let _ = std::fs::remove_file(&staged_daemon_bg);
+                format!("staged daemon binary failed security verification: {e}")
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("daemon staging worker panicked: {e}"))
+        .and_then(|r| r);
+        if let Err(e) = stage_res {
+            self.set_update_phase_error(e);
             return;
         }
 
         #[cfg(target_os = "macos")]
         if let Some(bundle_root) = macos_bundle_root {
-            if let Err(e) = stage_and_swap_macos_daemon_bundle(
+            let backup_app = match stage_and_swap_macos_daemon_bundle(
                 &bundle_root,
                 &staged_daemon,
                 macos_cli_staged.as_deref(),
@@ -1677,11 +1727,14 @@ impl Node {
             )
             .await
             {
-                let _ = std::fs::remove_file(&staged_daemon);
-                self.set_update_phase_error(format!("failed updating macOS app bundle: {e}"));
-                return;
-            }
-            let _ = std::fs::remove_file(&staged_daemon);
+                Ok(backup) => backup,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&staged_daemon).await;
+                    self.set_update_phase_error(format!("failed updating macOS app bundle: {e}"));
+                    return;
+                }
+            };
+            let _ = tokio::fs::remove_file(&staged_daemon).await;
             {
                 let mut st = self.shared.update_state.lock().expect("update_state");
                 st.phase = UpdatePhase::Restarting;
@@ -1691,11 +1744,61 @@ impl Node {
             self.emit_update_status_changed();
             tokio::time::sleep(Duration::from_millis(150)).await;
             let relaunch_exe = bundle_root.join("Contents").join("MacOS").join("Tetherly");
-            if let Err(e) = self.restart_daemon_with_exe(&relaunch_exe, Some(300)) {
-                self.set_update_phase_error(format!("failed triggering bundle restart: {e}"));
+            let node_bg = self.clone_handle();
+            let relaunch_bg = relaunch_exe.clone();
+            let restart_res = tokio::task::spawn_blocking(move || {
+                node_bg.restart_daemon_with_exe(&relaunch_bg, Some(300))
+            })
+            .await
+            .map_err(|e| format!("bundle restart worker panicked: {e}"))
+            .and_then(|r| r);
+            if let Err(e) = restart_res {
+                let mut err_msg = format!("failed triggering bundle restart: {e}");
+                let bundle_bg = bundle_root.clone();
+                let backup_bg = backup_app.clone();
+                let rollback_res = tokio::task::spawn_blocking(move || {
+                    if bundle_bg.exists() {
+                        let failed_tmp =
+                            bundle_bg.with_extension(format!("app.failed.{}", std::process::id()));
+                        let _ = std::fs::remove_dir_all(&failed_tmp);
+                        std::fs::rename(&bundle_bg, &failed_tmp)?;
+                        match std::fs::rename(&backup_bg, &bundle_bg) {
+                            Ok(()) => {
+                                let _ = std::fs::remove_dir_all(&failed_tmp);
+                                Ok(())
+                            }
+                            Err(rb_err) => {
+                                let _ = std::fs::rename(&failed_tmp, &bundle_bg);
+                                Err(rb_err)
+                            }
+                        }
+                    } else {
+                        std::fs::rename(&backup_bg, &bundle_bg)
+                    }
+                })
+                .await;
+                match rollback_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(rb_err)) => {
+                        err_msg = format!("{err_msg}; rollback failed: {rb_err}");
+                    }
+                    Err(join_err) => {
+                        err_msg = format!("{err_msg}; rollback worker panicked: {join_err}");
+                    }
+                }
+                self.set_update_phase_error(err_msg);
             } else {
-                info!(tag = %meta.tag_name, "self-update macOS bundle hot-restart scheduled");
+                info!(
+                    tag = %meta.tag_name,
+                    backup = %backup_app.display(),
+                    "self-update macOS bundle hot-restart scheduled"
+                );
             }
+            return;
+        }
+
+        if *self.shared.shutdown.borrow() {
+            self.set_update_phase_error("update aborted: node shutting down".to_string());
             return;
         }
 
@@ -1710,7 +1813,14 @@ impl Node {
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         let staged_str = staged_daemon.to_string_lossy().into_owned();
-        if let Err(e) = self.restart_daemon(Some(&staged_str), Some(300)) {
+        let node_bg = self.clone_handle();
+        let restart_res = tokio::task::spawn_blocking(move || {
+            node_bg.restart_daemon(Some(&staged_str), Some(300))
+        })
+        .await
+        .map_err(|e| format!("atomic restart worker panicked: {e}"))
+        .and_then(|r| r);
+        if let Err(e) = restart_res {
             self.set_update_phase_error(format!("failed triggering atomic restart: {e}"));
         } else {
             info!(tag = %meta.tag_name, "self-update hot-restart scheduled");
@@ -1756,7 +1866,7 @@ impl Node {
         allow_http_loopback: bool,
         proxy: Option<&str>,
     ) -> Result<(), (Option<i32>, String)> {
-        let part_path = dest.with_extension("part");
+        let part_path = append_part_extension(dest);
         if std::fs::symlink_metadata(&part_path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err((None, "refusing symlinked download part file".to_string()));
         }
@@ -1815,9 +1925,16 @@ impl Node {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| (None, format!("spawn curl download: {e}")))?;
+        let stderr_task = child.stderr.take().map(|mut pipe| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
+                buf
+            })
+        });
 
         let monitor_node = self.clone_handle();
         let monitor_part = part_path.clone();
@@ -1856,24 +1973,38 @@ impl Node {
         let wait_res = tokio::select! {
             biased;
             _ = super::wait_for_shutdown(&mut stop) => {
+                let _ = child.kill().await;
                 Err("update aborted: node shutting down".to_string())
             }
-            output = child.wait_with_output() => Ok(output),
+            status = child.wait() => Ok(status),
         };
         monitor_guard.finish(monitor).await;
 
-        let output = match wait_res {
-            Ok(Ok(o)) => o,
+        let status = match wait_res {
+            Ok(Ok(s)) => s,
             Ok(Err(e)) => {
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+                part_guard.cleanup_async().await;
                 return Err((None, format!("wait curl download: {e}")));
             }
             Err(abort_msg) => {
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
+                part_guard.cleanup_async().await;
                 return Err((None, abort_msg));
             }
         };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let code = output.status.code();
+        let stderr_bytes = match stderr_task {
+            Some(t) => t.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+            let code = status.code();
+            part_guard.cleanup_async().await;
             return Err((
                 code,
                 if stderr.is_empty() {
@@ -2219,7 +2350,216 @@ fn strip_win_verbatim_prefix(raw: &str) -> String {
 }
 
 #[cfg(windows)]
-const WINDOWS_SHELL_IMAGE_NAMES: [&str; 2] = ["tetherly-shell.exe", "TETHER~1.EXE"];
+fn is_tetherly_shell_candidate_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("tetherly-shell.exe") {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    if let Some(mid) = upper
+        .strip_prefix("TETHER~")
+        .and_then(|s| s.strip_suffix(".EXE"))
+    {
+        return !mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+#[cfg(windows)]
+fn known_tetherly_shell_install_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(root) = std::env::var_os(var) {
+            let p = PathBuf::from(root).join("Tetherly");
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                dirs.push(canon);
+            }
+        }
+    }
+    if let Some(local) = std::env::var_os("LocalAppData") {
+        let local_root = PathBuf::from(local);
+        for candidate in [
+            local_root.join("Tetherly"),
+            local_root.join("Programs").join("Tetherly"),
+        ] {
+            if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                dirs.push(canon);
+            }
+        }
+    }
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(parent) = cur_exe.parent() {
+            if let Ok(canon) = std::fs::canonicalize(parent) {
+                dirs.push(canon);
+            }
+        }
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn bytes_contain_utf16le_subslice(haystack: &[u8], ascii: &str) -> bool {
+    let pat: Vec<u8> = ascii.bytes().flat_map(|b| [b, 0u8]).collect();
+    !pat.is_empty() && haystack.windows(pat.len()).any(|w| w == pat.as_slice())
+}
+
+#[cfg(windows)]
+fn has_tetherly_pe_product_metadata(path: &Path) -> bool {
+    const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 128 * 1024;
+    const OVERLAP: usize = 64;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(CHUNK_SIZE + OVERLAP);
+    let mut chunk = vec![0u8; CHUNK_SIZE];
+    let mut scanned = 0usize;
+    let mut saw_tetherly = false;
+    let mut saw_shell_meta = false;
+    while scanned < MAX_SCAN_BYTES {
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        scanned += n;
+        let carry_start = buf.len().saturating_sub(OVERLAP);
+        let mut window = Vec::with_capacity((buf.len() - carry_start) + n);
+        window.extend_from_slice(&buf[carry_start..]);
+        window.extend_from_slice(&chunk[..n]);
+        if bytes_contain_utf16le_subslice(&window, "Tetherly") {
+            saw_tetherly = true;
+        }
+        if bytes_contain_utf16le_subslice(&window, "tetherly-shell")
+            || bytes_contain_utf16le_subslice(&window, "ProductName")
+            || bytes_contain_utf16le_subslice(&window, "OriginalFilename")
+        {
+            saw_shell_meta = true;
+        }
+        if saw_tetherly && saw_shell_meta {
+            return true;
+        }
+        buf.clear();
+        let keep_from = window.len().saturating_sub(OVERLAP);
+        buf.extend_from_slice(&window[keep_from..]);
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_verified_tetherly_shell_binary(exe_path: &Path) -> bool {
+    if std::fs::symlink_metadata(exe_path).is_ok_and(|m| m.file_type().is_symlink())
+        || crate::store::is_windows_reparse_point(exe_path).unwrap_or(true)
+    {
+        return false;
+    }
+    let Ok(canonical) = std::fs::canonicalize(exe_path) else {
+        return false;
+    };
+    let Some(fname) = canonical.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !fname.eq_ignore_ascii_case("tetherly-shell.exe") {
+        return false;
+    }
+    if canonical.parent().is_some_and(|parent| {
+        known_tetherly_shell_install_dirs()
+            .into_iter()
+            .any(|known| known == parent)
+    }) {
+        return true;
+    }
+    has_tetherly_pe_product_metadata(&canonical)
+}
+
+#[cfg(windows)]
+fn stop_verified_windows_shell_processes() -> bool {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    struct SnapGuard(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for SnapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _snap_guard = SnapGuard(snap);
+
+    let self_pid = std::process::id();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
+        return false;
+    }
+
+    let mut terminated_any = false;
+    loop {
+        if entry.th32ProcessID != 0 && entry.th32ProcessID != self_pid {
+            let nul_pos = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let short_or_long_name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+            if is_tetherly_shell_candidate_name(&short_or_long_name) {
+                let handle = unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                        0,
+                        entry.th32ProcessID,
+                    )
+                };
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    let mut path_buf = vec![0u16; 4096];
+                    let mut path_len = path_buf.len() as u32;
+                    let ok_path = unsafe {
+                        QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut path_len)
+                    };
+                    if ok_path != 0 && path_len > 0 {
+                        let exe_path = PathBuf::from(std::ffi::OsString::from_wide(
+                            &path_buf[..path_len as usize],
+                        ));
+                        if is_verified_tetherly_shell_binary(&exe_path) {
+                            if unsafe { TerminateProcess(handle, 1) } != 0 {
+                                unsafe {
+                                    let _ = WaitForSingleObject(handle, 3000);
+                                }
+                                terminated_any = true;
+                            }
+                        } else {
+                            warn!(
+                                pid = entry.th32ProcessID,
+                                path = %exe_path.display(),
+                                "refusing to terminate unverified TETHER~1/shell candidate process"
+                            );
+                        }
+                    }
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                }
+            }
+        }
+        entry.szExeFile.fill(0);
+        if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+            break;
+        }
+    }
+    terminated_any
+}
 
 #[cfg(windows)]
 fn relaunch_windows_shell() {
@@ -2255,48 +2595,43 @@ async fn install_windows_shell_msi(
     updates_dir: &Path,
 ) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut running_images = Vec::new();
-    for image_name in WINDOWS_SHELL_IMAGE_NAMES {
-        if is_windows_process_running(image_name).await {
-            running_images.push(image_name);
-        }
-    }
-    let was_shell_running = !running_images.is_empty();
-    if was_shell_running {
-        let taskkill =
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
-                .join("System32")
-                .join("taskkill.exe");
-        for image_name in running_images {
-            let mut kill_cmd = Command::new(&taskkill);
-            kill_cmd.kill_on_drop(true).creation_flags(CREATE_NO_WINDOW);
-            let _ = kill_cmd.args(["/IM", image_name, "/F"]).output().await;
-        }
-    }
+    let was_shell_running = tokio::task::spawn_blocking(stop_verified_windows_shell_processes)
+        .await
+        .unwrap_or(false);
     let mut relaunch_guard = ShellRelaunchGuard::new(was_shell_running, relaunch_windows_shell);
     if was_shell_running {
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
-    crate::store::verify_system_security_if_needed(updates_dir)
-        .and_then(|()| crate::store::verify_system_security_if_needed(msi_src))
-        .map_err(|e| format!("msi staging security check failed: {e}"))?;
-
+    let msi_src_bg = msi_src.to_path_buf();
+    let updates_dir_bg = updates_dir.to_path_buf();
     let staged_msi = updates_dir.join(format!("tetherly-shell-{tag}.msi"));
     let log_path = updates_dir.join(format!("tetherly-shell-{tag}.msi.log"));
-    for p in [&staged_msi, &log_path] {
-        if let Ok(meta) = std::fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink()
-                || crate::store::is_windows_reparse_point(p).unwrap_or(false)
-            {
-                return Err(format!("refusing symlink/reparse msi path {}", p.display()));
+    let staged_msi_bg = staged_msi.clone();
+    let log_path_bg = log_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        crate::store::verify_system_security_if_needed(&updates_dir_bg)
+            .and_then(|()| crate::store::verify_system_security_if_needed(&msi_src_bg))
+            .map_err(|e| format!("msi staging security check failed: {e}"))?;
+
+        for p in [&staged_msi_bg, &log_path_bg] {
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink()
+                    || crate::store::is_windows_reparse_point(p).unwrap_or(false)
+                {
+                    return Err(format!("refusing symlink/reparse msi path {}", p.display()));
+                }
+                let _ = std::fs::remove_file(p);
             }
-            let _ = std::fs::remove_file(p);
         }
-    }
-    std::fs::copy(msi_src, &staged_msi).map_err(|e| format!("copy staged msi failed: {e}"))?;
-    crate::store::verify_system_security_if_needed(&staged_msi)
-        .map_err(|e| format!("staged msi security check failed: {e}"))?;
+        std::fs::copy(&msi_src_bg, &staged_msi_bg)
+            .map_err(|e| format!("copy staged msi failed: {e}"))?;
+        crate::store::verify_system_security_if_needed(&staged_msi_bg)
+            .map_err(|e| format!("staged msi security check failed: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("msi staging worker panicked: {e}"))??;
 
     let staged_msi_arg = strip_win_verbatim_prefix(&staged_msi.to_string_lossy());
     let log_path_arg = strip_win_verbatim_prefix(&log_path.to_string_lossy());
@@ -2333,28 +2668,10 @@ async fn install_windows_shell_msi(
     Ok(())
 }
 
-#[cfg(windows)]
-async fn is_windows_process_running(image_name: &str) -> bool {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let tasklist =
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
-            .join("System32")
-            .join("tasklist.exe");
-    let mut cmd = Command::new(tasklist);
-    cmd.kill_on_drop(true).creation_flags(CREATE_NO_WINDOW);
-    cmd.args([
-        "/FI",
-        &format!("IMAGENAME eq {image_name}"),
-        "/NH",
-        "/FO",
-        "CSV",
-    ]);
-    let Ok(out) = cmd.output().await else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.to_ascii_lowercase()
-        .contains(&image_name.to_ascii_lowercase())
+fn append_part_extension(dest: &Path) -> PathBuf {
+    let mut part_os = dest.as_os_str().to_os_string();
+    part_os.push(".part");
+    PathBuf::from(part_os)
 }
 
 #[cfg(target_os = "macos")]
@@ -2504,9 +2821,7 @@ async fn stage_and_swap_macos_daemon_bundle(
     cli_src: Option<&Path>,
     viewer_src: Option<&Path>,
     tag: &str,
-) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
+) -> Result<PathBuf, String> {
     let bundle_parent = bundle_root
         .parent()
         .ok_or_else(|| "daemon bundle has no parent directory".to_string())?;
@@ -2515,10 +2830,16 @@ async fn stage_and_swap_macos_daemon_bundle(
         .and_then(|s| s.to_str())
         .ok_or_else(|| "invalid daemon bundle directory name".to_string())?;
     let pid = std::process::id();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
     let staged_app = bundle_parent.join(format!("{bundle_name}.new.{tag}-{pid}"));
-    let backup_app = bundle_parent.join(format!("{bundle_name}.old.{pid}"));
+    let backup_app = bundle_parent.join(format!("{bundle_name}.old.{timestamp}"));
     let _ = std::fs::remove_dir_all(&staged_app);
-    let _ = std::fs::remove_dir_all(&backup_app);
+    if backup_app.exists() {
+        let _ = std::fs::remove_dir_all(&backup_app);
+    }
 
     let cp = Command::new("/usr/bin/ditto")
         .arg(bundle_root)
@@ -2537,37 +2858,53 @@ async fn stage_and_swap_macos_daemon_bundle(
     let stage_res: Result<(), String> = async {
         let macos_dir = staged_app.join("Contents").join("MacOS");
         let daemon_dst = macos_dir.join("Tetherly");
-        std::fs::copy(staged_daemon, &daemon_dst)
-            .map_err(|e| format!("copy daemon into staged bundle failed: {e}"))?;
-        std::fs::set_permissions(&daemon_dst, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod daemon failed: {e}"))?;
-
         let viewer_dst = macos_dir.join("tetherly-viewer");
-        if let Some(v_src) = viewer_src {
-            std::fs::copy(v_src, &viewer_dst)
-                .map_err(|e| format!("copy viewer into staged bundle failed: {e}"))?;
-            std::fs::set_permissions(&viewer_dst, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("chmod viewer failed: {e}"))?;
-        }
-
         let cli_dst = macos_dir.join("tetherly-cli");
-        if let Some(c_src) = cli_src {
-            if cli_dst.exists() {
-                std::fs::copy(c_src, &cli_dst)
-                    .map_err(|e| format!("copy cli into staged bundle failed: {e}"))?;
-                std::fs::set_permissions(&cli_dst, std::fs::Permissions::from_mode(0o755))
-                    .map_err(|e| format!("chmod cli failed: {e}"))?;
-            }
-        }
-
         let plist_path = staged_app.join("Contents").join("Info.plist");
-        if let Ok(xml) = std::fs::read_to_string(&plist_path) {
-            let ver = tag.strip_prefix('v').unwrap_or(tag);
-            if let Some(updated) = update_plist_short_version(&xml, ver) {
-                std::fs::write(&plist_path, updated)
-                    .map_err(|e| format!("update Info.plist version failed: {e}"))?;
+
+        let staged_daemon_bg = staged_daemon.to_path_buf();
+        let daemon_dst_bg = daemon_dst.clone();
+        let viewer_src_bg = viewer_src.map(Path::to_path_buf);
+        let viewer_dst_bg = viewer_dst.clone();
+        let cli_src_bg = cli_src.map(Path::to_path_buf);
+        let cli_dst_bg = cli_dst.clone();
+        let plist_path_bg = plist_path.clone();
+        let tag_bg = tag.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::copy(&staged_daemon_bg, &daemon_dst_bg)
+                .map_err(|e| format!("copy daemon into staged bundle failed: {e}"))?;
+            std::fs::set_permissions(&daemon_dst_bg, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod daemon failed: {e}"))?;
+
+            if let Some(v_src) = viewer_src_bg {
+                std::fs::copy(&v_src, &viewer_dst_bg)
+                    .map_err(|e| format!("copy viewer into staged bundle failed: {e}"))?;
+                std::fs::set_permissions(&viewer_dst_bg, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("chmod viewer failed: {e}"))?;
             }
-        }
+
+            if let Some(c_src) = cli_src_bg {
+                if cli_dst_bg.exists() {
+                    std::fs::copy(&c_src, &cli_dst_bg)
+                        .map_err(|e| format!("copy cli into staged bundle failed: {e}"))?;
+                    std::fs::set_permissions(&cli_dst_bg, std::fs::Permissions::from_mode(0o755))
+                        .map_err(|e| format!("chmod cli failed: {e}"))?;
+                }
+            }
+
+            if let Ok(xml) = std::fs::read_to_string(&plist_path_bg) {
+                let ver = tag_bg.strip_prefix('v').unwrap_or(&tag_bg);
+                if let Some(updated) = update_plist_short_version(&xml, ver) {
+                    std::fs::write(&plist_path_bg, updated)
+                        .map_err(|e| format!("update Info.plist version failed: {e}"))?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("macOS bundle copy worker panicked: {e}"))??;
 
         let _ = Command::new("/usr/bin/find")
             .arg(&staged_app)
@@ -2663,8 +3000,7 @@ async fn stage_and_swap_macos_daemon_bundle(
         let _ = std::fs::remove_dir_all(&staged_app);
         return Err(format!("swap staged daemon app failed: {e}"));
     }
-    let _ = std::fs::remove_dir_all(&backup_app);
-    Ok(())
+    Ok(backup_app)
 }
 
 #[cfg(test)]
@@ -3515,5 +3851,68 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ../escape.exe\
         drop(_env);
         srv.abort();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn append_part_extension_preserves_exe_suffix() {
+        let exe = Path::new("tetherly-windows-x86_64.exe");
+        assert_eq!(
+            append_part_extension(exe),
+            PathBuf::from("tetherly-windows-x86_64.exe.part")
+        );
+        let bare = Path::new("tetherly-linux-x86_64");
+        assert_eq!(
+            append_part_extension(bare),
+            PathBuf::from("tetherly-linux-x86_64.part")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_verification_rejects_short_name_collisions_and_unverified_exes() {
+        assert!(is_tetherly_shell_candidate_name("tetherly-shell.exe"));
+        assert!(is_tetherly_shell_candidate_name("TETHER~1.EXE"));
+        assert!(is_tetherly_shell_candidate_name("tether~2.exe"));
+        assert!(!is_tetherly_shell_candidate_name("TETHER~ABC.EXE"));
+        assert!(!is_tetherly_shell_candidate_name("other.exe"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-shell-verify-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Wrong long filename (even if 8.3 short name were TETHER~1.EXE).
+        let wrong_name = dir.join("tethereal.exe");
+        std::fs::write(&wrong_name, b"MZfake").unwrap();
+        assert!(!is_verified_tetherly_shell_binary(&wrong_name));
+
+        // Right filename in untrusted temp directory without Tetherly metadata.
+        let unverified_shell = dir.join("tetherly-shell.exe");
+        std::fs::write(&unverified_shell, b"MZunrelated").unwrap();
+        assert!(!is_verified_tetherly_shell_binary(&unverified_shell));
+
+        // Valid PE version metadata markers in UTF-16LE must validate custom locations.
+        let mut verified_bytes = Vec::from(&b"MZ"[..]);
+        for s in [
+            "ProductName",
+            "Tetherly",
+            "OriginalFilename",
+            "tetherly-shell.exe",
+        ] {
+            for u in s.encode_utf16() {
+                verified_bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            verified_bytes.extend_from_slice(&[0, 0]);
+        }
+        std::fs::write(&unverified_shell, verified_bytes).unwrap();
+        assert!(is_verified_tetherly_shell_binary(&unverified_shell));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

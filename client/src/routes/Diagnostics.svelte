@@ -6,6 +6,7 @@
     AuditTrail,
     Diagnostics,
     DoctorReport,
+    InputStatus,
     InputTrace,
     LogLevel,
     LogTail,
@@ -42,6 +43,8 @@
     input,
     linkState = "live" as LinkState,
     linkDetail = null as LinkDetail | null,
+    initialTab,
+    onInitialTabConsumed,
   }: {
     api: Api;
     sseEvents?: SseEventRecord[];
@@ -49,15 +52,28 @@
     input?: InputState;
     linkState?: LinkState;
     linkDetail?: LinkDetail | null;
+    initialTab?: string;
+    onInitialTabConsumed?: () => void;
   } = $props();
 
+  const VALID_TABS = new Set(["logs", "doctor", "input", "sse", "telemetry", "local"]);
   let tab = $state("logs");
+  $effect(() => {
+    if (initialTab) {
+      const normalized = initialTab.trim().toLowerCase();
+      if (VALID_TABS.has(normalized)) {
+        tab = normalized;
+      }
+      onInitialTabConsumed?.();
+    }
+  });
   let diag = $state<Diagnostics | null>(null);
   let logs = $state<LogTail | null>(null);
   let doctor = $state<DoctorReport | null>(null);
   let doctorError = $state<string | null>(null);
   let activeLogLevel = $state<LogLevel | null>(null);
   let inputTrace = $state<InputTrace | null>(null);
+  let inputStatus = $state<InputStatus | null>(null);
   let sysTel = $state<SysTelemetry | null>(null);
   let traffic = $state<TrafficTelemetry | null>(null);
   let screenStat = $state<ScreenStatus | null>(null);
@@ -72,6 +88,21 @@
   let busy = $state(false);
   let refreshGen = 0;
   let logsPollInFlight = false;
+
+  function formatInjectMs(primaryUs: number | null | undefined, fallbackUs: number | null | undefined): string {
+    const raw =
+      typeof primaryUs === "number" && Number.isFinite(primaryUs) && primaryUs > 0
+        ? primaryUs
+        : typeof fallbackUs === "number" && Number.isFinite(fallbackUs) && fallbackUs >= 0
+          ? fallbackUs
+          : null;
+    if (raw === null) return "—";
+    return `${(raw / 1000).toFixed(2)} ms`;
+  }
+
+  function formatMetricCount(v: number | null | undefined): string {
+    return typeof v === "number" && Number.isFinite(v) ? String(v) : "0";
+  }
 
   function parseTracingLine(raw: string): LogEntry {
     const upper = raw.toUpperCase();
@@ -159,9 +190,17 @@
           }
           if (sc) screenStat = sc;
         } else if (activeTab === "input") {
-          const [it, sc] = await Promise.all([api.inputTrace().catch(() => null), screenPromise]);
+          const [it, st, sc] = await Promise.all([
+            api.inputTrace().catch(() => null),
+            api.inputStatus().catch(() => null),
+            screenPromise,
+          ]);
           if (gen !== refreshGen) return;
           inputTrace = it;
+          inputStatus =
+            st && typeof st === "object" && ("channel_open" in st || "seat" in st || "inject_degraded" in st)
+              ? st
+              : null;
           if (sc) screenStat = sc;
         } else if (activeTab === "telemetry") {
           const [d, st, tr, au, sc] = await Promise.all([
@@ -292,6 +331,7 @@
       link_detail: linkDetail,
       local_logs: localSnap,
       input: input?.input ?? null,
+      input_status: inputStatus,
       peers: devices ? [...devices.byId.values()].map((d) => ({ id: d.id, name: d.name, online: d.online, rtt_ms: d.rtt_ms, caps: d.caps })) : [],
       recent_sse: sseEvents.slice(0, 40),
     }, null, 2);
@@ -447,6 +487,51 @@
     />
   {/if}
 {:else if tab === "input"}
+  {@const injectDegraded = Boolean(inputStatus?.inject_degraded ?? input?.input?.inject_degraded)}
+  {#if injectDegraded}
+    <div data-testid="input-inject-callout">
+      <AlertBanner
+        tone="warning"
+        title="Windows 键鼠注入检测到第三方底层钩子阻滞 (WH_MOUSE_LL)"
+        description="检测到第三方 Windows WH_MOUSE_LL 低级鼠标钩子（例如划词/截图工具、输入法插件、NVIDIA/游戏浮层、剪贴板增强工具等）阻塞了 SendInput，导致光标注入出现延迟。Tetherly 已自动启用 SetCursorPos 快速路径降级优化；如需恢复原生 SendInput，请在 Windows 上逐个关闭或退出上述冲突悬浮/钩子工具后重新测试移动光标。"
+      />
+    </div>
+  {/if}
+  {#if inputStatus}
+    <div class="list-title">键鼠注入健康与遥测</div>
+    <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div class="list row stat">
+        <span class="k">注入模式</span>
+        <span
+          class="badge mt-1 {injectDegraded ? 'badge-warn' : 'badge-ok'}"
+          data-testid="input-inject-mode"
+        >{injectDegraded ? "降级优化中 (SetCursorPos)" : "正常 (SendInput)"}</span>
+      </div>
+      <div class="list row stat">
+        <span class="k">最近 / 峰值注入耗时</span>
+        <span class="v text-[14px] mono" data-testid="input-inject-latency">
+          {formatInjectMs(inputStatus.inject_last_us, inputStatus.rx_apply_last_us)} / {formatInjectMs(inputStatus.inject_max_us, inputStatus.rx_apply_max_us)}
+        </span>
+      </div>
+      <div class="list row stat">
+        <span class="k">注入合并 / 接收合并</span>
+        <span class="v text-[15px] mono" data-testid="input-inject-coalesced">
+          {formatMetricCount(inputStatus.inject_coalesced)} / {formatMetricCount(inputStatus.rx_moves_coalesced)}
+        </span>
+      </div>
+      <div class="list row stat">
+        <span class="k">采集合并 / 最大突发</span>
+        <span class="v text-[15px] mono" data-testid="input-inject-capture">
+          {formatMetricCount(inputStatus.capture_coalesced)} / {formatMetricCount(inputStatus.rx_burst_max)}
+        </span>
+      </div>
+    </div>
+    <div class="list">
+      <div class="row compact"><div class="main name">状态 / 活跃对端</div><span class="val mono">{inputStatus.seat} · {inputStatus.channel_open ? "开启" : "空闲"}{inputStatus.active_peer ? ` · ${inputStatus.active_peer}` : ""}</span></div>
+      <div class="row compact"><div class="main name">已应用 / 丢弃事件</div><span class="val mono">{formatMetricCount(inputStatus.applied)} / {formatMetricCount(inputStatus.dropped)}</span></div>
+      <div class="row compact"><div class="main name">合并统计 (inject / rx_moves / capture / rx_burst_max)</div><span class="val mono">{formatMetricCount(inputStatus.inject_coalesced)} / {formatMetricCount(inputStatus.rx_moves_coalesced)} / {formatMetricCount(inputStatus.capture_coalesced)} / {formatMetricCount(inputStatus.rx_burst_max)}</span></div>
+    </div>
+  {/if}
   <div class="list-title">
     键鼠追踪环形缓冲
     <span class="acts">

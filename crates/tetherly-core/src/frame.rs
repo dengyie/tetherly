@@ -328,16 +328,29 @@ pub struct ClipSet {
 
 impl ClipSet {
     pub fn text(clip_seq: u64, text: impl Into<String>) -> Result<Self, CoreError> {
+        Self::text_with_hash_and_frame(clip_seq, text, None).map(|(set, _)| set)
+    }
+
+    /// Build a `ClipSet` and its encoded `InnerFrame` in a single pass,
+    /// reusing `precomputed_hash` when no interior NULs were stripped.
+    pub fn text_with_hash_and_frame(
+        clip_seq: u64,
+        text: impl Into<String>,
+        precomputed_hash: Option<String>,
+    ) -> Result<(Self, InnerFrame), CoreError> {
         let raw = text.into();
-        let text = if raw.contains('\0') {
-            raw.replace('\0', "")
+        let (text, stripped_nul) = if raw.contains('\0') {
+            (raw.replace('\0', ""), true)
         } else {
-            raw
+            (raw, false)
         };
         if text.len() > CLIP_TEXT_MAX || text.len() > INNER_PAYLOAD_MAX.saturating_sub(256) {
             return Err(CoreError::ClipboardTooLarge);
         }
-        let hash = hex_sha256(text.as_bytes());
+        let hash = match precomputed_hash {
+            Some(h) if !stripped_nul => h,
+            _ => hex_sha256(text.as_bytes()),
+        };
         let candidate = Self {
             mime: "text/plain".into(),
             text: Some(text),
@@ -346,14 +359,13 @@ impl ClipSet {
             hash,
         };
         // JSON escaping (`\n` -> `\\n`, `"` -> `\"`) can expand a 50 KB string
-        // past INNER_PAYLOAD_MAX; reject here so `to_frame()` never fails later.
-        let encoded_len = serde_json::to_vec(&candidate)
-            .map_err(CoreError::from)?
-            .len();
-        if encoded_len > INNER_PAYLOAD_MAX {
+        // past INNER_PAYLOAD_MAX; reject here while building the single frame.
+        let payload = serde_json::to_vec(&candidate).map_err(CoreError::from)?;
+        if payload.len() > INNER_PAYLOAD_MAX {
             return Err(CoreError::ClipboardTooLarge);
         }
-        Ok(candidate)
+        let frame = InnerFrame::new(TYPE_CLIP_SET, payload)?;
+        Ok((candidate, frame))
     }
 
     pub fn to_frame(&self) -> Result<InnerFrame, CoreError> {
@@ -801,5 +813,24 @@ mod tests {
             let dec = FileDecision::from_payload(&frame.payload).unwrap();
             assert_eq!(dec, rev);
         }
+    }
+
+    #[test]
+    fn clip_set_text_with_hash_and_frame_matches_text_and_to_frame() {
+        let pre_hash = hex_sha256(b"hello\nworld");
+        let (set, frame) =
+            ClipSet::text_with_hash_and_frame(42, "hello\nworld", Some(pre_hash.clone())).unwrap();
+        let expected_set = ClipSet::text(42, "hello\nworld").unwrap();
+        assert_eq!(set, expected_set);
+        assert_eq!(set.hash, pre_hash);
+        assert_eq!(frame, expected_set.to_frame().unwrap());
+
+        // Even if a stale hash is supplied for NUL-containing input, stripping
+        // interior NULs recomputes the digest for the sanitized text.
+        let (nul_set, nul_frame) =
+            ClipSet::text_with_hash_and_frame(7, "a\0b", Some("bogus".into())).unwrap();
+        assert_eq!(nul_set.text.as_deref(), Some("ab"));
+        assert_eq!(nul_set.hash, hex_sha256(b"ab"));
+        assert_eq!(nul_frame, nul_set.to_frame().unwrap());
     }
 }

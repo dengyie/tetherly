@@ -87,7 +87,11 @@ lock_reason?: string,
 /**
  * Unix ms timestamp when a timed manual lock automatically expires.
  */
-lock_expires_at_ms?: number, };
+lock_expires_at_ms?: number,
+/**
+ * True while host input injection health is degraded.
+ */
+inject_degraded?: boolean, };
 
 export type Snapshot = { system: System, devices: Array<Device>, pairing: Pairing, input: Input, };
 
@@ -860,7 +864,7 @@ export type InputStatus = { channel_open: boolean,
 /**
  * `CursorSeat` snake_case string (`local`/`remote`).
  */
-seat: string, active_peer?: string, applied: number, dropped: number, rx_buttons: number, rx_wheel: number, rx_keys: number, tx_buttons: number, rx_moves_coalesced: number, rx_burst_max: number, rx_apply_last_us: number, rx_apply_max_us: number, tx_moves_coalesced: number, capture_coalesced: number, };
+seat: string, active_peer?: string, applied: number, dropped: number, rx_buttons: number, rx_wheel: number, rx_keys: number, tx_buttons: number, rx_moves_coalesced: number, rx_burst_max: number, rx_apply_last_us: number, rx_apply_max_us: number, tx_moves_coalesced: number, capture_coalesced: number, inject_degraded: boolean, inject_last_us: number, inject_max_us: number, inject_coalesced: number, };
 
 export type InputTraceEntryDto = { ts_ms: number, kind: string, detail: string, };
 

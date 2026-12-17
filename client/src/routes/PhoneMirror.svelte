@@ -1087,19 +1087,21 @@
   }
 
   async function onPresetChange(nextPreset: string) {
-    preset = nextPreset;
     if (!active || presetBusy) return;
+    const prevPreset = preset;
+    preset = nextPreset;
     presetBusy = true;
     try {
       const nextStatus = await api.patchRemotePreset({ preset: nextPreset });
       status = nextStatus;
       if (nextStatus?.preset) preset = nextStatus.preset;
-      if (nextPreset !== "lossless") {
+      if (nextPreset !== "lossless" && stream.webcodecsFallback) {
         stream.clearFallback();
         sessionGen += 1;
       }
       pushToast("画质预设已切换", "success");
     } catch (err) {
+      preset = prevPreset;
       pushToast(err instanceof Error ? err.message : String(err), "error", 4000);
     } finally {
       presetBusy = false;
@@ -1639,6 +1641,7 @@
   ondragleave={() => fileDrop.onDragLeave()}
   ondrop={(e) => void fileDrop.onDrop(e)}
 >
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header
     bind:this={topBarEl}
     data-tauri-drag-region
@@ -2341,6 +2344,7 @@
     {/if}
   </div>
 
+  <!-- svelte-ignore a11y_interactive_supports_focus -->
   <div
     bind:this={bottomBarEl}
     class="flex h-10 shrink-0 items-center justify-around gap-0.5 border-t border-[var(--line)] bg-[var(--card-2)] px-1.5 {readOnly ? 'opacity-50' : ''}"

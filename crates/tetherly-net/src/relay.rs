@@ -292,8 +292,16 @@ pub fn classify_relay_error_msg(msg: &str) -> RelayFailureCategory {
 /// Build the production TLS client configuration from Mozilla's public root
 /// program. The protocol list is deliberately TLS 1.3 only.
 pub fn default_tls_client_config() -> Result<Arc<ClientConfig>, NetError> {
-    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    tls_client_config_with_roots(roots)
+    static CACHE: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> =
+        std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            tls_client_config_with_roots(roots).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|msg| std::io::Error::other(msg.clone()).into())
 }
 
 /// Build a TLS 1.3-only client configuration from an explicit trust store.
@@ -3037,5 +3045,12 @@ mod tests {
             endpoint_transport_mode("tls://relay.example.test:45722"),
             None
         );
+    }
+
+    #[test]
+    fn default_tls_client_config_is_cached_across_calls() {
+        let a = default_tls_client_config().unwrap();
+        let b = default_tls_client_config().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }

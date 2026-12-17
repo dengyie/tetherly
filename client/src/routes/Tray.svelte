@@ -54,15 +54,19 @@
       rafId = scheduleFrame(flush);
     };
 
-    const dispose = () => {
-      disposed = true;
+    const cancel = () => {
       if (rafId !== null) {
         cancelFrame(rafId);
         rafId = null;
       }
     };
 
-    return { schedule, flush, dispose };
+    const dispose = () => {
+      disposed = true;
+      cancel();
+    };
+
+    return { schedule, flush, dispose, cancel };
   }
 </script>
 
@@ -144,6 +148,7 @@
   const locked = $derived(Boolean(input.input?.locked));
   const lockReason = $derived(input.input?.lock_reason ?? null);
   const lockMode = $derived(input.input?.lock_mode ?? "outbound_only");
+  const injectDegraded = $derived(link === "live" && Boolean(input?.input?.inject_degraded));
   const lockExpiresAtMs = $derived(input.input?.lock_expires_at_ms ?? null);
   const lockRemainingMin = $derived(
     lockExpiresAtMs != null && lockExpiresAtMs > Date.now()
@@ -326,6 +331,7 @@
     void trayPairOpen;
     void trayPin;
     void pendingOffers.length;
+    void injectDegraded;
     reportHeight();
   });
 
@@ -345,8 +351,12 @@
     return d ? deviceDisplayName(d) : pid;
   });
 
+  let panelVisible = isTauri() ? false : typeof document === "undefined" ? true : !document.hidden;
+  let remoteSessionDirty = false;
+  let trayDirty = false;
+
   async function refreshRemoteSession(force = false) {
-    if (!api || link !== "live" || remoteFetchInFlight) return;
+    if (!panelVisible || !api || link !== "live" || remoteFetchInFlight) return;
     const now = Date.now();
     if (!force && !remoteSession?.active && lastRemoteCheckMs > 0 && now - lastRemoteCheckMs <= REMOTE_SESSION_STALE_MS) {
       return;
@@ -371,7 +381,11 @@
       const roleChanged = lastInputRole !== undefined && role !== lastInputRole;
       lastInputRole = role;
       if (lastRemoteCheckMs === 0 || roleChanged) {
-        void refreshRemoteSession(true);
+        if (!panelVisible) {
+          remoteSessionDirty = true;
+        } else {
+          void refreshRemoteSession(true);
+        }
       }
     } else {
       lastInputRole = role;
@@ -608,10 +622,13 @@
     }
   }
   const openMain = () => emitter.send("tray-action", { action: "open-main" });
+  const openDiagnosticsInput = () =>
+    emitter.send("tray-action", { action: "open-main", route: "diagnostics?tab=input" });
   const openRemoteMain = (peerId?: string | null) =>
     emitter.send("tray-action", peerId ? { action: "open-main", route: "remote", peer: peerId } : { action: "open-main", route: "remote" });
   const quit = () => emitter.send("tray-action", { action: "quit" });
   const refresh = () => {
+    trayDirty = false;
     onRefresh?.();
     void refreshRemoteSession(true);
     reportHeight();
@@ -623,11 +640,16 @@
   let stackEl = $state<HTMLElement | null>(null);
   let footEl = $state<HTMLElement | null>(null);
   let scheduleResize: (() => void) | null = null;
+  let cancelScheduledResize: (() => void) | null = null;
   function reportHeight() {
+    if (!panelVisible) return;
     scheduleResize?.();
   }
+  function measureAndResize() {
+    reportHeight();
+  }
   function measureTraySize(): TraySize | null {
-    if (!topEl || !viewEl || !stackEl || !footEl) return null;
+    if (!panelVisible || !topEl || !viewEl || !stackEl || !footEl) return null;
     const cs = getComputedStyle(viewEl);
     const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
     const height = Math.ceil(topEl.offsetHeight + stackEl.offsetHeight + pad + footEl.offsetHeight);
@@ -635,11 +657,39 @@
     return { width, height };
   }
   onMount(() => {
+    let alive = true;
     const coalescer = createTrayResizeCoalescer({
       measure: measureTraySize,
       emit: (height) => emitter.send("tray-action", { action: "resize", height }),
     });
     scheduleResize = coalescer.schedule;
+    cancelScheduledResize = coalescer.cancel;
+    const setPanelVisible = (visible: boolean, options?: { dirty?: boolean }) => {
+      if (options?.dirty) {
+        trayDirty = true;
+      }
+      const wasVisible = panelVisible;
+      panelVisible = visible;
+      if (!visible) {
+        editingDeviceId = null;
+        editingLocalName = false;
+        cancelScheduledResize?.();
+        return;
+      }
+      const becameVisible = !wasVisible;
+      if (!becameVisible && !options?.dirty) return;
+      if (trayDirty) {
+        trayDirty = false;
+        onRefresh?.();
+        remoteSessionDirty = true;
+      }
+      if (becameVisible || remoteSessionDirty) {
+        const forceRemote = remoteSessionDirty;
+        remoteSessionDirty = false;
+        void refreshRemoteSession(forceRemote);
+      }
+      measureAndResize();
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (trayPairOpen) {
@@ -656,40 +706,101 @@
         emitter.send("tray-action", { action: "close" });
       }
     };
-    const onWake = () => {
-      if (typeof document !== "undefined" && document.hidden) {
-        editingDeviceId = null;
-        editingLocalName = false;
-        return;
-      }
-      reportHeight();
-      void refreshRemoteSession(false);
+    const tauriMode = isTauri();
+    const onFocus = () => setPanelVisible(true);
+    const onBlur = () => setPanelVisible(false);
+    const onVisChange = () => {
+      if (typeof document === "undefined") return;
+      setPanelVisible(!document.hidden);
     };
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("focus", onWake);
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onFocus);
+    if (!tauriMode) {
+      window.addEventListener("blur", onBlur);
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", onVisChange);
+      }
     }
-    const unsubShown = isTauri()
-      ? listenTrayShown(() => {
-          reportHeight();
-          void refreshRemoteSession(false);
-        })
-      : null;
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => reportHeight()) : null;
+    const unsubShown = tauriMode ? listenTrayShown(() => setPanelVisible(true)) : null;
+    const extraUnsubs: Array<() => void> = [];
+    if (tauriMode) {
+      const tauriEvt = (
+        globalThis as {
+          __TAURI__?: {
+            event?: { listen?: (ev: string, h: (e: { payload: unknown }) => void) => Promise<() => void> };
+          };
+        }
+      ).__TAURI__?.event;
+      const bindTauri = (channel: string, handler: (payload: unknown) => void) => {
+        if (!tauriEvt?.listen) return;
+        void tauriEvt
+          .listen(channel, (e) => {
+            if (!alive) return;
+            handler(e?.payload);
+          })
+          .then((u) => {
+            if (!alive) {
+              u();
+            } else {
+              extraUnsubs.push(u);
+            }
+          })
+          .catch(() => {});
+      };
+      const onTrayVisibility = (payload: unknown) => {
+        const p = payload as { visible?: unknown; dirty?: unknown } | null;
+        if (!p || typeof p !== "object" || typeof p.visible !== "boolean") return;
+        setPanelVisible(p.visible, { dirty: p.dirty === true });
+      };
+      bindTauri("tray-visibility", onTrayVisibility);
+      bindTauri("tetherly://tray-visibility", onTrayVisibility);
+      bindTauri("tray-shown", () => setPanelVisible(true));
+      const onTrayDirty = () => {
+        if (panelVisible) {
+          trayDirty = false;
+          onRefresh?.();
+          void refreshRemoteSession(true);
+          measureAndResize();
+        } else {
+          trayDirty = true;
+        }
+      };
+      bindTauri("tray-dirty", onTrayDirty);
+      bindTauri("tetherly://tray-dirty", onTrayDirty);
+    }
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            if (panelVisible) reportHeight();
+          })
+        : null;
     if (ro) {
       for (const el of [topEl, stackEl, footEl]) if (el) ro.observe(el);
-      reportHeight();
+      if (panelVisible) reportHeight();
     }
     return () => {
+      alive = false;
       scheduleResize = null;
+      cancelScheduledResize = null;
       if (statusTimer !== null) clearTimeout(statusTimer);
       coalescer.dispose();
       ro?.disconnect();
       unsubShown?.();
+      for (const u of extraUnsubs.splice(0)) {
+        try {
+          u();
+        } catch {
+          // ignore unlisten error
+        }
+      }
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("focus", onWake);
-      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onFocus);
+      if (!tauriMode) {
+        window.removeEventListener("blur", onBlur);
+        if (typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", onVisChange);
+        }
+      }
     };
   });
 </script>
@@ -756,6 +867,28 @@
               data-testid="tray-reconnect"
               onclick={() => void handleTrayReconnect()}
             >{reconnectingDaemon ? "重连中…" : "立即重连"}</button>
+          </div>
+        </section>
+      {/if}
+      {#if injectDegraded}
+        <section
+          class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-2.5 py-2"
+          role="alert"
+          data-testid="tray-inject-degraded-banner"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="text-[11.5px] font-semibold text-[var(--fg)]">SendInput 受第三方钩子延迟</div>
+              <div class="mt-0.5 text-[11px] leading-snug text-[var(--fg-2)]">
+                自由光标已自动切换至 SetCursorPos 快速路径降级优化
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm shrink-0"
+              data-testid="tray-inject-diag-btn"
+              onclick={openDiagnosticsInput}
+            >键鼠诊断</button>
           </div>
         </section>
       {/if}

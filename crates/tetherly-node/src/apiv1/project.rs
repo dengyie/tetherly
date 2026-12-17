@@ -76,6 +76,7 @@ pub fn project(ev: &UiEvent) -> Vec<Mark> {
         }
         E::PinStateChanged { .. } => one(Key::Pairing),
         E::InputSeatChanged { .. }
+        | E::InputInjectHealthChanged { .. }
         | E::InputTunnelSessionStarted { .. }
         | E::InputTunnelSessionClosed { .. } => one(Key::Input),
         E::Overlay { .. } | E::OverlayStateChanged { .. } => one(Key::System),
@@ -296,6 +297,13 @@ mod tests {
                 seat: "remote".into(),
                 channel_open: true,
                 peer: None
+            }),
+            vec![Mark::new(Key::Input, false)]
+        );
+        assert_eq!(
+            marks(UiEvent::InputInjectHealthChanged {
+                degraded: true,
+                timestamp_ms: 123,
             }),
             vec![Mark::new(Key::Input, false)]
         );

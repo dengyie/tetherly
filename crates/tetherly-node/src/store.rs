@@ -661,6 +661,180 @@ fn create_system_dir_with_dacl(path: &Path, sddl: &str) -> std::io::Result<bool>
 }
 
 #[cfg(windows)]
+fn is_privileged_windows_owner(
+    owner_sid: windows_sys::Win32::Security::PSID,
+    allow_trusted_installer_owner: bool,
+) -> std::io::Result<bool> {
+    use windows_sys::Win32::Security::{EqualSid, IsValidSid, PSID};
+
+    let mut system_sid = sid_from_string("S-1-5-18");
+    let mut admins_sid = sid_from_string("S-1-5-32-544");
+    let mut ti_sid = sid_from_string(TRUSTED_INSTALLER_SID);
+    if system_sid.is_empty() || admins_sid.is_empty() || ti_sid.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid builtin SID",
+        ));
+    }
+    if owner_sid.is_null() || unsafe { IsValidSid(owner_sid) } == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "missing or invalid NTFS owner SID",
+        ));
+    }
+    Ok(unsafe {
+        EqualSid(owner_sid, system_sid.as_mut_ptr() as PSID) != 0
+            || EqualSid(owner_sid, admins_sid.as_mut_ptr() as PSID) != 0
+            || (allow_trusted_installer_owner
+                && EqualSid(owner_sid, ti_sid.as_mut_ptr() as PSID) != 0)
+    })
+}
+
+/// Safely strip legacy inherited `%ProgramData%` ACEs in place by replacing the
+/// DACL with a protected `SYSTEM` + `Administrators` ACL on an already
+/// privileged-owned, non-reparse directory handle. Never takes ownership of a
+/// user-owned directory.
+#[cfg(windows)]
+fn harden_privileged_dir_dacl_in_place(path: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{
+        GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, SET_ACCESS,
+        SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
+
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    verify_windows_no_reparse_ancestors(path)?;
+
+    let path_w = to_wide_nul(path)?;
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _handle_guard = OwnedWinHandle(handle);
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing non-directory or reparse point at {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let mut owner_sid: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let _sd_guard = LocalAllocSd(sd);
+    if rc != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(rc as i32));
+    }
+    if !is_privileged_windows_owner(owner_sid, false)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing in-place DACL hardening on untrusted owner directory {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let system_sid = sid_from_string("S-1-5-18");
+    let admins_sid = sid_from_string("S-1-5-32-544");
+    if system_sid.is_empty() || admins_sid.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid builtin SID",
+        ));
+    }
+    let mut sids: Vec<Vec<u64>> = vec![system_sid, admins_sid];
+    let mut entries = Vec::with_capacity(sids.len());
+    for sid in &mut sids {
+        entries.push(EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: 0,
+                ptstrName: sid.as_mut_ptr() as *mut u16,
+            },
+        });
+    }
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    let rc = unsafe {
+        SetEntriesInAclW(
+            entries.len() as u32,
+            entries.as_ptr(),
+            std::ptr::null_mut(),
+            &mut acl,
+        )
+    };
+    if rc != ERROR_SUCCESS || acl.is_null() {
+        return Err(std::io::Error::from_raw_os_error(rc as i32));
+    }
+    let rc = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe {
+        let _ = LocalFree(acl as *mut _);
+    }
+    if rc != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn ensure_system_owned_dir(dir: &Path) -> std::io::Result<()> {
     let created = create_system_dir_with_dacl(dir, SYSTEM_ONLY_DIR_SDDL)?;
     let meta = fs::symlink_metadata(dir)?;
@@ -673,7 +847,14 @@ fn ensure_system_owned_dir(dir: &Path) -> std::io::Result<()> {
             ),
         ));
     }
-    verify_windows_system_security(dir)?;
+    if let Err(err) = verify_windows_system_security(dir) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            harden_privileged_dir_dacl_in_place(dir)?;
+            verify_windows_system_security(dir)?;
+        } else {
+            return Err(err);
+        }
+    }
     let _ = created;
     Ok(())
 }
@@ -713,11 +894,22 @@ fn ensure_system_owned_updates_dir(dir: &Path) -> std::io::Result<PathBuf> {
             ),
         ));
     }
-    verify_windows_security_with_policy(
+    if let Err(err) = verify_windows_security_with_policy(
         tetherly_dir,
         false,
         WindowsDaclPolicy::ProgramDataTetherlyParent,
-    )?;
+    ) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            harden_privileged_dir_dacl_in_place(tetherly_dir)?;
+            verify_windows_security_with_policy(
+                tetherly_dir,
+                false,
+                WindowsDaclPolicy::ProgramDataTetherlyParent,
+            )?;
+        } else {
+            return Err(err);
+        }
+    }
 
     ensure_system_owned_dir(dir)?;
     fs::canonicalize(dir)
@@ -6043,7 +6235,84 @@ mod tests {
                     .kind(),
                 std::io::ErrorKind::PermissionDenied
             );
+            assert_eq!(
+                harden_privileged_dir_dacl_in_place(&junction)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
             let _ = fs::remove_dir(&junction);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn harden_privileged_dir_dacl_refuses_unprivileged_takeover_and_reparse() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-win-harden-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Regular file must be rejected as non-directory even if handle opens.
+        let file = dir.join("not_a_dir.txt");
+        fs::write(&file, b"hello").unwrap();
+        assert_eq!(
+            harden_privileged_dir_dacl_in_place(&file)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // NTFS junction (reparse point) must never receive SetSecurityInfo.
+        let target = dir.join("real_target");
+        let junction = dir.join("link_target");
+        fs::create_dir_all(&target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        if status.success() {
+            assert_eq!(
+                harden_privileged_dir_dacl_in_place(&junction)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            let _ = fs::remove_dir(&junction);
+        }
+
+        if !crate::cred::process_runs_as_local_system() && !crate::cred::is_process_elevated() {
+            let user_parent = dir.join("Tetherly");
+            let user_updates = user_parent.join("updates");
+            fs::create_dir_all(&user_updates).unwrap();
+            assert_eq!(
+                harden_privileged_dir_dacl_in_place(&user_parent)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                ensure_system_owned_dir(&user_updates).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                ensure_system_owned_updates_dir(&user_updates)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);

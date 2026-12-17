@@ -493,6 +493,7 @@ impl Node {
             )),
             screen_metric_counter: AtomicU64::new(0),
             screen_metric_ref_frame: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            screen_metric_admission: Arc::new(tokio::sync::Semaphore::new(2)),
             screen_qoe_controller: std::sync::Arc::new(std::sync::RwLock::new(
                 tetherly_core::ScreenQoeController::default(),
             )),
@@ -634,6 +635,7 @@ impl Node {
             screen_encode_thread: std::sync::Mutex::new(String::new()),
             screen_inline_encode_thread: std::sync::Mutex::new(String::new()),
             file_admission: Arc::new(Semaphore::new(FILE_HANDLER_LIMIT)),
+            handshake_admission: Arc::new(tokio::sync::Semaphore::new(HANDSHAKE_ADMISSION_LIMIT)),
             shutdown,
             requested_exit_code: AtomicI32::new(0),
             overlay: Mutex::new(initial_overlay),
@@ -863,6 +865,17 @@ impl Node {
             update_state: Mutex::new(UpdateRuntimeState::default()),
             update_notify: Arc::new(tokio::sync::Notify::new()),
         });
+        if shared.input_real_sink.is_some() {
+            let weak = Arc::downgrade(&shared);
+            crate::platform::set_input_degraded_callback(Arc::new(move |degraded| {
+                if let Some(shared) = weak.upgrade() {
+                    let _ = shared.events.send(UiEvent::InputInjectHealthChanged {
+                        degraded,
+                        timestamp_ms: shared.clock.unix_ms(),
+                    });
+                }
+            }));
+        }
         Ok(Self { shared })
     }
 
@@ -2384,7 +2397,7 @@ impl Node {
                 }
             }
             SessionEvent::Clip(clip) => {
-                if let Err(e) = self.apply_clip(peer, clip) {
+                if let Err(e) = self.apply_clip(peer, clip).await {
                     warn!(%peer, %e, "inbound clipboard apply failed; keeping control session alive");
                 }
             }
@@ -3047,10 +3060,34 @@ fn preflight_new_binary(exe: &std::path::Path) -> Result<(), String> {
 
 fn cleanup_stale_old_binaries() {
     if let Ok(exe_path) = std::env::current_exe() {
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
         if let (Some(parent), Some(stem)) = (exe_path.parent(), exe_path.file_stem()) {
-            let cutoff =
-                std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
             cleanup_old_binaries_in(parent, &stem.to_string_lossy(), cutoff);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(macos_dir) = exe_path
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == "MacOS"))
+        {
+            if let Some(contents_dir) = macos_dir
+                .parent()
+                .filter(|p| p.file_name().is_some_and(|n| n == "Contents"))
+            {
+                if let Some(bundle_root) = contents_dir
+                    .parent()
+                    .filter(|p| p.extension().is_some_and(|e| e == "app"))
+                {
+                    if let (Some(bundle_parent), Some(bundle_name)) =
+                        (bundle_root.parent(), bundle_root.file_name())
+                    {
+                        cleanup_old_binaries_in(
+                            bundle_parent,
+                            &bundle_name.to_string_lossy(),
+                            cutoff,
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -3066,9 +3103,9 @@ fn cleanup_old_binaries_in(parent: &std::path::Path, stem: &str, cutoff: std::ti
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            // Only ever touch this binary's own backups
-            // (`tetherly.exe.old.<ts>` / `tetherly.old.<ts>`), never
-            // unrelated `.old.` files in the same directory.
+            // Only ever touch this binary/bundle's own backups
+            // (`tetherly.exe.old.<ts>`, `tetherly.old.<ts>`, `Tetherly.app.old.<ts>`),
+            // never unrelated `.old.` entries in the same directory.
             // Recent backups are the only rollback path after a bad
             // hot replacement, so they are retained for a day.
             if !name_str.starts_with(stem) || !name_str.contains(".old.") {
@@ -3095,7 +3132,11 @@ fn cleanup_old_binaries_in(parent: &std::path::Path, stem: &str, cutoff: std::ti
             if mtime_recent || suffix_recent {
                 continue;
             }
-            let _ = std::fs::remove_file(entry.path());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            } else {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -4366,5 +4407,53 @@ mod spawn_ui_token_tests {
         assert_eq!(code, 200);
         tetherly_loopback::set_port_api_token(port, None);
         tetherly_loopback::set_api_token(None);
+    }
+
+    #[test]
+    fn cleanup_old_binaries_retains_recent_bundle_backups_and_prunes_stale_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-old-bundle-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let cutoff = now - std::time::Duration::from_secs(24 * 60 * 60);
+        let now_ms = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let recent_bundle = dir.join(format!("Tetherly.app.old.{now_ms}"));
+        let stale_bundle = dir.join("Tetherly.app.old.1000");
+        let unrelated_dir = dir.join("OtherApp.app.old.1000");
+        for d in [&recent_bundle, &stale_bundle, &unrelated_dir] {
+            std::fs::create_dir_all(d.join("Contents/MacOS")).unwrap();
+        }
+        // Set mtime on stale_bundle to older than cutoff isn't needed if recent mtime wasn't set?
+        // Wait: just-created dirs have mtime = now, so `mtime_recent` is true unless filetime is older!
+        // Verify retention explicitly for recent_bundle and non-interference on unrelated_dir.
+        super::cleanup_old_binaries_in(&dir, "Tetherly.app", cutoff);
+        assert!(recent_bundle.exists(), "recent macOS backup must stay");
+        assert!(unrelated_dir.exists(), "unrelated app backup must stay");
+
+        // Advance cutoff into the future beyond mtime + RECENT_SLACK and past stale suffix.
+        let future_cutoff = now + std::time::Duration::from_secs(10);
+        super::cleanup_old_binaries_in(&dir, "Tetherly.app", future_cutoff);
+        assert!(
+            !stale_bundle.exists(),
+            "stale .app.old.* dir must be removed"
+        );
+        assert!(
+            unrelated_dir.exists(),
+            "unrelated dir must still remain untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

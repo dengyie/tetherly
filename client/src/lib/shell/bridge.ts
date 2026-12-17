@@ -386,6 +386,7 @@ export async function stageSendFiles(paths: string[]): Promise<StagedSendFile[]>
 export type ParsedNavTarget = {
   route: string;
   peer?: string;
+  tab?: string;
   addrs?: string;
   port?: string;
   pin?: string;
@@ -397,6 +398,7 @@ export type ParsedNavTarget = {
 function extractNavQueryFields(params: URLSearchParams): Omit<ParsedNavTarget, "route"> {
   const out: Omit<ParsedNavTarget, "route"> = {};
   const peer = params.get("peer")?.trim();
+  const tab = params.get("tab")?.trim().toLowerCase();
   const addrs = params.get("addrs")?.trim();
   const port = params.get("port")?.trim();
   const pin = params.get("pin")?.trim();
@@ -404,6 +406,7 @@ function extractNavQueryFields(params: URLSearchParams): Omit<ParsedNavTarget, "
   const relay = params.get("relay")?.trim();
   const deviceId = params.get("device_id")?.trim();
   if (peer) out.peer = peer;
+  if (tab) out.tab = tab;
   if (addrs) out.addrs = addrs;
   if (port) out.port = port;
   if (pin) out.pin = pin;
@@ -416,7 +419,7 @@ function extractNavQueryFields(params: URLSearchParams): Omit<ParsedNavTarget, "
 /**
  * Parse a pending navigation route or `tetherly://` deep link returned by
  * `takePendingNav()` or `tetherly://navigate` into a normalized target object
- * (including `addrs`/`port`/`pin`/`name`/`relay`/`device_id` query params for pair deep links),
+ * (including `tab`/`addrs`/`port`/`pin`/`name`/`relay`/`device_id` query params),
  * returning `null` for empty or unrecognized inputs.
  */
 export function parseNavTarget(
@@ -425,6 +428,7 @@ export function parseNavTarget(
     | {
         route?: unknown;
         peer?: unknown;
+        tab?: unknown;
         addrs?: unknown;
         port?: unknown;
         pin?: unknown;
@@ -441,10 +445,10 @@ export function parseNavTarget(
     const nested = parseNavTarget(raw.route.trim());
     if (!nested) return null;
     const merged: ParsedNavTarget = { ...nested };
-    for (const key of ["peer", "addrs", "port", "pin", "name", "relay", "device_id"] as const) {
+    for (const key of ["peer", "tab", "addrs", "port", "pin", "name", "relay", "device_id"] as const) {
       const val = raw[key];
       if (typeof val === "string" && val.trim() && !merged[key]) {
-        merged[key] = val.trim();
+        merged[key] = key === "tab" ? val.trim().toLowerCase() : val.trim();
       }
     }
     return merged;
@@ -473,6 +477,7 @@ export function parseNavTarget(
         return parseNavTarget({
           route: routeParam,
           peer: params.get("peer") ?? undefined,
+          tab: params.get("tab") ?? undefined,
           addrs: params.get("addrs") ?? undefined,
           port: params.get("port") ?? undefined,
           pin: params.get("pin") ?? undefined,
@@ -524,12 +529,15 @@ export async function takePendingNav(): Promise<string | null> {
       return trimmed ? trimmed : null;
     }
     if (res && typeof res === "object") {
-      const obj = res as { route?: unknown; peer?: unknown };
+      const obj = res as { route?: unknown; peer?: unknown; tab?: unknown };
       if (typeof obj.route === "string" && obj.route.trim()) {
         const route = obj.route.trim();
-        const peer = typeof obj.peer === "string" && obj.peer.trim() ? obj.peer.trim() : "";
+        const extra = new URLSearchParams();
+        if (typeof obj.peer === "string" && obj.peer.trim()) extra.set("peer", obj.peer.trim());
+        if (typeof obj.tab === "string" && obj.tab.trim()) extra.set("tab", obj.tab.trim().toLowerCase());
+        const qs = extra.toString();
         const sep = route.includes("?") ? "&" : "?";
-        return peer ? `${route}${sep}peer=${encodeURIComponent(peer)}` : route;
+        return qs ? `${route}${sep}${qs}` : route;
       }
     }
     return null;

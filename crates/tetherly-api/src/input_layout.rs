@@ -365,6 +365,17 @@ pub struct InputStatus {
     #[serde(default)]
     #[cfg_attr(test, ts(type = "number"))]
     pub capture_coalesced: u64,
+    #[serde(default)]
+    pub inject_degraded: bool,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub inject_last_us: u64,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub inject_max_us: u64,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub inject_coalesced: u64,
 }
 
 /// One input-engine decision ring entry (legacy `InputTraceEntry`).

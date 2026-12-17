@@ -111,6 +111,7 @@
   let updateLoadError = $state<string | null>(null);
   let updateTagDraft = $state("");
   let updateReqSeq = 0;
+  let pendingUpdateRefresh = false;
 
   // Preserve exact mount contract tested in `settings.test.ts`: only `gestureMap` fetches eagerly on mount.
   onMount(() => {
@@ -395,8 +396,13 @@
 
   async function loadUpdateStatus() {
     if (tab !== "maintenance") return;
+    if (updateLoading) {
+      pendingUpdateRefresh = true;
+      return;
+    }
     const reqId = ++updateReqSeq;
     updateLoading = true;
+    pendingUpdateRefresh = false;
     updateLoadError = null;
     try {
       const st = await api.updateStatus();
@@ -408,6 +414,12 @@
     } finally {
       if (reqId === updateReqSeq) {
         updateLoading = false;
+        if (tab !== "maintenance") {
+          pendingUpdateRefresh = false;
+        } else if (pendingUpdateRefresh) {
+          pendingUpdateRefresh = false;
+          void loadUpdateStatus();
+        }
       }
     }
   }
@@ -481,8 +493,12 @@
       if (isUpdateTerminalTransition(prevPhase, patched.phase)) {
         void loadUpdateStatus();
       }
-    } else if (updateStatus === null && !updateLoading) {
-      void loadUpdateStatus();
+    } else if (updateStatus === null) {
+      if (updateLoading) {
+        pendingUpdateRefresh = true;
+      } else {
+        void loadUpdateStatus();
+      }
     }
   }
 
@@ -497,7 +513,7 @@
     }
   });
 
-  let prevUpdateTick = $state<number | undefined>(undefined);
+  let prevUpdateTick: number | undefined = undefined;
   $effect(() => {
     if (updateEvent !== undefined || updateTick === undefined) return;
     if (updateTick === prevUpdateTick) return;
@@ -507,7 +523,7 @@
     }
   });
 
-  let prevUpdateEventSeq = $state(0);
+  let prevUpdateEventSeq = 0;
   $effect(() => {
     const ev = updateEvent;
     if (!ev || ev.seq === prevUpdateEventSeq) return;

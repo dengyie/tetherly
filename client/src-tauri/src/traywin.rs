@@ -252,7 +252,9 @@ pub fn install_webview2_recovery<R: Runtime>(app: &AppHandle<R>, win: &tauri::We
                                 if let Some(w) = app_i.get_webview_window(&label_i) {
                                     if label_i == crate::trayui::TRAY_PANEL_LABEL {
                                         warm_windows_tray_webview(&w);
-                                    } else if is_windows_window_visible(&w) {
+                                    } else if is_windows_window_visible(&w)
+                                        && !w.is_minimized().unwrap_or(false)
+                                    {
                                         set_webview2_state(&w, true);
                                     }
                                 }

@@ -496,4 +496,92 @@ describe("remote shared controllers (fileDrop & videoStream)", () => {
     expect(observedPercents[0]).toBe(0);
     expect(onSent).not.toHaveBeenCalled();
   });
+
+  it("createRemoteVideoStream retries keyframe on interval while frozen, clears error cooldown, caps retries, and ignores explicit requestKeyframe", async () => {
+    vi.useFakeTimers();
+    try {
+      const frameResolvers: Array<(pkt: Uint8Array) => void> = [];
+      const screenKeyframe = vi.fn().mockResolvedValue({ ok: true });
+      const stream = createRemoteVideoStream({
+        getApi: () =>
+          ({
+            fetchScreenFrame: () =>
+              new Promise<Uint8Array>((resolve) => {
+                frameResolvers.push(resolve);
+              }),
+            screenKeyframe,
+          }) as never,
+      });
+
+      const canvas = document.createElement("canvas");
+      vi.spyOn(canvas, "getContext").mockReturnValue({
+        createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+        putImageData: vi.fn(),
+        clearRect: vi.fn(),
+      } as unknown as CanvasRenderingContext2D);
+
+      // Explicit requestKeyframe before freeze must NOT block watchdog recovery
+      await stream.requestKeyframe();
+      expect(screenKeyframe).toHaveBeenCalledTimes(1);
+
+      const stopWatchdog = stream.startFreezeWatchdog({
+        thresholdMs: 4000,
+        intervalMs: 1000,
+        retryIntervalMs: 4500,
+        maxRetries: 4,
+      });
+      const stopPump = stream.startPump({
+        canvas,
+        peerId: "peer-retry",
+        useH264: false,
+        isActive: () => true,
+      });
+
+      await vi.advanceTimersByTimeAsync(10);
+      frameResolvers.shift()!(makeRgbaPacket(1));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(stream.frameSeq).toBe(1);
+
+      // Advance past freeze threshold -> retry #1 fires
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(stream.frameFreezeRecovering).toBe(true);
+      expect(screenKeyframe).toHaveBeenCalledTimes(2);
+
+      // +2000ms -> within 4500ms cooldown, does NOT retry yet
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(screenKeyframe).toHaveBeenCalledTimes(2);
+
+      // +3000ms (total 5000ms >= 4500ms) -> retry #2 fires (with failure so cooldown clears)
+      screenKeyframe.mockRejectedValueOnce(new Error("transient"));
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(screenKeyframe).toHaveBeenCalledTimes(3);
+
+      // Next 1000ms tick immediately triggers retry #3 because failed attempt cleared cooldown
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(screenKeyframe).toHaveBeenCalledTimes(4);
+
+      // Wait another 5000ms -> retry #4 fires (hits maxRetries=4 cap)
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(screenKeyframe).toHaveBeenCalledTimes(5);
+
+      // Even after 10000ms more, bounded cap stops further retries while still frozen
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(screenKeyframe).toHaveBeenCalledTimes(5);
+
+      // Frame arrival clears freeze state and resets retry counter
+      frameResolvers.shift()!(makeRgbaPacket(2));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(stream.frameFreezeRecovering).toBe(false);
+
+      // Freezing again later recovers cleanly up to cap again
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(stream.frameFreezeRecovering).toBe(true);
+      expect(screenKeyframe).toHaveBeenCalledTimes(6);
+
+      stopPump();
+      stopWatchdog();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

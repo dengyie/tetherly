@@ -979,7 +979,7 @@ impl Node {
             }
         };
 
-        let res = match select_res {
+        let digest = match select_res {
             RecvSelect::Cancelled => {
                 // Close `part_file` explicitly before unlinking `.part` (required on Windows)
                 // and never record a resume marker for user-cancelled transfers.
@@ -993,31 +993,34 @@ impl Node {
                 );
                 return Err(tetherly_net::NetError::File("cancelled by user".into()));
             }
-            RecvSelect::Finished(r) => r,
-        };
-
-        if let Err(e) = res {
-            if is_non_resumable_receive_error(&e) {
-                drop(part_file);
-                let _ = std::fs::remove_file(&part);
-                self.clear_resume(&transfer_id);
+            RecvSelect::Finished(Err(e)) => {
+                if is_non_resumable_receive_error(&e) {
+                    drop(part_file);
+                    let _ = std::fs::remove_file(&part);
+                    self.clear_resume(&transfer_id);
+                    self.set_transfer_phase(
+                        &transfer_id,
+                        TransferPhase::Failed,
+                        Some(e.to_string()),
+                    );
+                    self.send_terminal_file_reject(&source, &transfer_id).await;
+                    return Err(e);
+                }
+                let safe_written = flush_and_clamp_part_offset(part_file, &part, written).await;
+                // Persist a chunk-aligned resume marker (in memory + sidecar) so the
+                // next offer resumes instead of restarting.
+                self.note_resume(&source, &transfer_id, total, safe_written);
                 self.set_transfer_phase(&transfer_id, TransferPhase::Failed, Some(e.to_string()));
-                self.send_terminal_file_reject(&source, &transfer_id).await;
                 return Err(e);
             }
-            // Persist a chunk-aligned resume marker (in memory + sidecar) so the
-            // next offer resumes instead of restarting.
-            self.note_resume(&source, &transfer_id, total, written);
-            self.set_transfer_phase(&transfer_id, TransferPhase::Failed, Some(e.to_string()));
-            return Err(e);
-        }
-
+            RecvSelect::Finished(Ok(digest)) => digest,
+        };
         // Drop part_file so the file handle is released before remove or rename.
         drop(part_file);
 
         self.set_transfer_phase(&transfer_id, TransferPhase::Verifying, None);
 
-        let computed_digest = tetherly_core::hex_lower(&res.unwrap());
+        let computed_digest = tetherly_core::hex_lower(&digest);
         if computed_digest != expected {
             let _ = std::fs::remove_file(&part);
             self.clear_resume(&transfer_id);
@@ -3765,6 +3768,71 @@ pub(super) fn reserve_inbox_target(
         }
     }
     unreachable!("u32 counter exhausted")
+}
+
+async fn flush_and_clamp_part_offset(
+    mut part_file: tokio::fs::File,
+    part: &std::path::Path,
+    written: u64,
+) -> u64 {
+    use tokio::io::AsyncWriteExt;
+    let _ = part_file.flush().await;
+    drop(part_file);
+    let actual_len = tokio::fs::metadata(part)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let clamped = actual_len.min(written);
+    let chunk = tetherly_core::FILE_CHUNK as u64;
+    clamped - (clamped % chunk)
+}
+
+#[cfg(test)]
+mod part_resume_flush_tests {
+    use super::flush_and_clamp_part_offset;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn flush_and_clamp_truncates_offset_to_on_disk_chunk_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "tetherly-part-clamp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join(".tr_test.part");
+        let chunk = tetherly_core::FILE_CHUNK;
+
+        let mut f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part)
+            .await
+            .unwrap();
+        // Write 1 full chunk + 123 partial bytes, while simulating `written` ahead at 2 chunks.
+        f.write_all(&vec![0x5Au8; chunk + 123]).await.unwrap();
+        let clamped = flush_and_clamp_part_offset(f, &part, (chunk * 2) as u64).await;
+        assert_eq!(clamped, chunk as u64);
+
+        // When on-disk file is larger than reported `written`, `written` caps the offset.
+        let mut f2 = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part)
+            .await
+            .unwrap();
+        f2.write_all(&vec![0x3Cu8; chunk * 2 + 50]).await.unwrap();
+        let clamped2 = flush_and_clamp_part_offset(f2, &part, chunk as u64).await;
+        assert_eq!(clamped2, chunk as u64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

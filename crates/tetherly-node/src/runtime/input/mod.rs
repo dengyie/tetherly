@@ -247,6 +247,14 @@ pub struct InputStatusReport {
     pub tx_moves_coalesced: u64,
     #[serde(default)]
     pub capture_coalesced: u64,
+    #[serde(default)]
+    pub inject_degraded: bool,
+    #[serde(default)]
+    pub inject_last_us: u64,
+    #[serde(default)]
+    pub inject_max_us: u64,
+    #[serde(default)]
+    pub inject_coalesced: u64,
 }
 
 /// Capacity of the input-engine decision ring behind `GET /api/input/trace`.
@@ -658,17 +666,23 @@ impl Node {
             .as_ref()
             .map(|p| p.to_string());
         let has_real_sink = self.shared.input_real_sink.is_some();
-        let rx_coalesced = self.shared.input_rx_moves_coalesced.load(Ordering::Relaxed)
-            + if has_real_sink {
-                crate::platform::input_inject_coalesced()
-            } else {
-                0
-            };
+        let (inject_degraded, inject_last_us, inject_max_us, inject_coalesced) = if has_real_sink {
+            let (last_us, max_us) = crate::platform::input_inject_latency_us();
+            (
+                crate::platform::input_inject_degraded(),
+                last_us,
+                max_us,
+                crate::platform::input_inject_coalesced(),
+            )
+        } else {
+            (false, 0, 0, 0)
+        };
+        let rx_coalesced =
+            self.shared.input_rx_moves_coalesced.load(Ordering::Relaxed) + inject_coalesced;
         let apply_last_us = self.shared.input_apply_last_us.load(Ordering::Relaxed);
         let apply_max_us = self.shared.input_apply_max_us.load(Ordering::Relaxed);
         let (rx_apply_last_us, rx_apply_max_us) = if cfg!(windows) && has_real_sink {
-            let (inj_last, inj_max) = crate::platform::input_inject_latency_us();
-            (inj_last, inj_max.max(apply_max_us))
+            (inject_last_us, inject_max_us.max(apply_max_us))
         } else {
             (apply_last_us, apply_max_us)
         };
@@ -689,6 +703,10 @@ impl Node {
             rx_apply_max_us,
             tx_moves_coalesced: self.shared.input_tx_moves_coalesced.load(Ordering::Relaxed),
             capture_coalesced: self.shared.input_capture_coalesced.load(Ordering::Relaxed),
+            inject_degraded,
+            inject_last_us,
+            inject_max_us,
+            inject_coalesced,
         }
     }
 

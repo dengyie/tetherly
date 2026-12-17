@@ -267,32 +267,49 @@ where
 }
 
 impl Node {
-    pub async fn copy_candidate(&self, id: &str) -> Result<(), CoreError> {
-        let code = {
-            let mut hubs = self.shared.hubs.lock().expect("hubs");
-            hubs.notify.copy_otp(id, &*self.shared.clock)?
-        };
+    fn set_last_clip_token(&self, token: Option<u64>) {
+        *self.shared.last_clip_token.lock().expect("last_clip_token") = token;
+    }
+
+    fn spawn_clip_auto_clear(&self, expected_text: String, delay: Duration) {
         let clip = self.shared.clip.clone();
-        let code_set = code.clone();
-        tokio::task::spawn_blocking(move || clip.set_text(&code_set))
-            .await
-            .map_err(|_| CoreError::Clipboard("clipboard task panicked".into()))??;
-        {
-            let mut hubs = self.shared.hubs.lock().expect("hubs");
-            hubs.clip.note_local_write(&code);
-        }
-        let clip = self.shared.clip.clone();
+        let shared_weak = Arc::downgrade(&self.shared);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(CLIPBOARD_OTP_CLEAR_MS)).await;
+            tokio::time::sleep(delay).await;
             let _ = tokio::task::spawn_blocking(move || {
                 if let Ok(Some(cur)) = clip.get_text() {
-                    if cur == code {
-                        let _ = clip.set_text("");
+                    if cur == expected_text && clip.set_text("").is_ok() {
+                        if let Some(shared) = shared_weak.upgrade() {
+                            *shared.last_clip_token.lock().expect("last_clip_token") =
+                                clip.change_token();
+                        }
                     }
                 }
             })
             .await;
         });
+    }
+
+    pub async fn copy_candidate(&self, id: &str) -> Result<(), CoreError> {
+        let code = {
+            let mut hubs = self.shared.hubs.lock().expect("hubs");
+            hubs.notify.copy_otp(id, &*self.shared.clock)?
+        };
+        let _send_guard = self.shared.clipboard_send_lock.lock().await;
+        let clip = self.shared.clip.clone();
+        let code_set = code.clone();
+        let token = tokio::task::spawn_blocking(move || {
+            clip.set_text(&code_set)?;
+            Ok::<_, CoreError>(clip.change_token())
+        })
+        .await
+        .map_err(|_| CoreError::Clipboard("clipboard task panicked".into()))??;
+        self.set_last_clip_token(token);
+        {
+            let mut hubs = self.shared.hubs.lock().expect("hubs");
+            hubs.clip.note_local_write(&code);
+        }
+        self.spawn_clip_auto_clear(code, Duration::from_millis(CLIPBOARD_OTP_CLEAR_MS));
         Ok(())
     }
 
@@ -331,11 +348,7 @@ impl Node {
         Ok(url)
     }
 
-    pub(super) fn apply_clip(
-        &self,
-        peer: &DeviceId,
-        clip: ClipSet,
-    ) -> Result<(), tetherly_net::NetError> {
+    pub(super) async fn apply_clip(&self, peer: &DeviceId, clip: ClipSet) -> Result<(), CoreError> {
         let policy = self.clipboard_policy();
         if !policy.mode.can_receive() {
             debug!(peer = %peer, "clipboard sync ignored due to receive_only/manual mode policy");
@@ -369,17 +382,28 @@ impl Node {
         };
         match apply {
             ClipApply::Apply(text) => {
-                let clip = self.shared.clip.clone();
+                let clip_port = self.shared.clip.clone();
                 let text_set = text.clone();
-                if let Err(e) = clip_blocking(move || clip.set_text(&text_set)) {
-                    self.shared
-                        .hubs
-                        .lock()
-                        .expect("hubs")
-                        .clip
-                        .restore_state_snapshot(snapshot);
-                    return Err(e.into());
-                }
+                let set_res = tokio::task::spawn_blocking(move || {
+                    clip_port.set_text(&text_set)?;
+                    Ok::<_, CoreError>(clip_port.change_token())
+                })
+                .await
+                .map_err(|_| CoreError::Clipboard("clipboard task panicked".into()))
+                .and_then(|r| r);
+                let token = match set_res {
+                    Ok(tok) => tok,
+                    Err(e) => {
+                        self.shared
+                            .hubs
+                            .lock()
+                            .expect("hubs")
+                            .clip
+                            .restore_state_snapshot(snapshot);
+                        return Err(e);
+                    }
+                };
+                self.set_last_clip_token(token);
                 *self
                     .shared
                     .last_auto_sync_hash
@@ -410,19 +434,7 @@ impl Node {
                 });
                 if let Some(secs) = policy.auto_clear_timeout_secs {
                     if secs > 0 {
-                        let clip = self.shared.clip.clone();
-                        let expected_text = text.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(secs)).await;
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Ok(Some(cur)) = clip.get_text() {
-                                    if cur == expected_text {
-                                        let _ = clip.set_text("");
-                                    }
-                                }
-                            })
-                            .await;
-                        });
+                        self.spawn_clip_auto_clear(text, Duration::from_secs(secs));
                     }
                 }
             }
@@ -653,18 +665,7 @@ impl Node {
                     if let Some(text) = delivery.set.text {
                         if let Some(secs) = self.clipboard_policy().auto_clear_timeout_secs {
                             if secs > 0 {
-                                let clip = self.shared.clip.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_secs(secs)).await;
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        if let Ok(Some(cur)) = clip.get_text() {
-                                            if cur == text {
-                                                let _ = clip.set_text("");
-                                            }
-                                        }
-                                    })
-                                    .await;
-                                });
+                                self.spawn_clip_auto_clear(text, Duration::from_secs(secs));
                             }
                         }
                     }
@@ -683,6 +684,7 @@ impl Node {
     async fn begin_clipboard_delivery(
         &self,
         set: ClipSet,
+        frame: tetherly_core::frame::InnerFrame,
         targets: Vec<DeviceId>,
         now_ms: u64,
         automatic: bool,
@@ -690,7 +692,6 @@ impl Node {
         if targets.is_empty() {
             return Ok(0);
         }
-        let frame = set.to_frame()?;
         let bytes = set.text.as_ref().map_or(0, |text| text.len());
         self.shared
             .clipboard_delivery
@@ -725,14 +726,22 @@ impl Node {
             Ok(Ok(Some(t))) if !t.is_empty() => t,
             Ok(Ok(_)) => return Ok(delivered),
             Ok(Err(e)) => {
-                *self.shared.last_clip_token.lock().expect("last_clip_token") = None;
+                self.set_last_clip_token(None);
                 return Err(e);
             }
             Err(_) => {
-                *self.shared.last_clip_token.lock().expect("last_clip_token") = None;
+                self.set_last_clip_token(None);
                 return Err(CoreError::Clipboard("clipboard task panicked".into()));
             }
         };
+        let text = if text.contains('\0') {
+            text.replace('\0', "")
+        } else {
+            text
+        };
+        if text.is_empty() {
+            return Ok(delivered);
+        }
         let hash = tetherly_core::hex_sha256(text.as_bytes());
         {
             let state = self
@@ -756,16 +765,17 @@ impl Node {
                 return Ok(delivered);
             }
         }
-        {
+        let matches_hub_hash = {
             let hubs = self.shared.hubs.lock().expect("hubs");
-            if hubs.clip.last_hash() == Some(&hash) {
-                *self
-                    .shared
-                    .last_auto_sync_hash
-                    .lock()
-                    .expect("last_auto_sync_hash") = Some(hash);
-                return Ok(delivered);
-            }
+            hubs.clip.last_hash() == Some(hash.as_str())
+        };
+        if matches_hub_hash {
+            *self
+                .shared
+                .last_auto_sync_hash
+                .lock()
+                .expect("last_auto_sync_hash") = Some(hash);
+            return Ok(delivered);
         }
         if text.len() > policy.max_payload_bytes {
             *self
@@ -833,18 +843,22 @@ impl Node {
             .live_peers()
             .into_iter()
             .map(|p| p.device_id)
-            .filter(|peer_id| {
-                self.clipboard_policy()
-                    .is_peer_eligible(&self.peer_profile(peer_id))
-            })
+            .filter(|peer_id| policy.is_peer_eligible(&self.peer_profile(peer_id)))
             .collect();
         if eligible_peers.is_empty() {
             return Ok(delivered);
         }
-        let set = {
+        let next_seq = {
             let hubs = self.shared.hubs.lock().expect("hubs");
-            match hubs.clip.preview_local(&text) {
-                Ok(s) => s,
+            if hubs.clip.last_hash() == Some(hash.as_str()) {
+                return Ok(delivered);
+            }
+            hubs.clip.next_local_seq()
+        };
+        let text_len = text.len();
+        let (set, frame) =
+            match ClipSet::text_with_hash_and_frame(next_seq, text, Some(hash.clone())) {
+                Ok(pair) => pair,
                 Err(tetherly_core::CoreError::ClipboardTooLarge) => {
                     *self
                         .shared
@@ -857,44 +871,70 @@ impl Node {
                         "clipboard_payload_too_large",
                         None::<String>,
                         format!(
-                            "Skipped auto-sync for oversized clipboard payload ({} bytes, sha256={})",
-                            text.len(),
-                            hash
-                        ),
+                        "Skipped auto-sync for oversized clipboard payload ({} bytes, sha256={})",
+                        text_len, hash
+                    ),
                         false,
                     );
                     return Ok(delivered);
                 }
                 Err(e) => return Err(e),
-            }
-        };
-        let Some(set) = set else {
-            return Ok(delivered);
-        };
+            };
         delivered += self
-            .begin_clipboard_delivery(set, eligible_peers, now, true)
+            .begin_clipboard_delivery(set, frame, eligible_peers, now, true)
             .await?;
         Ok(delivered)
     }
 
     pub(super) fn spawn_clipboard_auto_sync(&self) {
         let node = self.clone_handle();
+        let clip_notify = if node.shared.cfg.memory_clip {
+            None
+        } else {
+            crate::platform::clipboard_update_notify()
+        };
         tokio::spawn(async move {
             let mut stop = node.shared.shutdown.subscribe();
             loop {
                 if *stop.borrow() {
                     break;
                 }
+                let notify_fut = async {
+                    if let Some(ref notify) = clip_notify {
+                        notify.notified().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
                 tokio::select! {
                     _ = stop.changed() => {
                         if *stop.borrow() {
                             break;
                         }
+                        continue;
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(800)) => {
-                        let _ = node.poll_clipboard_auto_sync().await;
+                    _ = notify_fut => {
+                        if let Some(ref notify) = clip_notify {
+                            // Settle debounce: absorb bursts from rich multi-format copies
+                            // before opening the Windows clipboard.
+                            let settle = tokio::time::sleep(Duration::from_millis(60));
+                            tokio::pin!(settle);
+                            loop {
+                                tokio::select! {
+                                    _ = stop.changed() => {
+                                        if *stop.borrow() {
+                                            return;
+                                        }
+                                    }
+                                    _ = notify.notified() => {}
+                                    _ = &mut settle => break,
+                                }
+                            }
+                        }
                     }
+                    _ = tokio::time::sleep(Duration::from_millis(800)) => {}
                 }
+                let _ = node.poll_clipboard_auto_sync().await;
             }
         });
     }
@@ -913,14 +953,21 @@ impl Node {
             .ok_or_else(|| CoreError::Json("empty clipboard".into()))?;
         let targets = self.resolve_clip_targets(target_peer)?;
         let _send_guard = self.shared.clipboard_send_lock.lock().await;
-        let set = {
+        let clean = if text.contains('\0') {
+            text.replace('\0', "")
+        } else {
+            text
+        };
+        let hash = tetherly_core::hex_sha256(clean.as_bytes());
+        let next_seq = {
             let hubs = self.shared.hubs.lock().expect("hubs");
-            hubs.clip.preview_local(&text)?
+            if hubs.clip.last_hash() == Some(hash.as_str()) {
+                return Ok(0);
+            }
+            hubs.clip.next_local_seq()
         };
-        let Some(set) = set else {
-            return Ok(0);
-        };
-        self.begin_clipboard_delivery(set, targets, self.shared.clock.unix_ms(), false)
+        let (set, frame) = ClipSet::text_with_hash_and_frame(next_seq, clean, Some(hash))?;
+        self.begin_clipboard_delivery(set, frame, targets, self.shared.clock.unix_ms(), false)
             .await
     }
 
@@ -940,18 +987,23 @@ impl Node {
         if text.len() > tetherly_core::CLIP_TEXT_MAX {
             return Err(CoreError::ClipboardTooLarge);
         }
+        let _send_guard = self.shared.clipboard_send_lock.lock().await;
         let clip = self.shared.clip.clone();
         let text_owned = text.to_string();
-        tokio::task::spawn_blocking(move || clip.set_text(&text_owned))
-            .await
-            .map_err(|_| CoreError::Clipboard("clipboard task panicked".into()))??;
+        let token = tokio::task::spawn_blocking(move || {
+            clip.set_text(&text_owned)?;
+            Ok::<_, CoreError>(clip.change_token())
+        })
+        .await
+        .map_err(|_| CoreError::Clipboard("clipboard task panicked".into()))??;
+        self.set_last_clip_token(token);
         let targets = self.resolve_clip_targets(target_peer)?;
-        let _send_guard = self.shared.clipboard_send_lock.lock().await;
-        let set = {
+        let next_seq = {
             let hubs = self.shared.hubs.lock().expect("hubs");
-            hubs.clip.preview_force_local(text)?
+            hubs.clip.next_local_seq()
         };
-        self.begin_clipboard_delivery(set, targets, self.shared.clock.unix_ms(), false)
+        let (set, frame) = ClipSet::text_with_hash_and_frame(next_seq, text, None)?;
+        self.begin_clipboard_delivery(set, frame, targets, self.shared.clock.unix_ms(), false)
             .await
     }
 
@@ -1041,7 +1093,16 @@ impl Node {
         // A host with no OS clipboard has nothing to clear: reset the sync
         // state anyway and report the absence instead of failing.
         let clip = self.shared.clip.clone();
-        let clip_err = clip_blocking(move || clip.set_text("")).err();
+        let (clip_err, token) = match clip_blocking(move || {
+            clip.set_text("")?;
+            Ok(clip.change_token())
+        }) {
+            Ok(tok) => (None, tok),
+            Err(e) => (Some(e), None),
+        };
+        if clip_err.is_none() {
+            self.set_last_clip_token(token);
+        }
         let cleared_history_count = {
             let mut hubs = self.shared.hubs.lock().expect("hubs");
             hubs.clip.reset_state()

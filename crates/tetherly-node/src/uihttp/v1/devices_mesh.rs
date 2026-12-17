@@ -683,7 +683,15 @@ pub(super) fn post_system_shutdown(node: &Node) -> UiResponse {
 /// `core_error`-style classes: bad path → 400, in-progress → 409.
 pub(super) async fn post_system_restart(node: &Node, body: &[u8]) -> Handled {
     let req: tetherly_api::DaemonRestartRequest = parse_body(body)?;
-    match node.restart_daemon(req.replacement_path.as_deref(), req.delay_ms) {
+    let node_bg = node.clone_handle();
+    let replacement = req.replacement_path;
+    let delay_ms = req.delay_ms;
+    let res = tokio::task::spawn_blocking(move || {
+        node_bg.restart_daemon(replacement.as_deref(), delay_ms)
+    })
+    .await
+    .map_err(|e| error(ErrorCode::Internal, format!("restart worker panicked: {e}")))?;
+    match res {
         Ok(rep) => Ok(json(
             200,
             &tetherly_api::DaemonRestartReport {

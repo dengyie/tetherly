@@ -10,10 +10,9 @@ use tetherly_core::frame::InnerFrame;
 use tetherly_core::{
     ControlMsg, CoreError, DeviceId, MemoryScreenSink, ScreenAssembler, ScreenAudioSyncFrame,
     ScreenFecShard, ScreenFrame, ScreenNack, ScreenPlayoutAction, ScreenProbePacket,
-    ScreenProfileFrame, ScreenReceiver, ScreenRecordingMeta, ScreenRecordingWriter, ScreenState,
-    ScreenStats, ScreenTunerMode, ScreenTwccFeedback, ScreenTwccStats, TYPE_SCREEN_CONTROL,
-    TYPE_SCREEN_FEC, TYPE_SCREEN_NACK, TYPE_SCREEN_PROBE, TYPE_SCREEN_PROFILE, TYPE_SCREEN_SYNC,
-    TYPE_SCREEN_TWCC,
+    ScreenProfileFrame, ScreenReceiver, ScreenState, ScreenStats, ScreenTunerMode,
+    ScreenTwccFeedback, ScreenTwccStats, TYPE_SCREEN_CONTROL, TYPE_SCREEN_FEC, TYPE_SCREEN_NACK,
+    TYPE_SCREEN_PROBE, TYPE_SCREEN_PROFILE, TYPE_SCREEN_SYNC, TYPE_SCREEN_TWCC,
 };
 use tetherly_net::session::{accept_session, dial_session, ActiveSession, SessionIo};
 use tokio::sync::mpsc;
@@ -6732,36 +6731,9 @@ impl Node {
             );
         }
         self.publish_screen_last_frame(presented_frame.clone());
-        if let Ok(mut slot) = self.shared.screen_recording.try_lock() {
-            if let Some(sess) = slot.as_mut() {
-                if sess.writer.is_none() {
-                    let meta =
-                        ScreenRecordingMeta::from_frame(&presented_frame, sess.started_at_us);
-                    match std::fs::File::create(&sess.path) {
-                        Ok(file) => {
-                            match ScreenRecordingWriter::new(meta, std::io::BufWriter::new(file)) {
-                                Ok(w) => sess.writer = Some(w),
-                                Err(e) => {
-                                    tracing::warn!(%e, "screen recording header write failed")
-                                }
-                            }
-                        }
-                        Err(e) => tracing::warn!(
-                            %e,
-                            path = %sess.path.display(),
-                            "screen recording file create failed"
-                        ),
-                    }
-                }
-                if let Some(w) = sess.writer.as_mut() {
-                    if w.append(&presented_frame, now_us).is_ok() {
-                        sess.frames = sess.frames.saturating_add(1);
-                        sess.bytes = sess
-                            .bytes
-                            .saturating_add(presented_frame.bytes.len() as u64 + 32);
-                        sess.last_seq = presented_frame.seq;
-                    }
-                }
+        if let Ok(slot) = self.shared.screen_recording.try_lock() {
+            if let Some(sess) = slot.as_ref() {
+                sess.try_enqueue(presented_frame, now_us);
             }
         }
     }

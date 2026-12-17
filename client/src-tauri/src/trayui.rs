@@ -64,12 +64,19 @@ pub const WINDOW_VISIBILITY_CHANNEL: &str = "tetherly://window-visibility";
 /// Navigation directive emitted to `"main"` (e.g. tray 1-click Remote Desktop).
 pub const NAVIGATE_CHANNEL: &str = "tetherly://navigate";
 
+/// Event emitted when `"tray-panel"` transitions between shown and hidden.
+pub const TRAY_VISIBILITY_CHANNEL: &str = "tray-visibility";
+/// Event emitted alongside `"tray-visibility"` when `"tray-panel"` becomes
+/// visible after missing tray-relevant SSE frames while hidden.
+pub const TRAY_DIRTY_CHANNEL: &str = "tray-dirty";
+
 pub const MAIN_LABEL: &str = "main";
 pub const TRAY_PANEL_LABEL: &str = "tray-panel";
 
 static MAIN_VISIBLE: AtomicBool = AtomicBool::new(false);
+static MAIN_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static MAIN_LOADED: AtomicBool = AtomicBool::new(false);
-static PANEL_VISIBLE: AtomicBool = AtomicBool::new(false);
+static TRAY_VISIBLE: AtomicBool = AtomicBool::new(false);
 static MAIN_CREATING: AtomicBool = AtomicBool::new(false);
 static PANEL_CREATING: AtomicBool = AtomicBool::new(false);
 
@@ -114,31 +121,73 @@ pub fn is_main_window_visible() -> bool {
     MAIN_VISIBLE.load(Ordering::Acquire)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn is_tray_panel_visible() -> bool {
+    TRAY_VISIBLE.load(Ordering::Acquire)
+}
+
+pub fn sync_main_minimized(minimized: bool) -> bool {
+    MAIN_MINIMIZED.swap(minimized, Ordering::SeqCst) != minimized
+}
+
 /// O(1) lock-free cached window visibility for [`events::emit_to_visible`] so
 /// the Tokio SSE reader never blocks waiting on the main UI thread.
 pub fn is_window_visible_cached(label: &str) -> bool {
     match label {
         MAIN_LABEL => MAIN_VISIBLE.load(Ordering::Acquire),
-        TRAY_PANEL_LABEL => PANEL_VISIBLE.load(Ordering::Acquire),
+        TRAY_PANEL_LABEL => TRAY_VISIBLE.load(Ordering::Acquire),
         _ => true,
+    }
+}
+
+fn emit_tray_visibility<R: Runtime>(app: &AppHandle<R>, visible: bool) {
+    let _ = app.emit_to(
+        TRAY_PANEL_LABEL,
+        TRAY_VISIBILITY_CHANNEL,
+        serde_json::json!({ "visible": visible }),
+    );
+}
+
+fn sync_tray_panel_dirty<R: Runtime>(app: &AppHandle<R>) -> bool {
+    if crate::events::take_tray_dirty() {
+        let _ = app.emit_to(TRAY_PANEL_LABEL, TRAY_DIRTY_CHANNEL, serde_json::json!({}));
+        if let Some(snap) = crate::events::latest_snapshot_event() {
+            let _ = app.emit_to(TRAY_PANEL_LABEL, crate::events::EVENT_CHANNEL, snap);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn set_tray_panel_visible<R: Runtime>(app: &AppHandle<R>, visible: bool) {
+    let prev = TRAY_VISIBLE.swap(visible, Ordering::AcqRel);
+    if prev != visible {
+        emit_tray_visibility(app, visible);
+        if visible {
+            let _ = sync_tray_panel_dirty(app);
+        }
     }
 }
 
 pub fn set_window_visible_cached<R: Runtime>(app: &AppHandle<R>, label: &str, visible: bool) {
     match label {
-        MAIN_LABEL => MAIN_VISIBLE.store(visible, Ordering::Release),
-        TRAY_PANEL_LABEL => PANEL_VISIBLE.store(visible, Ordering::Release),
-        _ => {}
-    }
-    // `"tray-panel"` remains subscribed to SSE continuously while hidden so
-    // opening it never triggers a 7-request HTTP hydration burst via
-    // `WINDOW_VISIBILITY_CHANNEL`.
-    if label != TRAY_PANEL_LABEL {
-        let _ = app.emit_to(
-            label,
-            WINDOW_VISIBILITY_CHANNEL,
-            WindowVisibilityPayload { visible },
-        );
+        MAIN_LABEL => {
+            MAIN_VISIBLE.store(visible, Ordering::Release);
+            let _ = app.emit_to(
+                label,
+                WINDOW_VISIBILITY_CHANNEL,
+                WindowVisibilityPayload { visible },
+            );
+        }
+        TRAY_PANEL_LABEL => set_tray_panel_visible(app, visible),
+        _ => {
+            let _ = app.emit_to(
+                label,
+                WINDOW_VISIBILITY_CHANNEL,
+                WindowVisibilityPayload { visible },
+            );
+        }
     }
 }
 
@@ -186,14 +235,140 @@ pub fn tray_render_diff(prev: Option<&RenderedTray>, next: &RenderedTray) -> Tra
     }
 }
 
-struct TrayInner {
+struct TrayDesiredState {
     fold: TrayFold,
     offline_reason: Option<crate::events::OfflineReason>,
-    last_rendered: Option<RenderedTray>,
+    desired: RenderedTray,
+    desired_autostart: bool,
+}
+
+struct TrayAppliedState {
+    rendered: RenderedTray,
+    autostart: bool,
+}
+
+/// Single-slot coalescing desired-state dispatcher: producers update `desired`
+/// under `inner` without ever blocking Tokio or holding locks across OS tray
+/// calls; a single scheduled main-thread callback drains the latest `desired`
+/// and applies only its diff against `applied` in strict serial order.
+struct TrayCoalescer {
+    inner: Mutex<TrayDesiredState>,
+    flush_scheduled: AtomicBool,
+    applied: Mutex<TrayAppliedState>,
+}
+
+impl TrayCoalescer {
+    fn new(initial: RenderedTray, autostart: bool) -> Self {
+        Self {
+            inner: Mutex::new(TrayDesiredState {
+                fold: TrayFold::default(),
+                offline_reason: None,
+                desired: initial.clone(),
+                desired_autostart: autostart,
+            }),
+            flush_scheduled: AtomicBool::new(false),
+            applied: Mutex::new(TrayAppliedState {
+                rendered: initial,
+                autostart,
+            }),
+        }
+    }
+
+    fn arm_flush(&self) -> bool {
+        !self.flush_scheduled.swap(true, Ordering::AcqRel)
+    }
+
+    fn force_arm_flush(&self) {
+        self.flush_scheduled.store(true, Ordering::Release);
+    }
+
+    fn clear_scheduled(&self) {
+        self.flush_scheduled.store(false, Ordering::Release);
+    }
+
+    fn set_autostart_label(&self, enabled: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.desired_autostart == enabled {
+            return false;
+        }
+        inner.desired_autostart = enabled;
+        self.arm_flush()
+    }
+
+    fn show_action_error(&self, summary: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.desired.status_text == summary {
+            return false;
+        }
+        inner.desired.status_text = summary.to_string();
+        self.arm_flush()
+    }
+
+    fn on_event(&self, link_up: bool, ty: &str, data: &serde_json::Value) -> (bool, bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let was_remote = inner.fold.state(link_up) == TrayState::Remote;
+        if !inner.fold.apply(ty, data) {
+            return (was_remote, false);
+        }
+        if link_up {
+            inner.offline_reason = None;
+        }
+        let next = next_rendered_tray(&inner.fold, link_up, inner.offline_reason);
+        let schedule = if next != inner.desired {
+            inner.desired = next;
+            self.arm_flush()
+        } else {
+            false
+        };
+        (was_remote, schedule)
+    }
+
+    fn on_link_detail(&self, link_up: bool, reason: Option<crate::events::OfflineReason>) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.offline_reason = if link_up { None } else { reason };
+        let next = next_rendered_tray(&inner.fold, link_up, inner.offline_reason);
+        if next != inner.desired {
+            inner.desired = next;
+            self.arm_flush()
+        } else {
+            false
+        }
+    }
+
+    /// Compare latest `desired` against `applied` and run `apply_fn` when any
+    /// field differs. Returns `true` if `applied` was contended (re-entrant
+    /// main-thread pump) so the caller queues a follow-up flush.
+    fn flush_with<F>(&self, apply_fn: F) -> bool
+    where
+        F: FnOnce(&TrayDiff, &RenderedTray, Option<bool>),
+    {
+        let mut applied = match self.applied.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+        };
+        let (next_rendered, next_autostart) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let pair = (inner.desired.clone(), inner.desired_autostart);
+            // Clear while holding `inner` so no update between reading `desired`
+            // and clearing `flush_scheduled` can miss scheduling a follow-up flush.
+            self.flush_scheduled.store(false, Ordering::Release);
+            pair
+        };
+        let diff = tray_render_diff(Some(&applied.rendered), &next_rendered);
+        let autostart_update = (applied.autostart != next_autostart).then_some(next_autostart);
+        if diff.any() || autostart_update.is_some() {
+            apply_fn(&diff, &next_rendered, autostart_update);
+            applied.rendered = next_rendered;
+            applied.autostart = next_autostart;
+        }
+        false
+    }
 }
 
 /// Everything the tray needs to re-render on a state change or menu toggle.
 pub struct TrayUi<R: Runtime> {
+    app: AppHandle<R>,
     icon_local: tauri::image::Image<'static>,
     icon_locked: tauri::image::Image<'static>,
     icon_remote: tauri::image::Image<'static>,
@@ -212,7 +387,7 @@ pub struct TrayUi<R: Runtime> {
     reconnect_item: MenuItem<R>,
     #[allow(dead_code)]
     restart_daemon_item: MenuItem<R>,
-    inner: Mutex<TrayInner>,
+    coalescer: TrayCoalescer,
 }
 
 impl<R: Runtime> TrayUi<R> {
@@ -431,6 +606,7 @@ impl<R: Runtime> TrayUi<R> {
         });
 
         Ok(Self {
+            app: app.clone(),
             icon_local: icon_for(app, TrayState::Local)?,
             icon_locked: icon_for(app, TrayState::Locked)?,
             icon_remote: icon_for(app, TrayState::Remote)?,
@@ -446,32 +622,55 @@ impl<R: Runtime> TrayUi<R> {
             autostart_item: autostart,
             reconnect_item: reconnect,
             restart_daemon_item: restart_daemon,
-            inner: Mutex::new(TrayInner {
-                fold: TrayFold::default(),
-                offline_reason: None,
-                last_rendered: Some(RenderedTray {
+            coalescer: TrayCoalescer::new(
+                RenderedTray {
                     state: TrayState::Offline,
                     tooltip: TrayState::Offline.tooltip(None),
                     status_text: "daemon 未连接".to_string(),
                     reclaim_enabled: false,
-                }),
-            }),
+                },
+                autostart_on,
+            ),
         })
     }
 
+    fn dispatch_flush(&self) {
+        let app = self.app.clone();
+        let app_cb = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                if let Some(ui) = app_cb.try_state::<TrayUi<R>>() {
+                    ui.flush_on_main_thread();
+                }
+            })
+            .is_err()
+        {
+            self.coalescer.clear_scheduled();
+        }
+    }
+
+    fn flush_on_main_thread(&self) {
+        let reschedule = self.coalescer.flush_with(|diff, next, autostart_opt| {
+            self.apply_diff(diff, next, autostart_opt);
+        });
+        if reschedule {
+            self.coalescer.force_arm_flush();
+            self.dispatch_flush();
+        }
+    }
+
     pub fn set_autostart_label(&self, enabled: bool) {
-        let _ = self.autostart_item.set_text(autostart_label(enabled));
+        if self.coalescer.set_autostart_label(enabled) {
+            self.dispatch_flush();
+        }
     }
 
     /// Surface a native tray action failure on the disabled status line until
     /// the next state render overwrites it.
     pub fn show_action_error(&self, summary: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(prev) = inner.last_rendered.as_mut() {
-                prev.status_text = summary.to_string();
-            }
+        if self.coalescer.show_action_error(summary) {
+            self.dispatch_flush();
         }
-        let _ = self.status_item.set_text(summary);
     }
 
     /// Hydrate initial settings from `GET /api/v1/settings` so `Paused` state
@@ -480,52 +679,37 @@ impl<R: Runtime> TrayUi<R> {
         let _ = self.on_event(link_up, "settings.changed", settings);
     }
 
-    /// Fold one forwarded event frame (bare payload, §4.3) and re-render only
-    /// the OS tray fields that changed. Returns whether the seat WAS remote.
+    /// Fold one forwarded event frame (bare payload, §4.3) and coalesce OS tray
+    /// updates onto the main thread. Returns whether the seat WAS remote.
     pub fn on_event(&self, link_up: bool, ty: &str, data: &serde_json::Value) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let was_remote = inner.fold.state(link_up) == TrayState::Remote;
-        if !inner.fold.apply(ty, data) {
-            return was_remote;
+        let (was_remote, schedule) = self.coalescer.on_event(link_up, ty, data);
+        if schedule {
+            self.dispatch_flush();
         }
-        if link_up {
-            inner.offline_reason = None;
-        }
-        let next = next_rendered_tray(&inner.fold, link_up, inner.offline_reason);
-        let diff = tray_render_diff(inner.last_rendered.as_ref(), &next);
-        if !diff.any() {
-            return was_remote;
-        }
-        inner.last_rendered = Some(next.clone());
-        drop(inner);
-        self.apply_diff(&diff, &next);
         was_remote
     }
 
     /// The SSE link changed state; offline masks a stale fold.
     pub fn on_link(&self, up: bool) {
-        self.on_link_detail(up, None);
+        if up {
+            self.on_link_detail(true, None);
+        } else {
+            self.set_offline(None);
+        }
+    }
+
+    pub fn set_offline(&self, reason: Option<crate::events::OfflineReason>) {
+        self.on_link_detail(false, reason);
     }
 
     /// The SSE link changed state with an optional structured offline reason.
     pub fn on_link_detail(&self, up: bool, reason: Option<crate::events::OfflineReason>) {
-        self.render(up, reason);
-    }
-
-    fn render(&self, link_up: bool, reason: Option<crate::events::OfflineReason>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.offline_reason = if link_up { None } else { reason };
-        let next = next_rendered_tray(&inner.fold, link_up, inner.offline_reason);
-        let diff = tray_render_diff(inner.last_rendered.as_ref(), &next);
-        if !diff.any() {
-            return;
+        if self.coalescer.on_link_detail(up, reason) {
+            self.dispatch_flush();
         }
-        inner.last_rendered = Some(next.clone());
-        drop(inner);
-        self.apply_diff(&diff, &next);
     }
 
-    fn apply_diff(&self, diff: &TrayDiff, next: &RenderedTray) {
+    fn apply_diff(&self, diff: &TrayDiff, next: &RenderedTray, autostart_opt: Option<bool>) {
         if diff.icon {
             let icon = match next.state {
                 TrayState::Local => &self.icon_local,
@@ -556,6 +740,9 @@ impl<R: Runtime> TrayUi<R> {
         if diff.reclaim_enabled {
             let menu_state = TrayMenuState::for_state(next.state, next.reclaim_enabled);
             let _ = self.reclaim_item.set_enabled(menu_state.reclaim_enabled);
+        }
+        if let Some(enabled) = autostart_opt {
+            let _ = self.autostart_item.set_text(autostart_label(enabled));
         }
     }
 }
@@ -595,13 +782,17 @@ pub fn report_tray_action_failure<R: Runtime>(app: &AppHandle<R>, action: &str, 
             "message": detail,
         }),
     );
-    use tauri_plugin_notification::NotificationExt;
-    let _ = app
-        .notification()
-        .builder()
-        .title("Tetherly")
-        .body(format!("{action}失败：{detail}"))
-        .show();
+    let notify_app = app.clone();
+    let body = format!("{action}失败：{detail}");
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = notify_app
+            .notification()
+            .builder()
+            .title("Tetherly")
+            .body(body)
+            .show();
+    });
 }
 
 fn autostart_label(enabled: bool) -> &'static str {
@@ -699,6 +890,8 @@ fn deliver_pending_nav<R: Runtime>(app: &AppHandle<R>) {
 
 fn present_existing_main<R: Runtime>(app: &AppHandle<R>, w: &tauri::WebviewWindow<R>) {
     tracing::info!("main window: show");
+    let was_visible = MAIN_VISIBLE.swap(true, Ordering::AcqRel);
+    MAIN_MINIMIZED.store(false, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     crate::traymac::show_macos_main(app, w);
     #[cfg(windows)]
@@ -710,6 +903,11 @@ fn present_existing_main<R: Runtime>(app: &AppHandle<R>, w: &tauri::WebviewWindo
         let _ = w.set_focus();
     }
     set_window_visible_cached(app, MAIN_LABEL, true);
+    if !was_visible {
+        if let Some(snap) = crate::events::latest_snapshot_event() {
+            let _ = app.emit_to(MAIN_LABEL, crate::events::EVENT_CHANNEL, snap);
+        }
+    }
     deliver_pending_nav(app);
 }
 
@@ -859,8 +1057,15 @@ fn build_tray_panel_off_handler<R: Runtime>(app: &AppHandle<R>) -> Option<tauri:
             let app_d = app_for_load.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(60)).await;
-                if PANEL_VISIBLE.load(Ordering::Acquire) {
-                    set_window_visible_cached(&app_d, TRAY_PANEL_LABEL, true);
+                if TRAY_VISIBLE.load(Ordering::Acquire) {
+                    emit_tray_visibility(&app_d, true);
+                    if !sync_tray_panel_dirty(&app_d) {
+                        if let Some(snap) = crate::events::latest_snapshot_event() {
+                            let _ =
+                                app_d.emit_to(TRAY_PANEL_LABEL, crate::events::EVENT_CHANNEL, snap);
+                        }
+                    }
+                    let _ = app_d.emit_to(TRAY_PANEL_LABEL, "tetherly://tray-shown", ());
                 }
             });
         }
@@ -914,7 +1119,7 @@ pub fn handle_panel_focus_loss<R: Runtime>(app: &AppHandle<R>) {
     let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) else {
         return;
     };
-    let visible = PANEL_VISIBLE.load(Ordering::Acquire);
+    let visible = TRAY_VISIBLE.load(Ordering::Acquire);
     let now = monotonic_now_ms();
     let last_show = LAST_PANEL_SHOW_MS.load(Ordering::SeqCst);
     if !should_hide_on_blur(visible, now, last_show, FOCUS_SETTLE_GRACE_MS) {
@@ -931,7 +1136,7 @@ pub fn handle_panel_focus_loss<R: Runtime>(app: &AppHandle<R>) {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 let app_m = app_recheck.clone();
                 let _ = app_recheck.run_on_main_thread(move || {
-                    if !PANEL_VISIBLE.load(Ordering::Acquire) {
+                    if !TRAY_VISIBLE.load(Ordering::Acquire) {
                         return;
                     }
                     if LAST_PANEL_SHOW_MS.load(Ordering::SeqCst) != show_stamp {
@@ -1080,15 +1285,19 @@ fn current_panel_height<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> f64 {
 fn show_panel_with_geometry<R: Runtime>(app: &AppHandle<R>, panel: &tauri::WebviewWindow<R>) {
     let h = current_panel_height(panel);
     let prev_show_ms = LAST_PANEL_SHOW_MS.swap(monotonic_now_ms(), Ordering::SeqCst);
-    set_window_visible_cached(app, TRAY_PANEL_LABEL, true);
+    let was_visible = TRAY_VISIBLE.swap(true, Ordering::AcqRel);
     if !MAIN_VISIBLE.load(Ordering::Acquire) {
         crate::traymac::set_policy_if_needed(app, true);
     }
     if !crate::traymac::show_macos_panel(panel, h) {
         PENDING_PANEL_H.store(h.to_bits(), Ordering::SeqCst);
         LAST_PANEL_SHOW_MS.store(prev_show_ms, Ordering::SeqCst);
-        set_window_visible_cached(app, TRAY_PANEL_LABEL, false);
+        TRAY_VISIBLE.store(was_visible, Ordering::Release);
         return;
+    }
+    if !was_visible {
+        emit_tray_visibility(app, true);
+        let _ = sync_tray_panel_dirty(app);
     }
     let _ = app.emit_to(TRAY_PANEL_LABEL, "tetherly://tray-shown", ());
 }
@@ -1128,7 +1337,7 @@ fn show_panel_with_geometry<R: Runtime>(
     );
 
     LAST_PANEL_SHOW_MS.store(monotonic_now_ms(), Ordering::SeqCst);
-    set_window_visible_cached(app, TRAY_PANEL_LABEL, true);
+    let was_visible = TRAY_VISIBLE.swap(true, Ordering::AcqRel);
 
     #[cfg(windows)]
     {
@@ -1153,11 +1362,15 @@ fn show_panel_with_geometry<R: Runtime>(
         let _ = panel.show();
         let _ = panel.set_focus();
     }
+    if !was_visible {
+        emit_tray_visibility(app, true);
+        let _ = sync_tray_panel_dirty(app);
+    }
     let _ = app.emit_to(TRAY_PANEL_LABEL, "tetherly://tray-shown", ());
 }
 
 fn hide_panel_window<R: Runtime>(app: &AppHandle<R>, panel: &tauri::WebviewWindow<R>) {
-    set_window_visible_cached(app, TRAY_PANEL_LABEL, false);
+    set_tray_panel_visible(app, false);
     #[cfg(windows)]
     {
         let _ = crate::traywin::hide_windows_tray_panel(panel);
@@ -1177,7 +1390,7 @@ pub fn resize_panel<R: Runtime>(app: &AppHandle<R>, height: f64) {
         PENDING_PANEL_H.store(h.to_bits(), Ordering::SeqCst);
         return;
     };
-    if !PANEL_VISIBLE.load(Ordering::Acquire) {
+    if !TRAY_VISIBLE.load(Ordering::Acquire) {
         PENDING_PANEL_H.store(h.to_bits(), Ordering::SeqCst);
         return;
     }
@@ -1187,7 +1400,7 @@ pub fn resize_panel<R: Runtime>(app: &AppHandle<R>, height: f64) {
     {
         let panel_m = panel.clone();
         let _ = app.run_on_main_thread(move || {
-            if !PANEL_VISIBLE.load(Ordering::Acquire) {
+            if !TRAY_VISIBLE.load(Ordering::Acquire) {
                 return;
             }
             crate::traymac::resize_macos_panel(&panel_m, h);
@@ -1198,7 +1411,7 @@ pub fn resize_panel<R: Runtime>(app: &AppHandle<R>, height: f64) {
         let app_m = app.clone();
         let panel_m = panel.clone();
         let _ = app.run_on_main_thread(move || {
-            if !PANEL_VISIBLE.load(Ordering::Acquire) {
+            if !TRAY_VISIBLE.load(Ordering::Acquire) {
                 return;
             }
             let Ok(pos) = panel_m.outer_position() else {
@@ -1261,12 +1474,12 @@ pub fn hide_tray_panel<R: Runtime>(app: &AppHandle<R>) {
     if let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) {
         #[cfg(target_os = "macos")]
         let visible =
-            PANEL_VISIBLE.load(Ordering::Acquire) || crate::traymac::is_macos_window_open(&panel);
+            TRAY_VISIBLE.load(Ordering::Acquire) || crate::traymac::is_macos_window_open(&panel);
         #[cfg(windows)]
-        let visible = PANEL_VISIBLE.load(Ordering::Acquire)
+        let visible = TRAY_VISIBLE.load(Ordering::Acquire)
             || crate::traywin::is_windows_window_visible(&panel);
         #[cfg(not(any(target_os = "macos", windows)))]
-        let visible = PANEL_VISIBLE.load(Ordering::Acquire) || panel.is_visible().unwrap_or(false);
+        let visible = TRAY_VISIBLE.load(Ordering::Acquire) || panel.is_visible().unwrap_or(false);
         if visible {
             hide_panel_window(app, &panel);
         }
@@ -1279,12 +1492,12 @@ pub fn hide_tray_panel_from_blur<R: Runtime>(app: &AppHandle<R>) {
     if let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) {
         #[cfg(target_os = "macos")]
         let visible =
-            PANEL_VISIBLE.load(Ordering::Acquire) || crate::traymac::is_macos_window_open(&panel);
+            TRAY_VISIBLE.load(Ordering::Acquire) || crate::traymac::is_macos_window_open(&panel);
         #[cfg(windows)]
-        let visible = PANEL_VISIBLE.load(Ordering::Acquire)
+        let visible = TRAY_VISIBLE.load(Ordering::Acquire)
             || crate::traywin::is_windows_window_visible(&panel);
         #[cfg(not(any(target_os = "macos", windows)))]
-        let visible = PANEL_VISIBLE.load(Ordering::Acquire) || panel.is_visible().unwrap_or(false);
+        let visible = TRAY_VISIBLE.load(Ordering::Acquire) || panel.is_visible().unwrap_or(false);
         if visible {
             LAST_BLUR_HIDE_MS.store(monotonic_now_ms(), Ordering::SeqCst);
             hide_panel_window(app, &panel);
@@ -1373,7 +1586,7 @@ pub fn toggle_panel<R: Runtime>(
     #[cfg(windows)]
     let visible = crate::traywin::is_windows_window_visible(&panel);
     #[cfg(not(any(target_os = "macos", windows)))]
-    let visible = PANEL_VISIBLE.load(Ordering::Acquire) && panel.is_visible().unwrap_or(false);
+    let visible = TRAY_VISIBLE.load(Ordering::Acquire) && panel.is_visible().unwrap_or(false);
 
     let focused = is_panel_actually_focused(&panel);
 
@@ -1554,5 +1767,109 @@ mod tests {
         // Rebuilding the main window resets `loaded = false` cleanly.
         super::reset_nav_loaded_in(&loaded, &pending);
         assert!(!loaded.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn tray_coalescer_batches_burst_to_latest_state_and_cancels_noops() {
+        let initial = RenderedTray {
+            state: TrayState::Offline,
+            tooltip: TrayState::Offline.tooltip(None),
+            status_text: "daemon 未连接".to_string(),
+            reclaim_enabled: false,
+        };
+        let c = super::TrayCoalescer::new(initial.clone(), false);
+
+        // Burst of transitions schedules only ONE main-thread flush.
+        assert!(c.on_link_detail(true, None));
+        let (was_remote, sched2) = c.on_event(
+            true,
+            "input.changed",
+            &serde_json::json!({"seat": "remote", "peer": "d1"}),
+        );
+        assert!(!was_remote);
+        assert!(!sched2, "already scheduled");
+        let (was_remote2, sched3) = c.on_event(
+            true,
+            "input.changed",
+            &serde_json::json!({"seat": "local", "peer": null}),
+        );
+        assert!(was_remote2);
+        assert!(!sched3, "still coalesced into pending flush");
+
+        let mut applies = 0usize;
+        let mut applied_state = None;
+        let re = c.flush_with(|_diff, next, _auto| {
+            applies += 1;
+            applied_state = Some(next.clone());
+        });
+        assert!(!re);
+        assert_eq!(applies, 1, "burst must apply only once");
+        assert_eq!(applied_state.unwrap().state, TrayState::Local);
+
+        // Round-trip Remote -> Local before flush executes applies zero diffs.
+        assert!(
+            c.on_event(
+                true,
+                "input.changed",
+                &serde_json::json!({"seat": "remote", "peer": "d1"}),
+            )
+            .1
+        );
+        assert!(
+            !c.on_event(
+                true,
+                "input.changed",
+                &serde_json::json!({"seat": "local", "peer": null}),
+            )
+            .1
+        );
+        let mut round_trip_applies = 0usize;
+        assert!(!c.flush_with(|_, _, _| round_trip_applies += 1));
+        assert_eq!(round_trip_applies, 0);
+    }
+
+    #[test]
+    fn tray_coalescer_handles_mid_apply_update_reentrancy_and_error_overwrite() {
+        let initial = RenderedTray {
+            state: TrayState::Local,
+            tooltip: TrayState::Local.tooltip(None),
+            status_text: "键鼠在本机".to_string(),
+            reclaim_enabled: false,
+        };
+        let c = super::TrayCoalescer::new(initial, false);
+
+        assert!(c.show_action_error("同步剪贴板失败"));
+        let mut seen_statuses = Vec::new();
+        let mut reentrant_result = false;
+        assert!(!c.flush_with(|diff, next, _| {
+            assert!(diff.status_text);
+            seen_statuses.push(next.status_text.clone());
+            // Re-entrant flush while applying must not deadlock; returns `true` to reschedule.
+            reentrant_result = c.flush_with(|_, _, _| {});
+            // Producer updating desired state mid-apply arms a fresh follow-up flush.
+            assert!(c.set_autostart_label(true));
+            assert!(
+                !c.on_event(
+                    true,
+                    "input.changed",
+                    &serde_json::json!({"seat": "local", "peer": null}),
+                )
+                .1
+            );
+        }));
+        assert!(reentrant_result);
+        assert_eq!(seen_statuses, vec!["同步剪贴板失败".to_string()]);
+
+        let mut follow_up_auto = None;
+        assert!(!c.flush_with(|diff, next, auto| {
+            assert!(diff.status_text);
+            seen_statuses.push(next.status_text.clone());
+            follow_up_auto = auto;
+        }));
+        assert_eq!(
+            seen_statuses,
+            vec!["同步剪贴板失败".to_string(), "键鼠在本机".to_string()]
+        );
+        assert_eq!(follow_up_auto, Some(true));
     }
 }

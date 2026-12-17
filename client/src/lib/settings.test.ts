@@ -530,4 +530,72 @@ describe("settings page", () => {
     const { get } = await import("svelte/store");
     await waitFor(() => expect(get(toasts).some((m) => m.type === "error" && m.message.includes("api.token"))).toBe(true));
   });
+
+  it("queues a follow-up update GET when update_status_changed arrives while initial fetch is in flight", async () => {
+    let resolveInitial!: (v: unknown) => void;
+    let callCount = 0;
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/system/update") {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((resolve) => {
+            resolveInitial = resolve;
+          });
+        }
+        return {
+          repo: "dengyie/tetherly",
+          current_version: "0.6.5",
+          phase: "ready",
+          auto_check: true,
+          auto_install: true,
+          check_interval_secs: 21600,
+          can_self_update: true,
+          update_available: true,
+          latest_tag: "v0.6.6",
+          latest_version: "0.6.6",
+          active_asset: "tetherly-windows-x86_64.exe",
+        };
+      }
+      return {};
+    });
+
+    render(Settings, { data: settings(), api: new Api(t), transport: t });
+    await fireEvent.click(screen.getByRole("tab", { name: /维护与更新/ }));
+    await waitFor(() =>
+      expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/system/update")).toHaveLength(1),
+    );
+
+    // Event arrives BEFORE initial GET finishes (updateStatus is still null & updateLoading is true)
+    t.emit({
+      id: 1,
+      type: "diagnostic",
+      data: {
+        kind: "update_status_changed",
+        payload: {
+          phase: "downloading",
+          latest_tag: "v0.6.6",
+          latest_version: "0.6.6",
+          update_available: true,
+        },
+      },
+    });
+
+    // Resolve initial GET with stale state -> pendingUpdateRefresh must fire follow-up GET!
+    resolveInitial({
+      repo: "dengyie/tetherly",
+      current_version: "0.6.5",
+      phase: "idle",
+      auto_check: true,
+      auto_install: true,
+      check_interval_secs: 21600,
+      can_self_update: true,
+      update_available: false,
+    });
+
+    await waitFor(() =>
+      expect(t.calls.filter((c) => c.method === "GET" && c.path === "/api/v1/system/update")).toHaveLength(2),
+    );
+    expect(await screen.findByText("最新 v0.6.6")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /立即更新到 v0\.6\.6/ })).toBeTruthy();
+  });
 });

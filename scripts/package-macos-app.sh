@@ -342,6 +342,12 @@ CURLCFG
         sleep 0.25
     done
     if [ -z "$daemon_stopped" ]; then
+        LAUNCHD_PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+        if [ -f "$LAUNCHD_PLIST" ]; then
+            launchctl bootstrap "gui/$(id -u)" "$LAUNCHD_PLIST" >/dev/null 2>&1 || true
+        elif [ -x "$APP_DIR/Contents/MacOS/Tetherly" ]; then
+            "$APP_DIR/Contents/MacOS/Tetherly" service install >/dev/null 2>&1 || true
+        fi
         echo "Error: previous daemon did not stop within 5s — aborting so the" >&2
         echo "       running binary is not truncated. Kill it manually and retry." >&2
         exit 1

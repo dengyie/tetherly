@@ -79,7 +79,6 @@ struct MacPanelHost {
 }
 
 struct DismissWatchers {
-    mouse_monitor: Option<Retained<AnyObject>>,
     resign_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     resign_key_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     workspace_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
@@ -91,11 +90,7 @@ impl Drop for DismissWatchers {
         if MainThreadMarker::new().is_none() {
             return;
         }
-        if let Some(ref monitor) = self.mouse_monitor {
-            unsafe {
-                NSEvent::removeMonitor(monitor);
-            }
-        }
+        detach_mouse_monitor();
         unsafe {
             let center = NSNotificationCenter::defaultCenter();
             center.removeObserver(self.resign_observer.as_ref());
@@ -108,11 +103,22 @@ impl Drop for DismissWatchers {
     }
 }
 
+struct MouseMonitorGuard(Retained<AnyObject>);
+
+impl Drop for MouseMonitorGuard {
+    fn drop(&mut self) {
+        if MainThreadMarker::new().is_some() {
+            unsafe { NSEvent::removeMonitor(&self.0) };
+        }
+    }
+}
+
 thread_local! {
     static STATUS_ITEM: RefCell<Option<Retained<NSStatusItem>>> = const { RefCell::new(None) };
     static OPEN_ANCHOR: RefCell<Option<NSRect>> = const { RefCell::new(None) };
     static TRAY_PANEL: RefCell<Option<MacPanelHost>> = const { RefCell::new(None) };
     static WATCHERS: RefCell<Option<DismissWatchers>> = const { RefCell::new(None) };
+    static MOUSE_MONITOR: RefCell<Option<MouseMonitorGuard>> = const { RefCell::new(None) };
 }
 
 fn ns_rect_to_appkit(r: NSRect) -> AppKitRect {
@@ -177,15 +183,11 @@ pub fn register_status_item(item: Retained<NSStatusItem>) {
     });
 }
 
-/// Install macOS global mouse-down monitor + app deactivation observers once on
-/// the main thread so Tetherly's tray panel immediately dismisses behind other
-/// non-activating floating panels (e.g. Magpie) or when another app activates.
-pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let already_installed = WATCHERS.with(|w| w.borrow().is_some());
-    if already_installed {
+/// Register the global outside-click mouse-down monitor on demand while the
+/// macOS tray panel is shown. Idempotent on the main thread.
+fn attach_mouse_monitor<R: Runtime>(app: &AppHandle<R>, _mtm: MainThreadMarker) {
+    let already_attached = MOUSE_MONITOR.with(|slot| slot.borrow().is_some());
+    if already_attached {
         return;
     }
 
@@ -217,7 +219,42 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
     });
     let mask =
         NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
-    let mouse_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &mouse_block);
+    let Some(monitor) =
+        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &mouse_block)
+    else {
+        return;
+    };
+    let prev = MOUSE_MONITOR.with(|slot| slot.borrow_mut().replace(MouseMonitorGuard(monitor)));
+    drop(prev);
+}
+
+/// Remove any active global outside-click mouse monitor when the tray panel
+/// hides. Idempotent and leak-free on the main thread.
+fn detach_mouse_monitor() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let _ = MOUSE_MONITOR.try_with(|slot| {
+        if let Ok(mut s) = slot.try_borrow_mut() {
+            let prev = s.take();
+            drop(s);
+            drop(prev);
+        }
+    });
+}
+
+/// Install macOS app/window deactivation + screen parameter observers once on
+/// the main thread. The global mouse-down monitor is attached on demand in
+/// [`show_macos_panel`] and detached in [`hide_macos_panel`] so hidden tray
+/// panels never incur global event tap overhead.
+pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let already_installed = WATCHERS.with(|w| w.borrow().is_some());
+    if already_installed {
+        return;
+    }
 
     let main_queue = NSOperationQueue::mainQueue();
     let center = NSNotificationCenter::defaultCenter();
@@ -304,7 +341,6 @@ pub fn install_macos_dismiss_watchers<R: Runtime>(app: &AppHandle<R>) {
     let _ = mtm;
     WATCHERS.with(|w| {
         *w.borrow_mut() = Some(DismissWatchers {
-            mouse_monitor,
             resign_observer,
             resign_key_observer,
             workspace_observer,
@@ -583,6 +619,7 @@ pub fn is_macos_panel_key_or_front<R: Runtime>(_panel: &tauri::WebviewWindow<R>)
 /// without hiding the entire `NSApplication`.
 pub fn hide_macos_panel<R: Runtime>(app: &AppHandle<R>, _panel: &tauri::WebviewWindow<R>) {
     if MainThreadMarker::new().is_some() {
+        detach_mouse_monitor();
         TRAY_PANEL.with(|slot| {
             if let Some(host) = slot.borrow().as_ref() {
                 host.panel.orderOut(None);
@@ -590,6 +627,10 @@ pub fn hide_macos_panel<R: Runtime>(app: &AppHandle<R>, _panel: &tauri::WebviewW
         });
     } else {
         let _ = app.run_on_main_thread(move || {
+            if crate::trayui::is_tray_panel_visible() {
+                return;
+            }
+            detach_mouse_monitor();
             TRAY_PANEL.with(|slot| {
                 if let Some(host) = slot.borrow().as_ref() {
                     host.panel.orderOut(None);
@@ -678,6 +719,8 @@ pub fn show_macos_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>, logical_h: 
         let wv_resp: &NSResponder = &webview;
         let _ = ns_panel.makeFirstResponder(Some(wv_resp));
     }
+    install_macos_dismiss_watchers(panel.app_handle());
+    attach_mouse_monitor(panel.app_handle(), mtm);
     tracing::info!(
         x = frame.x,
         y = frame.y,
