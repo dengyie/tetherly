@@ -9,9 +9,10 @@ import TetherlyIOSCore
 /// breaks another active consumer and session IPC never runs under consumer locks.
 internal enum TetherlyAudioSessionCoordinator {
     static let remoteDesktopClientID = "remote-desktop-audio"
+    static let locateAlertClientID = "locate-alert"
 
     private final class CoordinatorState {
-        var activeClients = Set<String>()
+        var clientPlaybackRequirements: [String: Bool] = [:]
     }
 
     private static let queue = DispatchQueue(
@@ -20,37 +21,45 @@ internal enum TetherlyAudioSessionCoordinator {
     )
     private static let state = CoordinatorState()
 
-    static func activate(client: String, completion: (@Sendable () -> Void)? = nil) {
+    static func activate(
+        client: String,
+        requiresPlayback: Bool = true,
+        completion: (@Sendable () -> Void)? = nil
+    ) {
         queue.async {
-            state.activeClients.insert(client)
-            configureAndActivateSession()
+            state.clientPlaybackRequirements[client] = requiresPlayback
+            configureAndActivateSession(requiresPlayback: state.clientPlaybackRequirements.values.contains(true))
             completion?()
         }
     }
 
     static func reactivateIfNeeded(client: String, completion: (@Sendable () -> Void)? = nil) {
         queue.async {
-            guard state.activeClients.contains(client) else { return }
-            configureAndActivateSession()
+            guard state.clientPlaybackRequirements[client] != nil else { return }
+            configureAndActivateSession(requiresPlayback: state.clientPlaybackRequirements.values.contains(true))
             completion?()
         }
     }
 
     static func deactivate(client: String) {
         queue.async {
-            state.activeClients.remove(client)
-            guard state.activeClients.isEmpty else { return }
-            try? AVAudioSession.sharedInstance().setActive(
-                false,
-                options: .notifyOthersOnDeactivation
-            )
+            state.clientPlaybackRequirements.removeValue(forKey: client)
+            if state.clientPlaybackRequirements.isEmpty {
+                try? AVAudioSession.sharedInstance().setActive(
+                    false,
+                    options: .notifyOthersOnDeactivation
+                )
+            } else {
+                configureAndActivateSession(requiresPlayback: state.clientPlaybackRequirements.values.contains(true))
+            }
         }
     }
 
-    private static func configureAndActivateSession() {
+    private static func configureAndActivateSession(requiresPlayback: Bool) {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            let category: AVAudioSession.Category = requiresPlayback ? .playback : .ambient
+            try session.setCategory(category, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
             // Audio playback/keepalive is best-effort; video stream continues unaffected if unavailable.

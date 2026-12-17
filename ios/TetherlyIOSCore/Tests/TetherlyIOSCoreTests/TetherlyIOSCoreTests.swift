@@ -2068,4 +2068,355 @@ final class TetherlyIOSCoreTests: XCTestCase {
             AutoConnectPolicy.requiresAuthPinRecovery(errorMessage: "bad PIN: must be 8 digits")
         )
     }
+
+    // MARK: - Wave 6 Desktop -> Mobile Parity (Handoff, Media State, Locate)
+
+    func testValidatedWebURLAcceptsSafeAndRejectsUnsafeInputs() {
+        let httpsUrl = validatedWebURL("  HTTPS://Example.COM:8443/docs?page=1#top  ")
+        XCTAssertEqual(httpsUrl?.scheme, "https")
+        XCTAssertEqual(httpsUrl?.host, "Example.COM")
+        XCTAssertEqual(httpsUrl?.port, 8443)
+
+        let httpIp = validatedWebURL("http://192.168.1.50:8080/status")
+        XCTAssertEqual(httpIp?.scheme, "http")
+        XCTAssertEqual(httpIp?.host, "192.168.1.50")
+
+        let ipv6Url = validatedWebURL("https://[::1]:8443/ok")
+        XCTAssertNotNil(ipv6Url)
+        XCTAssertEqual(ipv6Url?.scheme, "https")
+
+        let unicodeUrl = validatedWebURL("https://example.com/搜索?q=测试")
+        XCTAssertNotNil(unicodeUrl)
+        XCTAssertEqual(unicodeUrl?.scheme, "https")
+
+        let rejected = [
+            "",
+            "   \n\t ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "tetherly://pair?addrs=192.168.1.10&pin=12345678",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "ftp://example.com/file.zip",
+            "example.com/no-scheme",
+            "https://",
+            "https:///missing-host",
+            "https://user:pass@example.com/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://example.com/../etc/passwd",
+            "https://example.com/has space",
+            "https://example.com/\r\nInjected:1",
+            "https://example.com/\u{0000}nul",
+            "https://example.com/\u{007F}del",
+            "https://example.com\\backslash",
+            "https://example.com:0/",
+            "https://example.com:70000/",
+            "https://example.com/" + String(repeating: "a", count: 4096)
+        ]
+        for raw in rejected {
+            XCTAssertNil(validatedWebURL(raw), "Expected rejection for: \(raw)")
+        }
+    }
+
+    func testParseReceivedHandoffsAndInboxPolicy() throws {
+        XCTAssertEqual(parseReceivedHandoffs(""), [])
+        XCTAssertEqual(parseReceivedHandoffs("   \n "), [])
+        XCTAssertEqual(parseReceivedHandoffs("[]"), [])
+        XCTAssertEqual(parseReceivedHandoffs("{not-json"), [])
+        XCTAssertEqual(parseReceivedHandoffs("{\"id\":\"not-array\"}"), [])
+
+        let mixedJson = """
+        [
+          {
+            "id": "ho-bad-js",
+            "url": "javascript:alert(1)",
+            "title": "Evil JS",
+            "auto_open": true,
+            "received_ms": 100
+          },
+          {
+            "id": "ho-bad-file",
+            "url": "file:///etc/passwd",
+            "title": "Local File",
+            "auto_open": true,
+            "received_ms": 101
+          },
+          {
+            "id": "ho-bad-tetherly",
+            "url": "tetherly://pair?pin=12345678",
+            "title": "Internal Scheme",
+            "auto_open": true,
+            "received_ms": 102
+          },
+          {
+            "id": "ho-1",
+            "url": "https://example.com/article",
+            "title": "  Article Title\\u0000  ",
+            "auto_open": false,
+            "received_ms": 1000
+          },
+          {
+            "id": "ho-2",
+            "url": "http://192.168.1.20:3000/app",
+            "title": "",
+            "auto_open": true,
+            "received_ms": 2000
+          }
+        ]
+        """
+
+        let parsed = parseReceivedHandoffs(mixedJson)
+        XCTAssertEqual(parsed.count, 2)
+        XCTAssertEqual(parsed[0].id, "ho-1")
+        XCTAssertEqual(parsed[0].title, "Article Title")
+        XCTAssertFalse(parsed[0].autoOpen)
+        XCTAssertEqual(parsed[0].receivedMs, 1000)
+        XCTAssertNotNil(parsed[0].validatedURL)
+
+        XCTAssertEqual(parsed[1].id, "ho-2")
+        XCTAssertEqual(parsed[1].displayTitle, "192.168.1.20")
+        XCTAssertTrue(parsed[1].autoOpen)
+
+        // Codable round-trip
+        let reencoded = try JSONEncoder().encode(parsed)
+        let redecoded = try JSONDecoder().decode([ReceivedHandoff].self, from: reencoded)
+        XCTAssertEqual(redecoded, parsed)
+
+        // Policy: foreground auto-open once per ID, background deferral, banner dismiss
+        var policy = HandoffInboxPolicy()
+        let firstAutoOpen = policy.ingest(parsed, isAppActive: true)
+        XCTAssertEqual(firstAutoOpen?.id, "ho-2")
+        XCTAssertEqual(policy.recentHandoffs.map(\.id), ["ho-2", "ho-1"])
+        XCTAssertEqual(policy.activeBanner?.id, "ho-2")
+
+        // Re-ingesting same ho-2 ID must NOT auto-open again
+        let duplicateAutoOpen = policy.ingest([parsed[1]], isAppActive: true)
+        XCTAssertNil(duplicateAutoOpen)
+
+        // Background arrival defers auto-open until active
+        let bgItem = ReceivedHandoff(
+            id: "ho-3",
+            url: "https://example.org/bg",
+            title: "Background",
+            autoOpen: true,
+            receivedMs: 3000
+        )
+        XCTAssertNil(policy.ingest([bgItem], isAppActive: false))
+        XCTAssertNil(policy.takePendingAutoOpenIfActive(false))
+        XCTAssertEqual(policy.takePendingAutoOpenIfActive(true)?.id, "ho-3")
+        XCTAssertNil(policy.takePendingAutoOpenIfActive(true))
+
+        policy.dismissBanner(id: "ho-3")
+        XCTAssertNil(policy.activeBanner)
+
+        policy.clearSessionState(keepAutoOpenHistory: true)
+        XCTAssertTrue(policy.recentHandoffs.isEmpty)
+        XCTAssertNil(policy.activeBanner)
+        XCTAssertNil(policy.ingest([bgItem], isAppActive: true))
+    }
+
+    func testParseRemoteMediaStateValidEmptyMalformedAndClamping() throws {
+        XCTAssertNil(parseRemoteMediaState(""))
+        XCTAssertNil(parseRemoteMediaState("   \n\t "))
+        XCTAssertNil(parseRemoteMediaState("null"))
+        XCTAssertNil(parseRemoteMediaState("{}"))
+        XCTAssertNil(parseRemoteMediaState("[]"))
+        XCTAssertNil(parseRemoteMediaState("{not-json"))
+
+        let playingJson = """
+        {
+          "player_id": "spotify",
+          "title": "Track One",
+          "artist": "The Artist",
+          "album": "Greatest Hits",
+          "state": "playing",
+          "position_ms": 45000,
+          "duration_ms": 180000,
+          "volume_percent": 73,
+          "muted": false,
+          "can_play_pause": true,
+          "can_next": true,
+          "can_previous": false,
+          "can_seek": true,
+          "updated_ms": 555000
+        }
+        """
+        let media = parseRemoteMediaState(playingJson)
+        XCTAssertNotNil(media)
+        XCTAssertEqual(media?.playerId, "spotify")
+        XCTAssertEqual(media?.title, "Track One")
+        XCTAssertEqual(media?.artist, "The Artist")
+        XCTAssertEqual(media?.album, "Greatest Hits")
+        XCTAssertEqual(media?.state, .playing)
+        XCTAssertEqual(media?.positionMs, 45_000)
+        XCTAssertEqual(media?.durationMs, 180_000)
+        XCTAssertEqual(media?.volumePercent, 73)
+        XCTAssertEqual(media?.muted, false)
+        XCTAssertEqual(media?.canPlayPause, true)
+        XCTAssertEqual(media?.canNext, true)
+        XCTAssertEqual(media?.canPrevious, false)
+        XCTAssertEqual(media?.canSeek, true)
+        XCTAssertEqual(media?.updatedMs, 555_000)
+        XCTAssertEqual(media?.progressFraction ?? -1, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(media?.subtitleSummary, "The Artist · Greatest Hits")
+        XCTAssertEqual(RemoteMediaState.formatTimestampMs(45_000), "0:45")
+        XCTAssertEqual(RemoteMediaState.formatTimestampMs(3_665_000), "1:01:05")
+
+        // Codable round-trip
+        let encoded = try JSONEncoder().encode(media)
+        let decoded = try JSONDecoder().decode(RemoteMediaState.self, from: encoded)
+        XCTAssertEqual(decoded, media)
+
+        // Clamping & fallback handling
+        let edgeJson = """
+        {
+          "player_id": "vlc",
+          "title": "Edge\\nTrack\\u0000",
+          "state": "buffering_unknown",
+          "position_ms": 999999,
+          "duration_ms": 120000,
+          "volume_percent": 250,
+          "muted": true,
+          "can_play_pause": false,
+          "can_next": false,
+          "can_previous": false
+        }
+        """
+        let clamped = parseRemoteMediaState(edgeJson)
+        XCTAssertEqual(clamped?.title, "EdgeTrack")
+        XCTAssertEqual(clamped?.state, .stopped)
+        XCTAssertEqual(clamped?.positionMs, 120_000)
+        XCTAssertEqual(clamped?.volumePercent, 100)
+        XCTAssertEqual(clamped?.muted, true)
+        XCTAssertEqual(clamped?.canPlayPause, false)
+        XCTAssertEqual(clamped?.canNext, false)
+        XCTAssertEqual(clamped?.canPrevious, false)
+
+        let negativeVolPaused = """
+        {
+          "state": "PAUSED",
+          "volume_percent": -12,
+          "position_ms": 30000,
+          "duration_ms": 0
+        }
+        """
+        let paused = parseRemoteMediaState(negativeVolPaused)
+        XCTAssertEqual(paused?.state, .paused)
+        XCTAssertEqual(paused?.volumePercent, 0)
+        XCTAssertEqual(paused?.positionMs, 30_000)
+        XCTAssertEqual(paused?.progressFraction, 0.0)
+    }
+
+    func testParseLocateEventsAndAlertPolicy() throws {
+        XCTAssertEqual(parseLocateEvents(""), [])
+        XCTAssertEqual(parseLocateEvents("  "), [])
+        XCTAssertEqual(parseLocateEvents("[]"), [])
+        XCTAssertEqual(parseLocateEvents("{bad"), [])
+        XCTAssertEqual(parseLocateEvents("{\"kind\":\"start\"}"), [])
+
+        let eventsJson = """
+        [
+          {
+            "kind": "future_unknown",
+            "request_id": "ignored"
+          },
+          {
+            "kind": "start",
+            "request_id": "loc-1",
+            "duration_secs": 30,
+            "override_silent": true,
+            "message": "Where is my iPhone?",
+            "received_ms": 1001
+          },
+          {
+            "kind": "stop",
+            "request_id": "loc-1",
+            "received_ms": 1002
+          },
+          {
+            "kind": "start",
+            "request_id": "loc-2",
+            "duration_secs": 300,
+            "override_silent": false,
+            "message": "",
+            "received_ms": 1003
+          }
+        ]
+        """
+
+        let events = parseLocateEvents(eventsJson)
+        XCTAssertEqual(events.count, 3)
+        XCTAssertEqual(
+            events[0],
+            .start(
+                requestId: "loc-1",
+                durationSecs: 30,
+                overrideSilent: true,
+                message: "Where is my iPhone?",
+                receivedMs: 1001
+            )
+        )
+        XCTAssertEqual(events[1], .stop(requestId: "loc-1", receivedMs: 1002))
+        XCTAssertEqual(
+            events[2],
+            .start(
+                requestId: "loc-2",
+                durationSecs: 300,
+                overrideSilent: false,
+                message: "",
+                receivedMs: 1003
+            )
+        )
+
+        // Codable round-trip
+        let encoded = try JSONEncoder().encode(events)
+        let decoded = try JSONDecoder().decode([LocateEvent].self, from: encoded)
+        XCTAssertEqual(decoded, events)
+
+        // Policy evaluation & clamping
+        var policy = LocateAlertPolicy()
+        XCTAssertEqual(LocateAlertPolicy.clampDurationSecs(0), 1)
+        XCTAssertEqual(LocateAlertPolicy.clampDurationSecs(25), 25)
+        XCTAssertEqual(LocateAlertPolicy.clampDurationSecs(300), 60)
+
+        let decision1 = policy.apply([events[0]])
+        XCTAssertEqual(
+            decision1,
+            .start(ActiveLocateAlertState(
+                requestId: "loc-1",
+                durationSecs: 30,
+                overrideSilent: true,
+                message: "Where is my iPhone?",
+                receivedMs: 1001
+            ))
+        )
+
+        // Mismatched stop request ID should NOT stop loc-1
+        XCTAssertEqual(policy.apply([.stop(requestId: "loc-other", receivedMs: 1005)]), .none)
+        XCTAssertNotNil(policy.activeAlert)
+
+        // Matching stop stops loc-1
+        XCTAssertEqual(policy.apply([events[1]]), .stop)
+        XCTAssertNil(policy.activeAlert)
+
+        // Clamped duration (300 -> 60) & wildcard stop ("")
+        let decision2 = policy.apply([events[2]])
+        guard case .start(let active2) = decision2 else {
+            XCTFail("Expected .start decision")
+            return
+        }
+        XCTAssertEqual(active2.durationSecs, 60)
+        XCTAssertEqual(active2.displayMessage, "桌面端正在响铃查找此设备")
+        XCTAssertEqual(policy.apply([.stop(requestId: "", receivedMs: 2000)]), .stop)
+        XCTAssertNil(policy.activeAlert)
+
+        // Start followed immediately by stop in single batch from idle yields .none
+        XCTAssertEqual(policy.apply([events[0], events[1]]), .none)
+        XCTAssertNil(policy.activeAlert)
+
+        // Manual stop
+        _ = policy.apply([events[0]])
+        XCTAssertTrue(policy.stop())
+        XCTAssertFalse(policy.stop())
+    }
 }
