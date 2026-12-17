@@ -45,6 +45,8 @@ public struct MainHubView: View {
     @State private var dismissedTransferKeys: Set<String> = []
     @State private var isLaunchingRemoteDesktop = false
     @State private var showFileImporter = false
+    @State private var isStagingOutboundFiles = false
+    @State private var stagingProgressText: String?
     @State private var fileSendFeedback: String?
     @State private var fileSendFeedbackIsError = false
     @State private var handoffUrlInput = ""
@@ -450,7 +452,18 @@ public struct MainHubView: View {
             } label: {
                 Label("发送文件到桌面", systemImage: "arrow.up.doc")
             }
-            .disabled(bridge.connectionState != .connected)
+            .disabled(bridge.connectionState != .connected || isStagingOutboundFiles)
+
+            if isStagingOutboundFiles {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(stagingProgressText ?? "正在准备发送文件...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
 
             if let fileSendFeedback, !fileSendFeedback.isEmpty {
                 Text(fileSendFeedback)
@@ -670,8 +683,10 @@ public struct MainHubView: View {
                     Button {
                         let err = bridge.attachHost(host, pin: "")
                         if !err.isEmpty {
-                            pinPromptInput = ""
-                            pinPromptHost = host
+                            if AutoConnectPolicy.requiresAuthPinRecovery(errorMessage: err) {
+                                pinPromptInput = ""
+                                pinPromptHost = host
+                            }
                             actionFeedback = err
                         } else {
                             actionFeedback = nil
@@ -1181,43 +1196,58 @@ public struct MainHubView: View {
             fileSendFeedbackIsError = true
             fileSendFeedback = "选择文件失败: \(error.localizedDescription)"
         case .success(let urls):
-            guard !urls.isEmpty else { return }
-            var sentCount = 0
-            var lastSuccessName = ""
-            var failures: [(name: String, error: String)] = []
-            for url in urls {
-                let res = bridge.sendFile(url: url)
-                if res.ok {
-                    sentCount += 1
-                    lastSuccessName = url.lastPathComponent
-                } else {
-                    let errText = res.error.trimmingCharacters(in: .whitespacesAndNewlines)
-                    failures.append((
-                        name: url.lastPathComponent,
-                        error: errText.isEmpty ? "未知错误" : errText
-                    ))
+            guard !urls.isEmpty, !isStagingOutboundFiles else { return }
+            isStagingOutboundFiles = true
+            fileSendFeedbackIsError = false
+            fileSendFeedback = nil
+            let totalCount = urls.count
+            Task { @MainActor in
+                defer {
+                    isStagingOutboundFiles = false
+                    stagingProgressText = nil
                 }
-            }
-            if failures.isEmpty {
-                fileSendFeedbackIsError = false
-                fileSendFeedback = nil
-                if sentCount == 1 {
-                    showToast("已开始发送: \(lastSuccessName)")
-                } else {
-                    showToast("已开始发送 \(sentCount) 个文件")
+                var sentCount = 0
+                var lastSuccessName = ""
+                var failures: [(name: String, error: String)] = []
+                for (index, url) in urls.enumerated() {
+                    if totalCount > 1 {
+                        stagingProgressText = "正在准备文件 (\(index + 1)/\(totalCount)): \(url.lastPathComponent)"
+                    } else {
+                        stagingProgressText = "正在准备文件: \(url.lastPathComponent)"
+                    }
+                    let res = await bridge.sendFile(url: url)
+                    if res.ok {
+                        sentCount += 1
+                        lastSuccessName = url.lastPathComponent
+                    } else {
+                        let errText = res.error.trimmingCharacters(in: .whitespacesAndNewlines)
+                        failures.append((
+                            name: url.lastPathComponent,
+                            error: errText.isEmpty ? "未知错误" : errText
+                        ))
+                    }
                 }
-            } else if sentCount == 0 {
-                let first = failures[0]
-                fileSendFeedbackIsError = true
-                if failures.count == 1 {
-                    fileSendFeedback = "发送失败 (\(first.name)): \(first.error)"
+                if failures.isEmpty {
+                    fileSendFeedbackIsError = false
+                    fileSendFeedback = nil
+                    if sentCount == 1 {
+                        showToast("已开始发送: \(lastSuccessName)")
+                    } else {
+                        showToast("已开始发送 \(sentCount) 个文件")
+                    }
+                } else if sentCount == 0 {
+                    let first = failures[0]
+                    fileSendFeedbackIsError = true
+                    if failures.count == 1 {
+                        fileSendFeedback = "发送失败 (\(first.name)): \(first.error)"
+                    } else {
+                        fileSendFeedback = "\(failures.count) 个文件发送失败，首个错误 (\(first.name)): \(first.error)"
+                    }
                 } else {
-                    fileSendFeedback = "\(failures.count) 个文件发送失败，首个错误 (\(first.name)): \(first.error)"
+                    let first = failures[0]
+                    fileSendFeedbackIsError = true
+                    fileSendFeedback = "已发送 \(sentCount) 个，\(failures.count) 个失败 (\(first.name)): \(first.error)"
                 }
-            } else {
-                let first = failures[0]
-                fileSendFeedbackIsError = true
-                fileSendFeedback = "已发送 \(sentCount) 个，\(failures.count) 个失败 (\(first.name)): \(first.error)"
             }
         }
     }
@@ -1471,6 +1501,7 @@ private struct PairImportSheet: View {
     @State private var parseMessage: String?
     @State private var parseIsError = false
     @State private var showQRScanner = false
+    @State private var showRelayToken = false
 
     private var parsedRelayTransport: RelayTransportKind? {
         let clean = relayServer.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1481,122 +1512,151 @@ private struct PairImportSheet: View {
         return nil
     }
 
+    private var hasRelayToken: Bool {
+        !relayToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || PairUriClassifier.containsRelayTokenParameter(uriDraft)
+    }
+
+    private var isPlaintextRelayWithToken: Bool {
+        hasRelayToken && parsedRelayTransport == .plaintext
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    TextField("tetherly://pair?addrs=...&port=45717&pin=...", text: $uriDraft, axis: .vertical)
-                        .lineLimit(2...4)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    HStack(spacing: 12) {
-                        Button("从剪贴板粘贴") {
-                            if let clip = UIPasteboard.general.string {
-                                uriDraft = clip
-                                parseDraftUri()
-                            }
-                        }
-                        .buttonStyle(.borderless)
-
-                        Button {
-                            showQRScanner = true
-                        } label: {
-                            Label("扫码配对", systemImage: "qrcode.viewfinder")
-                        }
-                        .buttonStyle(.borderless)
-
-                        Spacer()
-
-                        Button("解析链接") {
-                            parseDraftUri()
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(uriDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-
-                    if let activeMsg = initialParseError ?? parseMessage, !activeMsg.isEmpty {
-                        Text(activeMsg)
-                            .font(.caption)
-                            .foregroundStyle((initialParseError != nil || parseIsError) ? .red : .secondary)
-                    }
-                } header: {
-                    Text("导入配对 URI")
+            VStack(spacing: 0) {
+                if hasRelayToken {
+                    relayTokenSecurityBanner
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Color(.systemGroupedBackground))
                 }
 
-                Section {
-                    TextField("主机名称（如 home-mac）", text: $hostName)
-                    TextField("LAN / EasyTier IP（逗号分隔）", text: $addrsText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("端口（默认 45717）", text: $portText)
-                        .keyboardType(.numberPad)
-                    Toggle("启动时自动连接", isOn: $autoConnect)
-                } header: {
-                    Text("直连与内网地址")
-                }
+                Form {
+                    Section {
+                        TextField("tetherly://pair?addrs=...&port=45717&pin=...", text: $uriDraft, axis: .vertical)
+                            .lineLimit(2...4)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
 
-                Section {
-                    TextField("relay.example.com:45721 或 relay+tls://...:45722", text: $relayServer)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    HStack {
-                        if let transport = parsedRelayTransport {
-                            Label(
-                                transport == .tls ? "TLS 1.3 加密中继" : "明文 TCP 中继",
-                                systemImage: transport == .tls ? "lock.shield.fill" : "network"
-                            )
-                            .font(.caption)
-                            .foregroundStyle(transport == .tls ? .green : .orange)
-                        } else if !relayServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text("Relay 地址格式无效（支持 host:port 或 relay+tls://host:45722）")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                        Spacer()
-                        if !relayServer.lowercased().hasPrefix(RelayEndpointClassifier.tlsSchemePrefix) {
-                            Button("使用 relay+tls://") {
-                                let clean = relayServer.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if clean.isEmpty {
-                                    relayServer = "relay+tls://relay.example.com:45722"
-                                } else if !clean.contains("://") {
-                                    relayServer = "\(RelayEndpointClassifier.tlsSchemePrefix)\(clean)"
+                        HStack(spacing: 12) {
+                            Button("从剪贴板粘贴") {
+                                if let clip = UIPasteboard.general.string {
+                                    uriDraft = clip
+                                    parseDraftUri()
                                 }
                             }
-                            .font(.caption)
                             .buttonStyle(.borderless)
+
+                            Button {
+                                showQRScanner = true
+                            } label: {
+                                Label("扫码配对", systemImage: "qrcode.viewfinder")
+                            }
+                            .buttonStyle(.borderless)
+
+                            Spacer()
+
+                            Button("解析链接") {
+                                parseDraftUri()
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(uriDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
+
+                        if let activeMsg = initialParseError ?? parseMessage, !activeMsg.isEmpty {
+                            Text(activeMsg)
+                                .font(.caption)
+                                .foregroundStyle((initialParseError != nil || parseIsError) ? .red : .secondary)
+                        }
+                    } header: {
+                        Text("导入配对 URI")
                     }
 
-                    TextField("Relay Token（可选）", text: $relayToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("电脑设备 ID（纯 Relay 必填）", text: $deviceId)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("公网中继 Relay（可选）")
-                } footer: {
-                    Text("支持明文 host:45721 与证书校验 TLS relay+tls://host:45722；无直连 IP 时必须填写电脑设备 ID。")
-                }
-
-                Section {
-                    TextField("8 位数字配对 PIN（已信任主机可留空）", text: $pinText)
-                        .keyboardType(.numberPad)
-                } header: {
-                    Text("安全配对 PIN")
-                }
-
-                Section {
-                    Button {
-                        saveHost(connectAfterSave: false)
-                    } label: {
-                        Text("仅保存（暂不连接）")
-                            .frame(maxWidth: .infinity)
+                    Section {
+                        TextField("主机名称（如 home-mac）", text: $hostName)
+                        TextField("LAN / EasyTier IP（逗号/分号/空格分隔）", text: $addrsText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("端口（默认 45717）", text: $portText)
+                            .keyboardType(.numberPad)
+                        Toggle("启动时自动连接", isOn: $autoConnect)
+                    } header: {
+                        Text("直连与内网地址")
                     }
-                    .disabled(addrsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              && relayServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Section {
+                        TextField("relay.example.com:45721 或 relay+tls://...:45722", text: $relayServer)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        HStack {
+                            if let transport = parsedRelayTransport {
+                                Label(
+                                    transport == .tls ? "TLS 1.3 加密中继" : "明文 TCP 中继",
+                                    systemImage: transport == .tls ? "lock.shield.fill" : "network"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(transport == .tls ? .green : .orange)
+                            } else if !relayServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Text("Relay 地址格式无效（支持 host:port 或 relay+tls://host:45722）")
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                            Spacer()
+                            if !relayServer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix(RelayEndpointClassifier.tlsSchemePrefix) {
+                                Button("使用 relay+tls://") {
+                                    relayServer = RelayEndpointClassifier.upgradeToTLSEndpoint(relayServer)
+                                }
+                                .font(.caption)
+                                .buttonStyle(.borderless)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            if showRelayToken {
+                                TextField("Relay Token（可选）", text: $relayToken)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            } else {
+                                SecureField("Relay Token（可选）", text: $relayToken)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                            Button {
+                                showRelayToken.toggle()
+                            } label: {
+                                Image(systemName: showRelayToken ? "eye.slash" : "eye")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(showRelayToken ? "隐藏 Relay Token" : "显示 Relay Token")
+                        }
+                        TextField("电脑设备 ID（纯 Relay 必填）", text: $deviceId)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } header: {
+                        Text("公网中继 Relay（可选）")
+                    } footer: {
+                        Text("支持明文 host:45721 与证书校验 TLS relay+tls://host:45722；无直连 IP 时必须填写电脑设备 ID。")
+                    }
+
+                    Section {
+                        TextField("8 位数字配对 PIN（已信任主机可留空）", text: $pinText)
+                            .keyboardType(.numberPad)
+                    } header: {
+                        Text("安全配对 PIN")
+                    }
+
+                    Section {
+                        Button {
+                            saveHost(connectAfterSave: false)
+                        } label: {
+                            Text("仅保存（暂不连接）")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .disabled(addrsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  && relayServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
             }
             .navigationTitle(editingHostId == nil ? "配对与连接" : "编辑主机")
@@ -1619,6 +1679,57 @@ private struct PairImportSheet: View {
                     parseDraftUri()
                 }
             }
+            .onChange(of: uriDraft) { _ in clearInitialParseErrorOnEdit() }
+            .onChange(of: hostName) { _ in clearInitialParseErrorOnEdit() }
+            .onChange(of: addrsText) { _ in clearInitialParseErrorOnEdit() }
+            .onChange(of: portText) { _ in clearInitialParseErrorOnEdit() }
+            .onChange(of: relayServer) { _ in clearInitialParseErrorOnEdit() }
+            .onChange(of: relayToken) { _ in clearInitialParseErrorOnEdit() }
+            .onChange(of: deviceId) { _ in clearInitialParseErrorOnEdit() }
+            .onChange(of: pinText) { _ in clearInitialParseErrorOnEdit() }
+            .onChange(of: autoConnect) { _ in clearInitialParseErrorOnEdit() }
+        }
+    }
+
+    private var relayTokenSecurityBanner: some View {
+        let escalated = isPlaintextRelayWithToken
+        let tintColor: Color = escalated ? .red : .orange
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: escalated ? "exclamationmark.shield.fill" : "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(tintColor)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(escalated
+                    ? "高风险警告：明文 Relay 将暴露 relay_token"
+                    : "安全提示：此配置包含共享 relay_token")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tintColor)
+                Text(escalated
+                    ? "当前使用明文 TCP 中继，relay_token 会在网络中明文传输且为服务端共享凭据。建议点击下方「使用 relay+tls://」升级为 TLS 加密中继，并仅通过受信任渠道分享。"
+                    : "relay_token 为中继服务端共享凭据（非单设备/一次性凭据），请仅通过受信任渠道分享；若泄露请轮换服务端与客户端 token、撤销 PIN 并重新配对。")
+                    .font(.caption2)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tintColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(tintColor.opacity(0.45), lineWidth: 1)
+        )
+    }
+
+    private func clearInitialParseErrorOnEdit() {
+        if initialParseError != nil {
+            initialParseError = nil
+        }
+        if parseIsError && parseMessage != nil {
+            parseMessage = nil
+            parseIsError = false
         }
     }
 
@@ -1653,10 +1764,10 @@ private struct PairImportSheet: View {
     }
 
     private func saveHost(connectAfterSave: Bool) {
-        let addrs = addrsText
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        initialParseError = nil
+        parseMessage = nil
+        parseIsError = false
+        let addrs = PairUriClassifier.splitAddresses(addrsText)
         let cleanRelay = relayServer.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = relayToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)

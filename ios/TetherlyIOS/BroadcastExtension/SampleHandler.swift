@@ -38,6 +38,8 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private static let keyFrameIntervalSeconds = 2.0
     private static let maxAudioChunkBytes = 32_768
     private static let maxCachedIdrBytes = 512 * 1024
+    private static let defaultScratchBufferBytes = 256 * 1024
+    private static let maxScratchBufferBytes = 512 * 1024
     private static let socketUnreachableTimeoutNs: UInt64 = 6_000_000_000
     private static let maxPendingAudioSamples = 4
 
@@ -52,13 +54,16 @@ public final class SampleHandler: RPBroadcastSampleHandler {
     private static let cmdSetFps: UInt8 = 4
     private static let cmdSetScalePct: UInt8 = 5
 
-    // Hardware pixel transfer/rotation sessions; lazy RGBA8 CIContext kept strictly as fallback.
+    // Hardware pixel transfer/rotation sessions; lazy 32BGRA + RGBA8 CIContext kept strictly as fallback.
     private var transferSession: VTPixelTransferSession?
     private var rotationSession: VTPixelRotationSession?
     private var configuredRotation: CGImagePropertyOrientation?
     private var preRotatePixelBufferPool: CVPixelBufferPool?
     private var preRotateWidth: Int32 = 0
     private var preRotateHeight: Int32 = 0
+    private var fallbackBGRAPixelBuffer: CVPixelBuffer?
+    private var fallbackBGRAWidth: Int = 0
+    private var fallbackBGRAHeight: Int = 0
     private lazy var fallbackCIContext = CIContext(options: [
         .workingFormat: CIFormat.RGBA8,
         .workingColorSpace: NSNull(),
@@ -161,6 +166,8 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         isStopping = true
         busyLock.unlock()
 
+        // Unblock any socket send waiting in SO_SNDTIMEO before draining audioQueue.
+        closeSocket()
         audioQueue.sync {}
         encodeQueue.sync {
             tearDownEncoder()
@@ -393,6 +400,8 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         encodedWidth = 0
         encodedHeight = 0
         clearCachedIdr()
+        annexBScratch = Data(capacity: Self.defaultScratchBufferBytes)
+        framePacketScratch = Data(capacity: Self.defaultScratchBufferBytes)
     }
 
     private func tearDownTransferAndRotation() {
@@ -408,6 +417,9 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         preRotatePixelBufferPool = nil
         preRotateWidth = 0
         preRotateHeight = 0
+        fallbackBGRAPixelBuffer = nil
+        fallbackBGRAWidth = 0
+        fallbackBGRAHeight = 0
     }
 
     private func clearCachedIdr() {
@@ -567,6 +579,39 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         )
     }
 
+    private func ensureFallbackBGRAPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        if let existing = fallbackBGRAPixelBuffer,
+           fallbackBGRAWidth == width,
+           fallbackBGRAHeight == height {
+            return existing
+        }
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey: width,
+            kCVPixelBufferHeightKey: height,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var bufferOut: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &bufferOut
+        )
+        guard status == kCVReturnSuccess, let buffer = bufferOut else {
+            fallbackBGRAPixelBuffer = nil
+            fallbackBGRAWidth = 0
+            fallbackBGRAHeight = 0
+            return nil
+        }
+        fallbackBGRAPixelBuffer = buffer
+        fallbackBGRAWidth = width
+        fallbackBGRAHeight = height
+        return buffer
+    }
+
     private func renderWithFallbackCIContext(
         _ src: CVPixelBuffer,
         into dst: CVPixelBuffer,
@@ -574,6 +619,10 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         targetWidth: Int,
         targetHeight: Int
     ) -> CVPixelBuffer? {
+        guard let bgraScratch = ensureFallbackBGRAPixelBuffer(width: targetWidth, height: targetHeight),
+              let transfer = ensureTransferSession() else {
+            return nil
+        }
         var ciImage = CIImage(cvPixelBuffer: src)
         if orientation != .up {
             ciImage = ciImage.oriented(orientation)
@@ -594,10 +643,13 @@ public final class SampleHandler: RPBroadcastSampleHandler {
 
         fallbackCIContext.render(
             ciImage,
-            to: dst,
+            to: bgraScratch,
             bounds: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight),
             colorSpace: fallbackColorSpace
         )
+        guard VTPixelTransferSessionTransferImage(transfer, from: bgraScratch, to: dst) == noErr else {
+            return nil
+        }
         return dst
     }
 
@@ -680,11 +732,22 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
+    private static func resetScratchData(_ data: inout Data, defaultCapacity: Int) {
+        if data.count > maxScratchBufferBytes {
+            data = Data(capacity: defaultCapacity)
+        } else {
+            data.removeAll(keepingCapacity: true)
+        }
+    }
+
     private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard currentSocketFd() >= 0 else { return }
 
         let isIDR = Self.isKeyFrame(sampleBuffer)
         annexBScratch.removeAll(keepingCapacity: true)
+        defer {
+            Self.resetScratchData(&annexBScratch, defaultCapacity: Self.defaultScratchBufferBytes)
+        }
 
         var outWidth = max(0, encodedWidth)
         var outHeight = max(0, encodedHeight)
@@ -1285,6 +1348,9 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         guard currentSocketFd() >= 0 else { return }
 
         framePacketScratch.removeAll(keepingCapacity: true)
+        defer {
+            Self.resetScratchData(&framePacketScratch, defaultCapacity: Self.defaultScratchBufferBytes)
+        }
         var lenLE = UInt32(annexB.count).littleEndian
         var wLE = width.littleEndian
         var hLE = height.littleEndian
@@ -1375,7 +1441,6 @@ public final class SampleHandler: RPBroadcastSampleHandler {
         let src = readSource
         readSource = nil
         socketFd = -1
-        directiveBufLen = 0
         socketStateLock.unlock()
 
         // Wake any blocked send on another queue before draining socketWriteLock and closing fd.

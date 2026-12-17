@@ -86,6 +86,32 @@ public enum RelayEndpointClassifier {
         return trimmed.lowercased().hasPrefix(tlsSchemePrefix)
     }
 
+    /// Upgrades a user-entered relay address (or invalid scheme like `http://` / `https://`)
+    /// to `relay+tls://`, rewriting the default plaintext port `:45721` to `:45722`.
+    public static func upgradeToTLSEndpoint(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let authority: String
+        if let schemeRange = trimmed.range(of: "://") {
+            authority = String(trimmed[schemeRange.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            authority = trimmed
+        }
+
+        guard !authority.isEmpty else {
+            return "\(tlsSchemePrefix)relay.example.com:\(defaultTLSPort)"
+        }
+
+        switch parseAuthority(authority, defaultPort: defaultTLSPort) {
+        case .success(let parsed):
+            let upgradedPort = (parsed.port == defaultPlainPort) ? defaultTLSPort : parsed.port
+            let hostPart = parsed.host.contains(":") ? "[\(parsed.host)]" : parsed.host
+            return "\(tlsSchemePrefix)\(hostPart):\(upgradedPort)"
+        case .failure:
+            return "\(tlsSchemePrefix)\(authority)"
+        }
+    }
+
     public static func validateHostConfiguration(
         addrs: [String],
         relayServer: String?,
@@ -404,6 +430,8 @@ public enum AutoConnectPolicy {
             "revoked",
             "wrong pin",
             "bad pin",
+            "pin required",
+            "invalid pin",
             "peer n_pk changed",
             "pairing failed",
             "mitm",
@@ -766,6 +794,33 @@ public enum PairUriClassifier {
             return .invalid("配对链接至少需要包含 addrs 或 relay 地址")
         }
         return .valid(hasDirectAddrs: hasDirect, hasRelay: hasRelay, hasPin: hasPin)
+    }
+
+    /// Splits manual host-form address text across commas, semicolons, and whitespace.
+    public static func splitAddresses(_ raw: String) -> [String] {
+        raw.components(separatedBy: CharacterSet(charactersIn: ",; \n\t"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Returns `true` if a URI string contains a non-empty `relay_token` query parameter.
+    public static func containsRelayTokenParameter(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let withoutFrag = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+        let parts = withoutFrag.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty else { return false }
+        for item in parts[1].split(separator: "&") where !item.isEmpty {
+            let kv = item.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let rawKey = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard key == "relay_token" else { continue }
+            let rawVal = kv.count > 1 ? (String(kv[1]).removingPercentEncoding ?? String(kv[1])) : ""
+            if !rawVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+        }
+        return false
     }
 }
 

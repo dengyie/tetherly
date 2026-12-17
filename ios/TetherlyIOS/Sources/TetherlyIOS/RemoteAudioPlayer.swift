@@ -108,12 +108,14 @@ public final class RemoteAudioPlayer: ObservableObject {
         core.setMuted(isMuted)
         core.setVolume(volume)
         core.installObservers()
-        TetherlyAudioSessionCoordinator.activate(client: TetherlyAudioSessionCoordinator.remoteDesktopClientID)
         isPlaying = true
 
         let coreRef = core
-        audioQueue.async {
-            coreRef.runLoop(runToken: runToken)
+        let queueRef = audioQueue
+        TetherlyAudioSessionCoordinator.activate(client: TetherlyAudioSessionCoordinator.remoteDesktopClientID) {
+            queueRef.async {
+                coreRef.runLoop(runToken: runToken)
+            }
         }
     }
 

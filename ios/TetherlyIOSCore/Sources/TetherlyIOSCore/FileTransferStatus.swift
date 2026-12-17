@@ -190,9 +190,20 @@ public enum OutboundFileNameSanitizer {
 
         let url = URL(fileURLWithPath: safeDisplay)
         let ext = url.pathExtension
-        let extSuffix = ext.isEmpty ? "" : ".\(ext)"
-        let stem = ext.isEmpty ? safeDisplay : String(safeDisplay.dropLast(extSuffix.count))
-        let maxStemBytes = max(4, limit - prefixWithSep.utf8.count - extSuffix.utf8.count)
+        let rawExtSuffix = ext.isEmpty ? "" : ".\(ext)"
+        let stem = (!rawExtSuffix.isEmpty && safeDisplay.hasSuffix(rawExtSuffix))
+            ? String(safeDisplay.dropLast(rawExtSuffix.count))
+            : safeDisplay
+        let availableForDisplay = max(4, limit - prefixWithSep.utf8.count)
+        let maxExtBytes = min(32, max(0, availableForDisplay - 4))
+        let extSuffix: String
+        if rawExtSuffix.utf8.count <= maxExtBytes {
+            extSuffix = rawExtSuffix
+        } else {
+            let truncatedExt = truncateUTF8(rawExtSuffix, maxBytes: maxExtBytes)
+            extSuffix = (truncatedExt == ".") ? "" : truncatedExt
+        }
+        let maxStemBytes = max(4, availableForDisplay - extSuffix.utf8.count)
         let truncatedStem = truncateUTF8(stem, maxBytes: maxStemBytes)
         let finalStem = truncatedStem.isEmpty ? "file" : truncatedStem
         return prefixWithSep + finalStem + extSuffix
@@ -214,6 +225,78 @@ public enum OutboundFileNameSanitizer {
             used += len
         }
         return result
+    }
+}
+
+public enum OutboundFileValidationError: Error, Equatable, Sendable {
+    case emptyFile
+    case exceedsMaxSize(actualBytes: UInt64, maxBytes: UInt64)
+    case insufficientStorage(requiredBytes: UInt64, availableBytes: UInt64)
+}
+
+/// Pure-Swift pre-copy size & storage validator matching Android's 2 GiB cap
+/// so oversized, empty, or out-of-space selections fail fast before staging copies.
+public enum OutboundFileValidator {
+    public static let maxFileBytes: UInt64 = 2 * 1024 * 1024 * 1024 // 2 GiB
+
+    public static func validateFileSize(
+        fileSizeBytes: UInt64,
+        availableCapacityBytes: UInt64?
+    ) -> OutboundFileValidationError? {
+        if fileSizeBytes == 0 {
+            return .emptyFile
+        }
+        if fileSizeBytes > maxFileBytes {
+            return .exceedsMaxSize(actualBytes: fileSizeBytes, maxBytes: maxFileBytes)
+        }
+        if let availableCapacityBytes, fileSizeBytes > availableCapacityBytes {
+            return .insufficientStorage(
+                requiredBytes: fileSizeBytes,
+                availableBytes: availableCapacityBytes
+            )
+        }
+        return nil
+    }
+
+    public static func errorMessage(for error: OutboundFileValidationError) -> String {
+        switch error {
+        case .emptyFile:
+            return "不支持发送空文件（0 字节）"
+        case .exceedsMaxSize(let actualBytes, let maxBytes):
+            return "文件过大（\(formatByteCount(actualBytes))），单次最大支持 \(formatByteCount(maxBytes))"
+        case .insufficientStorage(let requiredBytes, let availableBytes):
+            return "设备可用空间不足（需要 \(formatByteCount(requiredBytes))，可用 \(formatByteCount(availableBytes))）"
+        }
+    }
+
+    public static func formatByteCount(_ bytes: UInt64) -> String {
+        let gib: UInt64 = 1024 * 1024 * 1024
+        let mib: UInt64 = 1024 * 1024
+        let kib: UInt64 = 1024
+        if bytes >= gib {
+            if bytes % gib == 0 {
+                return "\(bytes / gib) GiB"
+            }
+            let hundredths = (bytes &* 100 &+ (gib / 2)) / gib
+            let frac = hundredths % 100
+            let fracStr = frac < 10 ? "0\(frac)" : "\(frac)"
+            return "\(hundredths / 100).\(fracStr) GiB"
+        }
+        if bytes >= mib {
+            if bytes % mib == 0 {
+                return "\(bytes / mib) MiB"
+            }
+            let tenths = (bytes &* 10 &+ (mib / 2)) / mib
+            return "\(tenths / 10).\(tenths % 10) MiB"
+        }
+        if bytes >= kib {
+            if bytes % kib == 0 {
+                return "\(bytes / kib) KiB"
+            }
+            let tenths = (bytes &* 10 &+ (kib / 2)) / kib
+            return "\(tenths / 10).\(tenths % 10) KiB"
+        }
+        return "\(bytes) B"
     }
 }
 

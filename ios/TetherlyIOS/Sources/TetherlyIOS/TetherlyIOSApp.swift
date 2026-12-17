@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+import os.log
 import SwiftUI
 
 #if TETHERLY_IOS_APP_MAIN
@@ -18,6 +19,8 @@ public struct TetherlyIOSApp: App {
 }
 
 public struct TetherlyRootView: View {
+    private static let logger = Logger(subsystem: "app.tetherly.ios", category: "URLRouting")
+
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var bridge = TetherlyBridge()
     @StateObject private var lanBrowser = LanBrowser()
@@ -54,8 +57,14 @@ public struct TetherlyRootView: View {
             }
         }
         .onOpenURL { url in
-            if url.scheme?.lowercased() == "tetherly" {
+            guard url.scheme?.lowercased() == "tetherly" else {
+                return
+            }
+            let host = url.host?.lowercased() ?? ""
+            if host == "pair" {
                 incomingPairUri = url.absoluteString
+            } else {
+                Self.logger.info("Ignoring unsupported tetherly URL route: \(host, privacy: .public)")
             }
         }
     }

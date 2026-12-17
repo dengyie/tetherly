@@ -9,20 +9,20 @@ Native iOS SwiftUI + VideoToolbox + ReplayKit + AVAudioEngine client powered by 
 ## 架构概览 / Architecture Overview
 
 1. **C-ABI 桥接与共享编解码核心 (`TetherlyBridge.swift` + `TetherlyIOSCore` + `tetherly_mobile.h`)**
-   - `TetherlyIOSCore` 提供跨平台可单测的 `VideoPacketCodec`、`AudioPacketCodec`、`AnnexBParser`、`PCMConverter`、`MirrorSocketCodec` 与 `TrackpadMath`。
-   - `TetherlyBridge` 封装所有 `tetherly_*` FFI 函数，自动安全释放 `char *` 与 `TetherlyBytes`，并暴露本机 `localDeviceId` (`tdev_*`)、前台剪贴板自动同步、与接收文件磁盘清理 (`deleteReceivedFile`)。
-   - 内置 App Group POSIX Unix Domain Socket 服务端（`group.app.tetherly.shared/mirror.sock`），零拷贝复用接收来自 ReplayKit 扩展的视频帧 (`0/1`)、音频 PCM 块 (`2`)，并向扩展回推编码器指令（IDR 请求、码率/帧率/缩放调整）。
+   - `TetherlyIOSCore` 提供纯 `Foundation` 跨平台可单测的编解码与策略模块：包括 `VideoPacketCodec`、`AudioPacketCodec`、`AnnexBParser`、`PCMConverter`、`MirrorSocketCodec`、`TrackpadMath`、`RemoteKeyboardMapper`、`StreamTelemetryTracker`、`FileTransferStatus`/`OutboundFileValidator`、`HandoffUrlValidator`/`MediaCommand`，以及连接/安全策略（`RelayEndpointClassifier`、`HostMatchPolicy`、`AutoConnectPolicy`、`PullMirrorConsentPolicy`、`PairUriClassifier`、`AudioBufferGate`、`RdReconnectPolicy`、`ClipboardSyncGate`、`RemoteDesktopSettingsStore`、`NetworkPathTransitionPolicy`）。
+   - `TetherlyBridge` 封装所有 53 个 `tetherly_*` FFI 函数，自动安全释放 `char *` 与 `TetherlyBytes`，并提供本机 `localDeviceId` (`tdev_*`)、冷启动自动连接、`NWPathMonitor` 网络切换通知、前台剪贴板自动同步、异步文件暂存发送（含 2 GiB / 剩余容量预检与传输生命周期临时文件自动清理）、网页 Handoff 发送、桌面媒体遥控、PullMirror 双步授权、以及接收文件磁盘清理 (`deleteReceivedFile`)。
+   - 内置 App Group POSIX Unix Domain Socket 服务端（`group.app.tetherly.shared/mirror.sock`）与静默 `AVAudioEngine` 后台保活（`MirrorBackgroundKeepalive`），零拷贝复用接收来自 ReplayKit 扩展的视频帧 (`0/1`)、音频 PCM 块 (`2`)，并向扩展回推编码器指令（IDR 请求、码率/帧率/缩放调整、停止指令）。
 2. **硬件 H.264 解码与双向音频 (`VideoDisplayView.swift` + `RemoteAudioPlayer.swift`)**
-   - 视频基于 `AVSampleBufferDisplayLayer`，后台线程解析 28 字节小端帧头 + Annex-B NAL 流，提取 SPS/PPS 构建 `CMVideoFormatDescription` 并立即上屏（Apple Silicon 3–8ms 延迟）。
-   - 音频通过 `RemoteAudioPlayer` (`AVAudioEngine` + `AVAudioPlayerNode`) 实时播放来自桌面端的 S16LE PCM 流（支持动态采样率/声道切换、静音控制、音频中断与路由切换恢复）。
-   - 投屏端 `SampleHandler` 同时捕获 `.audioApp` 系统内声音，经 `PCMConverter` 转换为 S16LE 后通过 `mirror.sock` 上传桌面端。
+   - 视频基于 `AVSampleBufferDisplayLayer`，后台线程解析 28 字节小端帧头 + Annex-B NAL 流，提取 SPS/PPS 构建 `CMVideoFormatDescription` 并立即上屏（Apple Silicon 3–8ms 延迟；分辨率变化时自动刷新显示层并等待 IDR，并内建丢帧/卡顿重拉关键帧与指数退避自动重连）。
+   - 音频通过 `RemoteAudioPlayer` (`AVAudioEngine` + `AVAudioPlayerNode`) 实时播放来自桌面端的 S16LE PCM 流（由 `TetherlyAudioSessionCoordinator` 协调共享 `AVAudioSession`，支持本地即时静音、音量调节、动态采样率/声道切换、中断与路由切换恢复，并与持久化远程桌面音频能力开关解耦）。
+   - 投屏端 `SampleHandler` 在独立进程中捕获 `.audioApp` 系统内声音，通过内联 Int16/Float32 到 S16LE PCM 转换（不依赖 `TetherlyIOSCore` 的 `PCMConverter`）后经 `mirror.sock` 上传桌面端。
 3. **触控板、直触、硬件键盘与便捷协同 (`TouchTrackpadView.swift` + `RemoteDesktopView.swift`)**
-   - 支持非线性速度加速触控板、缩放/平移补偿后的直触坐标映射（`0..=10000`）、直触双指/长按右键点击、双指滚动/捏合缩放、外接物理键盘透传（`pressesBegan`/`pressesEnded`）、自适应 Windows/macOS 快捷键栏、粘滞修饰键、中文 IME 输入条、多显示器切换与画质预设切换。
-4. **扫码配对与文件预览分享 (`QRScannerView.swift` + `FilePreviewSheets.swift` + `MainHubView.swift`)**
-   - 内置 `AVFoundation` 原生二维码扫描器 (`QRScannerSheet`)，支持手电筒与无摄像头/模拟器回退提示，直接解析 `tetherly://pair?...` 并预填编辑。
-   - 接收到的文件支持 `QuickLookPreviewSheet` 原生预览、`ActivityShareSheet` 保存到“文件”/隔空投送，以及左滑从磁盘彻底删除。
+   - 支持非线性速度加速触控板、缩放/平移补偿后的直触坐标映射（`0..=10000`）、直触双指/长按右键点击、双指滚动/捏合缩放、外接物理键盘透传（`pressesBegan`/`pressesEnded`，含 ISO 键与 `F13–F24`）、5 行可折叠模拟 PC 键盘、自适应 Windows/macOS 快捷键栏、粘滞修饰键、中文 IME 输入条（`markedTextRange` 组字保护）、多显示器切换与画质预设切换。
+4. **扫码配对、TLS 中继与协同文件/网页能力 (`QRScannerView.swift` + `FilePreviewSheets.swift` + `MainHubView.swift`)**
+   - 内置 `AVFoundation` 原生二维码扫描器 (`QRScannerSheet`) 与 `tetherly://pair?...` Deep Link 路由，支持手电筒、无摄像头回退提示、`relay+tls://` TLS 1.3 加密中继与一键升级、`relay_token` 遮罩输入及明文风险警示。
+   - 支持双向文件传输进度展示与取消（离线/后台安全暂存）、接收文件 `QuickLookPreviewSheet` 原生预览、`ActivityShareSheet` 保存到“文件”/隔空投送、左滑彻底删除，以及网页链接发送 (`Handoff`) 与桌面媒体遥控。
 5. **系统屏幕广播投屏 (`BroadcastExtension/SampleHandler.swift`)**
-   - 针对 iOS Broadcast Upload Extension **严格 50 MB 内存上限**设计：单一复用 `CIContext(cacheIntermediates: false)` + `CVPixelBufferPool`（长边限制 `<= 1280`）+ `VTCompressionSession` 实时硬编 H.264 Baseline，AVCC 转 Annex-B 后直接写入 `mirror.sock`，不在扩展内存中做队列缓冲。
+   - 针对 iOS Broadcast Upload Extension **严格 50 MB 内存上限**设计：优先采用硬件 `VTPixelTransferSession` + `VTPixelRotationSession` + `CVPixelBufferPool`（NV12，长边限制 `<= 1280`）进行缩放与旋转，仅在镜像 EXIF 方向或硬件传输回退时使用懒加载 `32BGRA` 缓冲与 `CIContext(cacheIntermediates: false)` 渲染后再硬件转为 NV12；经 `VTCompressionSession` 实时硬编 H.264 Baseline，使用有界（`<= 512 KB` 自动回收）scratch 缓冲将 AVCC 转为 Annex-B 并直接写入 `mirror.sock`，结束广播时先关闭套接字唤醒发送阻塞再安全排空队列。
 
 ---
 
@@ -46,7 +46,7 @@ swift test --package-path ios/TetherlyIOSCore
 
 ### 3. XcodeGen 一键生成 Xcode 工程
 
-`ios/App/project.yml` 定义了主 App (`TetherlyApp`) 与系统屏幕广播扩展 (`BroadcastUpload`) 两个 Target，并预配置了 `Info.plist` 权限（本地网络、Bonjour `_tetherly._tcp`、相机扫码、`tetherly://` URL Scheme、后台音频与文件共享）及 App Group Entitlements。
+`ios/App/project.yml` 定义了主 App (`TetherlyApp`) 与系统屏幕广播扩展 (`BroadcastUpload`) 两个 Target，并预配置了 `Info.plist` 权限（本地网络、Bonjour `_tetherly._tcp`、相机扫码、`tetherly://` URL Scheme 与后台音频；`UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace` 设为 `false`，接收文件保存在受保护的 `Application Support/tetherly/inbox` 并按需通过 `QLPreviewController` / `UIActivityViewController` 预览分享）及 App Group Entitlements。
 
 ```bash
 brew install xcodegen

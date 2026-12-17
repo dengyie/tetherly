@@ -672,7 +672,30 @@ final class TetherlyIOSCoreTests: XCTestCase {
         XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0x4F), RemoteKeyboardMapper.vkRight)
         XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0xE0), RemoteKeyboardMapper.vkControl)
         XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0xE7), RemoteKeyboardMapper.vkRWin)
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0x32), 0xDC)
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0x64), RemoteKeyboardMapper.vkOem102)
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0x68), RemoteKeyboardMapper.vkF13)
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0x6F), 0x83)
+        XCTAssertEqual(RemoteKeyboardMapper.winVK(forHIDUsage: 0x73), 0x87)
         XCTAssertNil(RemoteKeyboardMapper.winVK(forHIDUsage: 0xFFFF))
+
+        let releaseSteps = RemoteKeyboardMapper.releaseHeldKeysSequence(
+            heldVKs: [
+                RemoteKeyboardMapper.vkControl,
+                RemoteKeyboardMapper.vkShift,
+                0x43, // 'C'
+                0x41  // 'A'
+            ]
+        )
+        XCTAssertEqual(
+            releaseSteps,
+            [
+                KeyEventStep(vk: 0x41, down: false, mods: RemoteKeyboardMapper.modCtrl | RemoteKeyboardMapper.modShift),
+                KeyEventStep(vk: 0x43, down: false, mods: RemoteKeyboardMapper.modCtrl | RemoteKeyboardMapper.modShift),
+                KeyEventStep(vk: RemoteKeyboardMapper.vkShift, down: false, mods: RemoteKeyboardMapper.modCtrl),
+                KeyEventStep(vk: RemoteKeyboardMapper.vkControl, down: false, mods: 0)
+            ]
+        )
     }
 
     func testRemoteKeyboardMapperModifierSequencesAndMacros() {
@@ -1923,5 +1946,126 @@ final class TetherlyIOSCoreTests: XCTestCase {
         XCTAssertEqual(MediaCommandMapper.from("vol-down"), .volumeDown)
         XCTAssertNil(MediaCommandMapper.from(""))
         XCTAssertNil(MediaCommandMapper.from("rewind"))
+    }
+
+    // MARK: - Wave 5 Reliability, Security & Keyboard Hardening Tests
+
+    func testOutboundStagingFileNameExtensionCapAndValidator() {
+        let uuidPrefix = "12345678-1234-1234-1234-1234567890AB"
+        let hugeAsciiExt = "archive." + String(repeating: "x", count: 250)
+        let stagedAscii = OutboundFileNameSanitizer.makeStagingFileName(
+            uuidPrefix: uuidPrefix,
+            displayName: hugeAsciiExt,
+            maxUTF8Bytes: 200
+        )
+        XCTAssertLessThanOrEqual(stagedAscii.utf8.count, 200)
+        XCTAssertLessThanOrEqual(stagedAscii.utf8.count, 255)
+        XCTAssertTrue(stagedAscii.hasPrefix("\(uuidPrefix)_archive."))
+        let asciiExt = URL(fileURLWithPath: stagedAscii).pathExtension
+        XCTAssertLessThanOrEqual(("." + asciiExt).utf8.count, 32)
+
+        let hugeUtf8 = String(repeating: "文", count: 80) + "." + String(repeating: "字", count: 80)
+        let stagedUtf8 = OutboundFileNameSanitizer.makeStagingFileName(
+            uuidPrefix: uuidPrefix,
+            displayName: hugeUtf8,
+            maxUTF8Bytes: 120
+        )
+        XCTAssertLessThanOrEqual(stagedUtf8.utf8.count, 120)
+        let utf8Ext = URL(fileURLWithPath: stagedUtf8).pathExtension
+        XCTAssertLessThanOrEqual(("." + utf8Ext).utf8.count, 32)
+
+        XCTAssertEqual(
+            OutboundFileValidator.validateFileSize(fileSizeBytes: 0, availableCapacityBytes: 1_000_000),
+            .emptyFile
+        )
+        XCTAssertEqual(
+            OutboundFileValidator.validateFileSize(
+                fileSizeBytes: OutboundFileValidator.maxFileBytes + 1,
+                availableCapacityBytes: 10_000_000_000
+            ),
+            .exceedsMaxSize(
+                actualBytes: OutboundFileValidator.maxFileBytes + 1,
+                maxBytes: OutboundFileValidator.maxFileBytes
+            )
+        )
+        XCTAssertEqual(
+            OutboundFileValidator.validateFileSize(
+                fileSizeBytes: 10_000,
+                availableCapacityBytes: 9_999
+            ),
+            .insufficientStorage(requiredBytes: 10_000, availableBytes: 9_999)
+        )
+        XCTAssertNil(
+            OutboundFileValidator.validateFileSize(
+                fileSizeBytes: OutboundFileValidator.maxFileBytes,
+                availableCapacityBytes: OutboundFileValidator.maxFileBytes
+            )
+        )
+        XCTAssertNil(
+            OutboundFileValidator.validateFileSize(fileSizeBytes: 1_024, availableCapacityBytes: nil)
+        )
+    }
+
+    func testRelayUpgradeHelperAddressSplittingAndTokenDetection() {
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint(""),
+            "relay+tls://relay.example.com:45722"
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint("relay.example.com"),
+            "relay+tls://relay.example.com:45722"
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint("relay.example.com:45721"),
+            "relay+tls://relay.example.com:45722"
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint("relay.example.com:8443"),
+            "relay+tls://relay.example.com:8443"
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint("http://relay.example.com"),
+            "relay+tls://relay.example.com:45722"
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint("https://relay.example.com:45721"),
+            "relay+tls://relay.example.com:45722"
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint("https://relay.example.com:9443"),
+            "relay+tls://relay.example.com:9443"
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint("[2001:db8::1]:45721"),
+            "relay+tls://[2001:db8::1]:45722"
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint("RELAY+TLS://relay.example.com:45721"),
+            "relay+tls://relay.example.com:45722"
+        )
+        XCTAssertEqual(
+            RelayEndpointClassifier.upgradeToTLSEndpoint("http://bad host"),
+            "relay+tls://bad host"
+        )
+
+        XCTAssertEqual(
+            PairUriClassifier.splitAddresses("192.168.1.10, 10.0.0.2; 172.16.0.5\n100.64.0.9\t[::1]"),
+            ["192.168.1.10", "10.0.0.2", "172.16.0.5", "100.64.0.9", "[::1]"]
+        )
+        XCTAssertTrue(
+            PairUriClassifier.containsRelayTokenParameter("tetherly://pair?relay=relay.example.com&relay_token=secret123")
+        )
+        XCTAssertFalse(
+            PairUriClassifier.containsRelayTokenParameter("tetherly://pair?relay=relay.example.com&relay_token=  ")
+        )
+        XCTAssertFalse(
+            PairUriClassifier.containsRelayTokenParameter("tetherly://pair?addrs=192.168.1.10")
+        )
+        XCTAssertFalse(
+            AutoConnectPolicy.requiresAuthPinRecovery(errorMessage: "host has neither direct addresses nor relay_server")
+        )
+        XCTAssertTrue(
+            AutoConnectPolicy.requiresAuthPinRecovery(errorMessage: "bad PIN: must be 8 digits")
+        )
     }
 }
