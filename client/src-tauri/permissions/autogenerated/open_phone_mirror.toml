@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-phone-mirror"
+description = "Enables the open_phone_mirror command without any pre-configured scope."
+commands.allow = ["open_phone_mirror"]
+
+[[permission]]
+identifier = "deny-open-phone-mirror"
+description = "Denies the open_phone_mirror command without any pre-configured scope."
+commands.deny = ["open_phone_mirror"]

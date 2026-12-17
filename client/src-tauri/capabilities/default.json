@@ -1,13 +1,34 @@
 {
   "$schema": "gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main and tray-panel windows; core event + invoke surface. Custom commands (api, link_state) need no capability entries; third-party plugins are added here one permission at a time.",
+  "description": "Main, tray-panel, and phone-mirror windows; core event + shared IPC surface. File staging/picking commands are granted separately without tray-panel.",
   "windows": [
     "main",
     "tray-panel",
     "phone-mirror"
   ],
   "permissions": [
-    "core:default"
+    "core:default",
+    "allow-api",
+    "allow-link-state",
+    "allow-daemon-link-detail",
+    "allow-reconnect-daemon",
+    "allow-restart-daemon-service",
+    "allow-read-local-logs",
+    "allow-screen-frame",
+    "allow-screen-h264",
+    "allow-daemon-info",
+    "allow-autostart-status",
+    "allow-set-autostart",
+    "allow-get-fullscreen",
+    "allow-set-fullscreen",
+    "allow-take-pending-nav",
+    "allow-get-shell-prefs",
+    "allow-set-shell-prefs",
+    "allow-open-phone-mirror",
+    "allow-take-pending-mirror-peer",
+    "allow-resize-phone-mirror",
+    "allow-set-phone-mirror-always-on-top",
+    "allow-close-phone-mirror"
   ]
 }

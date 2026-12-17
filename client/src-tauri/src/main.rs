@@ -215,15 +215,247 @@ pub fn sanitize_staged_basename(raw: &str) -> String {
     }
 }
 
-/// Copy 1..=64 regular local files (<= 10 GiB each, rejecting symlinks) into `stage_dir`.
+/// Short-lived canonical path allowlist populated exclusively from native OS
+/// drag-drop events (`main` / `phone-mirror`) and the native `pick_send_files`
+/// command, preventing compromised frontend code from staging arbitrary files.
+#[derive(Debug, Default)]
+pub struct SendFileAllowlist {
+    entries: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+}
+
+const SEND_ALLOWLIST_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+const SEND_ALLOWLIST_MAX_ENTRIES: usize = 512;
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn canonicalize_safe_path(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "symlinks and junctions are not allowed: {}",
+            path.display()
+        ));
+    }
+    std::fs::canonicalize(path).map_err(|e| format!("canonicalize {}: {e}", path.display()))
+}
+
+impl SendFileAllowlist {
+    fn prune_expired(
+        map: &mut std::collections::HashMap<std::path::PathBuf, std::time::Instant>,
+        now: std::time::Instant,
+    ) {
+        map.retain(|_, exp| *exp >= now);
+    }
+
+    pub fn authorize_paths_at<P: AsRef<std::path::Path>>(
+        &self,
+        paths: &[P],
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+    ) -> usize {
+        let mut authorized = Vec::with_capacity(paths.len());
+        for p in paths {
+            if let Ok(canon) = canonicalize_safe_path(p.as_ref()) {
+                authorized.push(canon);
+            }
+        }
+        if authorized.is_empty() {
+            return 0;
+        }
+        let Ok(mut map) = self.entries.lock() else {
+            return 0;
+        };
+        Self::prune_expired(&mut map, now);
+        let exp = now + ttl;
+        let mut count = 0usize;
+        for canon in authorized {
+            if map.len() >= SEND_ALLOWLIST_MAX_ENTRIES && !map.contains_key(&canon) {
+                if let Some(oldest_key) =
+                    map.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+            map.insert(canon, exp);
+            count += 1;
+        }
+        count
+    }
+
+    pub fn authorize_paths<P: AsRef<std::path::Path>>(&self, paths: &[P]) -> usize {
+        self.authorize_paths_at(paths, std::time::Instant::now(), SEND_ALLOWLIST_TTL)
+    }
+
+    pub fn verify_authorized_at(
+        &self,
+        raw_paths: &[String],
+        now: std::time::Instant,
+    ) -> Result<(), String> {
+        if raw_paths.is_empty() || raw_paths.len() > 64 {
+            return Err("paths must contain 1..=64 entries".into());
+        }
+        let mut canonicals = Vec::with_capacity(raw_paths.len());
+        for raw in raw_paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("empty path in send list".into());
+            }
+            let path = std::path::Path::new(trimmed);
+            canonicals.push((path.to_path_buf(), canonicalize_safe_path(path)?));
+        }
+        let mut map = self
+            .entries
+            .lock()
+            .map_err(|_| "send allowlist lock poisoned".to_string())?;
+        Self::prune_expired(&mut map, now);
+        for (orig, canon) in canonicals {
+            let allowed = map.get(&canon).is_some_and(|exp| *exp >= now)
+                || canon
+                    .ancestors()
+                    .skip(1)
+                    .any(|anc| map.get(anc).is_some_and(|exp| *exp >= now));
+            if !allowed {
+                return Err(format!(
+                    "path is not authorized by native drop or file picker: {}",
+                    orig.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn verify_authorized(&self, raw_paths: &[String]) -> Result<(), String> {
+        self.verify_authorized_at(raw_paths, std::time::Instant::now())
+    }
+}
+
+async fn expand_send_entries(paths: &[String]) -> Result<Vec<(std::path::PathBuf, u64)>, String> {
+    const MAX_FILES: usize = 256;
+    const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+    const MAX_DIR_DEPTH: usize = 16;
+
+    if paths.is_empty() || paths.len() > 64 {
+        return Err("paths must contain 1..=64 entries".into());
+    }
+
+    let mut out: Vec<(std::path::PathBuf, u64)> = Vec::with_capacity(paths.len());
+    let mut total_bytes: u64 = 0;
+
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty path in send list".into());
+        }
+        let root = std::path::PathBuf::from(trimmed);
+        let meta = tokio::fs::symlink_metadata(&root)
+            .await
+            .map_err(|e| format!("stat {}: {e}", root.display()))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "symlinks and junctions are not allowed: {}",
+                root.display()
+            ));
+        }
+        if meta.is_file() {
+            let size = meta.len();
+            if size > MAX_FILE_BYTES {
+                return Err(format!("file exceeds 10 GiB limit: {}", root.display()));
+            }
+            if out.len() >= MAX_FILES {
+                return Err(format!(
+                    "expanded selection exceeds {MAX_FILES} files limit"
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(size)
+                .filter(|&b| b <= MAX_TOTAL_BYTES)
+                .ok_or_else(|| "total staged size exceeds 20 GiB limit".to_string())?;
+            out.push((root, size));
+        } else if meta.is_dir() {
+            let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root, 0)];
+            while let Some((dir, depth)) = stack.pop() {
+                if depth >= MAX_DIR_DEPTH {
+                    return Err(format!(
+                        "directory nesting exceeds {MAX_DIR_DEPTH} levels: {}",
+                        dir.display()
+                    ));
+                }
+                let mut rd = tokio::fs::read_dir(&dir)
+                    .await
+                    .map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+                let mut children = Vec::new();
+                while let Some(entry) = rd
+                    .next_entry()
+                    .await
+                    .map_err(|e| format!("read_dir {}: {e}", dir.display()))?
+                {
+                    children.push(entry.path());
+                }
+                children.sort();
+                for child in children.into_iter().rev() {
+                    let cmeta = tokio::fs::symlink_metadata(&child)
+                        .await
+                        .map_err(|e| format!("stat {}: {e}", child.display()))?;
+                    if is_symlink_or_reparse(&cmeta) {
+                        return Err(format!(
+                            "symlinks and junctions are not allowed: {}",
+                            child.display()
+                        ));
+                    }
+                    if cmeta.is_dir() {
+                        stack.push((child, depth + 1));
+                    } else if cmeta.is_file() {
+                        let size = cmeta.len();
+                        if size > MAX_FILE_BYTES {
+                            return Err(format!("file exceeds 10 GiB limit: {}", child.display()));
+                        }
+                        if out.len() >= MAX_FILES {
+                            return Err(format!(
+                                "expanded selection exceeds {MAX_FILES} files limit"
+                            ));
+                        }
+                        total_bytes = total_bytes
+                            .checked_add(size)
+                            .filter(|&b| b <= MAX_TOTAL_BYTES)
+                            .ok_or_else(|| "total staged size exceeds 20 GiB limit".to_string())?;
+                        out.push((child, size));
+                    } else {
+                        return Err(format!("not a regular file: {}", child.display()));
+                    }
+                }
+            }
+        } else {
+            return Err(format!("not a regular file: {}", root.display()));
+        }
+    }
+
+    if out.is_empty() {
+        return Err("not a regular file or empty directory".into());
+    }
+    Ok(out)
+}
+
+/// Copy 1..=64 regular local files or directories (expanding recursively,
+/// rejecting symlinks/junctions and enforcing bounded file/size limits) into `stage_dir`.
 pub async fn stage_send_files_into(
     stage_dir: &std::path::Path,
     paths: &[String],
 ) -> Result<Vec<StagedSendFile>, String> {
-    const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-    if paths.is_empty() || paths.len() > 64 {
-        return Err("paths must contain 1..=64 entries".into());
-    }
+    let expanded = expand_send_entries(paths).await?;
     tokio::fs::create_dir_all(stage_dir)
         .await
         .map_err(|e| format!("create send/ui dir: {e}"))?;
@@ -231,21 +463,10 @@ pub async fn stage_send_files_into(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let mut staged_paths: Vec<std::path::PathBuf> = Vec::with_capacity(paths.len());
+    let mut staged_paths: Vec<std::path::PathBuf> = Vec::with_capacity(expanded.len());
     let res: Result<Vec<StagedSendFile>, String> = async {
-        let mut out = Vec::with_capacity(paths.len());
-        for (idx, raw) in paths.iter().enumerate() {
-            let src = std::path::PathBuf::from(raw.trim());
-            let meta = tokio::fs::symlink_metadata(&src)
-                .await
-                .map_err(|e| format!("stat {}: {e}", src.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!("not a regular file: {}", src.display()));
-            }
-            let size = meta.len();
-            if size > MAX_FILE_BYTES {
-                return Err(format!("file exceeds 10 GiB limit: {}", src.display()));
-            }
+        let mut out = Vec::with_capacity(expanded.len());
+        for (idx, (src, size)) in expanded.into_iter().enumerate() {
             let name = src
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -274,6 +495,15 @@ pub async fn stage_send_files_into(
         return Err(err);
     }
     res
+}
+
+pub async fn stage_send_files_with_allowlist_into(
+    stage_dir: &std::path::Path,
+    allowlist: &SendFileAllowlist,
+    paths: &[String],
+) -> Result<Vec<StagedSendFile>, String> {
+    allowlist.verify_authorized(paths)?;
+    stage_send_files_into(stage_dir, paths).await
 }
 
 /// Read daemon discovery settings at startup. Called from `run` and tests.
@@ -313,13 +543,154 @@ async fn api(
         .map_err(|e| e.to_string())
 }
 
+fn open_native_file_picker() -> Result<Vec<std::path::PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;\
+            Add-Type -AssemblyName System.Windows.Forms;\
+            [System.Windows.Forms.Application]::EnableVisualStyles();\
+            $owner=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};\
+            $dlg=New-Object System.Windows.Forms.OpenFileDialog;\
+            $dlg.Multiselect=$true;\
+            if($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){\
+              $dlg.FileNames|ForEach-Object{[Console]::Out.WriteLine($_)}\
+            };\
+            $owner.Dispose()";
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("open file dialog failed: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("file dialog failed: {}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"try
+set chosen to choose file with multiple selections allowed
+on error number -128
+return ""
+end try
+set outText to ""
+repeat with f in chosen
+set outText to outText & POSIX path of f & linefeed
+end repeat
+return outText"#;
+        let output = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .map_err(|e| format!("open file dialog failed: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("file dialog failed: {}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let zenity = std::process::Command::new("zenity")
+            .args(["--file-selection", "--multiple", "--separator=\n"])
+            .output();
+        if let Ok(output) = zenity {
+            if output.status.code() == Some(1) {
+                return Ok(Vec::new());
+            }
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return Ok(stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .collect());
+            }
+        }
+        let kdialog = std::process::Command::new("kdialog")
+            .args(["--getopenfilename", ".", "--multiple", "--separate-output"])
+            .output()
+            .map_err(|e| format!("open file dialog failed: {e}"))?;
+        if kdialog.status.code() == Some(1) {
+            return Ok(Vec::new());
+        }
+        if !kdialog.status.success() {
+            let stderr = String::from_utf8_lossy(&kdialog.stderr);
+            return Err(format!("file dialog failed: {}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&kdialog.stdout);
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect())
+    }
+}
+
+#[tauri::command]
+async fn pick_send_files(
+    window: tauri::WebviewWindow,
+    allowlist: State<'_, SendFileAllowlist>,
+) -> Result<Vec<String>, String> {
+    if window.label() == trayui::TRAY_PANEL_LABEL {
+        return Err("pick_send_files is not permitted from tray-panel".into());
+    }
+    let picked = tokio::task::spawn_blocking(open_native_file_picker)
+        .await
+        .map_err(|e| format!("file picker task failed: {e}"))??;
+    if picked.is_empty() {
+        return Ok(Vec::new());
+    }
+    allowlist.authorize_paths(&picked);
+    Ok(picked
+        .into_iter()
+        .filter_map(|p| {
+            canonicalize_safe_path(&p)
+                .ok()
+                .map(|_| p.to_string_lossy().into_owned())
+        })
+        .collect())
+}
+
 /// Copy user-selected local files into `<data_dir>/send/ui/` so even a low-tier
 /// `client.token` can send arbitrary-sized files through `POST /api/v1/transfers/client`
 /// without granting arbitrary filesystem read access to the daemon.
 #[tauri::command]
-async fn stage_send_files(paths: Vec<String>) -> Result<Vec<StagedSendFile>, String> {
+async fn stage_send_files(
+    window: tauri::WebviewWindow,
+    allowlist: State<'_, SendFileAllowlist>,
+    paths: Vec<String>,
+) -> Result<Vec<StagedSendFile>, String> {
+    if window.label() == trayui::TRAY_PANEL_LABEL {
+        return Err("stage_send_files is not permitted from tray-panel".into());
+    }
     let stage_dir = token::daemon_data_dir().join("send").join("ui");
-    stage_send_files_into(&stage_dir, &paths).await
+    stage_send_files_with_allowlist_into(&stage_dir, &allowlist, &paths).await
 }
 
 /// The current SSE connection state, PULLED by the SPA right after it
@@ -1034,6 +1405,39 @@ fn forget_mirror_sessions_on_idle(
     }
 }
 
+fn arg_is_deep_link(arg: &str) -> bool {
+    const SCHEME: &str = "tetherly://";
+    let trimmed = arg.trim();
+    trimmed.len() >= SCHEME.len() && trimmed[..SCHEME.len()].eq_ignore_ascii_case(SCHEME)
+}
+
+fn normalize_deep_link_route(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.eq_ignore_ascii_case("overview") {
+        Some("overview")
+    } else if trimmed.eq_ignore_ascii_case("devices") {
+        Some("devices")
+    } else if trimmed.eq_ignore_ascii_case("remote") {
+        Some("remote")
+    } else if trimmed.eq_ignore_ascii_case("layout") {
+        Some("layout")
+    } else if trimmed.eq_ignore_ascii_case("transfers") {
+        Some("transfers")
+    } else if trimmed.eq_ignore_ascii_case("inbox") {
+        Some("inbox")
+    } else if trimmed.eq_ignore_ascii_case("activity") {
+        Some("activity")
+    } else if trimmed.eq_ignore_ascii_case("settings") {
+        Some("settings")
+    } else if trimmed.eq_ignore_ascii_case("pair") {
+        Some("pair")
+    } else if trimmed.eq_ignore_ascii_case("dial") || trimmed.eq_ignore_ascii_case("pair-dial") {
+        Some("pair-dial")
+    } else {
+        None
+    }
+}
+
 fn nav_for_deep_link_url(url: &str) -> Option<trayui::PendingNav> {
     let trimmed = url.trim();
     const SCHEME: &str = "tetherly://";
@@ -1046,41 +1450,92 @@ fn nav_for_deep_link_url(url: &str) -> Option<trayui::PendingNav> {
         Some((p, q)) => (p, Some(q)),
         None => (without_frag, None),
     };
-    let path = raw_path.trim_matches('/');
-    let base_route = if path.eq_ignore_ascii_case("pair") {
-        "pair"
-    } else if path.eq_ignore_ascii_case("dial") {
-        "pair-dial"
-    } else {
-        return None;
-    };
-    let kept: Vec<String> = raw_query
-        .into_iter()
-        .flat_map(|q| q.split('&'))
-        .filter_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
+    let segments: Vec<&str> = raw_path
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let head = *segments.first()?;
+    let second = segments.get(1).copied().filter(|s| !s.is_empty());
+
+    let mut route_param: Option<String> = None;
+    let mut peer_param: Option<String> = None;
+    let mut kept: Vec<String> = Vec::new();
+    if let Some(q) = raw_query {
+        for pair in q.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
             let key = k.trim();
-            if key.eq_ignore_ascii_case("addrs")
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("route") {
+                route_param = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("peer") {
+                peer_param = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("addrs")
                 || key.eq_ignore_ascii_case("port")
                 || key.eq_ignore_ascii_case("pin")
                 || key.eq_ignore_ascii_case("name")
+                || key.eq_ignore_ascii_case("relay")
             {
-                let val = v.trim();
-                if val.is_empty() {
-                    return None;
-                }
-                Some(format!("{}={val}", key.to_ascii_lowercase()))
-            } else {
-                None
+                kept.push(format!("{}={val}", key.to_ascii_lowercase()));
             }
-        })
-        .collect();
-    let route = if kept.is_empty() {
-        base_route.to_string()
+        }
+    }
+
+    let (base_route, peer) = if head.eq_ignore_ascii_case("pair") {
+        ("pair", None)
+    } else if head.eq_ignore_ascii_case("dial") {
+        ("pair-dial", None)
+    } else if head.eq_ignore_ascii_case("remote") {
+        (
+            "remote",
+            peer_param.or_else(|| second.map(ToString::to_string)),
+        )
+    } else if head.eq_ignore_ascii_case("navigate") {
+        let target = route_param.as_deref().or(second)?;
+        let route = normalize_deep_link_route(target)?;
+        (route, peer_param)
+    } else if head.eq_ignore_ascii_case("open") {
+        if let Some(target) = route_param.as_deref().or(second) {
+            let route = normalize_deep_link_route(target)?;
+            (route, peer_param)
+        } else {
+            ("overview", peer_param)
+        }
     } else {
-        format!("{base_route}?{}", kept.join("&"))
+        return None;
     };
-    Some(trayui::PendingNav { route, peer: None })
+
+    let route = if (base_route == "pair" || base_route == "pair-dial") && !kept.is_empty() {
+        format!("{base_route}?{}", kept.join("&"))
+    } else {
+        base_route.to_string()
+    };
+    Some(trayui::PendingNav { route, peer })
+}
+
+async fn stop_mirror_session_on_os_close(app: &AppHandle, mirror_peer: &str) {
+    let daemon = app.state::<Daemon>();
+    let should_stop = match daemon.request("GET", "/api/v1/remote/session", None).await {
+        Ok(reply) if (200..300).contains(&reply.status) => {
+            mirrorwin::should_stop_session_for_mirror_close(mirror_peer, &reply.body)
+        }
+        _ => false,
+    };
+    if !should_stop {
+        return;
+    }
+    let body = serde_json::json!({ "reason": "mirror window closed" });
+    if let Err(err) = daemon
+        .request("POST", "/api/v1/remote/session/stop", Some(&body))
+        .await
+    {
+        tracing::warn!("stop mirror session on OS close failed: {err}");
+    }
 }
 
 fn run() {
@@ -1100,7 +1555,7 @@ fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            let has_deep_link = args.iter().any(|a| a.starts_with("tetherly://"));
+            let has_deep_link = args.iter().any(|a| arg_is_deep_link(a));
             if !has_deep_link
                 && !args
                     .iter()
@@ -1151,8 +1606,24 @@ fn run() {
                     tracing::info!("main window: close -> hide");
                 }
             }
-            tauri::WindowEvent::Destroyed if window.label() == mirrorwin::MIRROR_LABEL => {
-                mirrorwin::reset_mirror_loaded();
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. })
+                if window.label() != trayui::TRAY_PANEL_LABEL =>
+            {
+                let allowlist = window.app_handle().state::<SendFileAllowlist>();
+                allowlist.authorize_paths(paths);
+            }
+            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                if window.label() == mirrorwin::MIRROR_LABEL =>
+            {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    mirrorwin::reset_mirror_loaded();
+                }
+                if let Some(mirror_peer) = mirrorwin::take_unstopped_mirror_peer() {
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        stop_mirror_session_on_os_close(&app, &mirror_peer).await;
+                    });
+                }
             }
             _ => {}
         })
@@ -1166,6 +1637,7 @@ fn run() {
             false,
         )))
         .manage(BannerSwitchCache::new())
+        .manage(SendFileAllowlist::default())
         .invoke_handler(tauri::generate_handler![
             api,
             link_state,
@@ -1182,6 +1654,7 @@ fn run() {
             set_fullscreen,
             take_pending_nav,
             stage_send_files,
+            pick_send_files,
             get_shell_prefs,
             set_shell_prefs,
             mirrorwin::open_phone_mirror,
@@ -1591,8 +2064,10 @@ fn run() {
                     trayui::show_main_window(&dl, nav);
                 });
                 if let Ok(Some(urls)) = handle.deep_link().get_current() {
-                    let nav = urls.iter().find_map(|u| nav_for_deep_link_url(u.as_str()));
-                    trayui::show_main_window(&handle, nav);
+                    if !urls.is_empty() {
+                        let nav = urls.iter().find_map(|u| nav_for_deep_link_url(u.as_str()));
+                        trayui::show_main_window(&handle, nav);
+                    }
                 }
             }
             Ok(())
@@ -1705,12 +2180,14 @@ mod tests {
         let src_dir = root.join("src");
         let stage_dir = root.join("stage");
         std::fs::create_dir_all(&src_dir).expect("create src_dir");
+        std::fs::create_dir_all(&stage_dir).expect("create stage_dir");
 
         assert!(stage_send_files_into(&stage_dir, &[]).await.is_err());
 
         let too_many: Vec<String> = (0..65).map(|i| format!("f{i}.txt")).collect();
         assert!(stage_send_files_into(&stage_dir, &too_many).await.is_err());
 
+        // Empty directory must fail rather than silently returning an empty list.
         assert!(
             stage_send_files_into(&stage_dir, &[src_dir.to_string_lossy().into_owned()])
                 .await
@@ -1731,6 +2208,87 @@ mod tests {
             b"tetherly-payload"
         );
 
+        // Populated nested directory expands recursively while preserving regular files.
+        let nested_dir = src_dir.join("sub").join("deep");
+        std::fs::create_dir_all(&nested_dir).expect("create nested_dir");
+        std::fs::write(nested_dir.join("nested.bin"), b"12345").expect("write nested.bin");
+        let dir_staged =
+            stage_send_files_into(&stage_dir, &[src_dir.to_string_lossy().into_owned()])
+                .await
+                .expect("stage populated directory recursively");
+        assert_eq!(dir_staged.len(), 2);
+        let dir_names: std::collections::BTreeSet<_> =
+            dir_staged.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            dir_names,
+            ["hello world.txt", "nested.bin"].into_iter().collect()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn send_file_allowlist_authorizes_drop_and_rejects_unlisted_or_expired() {
+        let root = std::env::temp_dir().join(format!(
+            "tetherly-shell-allowlist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let src_dir = root.join("src");
+        let stage_dir = root.join("stage");
+        std::fs::create_dir_all(&src_dir).expect("create src_dir");
+        std::fs::create_dir_all(&stage_dir).expect("create stage_dir");
+        let f1 = src_dir.join("allowed.txt");
+        let f2 = src_dir.join("secret.txt");
+        std::fs::write(&f1, b"ok").expect("write allowed");
+        std::fs::write(&f2, b"no").expect("write secret");
+
+        let allowlist = SendFileAllowlist::default();
+        let raw_f1 = f1.to_string_lossy().into_owned();
+        let raw_f2 = f2.to_string_lossy().into_owned();
+
+        // Unlisted path must fail before copying.
+        assert!(stage_send_files_with_allowlist_into(
+            &stage_dir,
+            &allowlist,
+            std::slice::from_ref(&raw_f2)
+        )
+        .await
+        .is_err());
+
+        // Authorized path succeeds.
+        assert_eq!(allowlist.authorize_paths(&[&f1]), 1);
+        let staged = stage_send_files_with_allowlist_into(
+            &stage_dir,
+            &allowlist,
+            std::slice::from_ref(&raw_f1),
+        )
+        .await
+        .expect("authorized file must stage");
+        assert_eq!(staged.len(), 1);
+        assert!(
+            stage_send_files_with_allowlist_into(&stage_dir, &allowlist, &[raw_f2])
+                .await
+                .is_err()
+        );
+
+        // Expired entry is rejected.
+        let exp_allowlist = SendFileAllowlist::default();
+        let now = std::time::Instant::now();
+        exp_allowlist.authorize_paths_at(&[&src_dir], now, std::time::Duration::from_secs(10));
+        assert!(exp_allowlist
+            .verify_authorized_at(
+                std::slice::from_ref(&raw_f1),
+                now + std::time::Duration::from_secs(5)
+            )
+            .is_ok());
+        assert!(exp_allowlist
+            .verify_authorized_at(&[raw_f1], now + std::time::Duration::from_secs(11))
+            .is_err());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1747,6 +2305,7 @@ mod tests {
         let src_dir = root.join("src");
         let stage_dir = root.join("stage");
         std::fs::create_dir_all(&src_dir).expect("create src_dir");
+        std::fs::create_dir_all(&stage_dir).expect("create stage_dir");
 
         let ok_file = src_dir.join("first.txt");
         std::fs::write(&ok_file, b"first-payload").expect("write ok_file");
@@ -1978,10 +2537,10 @@ mod tests {
     fn deep_link_pair_url_maps_to_pair_navigation() {
         assert_eq!(
             nav_for_deep_link_url(
-                "tetherly://pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk&relay_token=skip"
+                "tetherly://pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk&relay=1.2.3.4:45718&relay_token=skip"
             ),
             Some(trayui::PendingNav {
-                route: "pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk".to_string(),
+                route: "pair?addrs=192.168.1.10&port=45717&pin=12345678&name=Desk&relay=1.2.3.4:45718".to_string(),
                 peer: None,
             })
         );
@@ -2006,7 +2565,36 @@ mod tests {
                 peer: None,
             })
         );
+        assert_eq!(
+            nav_for_deep_link_url("tetherly://remote/android-1"),
+            Some(trayui::PendingNav {
+                route: "remote".to_string(),
+                peer: Some("android-1".to_string()),
+            })
+        );
+        assert_eq!(
+            nav_for_deep_link_url("tetherly://navigate?route=devices"),
+            Some(trayui::PendingNav {
+                route: "devices".to_string(),
+                peer: None,
+            })
+        );
+        assert_eq!(
+            nav_for_deep_link_url("tetherly://open"),
+            Some(trayui::PendingNav {
+                route: "overview".to_string(),
+                peer: None,
+            })
+        );
+        assert_eq!(
+            nav_for_deep_link_url("tetherly://open?route=activity"),
+            Some(trayui::PendingNav {
+                route: "activity".to_string(),
+                peer: None,
+            })
+        );
+        assert!(arg_is_deep_link("TETHERLY://PAIR?addrs=10.0.0.2"));
+        assert!(!arg_is_deep_link("https://example.com"));
         assert_eq!(nav_for_deep_link_url("tetherly://pair_other?x=1"), None);
-        assert_eq!(nav_for_deep_link_url("tetherly://open"), None);
     }
 }

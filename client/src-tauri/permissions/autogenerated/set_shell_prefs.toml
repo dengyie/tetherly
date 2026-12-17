@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-shell-prefs"
+description = "Enables the set_shell_prefs command without any pre-configured scope."
+commands.allow = ["set_shell_prefs"]
+
+[[permission]]
+identifier = "deny-set-shell-prefs"
+description = "Denies the set_shell_prefs command without any pre-configured scope."
+commands.deny = ["set_shell_prefs"]

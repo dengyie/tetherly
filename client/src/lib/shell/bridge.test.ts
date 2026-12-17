@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildPairDialTarget } from "../pairing";
+import { buildPairDialTarget, parsePairDialTargets } from "../pairing";
 import {
+  getLinkState,
   getNativeFullscreen,
+  listenFileDrops,
   listenNativeFullscreen,
   parseNavTarget,
+  pickSendFiles,
   takePendingNav,
 } from "./bridge";
 import type { TauriBridge } from "../transport/tauri";
@@ -157,5 +160,67 @@ describe("shell bridge helpers (nav + native fullscreen)", () => {
     expect(buildPairDialTarget("192.168.1.10:45999", "45718")).toBe("192.168.1.10:45999");
     expect(buildPairDialTarget("fe80::1", "45717")).toBe("[fe80::1]:45717");
     expect(buildPairDialTarget("", "45717")).toBe("");
+    expect(parsePairDialTargets("192.168.1.10, [fe80::1], 10.0.0.2, 192.168.1.10", "45718", "198.51.100.9:45718")).toEqual([
+      "192.168.1.10:45718",
+      "[fe80::1]:45718",
+      "10.0.0.2:45718",
+      "198.51.100.9:45718",
+    ]);
+    expect(parseNavTarget("tetherly://open")).toEqual({ route: "overview" });
+    expect(parseNavTarget("tetherly://open?route=devices")).toEqual({ route: "devices" });
+    expect(parseNavTarget("tetherly://pair?addrs=1.2.3.4&relay=5.6.7.8:45718&pin=9999")).toEqual({
+      route: "pair",
+      addrs: "1.2.3.4",
+      relay: "5.6.7.8:45718",
+      pin: "9999",
+    });
+  });
+
+  it("threads DPR-normalized drop coordinates via listenFileDrops and invokes pickSendFiles / getLinkState", async () => {
+    const prevDpr = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
+    let dragHandler: ((e: { payload: { type: string; paths?: string[]; position?: { x: number; y: number } } }) => void) | null = null;
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string) => {
+          if (cmd === "pick_send_files") return ["C:\\picked\\a.txt", "  "] as T;
+          if (cmd === "link_state") return "resyncing" as T;
+          return {} as T;
+        },
+      },
+      event: { listen: async () => () => {} },
+      webview: {
+        getCurrentWebview: () => ({
+          onDragDropEvent(handler: (e: { payload: { type: string; paths?: string[]; position?: { x: number; y: number } } }) => void) {
+            dragHandler = handler;
+            return Promise.resolve(() => {
+              dragHandler = null;
+            });
+          },
+        }),
+      },
+    };
+    try {
+      expect(await pickSendFiles()).toEqual(["C:\\picked\\a.txt"]);
+      expect(await getLinkState()).toBe("resyncing");
+
+      const hovers: Array<{ over: boolean; pos: { x: number; y: number } | null }> = [];
+      const drops: Array<{ paths: string[]; pos: { x: number; y: number } | null }> = [];
+      const unlisten = listenFileDrops(
+        (paths, pos) => drops.push({ paths, pos }),
+        (over, pos) => hovers.push({ over, pos }),
+      );
+      await vi.waitFor(() => expect(dragHandler).not.toBeNull());
+      dragHandler!({ payload: { type: "over", position: { x: 300, y: 400 } } });
+      dragHandler!({ payload: { type: "drop", paths: ["C:\\temp\\doc.pdf"], position: { x: 300, y: 400 } } });
+      expect(hovers).toEqual([
+        { over: true, pos: { x: 150, y: 200 } },
+        { over: false, pos: { x: 150, y: 200 } },
+      ]);
+      expect(drops).toEqual([{ paths: ["C:\\temp\\doc.pdf"], pos: { x: 150, y: 200 } }]);
+      unlisten();
+    } finally {
+      Object.defineProperty(window, "devicePixelRatio", { value: prevDpr, configurable: true });
+    }
   });
 });

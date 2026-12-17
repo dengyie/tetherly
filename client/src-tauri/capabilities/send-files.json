@@ -1,0 +1,13 @@
+{
+  "$schema": "gen/schemas/desktop-schema.json",
+  "identifier": "send-files",
+  "description": "Allow local send file picking and staging only on main and phone-mirror windows, never tray-panel.",
+  "windows": [
+    "main",
+    "phone-mirror"
+  ],
+  "permissions": [
+    "allow-stage-send-files",
+    "allow-pick-send-files"
+  ]
+}

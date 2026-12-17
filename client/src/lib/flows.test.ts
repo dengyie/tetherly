@@ -11,6 +11,7 @@ import Overview from "../routes/Overview.svelte";
 import PhoneMirror from "../routes/PhoneMirror.svelte";
 import Transfers from "../routes/Transfers.svelte";
 import Activity from "../routes/Activity.svelte";
+import PairingModal from "../lib/ui/PairingModal.svelte";
 import { Api } from "./api/client";
 import { MockTransport } from "../lib/transport/mock";
 import type { TauriBridge } from "./transport/tauri";
@@ -2656,6 +2657,380 @@ describe("app flows over MockTransport", () => {
       expect(muteBtn2.title).toContain("音频不可用");
       view2.unmount();
     } finally {
+      location.hash = prevHash;
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
+
+  it("PairingModal tries all comma-separated addrs + relay candidates on dial failure", async () => {
+    const dialed: string[] = [];
+    const t = new MockTransport((method, path, body) => {
+      if (method === "POST" && path === "/api/v1/pairing/dial") {
+        const addr = (body as { addr?: string })?.addr ?? "";
+        dialed.push(addr);
+        if (addr !== "198.51.100.7:45718") {
+          throw new Error(`unreachable: ${addr}`);
+        }
+        return { ok: true, peer: "peer-new" };
+      }
+      return {};
+    });
+
+    const view = render(PairingModal, {
+      props: {
+        open: true,
+        initialTab: "dial",
+        prefill: { addrs: "10.0.0.1, 10.0.0.2", port: "45717", pin: "12345678", relay: "198.51.100.7:45718" },
+        devices: initialDevices(),
+        pairing: initialPairing(),
+        link: "live",
+        api: new Api(t),
+      },
+    });
+
+    const submit = await screen.findByRole("button", { name: /配对连接|发起连接|拨号/ });
+    await fireEvent.click(submit);
+    await waitFor(() => expect(dialed).toEqual(["10.0.0.1:45717", "10.0.0.2:45717", "198.51.100.7:45718"]));
+    view.unmount();
+  });
+
+  it("Activity fixes copyLatestOtp 400 with fallback, wires Quick-Reply/Open/Take-Reply, and resets stale peer", async () => {
+    let copyFail = false;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/notify/candidates") {
+        return {
+          count: 2,
+          candidates: [
+            { id: "n1", source: "d1", app_id: "sms", app_name: "短信", uid: "u1", title: "Code 111", has_otp: true, created_ms: 100, expires_ms: 999999999, actions: ["copy", "open", "reply"] },
+            { id: "n2", source: "d1", app_id: "sms", app_name: "短信", uid: "u2", title: "Code 222", has_otp: true, created_ms: 200, expires_ms: 999999999, actions: ["copy", "reply"] },
+          ],
+        };
+      }
+      if (method === "POST" && path === "/api/v1/notify/copies") {
+        if (copyFail) throw new Error("headless clipboard unavailable");
+        return { ok: true };
+      }
+      if (method === "POST" && path === "/api/v1/notify/otp") {
+        return { id: "n2", otp: "222999" };
+      }
+      if (method === "POST" && path === "/api/v1/replies/take") {
+        return { id: "r1", uid: "u9", app_id: "chat", text: "收到，马上" };
+      }
+      if (method === "POST" && path === "/api/v1/notify/open") {
+        return { url: "https://example.test/n1" };
+      }
+      return { ok: true };
+    });
+
+    const api = new Api(t);
+    await api.copyLatestOtp();
+    expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/notify/copies", body: { id: "n2" } });
+
+    copyFail = true;
+    await api.copyLatestOtp();
+    expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/notify/otp", body: { id: "n2" } });
+    expect(writeText).toHaveBeenCalledWith("222999");
+
+    const actData = {
+      candidates: [
+        { id: "n1", source: "d1", app_id: "sms", app_name: "短信", uid: "u1", title: "Verify code", has_otp: false, created_ms: 100, expires_ms: 999999999, actions: ["open", "reply"] },
+      ],
+      replies: [{ id: "r1", source: "d1", app_id: "chat", uid: "u9" }],
+      messages: [],
+      handoffs: [],
+    };
+    const devOnline = device("d1", "Phone-1", { online: true });
+    const view = render(Activity, { props: { data: actData, devices: [devOnline], api, domainTick: 0 } });
+
+    // Open button on candidate
+    await fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/notify/open", body: { id: "n1" } }),
+    );
+
+    // Quick-Reply composer on candidate
+    await fireEvent.click(screen.getByRole("button", { name: "快速回复" }));
+    const replyInput = await screen.findByLabelText("快速回复内容");
+    await fireEvent.input(replyInput, { target: { value: "好的" } });
+    await fireEvent.click(screen.getByRole("button", { name: "发送回复" }));
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/replies", body: { id: "n1", text: "好的" } }),
+    );
+
+    // Take reply button on pending replies row
+    await fireEvent.click(screen.getByTestId("reply-take-btn"));
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/replies/take", body: { id: "r1" } }),
+    );
+    expect(writeText).toHaveBeenCalledWith("收到，马上");
+
+    // Switching to notify tab disables "一键复制最新验证码" when no has_otp candidates exist, and offline device resets targetPeer
+    await fireEvent.click(screen.getByRole("tab", { name: /通知与验证码/ }));
+    const copyOtpBtn = (await screen.findByRole("button", { name: /一键复制最新验证码/ })) as HTMLButtonElement;
+    await waitFor(() => expect(copyOtpBtn.disabled).toBe(true));
+
+    await fireEvent.click(screen.getByRole("tab", { name: /剪贴板同步/ }));
+    const selectEl = (await screen.findByLabelText("目标设备")) as HTMLSelectElement;
+    expect(selectEl.value).toBe("d1");
+    await view.rerender({ data: actData, devices: [device("d1", "Phone-1", { online: false })], api, domainTick: 1 });
+    await waitFor(() => expect(selectEl.value).toBe(""));
+    view.unmount();
+  });
+
+  it("Transfers routes drop coordinates between Direct Send vs Shelf, supports Tauri file picker, batch { all: true }, and stale peer reset", async () => {
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    let dragHandler: ((e: { payload: { type: string; paths?: string[]; position?: { x: number; y: number } } }) => void) | null = null;
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "pick_send_files") return ["C:\\picked\\demo.iso"] as T;
+          if (cmd === "stage_send_files") {
+            const paths = (args?.paths as string[]) ?? [];
+            return paths.map((p, i) => ({ name: p.split(/[\\/]/).pop() ?? "f.bin", staged_rel: `s_${i}`, size: 100 })) as T;
+          }
+          return {} as T;
+        },
+      },
+      event: { listen: async () => () => {} },
+      webview: {
+        getCurrentWebview: () => ({
+          onDragDropEvent(handler: (e: { payload: { type: string; paths?: string[]; position?: { x: number; y: number } } }) => void) {
+            dragHandler = handler;
+            return Promise.resolve(() => {
+              dragHandler = null;
+            });
+          },
+        }),
+      },
+    };
+
+    try {
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/shelf") return { mine: [], peers: [] };
+        if (method === "GET" && path === "/api/v1/offers") {
+          return {
+            count: 2,
+            auto_accept_trusted: false,
+            offers: [
+              { transfer_id: "o1", filename: "a.zip", total_bytes: 10, resume_from: 0, source: "d1", peer: "d1", size: 10, sha256: "x", timestamp_ms: 1, offered_ms: 1 },
+              { transfer_id: "o2", filename: "b.zip", total_bytes: 20, resume_from: 0, source: "d1", peer: "d1", size: 20, sha256: "y", timestamp_ms: 1, offered_ms: 1 },
+            ],
+          };
+        }
+        if (method === "GET" && path === "/api/v1/outbox") return { total: 0, returned: 0, entries: [] };
+        if (method === "GET" && path === "/api/v1/policy/auto-accept") return { enabled: false };
+        if (method === "POST" && path === "/api/v1/shelf") return { added: ["C:\\shelf\\share.txt"], errors: [] };
+        return { ok: true };
+      });
+
+      const d1 = device("d1", "Peer-1", { online: true });
+      const view = render(Transfers, {
+        props: {
+          data: { active_count: 0, terminal_count: 0, transfers: [], stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 } },
+          devices: [d1],
+          api: new Api(t),
+        },
+      });
+
+      const directZone = await screen.findByTestId("direct-send-dropzone");
+      vi.spyOn(directZone, "getBoundingClientRect").mockReturnValue({
+        left: 10, top: 10, right: 310, bottom: 160, width: 300, height: 150, x: 10, y: 10, toJSON: () => ({}),
+      } as DOMRect);
+
+      await waitFor(() => expect(dragHandler).not.toBeNull());
+      // Drop inside direct send zone -> calls sendClientFile (not addShelf)
+      dragHandler!({ payload: { type: "drop", paths: ["C:\\direct\\movie.mkv"], position: { x: 80, y: 80 } } });
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/transfers/client",
+          body: { name: "movie.mkv", staged_rel: "s_0", peer: "d1" },
+        }),
+      );
+      expect(t.calls.some((c) => c.path === "/api/v1/shelf" && c.method === "POST")).toBe(false);
+
+      // Drop outside direct send zone -> adds to Shelf
+      dragHandler!({ payload: { type: "drop", paths: ["C:\\shelf\\share.txt"], position: { x: 80, y: 400 } } });
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/shelf",
+          body: { paths: ["C:\\shelf\\share.txt"] },
+        }),
+      );
+
+      // Native OS file picker button
+      await fireEvent.click(screen.getByTestId("transfers-pick-files"));
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/transfers/client",
+          body: { name: "demo.iso", staged_rel: "s_0", peer: "d1" },
+        }),
+      );
+
+      // Batch accept offers uses { all: true } once
+      const acceptAllBtn = await screen.findByRole("button", { name: "全部接收" });
+      await fireEvent.click(acceptAllBtn);
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/offers/accept", body: { all: true } }),
+      );
+
+      // Stale offline peer resets sendPeer
+      const peerSelect = screen.getByLabelText("目标设备") as HTMLSelectElement;
+      expect(peerSelect.value).toBe("d1");
+      await view.rerender({
+        data: { active_count: 0, terminal_count: 0, transfers: [], stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 } },
+        devices: [device("d1", "Peer-1", { online: false })],
+        api: new Api(t),
+      });
+      await waitFor(() => expect(peerSelect.value).toBe(""));
+      view.unmount();
+    } finally {
+      (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
+    }
+  });
+
+  it("Devices exposes Virtual Display attach/detach and Remote Actions panel", async () => {
+    let vdActive = false;
+    const t = new MockTransport((method, path) => {
+      if (method === "GET" && path === "/api/v1/display/virtual") {
+        return { active: vdActive, session: vdActive ? { peer_id: "win-1" } : undefined };
+      }
+      if (method === "POST" && path === "/api/v1/display/virtual/attach") {
+        vdActive = true;
+        return { action: "attach", peer_id: "win-1", message: "ok", timestamp_ms: 1 };
+      }
+      if (method === "POST" && path === "/api/v1/display/virtual/detach") {
+        vdActive = false;
+        return { action: "detach", message: "ok", timestamp_ms: 2 };
+      }
+      if (method === "GET" && path.startsWith("/api/v1/action/remote")) {
+        return { peer: "win-1", count: 1, actions: [{ id: "lock", name: "锁屏" }] };
+      }
+      if (method === "GET" && path === "/api/v1/action/local") return { count: 0, actions: [] };
+      if (method === "GET" && path === "/api/v1/action/history") return { count: 0, results: [] };
+      if (method === "POST" && path === "/api/v1/action/local") {
+        return { count: 1, actions: [{ id: "sleep", name: "休眠", command: "rundll32", args: [], timeout_secs: 10, enabled: true }] };
+      }
+      return { ok: true };
+    });
+
+    const dDesktop = device("win-1", "Office-PC", { platform: "windows", device_type: "desktop", online: true });
+    const view = render(Devices, { props: { list: [dDesktop], api: new Api(t) } });
+
+    const vdBtn = await screen.findByTestId("device-virtual-display-btn");
+    await fireEvent.click(vdBtn);
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/display/virtual/attach", body: { peer: "win-1", edge: "right" } }),
+    );
+    await waitFor(() => expect(screen.getByTestId("device-virtual-display-btn").textContent).toContain("断开虚拟屏"));
+    await fireEvent.click(screen.getByTestId("device-virtual-display-btn"));
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/display/virtual/detach", body: { reason: "user detached" } }),
+    );
+
+    const triggerBtn = await screen.findByRole("button", { name: "锁屏" });
+    await fireEvent.click(triggerBtn);
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({ method: "POST", path: "/api/v1/action/trigger", body: { peer: "win-1", action_id: "lock" } }),
+    );
+    view.unmount();
+  });
+
+  it("PhoneMirror supports narrow portrait overflow header, pagehide cleanup, offline->live reconnect, non-composition oninput, and text popover", async () => {
+    const prevHash = location.hash;
+    const prevTauri = (globalThis as { __TAURI__?: TauriBridge }).__TAURI__;
+    const prevW = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 280, configurable: true });
+    location.hash = "#phone-mirror&peer=android-9&name=UltraLongPhoneNameHere&attach=1";
+    (globalThis as { __TAURI__?: unknown }).__TAURI__ = {
+      core: {
+        invoke: async <T,>(cmd: string) => {
+          if (cmd === "link_state") return "offline" as T;
+          return {} as T;
+        },
+      },
+      event: { listen: async () => () => {} },
+    };
+
+    try {
+      let daemonOnline = false;
+      let startCalls = 0;
+      const t = new MockTransport((method, path) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          if (!daemonOnline) throw new Error("daemon offline");
+          return {
+            ok: true,
+            active: startCalls > 0,
+            phase: startCalls > 0 ? "streaming" : "idle",
+            session_id: startCalls > 0 ? "rs_p9" : "",
+            peer_id: startCalls > 0 ? "android-9" : "",
+            allow_control: true,
+            codec: "zstd",
+            rx_frames: 1,
+            rx_bytes: 100,
+          };
+        }
+        if (method === "POST" && path === "/api/v1/remote/session/start") {
+          if (!daemonOnline) throw new Error("daemon offline");
+          startCalls += 1;
+          return {
+            ok: true,
+            active: true,
+            phase: "streaming",
+            session_id: "rs_p9",
+            peer_id: "android-9",
+            allow_control: true,
+            codec: "zstd",
+            rx_frames: 1,
+            rx_bytes: 100,
+          };
+        }
+        return { ok: true, sent: 1 };
+      });
+
+      const view = render(PhoneMirror, { api: new Api(t), transport: t });
+      await waitFor(() => expect(screen.getByTestId("mirror-more-btn")).toBeTruthy());
+      expect(screen.getByTestId("mirror-close-btn")).toBeTruthy();
+
+      // Open overflow popover in narrow portrait mode
+      await fireEvent.click(screen.getByTestId("mirror-more-btn"));
+      expect(screen.getByTestId("mirror-more-popover")).toBeTruthy();
+
+      // Wait for initial offline connect attempt to settle before going live
+      await waitFor(() => expect(screen.getByText(/daemon offline/)).toBeTruthy());
+
+      // offline -> live triggers connectToTarget() reconnect
+      const startsBefore = startCalls;
+      daemonOnline = true;
+      t.setLinkState("live");
+      await waitFor(() => expect(startCalls).toBeGreaterThan(startsBefore));
+      await waitFor(() => expect((screen.getByRole("button", { name: "返回" }) as HTMLButtonElement).disabled).toBe(false));
+
+      // Non-composition oninput emits text without duplicating after compositionend
+      const ime = document.querySelector('[data-ime-bridge="1"]') as HTMLTextAreaElement;
+      ime.value = "😀";
+      await fireEvent.input(ime, { inputType: "insertText" });
+      await waitFor(() =>
+        expect(t.calls).toContainEqual({
+          method: "POST",
+          path: "/api/v1/remote/session/input",
+          body: { events: [{ kind: "text", text: "😀" }] },
+        }),
+      );
+
+      // pagehide releases gracefully without errors
+      window.dispatchEvent(new Event("pagehide"));
+      view.unmount();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: prevW, configurable: true });
       location.hash = prevHash;
       (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = prevTauri;
     }

@@ -386,3 +386,56 @@ export function buildPinchTouchEvents(
     { kind: "touch", pointer_id: 1, action: TOUCH_ACTION.UP, x: p1End.x, y: p1End.y, pressure: 0 },
   ];
 }
+
+export const PINCH_COALESCE_WINDOW_MS = 60;
+
+/**
+ * Coalesce rapid `Ctrl/Cmd+Wheel` trackpad or smooth-wheel pinch bursts into
+ * one `buildPinchTouchEvents` gesture per window instead of flooding 8 touch
+ * events on every wheel tick.
+ */
+export function createPinchCoalescer(
+  onFlush: (events: RemoteInputItem[]) => void,
+  windowMs = PINCH_COALESCE_WINDOW_MS,
+) {
+  let pendingDeltaY = 0;
+  let lastX = 5000;
+  let lastY = 5000;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  function flush(): void {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (pendingDeltaY === 0) return;
+    const zoomIn = pendingDeltaY < 0;
+    pendingDeltaY = 0;
+    onFlush(buildPinchTouchEvents(lastX, lastY, zoomIn));
+  }
+
+  function push(cx: number, cy: number, deltaY: number): void {
+    if (!Number.isFinite(deltaY) || deltaY === 0) return;
+    lastX = cx;
+    lastY = cy;
+    pendingDeltaY += deltaY;
+    if (timer === null) {
+      timer = setTimeout(flush, windowMs);
+    }
+  }
+
+  function reset(): void {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    pendingDeltaY = 0;
+  }
+
+  return {
+    push,
+    flush,
+    reset,
+    dispose: reset,
+  };
+}

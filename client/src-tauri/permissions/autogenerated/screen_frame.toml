@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-screen-frame"
+description = "Enables the screen_frame command without any pre-configured scope."
+commands.allow = ["screen_frame"]
+
+[[permission]]
+identifier = "deny-screen-frame"
+description = "Denies the screen_frame command without any pre-configured scope."
+commands.deny = ["screen_frame"]

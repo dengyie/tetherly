@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-restart-daemon-service"
+description = "Enables the restart_daemon_service command without any pre-configured scope."
+commands.allow = ["restart_daemon_service"]
+
+[[permission]]
+identifier = "deny-restart-daemon-service"
+description = "Denies the restart_daemon_service command without any pre-configured scope."
+commands.deny = ["restart_daemon_service"]

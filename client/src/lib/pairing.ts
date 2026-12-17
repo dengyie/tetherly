@@ -5,6 +5,7 @@ export type PairingDialPrefill = {
   port?: string;
   pin?: string;
   name?: string;
+  relay?: string;
 };
 
 export function normalizeDialRequest(rawTarget: string, rawPin: string): DialRequest {
@@ -21,14 +22,11 @@ export function normalizeDialRequest(rawTarget: string, rawPin: string): DialReq
 }
 
 /**
- * Format deep-link `addrs` (comma-separated candidates) + optional `port`
- * into a pre-filled manual dial target without losing IPv6 brackets or explicit ports.
+ * Format a single IP/host candidate with an optional port without losing IPv6 brackets
+ * or existing explicit ports.
  */
-export function buildPairDialTarget(addrs?: string | null, port?: string | null): string {
-  const first = (addrs ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .find(Boolean);
+export function formatPairAddress(addr: string, port?: string | null): string {
+  const first = addr.trim();
   if (!first) return "";
   const cleanPort = (port ?? "").trim().replace(/[^\d]/g, "");
   if (!cleanPort) return first;
@@ -45,6 +43,41 @@ export function buildPairDialTarget(addrs?: string | null, port?: string | null)
     return `${first}:${cleanPort}`;
   }
   return `${first}:${cleanPort}`;
+}
+
+/**
+ * Parse all comma-separated candidate `addrs` (+ optional `port` and `relay` fallback)
+ * into deduplicated dial targets in preference order.
+ */
+export function parsePairDialTargets(
+  addrs?: string | null,
+  port?: string | null,
+  relay?: string | null,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushUnique = (raw: string, candidatePort?: string | null) => {
+    const formatted = formatPairAddress(raw, candidatePort);
+    if (formatted && !seen.has(formatted)) {
+      seen.add(formatted);
+      out.push(formatted);
+    }
+  };
+  for (const part of (addrs ?? "").split(",")) {
+    pushUnique(part, port);
+  }
+  if (relay && relay.trim()) {
+    pushUnique(relay, null);
+  }
+  return out;
+}
+
+/**
+ * Format deep-link `addrs` (comma-separated candidates) + optional `port`
+ * into a pre-filled manual dial target without losing IPv6 brackets or explicit ports.
+ */
+export function buildPairDialTarget(addrs?: string | null, port?: string | null): string {
+  return parsePairDialTargets(addrs, port)[0] ?? "";
 }
 
 /** Return whether a pairing URI embeds the shared relay credential. */

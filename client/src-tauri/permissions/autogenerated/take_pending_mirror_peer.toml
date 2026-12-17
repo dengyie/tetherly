@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-take-pending-mirror-peer"
+description = "Enables the take_pending_mirror_peer command without any pre-configured scope."
+commands.allow = ["take_pending_mirror_peer"]
+
+[[permission]]
+identifier = "deny-take-pending-mirror-peer"
+description = "Denies the take_pending_mirror_peer command without any pre-configured scope."
+commands.deny = ["take_pending_mirror_peer"]

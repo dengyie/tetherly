@@ -295,3 +295,29 @@ test("mirror: scrcpy right-click keeps IME focus, compositionend during press ke
   const hasTabIndex = await page.getByRole("toolbar", { name: "手机硬件与导航按键" }).getAttribute("tabindex");
   expect(hasTabIndex).toBeNull();
 });
+
+test("mirror: narrow portrait header keeps drag region, Pin, More popover, Close unclipped and text popover emits text", async ({ page }) => {
+  await page.setViewportSize({ width: 280, height: 640 });
+  const batches = await mountMirror(page);
+
+  const headerBox = await page.locator("header").boundingBox();
+  const dragBox = await page.locator("header [data-tauri-drag-region]").first().boundingBox();
+  const moreBtn = page.getByTestId("mirror-more-btn");
+  const closeBtn = page.getByTestId("mirror-close-btn");
+  expect(headerBox).not.toBeNull();
+  expect(dragBox).not.toBeNull();
+  expect(dragBox!.width).toBeGreaterThanOrEqual(64);
+  const moreBox = await moreBtn.boundingBox();
+  const closeBox = await closeBtn.boundingBox();
+  expect(moreBox!.x + moreBox!.width).toBeLessThanOrEqual(280);
+  expect(closeBox!.x + closeBox!.width).toBeLessThanOrEqual(280);
+
+  await moreBtn.click();
+  await expect(page.getByTestId("mirror-more-popover")).toBeVisible();
+  const input = page.getByPlaceholder("输入中文或 Emoji…");
+  await input.fill("你好📱");
+  await page.getByTestId("mirror-more-popover").getByRole("button", { name: "发送", exact: true }).click();
+  await expect
+    .poll(() => batches.flat().some((e) => (e as { kind: string; text?: string }).kind === "text" && (e as { text?: string }).text === "你好📱"))
+    .toBe(true);
+});

@@ -329,4 +329,86 @@ describe("remote shared controllers (fileDrop & videoStream)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("createPeerFileDrop queues concurrent drops, isolates per-file errors, and supports cancelTransfer", async () => {
+    const sent: string[] = [];
+    const cancelled: string[] = [];
+    let resolveFirstStage!: (v: Array<{ name: string; staged_rel: string; size: number }>) => void;
+    let resolveSecondSend!: (v: unknown) => void;
+    let stageCall = 0;
+
+    (globalThis as { __TAURI__?: TauriBridge }).__TAURI__ = {
+      core: {
+        invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "stage_send_files") {
+            stageCall += 1;
+            const paths = (args?.paths as string[]) ?? [];
+            if (stageCall === 1) {
+              return new Promise((res) => {
+                resolveFirstStage = res;
+              });
+            }
+            return Promise.resolve(paths.map((p, idx) => ({ name: p, staged_rel: `rel_${idx}`, size: 500 })));
+          }
+          return Promise.resolve({});
+        }) as never,
+      },
+      event: { listen: async () => () => {} },
+    };
+
+    const onSent = vi.fn();
+    const dropCtrl = createPeerFileDrop({
+      getApi: () => ({
+        sendClientFile: vi.fn(async (req) => {
+          if (req.name === "bad.bin") throw new Error("disk full");
+          if (req.name === "long.bin") {
+            return await new Promise<never>((res) => {
+              resolveSecondSend = res as (v: unknown) => void;
+            });
+          }
+          sent.push(req.name ?? "");
+          return { transfer_id: "tx-1", name: req.name ?? "", size: 500, peer: "peer-1" } as never;
+        }),
+        sendFile: vi.fn(async () => ({ ok: true }) as never),
+        cancelTransfer: vi.fn(async (id: string) => {
+          cancelled.push(id);
+          return {} as never;
+        }),
+        transfers: vi.fn(
+          async () =>
+            ({
+              active_count: 0,
+              terminal_count: 0,
+              transfers: [],
+              stats: { bytes_sent: 0, bytes_received: 0, completed_count: 0, failed_count: 0 },
+            }) as never,
+        ),
+      }),
+      getPeerId: () => "peer-1",
+      isEnabled: () => true,
+      onSent,
+    });
+
+    const p1 = dropCtrl.sendDroppedPaths(["a.txt", "bad.bin"]);
+    const p2 = dropCtrl.sendDroppedPaths(["b.txt"]);
+    await vi.waitFor(() => expect(stageCall).toBe(1));
+    expect(dropCtrl.queuedCount).toBe(1);
+
+    resolveFirstStage([
+      { name: "a.txt", staged_rel: "rel_a", size: 500 },
+      { name: "bad.bin", staged_rel: "rel_bad", size: 500 },
+    ]);
+    await Promise.all([p1, p2]);
+    expect(sent).toEqual(["a.txt", "b.txt"]);
+    expect(onSent).toHaveBeenCalledWith(["a.txt"]);
+    expect(onSent).toHaveBeenCalledWith(["b.txt"]);
+
+    // Live transfer cancel test
+    const p3 = dropCtrl.sendDroppedPaths(["ok1.txt", "long.bin"]);
+    await vi.waitFor(() => expect(sent).toContain("ok1.txt"));
+    await dropCtrl.cancelActiveTransfers();
+    expect(cancelled).toContain("tx-1");
+    resolveSecondSend?.({ transfer_id: "tx-2", name: "long.bin", size: 500, peer: "peer-1" });
+    await p3;
+  });
 });

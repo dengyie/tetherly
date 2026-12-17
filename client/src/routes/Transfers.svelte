@@ -3,7 +3,8 @@
   import type { Api } from "../lib/api/client";
   import { bytes, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
-  import { listenFileDrops } from "../lib/shelf";
+  import { listenFileDrops, type DropPosition } from "../lib/shelf";
+  import { pickSendFiles, stageSendFiles } from "../lib/shell/bridge";
   import { MAX_INLINE_TRANSFER_MB, uploadInlineClientFiles } from "../lib/transfers";
   import { isTauri } from "../lib/transport/tauri";
   import ConfirmDialog from "../lib/ui/ConfirmDialog.svelte";
@@ -34,6 +35,8 @@
   let outbox = $state<Outbox | null>(null);
   let autoAccept = $state<AutoAcceptPolicyDto | null>(null);
   let dropOver = $state(false);
+  let directDropOver = $state(false);
+  let directSendZoneEl = $state<HTMLDivElement | null>(null);
   let confirmClearOpen = $state(false);
 
   // Direct send form state
@@ -42,7 +45,11 @@
   let sending = $state(false);
 
   $effect(() => {
-    if (!sendPeer && onlinePeers.length > 0) sendPeer = onlinePeers[0].id;
+    if (sendPeer && !onlinePeers.some((d) => d.id === sendPeer)) {
+      sendPeer = onlinePeers[0]?.id ?? "";
+    } else if (!sendPeer && onlinePeers.length > 0) {
+      sendPeer = onlinePeers[0].id;
+    }
   });
 
   let disposed = false;
@@ -132,34 +139,95 @@
       if (!disposed) pushToast(e instanceof Error ? e.message : String(e), "error");
     }
   }
-  $effect(() => listenFileDrops((p) => void addPaths(p), (o) => (dropOver = o)));
+  function isPointInDirectSendZone(pos: DropPosition | null): boolean {
+    if (!pos || !directSendZoneEl) return false;
+    const rect = directSendZoneEl.getBoundingClientRect();
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      pos.x >= rect.left &&
+      pos.x <= rect.right &&
+      pos.y >= rect.top &&
+      pos.y <= rect.bottom
+    );
+  }
+
+  async function sendNativePaths(paths: string[]) {
+    if (disposed || paths.length === 0 || sending) return;
+    sending = true;
+    try {
+      const staged = await stageSendFiles(paths);
+      if (disposed) return;
+      let okCount = 0;
+      const errors: string[] = [];
+      for (const item of staged) {
+        try {
+          await api.sendClientFile({
+            name: item.name,
+            staged_rel: item.staged_rel,
+            peer: sendPeer || undefined,
+          });
+          okCount += 1;
+        } catch (err) {
+          errors.push(`${item.name}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (!disposed) {
+        if (okCount > 0) {
+          pushToast(`已直接发送 ${okCount} 个文件`, "success");
+        }
+        for (const msg of errors.slice(0, 3)) {
+          pushToast(msg, "error", 6000);
+        }
+        await loadAll();
+      }
+    } catch (e) {
+      if (!disposed) pushToast(e instanceof Error ? e.message : String(e), "error", 5000);
+    } finally {
+      sending = false;
+    }
+  }
+
+  async function pickAndSendLocalFiles() {
+    if (disposed || sending || !isTauri()) return;
+    try {
+      const paths = await pickSendFiles();
+      if (disposed || paths.length === 0) return;
+      await sendNativePaths(paths);
+    } catch (e) {
+      if (!disposed) pushToast(e instanceof Error ? e.message : String(e), "error", 5000);
+    }
+  }
+
+  $effect(() =>
+    listenFileDrops(
+      (p, pos) => {
+        if (isPointInDirectSendZone(pos)) {
+          void sendNativePaths(p);
+        } else {
+          void addPaths(p);
+        }
+      },
+      (over, pos) => {
+        if (!over) {
+          directDropOver = false;
+          dropOver = false;
+        } else if (isPointInDirectSendZone(pos)) {
+          directDropOver = true;
+          dropOver = false;
+        } else {
+          directDropOver = false;
+          dropOver = true;
+        }
+      },
+    ),
+  );
 
   async function submitDirectSend() {
     const path = sendPath.trim();
     if (disposed || !path || sending) return;
     sending = true;
     await withToast(async () => {
-      if (isTauri()) {
-        const t = (globalThis as { __TAURI__?: { core: { invoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> } } }).__TAURI__;
-        if (t?.core?.invoke) {
-          const staged = await t.core.invoke<Array<{ name: string; staged_rel: string; size: number }>>(
-            "stage_send_files",
-            { paths: [path] },
-          );
-          if (disposed) return;
-          if (staged.length > 0) {
-            await api.sendClientFile({
-              name: staged[0].name,
-              staged_rel: staged[0].staged_rel,
-              peer: sendPeer || undefined,
-            });
-            if (disposed) return;
-            sendPath = "";
-            await loadAll();
-            return;
-          }
-        }
-      }
       await api.sendFile({ path, peer: sendPeer || undefined });
       if (disposed) return;
       sendPath = "";
@@ -195,10 +263,8 @@
     const list = offers?.offers ?? [];
     if (list.length === 0) return;
     await run(accept ? "__batch_acc__" : "__batch_rej__", async () => {
-      for (const o of list) {
-        if (accept) await api.acceptOffer({ id: o.transfer_id });
-        else await api.rejectOffer({ id: o.transfer_id });
-      }
+      if (accept) await api.acceptOffer({ all: true });
+      else await api.rejectOffer({ all: true });
       await loadAll();
     }, accept ? `已接收 ${list.length} 个传入文件` : `已拒绝 ${list.length} 个传入文件`);
   }
@@ -296,7 +362,12 @@
 {/if}
 
 <div class="list-title">直接发送文件</div>
-<div class="list">
+<div
+  class="list shelf-drop"
+  class:over={directDropOver}
+  bind:this={directSendZoneEl}
+  data-testid="direct-send-dropzone"
+>
   <form class="row flex-wrap gap-2" onsubmit={(e) => { e.preventDefault(); void submitDirectSend(); }}>
     <span class="ic lg"><Icon name="send" size={15} /></span>
     <select class="field" bind:value={sendPeer} aria-label="目标设备">
@@ -306,6 +377,17 @@
       {/each}
     </select>
     <input class="input mono min-w-[200px] flex-1" bind:value={sendPath} placeholder="本机文件路径，例如 D:\Share\demo.zip" aria-label="本机文件路径" disabled={sending} />
+    {#if isTauri()}
+      <button
+        type="button"
+        class="btn btn-sm"
+        data-testid="transfers-pick-files"
+        disabled={sending}
+        onclick={() => void pickAndSendLocalFiles()}
+      >
+        <Icon name="folder" size={12} />选择文件…
+      </button>
+    {/if}
     <button type="submit" class="btn btn-sm btn-primary" disabled={sending || !sendPath.trim()}>
       <Icon name="send" size={12} />发送路径
     </button>
@@ -376,7 +458,7 @@
   {/if}
 </div>
 
-{#if shelf && shelf.peers.length > 0}
+{#if shelf && (shelf.peers?.length ?? 0) > 0}
   {#each shelf.peers as peer (peer.device_id)}
     <div class="list-title">{peer.name} 的共享 <span class="dim font-normal">{peer.items.length} 个文件</span></div>
     <div class="list">

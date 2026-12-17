@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-screen-h264"
+description = "Enables the screen_h264 command without any pre-configured scope."
+commands.allow = ["screen_h264"]
+
+[[permission]]
+identifier = "deny-screen-h264"
+description = "Denies the screen_h264 command without any pre-configured scope."
+commands.deny = ["screen_h264"]

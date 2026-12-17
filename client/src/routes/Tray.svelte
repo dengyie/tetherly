@@ -83,6 +83,7 @@
   import type { SettingsState } from "../lib/stores/settings";
   import type { Api } from "../lib/api/client";
   import { copyToClipboard, pairUriContainsRelayToken } from "../lib/pairing";
+  import { bytes } from "../lib/fmt";
   import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qr";
   import { onMount, untrack } from "svelte";
   import { emitter } from "../lib/transport/traybridge";
@@ -565,6 +566,20 @@
   }
 
   const pct = (t: { transferred: number; total: number }) => (t.total > 0 ? Math.floor((t.transferred / t.total) * 100) : 0);
+  let cancellingTransferId = $state<string | null>(null);
+  async function cancelTrayTransfer(transferId: string) {
+    if (!api || link !== "live" || cancellingTransferId) return;
+    cancellingTransferId = transferId;
+    actionError = null;
+    try {
+      await api.cancelTransfer(transferId);
+      showStatus("已取消传输");
+    } catch (e) {
+      actionError = e instanceof Error ? e.message : String(e);
+    } finally {
+      cancellingTransferId = null;
+    }
+  }
   const openMain = () => emitter.send("tray-action", { action: "open-main" });
   const openRemoteMain = (peerId?: string | null) =>
     emitter.send("tray-action", peerId ? { action: "open-main", route: "remote", peer: peerId } : { action: "open-main", route: "remote" });
@@ -968,11 +983,24 @@
           {#each activeTransfers as t (t.transfer_id)}
             <div class="row" data-testid="tray-transfer">
               <span class="ic"><Icon name={t.direction === "inbound" ? "download" : "upload"} size={14} /></span>
-              <div class="main">
+              <div class="main min-w-0">
                 <div class="name truncate">{t.filename}</div>
                 <div class="tp-bar"><i style="width: {pct(t)}%"></i></div>
+                <div class="sub mono truncate">
+                  {bytes(t.transferred)} / {bytes(t.total)}{t.speed_bps > 0 ? ` · ${bytes(t.speed_bps)}/s` : ""}
+                </div>
               </div>
               <span class="val mono">{pct(t)}%</span>
+              <button
+                type="button"
+                class="btn btn-sm btn-text text-red-500"
+                data-testid="tray-transfer-cancel"
+                aria-label="取消传输 {t.filename}"
+                disabled={!api || link !== "live" || cancellingTransferId === t.transfer_id}
+                onclick={() => void cancelTrayTransfer(t.transfer_id)}
+              >
+                取消
+              </button>
             </div>
           {/each}
         {/if}

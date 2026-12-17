@@ -3,6 +3,9 @@
 // the Transport seam so the same methods work under MockTransport tests and
 // the Tauri loopback proxy.
 import type {
+  ActionHistory,
+  ActionTriggerReport,
+  ActionTriggerRequest,
   Activity,
   AirPlayStartRequest,
   AirPlayStatus,
@@ -32,6 +35,10 @@ import type {
   Diagnostics,
   DialReport,
   DialRequest,
+  DisplayAttachRequest,
+  DisplayDecision,
+  DisplayDetachRequest,
+  DisplayVirtualStatus,
   DoctorReport,
   FileDecisionReport,
   FileDecisionRequest,
@@ -68,6 +75,8 @@ import type {
   InputTunnelDecision,
   InputTunnelStatus,
   Layout,
+  LocalActionRequest,
+  LocalActions,
   LogLevel,
   LogLevelRequest,
   LogTail,
@@ -82,7 +91,11 @@ import type {
   NotifyDismissReport,
   NotifyDismissRequest,
   NotifyIdRequest,
+  NotifyOpenReport,
   NotifyOtpReport,
+  NotifyReplySendRequest,
+  NotifyReplyTakeReport,
+  NotifyReplyTakeRequest,
   NotifyTestReportDto,
   NotifyTestRequestDto,
   Outbox,
@@ -95,6 +108,8 @@ import type {
   PinGrant,
   RelayConfigPatch,
   RelayStatus,
+  RemoteActionRefreshRequest,
+  RemoteActions,
   RemoteSessionAudioPatch,
   RemoteSessionAudioStatus,
   RemoteSessionInputReport,
@@ -105,6 +120,8 @@ import type {
   RemoteSessionStopRequest,
   ScreenControl,
   ScreenDisplays,
+  ScreenPrivacy,
+  ScreenPrivacyPatch,
   ScreenSnapshot,
   ScreenStatus,
   Settings,
@@ -131,6 +148,7 @@ import type {
   UpdateConfigPatch,
   UpdateStatus,
 } from "./gen/api";
+import { copyToClipboard } from "../pairing";
 import type { Transport } from "../transport/transport";
 
 export type SysTelemetry = {
@@ -389,6 +407,42 @@ export class Api {
     const q = format === "png" ? "?format=png" : "";
     return this.t.request("GET", `/api/v1/screen/snapshot${q}`);
   }
+  screenPrivacy(): Promise<ScreenPrivacy> {
+    return this.t.request("GET", "/api/v1/screen/privacy");
+  }
+  patchScreenPrivacy(patch: ScreenPrivacyPatch): Promise<ScreenPrivacy> {
+    return this.t.request("PATCH", "/api/v1/screen/privacy", patch);
+  }
+  virtualDisplayStatus(): Promise<DisplayVirtualStatus> {
+    return this.t.request("GET", "/api/v1/display/virtual");
+  }
+  attachVirtualDisplay(req: DisplayAttachRequest = {}): Promise<DisplayDecision> {
+    return this.t.request("POST", "/api/v1/display/virtual/attach", req);
+  }
+  detachVirtualDisplay(req: DisplayDetachRequest = {}): Promise<DisplayDecision> {
+    return this.t.request("POST", "/api/v1/display/virtual/detach", req);
+  }
+  localActions(): Promise<LocalActions> {
+    return this.t.request("GET", "/api/v1/action/local");
+  }
+  addLocalAction(req: LocalActionRequest): Promise<LocalActions> {
+    return this.t.request("POST", "/api/v1/action/local", req);
+  }
+  removeLocalAction(id: string): Promise<LocalActions> {
+    return this.t.request("DELETE", `/api/v1/action/local/${encodeURIComponent(id)}`);
+  }
+  remoteActions(peer: string): Promise<RemoteActions> {
+    return this.t.request("GET", `/api/v1/action/remote?peer=${encodeURIComponent(peer)}`);
+  }
+  refreshRemoteActions(req: RemoteActionRefreshRequest): Promise<RemoteActions> {
+    return this.t.request("POST", "/api/v1/action/remote/refresh", req);
+  }
+  triggerRemoteAction(req: ActionTriggerRequest): Promise<ActionTriggerReport> {
+    return this.t.request("POST", "/api/v1/action/trigger", req);
+  }
+  actionHistory(): Promise<ActionHistory> {
+    return this.t.request("GET", "/api/v1/action/history");
+  }
   audioStatus(): Promise<AudioStatus> {
     return this.t.request("GET", "/api/v1/audio");
   }
@@ -549,11 +603,56 @@ export class Api {
   notifyCandidates(): Promise<NotifyCandidates> {
     return this.t.request("GET", "/api/v1/notify/candidates");
   }
+  notifyOtp(req: NotifyIdRequest): Promise<NotifyOtpReport> {
+    return this.t.request("POST", "/api/v1/notify/otp", req);
+  }
   copyNotify(req: NotifyIdRequest): Promise<NotifyActionReport> {
     return this.t.request("POST", "/api/v1/notify/copies", req);
   }
-  copyLatestOtp(): Promise<NotifyOtpReport> {
-    return this.t.request("POST", "/api/v1/notify/otp", {});
+  openNotify(req: NotifyIdRequest): Promise<NotifyOpenReport> {
+    return this.t.request("POST", "/api/v1/notify/open", req);
+  }
+  insertNotify(req: NotifyIdRequest): Promise<NotifyActionReport> {
+    return this.t.request("POST", "/api/v1/notify/insertions", req);
+  }
+  sendReply(req: NotifyReplySendRequest): Promise<NotifyActionReport> {
+    return this.t.request("POST", "/api/v1/replies", req);
+  }
+  takeReply(req: NotifyReplyTakeRequest): Promise<NotifyReplyTakeReport> {
+    return this.t.request("POST", "/api/v1/replies/take", req);
+  }
+  async copyLatestOtp(candidateId?: string): Promise<NotifyActionReport> {
+    let targetId = candidateId?.trim();
+    if (!targetId) {
+      const list = await this.notifyCandidates();
+      const otpCandidates = (list?.candidates ?? []).filter((c) => c.has_otp);
+      otpCandidates.sort((a, b) => (b.created_ms ?? 0) - (a.created_ms ?? 0));
+      targetId = otpCandidates[0]?.id;
+    }
+    if (!targetId) {
+      throw new Error("暂无可复制的验证码候选");
+    }
+    try {
+      const res = await this.copyNotify({ id: targetId });
+      if (res?.ok !== false) {
+        return res;
+      }
+    } catch (copyErr) {
+      try {
+        const otpReport = await this.notifyOtp({ id: targetId });
+        if (otpReport?.otp && (await copyToClipboard(otpReport.otp))) {
+          return { ok: true };
+        }
+      } catch {
+        // Fall through to rethrow the primary error.
+      }
+      throw copyErr;
+    }
+    const otpReport = await this.notifyOtp({ id: targetId });
+    if (otpReport?.otp && (await copyToClipboard(otpReport.otp))) {
+      return { ok: true };
+    }
+    return { ok: false };
   }
   dismissNotify(req: NotifyDismissRequest): Promise<NotifyDismissReport> {
     return this.t.request("POST", "/api/v1/notify/dismissals", req);

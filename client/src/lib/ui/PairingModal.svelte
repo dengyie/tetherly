@@ -9,6 +9,7 @@
     copyToClipboard,
     normalizeDialRequest,
     pairUriContainsRelayToken,
+    parsePairDialTargets,
     type PairingDialPrefill,
   } from "../pairing";
   import { encodeQrMatrix, qrMatrixToSvgPath } from "../qr";
@@ -57,6 +58,7 @@
   let pinInputEl: HTMLInputElement | undefined = $state();
 
   let dialTarget = $state("");
+  let dialCandidateTargets = $state<string[]>([]);
   let dialPin = $state("");
   let dialPinEl: HTMLInputElement | undefined = $state();
   let dialBusy = $state(false);
@@ -152,7 +154,7 @@
       wasOpen = true;
       lastAppliedPrefill = curPrefill;
       const hasPrefill = Boolean(
-        curPrefill && (curPrefill.addrs || curPrefill.port || curPrefill.pin || curPrefill.name),
+        curPrefill && (curPrefill.addrs || curPrefill.port || curPrefill.pin || curPrefill.name || curPrefill.relay),
       );
       const targetTab = hasPrefill || initialTab === "dial" ? "dial" : "scan";
       tab = targetTab;
@@ -177,10 +179,12 @@
         );
       }
       if (hasPrefill && curPrefill) {
-        dialTarget = buildPairDialTarget(curPrefill.addrs, curPrefill.port);
+        dialCandidateTargets = parsePairDialTargets(curPrefill.addrs, curPrefill.port, curPrefill.relay);
+        dialTarget = dialCandidateTargets[0] ?? buildPairDialTarget(curPrefill.addrs, curPrefill.port);
         dialPin = curPrefill.pin?.trim() ?? "";
         prefillPeerName = curPrefill.name?.trim() ?? "";
       } else if (openingFresh) {
+        dialCandidateTargets = [];
         dialTarget = "";
         dialPin = "";
         prefillPeerName = "";
@@ -194,6 +198,7 @@
       pin = "";
       pinGrant = null;
       pairedDevice = null;
+      dialCandidateTargets = [];
       dialTarget = "";
       dialPin = "";
       prefillPeerName = "";
@@ -293,6 +298,7 @@
   }
 
   function fillDiscovered(d: Device) {
+    dialCandidateTargets = [];
     dialTarget = d.addr ?? d.id;
     queueMicrotask(() => dialPinEl?.focus());
   }
@@ -301,14 +307,40 @@
     const t = dialTarget.trim();
     if (!t || dialBusy) return;
     dialBusy = true;
-    const req = normalizeDialRequest(t, dialPin);
-    dialedTargetOnSubmit = req.addr ?? req.peer ?? t;
+    const manualTargets = parsePairDialTargets(t);
+    const baseTargets = manualTargets.length > 0 ? manualTargets : [t];
+    const candidates =
+      baseTargets.length === 1 &&
+      dialCandidateTargets.length > 1 &&
+      baseTargets[0] === dialCandidateTargets[0]
+        ? dialCandidateTargets
+        : baseTargets;
+    const firstReq = normalizeDialRequest(candidates[0], dialPin);
+    dialedTargetOnSubmit = firstReq.addr ?? firstReq.peer ?? candidates[0];
+    let connectedTarget = dialedTargetOnSubmit;
     try {
-      await withToast(async () => {
-        const rep = await api.dial(req);
-        dialPin = "";
-        return rep;
-      }, `已向 ${req.addr ?? req.peer} 发起配对连接`);
+      const ok = await withToast(async () => {
+        let lastError: unknown;
+        for (let i = 0; i < candidates.length; i += 1) {
+          const candidate = candidates[i];
+          const req = normalizeDialRequest(candidate, dialPin);
+          const candidateLabel = req.addr ?? req.peer ?? candidate;
+          dialedTargetOnSubmit = candidateLabel;
+          try {
+            const rep = await api.dial(req);
+            connectedTarget = candidateLabel;
+            dialTarget = candidate;
+            dialPin = "";
+            return rep;
+          } catch (err) {
+            lastError = err;
+          }
+        }
+        throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "配对连接失败"));
+      });
+      if (ok) {
+        pushToast(`已向 ${connectedTarget} 发起配对连接`, "success");
+      }
     } finally {
       dialBusy = false;
     }

@@ -1,6 +1,7 @@
 // Typed bridge helpers for Tauri shell daemon lifecycle, link diagnostics, and local logs.
 // Provides safe browser fallbacks when running outside the Tauri WebView.
 import { isTauri, type TauriBridge } from "../transport/tauri";
+import type { LinkState } from "../transport/transport";
 
 export { isTauri };
 
@@ -53,6 +54,20 @@ export async function daemonLinkDetail(): Promise<LinkDetail | null> {
   try {
     const res = await bridge.core.invoke<unknown>("daemon_link_detail");
     return normalizeLinkDetail(res);
+  } catch {
+    return null;
+  }
+}
+
+export async function getLinkState(): Promise<LinkState | null> {
+  const bridge = getTauriBridge();
+  if (!bridge) return null;
+  try {
+    const res = await bridge.core.invoke<unknown>("link_state");
+    if (res === "connecting" || res === "live" || res === "resyncing" || res === "offline") {
+      return res;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -279,6 +294,95 @@ export async function listenMirrorPeer(fn: (payload: MirrorPeerEvent) => void): 
   }
 }
 
+export type DropPosition = {
+  x: number;
+  y: number;
+};
+
+export type StagedSendFile = {
+  name: string;
+  staged_rel: string;
+  size: number;
+};
+
+type TauriDragDropPayload = {
+  type: string;
+  paths?: string[];
+  position?: { x?: number; y?: number };
+};
+
+type TauriWebviewBridge = TauriBridge & {
+  webview?: {
+    getCurrentWebview(): {
+      onDragDropEvent(handler: (e: { payload: TauriDragDropPayload }) => void): Promise<() => void>;
+    };
+  };
+};
+
+function normalizeDropPosition(raw: unknown): DropPosition | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as { x?: unknown; y?: unknown };
+  if (typeof obj.x !== "number" || typeof obj.y !== "number") return null;
+  if (!Number.isFinite(obj.x) || !Number.isFinite(obj.y)) return null;
+  const dpr = typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  return { x: obj.x / dpr, y: obj.y / dpr };
+}
+
+/**
+ * Subscribe to Tauri native drag-and-drop events with viewport CSS coordinates.
+ * Safe no-op in browser mode.
+ */
+export function listenFileDrops(
+  onPaths: (paths: string[], position: DropPosition | null) => void,
+  onHover: (over: boolean, position: DropPosition | null) => void,
+): () => void {
+  const wv = (globalThis as { __TAURI__?: TauriWebviewBridge }).__TAURI__?.webview;
+  if (!wv) return () => {};
+  let unlisten: (() => void) | null = null;
+  let stopped = false;
+  void wv
+    .getCurrentWebview()
+    .onDragDropEvent(({ payload }) => {
+      const pos = normalizeDropPosition(payload.position);
+      if (payload.type === "enter" || payload.type === "over") {
+        onHover(true, pos);
+      } else if (payload.type === "leave") {
+        onHover(false, null);
+      } else if (payload.type === "drop") {
+        onHover(false, pos);
+        const paths = (payload.paths ?? []).filter((p) => typeof p === "string" && p.length > 0);
+        if (paths.length > 0) onPaths(paths, pos);
+      }
+    })
+    .then((u) => {
+      if (stopped) u();
+      else unlisten = u;
+    })
+    .catch(() => {});
+  return () => {
+    stopped = true;
+    unlisten?.();
+  };
+}
+
+/** Open the native OS file picker and pre-authorize selected paths in the shell allowlist. */
+export async function pickSendFiles(): Promise<string[]> {
+  const bridge = getTauriBridge();
+  if (!bridge) return [];
+  const res = await bridge.core.invoke<unknown>("pick_send_files");
+  return Array.isArray(res) ? res.filter((p): p is string => typeof p === "string" && p.trim().length > 0) : [];
+}
+
+/** Stage local files (previously authorized by native drop or file picker) for `sendClientFile`. */
+export async function stageSendFiles(paths: string[]): Promise<StagedSendFile[]> {
+  const bridge = getTauriBridge();
+  if (!bridge) {
+    throw new Error("Tauri shell required to stage local files");
+  }
+  const res = await bridge.core.invoke<unknown>("stage_send_files", { paths });
+  return Array.isArray(res) ? (res as StagedSendFile[]) : [];
+}
+
 export type ParsedNavTarget = {
   route: string;
   peer?: string;
@@ -286,6 +390,7 @@ export type ParsedNavTarget = {
   port?: string;
   pin?: string;
   name?: string;
+  relay?: string;
 };
 
 function extractNavQueryFields(params: URLSearchParams): Omit<ParsedNavTarget, "route"> {
@@ -295,22 +400,36 @@ function extractNavQueryFields(params: URLSearchParams): Omit<ParsedNavTarget, "
   const port = params.get("port")?.trim();
   const pin = params.get("pin")?.trim();
   const name = params.get("name")?.trim();
+  const relay = params.get("relay")?.trim();
   if (peer) out.peer = peer;
   if (addrs) out.addrs = addrs;
   if (port) out.port = port;
   if (pin) out.pin = pin;
   if (name) out.name = name;
+  if (relay) out.relay = relay;
   return out;
 }
 
 /**
  * Parse a pending navigation route or `tetherly://` deep link returned by
  * `takePendingNav()` or `tetherly://navigate` into a normalized target object
- * (including `addrs`/`port`/`pin`/`name` query params for pair deep links),
+ * (including `addrs`/`port`/`pin`/`name`/`relay` query params for pair deep links),
  * returning `null` for empty or unrecognized inputs.
  */
 export function parseNavTarget(
-  raw: string | { route?: unknown; peer?: unknown; addrs?: unknown; port?: unknown; pin?: unknown; name?: unknown } | null | undefined,
+  raw:
+    | string
+    | {
+        route?: unknown;
+        peer?: unknown;
+        addrs?: unknown;
+        port?: unknown;
+        pin?: unknown;
+        name?: unknown;
+        relay?: unknown;
+      }
+    | null
+    | undefined,
 ): ParsedNavTarget | null {
   if (!raw) return null;
   if (typeof raw === "object") {
@@ -318,7 +437,7 @@ export function parseNavTarget(
     const nested = parseNavTarget(raw.route.trim());
     if (!nested) return null;
     const merged: ParsedNavTarget = { ...nested };
-    for (const key of ["peer", "addrs", "port", "pin", "name"] as const) {
+    for (const key of ["peer", "addrs", "port", "pin", "name", "relay"] as const) {
       const val = raw[key];
       if (typeof val === "string" && val.trim() && !merged[key]) {
         merged[key] = val.trim();
@@ -344,16 +463,23 @@ export function parseNavTarget(
     const segments = pathPart.split("/").filter(Boolean);
     const first = (segments[0] ?? "").toLowerCase();
     if (!first) return null;
-    if (first === "navigate" && params.get("route")) {
-      const r = params.get("route")!.trim();
-      return parseNavTarget({
-        route: r,
-        peer: params.get("peer") ?? undefined,
-        addrs: params.get("addrs") ?? undefined,
-        port: params.get("port") ?? undefined,
-        pin: params.get("pin") ?? undefined,
-        name: params.get("name") ?? undefined,
-      });
+    if (first === "navigate" || first === "open") {
+      const routeParam = params.get("route")?.trim() || (segments[1] ? decodeURIComponent(segments[1]).trim() : "");
+      if (routeParam) {
+        return parseNavTarget({
+          route: routeParam,
+          peer: params.get("peer") ?? undefined,
+          addrs: params.get("addrs") ?? undefined,
+          port: params.get("port") ?? undefined,
+          pin: params.get("pin") ?? undefined,
+          name: params.get("name") ?? undefined,
+          relay: params.get("relay") ?? undefined,
+        });
+      }
+      if (first === "open") {
+        return { route: "overview", ...extractNavQueryFields(params) };
+      }
+      return null;
     }
     const route = first === "dial" ? "pair-dial" : first;
     const fields = extractNavQueryFields(params);
