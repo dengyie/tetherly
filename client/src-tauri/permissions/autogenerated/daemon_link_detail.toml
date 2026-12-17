@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-daemon-link-detail"
+description = "Enables the daemon_link_detail command without any pre-configured scope."
+commands.allow = ["daemon_link_detail"]
+
+[[permission]]
+identifier = "deny-daemon-link-detail"
+description = "Denies the daemon_link_detail command without any pre-configured scope."
+commands.deny = ["daemon_link_detail"]

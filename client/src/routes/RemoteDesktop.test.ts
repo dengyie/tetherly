@@ -1433,4 +1433,126 @@ describe("RemoteDesktop comprehensive controls & engine", () => {
       vi.useRealTimers();
     }
   });
+
+  it("checks peer_jumps hotkeys, updates switchDisplay dims + DPR zoom, keeps canvas mounted on transient errors, pauses/resyncs poll on visibility, toggles Privacy Mode, and emits non-composition oninput", async () => {
+    vi.useFakeTimers();
+    const prevDpr = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
+    try {
+      stubCanvas2D();
+      let sessionPollCalls = 0;
+      let switchCount = 0;
+      let privacyEnabled = false;
+      const transport = new MockTransport((method, path, body) => {
+        if (method === "GET" && path === "/api/v1/remote/session") {
+          sessionPollCalls += 1;
+          return makeSession({ screen_width: 2560, screen_height: 1440 });
+        }
+        if (method === "GET" && path === "/api/v1/screen/displays") {
+          return {
+            active_display_id: 0,
+            switches_count: 0,
+            last_switch_us: 0,
+            displays: [
+              { display_id: 0, title: "Main", width: 2560, height: 1440, scale_factor_pct: 200, is_primary: true, is_virtual: false },
+              { display_id: 1, title: "Port", width: 1200, height: 1920, scale_factor_pct: 100, is_primary: false, is_virtual: false },
+            ],
+          };
+        }
+        if (method === "POST" && path === "/api/v1/screen/switch") {
+          switchCount += 1;
+          return {
+            active_display_id: 1,
+            switches_count: 1,
+            last_switch_us: 10,
+            displays: [
+              { display_id: 0, title: "Main", width: 2560, height: 1440, scale_factor_pct: 200, is_primary: true, is_virtual: false },
+              { display_id: 1, title: "Port", width: 1200, height: 1920, scale_factor_pct: 100, is_primary: false, is_virtual: false },
+            ],
+          };
+        }
+        if (method === "GET" && path === "/api/v1/input/hotkeys") {
+          return {
+            toggle_lock: "ctrl+alt+l",
+            emergency_reclaim: "ctrl+alt+escape",
+            peer_jumps: [{ peer_id: "peer-1", chord: "ctrl+alt+1" }],
+          };
+        }
+        if (method === "GET" && path === "/api/v1/screen/privacy") {
+          return { enabled: privacyEnabled, lock_input: false, blanking_method: "blackout", last_change_us: 0 };
+        }
+        if (method === "PATCH" && path === "/api/v1/screen/privacy") {
+          privacyEnabled = Boolean((body as { enabled?: boolean })?.enabled);
+          return { enabled: privacyEnabled, lock_input: false, blanking_method: "blackout", last_change_us: 1 };
+        }
+        return { ok: true, sent: 1 };
+      });
+
+      let frameCalls = 0;
+      transport.fetchFrame = () => {
+        frameCalls += 1;
+        if (frameCalls === 1) return Promise.resolve(makeRgbaPacket(1, 2560, 1440));
+        return Promise.reject(new Error("transient frame error"));
+      };
+
+      const { container, unmount } = render(RemoteDesktop, {
+        props: { devices: [peerDevice], api: new Api(transport), transport },
+      });
+      await vi.advanceTimersByTimeAsync(600);
+
+      // 1) Keep canvas mounted and show inline transient recovery overlay (NOT fatal recovery) on transient frame-fetch failures
+      expect(screen.getByTestId("remote-transient-recovery")).toBeTruthy();
+      const canvas = container.querySelector('[data-remote-canvas="1"]') as HTMLCanvasElement;
+      expect(canvas).toBeTruthy();
+
+      // 2) DPR-normalized 100% zoom (2560x1440 @ dpr 2 -> 1280x720 CSS px)
+      await fireEvent.click(screen.getByRole("button", { name: "放大画布" }));
+      // First click increments from 100->125%, set down to 100%
+      await fireEvent.click(screen.getByRole("button", { name: "缩小画布" }));
+      expect(canvas.getAttribute("style")).toContain("width: 1280px; height: 720px;");
+
+      // 3) hk.peer_jumps conflict prevents Ctrl+Alt+1 display switch
+      await fireEvent.keyDown(canvas, { code: "Digit1", key: "1", ctrlKey: true, altKey: true });
+      expect(switchCount).toBe(0);
+
+      // 4) switchDisplay via button immediately updates dims from res.displays (1200x1920 @ dpr 2 -> 600x960)
+      await fireEvent.click(screen.getByRole("button", { name: /显示器 2 · 1200×1920/ }));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(canvas.getAttribute("style")).toContain("width: 600px; height: 960px;");
+
+      // 5) Privacy mode toggle calls PATCH /api/v1/screen/privacy
+      await fireEvent.click(screen.getByTestId("remote-privacy-toggle"));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(transport.calls).toContainEqual({ method: "PATCH", path: "/api/v1/screen/privacy", body: { enabled: true } });
+
+      // 6) Non-composition oninput emits text cleanly
+      const ime = container.querySelector('[data-ime-bridge="1"]') as HTMLTextAreaElement;
+      ime.value = "é";
+      await fireEvent.input(ime, { inputType: "insertText" });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(transport.calls).toContainEqual({
+        method: "POST",
+        path: "/api/v1/remote/session/input",
+        body: { events: [{ kind: "text", text: "é" }] },
+      });
+
+      // 7) Pause 1500ms remoteSession() poll when hidden and immediately resync when visible
+      const pollsBeforeHide = sessionPollCalls;
+      Object.defineProperty(document, "hidden", { value: true, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(4500);
+      expect(sessionPollCalls).toBe(pollsBeforeHide);
+
+      Object.defineProperty(document, "hidden", { value: false, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sessionPollCalls).toBeGreaterThan(pollsBeforeHide);
+
+      unmount();
+    } finally {
+      Object.defineProperty(document, "hidden", { value: false, configurable: true });
+      Object.defineProperty(window, "devicePixelRatio", { value: prevDpr, configurable: true });
+      vi.useRealTimers();
+    }
+  });
 });

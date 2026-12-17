@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reconnect-daemon"
+description = "Enables the reconnect_daemon command without any pre-configured scope."
+commands.allow = ["reconnect_daemon"]
+
+[[permission]]
+identifier = "deny-reconnect-daemon"
+description = "Denies the reconnect_daemon command without any pre-configured scope."
+commands.deny = ["reconnect_daemon"]

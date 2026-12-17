@@ -19,6 +19,7 @@
     ScreenStatus,
   } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { bytes } from "../lib/fmt";
   import { deviceDisplayName } from "../lib/stores/devices";
   import { RemoteInputQueue } from "../lib/remote/inputQueue";
   import {
@@ -140,6 +141,8 @@
   let sessionAudioFramesRx = $state(0);
   let sessionAudioBusy = $state(false);
   let displaySwitchBusy = $state(false);
+  let privacyMode = $state(false);
+  let privacyBusy = $state(false);
   let restartingDaemon = $state(false);
 
   let busy = $state(false);
@@ -183,6 +186,11 @@
   let conflictedHotkeys = new Set<string>();
   let isImeComposing = false;
   let imeCommitSuppressUntil = 0;
+  let lastCompositionCommittedText = "";
+  let lastCompositionCommitAt = 0;
+  let imeAnchorLeft = $state(8);
+  let imeAnchorTop = $state(8);
+  let wasHiddenDuringSession = false;
   const IME_COMMIT_SUPPRESS_CODES = new Set<string>(["Space", "Enter", "NumpadEnter"]);
 
   let shellEl = $state<HTMLDivElement | null>(null);
@@ -356,7 +364,16 @@
       }
       return;
     }
-    if (!selectedPeer && onlineTrusted.length > 0) {
+    if (
+      !untrack(() => active) &&
+      !untrack(() => busy) &&
+      !untrack(() => unexpectedDisconnect) &&
+      !untrack(() => autoReconnectWaiting) &&
+      selectedPeer &&
+      !onlineTrusted.some((d) => d.id === selectedPeer)
+    ) {
+      selectedPeer = onlineTrusted[0]?.id ?? "";
+    } else if (!selectedPeer && onlineTrusted.length > 0) {
       selectedPeer = onlineTrusted[0].id;
     }
   });
@@ -387,10 +404,17 @@
       sessionAudioAvailable = true;
       sessionAudioBackend = "";
       sessionAudioFramesRx = 0;
+      privacyMode = false;
       conflictedHotkeys = new Set<string>();
       return;
     }
     let alive = true;
+    void api
+      .screenPrivacy()
+      .then((sp) => {
+        if (alive && typeof sp?.enabled === "boolean") privacyMode = sp.enabled;
+      })
+      .catch(() => {});
     void api
       .clipPolicy()
       .then((cp) => {
@@ -421,6 +445,11 @@
         for (const field of [hk.toggle_lock, hk.emergency_reclaim, hk.switch_next_peer, hk.sync_clipboard]) {
           if (typeof field === "string" && field.trim()) {
             next.add(field.trim().toLowerCase());
+          }
+        }
+        for (const jump of hk.peer_jumps ?? []) {
+          if (typeof jump?.chord === "string" && jump.chord.trim()) {
+            next.add(jump.chord.trim().toLowerCase());
           }
         }
         conflictedHotkeys = next;
@@ -513,23 +542,29 @@
     };
   });
 
-  // Poll session status every 1500ms while active for RTT / throughput / disconnect detection.
-  // Keyed strictly on connection identity (`active`, `activePeerId`, `activeSessionId`), never `status`.
+  // Poll session status every 1500ms while active for RTT / throughput / disconnect detection
+  // (paused while hidden, immediately resyncing when becoming visible again).
   $effect(() => {
     const isActive = active;
     const peerId = activePeerId;
     const sid = activeSessionId;
+    const hidden = pageHidden;
     void sid;
     if (!isActive || !peerId) {
+      wasHiddenDuringSession = false;
       stream.clearFps();
       measuredKbps = 0;
+      return;
+    }
+    if (hidden) {
+      wasHiddenDuringSession = true;
       return;
     }
     let stopped = false;
     let prevBytes = untrack(() => status?.rx_bytes ?? 0);
     let prevTime = performance.now();
 
-    const id = setInterval(() => {
+    const pollSession = () => {
       if (stopped || disposed) return;
       const epoch = sessionEpoch;
       const pollMut = mutationSeq;
@@ -565,7 +600,14 @@
           if (stopped || disposed || epoch !== sessionEpoch) return;
           consecutiveTransportErrors += 1;
         });
-    }, 1500);
+    };
+
+    if (wasHiddenDuringSession) {
+      wasHiddenDuringSession = false;
+      pollSession();
+    }
+
+    const id = setInterval(pollSession, 1500);
 
     return () => {
       stopped = true;
@@ -1078,8 +1120,12 @@
       const r = canvasEl.getBoundingClientRect();
       cachedCanvasBox = r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : r;
     }
-    if (fitToContainer && stream.frameWidth > 0 && stream.frameHeight > 0) {
-      return computeContainRect(cachedCanvasBox, stream.frameWidth, stream.frameHeight);
+    if (stream.frameWidth > 0 && stream.frameHeight > 0 && cachedCanvasBox.width > 0 && cachedCanvasBox.height > 0) {
+      const boxAspect = cachedCanvasBox.width / cachedCanvasBox.height;
+      const frameAspect = stream.frameWidth / stream.frameHeight;
+      if (fitToContainer || Math.abs(boxAspect - frameAspect) > 0.005) {
+        return computeContainRect(cachedCanvasBox, stream.frameWidth, stream.frameHeight);
+      }
     }
     return cachedCanvasBox;
   }
@@ -1186,6 +1232,15 @@
     const rect = canvasContentRect(true);
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
     if (!pt) return;
+    if (stageEl) {
+      const sr = stageEl.getBoundingClientRect();
+      if (sr.width > 0 && sr.height > 0) {
+        const maxL = Math.max(8, Math.round(sr.width - 24));
+        const maxT = Math.max(8, Math.round(sr.height - 24));
+        imeAnchorLeft = Math.max(8, Math.min(maxL, Math.round(e.clientX - sr.left)));
+        imeAnchorTop = Math.max(8, Math.min(maxT, Math.round(e.clientY - sr.top)));
+      }
+    }
     const mask = buttonMaskOf(e.button);
     if (heldMousePointerId !== null && heldMousePointerId !== e.pointerId) {
       releaseStalePress(false);
@@ -1427,6 +1482,8 @@
     imeCommitSuppressUntil = performance.now() + 80;
     const text = e.data || imeInputEl?.value || "";
     if (imeInputEl) imeInputEl.value = "";
+    lastCompositionCommittedText = text;
+    lastCompositionCommitAt = performance.now();
     if (text && active && keyboardEnabled && !viewOnly) {
       sendImmediate([{ kind: "text", text }]);
     }
@@ -1547,7 +1604,17 @@
         stream.clearFreezeRecovery();
         const res = await api.screenSwitchDisplay(displayId);
         displays = Array.isArray(res.displays) ? res.displays : displays;
-        activeDisplayId = res.active_display_id ?? displayId;
+        const nextId = res.active_display_id ?? displayId;
+        activeDisplayId = nextId;
+        const matched = displays.find((d) => d.display_id === nextId);
+        if (matched && status) {
+          status = {
+            ...status,
+            screen_width: matched.width,
+            screen_height: matched.height,
+          };
+        }
+        cachedCanvasBox = null;
       }, "已切换远端显示器");
       if (ok && active && !disposed) {
         void stream.requestKeyframe().catch(() => {});
@@ -2414,6 +2481,31 @@
 
             <button
               type="button"
+              class="btn btn-sm {privacyMode ? 'btn-primary' : ''}"
+              data-testid="remote-privacy-toggle"
+              aria-pressed={privacyMode}
+              disabled={privacyBusy}
+              title="开启或关闭被控端黑屏隐私保护"
+              onclick={async () => {
+                if (privacyBusy) return;
+                privacyBusy = true;
+                try {
+                  const next = !privacyMode;
+                  const rep = await api.patchScreenPrivacy({ enabled: next });
+                  privacyMode = rep?.enabled ?? next;
+                  pushToast(privacyMode ? "已开启远端隐私屏" : "已关闭远端隐私屏", "info");
+                } catch (err) {
+                  pushToast(err instanceof Error ? err.message : String(err), "error", 4000);
+                } finally {
+                  privacyBusy = false;
+                }
+              }}
+            >
+              <Icon name={privacyMode ? "eye-off" : "eye"} size={12} />隐私屏
+            </button>
+
+            <button
+              type="button"
               class="btn btn-sm"
               title="向远端发送全键抬起事件，防止组合键粘滞"
               onclick={() => sendImmediate([{ kind: "release_all" }])}
@@ -2777,7 +2869,7 @@
     ondragleave={() => fileDrop.onDragLeave()}
     ondrop={(e) => void fileDrop.onDrop(e)}
   >
-    {#if linkState !== "live" || consecutiveTransportErrors >= 3}
+    {#if linkState !== "live" || (!active && consecutiveTransportErrors >= 3)}
       <div data-testid="remote-fatal-recovery" class="mx-auto my-auto w-full max-w-[540px] z-30">
         <AgentErrorRecovery
           title={linkState !== "live" ? "后台 Daemon 连接已断开" : "远程桌面传输连续异常"}
@@ -2849,6 +2941,7 @@
           {/if}
         </div>
       {:else}
+      {@const zoomDpr = typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1}
       <canvas
         bind:this={canvasEl}
         tabindex="0"
@@ -2864,7 +2957,7 @@
         style={fitToContainer
           ? "width: 100%; height: 100%; object-fit: contain;"
           : zoomBaseWidth > 0 && zoomBaseHeight > 0
-            ? `width: ${Math.round((zoomBaseWidth * zoomPct) / 100)}px; height: ${Math.round((zoomBaseHeight * zoomPct) / 100)}px;`
+            ? `width: ${Math.max(1, Math.round((zoomBaseWidth / zoomDpr) * (zoomPct / 100)))}px; height: ${Math.max(1, Math.round((zoomBaseHeight / zoomDpr) * (zoomPct / 100)))}px;`
             : undefined}
         onpointermove={onPointerMove}
         onmousedown={onMouseDown}
@@ -2889,13 +2982,28 @@
         autocapitalize="off"
         autocomplete="off"
         spellcheck="false"
-        class="pointer-events-none fixed left-0 top-0 h-px w-px opacity-0"
+        class="pointer-events-none absolute h-px w-px opacity-0"
+        style="left: {imeAnchorLeft}px; top: {imeAnchorTop}px;"
         onkeydown={(e) => onKeyEvent(e, true)}
         onkeyup={(e) => onKeyEvent(e, false)}
         oninput={(e) => {
           const inputEv = e as unknown as InputEvent;
-          if (!inputEv.isComposing && !isImeComposing && imeInputEl) {
-            imeInputEl.value = "";
+          if (inputEv.isComposing || isImeComposing || !imeInputEl) return;
+          const val = imeInputEl.value;
+          imeInputEl.value = "";
+          if (!val) return;
+          const inputType = typeof inputEv.inputType === "string" ? inputEv.inputType : "";
+          if (
+            lastCompositionCommittedText &&
+            (inputType === "insertCompositionText" || val === lastCompositionCommittedText) &&
+            performance.now() - lastCompositionCommitAt < 80
+          ) {
+            lastCompositionCommittedText = "";
+            return;
+          }
+          lastCompositionCommittedText = "";
+          if (active && keyboardEnabled && !viewOnly) {
+            sendImmediate([{ kind: "text", text: val }]);
           }
         }}
         oncompositionstart={() => (isImeComposing = true)}
@@ -2903,6 +3011,24 @@
         onfocus={() => (canvasFocused = true)}
         onblur={onCanvasFocusOut}
       ></textarea>
+
+      {#if consecutiveTransportErrors >= 3}
+        <div
+          data-testid="remote-transient-recovery"
+          role="status"
+          aria-live="polite"
+          class="pointer-events-auto absolute inset-x-4 bottom-4 z-25 mx-auto flex max-w-[520px] flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-[#151821]/92 px-3.5 py-2.5 text-xs text-white shadow-xl backdrop-blur-md"
+        >
+          <div class="min-w-0 flex-1">
+            <div class="font-medium text-amber-200">画面拉取短暂异常（连续 {consecutiveTransportErrors} 次）</div>
+            <div class="truncate text-[11px] text-white/75">{lastStreamError || "画布保持挂载，正在等待下一帧或点击恢复"}</div>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button type="button" class="btn btn-sm" onclick={() => void requestKeyframe()}>刷新画面</button>
+            <button type="button" class="btn btn-sm btn-primary" disabled={busy} onclick={() => void reconnectSession()}>重新连接</button>
+          </div>
+        </div>
+      {/if}
 
       {#if fileDrop.dragOver}
         <div
@@ -2919,10 +3045,29 @@
           data-testid="remote-drop-progress"
           role="status"
           aria-live="polite"
-          class="pointer-events-none absolute bottom-4 right-4 z-30 inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#151821]/90 px-3 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md"
+          class="pointer-events-auto absolute bottom-4 right-4 z-30 flex max-w-[calc(100%-32px)] items-center gap-2 rounded-lg border border-white/15 bg-[#151821]/90 px-3 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md"
         >
-          <Icon name="upload" size={14} />
-          <span>正在准备并发送文件到 {activeDeviceName}…</span>
+          <Icon name="upload" size={14} class="shrink-0" />
+          <span class="truncate">
+            {#if fileDrop.activeTransfer}
+              {fileDrop.activeTransfer.filename} · {bytes(fileDrop.activeTransfer.transferred)} / {bytes(fileDrop.activeTransfer.total)} ({fileDrop.percent}%)
+            {:else if fileDrop.totalBytes > 0}
+              发送中：{bytes(fileDrop.sentBytes)} / {bytes(fileDrop.totalBytes)} ({fileDrop.percent}%)
+            {:else}
+              正在准备并发送文件到 {activeDeviceName}…
+            {/if}
+            {#if fileDrop.queuedCount > 0}（队列 +{fileDrop.queuedCount}）{/if}
+          </span>
+          {#if fileDrop.canCancel}
+            <button
+              type="button"
+              class="btn btn-sm btn-text shrink-0 text-red-300 hover:text-red-200"
+              data-testid="remote-drop-cancel"
+              onclick={() => void fileDrop.cancelActiveTransfers()}
+            >
+              取消
+            </button>
+          {/if}
         </div>
       {/if}
 

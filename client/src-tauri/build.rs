@@ -1,3 +1,30 @@
 fn main() {
-    tauri_build::build()
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "api",
+            "link_state",
+            "daemon_link_detail",
+            "reconnect_daemon",
+            "restart_daemon_service",
+            "read_local_logs",
+            "screen_frame",
+            "screen_h264",
+            "daemon_info",
+            "autostart_status",
+            "set_autostart",
+            "get_fullscreen",
+            "set_fullscreen",
+            "take_pending_nav",
+            "stage_send_files",
+            "pick_send_files",
+            "get_shell_prefs",
+            "set_shell_prefs",
+            "open_phone_mirror",
+            "take_pending_mirror_peer",
+            "resize_phone_mirror",
+            "set_phone_mirror_always_on_top",
+            "close_phone_mirror",
+        ]),
+    ))
+    .expect("error while running tauri-build");
 }

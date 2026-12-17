@@ -906,4 +906,56 @@ describe("tray panel compact route", () => {
     await waitFor(() => expect(screen.queryByTestId("tray-pair-card")).toBeNull());
     expect(screen.getByTestId("tray-status").textContent).toContain("已成功配对：OnePlus");
   });
+
+  it("renders active transfer bytes/speed and cancels via api.cancelTransfer in Tray panel", async () => {
+    const t = new MockTransport(() => ({ ok: true }));
+    location.hash = "#tray";
+    render(App, { transport: t });
+    t.setLinkState("live");
+    t.emit({
+      id: 1,
+      type: "snapshot",
+      data: snapshot([device("d1", "WIN-PEER", { online: true, trusted: true })]),
+    });
+    t.emit({
+      id: 2,
+      type: "transfers.changed",
+      data: {
+        active_count: 1,
+        terminal_count: 0,
+        transfers: [
+          {
+            transfer_id: "tr_live_1",
+            peer: "d1",
+            direction: "outbound",
+            filename: "bundle.zip",
+            total: 2048,
+            transferred: 1024,
+            speed_bps: 1024,
+            phase: "transferring",
+            error: null,
+            started_ms: 1,
+            updated_ms: 2,
+          },
+        ],
+        stats: { bytes_sent: 1024, bytes_received: 0, completed_count: 0, failed_count: 0 },
+      },
+    });
+
+    const row = await screen.findByTestId("tray-transfer");
+    expect(row.textContent).toContain("bundle.zip");
+    expect(row.textContent).toContain("1.0 KB / 2.0 KB");
+    expect(row.textContent).toContain("1.0 KB/s");
+    expect(row.textContent).toContain("50%");
+
+    const cancelBtn = screen.getByTestId("tray-transfer-cancel");
+    await fireEvent.click(cancelBtn);
+    await waitFor(() =>
+      expect(t.calls).toContainEqual({
+        method: "POST",
+        path: "/api/v1/transfers/tr_live_1/cancel",
+        body: undefined,
+      }),
+    );
+  });
 });

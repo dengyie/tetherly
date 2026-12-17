@@ -1,6 +1,15 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import type { AirPlayStatus, Device, LinkPath, PeerProfilePatch } from "../lib/api/gen/api";
+  import type {
+    ActionHistoryEntry,
+    AirPlayStatus,
+    Device,
+    DisplayVirtualStatus,
+    LinkPath,
+    LocalActionDto,
+    PeerProfilePatch,
+    RemoteActionDto,
+  } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
   import { deviceDisplayName, effectiveAlias, validateDisplayName } from "../lib/stores/devices";
   import { normalizeDialRequest } from "../lib/pairing";
@@ -50,6 +59,159 @@
   let airplayNameSynced = $state(false);
   const airplayRunning = $derived(Boolean(airplay?.running));
 
+  let virtualDisplay = $state<DisplayVirtualStatus | null>(null);
+  let virtualDisplayBusy = $state(false);
+  let virtualDisplayEdge = $state("right");
+
+  const onlineTrustedPeers = $derived(list.filter((d) => d.trusted && !d.blocked && d.online));
+  let actionPeer = $state("");
+  let remoteActionsList = $state<RemoteActionDto[]>([]);
+  let localActionsList = $state<LocalActionDto[]>([]);
+  let actionHistoryList = $state<ActionHistoryEntry[]>([]);
+  let actionsBusy = $state(false);
+  let newActionId = $state("");
+  let newActionName = $state("");
+  let newActionCmd = $state("");
+  let newActionArgs = $state("");
+
+  function isDesktopPeer(d: Device): boolean {
+    if (supportsPhoneMirror(d)) return false;
+    const ty = d.device_type?.toLowerCase() ?? "";
+    return ty !== "phone" && ty !== "tablet";
+  }
+
+  async function refreshVirtualDisplay() {
+    try {
+      const st = await api.virtualDisplayStatus();
+      if (st && typeof st.active === "boolean") virtualDisplay = st;
+    } catch {
+      // Optional endpoint.
+    }
+  }
+
+  async function attachVirtualDisplayForPeer(d: Device) {
+    if (virtualDisplayBusy) return;
+    virtualDisplayBusy = true;
+    try {
+      await withToast(async () => {
+        const res = await api.attachVirtualDisplay({ peer: d.id, edge: virtualDisplayEdge });
+        await refreshVirtualDisplay();
+        return res;
+      }, `已向 ${deviceDisplayName(d)} 扩展虚拟屏幕`);
+    } finally {
+      virtualDisplayBusy = false;
+    }
+  }
+
+  async function detachVirtualDisplaySession() {
+    if (virtualDisplayBusy) return;
+    virtualDisplayBusy = true;
+    try {
+      await withToast(async () => {
+        const res = await api.detachVirtualDisplay({ reason: "user detached" });
+        await refreshVirtualDisplay();
+        return res;
+      }, "已断开虚拟扩展屏幕");
+    } finally {
+      virtualDisplayBusy = false;
+    }
+  }
+
+  async function refreshActionsPanel(forceRemote = false) {
+    try {
+      const [la, ah] = await Promise.all([
+        api.localActions().catch(() => null),
+        api.actionHistory().catch(() => null),
+      ]);
+      if (la && Array.isArray(la.actions)) localActionsList = la.actions;
+      if (ah && Array.isArray(ah.results)) actionHistoryList = ah.results;
+      if (actionPeer) {
+        const ra = forceRemote
+          ? await api.refreshRemoteActions({ peer: actionPeer }).catch(() => null)
+          : await api.remoteActions(actionPeer).catch(() => null);
+        if (ra && Array.isArray(ra.actions)) remoteActionsList = ra.actions;
+      } else {
+        remoteActionsList = [];
+      }
+    } catch {
+      // Keep non-blocking when action endpoints are mocked away.
+    }
+  }
+
+  async function triggerPeerAction(act: RemoteActionDto) {
+    if (!actionPeer || actionsBusy) return;
+    actionsBusy = true;
+    try {
+      await withToast(async () => {
+        const rep = await api.triggerRemoteAction({ peer: actionPeer, action_id: act.id });
+        await refreshActionsPanel(false);
+        return rep;
+      }, `已触发远端动作：${act.name}`);
+    } finally {
+      actionsBusy = false;
+    }
+  }
+
+  async function addLocalActionEntry() {
+    const id = newActionId.trim();
+    const command = newActionCmd.trim();
+    if (!id || !command || actionsBusy) return;
+    const name = newActionName.trim() || id;
+    const args = newActionArgs.trim() ? newActionArgs.trim().split(/\s+/) : [];
+    actionsBusy = true;
+    try {
+      await withToast(async () => {
+        const rep = await api.addLocalAction({ id, name, command, args });
+        if (rep && Array.isArray(rep.actions)) localActionsList = rep.actions;
+        newActionId = "";
+        newActionName = "";
+        newActionCmd = "";
+        newActionArgs = "";
+        return rep;
+      }, `已添加本机动作：${name}`);
+    } finally {
+      actionsBusy = false;
+    }
+  }
+
+  async function removeLocalActionEntry(id: string) {
+    if (actionsBusy) return;
+    actionsBusy = true;
+    try {
+      await withToast(async () => {
+        const rep = await api.removeLocalAction(id);
+        if (rep && Array.isArray(rep.actions)) localActionsList = rep.actions;
+        return rep;
+      }, `已移除本机动作 ${id}`);
+    } finally {
+      actionsBusy = false;
+    }
+  }
+
+  $effect(() => {
+    if (actionPeer && !onlineTrustedPeers.some((d) => d.id === actionPeer)) {
+      actionPeer = onlineTrustedPeers[0]?.id ?? "";
+    } else if (!actionPeer && onlineTrustedPeers.length > 0) {
+      actionPeer = onlineTrustedPeers[0].id;
+    }
+  });
+
+  $effect(() => {
+    const peer = actionPeer;
+    if (!peer) {
+      remoteActionsList = [];
+      return;
+    }
+    void api
+      .remoteActions(peer)
+      .then((ra) => {
+        if (ra && Array.isArray(ra.actions) && actionPeer === peer) {
+          remoteActionsList = ra.actions;
+        }
+      })
+      .catch(() => {});
+  });
+
   async function loadAirplay(syncName = false) {
     try {
       const st = await api.airplayStatus();
@@ -65,6 +227,8 @@
 
   onMount(() => {
     void loadAirplay(true);
+    void refreshVirtualDisplay();
+    void refreshActionsPanel(false);
   });
 
   $effect(() => {
@@ -556,6 +720,25 @@
             {#if onRemote}
               <button type="button" class="btn btn-sm btn-primary" disabled={busyIds.has(d.id)} onclick={() => onRemote(d.id)}>远程桌面</button>
             {/if}
+            {#if isDesktopPeer(d)}
+              {#if virtualDisplay?.active && virtualDisplay.session?.peer_id === d.id}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  data-testid="device-virtual-display-btn"
+                  disabled={virtualDisplayBusy}
+                  onclick={() => void detachVirtualDisplaySession()}
+                >断开虚拟屏</button>
+              {:else}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  data-testid="device-virtual-display-btn"
+                  disabled={virtualDisplayBusy}
+                  onclick={() => void attachVirtualDisplayForPeer(d)}
+                >扩展虚拟屏</button>
+              {/if}
+            {/if}
             <button type="button" class="btn btn-sm" disabled={busyIds.has(d.id)} onclick={() => disconnect(d)}>断开</button>
           {/if}
           <button type="button" class="btn btn-sm" onclick={() => (detailId = d.id)}>详情</button>
@@ -582,6 +765,104 @@
     {/each}
   </div>
 {/if}
+
+<div class="list-title">
+  远程动作与扩展显示
+  <span class="acts flex items-center gap-1.5">
+    <select class="field" aria-label="扩展屏方向" bind:value={virtualDisplayEdge}>
+      <option value="right">右侧扩展</option>
+      <option value="left">左侧扩展</option>
+      <option value="top">上方扩展</option>
+      <option value="bottom">下方扩展</option>
+    </select>
+    {#if virtualDisplay?.active}
+      <button type="button" class="btn btn-sm btn-danger" disabled={virtualDisplayBusy} onclick={() => void detachVirtualDisplaySession()}>
+        断开虚拟屏
+      </button>
+    {/if}
+  </span>
+</div>
+<div class="list" data-testid="remote-actions-panel">
+  <div class="row flex-wrap gap-2">
+    <span class="ic lg"><Icon name="zap" size={15} /></span>
+    <div class="main min-w-[160px]">
+      <div class="name">触发对端预设动作</div>
+      <div class="sub">选择在线设备后刷新并触发对方暴露的快捷命令</div>
+    </div>
+    <div class="acts flex-wrap">
+      <select class="field" aria-label="动作目标设备" bind:value={actionPeer}>
+        <option value="">选择在线设备…</option>
+        {#each onlineTrustedPeers as d (d.id)}
+          <option value={d.id}>{deviceDisplayName(d)}</option>
+        {/each}
+      </select>
+      <button
+        type="button"
+        class="btn btn-sm"
+        data-testid="refresh-remote-actions-btn"
+        disabled={!actionPeer || actionsBusy}
+        onclick={() => void refreshActionsPanel(true)}
+      >
+        <Icon name="refresh" size={12} />刷新远端动作
+      </button>
+    </div>
+  </div>
+  {#if remoteActionsList.length > 0}
+    <div class="row flex-wrap gap-2" data-testid="remote-actions-list">
+      {#each remoteActionsList as act (act.id)}
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={actionsBusy}
+          title={act.description ?? act.id}
+          onclick={() => void triggerPeerAction(act)}
+        >
+          <Icon name="zap" size={12} />{act.name}
+        </button>
+      {/each}
+    </div>
+  {:else if actionPeer}
+    <div class="row text-xs text-[var(--muted)]">当前设备暂无可用远端动作（可点击「刷新远端动作」）</div>
+  {/if}
+
+  <form
+    class="row flex-wrap gap-2 border-t border-[var(--line-2)]"
+    onsubmit={(e) => {
+      e.preventDefault();
+      void addLocalActionEntry();
+    }}
+  >
+    <input class="input w-28" aria-label="本机动作 ID" placeholder="动作 ID" bind:value={newActionId} disabled={actionsBusy} />
+    <input class="input w-32" aria-label="本机动作名称" placeholder="显示名称" bind:value={newActionName} disabled={actionsBusy} />
+    <input class="input mono flex-1 min-w-[140px]" aria-label="本机动作命令" placeholder="可执行命令" bind:value={newActionCmd} disabled={actionsBusy} />
+    <input class="input mono w-36" aria-label="本机动作参数" placeholder="空格分隔参数" bind:value={newActionArgs} disabled={actionsBusy} />
+    <button type="submit" class="btn btn-sm btn-primary" disabled={actionsBusy || !newActionId.trim() || !newActionCmd.trim()}>添加本机动作</button>
+  </form>
+
+  {#if localActionsList.length > 0}
+    {#each localActionsList as la (la.id)}
+      <div class="row compact hov" data-testid="local-action-row">
+        <div class="main min-w-0">
+          <div class="name truncate">{la.name} <span class="mono text-[11px] text-[var(--muted)]">({la.id})</span></div>
+          <div class="sub mono truncate">{la.command} {la.args.join(" ")}</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-text btn-danger" disabled={actionsBusy} onclick={() => void removeLocalActionEntry(la.id)}>移除</button>
+      </div>
+    {/each}
+  {/if}
+
+  {#if actionHistoryList.length > 0}
+    <div class="row flex-col items-stretch gap-1 border-t border-[var(--line-2)]">
+      <div class="text-[11px] font-medium text-[var(--muted)]">最近动作执行记录 ({actionHistoryList.length})</div>
+      {#each actionHistoryList.slice(0, 3) as h (h.trigger_id)}
+        <div class="flex items-center justify-between gap-2 text-xs">
+          <span class="mono truncate">{h.action_id}</span>
+          <span class="badge {h.success ? 'badge-ok' : 'badge-err'}">{h.success ? `${h.duration_ms}ms` : "失败"}</span>
+        </div>
+      {/each}
+    </div>
+  {/if}
+</div>
 
 <SideDrawer open={!!selectedDevice} title={(selectedDevice && deviceDisplayName(selectedDevice)) || "设备详情"} description={selectedDevice?.id ?? ""} onclose={() => (detailId = null)}>
   {#if selectedDevice}

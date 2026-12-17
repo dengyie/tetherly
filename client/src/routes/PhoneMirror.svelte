@@ -3,6 +3,7 @@
   import { onMount, untrack } from "svelte";
   import type { Device, RemoteInputItem, RemoteSessionAudioStatus, RemoteSessionStatus } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { bytes } from "../lib/fmt";
   import { deviceDisplayName } from "../lib/stores/devices";
   import { RemoteInputQueue } from "../lib/remote/inputQueue";
   import {
@@ -16,10 +17,10 @@
   import { createPeerFileDrop } from "../lib/remote/fileDrop.svelte";
   import { createRemoteVideoStream } from "../lib/remote/videoStream.svelte";
   import {
-    buildPinchTouchEvents,
     computeAspectLockedWindowSize,
     computePhoneMirrorMaxBounds,
     computePhoneMirrorResize,
+    createPinchCoalescer,
     DEVICE_ACTION,
     loadPhoneMirrorSensitivity,
     matchPhoneMirrorSensitivityPreset,
@@ -38,6 +39,7 @@
   import { WebCodecsH264Player } from "../lib/remote/webcodecs";
   import {
     closePhoneMirrorWindow,
+    getLinkState,
     listenMirrorPeer,
     resizePhoneMirrorWindow,
     setPhoneMirrorAlwaysOnTop,
@@ -83,6 +85,15 @@
   let presetBusy = $state(false);
   let measuredKbps = $state(0);
   let canvasFocused = $state(false);
+  let textOpen = $state(false);
+  let textDraft = $state("");
+  let sendingTextDraft = $state(false);
+  let moreOpen = $state(false);
+  let compactHeader = $state(
+    typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth < 520 : false,
+  );
+  let imeAnchorLeft = $state(8);
+  let imeAnchorTop = $state(8);
 
   const MIRROR_PRESETS = [
     { value: "auto", label: "自适应" },
@@ -92,6 +103,7 @@
   ] as const;
 
   let topBarEl = $state<HTMLElement | null>(null);
+  let stageWrapEl = $state<HTMLDivElement | null>(null);
   let bottomBarEl = $state<HTMLElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let imeInputEl = $state<HTMLTextAreaElement | null>(null);
@@ -99,6 +111,7 @@
   const MOUSE_BUTTON_MASKS = [1, 2, 4, 8, 16] as const;
   let sessionEpoch = 0;
   let autoClosing = false;
+  let prevLinkState: LinkState = "live";
   let cachedCanvasBox: { left: number; top: number; width: number; height: number } | null = null;
   let activeTouchPointerId: number | null = null;
   // Bitmask of held mouse buttons (`1 | 2 | 4 | 8 | 16`) whose matching
@@ -110,8 +123,11 @@
   let dragLastMapped: { x: number; y: number } | null = null;
   let isImeComposing = false;
   let imeCommitSuppressUntil = 0;
+  let lastCompositionCommittedText = "";
+  let lastCompositionCommitAt = 0;
   const IME_COMMIT_SUPPRESS_CODES = new Set<string>(["Space", "Enter", "NumpadEnter"]);
   const wheelAcc = new WheelAccumulator(PHONE_WHEEL_STEP_PX, 10);
+  const pinchCoalescer = createPinchCoalescer((events) => sendImmediate(events));
 
   let lastVideoW = 0;
   let lastVideoH = 0;
@@ -195,11 +211,39 @@
   function clearInputQueueState() {
     inputQueue.clear();
     wheelAcc.reset();
+    pinchCoalescer.reset();
     activeTouchPointerId = null;
     heldMouseButtons = 0;
     heldMousePointerId = null;
     dragAnchor = null;
     dragLastMapped = null;
+  }
+
+  function updateImeAnchor(clientX: number, clientY: number) {
+    if (!stageWrapEl) return;
+    const rect = stageWrapEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const maxL = Math.max(8, Math.round(rect.width - 24));
+    const maxT = Math.max(8, Math.round(rect.height - 24));
+    imeAnchorLeft = Math.max(8, Math.min(maxL, Math.round(clientX - rect.left)));
+    imeAnchorTop = Math.max(8, Math.min(maxT, Math.round(clientY - rect.top)));
+  }
+
+  async function submitTextDraft() {
+    const text = textDraft;
+    if (!text || !canControl || sendingTextDraft) return;
+    sendingTextDraft = true;
+    try {
+      await api.sendRemoteInput({ events: [{ kind: "text", text }] });
+      textDraft = "";
+      textOpen = false;
+      pushToast("已发送文本到手机", "success");
+      focusStageInput();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error", 4000);
+    } finally {
+      sendingTextDraft = false;
+    }
   }
 
   function applySensitivity(nextWheel: number, nextDrag: number) {
@@ -702,6 +746,7 @@
     const rect = canvasContentRect(true);
     const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
     if (!pt) return;
+    updateImeAnchor(e.clientX, e.clientY);
 
     const mask = buttonMaskOf(e.button);
     // Never stack a second press on top of one whose release was lost, while
@@ -872,7 +917,7 @@
       const pt = rect ? mapClientPointToRemote(e.clientX, e.clientY, rect) : null;
       const cx = pt?.x ?? 5000;
       const cy = pt?.y ?? 5000;
-      sendImmediate(buildPinchTouchEvents(cx, cy, e.deltaY < 0));
+      pinchCoalescer.push(cx, cy, e.deltaY);
       return;
     }
     const scaled = scalePhoneWheelDeltas(e.deltaX, e.deltaY, e.deltaMode, wheelSensitivity);
@@ -894,7 +939,7 @@
       imeCommitSuppressUntil = 0;
     }
 
-    if (e.isComposing || e.keyCode === 229 || e.key === "Process") {
+    if (e.isComposing || isImeComposing || e.keyCode === 229 || e.key === "Process") {
       if (down && imeInputEl && document.activeElement !== imeInputEl) {
         imeInputEl.focus();
       }
@@ -919,6 +964,8 @@
     imeCommitSuppressUntil = performance.now() + 80;
     const text = e.data || imeInputEl?.value || "";
     if (imeInputEl) imeInputEl.value = "";
+    lastCompositionCommittedText = text;
+    lastCompositionCommitAt = performance.now();
     if (text && canControl) {
       sendImmediate([{ kind: "text", text }]);
     }
@@ -1232,6 +1279,24 @@
   onMount(() => {
     let unlistenMirrorPeer: (() => void) | null = null;
     let disposed = false;
+    let sawLinkPush = false;
+
+    const applyLinkState = (st: LinkState) => {
+      const wasOffline = prevLinkState === "offline";
+      prevLinkState = st;
+      linkState = st;
+      if (wasOffline && st === "live" && targetPeerId && !autoClosing && !busy && (!active || streamError !== null)) {
+        streamError = null;
+        void connectToTarget(targetPeerId, targetAutoAttach);
+      }
+    };
+
+    void getLinkState()
+      .then((st) => {
+        if (disposed || sawLinkPush || !st) return;
+        applyLinkState(st);
+      })
+      .catch(() => {});
 
     void listenMirrorPeer((payload) => {
       if (disposed) return;
@@ -1322,9 +1387,28 @@
         }
       },
       (st) => {
-        linkState = st;
+        sawLinkPush = true;
+        applyLinkState(st);
       },
     );
+
+    const syncCompactHeader = () => {
+      const barW = topBarEl?.getBoundingClientRect?.().width ?? 0;
+      const winW = typeof window !== "undefined" ? window.innerWidth : 0;
+      const effectiveW = barW > 0 ? barW : winW;
+      if (effectiveW > 0) {
+        compactHeader = effectiveW < 520;
+      }
+    };
+    syncCompactHeader();
+    const headerRo =
+      typeof ResizeObserver !== "undefined" && topBarEl
+        ? new ResizeObserver((entries) => {
+            const w = entries[0]?.contentRect?.width ?? 0;
+            if (w > 0) compactHeader = w < 520;
+          })
+        : null;
+    if (topBarEl) headerRo?.observe(topBarEl);
 
     const onHashChange = () => {
       const parsed = parsePhoneMirrorHash(location.hash);
@@ -1341,6 +1425,7 @@
     };
 
     const onWinResize = () => {
+      syncCompactHeader();
       if (Date.now() < selfResizeUntilMs || stream.frameWidth <= 0 || stream.frameHeight <= 0) return;
       if (resizeTimer !== null) clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
@@ -1432,16 +1517,23 @@
     };
 
     const onDocPointerDown = (e: PointerEvent) => {
-      if (!sensitivityOpen) return;
-      if (e.target instanceof Element && e.target.closest('[data-mirror-sensitivity-root="1"]')) {
-        return;
+      if (!(e.target instanceof Element)) return;
+      if (sensitivityOpen && !e.target.closest('[data-mirror-sensitivity-root="1"]')) {
+        sensitivityOpen = false;
       }
-      sensitivityOpen = false;
+      if (textOpen && !e.target.closest('[data-mirror-text-root="1"]')) {
+        textOpen = false;
+      }
+      if (moreOpen && !e.target.closest('[data-mirror-more-root="1"]')) {
+        moreOpen = false;
+      }
     };
 
     const onDocKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && sensitivityOpen) {
+      if (e.key === "Escape" && (sensitivityOpen || textOpen || moreOpen)) {
         sensitivityOpen = false;
+        textOpen = false;
+        moreOpen = false;
         focusStageInput();
       }
     };
@@ -1449,6 +1541,7 @@
     window.addEventListener("hashchange", onHashChange);
     window.addEventListener("resize", onWinResize);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("pagehide", releaseCanvasAndDecoder);
     window.addEventListener("pointerup", onWinRelease);
     window.addEventListener("mouseup", onWinRelease);
     document.addEventListener("visibilitychange", onVis);
@@ -1458,11 +1551,14 @@
     return () => {
       disposed = true;
       if (resizeTimer !== null) clearTimeout(resizeTimer);
+      pinchCoalescer.dispose();
+      headerRo?.disconnect();
       unlistenMirrorPeer?.();
       unsubTransport();
       window.removeEventListener("hashchange", onHashChange);
       window.removeEventListener("resize", onWinResize);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pagehide", releaseCanvasAndDecoder);
       window.removeEventListener("pointerup", onWinRelease);
       window.removeEventListener("mouseup", onWinRelease);
       document.removeEventListener("visibilitychange", onVis);
@@ -1484,69 +1580,131 @@
   <header
     bind:this={topBarEl}
     data-tauri-drag-region
-    class="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--line)] bg-[var(--card-2)] px-2.5"
+    class="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--line)] bg-[var(--card-2)] px-2"
   >
-    <div class="flex min-w-0 flex-1 items-center gap-1.5" data-tauri-drag-region>
-      <span class="dot" data-state={statusDotState}></span>
-      <span class="truncate text-[12px] font-semibold" data-tauri-drag-region>{displayPeerName}</span>
-      {#if stream.frameWidth > 0 && stream.frameHeight > 0}
-        <span class="mono rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] border border-[var(--line-2)]">
-          {stream.frameWidth}×{stream.frameHeight}
-        </span>
-      {/if}
-      {#if active}
-        <span
-          class="mono rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--fg-2)] border border-[var(--line-2)]"
-          data-testid="mirror-telemetry-badge"
-        >
-          {stream.measuredFps} FPS · {stream.decoderMode === "HW/WebCodecs" ? "H264" : "RGBA"}{#if measuredKbps > 0} · {measuredKbps} KB/s{/if}{#if status?.rtt_ms !== undefined && status?.rtt_ms !== null} · {status.rtt_ms}ms{/if}
-        </span>
-      {/if}
-      {#if readOnly}
-        <span class="badge badge-warn shrink-0" data-testid="mirror-readonly-badge">
-          <Icon name="eye" size={11} />仅观看（无反控）
-        </span>
+    <div class="flex min-w-[64px] flex-1 items-center gap-1.5 overflow-hidden" data-tauri-drag-region>
+      <span class="dot shrink-0" data-state={statusDotState}></span>
+      <span class="truncate min-w-0 text-[12px] font-semibold" data-tauri-drag-region>{displayPeerName}</span>
+      {#if !compactHeader}
+        {#if stream.frameWidth > 0 && stream.frameHeight > 0}
+          <span class="mono shrink-0 rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] border border-[var(--line-2)]">
+            {stream.frameWidth}×{stream.frameHeight}
+          </span>
+        {/if}
+        {#if active}
+          <span
+            class="mono shrink-0 rounded bg-[var(--card)] px-1.5 py-0.5 text-[10px] text-[var(--fg-2)] border border-[var(--line-2)]"
+            data-testid="mirror-telemetry-badge"
+          >
+            {stream.measuredFps} FPS · {stream.decoderMode === "HW/WebCodecs" ? "H264" : "RGBA"}{#if measuredKbps > 0} · {measuredKbps} KB/s{/if}{#if status?.rtt_ms !== undefined && status?.rtt_ms !== null} · {status.rtt_ms}ms{/if}
+          </span>
+        {/if}
+        {#if readOnly}
+          <span class="badge badge-warn shrink-0" data-testid="mirror-readonly-badge">
+            <Icon name="eye" size={11} />仅观看（无反控）
+          </span>
+        {/if}
+      {:else if readOnly}
+        <span class="badge badge-warn shrink-0" data-testid="mirror-readonly-badge">仅看</span>
       {/if}
     </div>
 
     <div class="flex shrink-0 items-center gap-0.5">
-      <select
-        class="h-6 rounded border border-[var(--line)] bg-[var(--card)] px-1 text-[10.5px] text-[var(--fg)] outline-none"
-        aria-label="画质预设"
-        title="调整手机投屏画质与流畅度预设"
-        data-testid="mirror-preset-select"
-        value={preset}
-        disabled={!active || presetBusy}
-        onchange={(e) => void onPresetChange((e.currentTarget as HTMLSelectElement).value)}
-      >
-        {#each MIRROR_PRESETS as p (p.value)}
-          <option value={p.value}>{p.label}</option>
-        {/each}
-      </select>
+      {#if !compactHeader}
+        <select
+          class="h-6 rounded border border-[var(--line)] bg-[var(--card)] px-1 text-[10.5px] text-[var(--fg)] outline-none"
+          aria-label="画质预设"
+          title="调整手机投屏画质与流畅度预设"
+          data-testid="mirror-preset-select"
+          value={preset}
+          disabled={!active || presetBusy}
+          onchange={(e) => void onPresetChange((e.currentTarget as HTMLSelectElement).value)}
+        >
+          {#each MIRROR_PRESETS as p (p.value)}
+            <option value={p.value}>{p.label}</option>
+          {/each}
+        </select>
 
-      <button
-        type="button"
-        class="icon"
-        data-testid="mirror-refresh-btn"
-        title="手动刷新关键帧画面"
-        aria-label="刷新画面"
-        disabled={!active}
-        onclick={() => void requestKeyframe()}
-      >
-        <Icon name="refresh" size={14} />
-      </button>
+        <button
+          type="button"
+          class="icon"
+          data-testid="mirror-refresh-btn"
+          title="手动刷新关键帧画面"
+          aria-label="刷新画面"
+          disabled={!active}
+          onclick={() => void requestKeyframe()}
+        >
+          <Icon name="refresh" size={14} />
+        </button>
 
-      <button
-        type="button"
-        class="icon"
-        data-testid="mirror-clip-sync"
-        title="同步本机剪贴板到手机"
-        aria-label="同步剪贴板"
-        disabled={!active}
-        onclick={() => void syncClipboard()}
-      >
-        <Icon name="clipboard" size={14} />
-      </button>
+        <button
+          type="button"
+          class="icon"
+          data-testid="mirror-clip-sync"
+          title="同步本机剪贴板到手机"
+          aria-label="同步剪贴板"
+          disabled={!active}
+          onclick={() => void syncClipboard()}
+        >
+          <Icon name="clipboard" size={14} />
+        </button>
+
+        <div class="relative" data-mirror-text-root="1">
+          <button
+            type="button"
+            class="icon {textOpen && canControl ? 'text-[var(--accent)]' : ''}"
+            data-testid="mirror-text-btn"
+            title={readOnly ? "仅观看模式：已禁用文本输入" : "发送 Unicode / 中文文本到手机"}
+            aria-label="键入文本"
+            aria-expanded={textOpen && canControl}
+            disabled={!canControl}
+            onclick={() => (textOpen = !textOpen)}
+          >
+            <Icon name="edit" size={14} />
+          </button>
+
+          {#if textOpen && canControl}
+            <div
+              class="menu absolute right-0 top-full z-40 mt-1 w-64 max-w-[calc(100vw-16px)] p-2.5"
+              role="dialog"
+              tabindex="-1"
+              aria-label="发送文本到手机"
+              data-testid="mirror-text-popover"
+              onmousedown={(e) => e.stopPropagation()}
+              onpointerdown={(e) => e.stopPropagation()}
+            >
+              <div class="flex flex-col gap-2">
+                <textarea
+                  rows="2"
+                  class="input h-auto w-full resize-none py-1.5 text-xs"
+                  placeholder="输入中文、Emoji 或任意 Unicode 文本…"
+                  bind:value={textDraft}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                      e.preventDefault();
+                      void submitTextDraft();
+                    }
+                  }}
+                ></textarea>
+                <div class="flex justify-end gap-1.5">
+                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => { textOpen = false; focusStageInput(); }}>
+                    关闭
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    disabled={sendingTextDraft || !textDraft}
+                    onclick={() => void submitTextDraft()}
+                  >
+                    发送
+                  </button>
+                </div>
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       <button
         type="button"
         class="icon {alwaysOnTop ? 'text-[var(--accent)]' : ''}"
@@ -1558,202 +1716,348 @@
         <Icon name={alwaysOnTop ? "pin" : "pin-off"} size={14} />
       </button>
 
-      <button
-        type="button"
-        class="icon {scrcpyShortcuts && !readOnly ? 'text-[var(--accent)]' : ''}"
-        title={readOnly ? "仅观看模式：已禁用快捷键反控" : scrcpyShortcuts ? "scrcpy 快捷键开启（右键返回 / 中键主页）" : "scrcpy 快捷键关闭"}
-        aria-label="切换 scrcpy 快捷键模式"
-        aria-pressed={scrcpyShortcuts && !readOnly}
-        disabled={readOnly}
-        onclick={() => (scrcpyShortcuts = !scrcpyShortcuts)}
-      >
-        <Icon name="zap" size={14} />
-      </button>
-
-      <button
-        type="button"
-        class="icon {touchMode && !readOnly ? 'text-[var(--accent)]' : ''}"
-        title={readOnly ? "仅观看模式：已禁用触控与鼠标输入" : touchMode ? "当前：直触模式（点击切换为鼠标模式）" : "当前：鼠标模式（点击切换为直触模式）"}
-        aria-label="切换触控/鼠标模式"
-        aria-pressed={touchMode && !readOnly}
-        disabled={readOnly}
-        onclick={() => (touchMode = !touchMode)}
-      >
-        <Icon name={touchMode ? "smartphone" : "mouse"} size={14} />
-      </button>
-
-      <div class="relative" data-mirror-sensitivity-root="1">
+      {#if !compactHeader}
         <button
           type="button"
-          class="icon {(sensitivityOpen || activeSensitivityPreset !== 'low') && !readOnly ? 'text-[var(--accent)]' : ''}"
-          data-testid="mirror-sensitivity-btn"
-          title={readOnly
-            ? "仅观看模式：已禁用滑动反控"
-            : `滑动灵敏度（滚轮 ${wheelSensitivity.toFixed(1)}x / 拖拽 ${dragSensitivity.toFixed(2)}x）`}
-          aria-label="调节滑动灵敏度"
-          aria-expanded={sensitivityOpen && !readOnly}
+          class="icon {scrcpyShortcuts && !readOnly ? 'text-[var(--accent)]' : ''}"
+          title={readOnly ? "仅观看模式：已禁用快捷键反控" : scrcpyShortcuts ? "scrcpy 快捷键开启（右键返回 / 中键主页）" : "scrcpy 快捷键关闭"}
+          aria-label="切换 scrcpy 快捷键模式"
+          aria-pressed={scrcpyShortcuts && !readOnly}
           disabled={readOnly}
-          onclick={() => (sensitivityOpen = !sensitivityOpen)}
+          onclick={() => (scrcpyShortcuts = !scrcpyShortcuts)}
         >
-          <Icon name="sliders" size={14} />
+          <Icon name="zap" size={14} />
         </button>
 
-        {#if sensitivityOpen && !readOnly}
-          <div
-            class="menu absolute right-0 top-full z-40 mt-1 w-64 max-w-[calc(100vw-16px)] p-3"
-            role="dialog"
-            tabindex="-1"
-            aria-label="滑动灵敏度设置"
-            data-testid="mirror-sensitivity-popover"
-            onmousedown={(e) => e.stopPropagation()}
-            onpointerdown={(e) => e.stopPropagation()}
+        <button
+          type="button"
+          class="icon {touchMode && !readOnly ? 'text-[var(--accent)]' : ''}"
+          title={readOnly ? "仅观看模式：已禁用触控与鼠标输入" : touchMode ? "当前：直触模式（点击切换为鼠标模式）" : "当前：鼠标模式（点击切换为直触模式）"}
+          aria-label="切换触控/鼠标模式"
+          aria-pressed={touchMode && !readOnly}
+          disabled={readOnly}
+          onclick={() => (touchMode = !touchMode)}
+        >
+          <Icon name={touchMode ? "smartphone" : "mouse"} size={14} />
+        </button>
+
+        <div class="relative" data-mirror-sensitivity-root="1">
+          <button
+            type="button"
+            class="icon {(sensitivityOpen || activeSensitivityPreset !== 'low') && !readOnly ? 'text-[var(--accent)]' : ''}"
+            data-testid="mirror-sensitivity-btn"
+            title={readOnly
+              ? "仅观看模式：已禁用滑动反控"
+              : `滑动灵敏度（滚轮 ${wheelSensitivity.toFixed(1)}x / 拖拽 ${dragSensitivity.toFixed(2)}x）`}
+            aria-label="调节滑动灵敏度"
+            aria-expanded={sensitivityOpen && !readOnly}
+            disabled={readOnly}
+            onclick={() => (sensitivityOpen = !sensitivityOpen)}
           >
-            <div class="flex flex-col gap-2.5 text-xs">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-medium text-[var(--fg)]">滑动灵敏度</span>
-                <span class="rounded bg-[var(--card-2)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
-                  {activeSensitivityPreset === "low"
-                    ? "低敏 (默认)"
-                    : activeSensitivityPreset === "normal"
-                      ? "标准"
-                      : activeSensitivityPreset === "fast"
-                        ? "灵敏"
-                        : "自定义"}
-                </span>
-              </div>
+            <Icon name="sliders" size={14} />
+          </button>
 
-              <SegmentedControl
-                size="sm"
-                fullWidth={true}
-                value={activeSensitivityPreset}
-                ariaLabel="滑动灵敏度档位"
-                options={sensitivityPresetOptions}
-                onchange={(v) => selectSensitivityPreset(v)}
-              />
+          {#if sensitivityOpen && !readOnly}
+            <div
+              class="menu absolute right-0 top-full z-40 mt-1 w-64 max-w-[calc(100vw-16px)] p-3"
+              role="dialog"
+              tabindex="-1"
+              aria-label="滑动灵敏度设置"
+              data-testid="mirror-sensitivity-popover"
+              onmousedown={(e) => e.stopPropagation()}
+              onpointerdown={(e) => e.stopPropagation()}
+            >
+              <div class="flex flex-col gap-2.5 text-xs">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-medium text-[var(--fg)]">滑动灵敏度</span>
+                  <span class="rounded bg-[var(--card-2)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                    {activeSensitivityPreset === "low"
+                      ? "低敏 (默认)"
+                      : activeSensitivityPreset === "normal"
+                        ? "标准"
+                        : activeSensitivityPreset === "fast"
+                          ? "灵敏"
+                          : "自定义"}
+                  </span>
+                </div>
 
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[var(--fg-2)]">滚轮灵敏度</span>
-                <span class="mono font-medium">{wheelSensitivity.toFixed(1)}x</span>
-              </div>
-              <input
-                type="range"
-                min={PHONE_WHEEL_SENSITIVITY_MIN}
-                max={PHONE_WHEEL_SENSITIVITY_MAX}
-                step="0.1"
-                value={wheelSensitivity}
-                oninput={(e) =>
-                  applySensitivity(
-                    Number((e.currentTarget as HTMLInputElement).value),
-                    dragSensitivity,
-                  )}
-                aria-label="滚轮滑动灵敏度"
-              />
+                <SegmentedControl
+                  size="sm"
+                  fullWidth={true}
+                  value={activeSensitivityPreset}
+                  ariaLabel="滑动灵敏度档位"
+                  options={sensitivityPresetOptions}
+                  onchange={(v) => selectSensitivityPreset(v)}
+                />
 
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[var(--fg-2)]">拖拽灵敏度</span>
-                <span class="mono font-medium">{dragSensitivity.toFixed(2)}x</span>
-              </div>
-              <input
-                type="range"
-                min={PHONE_DRAG_SENSITIVITY_MIN}
-                max={PHONE_DRAG_SENSITIVITY_MAX}
-                step="0.05"
-                value={dragSensitivity}
-                oninput={(e) =>
-                  applySensitivity(
-                    wheelSensitivity,
-                    Number((e.currentTarget as HTMLInputElement).value),
-                  )}
-                aria-label="鼠标拖拽滑动灵敏度"
-              />
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[var(--fg-2)]">滚轮灵敏度</span>
+                  <span class="mono font-medium">{wheelSensitivity.toFixed(1)}x</span>
+                </div>
+                <input
+                  type="range"
+                  min={PHONE_WHEEL_SENSITIVITY_MIN}
+                  max={PHONE_WHEEL_SENSITIVITY_MAX}
+                  step="0.1"
+                  value={wheelSensitivity}
+                  oninput={(e) =>
+                    applySensitivity(
+                      Number((e.currentTarget as HTMLInputElement).value),
+                      dragSensitivity,
+                    )}
+                  aria-label="滚轮滑动灵敏度"
+                />
 
-              <div class="text-[11px] leading-snug text-[var(--muted)]">
-                默认低敏更稳；拖拽设为 1.00x 可恢复 1:1 跟手
-              </div>
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[var(--fg-2)]">拖拽灵敏度</span>
+                  <span class="mono font-medium">{dragSensitivity.toFixed(2)}x</span>
+                </div>
+                <input
+                  type="range"
+                  min={PHONE_DRAG_SENSITIVITY_MIN}
+                  max={PHONE_DRAG_SENSITIVITY_MAX}
+                  step="0.05"
+                  value={dragSensitivity}
+                  oninput={(e) =>
+                    applySensitivity(
+                      wheelSensitivity,
+                      Number((e.currentTarget as HTMLInputElement).value),
+                    )}
+                  aria-label="鼠标拖拽滑动灵敏度"
+                />
 
-              <div class="flex justify-end gap-1.5 border-t border-[var(--line-2)] pt-2">
-                <button
-                  type="button"
-                  class="btn btn-sm btn-ghost"
-                  onclick={() => selectSensitivityPreset("low")}
-                >
-                  恢复默认
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  onclick={() => {
-                    sensitivityOpen = false;
-                    focusStageInput();
-                  }}
-                >
-                  完成
-                </button>
+                <div class="text-[11px] leading-snug text-[var(--muted)]">
+                  默认低敏更稳；拖拽设为 1.00x 可恢复 1:1 跟手
+                </div>
+
+                <div class="flex justify-end gap-1.5 border-t border-[var(--line-2)] pt-2">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    onclick={() => selectSensitivityPreset("low")}
+                  >
+                    恢复默认
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    onclick={() => {
+                      sensitivityOpen = false;
+                      focusStageInput();
+                    }}
+                  >
+                    完成
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        {/if}
-      </div>
-
-      <button
-        type="button"
-        class="icon relative {audioMuted ? 'text-[var(--warn)]' : ''} {!audioAvailable ? 'opacity-45 cursor-not-allowed' : ''}"
-        data-testid="mirror-audio-mute"
-        title={!audioAvailable
-          ? `手机音频不可用（${audioBackend || "当前后端不支持"}）`
-          : audioMuted
-            ? "电脑音频已静音（点击取消静音）"
-            : audioFramesRx > 0
-              ? `正在播放手机音频（已接收 ${audioFramesRx} 帧，点击静音）`
-              : "电脑播放手机音频中（点击静音）"}
-        aria-label={!audioAvailable ? "音频不可用" : audioMuted ? "取消静音" : "静音"}
-        aria-pressed={audioMuted}
-        disabled={!active || audioBusy || !audioAvailable}
-        onclick={() => void toggleAudioMute()}
-      >
-        <svg
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.8"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          {#if audioMuted || !audioAvailable}
-            <path d="M11 5 6 9H2v6h4l5 4V5Z" />
-            <path d="m22 9-6 6" />
-            <path d="m16 9 6 6" />
-          {:else}
-            <path d="M11 5 6 9H2v6h4l5 4V5Z" />
-            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
           {/if}
-        </svg>
-        {#if audioReceiving}
-          <span
-            data-testid="mirror-audio-active-dot"
-            class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-400"
-          ></span>
-        {/if}
-      </button>
+        </div>
 
-      <button
-        type="button"
-        class="icon"
-        title="手机截屏 (PNG)"
-        aria-label="手机截屏"
-        disabled={!active}
-        onclick={() => void captureSnapshot()}
-      >
-        <Icon name="camera" size={14} />
-      </button>
+        <button
+          type="button"
+          class="icon relative {audioMuted ? 'text-[var(--warn)]' : ''} {!audioAvailable ? 'opacity-45 cursor-not-allowed' : ''}"
+          data-testid="mirror-audio-mute"
+          title={!audioAvailable
+            ? `手机音频不可用（${audioBackend || "当前后端不支持"}）`
+            : audioMuted
+              ? "电脑音频已静音（点击取消静音）"
+              : audioFramesRx > 0
+                ? `正在播放手机音频（已接收 ${audioFramesRx} 帧，点击静音）`
+                : "电脑播放手机音频中（点击静音）"}
+          aria-label={!audioAvailable ? "音频不可用" : audioMuted ? "取消静音" : "静音"}
+          aria-pressed={audioMuted}
+          disabled={!active || audioBusy || !audioAvailable}
+          onclick={() => void toggleAudioMute()}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            {#if audioMuted || !audioAvailable}
+              <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+              <path d="m22 9-6 6" />
+              <path d="m16 9 6 6" />
+            {:else}
+              <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            {/if}
+          </svg>
+          {#if audioReceiving}
+            <span
+              data-testid="mirror-audio-active-dot"
+              class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-400"
+            ></span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          class="icon"
+          title="手机截屏 (PNG)"
+          aria-label="手机截屏"
+          disabled={!active}
+          onclick={() => void captureSnapshot()}
+        >
+          <Icon name="camera" size={14} />
+        </button>
+      {:else}
+        <div class="relative" data-mirror-more-root="1">
+          <button
+            type="button"
+            class="icon {moreOpen ? 'text-[var(--accent)]' : ''}"
+            data-testid="mirror-more-btn"
+            title="更多投屏设置与工具"
+            aria-label="更多"
+            aria-expanded={moreOpen}
+            onclick={() => (moreOpen = !moreOpen)}
+          >
+            <Icon name="sliders" size={14} />
+          </button>
+
+          {#if moreOpen}
+            <div
+              class="menu absolute right-0 top-full z-40 mt-1 w-64 max-w-[calc(100vw-16px)] p-2.5 text-xs"
+              role="dialog"
+              tabindex="-1"
+              aria-label="更多投屏控制"
+              data-testid="mirror-more-popover"
+              onmousedown={(e) => e.stopPropagation()}
+              onpointerdown={(e) => e.stopPropagation()}
+            >
+              <div class="flex flex-col gap-2">
+                {#if active}
+                  <div class="flex items-center justify-between gap-2 text-[10.5px] text-[var(--muted)]">
+                    {#if stream.frameWidth > 0 && stream.frameHeight > 0}
+                      <span class="mono">{stream.frameWidth}×{stream.frameHeight}</span>
+                    {/if}
+                    <span class="mono" data-testid="mirror-telemetry-badge">
+                      {stream.measuredFps} FPS · {stream.decoderMode === "HW/WebCodecs" ? "H264" : "RGBA"}{#if measuredKbps > 0} · {measuredKbps} KB/s{/if}{#if status?.rtt_ms !== undefined && status?.rtt_ms !== null} · {status.rtt_ms}ms{/if}
+                    </span>
+                  </div>
+                {/if}
+
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[var(--fg-2)]">画质预设</span>
+                  <select
+                    class="h-7 rounded border border-[var(--line)] bg-[var(--card)] px-1.5 text-[11px] text-[var(--fg)] outline-none"
+                    aria-label="画质预设"
+                    data-testid="mirror-preset-select"
+                    value={preset}
+                    disabled={!active || presetBusy}
+                    onchange={(e) => void onPresetChange((e.currentTarget as HTMLSelectElement).value)}
+                  >
+                    {#each MIRROR_PRESETS as p (p.value)}
+                      <option value={p.value}>{p.label}</option>
+                    {/each}
+                  </select>
+                </div>
+
+                <div class="grid grid-cols-2 gap-1.5">
+                  <button type="button" class="btn btn-sm" data-testid="mirror-refresh-btn" disabled={!active} onclick={() => { void requestKeyframe(); moreOpen = false; }}>
+                    <Icon name="refresh" size={12} />刷新画面
+                  </button>
+                  <button type="button" class="btn btn-sm" data-testid="mirror-clip-sync" disabled={!active} onclick={() => { void syncClipboard(); moreOpen = false; }}>
+                    <Icon name="clipboard" size={12} />同步剪贴板
+                  </button>
+                  <button type="button" class="btn btn-sm" disabled={!active} onclick={() => { void captureSnapshot(); moreOpen = false; }}>
+                    <Icon name="camera" size={12} />手机截屏
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm relative {audioMuted ? 'text-[var(--warn)]' : ''}"
+                    data-testid="mirror-audio-mute"
+                    disabled={!active || audioBusy || !audioAvailable}
+                    onclick={() => void toggleAudioMute()}
+                  >
+                    <Icon name={audioMuted || !audioAvailable ? "volume-off" : "volume-2"} size={12} />
+                    {!audioAvailable ? "音频不可用" : audioMuted ? "取消静音" : "静音"}
+                    {#if audioReceiving}
+                      <span data-testid="mirror-audio-active-dot" class="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+                    {/if}
+                  </button>
+                </div>
+
+                <div class="flex flex-wrap gap-1.5 border-t border-[var(--line-2)] pt-2">
+                  <button
+                    type="button"
+                    class="btn btn-sm flex-1 {scrcpyShortcuts && !readOnly ? 'btn-primary' : ''}"
+                    aria-label="切换 scrcpy 快捷键模式"
+                    disabled={readOnly}
+                    onclick={() => (scrcpyShortcuts = !scrcpyShortcuts)}
+                  >
+                    <Icon name="zap" size={12} />右键返回
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm flex-1 {touchMode && !readOnly ? 'btn-primary' : ''}"
+                    aria-label="切换触控/鼠标模式"
+                    disabled={readOnly}
+                    onclick={() => (touchMode = !touchMode)}
+                  >
+                    <Icon name={touchMode ? "smartphone" : "mouse"} size={12} />{touchMode ? "直触" : "鼠标"}
+                  </button>
+                </div>
+
+                {#if canControl}
+                  <div class="flex flex-col gap-1.5 border-t border-[var(--line-2)] pt-2">
+                    <div class="text-[11px] font-medium text-[var(--fg-2)]">发送文本到手机</div>
+                    <div class="flex gap-1.5">
+                      <input
+                        type="text"
+                        class="input h-7 flex-1 min-w-0 text-xs"
+                        placeholder="输入中文或 Emoji…"
+                        bind:value={textDraft}
+                        onkeydown={(e) => {
+                          if (e.key === "Enter" && !e.isComposing) {
+                            e.preventDefault();
+                            void submitTextDraft().then(() => {
+                              moreOpen = false;
+                            });
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        disabled={sendingTextDraft || !textDraft}
+                        onclick={() => void submitTextDraft().then(() => { moreOpen = false; })}
+                      >
+                        发送
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+
+                <div class="flex flex-col gap-1.5 border-t border-[var(--line-2)] pt-2">
+                  <span class="text-[11px] font-medium text-[var(--fg-2)]">滑动灵敏度</span>
+                  <SegmentedControl
+                    size="sm"
+                    fullWidth={true}
+                    value={activeSensitivityPreset}
+                    ariaLabel="滑动灵敏度档位"
+                    options={sensitivityPresetOptions}
+                    onchange={(v) => selectSensitivityPreset(v)}
+                  />
+                </div>
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
 
       <button
         type="button"
         class="icon hover:text-[var(--err)]"
+        data-testid="mirror-close-btn"
         title="停止投屏并关闭小窗"
         aria-label="停止投屏并关闭小窗"
         onclick={() => void closeMirror()}
@@ -1763,7 +2067,7 @@
     </div>
   </header>
 
-  <div class="relative flex flex-1 min-h-0 items-center justify-center bg-black touch-none">
+  <div bind:this={stageWrapEl} class="relative flex flex-1 min-h-0 items-center justify-center bg-black touch-none">
     <canvas
       bind:this={canvasEl}
       tabindex={readOnly ? -1 : 0}
@@ -1794,13 +2098,28 @@
       autocapitalize="off"
       autocomplete="off"
       spellcheck="false"
-      class="pointer-events-none fixed left-0 top-0 h-px w-px opacity-0"
+      class="pointer-events-none absolute h-px w-px opacity-0"
+      style="left: {imeAnchorLeft}px; top: {imeAnchorTop}px;"
       onkeydown={(e) => onKeyEvent(e, true)}
       onkeyup={(e) => onKeyEvent(e, false)}
       oninput={(e) => {
         const inputEv = e as unknown as InputEvent;
-        if (!inputEv.isComposing && !isImeComposing && imeInputEl) {
-          imeInputEl.value = "";
+        if (inputEv.isComposing || isImeComposing || !imeInputEl) return;
+        const val = imeInputEl.value;
+        imeInputEl.value = "";
+        if (!val) return;
+        const inputType = typeof inputEv.inputType === "string" ? inputEv.inputType : "";
+        if (
+          lastCompositionCommittedText &&
+          (inputType === "insertCompositionText" || val === lastCompositionCommittedText) &&
+          performance.now() - lastCompositionCommitAt < 80
+        ) {
+          lastCompositionCommittedText = "";
+          return;
+        }
+        lastCompositionCommittedText = "";
+        if (canControl) {
+          sendImmediate([{ kind: "text", text: val }]);
         }
       }}
       oncompositionstart={() => (isImeComposing = true)}
@@ -1836,10 +2155,29 @@
         data-testid="mirror-drop-progress"
         role="status"
         aria-live="polite"
-        class="pointer-events-none absolute bottom-3 left-1/2 z-30 -translate-x-1/2 inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/15 bg-black/85 px-3 py-1.5 text-[11px] font-medium text-white shadow-lg backdrop-blur-xs"
+        class="pointer-events-auto absolute bottom-3 left-1/2 z-30 -translate-x-1/2 flex max-w-[calc(100%-16px)] items-center gap-2 rounded-lg border border-white/15 bg-black/85 px-3 py-1.5 text-[11px] font-medium text-white shadow-lg backdrop-blur-xs"
       >
-        <Icon name="upload" size={12} />
-        <span>正在准备并发送文件到 {displayPeerName}…</span>
+        <Icon name="upload" size={12} class="shrink-0" />
+        <span class="truncate">
+          {#if fileDrop.activeTransfer}
+            {fileDrop.activeTransfer.filename} · {bytes(fileDrop.activeTransfer.transferred)} / {bytes(fileDrop.activeTransfer.total)} ({fileDrop.percent}%)
+          {:else if fileDrop.totalBytes > 0}
+            发送中：{bytes(fileDrop.sentBytes)} / {bytes(fileDrop.totalBytes)} ({fileDrop.percent}%)
+          {:else}
+            正在准备并发送文件到 {displayPeerName}…
+          {/if}
+          {#if fileDrop.queuedCount > 0}（队列 +{fileDrop.queuedCount}）{/if}
+        </span>
+        {#if fileDrop.canCancel}
+          <button
+            type="button"
+            class="btn btn-sm btn-text shrink-0 text-red-300 hover:text-red-200"
+            data-testid="mirror-drop-cancel"
+            onclick={() => void fileDrop.cancelActiveTransfers()}
+          >
+            取消
+          </button>
+        {/if}
       </div>
     {/if}
 

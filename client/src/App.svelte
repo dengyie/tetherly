@@ -359,19 +359,20 @@
     page = "devices";
     mobileNavOpen = false;
   }
-  function handleNavRoute(raw: string | { route?: unknown; peer?: unknown } | null | undefined) {
+  function handleNavRoute(raw: string | { route?: unknown; peer?: unknown; addrs?: unknown; port?: unknown; pin?: unknown; name?: unknown; relay?: unknown } | null | undefined) {
     const target = parseNavTarget(raw);
     if (!target) return;
     if (target.route === "remote") {
       openRemote(target.peer);
     } else if (target.route === "pair" || target.route === "pair-dial") {
-      const hasPrefill = Boolean(target.addrs || target.port || target.pin || target.name);
+      const hasPrefill = Boolean(target.addrs || target.port || target.pin || target.name || target.relay);
       const prefill: PairingDialPrefill | null = hasPrefill
         ? {
             ...(target.addrs ? { addrs: target.addrs } : {}),
             ...(target.port ? { port: target.port } : {}),
             ...(target.pin ? { pin: target.pin } : {}),
             ...(target.name ? { name: target.name } : {}),
+            ...(target.relay ? { relay: target.relay } : {}),
           }
         : null;
       openPairing(target.route === "pair-dial" || hasPrefill ? "dial" : "scan", prefill);

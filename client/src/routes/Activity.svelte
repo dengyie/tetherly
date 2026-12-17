@@ -1,6 +1,7 @@
 <script lang="ts">
-  import type { Activity, ClipContent, ClipHistory, ClipStatus, Device, HandoffInbox, MessageHistory, NotifyCandidates } from "../lib/api/gen/api";
+  import type { Activity, ActivityCandidate, ClipContent, ClipHistory, ClipStatus, Device, HandoffInbox, MessageHistory, NotifyCandidates } from "../lib/api/gen/api";
   import type { Api } from "../lib/api/client";
+  import { copyToClipboard } from "../lib/pairing";
   import { deviceDisplayName } from "../lib/stores/devices";
   import { bytes, whenMs } from "../lib/fmt";
   import { pushToast, withToast } from "../lib/ui/toast";
@@ -37,10 +38,23 @@
   let msgText = $state("");
   let handoffUrl = $state("");
   let handoffTitle = $state("");
+  let replyOpenId = $state<string | null>(null);
+  let replyDrafts = $state<Record<string, string>>({});
   let busy = $state(false);
 
   $effect(() => {
-    if (!targetPeer && onlinePeers.length > 0) targetPeer = onlinePeers[0].id;
+    if (targetPeer && !onlinePeers.some((d) => d.id === targetPeer)) {
+      targetPeer = onlinePeers[0]?.id ?? "";
+    } else if (!targetPeer && onlinePeers.length > 0) {
+      targetPeer = onlinePeers[0].id;
+    }
+  });
+
+  const activeCandidates = $derived(notifyCandidates?.candidates ?? data?.candidates ?? []);
+  const latestOtpCandidate = $derived.by(() => {
+    const otps = activeCandidates.filter((c) => c.has_otp);
+    otps.sort((a, b) => (b.created_ms ?? 0) - (a.created_ms ?? 0));
+    return otps[0] ?? null;
   });
 
   let disposed = false;
@@ -163,10 +177,49 @@
   }
 
   async function copyOtp() {
+    if (!api || !latestOtpCandidate) return;
+    busy = true;
+    await withToast(() => api.copyLatestOtp(latestOtpCandidate.id), "已复制最新验证码");
+    busy = false;
+  }
+
+  async function openCandidate(id: string) {
     if (!api) return;
     busy = true;
-    await withToast(() => api.copyLatestOtp(), "已复制最新验证码");
+    await withToast(async () => {
+      await api.openNotify({ id });
+      await refreshSecondary();
+    }, "已触发打开通知链接");
     busy = false;
+  }
+
+  async function submitCandidateReply(id: string) {
+    if (!api) return;
+    const text = (replyDrafts[id] ?? "").trim();
+    if (!text) return;
+    busy = true;
+    await withToast(async () => {
+      await api.sendReply({ id, text });
+      replyDrafts = { ...replyDrafts, [id]: "" };
+      if (replyOpenId === id) replyOpenId = null;
+      await refreshSecondary();
+    }, "快速回复已发送");
+    busy = false;
+  }
+
+  async function takeReplyItem(id: string) {
+    if (!api) return;
+    busy = true;
+    try {
+      const rep = await api.takeReply({ id });
+      const copied = rep?.text ? await copyToClipboard(rep.text) : false;
+      pushToast(copied ? "已取回并复制回复内容" : "已取回回复内容", "success");
+      await refreshSecondary();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error", 5000);
+    } finally {
+      busy = false;
+    }
   }
 
   function copyLocalText(text: string) {
@@ -198,6 +251,61 @@
   ariaLabel="动态分类"
 />
 
+{#snippet candidateRow(c: ActivityCandidate)}
+  <div class="row hov flex-wrap" data-testid="notify-candidate-row">
+    <span class="ic"><Icon name="bell" size={15} /></span>
+    <div class="main min-w-0">
+      <div class="flex items-center gap-2">
+        <span class="name">{c.app_name || c.app_id}</span>
+        {#if c.has_otp}<span class="badge badge-accent"><Icon name="key" size={10} />含验证码</span>{/if}
+      </div>
+      <div class="text-[12.5px]">{c.title}</div>
+      <div class="sub">来自 {c.source} · {whenMs(c.expires_ms)} 过期</div>
+    </div>
+    {#if api}
+      <div class="acts shrink-0 flex-wrap">
+        {#if c.actions?.includes("open")}
+          <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void openCandidate(c.id)}>打开</button>
+        {/if}
+        {#if c.actions?.includes("reply")}
+          <button
+            type="button"
+            class="btn btn-sm {replyOpenId === c.id ? 'btn-primary' : ''}"
+            disabled={busy}
+            onclick={() => {
+              replyOpenId = replyOpenId === c.id ? null : c.id;
+            }}
+          >快速回复</button>
+        {/if}
+        <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void withToast(() => api!.copyNotify({ id: c.id }), "已复制")}>复制</button>
+        <button type="button" class="btn btn-sm btn-text" disabled={busy} onclick={() => void withToast(() => api!.dismissNotify({ id: c.id })).then(refreshSecondary)}>忽略</button>
+      </div>
+    {/if}
+    {#if api && replyOpenId === c.id && c.actions?.includes("reply")}
+      <form
+        class="mt-2 flex w-full items-center gap-2 border-t border-[var(--line-2)] pt-2"
+        data-testid="candidate-reply-composer"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void submitCandidateReply(c.id);
+        }}
+      >
+        <input
+          class="input flex-1 min-w-0"
+          aria-label="快速回复内容"
+          placeholder="输入回复内容并发送回对端应用…"
+          value={replyDrafts[c.id] ?? ""}
+          oninput={(e) => {
+            replyDrafts = { ...replyDrafts, [c.id]: (e.currentTarget as HTMLInputElement).value };
+          }}
+        />
+        <button type="submit" class="btn btn-sm btn-primary" disabled={busy || !(replyDrafts[c.id] ?? "").trim()}>发送回复</button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick={() => (replyOpenId = null)}>取消</button>
+      </form>
+    {/if}
+  </div>
+{/snippet}
+
 {#if tab === "all"}
   <div class="grid gap-x-4 lg:grid-cols-2">
     <div>
@@ -207,23 +315,7 @@
           <EmptyState compact icon="bell" title="暂无通知候选" />
         {:else}
           {#each data?.candidates ?? [] as c (c.id)}
-            <div class="row hov">
-              <span class="ic"><Icon name="bell" size={15} /></span>
-              <div class="main">
-                <div class="flex items-center gap-2">
-                  <span class="name">{c.app_name || c.app_id}</span>
-                  {#if c.has_otp}<span class="badge badge-accent"><Icon name="key" size={10} />含验证码</span>{/if}
-                </div>
-                <div class="text-[12.5px]">{c.title}</div>
-                <div class="sub">来自 {c.source} · {whenMs(c.expires_ms)} 过期</div>
-              </div>
-              {#if api}
-                <div class="acts shrink-0">
-                  <button type="button" class="btn btn-sm" onclick={() => void withToast(() => api!.copyNotify({ id: c.id }), "已复制")}>复制</button>
-                  <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.dismissNotify({ id: c.id })).then(refreshSecondary)}>忽略</button>
-                </div>
-              {/if}
-            </div>
+            {@render candidateRow(c)}
           {/each}
         {/if}
       </div>
@@ -236,9 +328,25 @@
           <EmptyState compact icon="message" title="没有等待取回的快速回复" />
         {:else}
           {#each data?.replies ?? [] as r (r.id)}
-            <div class="row hov">
+            <div class="row hov" data-testid="pending-reply-row">
               <span class="ic"><Icon name="message" size={15} /></span>
-              <div class="main"><div class="name">{r.app_id}</div><div class="sub">来自 {r.source}</div></div>
+              <div class="main">
+                <div class="name">{r.app_id}</div>
+                <div class="sub">来自 {r.source}</div>
+              </div>
+              {#if api}
+                <div class="acts shrink-0">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    data-testid="reply-take-btn"
+                    disabled={busy}
+                    onclick={() => void takeReplyItem(r.id)}
+                  >
+                    取回/复制
+                  </button>
+                </div>
+              {/if}
             </div>
           {/each}
         {/if}
@@ -436,28 +544,22 @@
   <div class="list-title">
     通知与验证码候选
     {#if api}
-      <span class="acts"><button type="button" class="btn btn-sm btn-primary" disabled={busy} onclick={() => void copyOtp()}><Icon name="key" size={12} />一键复制最新验证码</button></span>
+      <span class="acts">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={busy || !latestOtpCandidate}
+          title={!latestOtpCandidate ? "当前暂无含验证码的通知候选" : "复制最新收到的验证码"}
+          onclick={() => void copyOtp()}
+        >
+          <Icon name="key" size={12} />一键复制最新验证码
+        </button>
+      </span>
     {/if}
   </div>
   <div class="list">
-    {#each notifyCandidates?.candidates ?? data?.candidates ?? [] as c (c.id)}
-      <div class="row hov">
-        <span class="ic"><Icon name="bell" size={15} /></span>
-        <div class="main">
-          <div class="flex items-center gap-2">
-            <span class="name">{c.app_name || c.app_id}</span>
-            {#if c.has_otp}<span class="badge badge-accent"><Icon name="key" size={10} />含验证码</span>{/if}
-          </div>
-          <div class="text-[12.5px]">{c.title}</div>
-          <div class="sub">来自 {c.source} · {whenMs(c.expires_ms)} 过期</div>
-        </div>
-        {#if api}
-          <div class="acts">
-            <button type="button" class="btn btn-sm" onclick={() => void withToast(() => api!.copyNotify({ id: c.id }), "已复制")}>复制</button>
-            <button type="button" class="btn btn-sm btn-text" onclick={() => void withToast(() => api!.dismissNotify({ id: c.id })).then(refreshSecondary)}>忽略</button>
-          </div>
-        {/if}
-      </div>
+    {#each activeCandidates as c (c.id)}
+      {@render candidateRow(c)}
     {:else}
       <EmptyState compact icon="bell" title="暂无通知候选" />
     {/each}

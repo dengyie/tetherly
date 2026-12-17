@@ -223,6 +223,41 @@ const server = http.createServer((req, res) => {
     res.end();
     return;
   }
+  if (p === "/api/v1/notify/copies" && req.method === "POST") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (p === "/api/v1/notify/open" && req.method === "POST") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ url: "https://example.test/open" }));
+    return;
+  }
+  if ((p === "/api/v1/replies" || p === "/api/v1/notify/insertions") && req.method === "POST") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (p === "/api/v1/replies/take" && req.method === "POST") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: "r1", uid: "u1", app_id: "chat", text: "e2e reply" }));
+    return;
+  }
+  if (p === "/api/v1/screen/privacy") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ enabled: req.method === "PATCH", lock_input: false, blanking_method: "blackout", last_change_us: 1 }));
+    return;
+  }
+  if (p === "/api/v1/display/virtual") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ active: false, policy: { enabled: true, allow_hosting: true, allow_remote_extend: true, max_resolution_width: 3840, max_resolution_height: 2160, max_fps: 60, idle_timeout_secs: 300, allowed_groups: [], allowed_tags: [], allowed_types: [] }, timestamp_ms: 1 }));
+    return;
+  }
+  if (p === "/api/v1/action/local" || p === "/api/v1/action/history") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ count: 0, actions: [], results: [] }));
+    return;
+  }
   if (p.startsWith("/api/")) {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({}));

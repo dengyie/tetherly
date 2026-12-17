@@ -15,6 +15,87 @@ const MIRROR_PEER_CHANNEL: &str = "tetherly://mirror-peer";
 static OPEN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static MIRROR_LOADED: AtomicBool = AtomicBool::new(false);
 static PENDING_MIRROR_PEER: Mutex<Option<MirrorPeerPayload>> = Mutex::new(None);
+/// True when the phone-mirror UI already initiated shutdown (`close_phone_mirror`),
+/// so OS-triggered close/destroy does not race or double-stop the session.
+static MIRROR_STOPPED_BY_UI: AtomicBool = AtomicBool::new(false);
+static MIRROR_PEER_ID: Mutex<String> = Mutex::new(String::new());
+
+/// Reset close guard for a newly opened or re-shown phone-mirror target peer.
+pub fn reset_mirror_close_guard(peer_id: &str) {
+    reset_mirror_close_guard_in(&MIRROR_STOPPED_BY_UI, &MIRROR_PEER_ID, peer_id);
+}
+
+fn reset_mirror_close_guard_in(
+    stopped_flag: &AtomicBool,
+    peer_cell: &Mutex<String>,
+    peer_id: &str,
+) {
+    stopped_flag.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = peer_cell.lock() {
+        *guard = peer_id.trim().to_string();
+    }
+}
+
+/// Mark that UI teardown explicitly stopped/closed the phone-mirror window.
+pub fn mark_mirror_stopped_by_ui() {
+    MIRROR_STOPPED_BY_UI.store(true, Ordering::SeqCst);
+}
+
+/// Atomically consume an unstopped close event; returns `Some(peer_id)` at most
+/// once per open/show lifecycle if UI has not already closed the mirror.
+pub fn take_unstopped_mirror_peer() -> Option<String> {
+    take_unstopped_mirror_peer_in(&MIRROR_STOPPED_BY_UI, &MIRROR_PEER_ID)
+}
+
+fn take_unstopped_mirror_peer_in(
+    stopped_flag: &AtomicBool,
+    peer_cell: &Mutex<String>,
+) -> Option<String> {
+    if stopped_flag.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    Some(
+        peer_cell
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default(),
+    )
+}
+
+/// Decide whether OS close/destroy of `phone-mirror` should stop the daemon's
+/// active remote session without tearing down unrelated AirPlay/desktop sessions.
+pub fn should_stop_session_for_mirror_close(
+    mirror_peer: &str,
+    session: &serde_json::Value,
+) -> bool {
+    if session.get("active").and_then(|v| v.as_bool()) != Some(true) {
+        return false;
+    }
+    let active_peer = session
+        .get("peer_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let mirror_peer = mirror_peer.trim();
+    if !mirror_peer.is_empty() {
+        if active_peer == "airplay" && mirror_peer != "airplay" {
+            return false;
+        }
+        return active_peer == mirror_peer;
+    }
+    if active_peer == "airplay" {
+        return false;
+    }
+    let platform = session
+        .get("peer_platform")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let direction = session
+        .get("direction")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    matches!(platform, "android" | "ios") || matches!(direction, "push_mirror" | "pull_mirror")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MirrorPeerPayload {
@@ -267,6 +348,7 @@ pub async fn open_phone_mirror(
     };
 
     let _guard = OPEN_LOCK.lock().await;
+    reset_mirror_close_guard(&peer_id);
     if let Some(existing) = app.get_webview_window(MIRROR_LABEL) {
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -330,6 +412,7 @@ pub fn set_phone_mirror_always_on_top(
 /// Close the floating phone mirror window if it is open.
 #[tauri::command]
 pub fn close_phone_mirror(app: tauri::AppHandle) -> Result<(), String> {
+    mark_mirror_stopped_by_ui();
     let Some(win) = app.get_webview_window(MIRROR_LABEL) else {
         return Ok(());
     };
@@ -494,5 +577,50 @@ mod tests {
         );
         reset_mirror_loaded_in(&loaded, &pending);
         assert_eq!(take_pending_mirror_peer_in(&loaded, &pending), None);
+    }
+
+    #[test]
+    fn mirror_close_guard_prevents_double_stop_and_spares_unrelated_sessions() {
+        let stopped = AtomicBool::new(false);
+        let peer_cell = Mutex::new(String::new());
+
+        reset_mirror_close_guard_in(&stopped, &peer_cell, "android-1");
+        assert_eq!(
+            take_unstopped_mirror_peer_in(&stopped, &peer_cell),
+            Some("android-1".to_string())
+        );
+        // Second event (e.g. Destroyed right after CloseRequested) must be a no-op.
+        assert_eq!(take_unstopped_mirror_peer_in(&stopped, &peer_cell), None);
+
+        // Re-opening resets the guard; UI-initiated close suppresses OS-close stop.
+        reset_mirror_close_guard_in(&stopped, &peer_cell, "android-2");
+        stopped.store(true, Ordering::SeqCst);
+        assert_eq!(take_unstopped_mirror_peer_in(&stopped, &peer_cell), None);
+
+        // Stops active matching phone session, never unrelated AirPlay or desktop sessions.
+        assert!(should_stop_session_for_mirror_close(
+            "android-1",
+            &serde_json::json!({ "active": true, "peer_id": "android-1", "peer_platform": "android" })
+        ));
+        assert!(!should_stop_session_for_mirror_close(
+            "android-1",
+            &serde_json::json!({ "active": true, "peer_id": "airplay", "peer_platform": "ios" })
+        ));
+        assert!(!should_stop_session_for_mirror_close(
+            "android-1",
+            &serde_json::json!({ "active": true, "peer_id": "desktop-1", "peer_platform": "windows" })
+        ));
+        assert!(!should_stop_session_for_mirror_close(
+            "android-1",
+            &serde_json::json!({ "active": false, "peer_id": "android-1" })
+        ));
+        assert!(should_stop_session_for_mirror_close(
+            "airplay",
+            &serde_json::json!({ "active": true, "peer_id": "airplay", "peer_platform": "ios" })
+        ));
+        assert!(!should_stop_session_for_mirror_close(
+            "",
+            &serde_json::json!({ "active": true, "peer_id": "airplay", "peer_platform": "ios" })
+        ));
     }
 }

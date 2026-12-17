@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-local-logs"
+description = "Enables the read_local_logs command without any pre-configured scope."
+commands.allow = ["read_local_logs"]
+
+[[permission]]
+identifier = "deny-read-local-logs"
+description = "Denies the read_local_logs command without any pre-configured scope."
+commands.deny = ["read_local_logs"]

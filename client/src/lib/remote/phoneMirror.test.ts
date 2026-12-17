@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WheelAccumulator } from "./keymap";
 import {
   buildPinchTouchEvents,
   computeAspectLockedWindowSize,
   computePhoneMirrorMaxBounds,
   computePhoneMirrorResize,
+  createPinchCoalescer,
   DEVICE_ACTION,
   isMobilePlatform,
   loadPhoneMirrorSensitivity,
@@ -269,5 +270,29 @@ describe("phoneMirror helpers", () => {
     });
     expect(initial150.height).toBeLessThanOrEqual(Math.floor(693 * 0.88));
     expect(initial150.width).toBeGreaterThanOrEqual(240);
+  });
+
+  it("coalesces rapid Ctrl/Cmd+Wheel pinch bursts inside a 60ms window", async () => {
+    vi.useFakeTimers();
+    try {
+      const flushes: ReturnType<typeof buildPinchTouchEvents>[] = [];
+      const coalescer = createPinchCoalescer((events) => flushes.push(events), 60);
+
+      for (let i = 0; i < 5; i += 1) {
+        coalescer.push(5100 + i * 10, 4800, -15);
+      }
+      expect(flushes).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(60);
+      expect(flushes).toHaveLength(1);
+      expect(flushes[0]).toEqual(buildPinchTouchEvents(5140, 4800, true));
+
+      coalescer.push(3000, 3000, 40);
+      coalescer.reset();
+      await vi.advanceTimersByTimeAsync(60);
+      expect(flushes).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
