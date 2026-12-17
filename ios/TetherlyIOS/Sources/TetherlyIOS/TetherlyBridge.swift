@@ -277,6 +277,14 @@ public final class TetherlyBridge: ObservableObject {
     @Published public private(set) var receivedFiles: [ReceivedFile] = []
     @Published public private(set) var latestReceivedFileNotice: ReceivedFile?
     @Published public private(set) var fileTransfers: [FileTransferStatus] = []
+    @Published public private(set) var recentHandoffs: [ReceivedHandoff] = []
+    @Published public private(set) var activeHandoffBanner: ReceivedHandoff?
+    @Published public private(set) var remoteMediaState: RemoteMediaState?
+    @Published public private(set) var activeLocateAlert: ActiveLocateAlertState?
+
+    public var isLocating: Bool {
+        activeLocateAlert != nil
+    }
 
     @Published public var clipboardSyncEnabled = true
     @Published public var rdAudioEnabled: Bool {
@@ -292,14 +300,18 @@ public final class TetherlyBridge: ObservableObject {
     private static let outboundStagingMaxAgeSeconds: TimeInterval = 24 * 60 * 60
 
     private var clipboardGate = ClipboardSyncGate()
+    private var handoffPolicy = HandoffInboxPolicy()
+    private var locatePolicy = LocateAlertPolicy()
     private var isAppActive = true
     private var lastDisplaysJson: String = ""
+    private var lastMediaStateJson: String = ""
     private var socketServerError: String = ""
     private var rustMirrorError: String = ""
     private var didAttemptColdStartAutoConnect = false
     private var dataDirectoryURL: URL?
     private var inboxDirectoryURL: URL?
     private var outboundStagedFiles: [String: URL] = [:]
+    private let locateController = LocateAlertController()
     private let cleanup = BridgeCleanup()
 
     private final class BridgeCleanup: @unchecked Sendable {
@@ -536,6 +548,7 @@ public final class TetherlyBridge: ObservableObject {
     }
 
     deinit {
+        locateController.teardown()
         cleanup.teardown()
     }
 
@@ -815,6 +828,7 @@ public final class TetherlyBridge: ObservableObject {
         }
         if err.isEmpty {
             cleanupAllOutboundStagedFiles()
+            clearDesktopParityState()
             if rttMs != -1 { rttMs = -1 }
             if !fileTransfers.isEmpty { fileTransfers = [] }
             if let dataDir = dataDirectoryURL {
@@ -829,6 +843,7 @@ public final class TetherlyBridge: ObservableObject {
     public func detach() {
         activeAttachedHostId = nil
         cleanup.stopPathMonitor()
+        clearDesktopParityState()
         if rttMs != -1 { rttMs = -1 }
         if !fileTransfers.isEmpty { fileTransfers = [] }
         let inv = cleanup.updateConnectionSnapshot(isConnected: false, originKey: nil)
@@ -1182,6 +1197,33 @@ public final class TetherlyBridge: ObservableObject {
     }
 
     @discardableResult
+    public func openReceivedHandoff(_ handoff: ReceivedHandoff, dismissBanner: Bool = true) -> Bool {
+        guard let url = validatedWebURL(handoff.url) else {
+            return false
+        }
+        handoffPolicy.markOpened(id: handoff.dedupKey)
+        if dismissBanner {
+            handoffPolicy.dismissBanner(id: handoff.dedupKey)
+        }
+        syncHandoffPublishedState()
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        return true
+    }
+
+    public func dismissHandoffBanner(id: String? = nil) {
+        handoffPolicy.dismissBanner(id: id)
+        syncHandoffPublishedState()
+    }
+
+    public func stopLocateAlert() {
+        _ = locatePolicy.stop()
+        locateController.stop()
+        if activeLocateAlert != nil {
+            activeLocateAlert = nil
+        }
+    }
+
+    @discardableResult
     public func cancelFileTransfer(_ transferId: String) -> Bool {
         let cleanId = transferId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else { return false }
@@ -1271,7 +1313,11 @@ public final class TetherlyBridge: ObservableObject {
         if active {
             startPolling(interval: 0.25, tolerance: 0.05)
             refreshStatus()
-        } else if mirrorState == .connecting || mirrorState == .streaming || rdState != .idle {
+            if connectionState == .connected,
+               let pendingAutoOpen = handoffPolicy.takePendingAutoOpenIfActive(true) {
+                _ = openReceivedHandoff(pendingAutoOpen, dismissBanner: false)
+            }
+        } else if mirrorState == .connecting || mirrorState == .streaming || rdState != .idle || activeLocateAlert != nil {
             startPolling(interval: 1.5, tolerance: 0.5)
         } else {
             cleanup.setPollTimer(nil)
@@ -1520,6 +1566,7 @@ public final class TetherlyBridge: ObservableObject {
             reloadHosts()
         }
 
+        let prevConnectedPeer = connectedPeer
         let nextConnectedPeer = Self.consumeCString(tetherly_connected_peer())
         if connectedPeer != nextConnectedPeer { connectedPeer = nextConnectedPeer }
 
@@ -1601,14 +1648,120 @@ public final class TetherlyBridge: ObservableObject {
         syncPullMirrorPublishedState(presented: connChange.presented, acceptedSid: connChange.acceptedSid)
 
         if isConnected {
+            if prevConnectionState == .connected && !prevConnectedPeer.isEmpty && prevConnectedPeer != nextConnectedPeer {
+                clearDesktopParityState()
+            }
             pollInboundClipboard()
             pollPullMirrorRequests(
                 originKey: originKey,
                 isMirrorBusy: nextMirrorState == .connecting || nextMirrorState == .streaming
             )
+            pollInboundHandoffs()
+            pollRemoteMediaState()
+            pollLocateEvents()
+        } else {
+            clearDesktopParityState()
         }
         pollReceivedFiles()
         refreshFileTransfers(forState: nextConnectionState)
+    }
+
+    private func pollInboundHandoffs() {
+        let handoffsJson = Self.consumeCString(tetherly_take_handoffs_json())
+        let parsed = parseReceivedHandoffs(handoffsJson)
+        guard !parsed.isEmpty else { return }
+
+        let autoOpenTarget = handoffPolicy.ingest(parsed, isAppActive: isAppActive)
+        syncHandoffPublishedState()
+
+        if let target = autoOpenTarget,
+           let url = validatedWebURL(target.url) {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+    }
+
+    private func pollRemoteMediaState() {
+        let mediaJson = Self.consumeCString(tetherly_media_state_json())
+        let trimmed = mediaJson.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            lastMediaStateJson = ""
+            if remoteMediaState != nil {
+                remoteMediaState = nil
+            }
+            return
+        }
+        guard mediaJson != lastMediaStateJson else { return }
+        lastMediaStateJson = mediaJson
+        let parsed = parseRemoteMediaState(mediaJson)
+        if remoteMediaState != parsed {
+            remoteMediaState = parsed
+        }
+    }
+
+    private func pollLocateEvents() {
+        let locateJson = Self.consumeCString(tetherly_take_locate_events_json())
+        let events = parseLocateEvents(locateJson)
+        guard !events.isEmpty else { return }
+
+        switch locatePolicy.apply(events) {
+        case .none:
+            break
+
+        case .start(let alert):
+            if activeLocateAlert != alert {
+                activeLocateAlert = alert
+            }
+            let targetId = alert.requestId
+            let targetReceivedMs = alert.receivedMs
+            locateController.start(
+                durationSecs: alert.durationSecs,
+                overrideSilent: alert.overrideSilent
+            ) { [weak self] in
+                self?.handleLocateAutoStop(requestId: targetId, receivedMs: targetReceivedMs)
+            }
+
+        case .stop:
+            locateController.stop()
+            if activeLocateAlert != nil {
+                activeLocateAlert = nil
+            }
+        }
+    }
+
+    private func handleLocateAutoStop(requestId: String, receivedMs: UInt64) {
+        guard let current = activeLocateAlert,
+              current.requestId == requestId,
+              current.receivedMs == receivedMs else {
+            return
+        }
+        _ = locatePolicy.stop()
+        if activeLocateAlert != nil {
+            activeLocateAlert = nil
+        }
+    }
+
+    private func syncHandoffPublishedState() {
+        if recentHandoffs != handoffPolicy.recentHandoffs {
+            recentHandoffs = handoffPolicy.recentHandoffs
+        }
+        if activeHandoffBanner != handoffPolicy.activeBanner {
+            activeHandoffBanner = handoffPolicy.activeBanner
+        }
+    }
+
+    private func clearDesktopParityState() {
+        handoffPolicy.clearSessionState(keepAutoOpenHistory: true)
+        syncHandoffPublishedState()
+        lastMediaStateJson = ""
+        if remoteMediaState != nil {
+            remoteMediaState = nil
+        }
+        if locatePolicy.stop() || activeLocateAlert != nil {
+            locateController.stop()
+            if activeLocateAlert != nil {
+                activeLocateAlert = nil
+            }
+        }
     }
 
     private func pollInboundClipboard() {

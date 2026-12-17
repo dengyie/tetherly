@@ -66,6 +66,12 @@ public struct MainHubView: View {
     public var body: some View {
         NavigationStack {
             List {
+                if let locateAlert = bridge.activeLocateAlert {
+                    locateAlertSection(locateAlert)
+                }
+                if let handoffBanner = bridge.activeHandoffBanner {
+                    inboundHandoffBannerSection(handoffBanner)
+                }
                 statusSection
                 remoteActionsSection
                 screenBroadcastSection
@@ -477,28 +483,32 @@ public struct MainHubView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("桌面媒体控制")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    if bridge.connectionState != .connected {
-                        Text("需先连接主机")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+            if let media = bridge.remoteMediaState, bridge.connectionState == .connected {
+                nowPlayingCard(media)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("桌面媒体控制")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        if bridge.connectionState != .connected {
+                            Text("需先连接主机")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        mediaControlButton(.previous, systemImage: "backward.fill", label: "上一曲")
+                        mediaControlButton(.playPause, systemImage: "playpause.fill", label: "播放/暂停")
+                        mediaControlButton(.next, systemImage: "forward.fill", label: "下一曲")
+                        mediaControlButton(.volumeDown, systemImage: "speaker.wave.1.fill", label: "减小音量")
+                        mediaControlButton(.volumeUp, systemImage: "speaker.wave.3.fill", label: "增大音量")
+                        mediaControlButton(.mute, systemImage: "speaker.slash.fill", label: "静音切换")
                     }
                 }
-                HStack(spacing: 8) {
-                    mediaControlButton(.previous, systemImage: "backward.fill", label: "上一曲")
-                    mediaControlButton(.playPause, systemImage: "playpause.fill", label: "播放/暂停")
-                    mediaControlButton(.next, systemImage: "forward.fill", label: "下一曲")
-                    mediaControlButton(.volumeDown, systemImage: "speaker.wave.1.fill", label: "减小音量")
-                    mediaControlButton(.volumeUp, systemImage: "speaker.wave.3.fill", label: "增大音量")
-                    mediaControlButton(.mute, systemImage: "speaker.slash.fill", label: "静音切换")
-                }
+                .padding(.vertical, 2)
+                .disabled(bridge.connectionState != .connected)
             }
-            .padding(.vertical, 2)
-            .disabled(bridge.connectionState != .connected)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("发送网页到桌面打开")
@@ -531,6 +541,37 @@ public struct MainHubView: View {
                 }
             }
             .padding(.vertical, 2)
+
+            if !bridge.recentHandoffs.isEmpty {
+                ForEach(bridge.recentHandoffs.prefix(5), id: \.dedupKey) { handoff in
+                    Button {
+                        if !bridge.openReceivedHandoff(handoff) {
+                            showToast("无效或不安全的链接，已拦截")
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "link")
+                                .foregroundStyle(Color.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(handoff.displayTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(handoff.url)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
 
             if !bridge.receivedFiles.isEmpty {
                 ForEach(bridge.receivedFiles) { file in
@@ -1171,6 +1212,215 @@ public struct MainHubView: View {
     private func completedOutboundSummary(_ transfer: FileTransferStatus) -> String {
         let bytes = transfer.totalBytes > 0 ? transfer.totalBytes : transfer.effectiveTransferredBytes
         return "已发送 · \(formattedByteSize(bytes))"
+    }
+
+    @ViewBuilder
+    private func locateAlertSection(_ alert: ActiveLocateAlertState) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "iphone.radiowaves.left.and.right")
+                        .font(.title2)
+                        .foregroundStyle(.red)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("设备查找响铃")
+                            .font(.headline)
+                            .foregroundStyle(.red)
+                        Text(alert.displayMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                }
+
+                HStack {
+                    Label(
+                        alert.overrideSilent
+                            ? "已强制响铃 · \(alert.durationSecs)s"
+                            : "响铃提示 · \(alert.durationSecs)s",
+                        systemImage: "bell.badge.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(role: .destructive) {
+                        bridge.stopLocateAlert()
+                    } label: {
+                        Label("停止响铃", systemImage: "speaker.slash.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.vertical, 4)
+            .listRowBackground(Color.red.opacity(0.1))
+        }
+    }
+
+    @ViewBuilder
+    private func inboundHandoffBannerSection(_ handoff: ReceivedHandoff) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "safari.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text("来自桌面的网页链接")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                    Spacer()
+                    if handoff.autoOpen {
+                        Text("自动打开")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+
+                Text(handoff.displayTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                Text(handoff.url)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+
+                HStack(spacing: 10) {
+                    Button {
+                        if !bridge.openReceivedHandoff(handoff) {
+                            showToast("无效或不安全的链接，已拦截")
+                        }
+                    } label: {
+                        Label("打开", systemImage: "arrow.up.right.square")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("忽略") {
+                        bridge.dismissHandoffBanner(id: handoff.dedupKey)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func nowPlayingCard(_ media: RemoteMediaState) -> some View {
+        let stateInfo = playbackBadge(for: media.state)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label("桌面媒体正在播放", systemImage: "music.note")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !media.playerId.isEmpty {
+                    Text(media.playerId)
+                        .font(.system(size: 10, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Text(stateInfo.label)
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(stateInfo.color.opacity(0.15), in: Capsule())
+                    .foregroundStyle(stateInfo.color)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(media.title.isEmpty ? "未命名媒体" : media.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                if !media.subtitleSummary.isEmpty {
+                    Text(media.subtitleSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            if media.durationMs > 0 {
+                VStack(spacing: 4) {
+                    ProgressView(value: media.progressFraction)
+                        .tint(stateInfo.color)
+                    HStack {
+                        Text(RemoteMediaState.formatTimestampMs(media.positionMs))
+                        Spacer()
+                        Text(RemoteMediaState.formatTimestampMs(media.durationMs))
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                mediaControlButton(.previous, systemImage: "backward.fill", label: "上一曲")
+                    .disabled(bridge.connectionState != .connected || !media.canPrevious)
+                mediaControlButton(
+                    .playPause,
+                    systemImage: media.state == .playing ? "pause.fill" : "play.fill",
+                    label: media.state == .playing ? "暂停" : "播放"
+                )
+                .disabled(bridge.connectionState != .connected || !media.canPlayPause)
+                mediaControlButton(.next, systemImage: "forward.fill", label: "下一曲")
+                    .disabled(bridge.connectionState != .connected || !media.canNext)
+            }
+
+            HStack(spacing: 8) {
+                let muteTint: Color? = media.muted ? .orange : nil
+                mediaControlButton(
+                    .mute,
+                    systemImage: media.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                    label: media.muted ? "取消静音" : "静音"
+                )
+                .tint(muteTint)
+                .disabled(bridge.connectionState != .connected)
+
+                mediaControlButton(.volumeDown, systemImage: "speaker.wave.1.fill", label: "减小音量")
+                    .disabled(bridge.connectionState != .connected)
+
+                VStack(spacing: 2) {
+                    Text(media.muted ? "已静音" : "\(media.volumePercent)%")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(media.muted ? .orange : .secondary)
+                    ProgressView(value: Double(media.muted ? 0 : media.volumePercent), total: 100.0)
+                        .tint(media.muted ? .orange : Color.accentColor)
+                }
+                .frame(minWidth: 56)
+
+                mediaControlButton(.volumeUp, systemImage: "speaker.wave.3.fill", label: "增大音量")
+                    .disabled(bridge.connectionState != .connected)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func playbackBadge(for state: RemotePlaybackState) -> (label: String, color: Color) {
+        switch state {
+        case .playing:
+            return ("播放中", .green)
+        case .paused:
+            return ("已暂停", .orange)
+        case .stopped:
+            return ("已停止", .secondary)
+        }
     }
 
     private func mediaControlButton(_ command: MediaCommand, systemImage: String, label: String) -> some View {
