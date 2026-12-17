@@ -147,6 +147,9 @@ public enum RelayEndpointClassifier {
         defaultPort: UInt16
     ) -> Result<(host: String, port: UInt16, normalizedAddress: String), RelayValidationError> {
         guard !authority.isEmpty else { return .failure(.missingHost) }
+        if authority.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) {
+            return .failure(.containsWhitespace)
+        }
         if authority.contains("/") || authority.contains("?") || authority.contains("#") || authority.contains("@") {
             return .failure(.invalidPathOrQuery)
         }
