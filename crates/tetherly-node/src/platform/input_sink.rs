@@ -1972,7 +1972,10 @@ mod tests {
         let t_next_probe = t_probe + 208 + WIN_SENDINPUT_PROBE_BACKOFF_MS[1];
         assert_eq!(p.record_sendinput_other(20_000, t_next_probe - 1_000), None);
         assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[2]);
-        assert_eq!(p.choose(0, false, t_next_probe), WinMoveMethod::SetCursorPos);
+        assert_eq!(
+            p.choose(0, false, t_next_probe),
+            WinMoveMethod::SetCursorPos
+        );
         let t_probe2 = t_next_probe - 1_000 + WIN_SENDINPUT_PROBE_BACKOFF_MS[2];
         assert_eq!(p.choose(0, false, t_probe2), WinMoveMethod::SendInput);
 

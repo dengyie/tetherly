@@ -219,8 +219,7 @@ fn attach_mouse_monitor<R: Runtime>(app: &AppHandle<R>, _mtm: MainThreadMarker) 
     });
     let mask =
         NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
-    let Some(monitor) =
-        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &mouse_block)
+    let Some(monitor) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &mouse_block)
     else {
         return;
     };
