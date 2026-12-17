@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Canonical C-ABI (`tetherly_mobile.h`) for iOS / Swift and other native hosts.
-//! Matches all 49 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
+//! Matches all 53 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::client::{
-    load_or_create_device_id, AndroidClient, RelayTarget, SessionHandle, STATE_ERROR, STATE_IDLE,
+    load_or_create_device_id, send_file_result_to_json, AndroidClient, RelayTarget, SessionHandle,
+    STATE_ERROR, STATE_IDLE,
 };
 use crate::mirror_host::{MirrorHostConfig, MirrorHostHandle, MIRROR_IDLE};
 use crate::qr::{parse_pair_uri, PairUri};
-use crate::rd_viewer::{RemoteViewerHandle, RD_IDLE};
+use crate::rd_viewer::{set_audio_enabled, RemoteViewerHandle, RD_IDLE};
 use crate::store::{delete_host, load_hosts, upsert_host, SavedHost};
 
 const MAX_MIRROR_ANNEX_B_BYTES: usize = 16 * 1024 * 1024;
@@ -991,6 +992,83 @@ pub extern "C" fn tetherly_mirror_push_audio(
     )
 }
 
+/// Start a Mobile -> Desktop file transfer from local `path`.
+/// `display_name` may be NULL or empty.
+/// Returns JSON `{"ok":true,"transfer_id":"tr_...","error":""}` or
+/// `{"ok":false,"transfer_id":"","error":"..."}`; release with `tetherly_string_free()`.
+#[no_mangle]
+pub extern "C" fn tetherly_send_file(
+    path: *const c_char,
+    display_name: *const c_char,
+) -> *mut c_char {
+    ffi_guard(
+        || string_to_c(&send_file_result_to_json(Err("internal panic".to_string()))),
+        || {
+            let res = match read_cstr_required(path, "path") {
+                Ok(path_str) => {
+                    let disp_raw = read_cstr_opt(display_name);
+                    let disp_opt = if disp_raw.trim().is_empty() {
+                        None
+                    } else {
+                        Some(disp_raw)
+                    };
+                    match clone_session() {
+                        Some(sess) => sess.send_file(Path::new(&path_str), disp_opt.as_deref()),
+                        None => Err("no active control session".to_string()),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            string_to_c(&send_file_result_to_json(res))
+        },
+    )
+}
+
+/// Send an HTTP/HTTPS URL handoff request to the connected peer.
+#[no_mangle]
+pub extern "C" fn tetherly_send_handoff(url: *const c_char, title: *const c_char) -> bool {
+    ffi_guard(
+        || false,
+        || {
+            let Ok(url_str) = read_cstr_required(url, "url") else {
+                return false;
+            };
+            let title_raw = read_cstr_opt(title);
+            let title_opt = if title_raw.trim().is_empty() {
+                None
+            } else {
+                Some(title_raw)
+            };
+            clone_session().is_some_and(|s| s.send_handoff(&url_str, title_opt.as_deref()))
+        },
+    )
+}
+
+/// Send a remote media playback/volume command to the connected peer.
+#[no_mangle]
+pub extern "C" fn tetherly_send_media_command(command: *const c_char) -> bool {
+    ffi_guard(
+        || false,
+        || {
+            let Ok(cmd) = read_cstr_required(command, "command") else {
+                return false;
+            };
+            clone_session().is_some_and(|s| s.send_media_command(&cmd))
+        },
+    )
+}
+
+/// Enable or disable remote-desktop audio capability on subsequent RD sessions.
+#[no_mangle]
+pub extern "C" fn tetherly_rd_set_audio_enabled(enabled: bool) {
+    ffi_guard(
+        || (),
+        || {
+            set_audio_enabled(enabled);
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,6 +1137,27 @@ mod tests {
             dummy_pcm.as_ptr(),
             dummy_pcm.len()
         ));
+
+        let send_file_null = take_c_str(tetherly_send_file(ptr::null(), ptr::null()));
+        let send_file_json: serde_json::Value = serde_json::from_str(&send_file_null).unwrap();
+        assert_eq!(send_file_json["ok"], false);
+        assert_eq!(send_file_json["transfer_id"], "");
+        let missing_path = CString::new("/nonexistent/file.bin").unwrap();
+        let send_file_disconn = take_c_str(tetherly_send_file(missing_path.as_ptr(), ptr::null()));
+        let send_file_disconn_json: serde_json::Value =
+            serde_json::from_str(&send_file_disconn).unwrap();
+        assert_eq!(send_file_disconn_json["ok"], false);
+
+        assert!(!tetherly_send_handoff(ptr::null(), ptr::null()));
+        let https_url = CString::new("https://example.com").unwrap();
+        assert!(!tetherly_send_handoff(https_url.as_ptr(), ptr::null()));
+        assert!(!tetherly_send_media_command(ptr::null()));
+        let play_cmd = CString::new("play_pause").unwrap();
+        assert!(!tetherly_send_media_command(play_cmd.as_ptr()));
+        tetherly_rd_set_audio_enabled(false);
+        assert!(!crate::rd_viewer::is_audio_enabled());
+        tetherly_rd_set_audio_enabled(true);
+        assert!(crate::rd_viewer::is_audio_enabled());
 
         // Null data_dir fails cleanly.
         let init_null = take_c_str(tetherly_init(ptr::null(), ptr::null(), ptr::null()));

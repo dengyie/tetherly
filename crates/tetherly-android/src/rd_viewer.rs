@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use tetherly_core::frame::{decode_unix_ms, pong, InnerFrame, TYPE_PING};
+use tetherly_core::frame::{decode_unix_ms, ping, pong, InnerFrame, TYPE_PING};
+use tetherly_core::liveness::Liveness;
 use tetherly_core::ports::{Clock, SystemClock};
 use tetherly_core::session::LockoutTable;
 use tetherly_core::{
@@ -36,7 +37,22 @@ const CHANNEL_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
 const TEARDOWN_SEND_TIMEOUT: Duration = Duration::from_millis(300);
 const CTL_QUEUE_CAP: usize = 64;
 const INPUT_QUEUE_SOFT_CAP: usize = 512;
+const INPUT_QUEUE_HARD_CAP: usize = 1024;
 const TEXT_SEND_MAX_CHARS: usize = 1024;
+const SUBCHANNEL_PING_INTERVAL: Duration = Duration::from_secs(5);
+const SUBCHANNEL_LIVENESS_DEADLINE: Duration = Duration::from_secs(15);
+
+static RD_AUDIO_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Toggle whether remote-desktop viewer advertises `SCREEN_AUDIO_CAP` on new sessions.
+pub fn set_audio_enabled(enabled: bool) {
+    RD_AUDIO_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Return whether remote-desktop audio streaming capability is currently enabled.
+pub fn is_audio_enabled() -> bool {
+    RD_AUDIO_ENABLED.load(Ordering::Acquire)
+}
 
 static NEXT_RD_SID: AtomicU64 = AtomicU64::new(1);
 static NEXT_H264_GEN: AtomicU64 = AtomicU64::new(0);
@@ -333,10 +349,14 @@ impl RemoteViewerHandle {
     }
 
     pub fn send_move(&self, x: i32, y: i32) {
+        if self.shared.state.load(Ordering::Acquire) != RD_CONTROLLING {
+            return;
+        }
         let kind = InputKind::Move {
             x: x.clamp(0, SCREEN_UNITS),
             y: y.clamp(0, SCREEN_UNITS),
         };
+        let mut notified = false;
         {
             let mut q = self
                 .shared
@@ -345,16 +365,22 @@ impl RemoteViewerHandle {
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(InputKind::Move { .. }) = q.back() {
                 *q.back_mut().expect("non-empty") = kind;
+                notified = true;
             } else {
                 if q.len() >= INPUT_QUEUE_SOFT_CAP {
                     if let Some(pos) = q.iter().position(|k| matches!(k, InputKind::Move { .. })) {
                         q.remove(pos);
                     }
                 }
-                q.push_back(kind);
+                if q.len() < INPUT_QUEUE_HARD_CAP {
+                    q.push_back(kind);
+                    notified = true;
+                }
             }
         }
-        self.shared.input_notify.notify_one();
+        if notified {
+            self.shared.input_notify.notify_one();
+        }
     }
 
     pub fn send_button(&self, mask: u8, down: bool) {
@@ -371,7 +397,7 @@ impl RemoteViewerHandle {
 
     /// Queue Unicode codepoints for text input. Never logs `text`.
     pub fn send_text(&self, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() || self.shared.state.load(Ordering::Acquire) != RD_CONTROLLING {
             return;
         }
         let normalized = text.replace("\r\n", "\n");
@@ -387,6 +413,9 @@ impl RemoteViewerHandle {
                 .filter(|&c| c != '\0')
                 .take(TEXT_SEND_MAX_CHARS)
             {
+                if q.len() >= INPUT_QUEUE_HARD_CAP {
+                    break;
+                }
                 q.push_back(InputKind::Unicode {
                     codepoint: ch as u32,
                 });
@@ -399,15 +428,25 @@ impl RemoteViewerHandle {
     }
 
     fn push_non_coalesced_input(&self, kind: InputKind) {
-        {
+        if self.shared.state.load(Ordering::Acquire) != RD_CONTROLLING {
+            return;
+        }
+        let pushed = {
             let mut q = self
                 .shared
                 .input_queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            q.push_back(kind);
+            if q.len() >= INPUT_QUEUE_HARD_CAP {
+                false
+            } else {
+                q.push_back(kind);
+                true
+            }
+        };
+        if pushed {
+            self.shared.input_notify.notify_one();
         }
-        self.shared.input_notify.notify_one();
     }
 }
 
@@ -526,6 +565,9 @@ async fn run_viewer(
     initial_encoder: ControlMsg,
     mut ctl_rx: mpsc::Receiver<ControlMsg>,
 ) {
+    let initial_epoch = session.control_epoch();
+    let drop_notify = session.session_drop_notify();
+
     let req = RemoteSessionRequestFrame {
         session_id: session_id.clone(),
         client_device_id: session.identity().device_id().as_str().to_string(),
@@ -557,10 +599,21 @@ async fn run_viewer(
         shared.state.store(RD_IDLE, Ordering::Release);
         return;
     }
+    let drop_fut = drop_notify.notified();
+    tokio::pin!(drop_fut);
+    drop_fut.as_mut().enable();
+    if session.control_epoch() != initial_epoch {
+        set_viewer_error(&shared, "control session dropped");
+        return;
+    }
     let resp = tokio::select! {
         _ = &mut stop_fut => {
             send_close(&session, &session_id, "viewer stopped");
             shared.state.store(RD_IDLE, Ordering::Release);
+            return;
+        }
+        _ = &mut drop_fut => {
+            set_viewer_error(&shared, "control session dropped");
             return;
         }
         res = session.wait_remote_resp(&session_id, SIGNAL_TIMEOUT) => res,
@@ -579,6 +632,14 @@ async fn run_viewer(
         (resp.screen_width, resp.screen_height);
 
     let ports = session.peer_ports();
+    let mut screen_caps = vec![
+        "screen".into(),
+        "screencodecs=h264".into(),
+        "screendisplays=1".into(),
+    ];
+    if RD_AUDIO_ENABLED.load(Ordering::Acquire) {
+        screen_caps.push(SCREEN_AUDIO_CAP.into());
+    }
     let screen_cfg = SessionConfig {
         identity: session.identity().clone(),
         name: session.device_name().to_string(),
@@ -593,12 +654,7 @@ async fn run_viewer(
         hello_override: None,
         resume_only: true,
         screen_only: true,
-        caps: Some(vec![
-            "screen".into(),
-            "screencodecs=h264".into(),
-            "screendisplays=1".into(),
-            SCREEN_AUDIO_CAP.into(),
-        ]),
+        caps: Some(screen_caps),
     };
 
     let stop_fut = shared.stop_notify.notified();
@@ -609,10 +665,21 @@ async fn run_viewer(
         shared.state.store(RD_IDLE, Ordering::Release);
         return;
     }
+    let drop_fut = drop_notify.notified();
+    tokio::pin!(drop_fut);
+    drop_fut.as_mut().enable();
+    if session.control_epoch() != initial_epoch {
+        set_viewer_error(&shared, "control session dropped");
+        return;
+    }
     let mut screen_sess = tokio::select! {
         _ = &mut stop_fut => {
             send_close(&session, &session_id, "viewer stopped");
             shared.state.store(RD_IDLE, Ordering::Release);
+            return;
+        }
+        _ = &mut drop_fut => {
+            set_viewer_error(&shared, "control session dropped");
             return;
         }
         res = dial_subchannel(&session, RelayChannel::Screen, ports.screen_port, &screen_cfg, &peer_id) => match res {
@@ -656,10 +723,23 @@ async fn run_viewer(
         shared.state.store(RD_IDLE, Ordering::Release);
         return;
     }
+    let drop_fut = drop_notify.notified();
+    tokio::pin!(drop_fut);
+    drop_fut.as_mut().enable();
+    if session.control_epoch() != initial_epoch {
+        set_viewer_error(&shared, "control session dropped");
+        teardown(&session, &session_id, Some(&mut screen_sess), None, 1).await;
+        return;
+    }
     let mut input_sess = tokio::select! {
         _ = &mut stop_fut => {
             teardown(&session, &session_id, Some(&mut screen_sess), None, 1).await;
             shared.state.store(RD_IDLE, Ordering::Release);
+            return;
+        }
+        _ = &mut drop_fut => {
+            set_viewer_error(&shared, "control session dropped");
+            teardown(&session, &session_id, Some(&mut screen_sess), None, 1).await;
             return;
         }
         res = dial_subchannel(&session, RelayChannel::Input, ports.input_port, &input_cfg, &peer_id) => match res {
@@ -704,6 +784,21 @@ async fn run_viewer(
     let mut fec_assembler = ScreenFecAssembler::new();
     let mut last_seq: u64 = 0;
     let close_notify = session.remote_close_notify();
+    let clock = SystemClock;
+    let start_mono = clock.monotonic_ms();
+    let mut screen_liveness = Liveness::with(
+        SUBCHANNEL_PING_INTERVAL,
+        SUBCHANNEL_LIVENESS_DEADLINE,
+        start_mono,
+    );
+    let mut input_liveness = Liveness::with(
+        SUBCHANNEL_PING_INTERVAL,
+        SUBCHANNEL_LIVENESS_DEADLINE,
+        start_mono,
+    );
+    let mut liveness_tick = tokio::time::interval(SUBCHANNEL_PING_INTERVAL);
+    liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    liveness_tick.tick().await;
     let mut fatal_err: Option<String> = None;
 
     loop {
@@ -743,6 +838,14 @@ async fn run_viewer(
             break;
         }
 
+        let drop_fut = drop_notify.notified();
+        tokio::pin!(drop_fut);
+        drop_fut.as_mut().enable();
+        if session.control_epoch() != initial_epoch {
+            fatal_err = Some("control session dropped".to_string());
+            break;
+        }
+
         let close_fut = close_notify.notified();
         tokio::pin!(close_fut);
         close_fut.as_mut().enable();
@@ -767,6 +870,12 @@ async fn run_viewer(
             _ = &mut stop_fut => {
                 break;
             }
+            _ = &mut drop_fut => {
+                if session.control_epoch() != initial_epoch {
+                    fatal_err = Some("control session dropped".to_string());
+                    break;
+                }
+            }
             _ = &mut close_fut => {
                 if session.take_remote_close(&session_id) {
                     break;
@@ -788,6 +897,7 @@ async fn run_viewer(
             scr = screen_sess.recv_inner() => {
                 match scr {
                     Ok(frame) => {
+                        screen_liveness.on_inbound(clock.monotonic_ms());
                         if let Err(e) = handle_screen_frame(
                             &shared,
                             &mut screen_sess,
@@ -811,6 +921,7 @@ async fn run_viewer(
             inp_rx = input_sess.recv_inner() => {
                 match inp_rx {
                     Ok(frame) => {
+                        input_liveness.on_inbound(clock.monotonic_ms());
                         if frame.ty == TYPE_PING {
                             let ts = decode_unix_ms(&frame.payload).unwrap_or(0);
                             if let Err(e) = input_sess.send_bounded(pong(ts)).await {
@@ -823,6 +934,26 @@ async fn run_viewer(
                         fatal_err = Some(format!("input channel closed: {e}"));
                         break;
                     }
+                }
+            }
+            _ = liveness_tick.tick() => {
+                let now_mono = clock.monotonic_ms();
+                if screen_liveness.is_expired(now_mono) {
+                    fatal_err = Some("screen channel liveness timed out".to_string());
+                    break;
+                }
+                if input_liveness.is_expired(now_mono) {
+                    fatal_err = Some("input channel liveness timed out".to_string());
+                    break;
+                }
+                let ts = clock.unix_ms();
+                if let Err(e) = screen_sess.send_bounded(ping(ts)).await {
+                    fatal_err = Some(format!("screen ping failed: {e}"));
+                    break;
+                }
+                if let Err(e) = input_sess.send_bounded(ping(ts)).await {
+                    fatal_err = Some(format!("input ping failed: {e}"));
+                    break;
                 }
             }
         }
@@ -1236,5 +1367,39 @@ mod tests {
         let audio_gen2 = u64::from_le_bytes(audio2[0..8].try_into().unwrap());
         assert!(audio_gen2 > last_audio_gen);
         v2.stop();
+    }
+
+    #[test]
+    fn inputs_are_dropped_unless_controlling_and_queue_capped_at_1024() {
+        for blocked_state in [RD_IDLE, RD_CONNECTING, RD_STREAMING, RD_ERROR] {
+            let v = make_test_viewer(blocked_state);
+            v.send_move(100, 200);
+            v.send_button(1, true);
+            v.send_wheel(0, -10);
+            v.send_key(0x41, true, 0);
+            v.send_text("hello");
+            assert!(
+                v.shared.input_queue.lock().unwrap().is_empty(),
+                "inputs must be dropped in state {blocked_state}"
+            );
+        }
+
+        let ctrl = make_test_viewer(RD_CONTROLLING);
+        // Fill 1000 Unicode chars first, then exceed hard cap 1024 with text & non-coalesced inputs.
+        ctrl.send_text(&"a".repeat(1000));
+        ctrl.send_text(&"b".repeat(100));
+        assert_eq!(ctrl.shared.input_queue.lock().unwrap().len(), 1024);
+        ctrl.send_button(1, true);
+        ctrl.send_key(0x41, true, 0);
+        ctrl.send_wheel(0, 1);
+        assert_eq!(ctrl.shared.input_queue.lock().unwrap().len(), 1024);
+    }
+
+    #[test]
+    fn audio_toggle_updates_flag_cleanly() {
+        set_audio_enabled(false);
+        assert!(!is_audio_enabled());
+        set_audio_enabled(true);
+        assert!(is_audio_enabled());
     }
 }

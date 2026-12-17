@@ -289,6 +289,23 @@ bool tetherly_mirror_push_audio(
     size_t pcm_len
 );
 
+/**
+ * Start a Mobile -> Desktop file transfer from local `path`.
+ * `display_name` may be NULL or "".
+ * Returns JSON {"ok":true,"transfer_id":"tr_...","error":""} or
+ * {"ok":false,"transfer_id":"","error":"..."}. Caller must free with tetherly_string_free().
+ */
+char *tetherly_send_file(const char *path, const char *display_name);
+
+/** Send an HTTP/HTTPS URL handoff request to the connected peer. */
+bool tetherly_send_handoff(const char *url, const char *title);
+
+/** Send a remote media playback/volume command to the connected peer. */
+bool tetherly_send_media_command(const char *command);
+
+/** Enable or disable remote-desktop audio capability on subsequent RD sessions. */
+void tetherly_rd_set_audio_enabled(bool enabled);
+
 #ifdef __cplusplus
 }
 #endif
