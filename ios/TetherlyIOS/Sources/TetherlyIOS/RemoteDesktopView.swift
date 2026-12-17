@@ -48,6 +48,7 @@ public struct RemoteDesktopView: View {
 
     @State private var selectedPreset: RemoteQualityPreset
     @State private var audioVolume: Float
+    @State private var sessionAudioEnabledAtStart = true
     @State private var showVolumeControls = false
     @State private var hasLoadedSettings = false
     @State private var rdSessionNonce: UInt64 = 1
@@ -306,8 +307,14 @@ public struct RemoteDesktopView: View {
             audioPlayer.volume = clamped
             if clamped > 0 && audioPlayer.isMuted {
                 audioPlayer.isMuted = false
+                if !bridge.rdAudioEnabled {
+                    bridge.setRdAudioEnabled(true)
+                }
             }
             persistSettings()
+        }
+        .onChange(of: bridge.rdAudioEnabled) { enabled in
+            audioPlayer.isMuted = !enabled
         }
         .onChange(of: orientationController.autoLandscapeOnRemoteDesktop) { _ in
             persistSettings()
@@ -324,8 +331,11 @@ public struct RemoteDesktopView: View {
             }
             orientationController.enterRemoteDesktop()
             if bridge.rdState == .idle {
+                sessionAudioEnabledAtStart = bridge.rdAudioEnabled
                 rdSessionNonce &+= 1
                 _ = bridge.startRemoteDesktop(preset: selectedPreset.rawValue)
+            } else {
+                sessionAudioEnabledAtStart = bridge.rdAudioEnabled
             }
             syncAudioPlaybackState()
             evaluateAutoReconnect()
@@ -433,14 +443,15 @@ public struct RemoteDesktopView: View {
             }
             .accessibilityLabel("切换触控模式")
 
-            // Audio mute/unmute
+            // Audio mute/unmute & session capability toggle
             Button {
-                audioPlayer.toggleMute()
+                toggleRemoteAudio()
             } label: {
-                Image(systemName: audioPlayer.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                let isMutedOrOff = audioPlayer.isMuted || !bridge.rdAudioEnabled
+                Image(systemName: isMutedOrOff ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.subheadline)
             }
-            .accessibilityLabel(audioPlayer.isMuted ? "取消静音" : "静音桌面音频")
+            .accessibilityLabel((audioPlayer.isMuted || !bridge.rdAudioEnabled) ? "开启桌面音频" : "静音桌面音频")
 
             // Zoom pan/scroll lock chip + zoom reset when zoomed in
             if trackpad.zoomScale > 1.02 {
@@ -535,13 +546,26 @@ public struct RemoteDesktopView: View {
                 }
 
                 Button {
+                    toggleRemoteAudio()
+                } label: {
+                    let audioOn = bridge.rdAudioEnabled && !audioPlayer.isMuted
+                    let pendingReconnect = isStreamSessionActive && bridge.rdAudioEnabled != sessionAudioEnabledAtStart
+                    Label(
+                        pendingReconnect
+                            ? "桌面音频: \(bridge.rdAudioEnabled ? "开" : "关") (重连后生效)"
+                            : "桌面音频: \(audioOn ? "开启" : "关闭")",
+                        systemImage: audioOn ? "speaker.wave.2.fill" : "speaker.slash.fill"
+                    )
+                }
+
+                Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         showVolumeControls.toggle()
                     }
                 } label: {
                     Label(
                         "桌面音量: \(Int((audioVolume * 100).rounded()))%",
-                        systemImage: audioPlayer.isMuted ? "speaker.slash" : "speaker.wave.2"
+                        systemImage: (audioPlayer.isMuted || !bridge.rdAudioEnabled) ? "speaker.slash" : "speaker.wave.2"
                     )
                 }
 
@@ -652,44 +676,104 @@ public struct RemoteDesktopView: View {
     }
 
     private var volumeSliderBar: some View {
-        HStack(spacing: 10) {
-            Button {
-                audioPlayer.toggleMute()
-            } label: {
-                Image(systemName: audioPlayer.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(audioPlayer.isMuted ? .orange : .white)
-            }
-            .accessibilityLabel(audioPlayer.isMuted ? "取消静音" : "静音桌面音频")
-
-            Slider(
-                value: Binding(
-                    get: { Double(audioVolume) },
-                    set: { audioVolume = RemoteDesktopSettingsNormalizer.clampVolume(Float($0)) }
-                ),
-                in: 0.0...1.0,
-                step: 0.05
-            )
-            .tint(.accentColor)
-
-            Text("\(Int((audioVolume * 100).rounded()))%")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.9))
-                .frame(width: 40, alignment: .trailing)
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showVolumeControls = false
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    toggleRemoteAudio()
+                } label: {
+                    let isMutedOrOff = audioPlayer.isMuted || !bridge.rdAudioEnabled
+                    Image(systemName: isMutedOrOff ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(isMutedOrOff ? .orange : .white)
                 }
-            } label: {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.85))
+                .accessibilityLabel((audioPlayer.isMuted || !bridge.rdAudioEnabled) ? "开启桌面音频" : "静音桌面音频")
+
+                Slider(
+                    value: Binding(
+                        get: { Double(audioVolume) },
+                        set: { audioVolume = RemoteDesktopSettingsNormalizer.clampVolume(Float($0)) }
+                    ),
+                    in: 0.0...1.0,
+                    step: 0.05
+                )
+                .tint(.accentColor)
+
+                Text("\(Int((audioVolume * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: 40, alignment: .trailing)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showVolumeControls = false
+                    }
+                } label: {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+            }
+
+            HStack(spacing: 8) {
+                Toggle(isOn: Binding(
+                    get: { bridge.rdAudioEnabled },
+                    set: { setRemoteAudioEnabled($0) }
+                )) {
+                    Text("远程桌面音频流")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                }
+                .tint(.accentColor)
+            }
+
+            if isStreamSessionActive && bridge.rdAudioEnabled != sessionAudioEnabledAtStart {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Text("音频能力变更将在重连/重启会话后生效")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("重连生效") {
+                        restartRemoteDesktopSession()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+            } else if isStreamSessionActive && !bridge.rdAudioEnabled {
+                Text("当前会话未开启桌面音频流（开启后需重连生效）")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.75))
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func toggleRemoteAudio() {
+        let nextEnabled = !(bridge.rdAudioEnabled && !audioPlayer.isMuted)
+        setRemoteAudioEnabled(nextEnabled)
+    }
+
+    private func setRemoteAudioEnabled(_ enabled: Bool) {
+        bridge.setRdAudioEnabled(enabled)
+        audioPlayer.isMuted = !enabled
+        if isStreamSessionActive {
+            if enabled != sessionAudioEnabledAtStart {
+                showHudBanner(
+                    enabled
+                        ? "已开启桌面音频（需重连/重启会话以接收音频流）"
+                        : "已静音桌面音频（禁用音频流将在重连后生效）"
+                )
+            } else {
+                showHudBanner(enabled ? "已开启桌面音频" : "已关闭桌面音频")
+            }
+        } else {
+            showHudBanner(enabled ? "已开启桌面音频" : "已关闭桌面音频")
+        }
     }
 
     private func applySavedSettings() {
@@ -699,6 +783,7 @@ public struct RemoteDesktopView: View {
         trackpad.naturalScroll = saved.naturalScroll
         audioVolume = saved.audioVolume
         audioPlayer.volume = saved.audioVolume
+        audioPlayer.isMuted = !bridge.rdAudioEnabled
         orientationController.autoLandscapeOnRemoteDesktop = saved.autoLandscape
         hasLoadedSettings = true
     }
@@ -729,6 +814,7 @@ public struct RemoteDesktopView: View {
         guard !didTeardownSession else { return }
         releaseAllHeldInputs()
         telemetry = StreamTelemetrySnapshot()
+        sessionAudioEnabledAtStart = bridge.rdAudioEnabled
         rdSessionNonce &+= 1
         _ = bridge.startRemoteDesktop(preset: selectedPreset.rawValue)
         syncAudioPlaybackState()
@@ -791,8 +877,10 @@ public struct RemoteDesktopView: View {
 
     private func syncAudioPlaybackState() {
         let shouldPlay = (bridge.rdState == .streaming || bridge.rdState == .controlling)
+            && sessionAudioEnabledAtStart
         if shouldPlay {
             audioPlayer.volume = audioVolume
+            audioPlayer.isMuted = !bridge.rdAudioEnabled
             audioPlayer.ensureStarted(sessionNonce: rdSessionNonce)
         } else {
             audioPlayer.stop()

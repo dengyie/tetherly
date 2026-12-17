@@ -42,6 +42,7 @@ let package = Package(
                 .linkedFramework("QuickLook"),
                 .linkedFramework("ReplayKit"),
                 .linkedFramework("UIKit"),
+                .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("VideoToolbox"),
                 .linkedLibrary("resolv")
             ]

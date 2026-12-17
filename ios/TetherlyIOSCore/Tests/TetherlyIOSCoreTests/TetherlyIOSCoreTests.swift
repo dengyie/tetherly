@@ -1711,5 +1711,217 @@ final class TetherlyIOSCoreTests: XCTestCase {
         XCTAssertFalse(roundTripped.naturalScroll)
         XCTAssertEqual(roundTripped.audioVolume, Float(0.35), accuracy: 0.0001)
         XCTAssertFalse(roundTripped.autoLandscape)
+
+        XCTAssertTrue(RemoteDesktopSettingsStore.loadAudioEnabled(from: defaults))
+        RemoteDesktopSettingsStore.saveAudioEnabled(false, to: defaults)
+        XCTAssertFalse(RemoteDesktopSettingsStore.loadAudioEnabled(from: defaults))
+        RemoteDesktopSettingsStore.saveAudioEnabled(true, to: defaults)
+        XCTAssertTrue(RemoteDesktopSettingsStore.loadAudioEnabled(from: defaults))
+    }
+
+    // MARK: - Wave 4 Outbound File Transfer, SendFileResult, HandoffUrlValidator & MediaCommand
+
+    func testFileTransferParserBackwardsCompatibleAndOutbound() {
+        let json = """
+        [
+          {
+            "transfer_id": "tr_legacy_in",
+            "file_name": "legacy.png",
+            "bytes_received": 300,
+            "total_bytes": 600,
+            "state": "receiving",
+            "error": null
+          },
+          {
+            "transfer_id": "tr_out_sending",
+            "direction": "outbound",
+            "file_name": "deck.pdf",
+            "bytes_received": 0,
+            "bytes_transferred": 750,
+            "total_bytes": 1000,
+            "state": "sending",
+            "error": null
+          },
+          {
+            "transfer_id": "tr_out_done",
+            "direction": "outbound",
+            "file_name": "clip.mov",
+            "bytes_received": 0,
+            "bytes_transferred": 2048,
+            "total_bytes": 2048,
+            "state": "completed",
+            "error": null
+          },
+          {
+            "transfer_id": "tr_in_done",
+            "direction": "inbound",
+            "file_name": "received.txt",
+            "bytes_received": 128,
+            "bytes_transferred": 128,
+            "total_bytes": 128,
+            "state": "completed",
+            "error": null
+          }
+        ]
+        """
+
+        let parsed = FileTransferParser.parse(json)
+        XCTAssertEqual(parsed.count, 4)
+
+        let legacyIn = parsed[0]
+        XCTAssertEqual(legacyIn.direction, "inbound")
+        XCTAssertFalse(legacyIn.isOutbound)
+        XCTAssertEqual(legacyIn.bytesReceived, 300)
+        XCTAssertEqual(legacyIn.bytesTransferred, 300)
+        XCTAssertEqual(legacyIn.effectiveTransferredBytes, 300)
+        XCTAssertTrue(legacyIn.isActive)
+        XCTAssertEqual(legacyIn.progressFraction, 0.5, accuracy: 1e-6)
+
+        let outSending = parsed[1]
+        XCTAssertEqual(outSending.direction, "outbound")
+        XCTAssertTrue(outSending.isOutbound)
+        XCTAssertEqual(outSending.bytesReceived, 0)
+        XCTAssertEqual(outSending.bytesTransferred, 750)
+        XCTAssertEqual(outSending.effectiveTransferredBytes, 750)
+        XCTAssertTrue(outSending.isActive)
+        XCTAssertEqual(outSending.progressFraction, 0.75, accuracy: 1e-6)
+
+        let outDone = parsed[2]
+        XCTAssertTrue(outDone.isOutbound)
+        XCTAssertTrue(outDone.isCompleted)
+        XCTAssertFalse(outDone.isActive)
+
+        // Inbound completed stays hidden (lives in inbox), while outbound completed is visible and dismissible.
+        let visible = FileTransferFilterPolicy.filterVisible(parsed)
+        XCTAssertEqual(visible.map(\.transferId), ["tr_out_sending", "tr_legacy_in", "tr_out_done"])
+
+        let outDoneKey = FileTransferFilterPolicy.dismissKey(for: outDone)
+        let afterDismiss = FileTransferFilterPolicy.filterVisible(parsed, dismissedKeys: [outDoneKey])
+        XCTAssertEqual(afterDismiss.map(\.transferId), ["tr_out_sending", "tr_legacy_in"])
+
+        // effectiveTransferredBytes takes max(bytesTransferred, bytesReceived)
+        let mixed = FileTransferStatus(
+            transferId: "tr_max",
+            direction: "inbound",
+            fileName: "a.bin",
+            bytesReceived: 900,
+            bytesTransferred: 400,
+            totalBytes: 1000,
+            state: "receiving"
+        )
+        XCTAssertEqual(mixed.effectiveTransferredBytes, 900)
+        XCTAssertEqual(mixed.progressFraction, 0.9, accuracy: 1e-6)
+    }
+
+    func testSendFileResultParserAndOutboundFileNameSanitizer() {
+        let ok = SendFileResultParser.parse(#"{"ok":true,"transfer_id":"tr_abc123","error":""}"#)
+        XCTAssertEqual(ok, SendFileResult(ok: true, transferId: "tr_abc123", error: ""))
+
+        let err = SendFileResultParser.parse(#"{"ok":false,"transfer_id":"","error":"no active control session"}"#)
+        XCTAssertEqual(err, SendFileResult(ok: false, transferId: "", error: "no active control session"))
+
+        let nullFields = SendFileResultParser.parse(#"{"ok":false,"transfer_id":null,"error":null}"#)
+        XCTAssertEqual(nullFields, SendFileResult(ok: false, transferId: "", error: ""))
+
+        let empty = SendFileResultParser.parse("   ")
+        XCTAssertFalse(empty.ok)
+        XCTAssertFalse(empty.error.isEmpty)
+
+        let malformed = SendFileResultParser.parse("{not-json")
+        XCTAssertFalse(malformed.ok)
+        XCTAssertFalse(malformed.error.isEmpty)
+
+        let wrongShape = SendFileResultParser.parse("[1, 2, 3]")
+        XCTAssertFalse(wrongShape.ok)
+
+        XCTAssertEqual(
+            OutboundFileNameSanitizer.sanitizeDisplayName("../folder/my:bad*file?.txt\0\n"),
+            "my_bad_file_.txt"
+        )
+        XCTAssertEqual(OutboundFileNameSanitizer.sanitizeDisplayName(".."), "file.bin")
+        XCTAssertEqual(OutboundFileNameSanitizer.sanitizeDisplayName("  .  "), "file.bin")
+        XCTAssertEqual(OutboundFileNameSanitizer.sanitizeDisplayName("C:\\Temp\\report.pdf"), "report.pdf")
+
+        let longChinese = String(repeating: "文件", count: 80) + ".pdf"
+        let staged = OutboundFileNameSanitizer.makeStagingFileName(
+            uuidPrefix: "12345678-1234-1234-1234-1234567890AB",
+            displayName: longChinese,
+            maxUTF8Bytes: 120
+        )
+        XCTAssertLessThanOrEqual(staged.utf8.count, 120)
+        XCTAssertTrue(staged.hasPrefix("12345678-1234-1234-1234-1234567890AB_"))
+        XCTAssertTrue(staged.hasSuffix(".pdf"))
+    }
+
+    func testHandoffUrlValidatorValidationAndTitleSanitization() {
+        switch HandoffUrlValidator.validate("  HTTPS://Example.COM:8443/path?q=1&email=a@b.com#top  ", title: "  My\n\tPage \0 ") {
+        case .success(let sanitized):
+            XCTAssertEqual(sanitized.url, "https://Example.COM:8443/path?q=1&email=a@b.com#top")
+            XCTAssertEqual(sanitized.title, "MyPage")
+        case .failure(let err):
+            XCTFail("Expected valid URL, got \(err)")
+        }
+
+        XCTAssertEqual(HandoffUrlValidator.validatedUrl("http://192.168.1.10:8080/dashboard"), "http://192.168.1.10:8080/dashboard")
+        XCTAssertEqual(HandoffUrlValidator.validatedUrl("https://[::1]:8443/ok"), "https://[::1]:8443/ok")
+        XCTAssertTrue(HandoffUrlValidator.isValid("https://example.com/搜索"))
+
+        // Rejected inputs
+        XCTAssertEqual(HandoffUrlValidator.validate("   "), .failure(.empty))
+        XCTAssertEqual(HandoffUrlValidator.validate("example.com"), .failure(.unsupportedScheme))
+        XCTAssertEqual(HandoffUrlValidator.validate("file:///etc/passwd"), .failure(.unsupportedScheme))
+        XCTAssertEqual(HandoffUrlValidator.validate("javascript:alert(1)"), .failure(.unsupportedScheme))
+        XCTAssertEqual(HandoffUrlValidator.validate("tetherly://pair?addrs=1.2.3.4"), .failure(.unsupportedScheme))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://"), .failure(.missingHost))
+        XCTAssertEqual(HandoffUrlValidator.validate("https:///path"), .failure(.missingHost))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://[::1"), .failure(.missingHost))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://user:pass@example.com/"), .failure(.forbiddenCredentials))
+        XCTAssertEqual(HandoffUrlValidator.validate("http://169.254.169.254/latest/meta-data/"), .failure(.forbiddenMetadataHost))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://example.com/../secret"), .failure(.unsafePath))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://example.com/foo bar"), .failure(.invalidCharacters))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://example.com/\r\nSet-Cookie:x"), .failure(.invalidCharacters))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://example.com\\path"), .failure(.invalidCharacters))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://example.com:0/"), .failure(.invalidPort))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://example.com:99999/"), .failure(.invalidPort))
+        XCTAssertEqual(HandoffUrlValidator.validate("https://example.com:" + String(repeating: "a", count: 4100)), .failure(.tooLong))
+
+        // Title sanitization & UTF-8 byte boundary truncation
+        XCTAssertNil(HandoffUrlValidator.sanitizeTitle(nil))
+        XCTAssertNil(HandoffUrlValidator.sanitizeTitle("  \n\t  "))
+        let longTitle = String(repeating: "汉", count: 100) // 300 UTF-8 bytes -> truncates cleanly <= 256
+        let truncatedTitle = HandoffUrlValidator.sanitizeTitle(longTitle)
+        XCTAssertNotNil(truncatedTitle)
+        XCTAssertLessThanOrEqual(truncatedTitle?.utf8.count ?? 999, HandoffUrlValidator.maxTitleBytes)
+        XCTAssertEqual(truncatedTitle?.count, 85) // 85 * 3 = 255 bytes
+    }
+
+    func testMediaCommandWireValuesAndMapper() {
+        let expected: [(MediaCommand, String)] = [
+            (.play, "play"),
+            (.pause, "pause"),
+            (.playPause, "play_pause"),
+            (.stop, "stop"),
+            (.next, "next"),
+            (.previous, "previous"),
+            (.mute, "mute"),
+            (.volumeUp, "volume_up"),
+            (.volumeDown, "volume_down")
+        ]
+        XCTAssertEqual(MediaCommand.allCases.count, expected.count)
+        for (cmd, wire) in expected {
+            XCTAssertEqual(cmd.wireValue, wire)
+            XCTAssertEqual(MediaCommandMapper.wireValue(for: cmd), wire)
+            XCTAssertEqual(MediaCommandMapper.from(wire), cmd)
+            XCTAssertEqual(MediaCommand.from("  \(wire.uppercased()) "), cmd)
+        }
+
+        XCTAssertEqual(MediaCommandMapper.from("playpause"), .playPause)
+        XCTAssertEqual(MediaCommandMapper.from("play-pause"), .playPause)
+        XCTAssertEqual(MediaCommandMapper.from("prev"), .previous)
+        XCTAssertEqual(MediaCommandMapper.from("toggle_mute"), .mute)
+        XCTAssertEqual(MediaCommandMapper.from("vol_up"), .volumeUp)
+        XCTAssertEqual(MediaCommandMapper.from("vol-down"), .volumeDown)
+        XCTAssertNil(MediaCommandMapper.from(""))
+        XCTAssertNil(MediaCommandMapper.from("rewind"))
     }
 }
