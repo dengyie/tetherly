@@ -40,6 +40,7 @@ class TetherlyApp : Application() {
         registerActivityLifecycleCallbacks(activityLifecycleCallbacks)
         ProEngineManager.init(this)
         AndroidUpdater.init(this)
+        session.setRdAudioEnabled(Prefs(this).rdAudioEnabled)
         // §172 field finding: a force-stopped or updated app used to sit on
         // the connect form until the user tapped 保存并连接 again. A paired
         // install re-attaches here; the native loop owns retry/backoff, and

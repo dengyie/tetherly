@@ -85,6 +85,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -163,6 +164,7 @@ class RemoteDesktopActivity : ComponentActivity() {
         hideSystemBars()
 
         val prefs = Prefs(this)
+        TetherlyApp.instance.session.setRdAudioEnabled(prefs.rdAudioEnabled)
         val hostName = intent.getStringExtra(EXTRA_HOST_NAME)?.takeIf { it.isNotBlank() } ?: "远程电脑"
         val initialPreset = Prefs.normalizePreset(
             intent.getStringExtra(EXTRA_PRESET)?.takeIf { it.isNotBlank() } ?: prefs.remoteDesktopPreset,
@@ -347,7 +349,8 @@ private fun RemoteDesktopScreen(
     var showImeBar by remember { mutableStateOf(false) }
     var showVirtualKeyboard by remember { mutableStateOf(false) }
     var isLandscape by remember { mutableStateOf(true) }
-    var audioMuted by remember { mutableStateOf(false) }
+    var rdAudioEnabled by remember { mutableStateOf(prefs.rdAudioEnabled) }
+    var audioMuted by remember { mutableStateOf(!prefs.rdAudioEnabled) }
     var audioVolume by remember { mutableFloatStateOf(prefs.rdAudioVolume) }
     var touchpadSensitivity by remember { mutableFloatStateOf(prefs.touchpadSensitivity) }
     var scrollSensitivity by remember { mutableFloatStateOf(prefs.scrollSensitivity) }
@@ -466,6 +469,17 @@ private fun RemoteDesktopScreen(
         }
     }
 
+    fun toggleLocalAudioMute() {
+        val nextMuted = !audioMuted
+        audioMuted = nextMuted
+        audioPlayer.setMuted(nextMuted)
+        statusBanner = when {
+            nextMuted -> "声音已静音"
+            !rdAudioEnabled -> "本地未静音（远程音频流已关闭，可在更多面板开启并重连）"
+            else -> "声音已开启"
+        }
+    }
+
     fun toggleOrientation() {
         val nextLandscape = !isLandscape
         isLandscape = nextLandscape
@@ -525,7 +539,7 @@ private fun RemoteDesktopScreen(
         }
 
         val startErr = withContext(Dispatchers.IO) {
-            NativeBridge.rdStart(activePreset)
+            session.rdStart(activePreset, rdAudioEnabled)
         }
         if (startErr.isNotEmpty()) {
             rdError = startErr
@@ -548,7 +562,7 @@ private fun RemoteDesktopScreen(
                     delay(450)
                     withContext(Dispatchers.IO) {
                         NativeBridge.rdStop()
-                        NativeBridge.rdStart(activePreset)
+                        session.rdStart(activePreset, rdAudioEnabled)
                     }
                     continue
                 }
@@ -685,6 +699,7 @@ private fun RemoteDesktopScreen(
     // Decoder lifecycle bound to TextureView SurfaceTexture + background H.264/audio polling loops.
     DisposableEffect(audioPlayer) {
         audioPlayer.setVolume(audioVolume)
+        audioPlayer.setMuted(audioMuted)
         onDispose {
             audioPlayer.release()
         }
@@ -1323,6 +1338,15 @@ private fun RemoteDesktopScreen(
                                 },
                             )
                             PillQuickChip(
+                                label = if (audioMuted) {
+                                    stringResource(R.string.rd_audio_local_mute)
+                                } else {
+                                    stringResource(R.string.rd_audio_local_unmute)
+                                },
+                                active = !audioMuted,
+                                onClick = { toggleLocalAudioMute() },
+                            )
+                            PillQuickChip(
                                 label = if (isLandscape) "切竖屏" else "切横屏",
                                 active = false,
                                 onClick = { toggleOrientation() },
@@ -1558,6 +1582,47 @@ private fun RemoteDesktopScreen(
                                 )
                             }
 
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.rd_audio_cap_title),
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.rd_audio_cap_subtitle),
+                                        color = Color(0xFF9BA7B4),
+                                        fontSize = 10.sp,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Switch(
+                                    checked = rdAudioEnabled,
+                                    onCheckedChange = { nextEnabled ->
+                                        rdAudioEnabled = nextEnabled
+                                        prefs.rdAudioEnabled = nextEnabled
+                                        session.setRdAudioEnabled(nextEnabled)
+                                        val nextMuted = !nextEnabled
+                                        audioMuted = nextMuted
+                                        audioPlayer.setMuted(nextMuted)
+                                        statusBanner = if (rdState in 2..3) {
+                                            if (nextEnabled) {
+                                                "已开启远程音频流（重连画面后生效）"
+                                            } else {
+                                                "已关闭远程音频流（已静音，重连画面后生效）"
+                                            }
+                                        } else {
+                                            if (nextEnabled) "已开启远程音频流" else "已关闭远程音频流"
+                                        }
+                                    },
+                                )
+                            }
+
                             // Audio volume slider + Stats HUD toggle
                             Text(
                                 text = "远控音量 (${(audioVolume * 100f).roundToInt()}%)",
@@ -1583,12 +1648,7 @@ private fun RemoteDesktopScreen(
                             ) {
                                 FilterChip(
                                     selected = audioMuted,
-                                    onClick = {
-                                        val nextMuted = !audioMuted
-                                        audioMuted = nextMuted
-                                        audioPlayer.setMuted(nextMuted)
-                                        statusBanner = if (nextMuted) "声音已静音" else "声音已开启"
-                                    },
+                                    onClick = { toggleLocalAudioMute() },
                                     label = {
                                         Text(
                                             if (audioMuted) "静音" else "声音",

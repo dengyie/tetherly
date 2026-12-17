@@ -150,8 +150,15 @@ object InboxFilePolicy {
                 val transferId = optCleanString(o, "transfer_id")
                 val state = optCleanString(o, "state").lowercase(Locale.ROOT)
                 if (transferId.isEmpty() || state.isEmpty()) return@mapNotNull null
+                val rawDirection = optCleanString(o, "direction").lowercase(Locale.ROOT)
+                val direction = if (rawDirection == "outbound") "outbound" else "inbound"
                 val fileName = optCleanString(o, "file_name")
                 val bytesReceived = o.optLong("bytes_received", 0L).coerceAtLeast(0L)
+                val bytesTransferred = if (o.has("bytes_transferred") && !o.isNull("bytes_transferred")) {
+                    o.optLong("bytes_transferred", bytesReceived).coerceAtLeast(0L)
+                } else {
+                    bytesReceived
+                }
                 val totalBytes = o.optLong("total_bytes", 0L).coerceAtLeast(0L)
                 val error = optNullableString(o, "error")
                 FileTransferStatus(
@@ -161,6 +168,8 @@ object InboxFilePolicy {
                     totalBytes = totalBytes,
                     state = state,
                     error = error,
+                    direction = direction,
+                    bytesTransferred = bytesTransferred,
                 )
             }
         } catch (_: JSONException) {
@@ -170,24 +179,24 @@ object InboxFilePolicy {
 
     fun transferProgressFraction(transfer: FileTransferStatus): Float? {
         if (transfer.totalBytes <= 0L) return null
-        val clamped = transfer.bytesReceived.coerceIn(0L, transfer.totalBytes)
+        val clamped = transfer.effectiveTransferredBytes.coerceIn(0L, transfer.totalBytes)
         return (clamped.toDouble() / transfer.totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
     }
 
     fun transferProgressPercent(transfer: FileTransferStatus): Int? {
         if (transfer.totalBytes <= 0L) return null
-        val clamped = transfer.bytesReceived.coerceIn(0L, transfer.totalBytes)
+        val clamped = transfer.effectiveTransferredBytes.coerceIn(0L, transfer.totalBytes)
         return ((clamped * 100.0) / transfer.totalBytes.toDouble()).roundToInt().coerceIn(0, 100)
     }
 
     fun formatTransferProgress(transfer: FileTransferStatus): String {
-        val rx = transfer.bytesReceived.coerceAtLeast(0L)
+        val transferred = transfer.effectiveTransferredBytes.coerceAtLeast(0L)
         if (transfer.totalBytes <= 0L) {
-            return formatFileSize(rx)
+            return formatFileSize(transferred)
         }
-        val clampedRx = rx.coerceAtMost(transfer.totalBytes)
+        val clamped = transferred.coerceAtMost(transfer.totalBytes)
         val pct = transferProgressPercent(transfer) ?: 0
-        return "${formatFileSize(clampedRx)} / ${formatFileSize(transfer.totalBytes)} ($pct%)"
+        return "${formatFileSize(clamped)} / ${formatFileSize(transfer.totalBytes)} ($pct%)"
     }
 
     fun transferDismissKey(transfer: FileTransferStatus): String =
@@ -197,20 +206,25 @@ object InboxFilePolicy {
         transfers: List<FileTransferStatus>,
         dismissedKeys: Set<String> = emptySet(),
     ): List<FileTransferStatus> {
-        val receiving = ArrayList<FileTransferStatus>()
+        val active = ArrayList<FileTransferStatus>()
         val terminalVisible = ArrayList<FileTransferStatus>()
         for (item in transfers) {
             when (item.state.lowercase(Locale.ROOT)) {
-                "receiving" -> receiving.add(item)
+                "receiving", "sending" -> active.add(item)
                 "failed", "cancelled" -> {
                     if (transferDismissKey(item) !in dismissedKeys) {
+                        terminalVisible.add(item)
+                    }
+                }
+                "completed" -> {
+                    if (item.isOutbound && transferDismissKey(item) !in dismissedKeys) {
                         terminalVisible.add(item)
                     }
                 }
                 else -> Unit
             }
         }
-        return receiving + terminalVisible
+        return active + terminalVisible
     }
 
     private fun optCleanString(o: JSONObject, key: String): String {

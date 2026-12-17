@@ -180,4 +180,103 @@ class InboxFilePolicyTest {
         assertFalse(NativeBridge.cancelFileTransfer("   "))
         NativeBridge.onNetworkChanged()
     }
+
+    @Test
+    fun parseFileTransfersJsonSupportsOutboundDirectionAndBytesTransferred() {
+        val payload = """
+            [
+              {
+                "transfer_id": "tr_out_1",
+                "direction": "outbound",
+                "file_name": "slides.pdf",
+                "bytes_received": 0,
+                "bytes_transferred": 2048,
+                "total_bytes": 4096,
+                "state": "sending",
+                "error": null
+              },
+              {
+                "transfer_id": "tr_out_done",
+                "direction": "outbound",
+                "file_name": "photo.jpg",
+                "bytes_received": 0,
+                "bytes_transferred": 1024,
+                "total_bytes": 1024,
+                "state": "completed",
+                "error": null
+              },
+              {
+                "transfer_id": "tr_legacy_in",
+                "file_name": "legacy.bin",
+                "bytes_received": 512,
+                "total_bytes": 1024,
+                "state": "receiving"
+              }
+            ]
+        """.trimIndent()
+
+        val parsed = InboxFilePolicy.parseFileTransfersJson(payload)
+        assertEquals(3, parsed.size)
+
+        val outSending = parsed[0]
+        assertTrue(outSending.isOutbound)
+        assertEquals("outbound", outSending.direction)
+        assertEquals(0L, outSending.bytesReceived)
+        assertEquals(2048L, outSending.bytesTransferred)
+        assertEquals(2048L, outSending.effectiveTransferredBytes)
+        assertEquals(0.5f, InboxFilePolicy.transferProgressFraction(outSending)!!, 0.001f)
+        assertEquals(50, InboxFilePolicy.transferProgressPercent(outSending))
+        assertEquals("2.0 KB / 4.0 KB (50%)", InboxFilePolicy.formatTransferProgress(outSending))
+
+        val outCompleted = parsed[1]
+        assertTrue(outCompleted.isOutbound)
+        assertEquals(1024L, outCompleted.effectiveTransferredBytes)
+
+        val legacyInbound = parsed[2]
+        assertFalse(legacyInbound.isOutbound)
+        assertEquals("inbound", legacyInbound.direction)
+        assertEquals(512L, legacyInbound.bytesTransferred)
+        assertEquals(512L, legacyInbound.effectiveTransferredBytes)
+
+        // Inbound completed remains excluded; active sending & outbound completed remain visible until dismissed.
+        val inboundCompleted = FileTransferStatus("tr_in_done", "in.txt", 100L, 100L, "completed", null)
+        val visible = InboxFilePolicy.filterVisibleTransfers(
+            listOf(inboundCompleted, outCompleted, outSending),
+        )
+        assertEquals(listOf(outSending, outCompleted), visible)
+
+        val afterDismiss = InboxFilePolicy.filterVisibleTransfers(
+            listOf(inboundCompleted, outCompleted, outSending),
+            dismissedKeys = setOf(InboxFilePolicy.transferDismissKey(outCompleted)),
+        )
+        assertEquals(listOf(outSending), afterDismiss)
+    }
+
+    @Test
+    fun parseSendFileResultAndWave4BridgeFallbacksAreSafe() {
+        assertEquals(
+            SendFileResult(ok = true, transferId = "tr_1234abcd", error = ""),
+            NativeBridge.parseSendFileResultJson("""{"ok":true,"transfer_id":"tr_1234abcd","error":""}"""),
+        )
+        assertEquals(
+            SendFileResult(ok = false, transferId = "", error = "no active control session"),
+            NativeBridge.parseSendFileResultJson("""{"ok":false,"transfer_id":"","error":"no active control session"}"""),
+        )
+        assertEquals(
+            SendFileResult(ok = false, transferId = "", error = "sendFile failed"),
+            NativeBridge.parseSendFileResultJson("""{"ok":false,"transfer_id":null,"error":null}"""),
+        )
+        assertFalse(NativeBridge.parseSendFileResultJson("").ok)
+        assertFalse(NativeBridge.parseSendFileResultJson("{bad-json").ok)
+
+        assertFalse(NativeBridge.isLoaded)
+        assertEquals(
+            SendFileResult(ok = false, transferId = "", error = "native library not loaded"),
+            NativeBridge.sendFile("/tmp/demo.txt", "demo.txt"),
+        )
+        assertFalse(NativeBridge.sendHandoff("https://example.com", "Example"))
+        assertFalse(NativeBridge.sendMediaCommand("play_pause"))
+        NativeBridge.setRdAudioEnabled(false)
+        NativeBridge.setRdAudioEnabled(true)
+    }
 }

@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -90,9 +91,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -116,16 +119,27 @@ private enum class MirrorResolution(
     ORIGINAL("原画", 2560, 6000),
 }
 
+internal data class IncomingSharePayload(
+    val seq: Long,
+    val streamUris: List<Uri>,
+    val sharedText: String?,
+    val sharedSubject: String?,
+    val rejectedUriCount: Int = 0,
+)
+
 /**
  * Main control hub for Tetherly Android:
  * - Shows local device identity, active peer connection & LAN/EasyTier badge, and permission pills.
  * - Manages saved desktop hosts (connect, remote desktop control, screen projection, clipboard sync).
  * - Provides Add/Pair Host dialog with live LAN mDNS/UDP peer chips and `tetherly://pair?...` URI parsing.
+ * - Handles Share Sheet (`ACTION_SEND`/`ACTION_SEND_MULTIPLE`) URL handoff & outbound file staging.
  * - Handles foreground PullMirror prompts and bidirectional clipboard sync.
  */
 class MainActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
     private var incomingPairUriState by mutableStateOf<String?>(null)
+    private var nextShareSeq = 1L
+    private var incomingShareState by mutableStateOf<IncomingSharePayload?>(null)
 
     private val notifPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -147,6 +161,8 @@ class MainActivity : ComponentActivity() {
                     appLifecycle = lifecycle,
                     incomingPairUri = incomingPairUriState,
                     onConsumeIncomingPairUri = { incomingPairUriState = null },
+                    incomingShare = incomingShareState,
+                    onConsumeIncomingShare = { incomingShareState = null },
                 )
             }
         }
@@ -159,10 +175,87 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        val data = intent?.data ?: return
-        if (data.scheme.equals("tetherly", ignoreCase = true)) {
+        if (intent == null) return
+        val data = intent.data
+        if (data != null && data.scheme.equals("tetherly", ignoreCase = true)) {
             incomingPairUriState = data.toString()
+            return
         }
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val rawUris = LinkedHashSet<Uri>()
+                extractSingleStreamUri(intent)?.let { rawUris.add(it) }
+                enqueueIncomingShare(intent, rawUris)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val rawUris = LinkedHashSet<Uri>()
+                extractMultipleStreamUris(intent).forEach { rawUris.add(it) }
+                enqueueIncomingShare(intent, rawUris)
+            }
+        }
+    }
+
+    private fun enqueueIncomingShare(intent: Intent, rawUris: LinkedHashSet<Uri>) {
+        extractClipDataUris(intent.clipData, rawUris)
+        val acceptedUris = ArrayList<Uri>(rawUris.size)
+        var rejected = 0
+        for (uri in rawUris) {
+            if (ShareIntentPolicy.isSupportedShareStreamScheme(uri.scheme)) {
+                acceptedUris.add(uri)
+            } else {
+                rejected += 1
+            }
+        }
+        val sharedText = if (acceptedUris.isEmpty() && rejected == 0) {
+            extractSharedText(intent)
+        } else {
+            null
+        }
+        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+            ?: intent.getStringExtra(Intent.EXTRA_TITLE)
+        if (acceptedUris.isNotEmpty() || !sharedText.isNullOrBlank() || rejected > 0) {
+            incomingShareState = IncomingSharePayload(
+                seq = nextShareSeq++,
+                streamUris = acceptedUris,
+                sharedText = sharedText,
+                sharedSubject = subject,
+                rejectedUriCount = rejected,
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSingleStreamUri(intent: Intent): Uri? =
+        if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+
+    @Suppress("DEPRECATION")
+    private fun extractMultipleStreamUris(intent: Intent): List<Uri> =
+        if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java) ?: emptyList()
+        } else {
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: emptyList()
+        }
+
+    private fun extractClipDataUris(clipData: ClipData?, out: MutableSet<Uri>) {
+        if (clipData == null) return
+        for (i in 0 until clipData.itemCount) {
+            clipData.getItemAt(i)?.uri?.let { out.add(it) }
+        }
+    }
+
+    private fun extractSharedText(intent: Intent): String? {
+        val extra = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (!extra.isNullOrBlank()) return extra
+        val clip = intent.clipData ?: return null
+        for (i in 0 until clip.itemCount) {
+            val txt = clip.getItemAt(i)?.coerceToText(this)?.toString()
+            if (!txt.isNullOrBlank()) return txt
+        }
+        return null
     }
 }
 
@@ -235,6 +328,8 @@ private fun TetherlyMainScreen(
     appLifecycle: Lifecycle,
     incomingPairUri: String?,
     onConsumeIncomingPairUri: () -> Unit,
+    incomingShare: IncomingSharePayload?,
+    onConsumeIncomingShare: () -> Unit,
 ) {
     val context = LocalContext.current
     val session = TetherlyApp.instance.session
@@ -314,6 +409,21 @@ private fun TetherlyMainScreen(
     var showAddHostDialog by rememberSaveable { mutableStateOf(false) }
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
     var prefillPairUri by rememberSaveable { mutableStateOf("") }
+    var pendingShareSerialized by rememberSaveable(stateSaver = StringListSaver) {
+        mutableStateOf(emptyList())
+    }
+    val pendingShareItems = remember(pendingShareSerialized) {
+        ShareIntentPolicy.deserializePendingItems(pendingShareSerialized)
+    }
+    fun updatePendingShareItems(next: List<ShareIntentPolicy.PendingShareItem>) {
+        pendingShareSerialized = ShareIntentPolicy.serializePendingItems(next)
+    }
+    var pendingShareBusy by remember { mutableStateOf(false) }
+    var showUrlHandoffDialog by rememberSaveable { mutableStateOf(false) }
+    var prefillHandoffUrl by rememberSaveable { mutableStateOf("") }
+    var prefillHandoffTitle by rememberSaveable { mutableStateOf("") }
+    var pickerTargetHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastMediaFeedback by remember { mutableStateOf<String?>(null) }
     var pendingPullReqId by rememberSaveable { mutableStateOf("") }
     var pendingPullReqClientId by rememberSaveable { mutableStateOf("") }
     var pendingPullReqAllowCtrl by rememberSaveable { mutableStateOf(true) }
@@ -770,6 +880,235 @@ private fun TetherlyMainScreen(
         return false
     }
 
+    suspend fun dispatchShareItems(
+        items: List<ShareIntentPolicy.PendingShareItem>,
+    ): List<ShareIntentPolicy.PendingShareItem> {
+        if (items.isEmpty()) return emptyList()
+        var urlsSent = 0
+        var filesSent = 0
+        val failedItems = ArrayList<ShareIntentPolicy.PendingShareItem>()
+        var firstError: String? = null
+
+        val refreshedTransfers = withContext(Dispatchers.IO) {
+            for (item in items) {
+                when (item) {
+                    is ShareIntentPolicy.PendingShareItem.UrlHandoff -> {
+                        val ok = session.sendHandoff(item.url, item.title)
+                        if (ok) {
+                            urlsSent += 1
+                        } else {
+                            failedItems.add(item)
+                            if (firstError == null) {
+                                firstError = "网址发送失败：请确认已连接电脑"
+                            }
+                        }
+                    }
+                    is ShareIntentPolicy.PendingShareItem.OutboundFile -> {
+                        val staged = File(item.stagedPath)
+                        if (!staged.isFile) {
+                            if (firstError == null) {
+                                firstError = "缓存文件已失效: ${item.displayName}"
+                            }
+                            continue
+                        }
+                        val res = session.sendFile(staged.absolutePath, item.displayName)
+                        if (res.ok) {
+                            filesSent += 1
+                        } else {
+                            failedItems.add(item)
+                            if (firstError == null) {
+                                firstError = res.error.ifBlank { "发送文件失败: ${item.displayName}" }
+                            }
+                        }
+                    }
+                }
+            }
+            NativeBridge.fileTransfers()
+        }
+        fileTransfers = refreshedTransfers
+
+        val summary = buildList {
+            if (filesSent > 0) add("已开始发送 $filesSent 个文件")
+            if (urlsSent > 0) add("已发送 $urlsSent 个网址到电脑")
+        }.joinToString("，")
+
+        when {
+            summary.isNotEmpty() && failedItems.isEmpty() -> {
+                snackbarHostState.showSnackbar(summary)
+            }
+            summary.isNotEmpty() -> {
+                snackbarHostState.showSnackbar("$summary；部分失败: ${firstError ?: "请重试"}")
+            }
+            firstError != null -> {
+                snackbarHostState.showSnackbar(firstError!!)
+            }
+        }
+        return failedItems
+    }
+
+    val pickFilesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        val targetHostId = pickerTargetHostId
+        pickerTargetHostId = null
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val protected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
+            val stageResult = withContext(Dispatchers.IO) {
+                stageContentUrisOnIo(context, uris, protected)
+            }
+            if (stageResult.items.isEmpty()) {
+                val msg = stageResult.errors.firstOrNull() ?: "未能读取所选文件"
+                snackbarHostState.showSnackbar(msg)
+                return@launch
+            }
+            if (stageResult.errors.isNotEmpty()) {
+                snackbarHostState.showSnackbar("部分文件跳过: ${stageResult.errors.first()}")
+            }
+            val targetHost = targetHostId?.let { id -> savedHosts.firstOrNull { it.id == id } }
+            if (targetHost != null && !ensureHostAttachedAndConnected(targetHost)) {
+                updatePendingShareItems(
+                    ShareIntentPolicy.appendPendingItems(pendingShareItems, stageResult.items),
+                )
+                snackbarHostState.showSnackbar("未连接 ${targetHost.name}，已暂存所选文件")
+                return@launch
+            }
+            val curState = withContext(Dispatchers.IO) { session.state() }
+            when (ShareIntentPolicy.decideShareDispatch(curState)) {
+                ShareIntentPolicy.ShareConnectionAction.DISPATCH_NOW -> {
+                    val remaining = dispatchShareItems(stageResult.items)
+                    if (remaining.isNotEmpty()) {
+                        updatePendingShareItems(
+                            ShareIntentPolicy.appendPendingItems(pendingShareItems, remaining),
+                        )
+                    }
+                }
+                ShareIntentPolicy.ShareConnectionAction.HOLD_PENDING -> {
+                    updatePendingShareItems(
+                        ShareIntentPolicy.appendPendingItems(pendingShareItems, stageResult.items),
+                    )
+                    snackbarHostState.showSnackbar("当前未连接电脑，已暂存 ${stageResult.items.size} 个待发送文件")
+                }
+            }
+        }
+    }
+
+    fun launchFilePicker(targetHostId: String? = null) {
+        pickerTargetHostId = targetHostId
+        pickFilesLauncher.launch(arrayOf("*/*"))
+    }
+
+    fun triggerClipboardUrlHandoff() {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clipText = cm.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+            .orEmpty()
+        val parsed = ShareIntentPolicy.extractSharedHandoff(clipText)
+        if (parsed.isSuccess) {
+            val cand = parsed.getOrThrow()
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    session.sendHandoff(cand.url, cand.title)
+                }
+                if (ok) {
+                    snackbarHostState.showSnackbar("已发送网址到电脑: ${cand.url}")
+                } else {
+                    prefillHandoffUrl = cand.url
+                    prefillHandoffTitle = cand.title
+                    showUrlHandoffDialog = true
+                    snackbarHostState.showSnackbar("发送失败：请先连接电脑")
+                }
+            }
+        } else {
+            prefillHandoffUrl = ""
+            prefillHandoffTitle = ""
+            showUrlHandoffDialog = true
+            scope.launch {
+                val reason = parsed.exceptionOrNull()?.message ?: "剪贴板中未检测到有效 http/https 网址"
+                snackbarHostState.showSnackbar(reason)
+            }
+        }
+    }
+
+    fun triggerMediaCommand(command: String, label: String) {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { session.sendMediaCommand(command) }
+            if (ok) {
+                lastMediaFeedback = "已发送: $label"
+            } else {
+                lastMediaFeedback = "发送失败: $label"
+                snackbarHostState.showSnackbar("媒体指令「$label」发送失败：请确认已连接电脑")
+            }
+        }
+    }
+
+    LaunchedEffect(incomingShare?.seq) {
+        val payload = incomingShare ?: return@LaunchedEffect
+        onConsumeIncomingShare()
+
+        val extractedItems = ArrayList<ShareIntentPolicy.PendingShareItem>()
+        val errors = ArrayList<String>()
+
+        if (payload.rejectedUriCount > 0) {
+            errors.add("已忽略 ${payload.rejectedUriCount} 个不支持的文件来源（仅支持 content://）")
+        }
+
+        if (payload.streamUris.isNotEmpty()) {
+            val protected = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
+            val staged = withContext(Dispatchers.IO) {
+                stageContentUrisOnIo(context, payload.streamUris, protected)
+            }
+            extractedItems.addAll(staged.items)
+            errors.addAll(staged.errors)
+        } else if (!payload.sharedText.isNullOrBlank()) {
+            val parsed = ShareIntentPolicy.extractSharedHandoff(
+                sharedText = payload.sharedText,
+                sharedSubject = payload.sharedSubject,
+            )
+            parsed.onSuccess { cand ->
+                extractedItems.add(
+                    ShareIntentPolicy.PendingShareItem.UrlHandoff(
+                        url = cand.url,
+                        title = cand.title,
+                    ),
+                )
+            }.onFailure { err ->
+                errors.add(err.message ?: "无法识别分享链接（仅支持 http:// 或 https://）")
+            }
+        }
+
+        if (extractedItems.isEmpty()) {
+            val errMsg = errors.firstOrNull() ?: "分享内容为空或格式不支持"
+            snackbarHostState.showSnackbar(errMsg)
+            return@LaunchedEffect
+        }
+
+        if (errors.isNotEmpty()) {
+            snackbarHostState.showSnackbar(errors.first())
+        }
+
+        val curState = withContext(Dispatchers.IO) { session.state() }
+        when (ShareIntentPolicy.decideShareDispatch(curState)) {
+            ShareIntentPolicy.ShareConnectionAction.DISPATCH_NOW -> {
+                val remaining = dispatchShareItems(extractedItems)
+                if (remaining.isNotEmpty()) {
+                    updatePendingShareItems(
+                        ShareIntentPolicy.appendPendingItems(pendingShareItems, remaining),
+                    )
+                }
+            }
+            ShareIntentPolicy.ShareConnectionAction.HOLD_PENDING -> {
+                updatePendingShareItems(
+                    ShareIntentPolicy.appendPendingItems(pendingShareItems, extractedItems),
+                )
+                snackbarHostState.showSnackbar("当前未连接电脑，已暂存分享内容，连接后可一键发送")
+            }
+        }
+    }
+
     // Foreground-gated 1s status, host list, PullMirror, and received-file poll off Dispatchers.Main.
     LaunchedEffect(isForeground) {
         if (!isForeground) return@LaunchedEffect
@@ -896,9 +1235,20 @@ private fun TetherlyMainScreen(
                 .filter { it.state == "receiving" }
                 .map { it.transferId }
                 .toSet()
+            val prevSendingIds = fileTransfers.asSequence()
+                .filter { it.state == "sending" }
+                .map { it.transferId }
+                .toSet()
             val transferFinished = prevReceivingIds.any { prevId ->
                 val cur = poll.fileTransfers.firstOrNull { it.transferId == prevId }
                 cur == null || cur.state == "completed"
+            }
+            for (prevId in prevSendingIds) {
+                val cur = poll.fileTransfers.firstOrNull { it.transferId == prevId }
+                if (cur != null && cur.state == "completed") {
+                    val label = cur.fileName.ifBlank { cur.transferId }
+                    scope.launch { snackbarHostState.showSnackbar("已发送文件: $label") }
+                }
             }
             fileTransfers = poll.fileTransfers
             if (poll.fileTransfers.isEmpty()) {
@@ -919,7 +1269,13 @@ private fun TetherlyMainScreen(
                     }
                 }
             }
-            delay(if (poll.fileTransfers.any { it.state == "receiving" }) 500L else 1_000L)
+            delay(
+                if (poll.fileTransfers.any { it.state == "receiving" || it.state == "sending" }) {
+                    500L
+                } else {
+                    1_000L
+                },
+            )
         }
     }
 
@@ -1087,6 +1443,54 @@ private fun TetherlyMainScreen(
                     }
                 }
                 else -> Unit
+            }
+
+            if (pendingShareItems.isNotEmpty()) {
+                val quickTargetHost = savedHosts.firstOrNull { it.autoConnect } ?: savedHosts.firstOrNull()
+                PendingShareBannerCard(
+                    items = pendingShareItems,
+                    isConnected = connState == 2,
+                    busy = pendingShareBusy || hostActionBusy,
+                    quickTargetHostName = quickTargetHost?.name,
+                    onSendNow = {
+                        if (pendingShareBusy) return@PendingShareBannerCard
+                        pendingShareBusy = true
+                        scope.launch {
+                            try {
+                                val remaining = dispatchShareItems(pendingShareItems)
+                                updatePendingShareItems(remaining)
+                            } finally {
+                                pendingShareBusy = false
+                            }
+                        }
+                    },
+                    onConnectAndSend = {
+                        val target = quickTargetHost ?: return@PendingShareBannerCard
+                        if (pendingShareBusy || hostActionBusy) return@PendingShareBannerCard
+                        pendingShareBusy = true
+                        scope.launch {
+                            try {
+                                if (ensureHostAttachedAndConnected(target)) {
+                                    val remaining = dispatchShareItems(pendingShareItems)
+                                    updatePendingShareItems(remaining)
+                                }
+                            } finally {
+                                pendingShareBusy = false
+                            }
+                        }
+                    },
+                    onDiscard = {
+                        val discardedPaths = ShareIntentPolicy.protectedCachePaths(pendingShareItems)
+                        updatePendingShareItems(emptyList())
+                        if (discardedPaths.isNotEmpty()) {
+                            scope.launch(Dispatchers.IO) {
+                                discardedPaths.forEach { path ->
+                                    runCatching { File(path).delete() }
+                                }
+                            }
+                        }
+                    },
+                )
             }
 
             // 1. Top Status Card
@@ -1379,8 +1783,54 @@ private fun TetherlyMainScreen(
                                 }
                             }
                         },
+                        onSendFiles = { launchFilePicker(host.id) },
+                        onOpenUrlHandoff = {
+                            prefillHandoffUrl = ""
+                            prefillHandoffTitle = ""
+                            showUrlHandoffDialog = true
+                        },
+                        onPasteAndSendUrl = { triggerClipboardUrlHandoff() },
+                        onSendMediaCommand = { cmd, label -> triggerMediaCommand(cmd, label) },
+                        lastMediaFeedback = lastMediaFeedback,
                         onRemove = { hostPendingRemove = host },
                     )
+                }
+                if (connState == 2 && savedHosts.none {
+                        MainScreenHostMatcher.hostMatchesActive(
+                            host = it,
+                            activeAddr = activeAddr,
+                            activeHostId = activeAttachedHostId,
+                            allHosts = savedHosts,
+                        )
+                    }
+                ) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "已连接电脑快捷控制",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            ConnectedQuickControlPanel(
+                                onSendFiles = { launchFilePicker(null) },
+                                onOpenUrlHandoff = {
+                                    prefillHandoffUrl = ""
+                                    prefillHandoffTitle = ""
+                                    showUrlHandoffDialog = true
+                                },
+                                onPasteAndSendUrl = { triggerClipboardUrlHandoff() },
+                                onSendMediaCommand = { cmd, label -> triggerMediaCommand(cmd, label) },
+                                lastMediaFeedback = lastMediaFeedback,
+                                showSendFileButton = true,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1683,6 +2133,7 @@ private fun TetherlyMainScreen(
             ReceivedFilesInboxCard(
                 entries = inboxFiles,
                 transfers = visibleTransfers,
+                onSendFiles = { launchFilePicker(null) },
                 onRefresh = {
                     refreshInbox()
                     scope.launch {
@@ -1696,8 +2147,9 @@ private fun TetherlyMainScreen(
                         }
                         fileTransfers = withContext(Dispatchers.IO) { NativeBridge.fileTransfers() }
                         val label = transfer.fileName.ifBlank { transfer.transferId }
+                        val dirAction = if (transfer.isOutbound) "发送" else "接收"
                         snackbarHostState.showSnackbar(
-                            if (ok) "已取消接收 $label" else "无法取消 $label",
+                            if (ok) "已取消$dirAction $label" else "无法取消 $label",
                         )
                     }
                 },
@@ -2024,6 +2476,26 @@ private fun TetherlyMainScreen(
             },
         )
     }
+
+    if (showUrlHandoffDialog) {
+        UrlHandoffDialog(
+            initialUrl = prefillHandoffUrl,
+            initialTitle = prefillHandoffTitle,
+            onDismiss = { showUrlHandoffDialog = false },
+            onSend = { url, title ->
+                val ok = withContext(Dispatchers.IO) {
+                    session.sendHandoff(url, title)
+                }
+                if (ok) {
+                    showUrlHandoffDialog = false
+                    snackbarHostState.showSnackbar("已发送网址到电脑")
+                    null
+                } else {
+                    "发送失败：请先连接电脑或检查网址格式"
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -2122,6 +2594,11 @@ private fun SavedHostCard(
     onRemoteControl: () -> Unit,
     onStartProjection: () -> Unit,
     onSyncClipboard: () -> Unit,
+    onSendFiles: () -> Unit,
+    onOpenUrlHandoff: () -> Unit,
+    onPasteAndSendUrl: () -> Unit,
+    onSendMediaCommand: (command: String, label: String) -> Unit,
+    lastMediaFeedback: String?,
     onRemove: () -> Unit,
 ) {
     Card(
@@ -2238,9 +2715,24 @@ private fun SavedHostCard(
                 FilledTonalButton(onClick = onStartProjection) {
                     Text(if (projectionRunning) "投屏中" else "投屏到此电脑")
                 }
+                FilledTonalButton(onClick = onSendFiles) {
+                    Text(stringResource(R.string.send_file_button))
+                }
                 OutlinedButton(onClick = onSyncClipboard) {
                     Text("同步剪贴板")
                 }
+            }
+
+            if (isCurrentActive && isConnected) {
+                HorizontalDivider()
+                ConnectedQuickControlPanel(
+                    onSendFiles = onSendFiles,
+                    onOpenUrlHandoff = onOpenUrlHandoff,
+                    onPasteAndSendUrl = onPasteAndSendUrl,
+                    onSendMediaCommand = onSendMediaCommand,
+                    lastMediaFeedback = lastMediaFeedback,
+                    showSendFileButton = false,
+                )
             }
         }
     }
@@ -3073,6 +3565,11 @@ private val StringSetSaver = listSaver<Set<String>, String>(
     restore = { it.toSet() },
 )
 
+private val StringListSaver = listSaver<List<String>, String>(
+    save = { it },
+    restore = { it.toList() },
+)
+
 private val PendingProjectionConsentSaver = listSaver<PendingProjectionConsent, Any>(
     save = {
         listOf(
@@ -3294,9 +3791,304 @@ private fun openBatteryOptimizationSettings(ctx: Context) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun PendingShareBannerCard(
+    items: List<ShareIntentPolicy.PendingShareItem>,
+    isConnected: Boolean,
+    busy: Boolean,
+    quickTargetHostName: String?,
+    onSendNow: () -> Unit,
+    onConnectAndSend: () -> Unit,
+    onDiscard: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (isConnected) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.secondaryContainer
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${stringResource(R.string.pending_share_banner_title)} (${items.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isConnected) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    },
+                )
+                TextButton(
+                    onClick = onDiscard,
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(stringResource(R.string.pending_share_discard), fontSize = 12.sp)
+                }
+            }
+            Text(
+                text = ShareIntentPolicy.summarizePendingShare(items),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                color = if (isConnected) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                },
+            )
+            Text(
+                text = if (isConnected) {
+                    "电脑已连接，点击下方按钮立即发送。"
+                } else {
+                    "当前未连接电脑。分享内容已暂存，连接后可一键发送。"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isConnected) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                },
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (isConnected) {
+                    Button(
+                        onClick = onSendNow,
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            if (busy) "发送中..." else stringResource(R.string.pending_share_send_now),
+                            fontSize = 12.sp,
+                        )
+                    }
+                } else if (!quickTargetHostName.isNullOrBlank()) {
+                    Button(
+                        onClick = onConnectAndSend,
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            if (busy) "连接中..." else "连接 $quickTargetHostName 并发送",
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ConnectedQuickControlPanel(
+    onSendFiles: () -> Unit,
+    onOpenUrlHandoff: () -> Unit,
+    onPasteAndSendUrl: () -> Unit,
+    onSendMediaCommand: (command: String, label: String) -> Unit,
+    lastMediaFeedback: String?,
+    showSendFileButton: Boolean,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (showSendFileButton) {
+                FilledTonalButton(
+                    onClick = onSendFiles,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(stringResource(R.string.send_file_button), fontSize = 12.sp)
+                }
+            }
+            FilledTonalButton(
+                onClick = onOpenUrlHandoff,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(stringResource(R.string.url_handoff_button), fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = onPasteAndSendUrl,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text("粘贴链接直发", fontSize = 12.sp)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.media_controls_label),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (!lastMediaFeedback.isNullOrBlank()) {
+                Text(
+                    text = lastMediaFeedback,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+
+        val mediaButtons = listOf(
+            Triple("previous", "⏮", "上一曲"),
+            Triple("play_pause", "⏯", "播放/暂停"),
+            Triple("next", "⏭", "下一曲"),
+            Triple("volume_down", "🔉-", "音量-"),
+            Triple("volume_up", "🔊+", "音量+"),
+            Triple("mute", "🔇", "静音"),
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            mediaButtons.forEach { (cmd, iconLabel, spokenLabel) ->
+                FilledTonalButton(
+                    onClick = { onSendMediaCommand(cmd, spokenLabel) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text("$iconLabel $spokenLabel", fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UrlHandoffDialog(
+    initialUrl: String,
+    initialTitle: String,
+    onDismiss: () -> Unit,
+    onSend: suspend (url: String, title: String) -> String?,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var urlText by rememberSaveable(initialUrl) { mutableStateOf(initialUrl) }
+    var titleText by rememberSaveable(initialTitle) { mutableStateOf(initialTitle) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.url_handoff_dialog_title)) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip
+                            ?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)
+                            ?.coerceToText(context)
+                            ?.toString()
+                            .orEmpty()
+                        val parsed = ShareIntentPolicy.extractSharedHandoff(clip)
+                        parsed.onSuccess { cand ->
+                            urlText = cand.url
+                            if (titleText.isBlank() && cand.title.isNotBlank()) {
+                                titleText = cand.title
+                            }
+                            errorText = null
+                        }.onFailure { err ->
+                            errorText = err.message ?: "剪贴板中未找到有效网址"
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("从剪贴板填入网址")
+                }
+                OutlinedTextField(
+                    value = urlText,
+                    onValueChange = {
+                        urlText = it
+                        errorText = null
+                    },
+                    label = { Text("网址（仅支持 http:// 或 https://）") },
+                    placeholder = { Text("https://example.com") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = titleText,
+                    onValueChange = { titleText = it },
+                    label = { Text("页面标题（可选）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !sending,
+                onClick = {
+                    when (val check = ShareIntentPolicy.validateHandoffUrl(urlText)) {
+                        is ShareIntentPolicy.UrlValidationResult.Invalid -> {
+                            errorText = check.reason
+                        }
+                        is ShareIntentPolicy.UrlValidationResult.Valid -> {
+                            sending = true
+                            scope.launch {
+                                try {
+                                    val err = onSend(
+                                        check.url,
+                                        ShareIntentPolicy.sanitizeHandoffTitle(titleText),
+                                    )
+                                    if (!err.isNullOrBlank()) {
+                                        errorText = err
+                                    }
+                                } finally {
+                                    sending = false
+                                }
+                            }
+                        }
+                    }
+                },
+            ) {
+                Text(if (sending) "发送中..." else "发送")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun ReceivedFilesInboxCard(
     entries: List<InboxFileEntry>,
     transfers: List<FileTransferStatus>,
+    onSendFiles: () -> Unit,
     onRefresh: () -> Unit,
     onCancelTransfer: (FileTransferStatus) -> Unit,
     onDismissTransfer: (FileTransferStatus) -> Unit,
@@ -3321,107 +4113,38 @@ private fun ReceivedFilesInboxCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "已接收文件 (收件箱) · ${entries.size}",
+                    text = "文件传输与收件箱 · ${entries.size}",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = onRefresh) {
-                    Text("刷新", fontSize = 12.sp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilledTonalButton(
+                        onClick = onSendFiles,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(stringResource(R.string.send_file_button), fontSize = 12.sp)
+                    }
+                    TextButton(onClick = onRefresh) {
+                        Text("刷新", fontSize = 12.sp)
+                    }
                 }
             }
             if (transfers.isNotEmpty()) {
                 transfers.forEach { transfer ->
-                    val displayName = transfer.fileName.ifBlank { transfer.transferId }
-                    when (transfer.state) {
-                        "receiving" -> {
-                            val fraction = InboxFilePolicy.transferProgressFraction(transfer)
-                            val progressLabel = InboxFilePolicy.formatTransferProgress(transfer)
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = displayName,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            )
-                                            Text(
-                                                text = "接收中 · $progressLabel",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            )
-                                        }
-                                        TextButton(
-                                            onClick = { onCancelTransfer(transfer) },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                        ) {
-                                            Text(
-                                                text = "取消",
-                                                color = MaterialTheme.colorScheme.error,
-                                                fontSize = 12.sp,
-                                            )
-                                        }
-                                    }
-                                    if (fraction != null) {
-                                        LinearProgressIndicator(
-                                            progress = { fraction },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    } else {
-                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                                    }
-                                }
-                            }
-                        }
-                        "failed" -> {
-                            val errDetail = transfer.error?.takeIf { it.isNotBlank() } ?: "传输中断"
-                            val subtitle = if (transfer.totalBytes > 0L || transfer.bytesReceived > 0L) {
-                                "$errDetail (${InboxFilePolicy.formatTransferProgress(transfer)})"
-                            } else {
-                                errDetail
-                            }
-                            TerminalTransferBanner(
-                                title = "$displayName · 接收失败",
-                                subtitle = subtitle,
-                                containerColor = MaterialTheme.colorScheme.errorContainer,
-                                titleColor = MaterialTheme.colorScheme.onErrorContainer,
-                                subtitleColor = MaterialTheme.colorScheme.onErrorContainer,
-                                onDismiss = { onDismissTransfer(transfer) },
-                            )
-                        }
-                        "cancelled" -> {
-                            val subtitle = if (transfer.bytesReceived > 0L || transfer.totalBytes > 0L) {
-                                InboxFilePolicy.formatTransferProgress(transfer)
-                            } else {
-                                null
-                            }
-                            TerminalTransferBanner(
-                                title = "$displayName · 已取消",
-                                subtitle = subtitle,
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                titleColor = MaterialTheme.colorScheme.onSurface,
-                                subtitleColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                onDismiss = { onDismissTransfer(transfer) },
-                            )
-                        }
-                    }
+                    TransferStatusRow(
+                        transfer = transfer,
+                        onCancel = { onCancelTransfer(transfer) },
+                        onDismiss = { onDismissTransfer(transfer) },
+                    )
                 }
             }
             if (entries.isEmpty() && transfers.isEmpty()) {
                 Text(
-                    text = "暂无已接收文件。从电脑端发送文件或 APK 后会保存在此。",
+                    text = "暂无传输记录或已接收文件。点击「发送文件」向电脑传文件，或从电脑端发送文件至此。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -3491,51 +4214,151 @@ private fun ReceivedFilesInboxCard(
 }
 
 @Composable
-private fun TerminalTransferBanner(
-    title: String,
-    subtitle: String?,
-    containerColor: Color,
-    titleColor: Color,
-    subtitleColor: Color,
+private fun TransferStatusRow(
+    transfer: FileTransferStatus,
+    onCancel: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val displayName = transfer.fileName.ifBlank { transfer.transferId }
+    val normalizedState = transfer.state.lowercase()
+    val isActive = normalizedState == "receiving" || normalizedState == "sending"
+    val isFailed = normalizedState == "failed"
+    val isCompleted = normalizedState == "completed"
+    val dirLabel = if (transfer.isOutbound) {
+        stringResource(R.string.transfer_direction_outbound)
+    } else {
+        stringResource(R.string.transfer_direction_inbound)
+    }
+    val badgeBg = if (transfer.isOutbound) {
+        Color(0xFF1565C0).copy(alpha = 0.16f)
+    } else {
+        Color(0xFF00695C).copy(alpha = 0.16f)
+    }
+    val badgeFg = if (transfer.isOutbound) {
+        Color(0xFF1565C0)
+    } else {
+        Color(0xFF00695C)
+    }
+    val containerColor = when {
+        isFailed -> MaterialTheme.colorScheme.errorContainer
+        isActive -> MaterialTheme.colorScheme.secondaryContainer
+        isCompleted -> MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = when {
+        isFailed -> MaterialTheme.colorScheme.onErrorContainer
+        isActive -> MaterialTheme.colorScheme.onSecondaryContainer
+        isCompleted -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val stateLabel = when (normalizedState) {
+        "sending" -> "发送中"
+        "receiving" -> "接收中"
+        "completed" -> "已完成"
+        "failed" -> if (transfer.isOutbound) "发送失败" else "接收失败"
+        "cancelled" -> "已取消"
+        else -> normalizedState
+    }
+    val progressLabel = InboxFilePolicy.formatTransferProgress(transfer)
+    val errDetail = transfer.error?.takeIf { it.isNotBlank() }
+
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = containerColor,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = titleColor,
-                )
-                if (!subtitle.isNullOrBlank()) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = badgeBg,
+                        ) {
+                            Text(
+                                text = dirLabel,
+                                color = badgeFg,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = displayName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = contentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    val detailLine = buildString {
+                        append(stateLabel)
+                        if (transfer.totalBytes > 0L || transfer.effectiveTransferredBytes > 0L) {
+                            append(" · ")
+                            append(progressLabel)
+                        }
+                        if (!errDetail.isNullOrBlank()) {
+                            append(" · ")
+                            append(errDetail)
+                        } else if (isFailed) {
+                            append(" · 传输中断")
+                        }
+                    }
                     Text(
-                        text = subtitle,
+                        text = detailLine,
                         style = MaterialTheme.typography.labelSmall,
-                        color = subtitleColor,
+                        color = contentColor,
                     )
                 }
+                if (isActive) {
+                    TextButton(
+                        onClick = onCancel,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = "取消",
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp,
+                        )
+                    }
+                } else {
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = "关闭",
+                            color = contentColor,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
             }
-            TextButton(
-                onClick = onDismiss,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    text = "关闭",
-                    color = titleColor,
-                    fontSize = 12.sp,
-                )
+            if (isActive) {
+                val fraction = InboxFilePolicy.transferProgressFraction(transfer)
+                if (fraction != null) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
             }
         }
     }
@@ -3918,6 +4741,89 @@ private fun saveInboxFileToDownloads(ctx: Context, entry: InboxFileEntry): Strin
     } catch (t: Throwable) {
         "保存到下载目录失败: ${t.message ?: "权限或存储不可用"}"
     }
+}
+
+private data class StageBatchResult(
+    val items: List<ShareIntentPolicy.PendingShareItem.OutboundFile>,
+    val errors: List<String>,
+)
+
+private fun stageContentUrisOnIo(
+    ctx: Context,
+    uris: List<Uri>,
+    protectedPaths: Set<String>,
+): StageBatchResult {
+    ShareIntentPolicy.pruneStaleCacheFiles(
+        cacheDir = ctx.cacheDir,
+        protectedPaths = protectedPaths,
+    )
+    val staged = ArrayList<ShareIntentPolicy.PendingShareItem.OutboundFile>(uris.size)
+    val errors = ArrayList<String>()
+    val resolver = ctx.contentResolver
+
+    for (uri in uris) {
+        if (!ShareIntentPolicy.isSupportedShareStreamScheme(uri.scheme)) {
+            errors.add("不支持的文件来源: ${uri.scheme ?: "unknown"}")
+            continue
+        }
+        var queriedName: String? = null
+        var queriedSize: Long? = null
+        try {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        queriedName = cursor.getString(nameIdx)
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val rawSize = cursor.getLong(sizeIdx)
+                        if (rawSize >= 0L) {
+                            queriedSize = rawSize
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
+        val extFromMime = mimeType
+            ?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+            ?.takeIf { it.isNotBlank() }
+        val fallbackBase = uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "shared_file"
+        val fallbackName = if (extFromMime != null && !fallbackBase.contains('.')) {
+            "$fallbackBase.$extFromMime"
+        } else {
+            fallbackBase
+        }
+        val effectiveRawName = queriedName?.takeIf { it.isNotBlank() } ?: fallbackName
+
+        val res = ShareIntentPolicy.stageStreamToCache(
+            cacheDir = ctx.cacheDir,
+            rawDisplayName = effectiveRawName,
+            reportedSizeBytes = queriedSize,
+            inputProvider = { resolver.openInputStream(uri) },
+        )
+        res.onSuccess { out ->
+            staged.add(
+                ShareIntentPolicy.PendingShareItem.OutboundFile(
+                    stagedPath = out.file.absolutePath,
+                    displayName = out.displayName,
+                    sizeBytes = out.sizeBytes,
+                ),
+            )
+        }.onFailure { err ->
+            errors.add("${ShareIntentPolicy.sanitizeFileName(effectiveRawName)}: ${err.message ?: "读取失败"}")
+        }
+    }
+    return StageBatchResult(items = staged, errors = errors)
 }
 
 private const val TAG = "TetherlyMain"
