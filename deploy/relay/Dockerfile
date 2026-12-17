@@ -3,7 +3,7 @@
 # Keep the relay container compiler aligned with rust-toolchain.toml and CI.
 # A different compiler here can produce a binary that is not reproducible from
 # the release workflow even when Cargo.lock is unchanged.
-FROM rust:1.100-bookworm AS builder
+FROM rust:1.100.0-bookworm AS builder
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p tetherly-node --bin tetherly-relay
@@ -23,4 +23,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:9090/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/tetherly-relay"]
-CMD ["--listen", "0.0.0.0:45721", "--metrics-listen", "0.0.0.0:9090"]
+CMD ["--listen", "0.0.0.0:45721", "--metrics-listen", "127.0.0.1:9090"]

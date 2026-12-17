@@ -144,7 +144,8 @@ METRICS_BASE="${METRICS_URL%/}"
 
 printf '[1/3] Checking relay health and metrics at %s\n' "${METRICS_BASE}"
 HEALTH_OUT="$(curl -fsS --connect-timeout 5 --max-time 15 "${METRICS_BASE}/health")"
-[[ -n "${HEALTH_OUT}" ]] || die "${METRICS_BASE}/health returned an empty response"
+HEALTH_OUT="${HEALTH_OUT%$'\r'}"
+[[ "${HEALTH_OUT}" == "ok" ]] || die "${METRICS_BASE}/health returned '${HEALTH_OUT}', expected 'ok'"
 METRICS_OUT="$(curl -fsS --connect-timeout 5 --max-time 15 "${METRICS_BASE}/metrics")"
 [[ -n "${METRICS_OUT}" ]] || die "${METRICS_BASE}/metrics returned an empty response"
 
@@ -227,19 +228,43 @@ else
   printf '[2/3] Skipping local socket check (--check-local-sockets not set)\n'
 fi
 
+is_ipv4_literal() {
+  [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+is_ipv6_literal() {
+  local h="${1#[}"
+  h="${h%]}"
+  [[ "${h}" == *:* && "${h}" =~ ^[0-9A-Fa-f:]+$ ]]
+}
+
 if [[ -n "${HOST}" ]]; then
   require_cmd openssl
+  RAW_HOST="${HOST#[}"
+  RAW_HOST="${RAW_HOST%]}"
+  CONNECT_HOST="${RAW_HOST}"
+  OPENSSL_HOST_ARGS=(-servername "${HOST}" -verify_hostname "${HOST}")
+  OPENSSL_ROLLBACK_ARGS=(-servername "${HOST}")
+  if is_ipv4_literal "${RAW_HOST}"; then
+    OPENSSL_HOST_ARGS=(-verify_ip "${RAW_HOST}")
+    OPENSSL_ROLLBACK_ARGS=()
+  elif is_ipv6_literal "${RAW_HOST}"; then
+    CONNECT_HOST="[${RAW_HOST}]"
+    OPENSSL_HOST_ARGS=(-verify_ip "${RAW_HOST}")
+    OPENSSL_ROLLBACK_ARGS=()
+  fi
+
   if [[ "${MODE}" == "dual" ]]; then
     printf '[3/3] Probing TLS 1.3 handshake and certificate verification for %s:%s\n' \
-      "${HOST}" "${TLS_PORT}"
+      "${CONNECT_HOST}" "${TLS_PORT}"
     set +e
     if command -v timeout >/dev/null 2>&1; then
-      OPENSSL_OUT="$(timeout 10 openssl s_client -connect "${HOST}:${TLS_PORT}" \
-        -servername "${HOST}" -verify_hostname "${HOST}" \
+      OPENSSL_OUT="$(timeout 10 openssl s_client -connect "${CONNECT_HOST}:${TLS_PORT}" \
+        "${OPENSSL_HOST_ARGS[@]}" \
         -tls1_3 -verify_return_error </dev/null 2>&1)"
     else
-      OPENSSL_OUT="$(openssl s_client -connect "${HOST}:${TLS_PORT}" \
-        -servername "${HOST}" -verify_hostname "${HOST}" \
+      OPENSSL_OUT="$(openssl s_client -connect "${CONNECT_HOST}:${TLS_PORT}" \
+        "${OPENSSL_HOST_ARGS[@]}" \
         -tls1_3 -verify_return_error </dev/null 2>&1)"
     fi
     OPENSSL_RC=$?
@@ -267,14 +292,14 @@ if [[ -n "${HOST}" ]]; then
     printf 'WARNING: OpenSSL uses its own trust store; this check does NOT replace stock Desktop/Android Mozilla-roots verification.\n'
   else
     printf '[3/3] Verifying TLS port %s:%s rejects connections after rollback\n' \
-      "${HOST}" "${TLS_PORT}"
+      "${CONNECT_HOST}" "${TLS_PORT}"
     set +e
     if command -v timeout >/dev/null 2>&1; then
-      PROBE_OUT="$(timeout 5 openssl s_client -connect "${HOST}:${TLS_PORT}" \
-        -servername "${HOST}" -tls1_3 </dev/null 2>&1)"
+      PROBE_OUT="$(timeout 5 openssl s_client -connect "${CONNECT_HOST}:${TLS_PORT}" \
+        "${OPENSSL_ROLLBACK_ARGS[@]}" -tls1_3 </dev/null 2>&1)"
     else
-      PROBE_OUT="$(openssl s_client -connect "${HOST}:${TLS_PORT}" \
-        -servername "${HOST}" -tls1_3 </dev/null 2>&1)"
+      PROBE_OUT="$(openssl s_client -connect "${CONNECT_HOST}:${TLS_PORT}" \
+        "${OPENSSL_ROLLBACK_ARGS[@]}" -tls1_3 </dev/null 2>&1)"
     fi
     PROBE_RC=$?
     set -e
@@ -283,13 +308,21 @@ if [[ -n "${HOST}" ]]; then
       printf '%s\n' "${PROBE_OUT}" > "${OUT_DIR}/rollback-tls-probe.txt"
     fi
 
+    if [[ "${PROBE_RC}" -eq 124 ]]; then
+      printf '%s\n' "${PROBE_OUT}" >&2
+      die "${CONNECT_HOST}:${TLS_PORT} TLS rollback probe timed out (rc=124); cannot verify closed port"
+    fi
+    if grep -qiE 'name or service not known|temporary failure in name resolution|nodename nor servname|getaddrinfo|could not resolve|bio_lookup_ex' <<< "${PROBE_OUT}"; then
+      printf '%s\n' "${PROBE_OUT}" >&2
+      die "${CONNECT_HOST}:${TLS_PORT} DNS resolution failed during rollback probe"
+    fi
     if [[ "${PROBE_RC}" -eq 0 ]] || grep -q 'CONNECTED(' <<< "${PROBE_OUT}"; then
       printf '%s\n' "${PROBE_OUT}" >&2
-      die "${HOST}:${TLS_PORT} still accepted a TLS/TCP connection after rollback"
+      die "${CONNECT_HOST}:${TLS_PORT} still accepted a TLS/TCP connection after rollback"
     fi
 
     printf 'PASS: %s:%s failed/closed TLS dial cleanly after rollback\n' \
-      "${HOST}" "${TLS_PORT}"
+      "${CONNECT_HOST}" "${TLS_PORT}"
   fi
 else
   printf '[3/3] Skipping remote TLS probe (--host not set)\n'

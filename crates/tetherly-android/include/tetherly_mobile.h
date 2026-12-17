@@ -78,7 +78,7 @@ char *tetherly_local_device_id(void);
 
 /**
  * Parse a pairing URI (`tetherly://pair?...`) into JSON:
- * {"ok":bool,"addrs":[...],"port":u16,"pin":"...","name":"...","relay_server":"...","relay_token":"...","device_id":"...","error":"..."}.
+ * {"ok":bool,"addrs":[...],"port":u16,"pin":"...","name":"...","relay_server":"...","relay_token":"...","has_relay_token":bool,"relay_is_tls":bool,"device_id":"...","error":"..."}.
  * Caller must free with tetherly_string_free().
  */
 char *tetherly_parse_pair_uri(const char *uri);
@@ -135,14 +135,14 @@ int32_t tetherly_rtt_ms(void);
 void tetherly_on_network_changed(void);
 
 /**
- * Snapshot active and recent inbound file transfers as a JSON array:
- * [{"transfer_id":String,"file_name":String,"bytes_received":u64,"total_bytes":u64,"state":String,"error":String|null}]
+ * Snapshot active and recent inbound/outbound file transfers as a JSON array:
+ * [{"transfer_id":String,"direction":"inbound"|"outbound","file_name":String,"bytes_received":u64,"bytes_transferred":u64,"total_bytes":u64,"state":String,"error":String|null}]
  * Returns "[]" when empty. Caller must free with tetherly_string_free().
  */
 char *tetherly_file_transfers_json(void);
 
 /**
- * Cancel an active inbound file transfer by transfer_id and delete incomplete partial state.
+ * Cancel an active inbound or outbound file transfer by transfer_id and remove incomplete partial state.
  * Returns true if an active transfer was found and cancelled.
  */
 bool tetherly_cancel_file_transfer(const char *transfer_id);
@@ -305,6 +305,28 @@ bool tetherly_send_media_command(const char *command);
 
 /** Enable or disable remote-desktop audio capability on subsequent RD sessions. */
 void tetherly_rd_set_audio_enabled(bool enabled);
+
+/**
+ * Drain inbound Desktop -> Mobile HTTP/HTTPS URL handoff requests as a JSON array:
+ * [{"id":String,"url":String,"title":String,"auto_open":bool,"received_ms":u64}]
+ * Returns "[]" when empty. Caller must free with tetherly_string_free().
+ */
+char *tetherly_take_handoffs_json(void);
+
+/**
+ * Return the latest sanitized Desktop -> Mobile media playback snapshot as JSON:
+ * {"player_id":String,"title":String,"artist":String,"album":String,"state":"playing"|"paused"|"stopped","position_ms":u64,"duration_ms":u64,"volume_percent":u8,"muted":bool,"can_play_pause":bool,"can_next":bool,"can_previous":bool,"can_seek":bool,"updated_ms":u64}
+ * Returns "" when unavailable. Caller must free with tetherly_string_free().
+ */
+char *tetherly_media_state_json(void);
+
+/**
+ * Drain inbound Desktop -> Mobile locate request/stop events as a JSON array:
+ * [{"kind":"start","request_id":String,"duration_secs":u16,"override_silent":bool,"message":String,"received_ms":u64}]
+ * or {"kind":"stop","request_id":String,"received_ms":u64}.
+ * Returns "[]" when empty. Caller must free with tetherly_string_free().
+ */
+char *tetherly_take_locate_events_json(void);
 
 #ifdef __cplusplus
 }

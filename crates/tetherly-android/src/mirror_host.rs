@@ -519,8 +519,8 @@ async fn run_mirror_host_inner(
     is_pull: bool,
     mut audio_rx: mpsc::Receiver<InnerFrame>,
 ) -> Result<(), String> {
-    let initial_epoch = session.control_epoch();
-    let drop_notify = session.session_drop_notify();
+    let initial_epoch = session.subchannel_epoch();
+    let drop_notify = session.subchannel_reset_notify();
 
     if is_pull {
         let resp = RemoteSessionRespFrame {
@@ -566,7 +566,7 @@ async fn run_mirror_host_inner(
         let drop_fut = drop_notify.notified();
         tokio::pin!(drop_fut);
         drop_fut.as_mut().enable();
-        if session.control_epoch() != initial_epoch {
+        if session.subchannel_epoch() != initial_epoch {
             return Err("control session dropped".to_string());
         }
         let resp = tokio::select! {
@@ -588,6 +588,8 @@ async fn run_mirror_host_inner(
             return Err(format!("mirror session rejected: {reason}"));
         }
     }
+
+    let hb_guard = session.enter_remote_session(session_id);
 
     let ports = session.peer_ports();
     let sid_cap = session_cap(session_id);
@@ -625,7 +627,7 @@ async fn run_mirror_host_inner(
     let drop_fut = drop_notify.notified();
     tokio::pin!(drop_fut);
     drop_fut.as_mut().enable();
-    if session.control_epoch() != initial_epoch {
+    if session.subchannel_epoch() != initial_epoch {
         return Err("control session dropped".to_string());
     }
     let mut screen_sess = tokio::select! {
@@ -680,7 +682,7 @@ async fn run_mirror_host_inner(
         let drop_fut = drop_notify.notified();
         tokio::pin!(drop_fut);
         drop_fut.as_mut().enable();
-        if session.control_epoch() != initial_epoch {
+        if session.subchannel_epoch() != initial_epoch {
             send_close(session, session_id, "control session dropped");
             return Err("control session dropped".to_string());
         }
@@ -792,7 +794,7 @@ async fn run_mirror_host_inner(
         let drop_fut = drop_notify.notified();
         tokio::pin!(drop_fut);
         drop_fut.as_mut().enable();
-        if session.control_epoch() != initial_epoch {
+        if session.subchannel_epoch() != initial_epoch {
             fatal_err = Some("control session dropped".to_string());
             break;
         }
@@ -822,7 +824,7 @@ async fn run_mirror_host_inner(
                 break;
             }
             _ = &mut drop_fut => {
-                if session.control_epoch() != initial_epoch {
+                if session.subchannel_epoch() != initial_epoch {
                     fatal_err = Some("control session dropped".to_string());
                     break;
                 }
@@ -907,6 +909,7 @@ async fn run_mirror_host_inner(
         }
     }
 
+    drop(hb_guard);
     let _ = tokio::time::timeout(TEARDOWN_SEND_TIMEOUT, async {
         send_close(session, session_id, "mirror stopped");
     })

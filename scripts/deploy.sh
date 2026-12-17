@@ -209,7 +209,7 @@ ps_quote() {
 win_ps() {
     local ps="$1" b64
     b64=$(printf '%s' "$ps" | LC_ALL=C iconv -f UTF-8 -t UTF-16LE | base64 | LC_ALL=C tr -d '\r\n')
-    ssh -n "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" 2>/dev/null | LC_ALL=C tr -d '\r'
+    ssh -n "${REMOTE_HOST}" "powershell -NoProfile -NonInteractive -EncodedCommand ${b64}" | LC_ALL=C tr -d '\r'
 }
 
 snapshot_protected_processes() {
@@ -526,7 +526,7 @@ deploy_mac() {
     elif [ -n "$RUN_ID" ]; then
         echo "==> Fetching macOS binary from GitHub Actions run ${RUN_ID}..."
         [ -f "$MAC_BIN" ] || gh run download "$RUN_ID" -n "tetherly-macos-arm64" -D "$TMP_DIR"
-        [ -f "$MAC_VIEWER" ] || gh run download "$RUN_ID" -n "tetherly-viewer-macos-arm64" -D "$TMP_DIR" || true
+        [ -f "$MAC_VIEWER" ] || gh run download "$RUN_ID" -n "tetherly-macos-arm64" -D "$TMP_DIR" || true
         [ -s "$TMP_DIR/SHA256SUMS" ] || gh run download "$RUN_ID" -n "tetherly-release-digests" -D "$TMP_DIR"
     else
         echo "==> Fetching macOS binary from GitHub Release ${TAG}..."

@@ -28,7 +28,9 @@ Exit code: 0 PASS, 1 FAIL, 2 not enough data / collection error.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
 import re
 import subprocess
 import sys
@@ -36,7 +38,6 @@ import time
 import urllib.request
 
 MAC_UI = "http://127.0.0.1:45716"
-WIN_HOST = "home-win"
 WIN_TRACE_PATH = "/api/v1/input/trace"
 WIN_HEALTH_PATH = "/api/v1/health"
 WIN_SYSTEM_PATH = "/api/v1/system"
@@ -69,21 +70,34 @@ def fetch_mac(path: str, token: str | None = None) -> dict:
         return json.loads(r.read().decode())
 
 
-def fetch_win(path: str) -> dict:
-    command = (
-        "powershell -NoProfile -Command \\\"$ProgressPreference='SilentlyContinue'; "
-        "$token=(Get-Content -Raw 'C:\\Users\\mango\\AppData\\Local\\tetherly\\api.token').Trim(); "
-        "$h=@{'X-Tetherly-Token'=$token}; "
-        f"Invoke-RestMethod -Uri http://127.0.0.1:45716{path} -Headers $h | ConvertTo-Json -Compress\\\""
+def fetch_win(path: str, remote_host: str, token_path: str | None = None) -> dict:
+    if token_path:
+        quoted = token_path.replace("'", "''")
+        ps_token = f"$tokenPath='{quoted}'; "
+    else:
+        ps_token = (
+            "$base = if ($env:TETHERLY_DATA_DIR) { $env:TETHERLY_DATA_DIR } "
+            "elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'tetherly' } "
+            "else { Join-Path $env:USERPROFILE 'AppData\\Local\\tetherly' }; "
+            "$tokenPath = Join-Path $base 'api.token'; "
+        )
+    ps_script = (
+        "$ProgressPreference='SilentlyContinue'; "
+        + ps_token
+        + "$token=(Get-Content -Raw -LiteralPath $tokenPath).Trim(); "
+        + "$h=@{'X-Tetherly-Token'=$token}; "
+        + f"Invoke-RestMethod -Uri 'http://127.0.0.1:45716{path}' -Headers $h | ConvertTo-Json -Compress"
     )
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    command = f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
     out = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=8", WIN_HOST, command],
+        ["ssh", "-o", "ConnectTimeout=8", remote_host, command],
         capture_output=True,
         text=True,
         timeout=30,
     )
     if out.returncode != 0:
-        raise RuntimeError(f"ssh {WIN_HOST} failed ({out.returncode}): {out.stderr.strip()}")
+        raise RuntimeError(f"ssh {remote_host} failed ({out.returncode}): {out.stderr.strip()}")
     return json.loads(out.stdout)
 
 
@@ -205,6 +219,16 @@ def main() -> int:
     ap.add_argument("--mac-trace", help="offline: saved Mac trace JSON")
     ap.add_argument("--win-trace", help="offline: saved Windows trace JSON")
     ap.add_argument("--since", type=int, help="offline: only entries at/after this ts_ms")
+    ap.add_argument(
+        "--remote-host",
+        default=os.environ.get("TETHERLY_REMOTE_HOST"),
+        help="SSH host alias for the Windows peer (required in live mode)",
+    )
+    ap.add_argument(
+        "--token-path",
+        default=os.environ.get("TETHERLY_WIN_TOKEN_PATH"),
+        help="Explicit Windows api.token path (otherwise resolved via TETHERLY_DATA_DIR / LOCALAPPDATA)",
+    )
     a = ap.parse_args()
 
     offline = bool(a.mac_trace or a.win_trace)
@@ -214,10 +238,12 @@ def main() -> int:
             win = load_file(a.win_trace) if a.win_trace else {"entries": []}
             since = a.since or 0
         else:
+            if not a.remote_host:
+                ap.error("--remote-host (or TETHERLY_REMOTE_HOST) is required in live mode")
             token = _read_token()
             mh = fetch_mac(WIN_HEALTH_PATH)
             ms = fetch_mac(WIN_SYSTEM_PATH, token)
-            wh = fetch_win(WIN_SYSTEM_PATH)
+            wh = fetch_win(WIN_SYSTEM_PATH, a.remote_host, a.token_path)
             print(f"Mac {mh.get('version')} pid {ms.get('pid')} | Windows {wh.get('version')} pid {wh.get('pid')}")
             since = int(time.time() * 1000)
             print(
@@ -228,7 +254,7 @@ def main() -> int:
                 print(f"  ...{left}s", flush=True)
                 time.sleep(min(5, left))
             mac = fetch_mac(WIN_TRACE_PATH, token)
-            win = fetch_win(WIN_TRACE_PATH)
+            win = fetch_win(WIN_TRACE_PATH, a.remote_host, a.token_path)
     except Exception as exc:  # collection only; analysis errors should surface
         print(f"COLLECT ERROR: {exc}", file=sys.stderr)
         return 2

@@ -8,6 +8,8 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 
+use crate::qr::{validate_relay_addr, validate_relay_token};
+
 use tetherly_core::{MemoryTrustStore, TrustFile};
 use tetherly_crypto::Identity;
 
@@ -98,19 +100,25 @@ impl SavedHost {
             .get("auto_connect")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
-        let relay_addr = obj
+        let relay_addr = match obj
             .get("relay_server")
             .or_else(|| obj.get("relay_addr"))
             .and_then(|x| x.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let relay_token = obj
+        {
+            Some(r) => Some(validate_relay_addr(r)?),
+            None => None,
+        };
+        let relay_token = match obj
             .get("relay_token")
             .and_then(|x| x.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        {
+            Some(t) => Some(validate_relay_token(t)?),
+            None => None,
+        };
 
         Ok(Self {
             id,
@@ -620,5 +628,32 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_host_rejects_invalid_relay_fields() {
+        let bad_url = r#"{
+            "id": "bad-1",
+            "name": "Bad",
+            "addrs": [],
+            "relay_server": "https://relay.example.com:45722"
+        }"#;
+        assert!(SavedHost::from_json_str(bad_url).is_err());
+
+        let bad_tok = r#"{
+            "id": "bad-2",
+            "name": "Bad",
+            "addrs": ["192.168.1.50"],
+            "relay_token": "-"
+        }"#;
+        assert!(SavedHost::from_json_str(bad_tok).is_err());
+
+        let bad_ws_tok = r#"{
+            "id": "bad-3",
+            "name": "Bad",
+            "addrs": ["192.168.1.50"],
+            "relay_token": "abc def"
+        }"#;
+        assert!(SavedHost::from_json_str(bad_ws_tok).is_err());
     }
 }

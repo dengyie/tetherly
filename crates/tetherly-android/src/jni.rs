@@ -18,6 +18,7 @@ use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use tetherly_core::NotifyPush;
 
+use crate::c_ffi::{MAX_MIRROR_ANNEX_B_BYTES, MAX_MIRROR_AUDIO_BYTES};
 use crate::client::{
     load_or_create_device_id, send_file_result_to_json, AndroidClient, RelayTarget, SessionHandle,
 };
@@ -50,17 +51,29 @@ fn read(env: &mut JNIEnv<'_>, s: &JString<'_>) -> String {
     }
 }
 
-fn read_bytes(env: &JNIEnv<'_>, arr: &JByteArray<'_>) -> Vec<u8> {
+fn read_bytes_bounded(env: &JNIEnv<'_>, arr: &JByteArray<'_>, max_bytes: usize) -> Option<Vec<u8>> {
     if arr.is_null() {
-        return Vec::new();
+        return None;
     }
-    match env.convert_byte_array(arr) {
-        Ok(v) => v,
+    let len = match env.get_array_length(arr) {
+        Ok(n) => n,
         Err(_) => {
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
             }
-            Vec::new()
+            return None;
+        }
+    };
+    if len <= 0 || (len as usize) > max_bytes {
+        return None;
+    }
+    match env.convert_byte_array(arr) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            None
         }
     }
 }
@@ -160,7 +173,9 @@ fn attach_multi_inner(
     let id_pk = client.id_pk();
     stop_all_subchannels();
     take_and_stop(&SESSION, |old| old.stop());
-    let handle = client.start_multi(addrs, pin_digits, false);
+    let handle = client
+        .start_multi_with_relay(addrs, None, pin_digits, false)
+        .map_err(|e| e.to_string())?;
     replace_handle(&SESSION, handle, |old| old.stop());
     {
         let mut id = LOCAL_ID.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,7 +211,9 @@ fn attach_host_inner(
     let id_pk = client.id_pk();
     stop_all_subchannels();
     take_and_stop(&SESSION, |old| old.stop());
-    let handle = client.start_multi_with_relay(addrs, relay, pin_digits, false);
+    let handle = client
+        .start_multi_with_relay(addrs, relay, pin_digits, false)
+        .map_err(|e| e.to_string())?;
     replace_handle(&SESSION, handle, |old| old.stop());
     {
         let mut id = LOCAL_ID.lock().unwrap_or_else(|e| e.into_inner());
@@ -531,7 +548,7 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeTakeReceivedFiles<'l
     })
 }
 
-/// Snapshot active and recent inbound file transfers as a JSON array (`"[]"` when empty).
+/// Snapshot active and recent inbound/outbound file transfers as a JSON array (`"[]"` when empty).
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeFileTransfersJson<'local>(
     mut env: JNIEnv<'local>,
@@ -545,7 +562,7 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeFileTransfersJson<'l
     })
 }
 
-/// Cancel an active inbound file transfer by `transfer_id`. Returns `JNI_TRUE` if cancelled.
+/// Cancel an active inbound or outbound file transfer by `transfer_id`. Returns `JNI_TRUE` if cancelled.
 #[no_mangle]
 pub extern "system" fn Java_app_tetherly_NativeBridge_nativeCancelFileTransfer<'local>(
     mut env: JNIEnv<'local>,
@@ -1072,7 +1089,9 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeMirrorPushH264<'loca
     annex_b: JByteArray<'local>,
 ) -> jboolean {
     jni_guard(JNI_FALSE, || {
-        let bytes = read_bytes(&env, &annex_b);
+        let Some(bytes) = read_bytes_bounded(&env, &annex_b, MAX_MIRROR_ANNEX_B_BYTES) else {
+            return JNI_FALSE;
+        };
         let ok = clone_mirror_host().is_some_and(|m| {
             m.push_h264_frame(
                 width.max(0) as u32,
@@ -1125,7 +1144,9 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeMirrorPushAudio<'loc
     pcm: JByteArray<'local>,
 ) -> jboolean {
     jni_guard(JNI_FALSE, || {
-        let bytes = read_bytes(&env, &pcm);
+        let Some(bytes) = read_bytes_bounded(&env, &pcm, MAX_MIRROR_AUDIO_BYTES) else {
+            return JNI_FALSE;
+        };
         let ok = clone_mirror_host().is_some_and(|m| {
             m.push_audio(
                 pts_us.max(0) as u64,
@@ -1223,4 +1244,46 @@ pub extern "system" fn Java_app_tetherly_NativeBridge_nativeRdSetAudioEnabled(
     jni_guard((), || {
         set_audio_enabled(enabled != 0);
     });
+}
+
+/// Drain inbound Desktop -> Mobile URL handoffs as a JSON array (`"[]"` when empty).
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeTakeHandoffs<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    jni_guard(JString::default(), || {
+        let json = clone_session()
+            .map(|h| h.take_handoffs_json())
+            .unwrap_or_else(|| "[]".to_string());
+        new_jstring(&mut env, &json)
+    })
+}
+
+/// Return the latest sanitized Desktop -> Mobile media playback snapshot as JSON, or `""` when unavailable.
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeMediaState<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    jni_guard(JString::default(), || {
+        let json = clone_session()
+            .map(|h| h.media_state_json())
+            .unwrap_or_default();
+        new_jstring(&mut env, &json)
+    })
+}
+
+/// Drain inbound Desktop -> Mobile locate request/stop events as a JSON array (`"[]"` when empty).
+#[no_mangle]
+pub extern "system" fn Java_app_tetherly_NativeBridge_nativeTakeLocateEvents<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    jni_guard(JString::default(), || {
+        let json = clone_session()
+            .map(|h| h.take_locate_events_json())
+            .unwrap_or_else(|| "[]".to_string());
+        new_jstring(&mut env, &json)
+    })
 }

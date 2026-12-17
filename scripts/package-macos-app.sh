@@ -117,7 +117,6 @@ elif [ -n "$FROM_RUN" ]; then
     # §212: digest-check like deploy.sh does — an unverified binary must not
     # reach /Applications just because it came from a different door.
     gh run download "$FROM_RUN" -n "tetherly-macos-arm64" -D "$TMP_CLEANUP"
-    gh run download "$FROM_RUN" -n "tetherly-viewer-macos-arm64" -D "$TMP_CLEANUP" || true
     gh run download "$FROM_RUN" -n "tetherly-release-digests" -D "$TMP_CLEANUP" || true
     BINARY_PATH="$TMP_CLEANUP/tetherly-macos-arm64"
     [ -f "$TMP_CLEANUP/tetherly-viewer-macos-arm64" ] && VIEWER_PATH="$TMP_CLEANUP/tetherly-viewer-macos-arm64"
