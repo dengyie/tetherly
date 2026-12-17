@@ -46,6 +46,7 @@ build_staticlib() {
 
     echo "==> Building tetherly-android staticlib for $target..."
     cargo rustc --manifest-path "$REPO_ROOT/Cargo.toml" \
+        --locked \
         --release \
         --target "$target" \
         -p tetherly-android \
@@ -56,6 +57,11 @@ build_staticlib() {
         echo "Error: expected staticlib at $lib_path" >&2
         exit 1
     fi
+
+    bash "$REPO_ROOT/scripts/verify-mobile-cabi.sh" \
+        "$REPO_ROOT/crates/tetherly-android/include/tetherly_mobile.h" \
+        "$lib_path" \
+        56
 }
 
 cd "$REPO_ROOT"

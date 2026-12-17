@@ -2,6 +2,7 @@
 //! QR pairing URI parser (`tetherly://pair?addrs=...&port=...&pin=...&name=...`).
 
 use tetherly_core::pin::parse_pin;
+use tetherly_net::relay::RelayEndpoint;
 
 const DEFAULT_CONTROL_PORT: u16 = 45717;
 
@@ -19,6 +20,15 @@ pub struct PairUri {
 impl PairUri {
     /// Convert a parsed pairing URI into the Frozen Contract #1 JSON object.
     pub fn to_json_value(&self) -> serde_json::Value {
+        let relay_is_tls = self
+            .relay_addr
+            .as_deref()
+            .and_then(|raw| RelayEndpoint::parse(raw).ok())
+            .is_some_and(|ep| matches!(ep, RelayEndpoint::Tls { .. }));
+        let has_relay_token = self
+            .relay_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
         serde_json::json!({
             "ok": true,
             "addrs": self.addrs,
@@ -27,6 +37,8 @@ impl PairUri {
             "name": self.name.as_deref().unwrap_or(""),
             "relay_server": self.relay_addr.as_deref().unwrap_or(""),
             "relay_token": self.relay_token.as_deref().unwrap_or(""),
+            "has_relay_token": has_relay_token,
+            "relay_is_tls": relay_is_tls,
             "device_id": self.device_id.as_deref().unwrap_or(""),
             "error": ""
         })
@@ -42,10 +54,42 @@ impl PairUri {
             "name": "",
             "relay_server": "",
             "relay_token": "",
+            "has_relay_token": false,
+            "relay_is_tls": false,
             "device_id": "",
             "error": err
         })
     }
+}
+
+/// Validate a relay server endpoint using [`RelayEndpoint::parse`], returning
+/// the trimmed endpoint string.
+pub(crate) fn validate_relay_addr(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("relay address contains invalid whitespace or control characters".to_string());
+    }
+    RelayEndpoint::parse(trimmed)
+        .map_err(|e| format!("invalid relay endpoint '{trimmed}': {e}"))?;
+    Ok(trimmed.to_string())
+}
+
+/// Validate a relay bearer token (non-empty printable ASCII graphic bytes, max 128, not `"-"`).
+pub(crate) fn validate_relay_token(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("relay_token must not be empty".to_string());
+    }
+    if trimmed == "-" {
+        return Err("relay_token cannot be '-'".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("relay_token exceeds 128 bytes".to_string());
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("relay_token must contain only printable ASCII graphic bytes".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 fn decode_hex_nibble(b: u8) -> Option<u8> {
@@ -177,13 +221,7 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
             "relay" | "relay_server" | "relay_addr" => {
                 let r = val.trim();
                 if !r.is_empty() {
-                    if r.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                        return Err(
-                            "relay address contains invalid whitespace or control characters"
-                                .to_string(),
-                        );
-                    }
-                    relay_addr = Some(r.to_string());
+                    relay_addr = Some(validate_relay_addr(r)?);
                 }
             }
             "device_id" => {
@@ -195,7 +233,7 @@ pub fn parse_pair_uri(raw: &str) -> Result<PairUri, String> {
             "relay_token" => {
                 let t = val.trim();
                 if !t.is_empty() {
-                    relay_token = Some(t.to_string());
+                    relay_token = Some(validate_relay_token(t)?);
                 }
             }
             _ => {}
@@ -263,6 +301,8 @@ mod tests {
         let json = parsed.to_json_value();
         assert_eq!(json["relay_server"], "relay.example.com:45721");
         assert_eq!(json["relay_token"], "tok+1/2");
+        assert_eq!(json["has_relay_token"], true);
+        assert_eq!(json["relay_is_tls"], false);
         assert_eq!(json["device_id"], "tdev_abc");
     }
 
@@ -277,6 +317,30 @@ mod tests {
             Some("relay+tls://relay.example.com:45722")
         );
         assert_eq!(parsed.device_id.as_deref(), Some("tdev_tls"));
+        let json = parsed.to_json_value();
+        assert_eq!(json["has_relay_token"], false);
+        assert_eq!(json["relay_is_tls"], true);
+    }
+
+    #[test]
+    fn rejects_invalid_relay_endpoint_or_token() {
+        assert!(
+            parse_pair_uri("tetherly://pair?relay=https%3A%2F%2Frelay.example.com%3A45722")
+                .is_err()
+        );
+        assert!(parse_pair_uri("tetherly://pair?relay=relay.example.com%3A45721%2Fpath").is_err());
+        assert!(parse_pair_uri("tetherly://pair?relay=::1:45721").is_err());
+        assert!(parse_pair_uri("tetherly://pair?relay=relay.example.com%3A0").is_err());
+        assert!(parse_pair_uri("tetherly://pair?addrs=1.2.3.4&relay_token=-").is_err());
+        assert!(parse_pair_uri("tetherly://pair?addrs=1.2.3.4&relay_token=bad%20token").is_err());
+        let long_tok = "a".repeat(129);
+        assert!(parse_pair_uri(&format!(
+            "tetherly://pair?addrs=1.2.3.4&relay_token={long_tok}"
+        ))
+        .is_err());
+        let err = PairUri::error_json("bad");
+        assert_eq!(err["has_relay_token"], false);
+        assert_eq!(err["relay_is_tls"], false);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Canonical C-ABI (`tetherly_mobile.h`) for iOS / Swift and other native hosts.
-//! Matches all 53 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
+//! Matches all 56 `extern "C"` functions and `TetherlyBytes` in `include/tetherly_mobile.h`.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -19,8 +19,8 @@ use crate::qr::{parse_pair_uri, PairUri};
 use crate::rd_viewer::{set_audio_enabled, RemoteViewerHandle, RD_IDLE};
 use crate::store::{delete_host, load_hosts, upsert_host, SavedHost};
 
-const MAX_MIRROR_ANNEX_B_BYTES: usize = 16 * 1024 * 1024;
-const MAX_MIRROR_AUDIO_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MIRROR_ANNEX_B_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_MIRROR_AUDIO_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct InitConfig {
@@ -356,7 +356,9 @@ pub extern "C" fn tetherly_attach_host(
                 .with_host_id(&host.id);
                 stop_all_subchannels();
                 take_and_stop(&SESSION, |old| old.stop());
-                let handle = client.start_multi_with_relay(addrs, relay, pin_digits, false);
+                let handle = client
+                    .start_multi_with_relay(addrs, relay, pin_digits, false)
+                    .map_err(|e| e.to_string())?;
                 replace_handle(&SESSION, handle, |old| old.stop());
                 Ok(())
             })();
@@ -481,7 +483,7 @@ pub extern "C" fn tetherly_on_network_changed() {
     );
 }
 
-/// Snapshot active and recent inbound file transfers as a JSON array (`"[]"` when empty).
+/// Snapshot active and recent inbound/outbound file transfers as a JSON array (`"[]"` when empty).
 #[no_mangle]
 pub extern "C" fn tetherly_file_transfers_json() -> *mut c_char {
     ffi_guard(
@@ -495,7 +497,7 @@ pub extern "C" fn tetherly_file_transfers_json() -> *mut c_char {
     )
 }
 
-/// Cancel an active inbound file transfer by `transfer_id`. Returns `true` if cancelled.
+/// Cancel an active inbound or outbound file transfer by `transfer_id`. Returns `true` if cancelled.
 #[no_mangle]
 pub extern "C" fn tetherly_cancel_file_transfer(transfer_id: *const c_char) -> bool {
     ffi_guard(
@@ -1069,6 +1071,48 @@ pub extern "C" fn tetherly_rd_set_audio_enabled(enabled: bool) {
     );
 }
 
+/// Drain inbound Desktop -> Mobile URL handoffs as a JSON array (`"[]"` when empty).
+#[no_mangle]
+pub extern "C" fn tetherly_take_handoffs_json() -> *mut c_char {
+    ffi_guard(
+        || string_to_c("[]"),
+        || {
+            let json = clone_session()
+                .map(|h| h.take_handoffs_json())
+                .unwrap_or_else(|| "[]".to_string());
+            string_to_c(&json)
+        },
+    )
+}
+
+/// Return the latest sanitized Desktop -> Mobile media playback snapshot as JSON, or `""` when unavailable.
+#[no_mangle]
+pub extern "C" fn tetherly_media_state_json() -> *mut c_char {
+    ffi_guard(
+        || string_to_c(""),
+        || {
+            let json = clone_session()
+                .map(|h| h.media_state_json())
+                .unwrap_or_default();
+            string_to_c(&json)
+        },
+    )
+}
+
+/// Drain inbound Desktop -> Mobile locate request/stop events as a JSON array (`"[]"` when empty).
+#[no_mangle]
+pub extern "C" fn tetherly_take_locate_events_json() -> *mut c_char {
+    ffi_guard(
+        || string_to_c("[]"),
+        || {
+            let json = clone_session()
+                .map(|h| h.take_locate_events_json())
+                .unwrap_or_else(|| "[]".to_string());
+            string_to_c(&json)
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,6 +1153,9 @@ mod tests {
         assert_eq!(take_c_str(tetherly_list_hosts()), "[]");
         assert_eq!(take_c_str(tetherly_take_received_files_json()), "");
         assert_eq!(take_c_str(tetherly_file_transfers_json()), "[]");
+        assert_eq!(take_c_str(tetherly_take_handoffs_json()), "[]");
+        assert_eq!(take_c_str(tetherly_media_state_json()), "");
+        assert_eq!(take_c_str(tetherly_take_locate_events_json()), "[]");
         assert_eq!(tetherly_rtt_ms(), -1);
         tetherly_on_network_changed();
         assert!(!tetherly_cancel_file_transfer(ptr::null()));

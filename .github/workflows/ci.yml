@@ -63,13 +63,20 @@ jobs:
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: test
         run: cargo test --workspace --locked
       - name: check tetherly-shell
         run: cargo check --manifest-path client/src-tauri/Cargo.toml --locked
       - name: test tetherly-shell
         run: cargo test --manifest-path client/src-tauri/Cargo.toml --locked
+      - name: clippy tetherly-shell
+        run: cargo clippy --manifest-path client/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - name: lint shell scripts
+        run: |
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
 
   android:
     runs-on: ubuntu-latest
@@ -85,7 +92,7 @@ jobs:
           cargo install cargo-ndk --locked --version "=${CARGO_NDK_VERSION}"
           cargo ndk --version
       - name: build native .so (arm64-v8a)
-        run: cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p tetherly-android --release
+        run: cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p tetherly-android --release --locked
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -117,16 +124,7 @@ jobs:
           rustup target add aarch64-apple-ios-sim
           cargo rustc --target aarch64-apple-ios-sim -p tetherly-android --lib --locked -- --crate-type=staticlib
           LIB_PATH="target/aarch64-apple-ios-sim/debug/libtetherly_android.a"
-          test -f "$LIB_PATH"
-          HEADER_SYMS="$(grep -oE '\btetherly_[a-z0-9_]+\(' crates/tetherly-android/include/tetherly_mobile.h | tr -d '(' | sort -u)"
-          HEADER_COUNT="$(echo "$HEADER_SYMS" | wc -l | tr -d ' ')"
-          test "$HEADER_COUNT" -eq 53
-          HOST_TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
-          LLVM_NM="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/llvm-nm"
-          EXPORTED_SYMS="$("$LLVM_NM" --extern-only --defined-only "$LIB_PATH")"
-          for sym in $HEADER_SYMS; do
-            echo "$EXPORTED_SYMS" | grep -qE "[[:space:]]_?${sym}$" || { echo "Missing C-ABI symbol: $sym"; exit 1; }
-          done
+          bash scripts/verify-mobile-cabi.sh crates/tetherly-android/include/tetherly_mobile.h "$LIB_PATH" 56
       - name: run TetherlyIOSCore Swift unit tests
         run: swift test --package-path ios/TetherlyIOSCore
       - name: build TetherlyIOS Swift package for iOS Simulator

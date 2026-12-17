@@ -565,8 +565,8 @@ async fn run_viewer(
     initial_encoder: ControlMsg,
     mut ctl_rx: mpsc::Receiver<ControlMsg>,
 ) {
-    let initial_epoch = session.control_epoch();
-    let drop_notify = session.session_drop_notify();
+    let initial_epoch = session.subchannel_epoch();
+    let drop_notify = session.subchannel_reset_notify();
 
     let req = RemoteSessionRequestFrame {
         session_id: session_id.clone(),
@@ -602,7 +602,7 @@ async fn run_viewer(
     let drop_fut = drop_notify.notified();
     tokio::pin!(drop_fut);
     drop_fut.as_mut().enable();
-    if session.control_epoch() != initial_epoch {
+    if session.subchannel_epoch() != initial_epoch {
         set_viewer_error(&shared, "control session dropped");
         return;
     }
@@ -628,6 +628,7 @@ async fn run_viewer(
         set_viewer_error(&shared, format!("remote session rejected: {reason}"));
         return;
     }
+    let hb_guard = session.enter_remote_session(&session_id);
     *shared.screen_size.lock().unwrap_or_else(|e| e.into_inner()) =
         (resp.screen_width, resp.screen_height);
 
@@ -668,7 +669,7 @@ async fn run_viewer(
     let drop_fut = drop_notify.notified();
     tokio::pin!(drop_fut);
     drop_fut.as_mut().enable();
-    if session.control_epoch() != initial_epoch {
+    if session.subchannel_epoch() != initial_epoch {
         set_viewer_error(&shared, "control session dropped");
         return;
     }
@@ -726,7 +727,7 @@ async fn run_viewer(
     let drop_fut = drop_notify.notified();
     tokio::pin!(drop_fut);
     drop_fut.as_mut().enable();
-    if session.control_epoch() != initial_epoch {
+    if session.subchannel_epoch() != initial_epoch {
         set_viewer_error(&shared, "control session dropped");
         teardown(&session, &session_id, Some(&mut screen_sess), None, 1).await;
         return;
@@ -841,7 +842,7 @@ async fn run_viewer(
         let drop_fut = drop_notify.notified();
         tokio::pin!(drop_fut);
         drop_fut.as_mut().enable();
-        if session.control_epoch() != initial_epoch {
+        if session.subchannel_epoch() != initial_epoch {
             fatal_err = Some("control session dropped".to_string());
             break;
         }
@@ -871,7 +872,7 @@ async fn run_viewer(
                 break;
             }
             _ = &mut drop_fut => {
-                if session.control_epoch() != initial_epoch {
+                if session.subchannel_epoch() != initial_epoch {
                     fatal_err = Some("control session dropped".to_string());
                     break;
                 }
@@ -959,6 +960,7 @@ async fn run_viewer(
         }
     }
 
+    drop(hb_guard);
     teardown(
         &session,
         &session_id,
@@ -1069,11 +1071,17 @@ async fn deliver_screen_frame(
     }
     if gap || overflow_keyframe {
         if let Ok(kf) = ControlMsg::KeyframeRequest.to_frame() {
-            let _ = screen_sess.send_bounded(kf).await;
+            screen_sess
+                .send_bounded(kf)
+                .await
+                .map_err(|e| format!("keyframe request send failed: {e}"))?;
         }
     }
     if let Ok(ack) = (ControlMsg::Ack { seq: sf.seq }).to_frame() {
-        let _ = screen_sess.send_bounded(ack).await;
+        screen_sess
+            .send_bounded(ack)
+            .await
+            .map_err(|e| format!("screen ack send failed: {e}"))?;
     }
     Ok(())
 }

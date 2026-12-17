@@ -48,7 +48,7 @@ fi
 
 for tool in xcodebuild xcodegen zip; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "Error: $tool not found. Install Xcode / XcodeGen (`brew install xcodegen`)." >&2
+        echo "Error: $tool not found. Install Xcode / XcodeGen (brew install xcodegen)." >&2
         exit 1
     fi
 done
