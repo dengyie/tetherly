@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -72,6 +73,8 @@ object AndroidUpdateLogic {
     const val APK_ASSET_NAME = "tetherly-android-arm64-v8a.apk"
     const val SHA256SUMS_NAME = "SHA256SUMS"
     const val CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
+    const val MAX_TEXT_RESPONSE_BYTES = 1 * 1024 * 1024 // 1 MiB
+    const val MAX_APK_DOWNLOAD_BYTES = 256L * 1024L * 1024L // 256 MiB
 
     private val ALLOWED_HOSTS = setOf(
         "api.github.com",
@@ -262,6 +265,8 @@ internal class AndroidUpdateEngine(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val checkIntervalMs: Long = AndroidUpdateLogic.CHECK_INTERVAL_MS,
     private val checkUrl: String = "https://api.github.com/repos/${AndroidUpdateLogic.REPO}/releases/latest",
+    private val maxTextResponseBytes: Int = AndroidUpdateLogic.MAX_TEXT_RESPONSE_BYTES,
+    private val maxApkDownloadBytes: Long = AndroidUpdateLogic.MAX_APK_DOWNLOAD_BYTES,
 ) {
     private val _state = MutableStateFlow(AndroidUpdateUiState())
     val state: StateFlow<AndroidUpdateUiState> = _state.asStateFlow()
@@ -379,7 +384,7 @@ internal class AndroidUpdateEngine(
 
                 val now = clockMs()
                 if (opened.code == 304 && cachedMeta != null) {
-                    val nextPhase = evaluateMetaPhase(updatesDir, currentVer, cachedMeta)
+                    val nextPhase = evaluateMetaPhase(updatesDir, currentVer, cachedMeta, gen)
                     updateStateIfCurrent(gen) { state ->
                         writeLastCheckedMs(now)
                         state.copy(phase = nextPhase, lastCheckedMs = now)
@@ -398,7 +403,7 @@ internal class AndroidUpdateEngine(
                     return@launch
                 }
                 val etag = opened.header("ETag")
-                val body = opened.bodyStream().bufferedReader().use { it.readText() }
+                val body = readBoundedText(opened, gen)
                 ensureCurrent(gen)
 
                 val meta = AndroidUpdateLogic.parseReleaseJson(body)
@@ -412,7 +417,7 @@ internal class AndroidUpdateEngine(
                     }
                     return@launch
                 }
-                val nextPhase = evaluateMetaPhase(updatesDir, currentVer, meta)
+                val nextPhase = evaluateMetaPhase(updatesDir, currentVer, meta, gen)
                 updateStateIfCurrent(gen) { state ->
                     if (!etag.isNullOrBlank()) {
                         writeEtag(etag)
@@ -504,6 +509,9 @@ internal class AndroidUpdateEngine(
                 try {
                     setCloseHook(gen) { conn.close() }
                     val expectedContentLength = conn.contentLength.takeIf { it > 0 } ?: apkAsset.size
+                    if (expectedContentLength > maxApkDownloadBytes) {
+                        throw IOException("安装包大小超过 ${maxApkDownloadBytes / (1024L * 1024L)} MB 上限")
+                    }
                     val total = expectedContentLength
                     var downloaded = 0L
                     var lastEmitAt = 0L
@@ -516,6 +524,9 @@ internal class AndroidUpdateEngine(
                                 ensureCurrent(gen)
                                 if (read < 0) break
                                 if (read == 0) continue
+                                if (downloaded + read > maxApkDownloadBytes) {
+                                    throw IOException("安装包下载超过 ${maxApkDownloadBytes / (1024L * 1024L)} MB 上限")
+                                }
                                 digest.update(buf, 0, read)
                                 output.write(buf, 0, read)
                                 downloaded += read
@@ -661,7 +672,9 @@ internal class AndroidUpdateEngine(
         updatesDir: File,
         currentVer: String,
         meta: AndroidReleaseMeta,
+        gen: Long,
     ): AndroidUpdatePhase {
+        ensureCurrent(gen)
         if (!AndroidUpdateLogic.isNewerVersion(currentVer, meta.version)) {
             return AndroidUpdatePhase.UpToDate(meta.tag)
         }
@@ -670,7 +683,7 @@ internal class AndroidUpdateEngine(
         if (AndroidUpdateLogic.validateInstallableApkFile(cached) == null &&
             meta.apkAsset != null &&
             cached.length() == meta.apkAsset.size &&
-            verifyCachedApkWithSidecar(cached, sidecar)
+            verifyCachedApkWithSidecar(cached, sidecar, gen)
         ) {
             return AndroidUpdatePhase.ReadyToInstall(meta, cached)
         }
@@ -687,7 +700,8 @@ internal class AndroidUpdateEngine(
     private fun digestSidecarFile(apkFile: File): File =
         File(apkFile.parentFile, "${apkFile.name}.sha256")
 
-    private fun verifyCachedApkWithSidecar(apkFile: File, sidecarFile: File): Boolean {
+    private fun verifyCachedApkWithSidecar(apkFile: File, sidecarFile: File, gen: Long): Boolean {
+        ensureCurrent(gen)
         if (!sidecarFile.exists() || !sidecarFile.isFile) return false
         val expected = try {
             sidecarFile.readText(Charsets.UTF_8).trim().lowercase()
@@ -698,19 +712,27 @@ internal class AndroidUpdateEngine(
             return false
         }
         val actual = try {
-            computeFileSha256Hex(apkFile)
+            computeFileSha256Hex(apkFile, gen)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             return false
         }
         return actual.equals(expected, ignoreCase = true)
     }
 
-    private fun computeFileSha256Hex(file: File): String {
+    internal fun computeFileSha256Hex(
+        file: File,
+        gen: Long,
+        onChunk: () -> Unit = { ensureCurrent(gen) },
+    ): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(32 * 1024)
         FileInputStream(file).use { input ->
             while (true) {
+                onChunk()
                 val read = input.read(buf)
+                onChunk()
                 if (read < 0) break
                 if (read > 0) digest.update(buf, 0, read)
             }
@@ -730,12 +752,36 @@ internal class AndroidUpdateEngine(
         }
     }
 
+    private fun readBoundedText(resp: UpdateHttpResponse, gen: Long): String {
+        ensureCurrent(gen)
+        if (resp.contentLength > maxTextResponseBytes) {
+            throw IOException("文本响应超过 ${maxTextResponseBytes / 1024} KB 上限")
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8 * 1024)
+        var total = 0
+        resp.bodyStream().use { input ->
+            while (true) {
+                ensureCurrent(gen)
+                val read = input.read(buf)
+                ensureCurrent(gen)
+                if (read < 0) break
+                if (read == 0) continue
+                total += read
+                if (total > maxTextResponseBytes) {
+                    throw IOException("文本响应超过 ${maxTextResponseBytes / 1024} KB 上限")
+                }
+                out.write(buf, 0, read)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun downloadSmallText(urlStr: String, ver: String, gen: Long): String {
         val conn = openRedirectSafeConnection(urlStr, ver, gen)
         setCloseHook(gen) { conn.close() }
         return try {
-            ensureCurrent(gen)
-            conn.bodyStream().bufferedReader().use { it.readText() }
+            readBoundedText(conn, gen)
         } finally {
             setCloseHook(gen, null)
             try {

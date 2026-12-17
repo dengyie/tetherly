@@ -460,13 +460,9 @@ class TetherlyProService : ITetherlyProService.Stub {
 
     override fun setClipboardText(text: String?): Boolean {
         val str = text ?: return false
-        if (str.isEmpty()) return false
+        if (str.isEmpty() || destroyed) return false
         val ctx = resolveDisplayManagerContext(hostContext) ?: return false
-        val targetLooper = try {
-            Looper.getMainLooper()
-        } catch (_: Throwable) {
-            null
-        } ?: clipboardThread.looper ?: return false
+        val targetLooper = clipboardThread.looper ?: return false
         if (Looper.myLooper() == targetLooper) {
             return applyPrimaryClip(ctx, str)
         }

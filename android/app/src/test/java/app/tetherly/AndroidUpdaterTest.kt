@@ -721,6 +721,8 @@ class AndroidUpdaterTest {
         transport: UpdateHttpTransport,
         currentVersion: String,
         clockMs: () -> Long = { System.currentTimeMillis() },
+        maxTextResponseBytes: Int = AndroidUpdateLogic.MAX_TEXT_RESPONSE_BYTES,
+        maxApkDownloadBytes: Long = AndroidUpdateLogic.MAX_APK_DOWNLOAD_BYTES,
     ): AndroidUpdateEngine {
         var etag = ""
         var lastChecked = 0L
@@ -734,6 +736,8 @@ class AndroidUpdaterTest {
             transport = transport,
             clockMs = clockMs,
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            maxTextResponseBytes = maxTextResponseBytes,
+            maxApkDownloadBytes = maxApkDownloadBytes,
         )
     }
 
@@ -806,5 +810,109 @@ class AndroidUpdaterTest {
             it.name.endsWith(".part") || it.name.endsWith(".apk") || it.name.endsWith(".sha256")
         }.orEmpty()
         assertTrue("expected no .part/.apk/.sha256 files left in $dir, found: $left", left.isEmpty())
+    }
+
+    @Test
+    fun enforcesBoundedTextReadsBoundedApkDownloadsAndCancelDuringCachedSha256() = runBlocking {
+        assertEquals(1 * 1024 * 1024, AndroidUpdateLogic.MAX_TEXT_RESPONSE_BYTES)
+        assertEquals(256L * 1024L * 1024L, AndroidUpdateLogic.MAX_APK_DOWNLOAD_BYTES)
+
+        val updatesDir = Files.createTempDirectory("tetherly-upd-bounds").toFile()
+        try {
+            // 1. Oversized release JSON rejected without OOM.
+            val hugeJson = "{ \"padding\": \"" + "x".repeat(4096) + "\" }"
+            val jsonCapEngine = newEngine(
+                updatesDir = updatesDir,
+                transport = FakeTransport { _, _ -> textResponse(200, hugeJson) },
+                currentVersion = "0.6.13",
+                maxTextResponseBytes = 512,
+            )
+            jsonCapEngine.checkForUpdate(force = true)!!.join()
+            assertTrue(jsonCapEngine.state.value.phase is AndroidUpdatePhase.Error)
+
+            // 2. Oversized SHA256SUMS rejected cleanly.
+            val meta = sampleRelease("v0.6.14", 1024L)
+            val hugeSums = "# " + "a".repeat(2048)
+            val sumsCapEngine = newEngine(
+                updatesDir = updatesDir,
+                transport = FakeTransport { url, _ ->
+                    if (url == meta.sha256Asset!!.downloadUrl) {
+                        textResponse(200, hugeSums)
+                    } else {
+                        error("unexpected $url")
+                    }
+                },
+                currentVersion = "0.6.13",
+                maxTextResponseBytes = 512,
+            )
+            sumsCapEngine.downloadAndInstall(meta)!!.join()
+            assertTrue(sumsCapEngine.state.value.phase is AndroidUpdatePhase.Error)
+            assertNoTempOrApkFiles(updatesDir)
+
+            // 3. Unknown-length chunked APK stream exceeding cap aborts and cleans .part.
+            val unknownLenMeta = sampleRelease("v0.6.14", 0L)
+            val payload = ByteArray(4096) { 0x5A }
+            val sumsText = "${sha256Hex(payload)}  ${AndroidUpdateLogic.APK_ASSET_NAME}\n"
+            val apkCapEngine = newEngine(
+                updatesDir = updatesDir,
+                transport = FakeTransport { url, _ ->
+                    when (url) {
+                        unknownLenMeta.sha256Asset!!.downloadUrl -> textResponse(200, sumsText)
+                        unknownLenMeta.apkAsset!!.downloadUrl -> UpdateHttpResponse(
+                            code = 200,
+                            contentLength = -1L,
+                            headers = emptyMap(),
+                            bodyStream = { ByteArrayInputStream(payload) },
+                            close = {},
+                        )
+                        else -> error("unexpected $url")
+                    }
+                },
+                currentVersion = "0.6.13",
+                maxApkDownloadBytes = 2048L,
+            )
+            apkCapEngine.downloadAndInstall(unknownLenMeta)!!.join()
+            assertTrue(apkCapEngine.state.value.phase is AndroidUpdatePhase.Error)
+            assertNoTempOrApkFiles(updatesDir)
+
+            // 4. Cancellation during cached APK SHA-256 verification (computeFileSha256Hex) aborts via ensureCurrent(gen).
+            val cachedSize = 96 * 1024
+            val cachedApk = File(updatesDir, "tetherly-v0.6.14.apk").apply {
+                writeBytes(ByteArray(cachedSize) { 1 })
+            }
+            File(updatesDir, "${cachedApk.name}.sha256").writeText(sha256Hex(cachedApk.readBytes()) + "\n")
+            val releaseMetaJson = sampleReleaseJson("v0.6.14", cachedSize.toLong())
+            val cancelCheckEngine = AndroidUpdateEngine(
+                updatesDirProvider = { updatesDir },
+                currentVersionProvider = { "0.6.13" },
+                readEtag = { "" },
+                writeEtag = {},
+                readLastCheckedMs = { 0L },
+                writeLastCheckedMs = {},
+                transport = FakeTransport { _, _ -> textResponse(200, releaseMetaJson) },
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            )
+            var chunkCount = 0
+            var cancelledDuringHash = false
+            try {
+                cancelCheckEngine.computeFileSha256Hex(cachedApk, gen = 0L) {
+                    chunkCount++
+                    if (chunkCount >= 2) {
+                        throw kotlinx.coroutines.CancellationException("cancelled mid-hash")
+                    }
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                cancelledDuringHash = true
+            }
+            assertTrue("computeFileSha256Hex must check cancellation on each chunk", cancelledDuringHash)
+            assertEquals(2, chunkCount)
+
+            val checkJob = cancelCheckEngine.checkForUpdate(force = true)!!
+            cancelCheckEngine.cancel()
+            checkJob.join()
+            assertEquals(AndroidUpdatePhase.Idle, cancelCheckEngine.state.value.phase)
+        } finally {
+            updatesDir.deleteRecursively()
+        }
     }
 }

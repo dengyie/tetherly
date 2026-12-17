@@ -369,4 +369,59 @@ class MainScreenPolicyTest {
         assertNull(TetherlyProService.parseResolvedComponent("   "))
         assertNull(TetherlyProService.parseResolvedComponent("com.bad/pkg;rm -rf /"))
     }
+
+    @Test
+    fun relaySecurityPolicyDetectsTokenPlaintextAndConfirmationRequirements() {
+        assertFalse(RelaySecurityPolicy.hasRelayToken(null))
+        assertFalse(RelaySecurityPolicy.hasRelayToken("   "))
+        assertTrue(RelaySecurityPolicy.hasRelayToken("secret-tok"))
+
+        assertTrue(RelaySecurityPolicy.isTlsRelay("relay+tls://relay.example.com:45722"))
+        assertTrue(RelaySecurityPolicy.isTlsRelay("  RELAY+TLS://relay.example.com:45722 "))
+        assertFalse(RelaySecurityPolicy.isTlsRelay("relay.example.com:45721"))
+
+        assertFalse(RelaySecurityPolicy.isPlaintextRelay(null))
+        assertFalse(RelaySecurityPolicy.isPlaintextRelay(""))
+        assertFalse(RelaySecurityPolicy.isPlaintextRelay("relay+tls://relay.example.com:45722"))
+        assertTrue(RelaySecurityPolicy.isPlaintextRelay("relay.example.com:45721"))
+
+        val safeTlsUri = PairUriResult(
+            ok = true,
+            addrs = listOf("192.168.1.2"),
+            port = 45717,
+            pin = "12345678",
+            name = "Desk",
+            relayServer = "relay+tls://relay.example.com:45722",
+            relayToken = null,
+            error = "",
+        )
+        assertFalse(RelaySecurityPolicy.shouldRequirePairConfirmation(safeTlsUri))
+
+        assertTrue(
+            RelaySecurityPolicy.shouldRequirePairConfirmation(
+                safeTlsUri.copy(relayToken = "shared-token"),
+            ),
+        )
+        assertTrue(
+            RelaySecurityPolicy.shouldRequirePairConfirmation(
+                safeTlsUri.copy(relayServer = "relay.example.com:45721", relayToken = null),
+            ),
+        )
+    }
+
+    @Test
+    fun virtualDisplayFallbackPolicyReportsFallbackWhenProEngineDisconnected() {
+        assertEquals(
+            VirtualDisplayLaunchMode.VIRTUAL_DISPLAY,
+            VirtualDisplayFallbackPolicy.evaluate(proVirtualDisplayMode = true, proServiceBound = true),
+        )
+        assertEquals(
+            VirtualDisplayLaunchMode.FALLBACK_STANDARD,
+            VirtualDisplayFallbackPolicy.evaluate(proVirtualDisplayMode = true, proServiceBound = false),
+        )
+        assertEquals(
+            VirtualDisplayLaunchMode.STANDARD,
+            VirtualDisplayFallbackPolicy.evaluate(proVirtualDisplayMode = false, proServiceBound = false),
+        )
+    }
 }

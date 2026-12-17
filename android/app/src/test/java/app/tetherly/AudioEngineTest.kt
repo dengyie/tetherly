@@ -220,4 +220,68 @@ class AudioEngineTest {
         assertTrue(player.shouldPlayNow())
         player.release()
     }
+
+    @Test
+    fun remoteAudioPlayerRetriesAudioFocusAfterCooldownAndRecoversFromFailures() {
+        var now = 1_000L
+        val player = RemoteAudioPlayer().apply {
+            clockMs = { now }
+        }
+
+        assertTrue(player.beginAudioFocusAttempt(now))
+        // Transient request failure resets focusAttempted and starts 2s cooldown.
+        player.applyAudioFocusRequestResult(AudioManager.AUDIOFOCUS_REQUEST_FAILED, now)
+        assertFalse(player.shouldPlayNow())
+
+        // Inside 2s cooldown -> blocked from hammering AudioManager.
+        now += 1_999L
+        assertFalse(player.beginAudioFocusAttempt(now))
+
+        // After 2s cooldown -> allowed again and granted restores playback.
+        now += 1L
+        assertTrue(player.beginAudioFocusAttempt(now))
+        player.applyAudioFocusRequestResult(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, now)
+        assertTrue(player.shouldPlayNow())
+
+        // Exception path via recordAudioFocusFailure also resets attempt and honors cooldown.
+        // AUDIOFOCUS_LOSS requires an explicit resume() before re-attempting focus.
+        player.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertFalse(player.beginAudioFocusAttempt(now))
+        player.resume()
+        assertTrue(player.beginAudioFocusAttempt(now))
+        player.recordAudioFocusFailure(now)
+        assertFalse(player.shouldPlayNow())
+        assertFalse(player.beginAudioFocusAttempt(now + 500L))
+        assertTrue(player.beginAudioFocusAttempt(now + RemoteAudioPlayer.FOCUS_RETRY_COOLDOWN_MS))
+
+        // Explicit resume() clears cooldown immediately.
+        player.recordAudioFocusFailure(now + 5_000L)
+        assertFalse(player.beginAudioFocusAttempt(now + 5_500L))
+        player.resume()
+        assertTrue(player.beginAudioFocusAttempt(now + 5_500L))
+        player.release()
+    }
+
+    @Test
+    fun mirrorAudioCaptureStopSequenceJoinsBeforeReleasingEvenOnErrors() {
+        val log = mutableListOf<String>()
+        MirrorAudioCapture.executeAudioStopSequence(
+            stopRecord = {
+                log += "stop"
+                throw IllegalStateException("stop err")
+            },
+            joinWorker = { timeoutMs ->
+                log += "join:$timeoutMs"
+                throw InterruptedException("interrupted")
+            },
+            releaseRecord = {
+                log += "release"
+            },
+        )
+        assertEquals(
+            listOf("stop", "join:${MirrorAudioCapture.STOP_JOIN_TIMEOUT_MS}", "release"),
+            log,
+        )
+        assertEquals(500L, MirrorAudioCapture.STOP_JOIN_TIMEOUT_MS)
+    }
 }

@@ -152,3 +152,52 @@ internal object DecoderKeyframePolicy {
         }
     }
 }
+
+internal data class DecoderFailurePlan(
+    val nextAttemptAllowedAtMs: Long,
+    val shouldRequestKeyframe: Boolean,
+)
+
+/**
+ * Bounded exponential backoff for `VideoDecoder` configure/decode exceptions so
+ * transient MediaCodec / Surface failures never crash the polling coroutine or
+ * spam keyframe requests at 30-60 Hz.
+ */
+internal class DecoderRecoveryBackoff(
+    private val baseBackoffMs: Long = DEFAULT_BASE_BACKOFF_MS,
+    private val maxBackoffMs: Long = DEFAULT_MAX_BACKOFF_MS,
+) {
+    var consecutiveFailures: Int = 0
+        private set
+
+    private var nextConfigureAtMs: Long = 0L
+    private var nextKeyframeRequestAtMs: Long = 0L
+
+    fun canAttemptConfigure(nowMs: Long): Boolean = nowMs >= nextConfigureAtMs
+
+    fun onFailure(nowMs: Long): DecoderFailurePlan {
+        consecutiveFailures += 1
+        val shift = (consecutiveFailures - 1).coerceIn(0, 10)
+        val delayMs = (baseBackoffMs shl shift).coerceAtMost(maxBackoffMs)
+        val allowKf = nowMs >= nextKeyframeRequestAtMs
+        if (allowKf) {
+            nextKeyframeRequestAtMs = nowMs + delayMs
+        }
+        nextConfigureAtMs = nowMs + delayMs
+        return DecoderFailurePlan(
+            nextAttemptAllowedAtMs = nextConfigureAtMs,
+            shouldRequestKeyframe = allowKf,
+        )
+    }
+
+    fun reset() {
+        consecutiveFailures = 0
+        nextConfigureAtMs = 0L
+        nextKeyframeRequestAtMs = 0L
+    }
+
+    companion object {
+        const val DEFAULT_BASE_BACKOFF_MS = 250L
+        const val DEFAULT_MAX_BACKOFF_MS = 4_000L
+    }
+}

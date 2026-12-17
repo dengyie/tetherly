@@ -901,6 +901,44 @@ class ProInputDispatcherTest {
         )
     }
 
+    @Test
+    fun proEngineStatusPolicyVerifiesPingAndDistinguishesMissingVsStoppedShizuku() {
+        assertTrue(ProEngineStatusPolicy.shizukuUnavailableMessage(shizukuInstalled = false).contains("未安装 Shizuku"))
+        assertTrue(ProEngineStatusPolicy.shizukuUnavailableMessage(shizukuInstalled = true).contains("未启动"))
+
+        assertFalse(ProEngineStatusPolicy.verifyPing(null).ok)
+
+        val okSvc = createPingService { "ok:api=35" }
+        val okRes = ProEngineStatusPolicy.verifyPing(okSvc)
+        assertTrue(okRes.ok)
+        assertEquals("ok:api=35", okRes.detail)
+
+        val badSvc = createPingService { "err:not ready" }
+        assertFalse(ProEngineStatusPolicy.verifyPing(badSvc).ok)
+
+        val blankSvc = createPingService { "   " }
+        assertFalse(ProEngineStatusPolicy.verifyPing(blankSvc).ok)
+
+        val throwingSvc = createPingService { throw android.os.RemoteException("binder died") }
+        assertFalse(ProEngineStatusPolicy.verifyPing(throwingSvc).ok)
+    }
+
+    private fun createPingService(onPing: () -> String): ITetherlyProService {
+        return Proxy.newProxyInstance(
+            ITetherlyProService::class.java.classLoader,
+            arrayOf(ITetherlyProService::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "ping" -> onPing()
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    else -> null
+                }
+            }
+        } as ITetherlyProService
+    }
+
     private fun createService(
         motions: MutableList<InjectedMotion>,
         keys: MutableList<InjectedKey>,

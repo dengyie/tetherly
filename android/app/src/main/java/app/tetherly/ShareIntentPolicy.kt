@@ -5,6 +5,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -417,6 +418,40 @@ object ShareIntentPolicy {
         return paths
     }
 
+    fun shouldExtractFallbackSharedText(acceptedUriCount: Int): Boolean =
+        acceptedUriCount <= 0
+
+    fun isInsideOutboundCache(cacheDir: File, path: String?): Boolean {
+        val clean = path?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        val outDir = outboundCacheDir(cacheDir)
+        val outCanon = runCatching { outDir.canonicalFile }.getOrNull() ?: outDir.absoluteFile
+        val target = File(clean)
+        val targetCanon = runCatching { target.canonicalFile }.getOrNull() ?: target.absoluteFile
+        return targetCanon.parentFile == outCanon
+    }
+
+    fun deleteOutboundFiles(cacheDir: File, paths: Iterable<String>): Int {
+        var deleted = 0
+        for (raw in paths) {
+            val clean = raw.trim()
+            if (clean.isEmpty()) continue
+            if (!isInsideOutboundCache(cacheDir, clean)) continue
+            val file = File(clean)
+            if (file.isFile && runCatching { file.delete() }.getOrDefault(false)) {
+                deleted += 1
+            }
+        }
+        return deleted
+    }
+
+    fun isRetryableSendFileError(error: String?): Boolean {
+        val msg = error?.trim().orEmpty()
+        if (msg.isEmpty()) return false
+        return msg.contains("no active control session", ignoreCase = true) ||
+            msg.contains("session disconnected", ignoreCase = true)
+    }
+
     fun summarizePendingShare(items: List<PendingShareItem>): String {
         if (items.isEmpty()) return ""
         if (items.size == 1) {
@@ -602,5 +637,120 @@ object ShareIntentPolicy {
             charEnd--
         }
         return ""
+    }
+}
+
+/**
+ * Thread-safe tracker mapping active outbound `transferId -> stagedPath` so
+ * in-flight uploads are protected from stale-cache pruning and deleted on
+ * completion, failure, cancellation, eviction, or session stop.
+ */
+class OutboundStagedCacheTracker(
+    private val missingTransferGraceMs: Long = DEFAULT_MISSING_TRANSFER_GRACE_MS,
+) {
+    private data class TrackedEntry(
+        val stagedPath: String,
+        val trackedAtMs: Long,
+        @Volatile var seenInSnapshot: Boolean = false,
+    )
+
+    private val entries = ConcurrentHashMap<String, TrackedEntry>()
+
+    fun track(
+        transferId: String,
+        stagedPath: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val cleanId = transferId.trim()
+        val cleanPath = stagedPath.trim()
+        if (cleanId.isNotEmpty() && cleanPath.isNotEmpty()) {
+            entries[cleanId] = TrackedEntry(
+                stagedPath = cleanPath,
+                trackedAtMs = nowMs,
+            )
+        }
+    }
+
+    fun activePathsSnapshot(): Set<String> {
+        if (entries.isEmpty()) return emptySet()
+        val out = LinkedHashSet<String>()
+        for (entry in entries.values) {
+            out.add(entry.stagedPath)
+        }
+        return out
+    }
+
+    fun activeMappingSnapshot(): Map<String, String> {
+        if (entries.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>(entries.size)
+        for ((tid, entry) in entries) {
+            out[tid] = entry.stagedPath
+        }
+        return out
+    }
+
+    fun releaseTransfer(transferId: String): String? {
+        val cleanId = transferId.trim()
+        if (cleanId.isEmpty()) return null
+        val removed = entries.remove(cleanId) ?: return null
+        val path = removed.stagedPath
+        val stillActive = entries.values.any { it.stagedPath == path }
+        return if (stillActive) null else path
+    }
+
+    fun reconcileTransfers(
+        transfers: List<FileTransferStatus>,
+        sessionActive: Boolean = true,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<String> {
+        if (entries.isEmpty()) return emptyList()
+        val byId = HashMap<String, FileTransferStatus>(transfers.size)
+        for (t in transfers) {
+            if (t.transferId.isNotBlank()) {
+                byId[t.transferId] = t
+            }
+        }
+        val toRemove = ArrayList<String>()
+        for ((tid, entry) in entries) {
+            val status = byId[tid]
+            val shouldRemove = when {
+                !sessionActive -> true
+                status != null -> {
+                    if (isTerminalTransferState(status.state)) {
+                        true
+                    } else {
+                        entry.seenInSnapshot = true
+                        false
+                    }
+                }
+                else -> entry.seenInSnapshot || (nowMs - entry.trackedAtMs) >= missingTransferGraceMs
+            }
+            if (shouldRemove) {
+                toRemove.add(tid)
+            }
+        }
+        if (toRemove.isEmpty()) return emptyList()
+        val candidatePaths = LinkedHashSet<String>()
+        for (tid in toRemove) {
+            entries.remove(tid)?.let { candidatePaths.add(it.stagedPath) }
+        }
+        if (candidatePaths.isEmpty()) return emptyList()
+        val stillActive = activePathsSnapshot()
+        return candidatePaths.filter { it !in stillActive }
+    }
+
+    fun clearAll(): List<String> {
+        if (entries.isEmpty()) return emptyList()
+        val paths = activePathsSnapshot().toList()
+        entries.clear()
+        return paths
+    }
+
+    companion object {
+        const val DEFAULT_MISSING_TRANSFER_GRACE_MS = 10_000L
+        private val TERMINAL_STATES = setOf("completed", "failed", "cancelled")
+
+        fun isTerminalTransferState(state: String?): Boolean =
+            state?.trim()?.lowercase(Locale.ROOT) in TERMINAL_STATES
     }
 }

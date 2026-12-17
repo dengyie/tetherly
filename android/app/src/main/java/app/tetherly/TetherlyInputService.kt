@@ -57,12 +57,124 @@ internal data class TextEditPlan(
     val newSelectionEnd: Int,
 )
 
+internal data class SelectionPlan(
+    val selectionStart: Int,
+    val selectionEnd: Int,
+)
+
 /**
- * Pure-Kotlin cursor-aware text edit planner for `TetherlyInputService` fallback injection.
- * Never overwrites password fields (`isPassword == true`) where `AccessibilityNodeInfo.text`
- * holds masked bullet characters (`••••`).
+ * Pure-Kotlin cursor-aware text edit & navigation planner for `TetherlyInputService`
+ * fallback injection. Never overwrites password fields (`isPassword == true`) where
+ * `AccessibilityNodeInfo.text` holds masked bullet characters (`••••`).
  */
 internal object TetherlyInputTextPolicy {
+    private const val VK_END = 0x23
+    private const val VK_HOME = 0x24
+    private const val VK_LEFT = 0x25
+    private const val VK_UP = 0x26
+    private const val VK_RIGHT = 0x27
+    private const val VK_DOWN = 0x28
+
+    fun planSelectAll(
+        existingText: String?,
+        isShowingHintText: Boolean,
+        isEditable: Boolean,
+    ): SelectionPlan? {
+        if (!isEditable) return null
+        if (isShowingHintText) return SelectionPlan(0, 0)
+        val len = existingText.orEmpty().length
+        return SelectionPlan(0, len)
+    }
+
+    fun planNavigation(
+        existingText: String?,
+        isShowingHintText: Boolean,
+        isEditable: Boolean,
+        selectionStart: Int,
+        selectionEnd: Int,
+        keyCode: Int,
+        extendSelection: Boolean = false,
+        jumpDocument: Boolean = false,
+        anchorOverride: Int? = null,
+    ): SelectionPlan? {
+        if (!isEditable) return null
+        val base = if (isShowingHintText) "" else existingText.orEmpty()
+        val len = base.length
+        val rawStart = if (selectionStart >= 0) selectionStart else len
+        val rawEnd = if (selectionEnd >= 0) selectionEnd else rawStart
+        val selMin = minOf(rawStart, rawEnd).coerceIn(0, len)
+        val selMax = maxOf(rawStart, rawEnd).coerceIn(0, len)
+        val hasSelection = selMin != selMax
+        val cursor = if (anchorOverride != null) {
+            val clampedAnchor = anchorOverride.coerceIn(0, len)
+            if (clampedAnchor == selMin) selMax else selMin
+        } else {
+            rawEnd.coerceIn(0, len)
+        }
+
+        val nextPos = when (keyCode) {
+            VK_LEFT -> when {
+                hasSelection && !extendSelection -> selMin
+                cursor <= 0 -> 0
+                cursor >= 2 && Character.isSurrogatePair(base[cursor - 2], base[cursor - 1]) -> cursor - 2
+                else -> cursor - 1
+            }
+            VK_RIGHT -> when {
+                hasSelection && !extendSelection -> selMax
+                cursor >= len -> len
+                cursor + 1 < len && Character.isSurrogatePair(base[cursor], base[cursor + 1]) -> cursor + 2
+                else -> cursor + 1
+            }
+            VK_HOME -> if (jumpDocument) 0 else lineStartIndex(base, cursor)
+            VK_END -> if (jumpDocument) len else lineEndIndex(base, cursor)
+            VK_UP -> moveVertically(base, cursor, deltaLine = -1)
+            VK_DOWN -> moveVertically(base, cursor, deltaLine = 1)
+            else -> return null
+        }
+
+        return if (extendSelection) {
+            val anchor = (anchorOverride ?: rawStart).coerceIn(0, len)
+            SelectionPlan(
+                selectionStart = minOf(anchor, nextPos),
+                selectionEnd = maxOf(anchor, nextPos),
+            )
+        } else {
+            SelectionPlan(
+                selectionStart = nextPos,
+                selectionEnd = nextPos,
+            )
+        }
+    }
+
+    private fun lineStartIndex(text: String, pos: Int): Int {
+        if (pos <= 0) return 0
+        val prevNl = text.lastIndexOf('\n', pos - 1)
+        return if (prevNl < 0) 0 else prevNl + 1
+    }
+
+    private fun lineEndIndex(text: String, pos: Int): Int {
+        if (pos >= text.length) return text.length
+        val nextNl = text.indexOf('\n', pos)
+        return if (nextNl < 0) text.length else nextNl
+    }
+
+    private fun moveVertically(text: String, pos: Int, deltaLine: Int): Int {
+        val curLineStart = lineStartIndex(text, pos)
+        val col = pos - curLineStart
+        if (deltaLine < 0) {
+            if (curLineStart == 0) return 0
+            val prevLineEnd = curLineStart - 1
+            val prevLineStart = lineStartIndex(text, prevLineEnd)
+            val prevLineLen = prevLineEnd - prevLineStart
+            return prevLineStart + minOf(col, prevLineLen)
+        }
+        val curLineEnd = lineEndIndex(text, pos)
+        if (curLineEnd >= text.length) return text.length
+        val nextLineStart = curLineEnd + 1
+        val nextLineEnd = lineEndIndex(text, nextLineStart)
+        val nextLineLen = nextLineEnd - nextLineStart
+        return nextLineStart + minOf(col, nextLineLen)
+    }
     fun planInsert(
         existingText: String?,
         isShowingHintText: Boolean,
@@ -180,6 +292,8 @@ class TetherlyInputService : AccessibilityService() {
 
     private val touchTracks = LinkedHashMap<Int, TouchTrack>()
     private var touchLivePointerId: Int? = null
+    private var navAnchorOffset: Int? = null
+    private var navAnchorWindowId: Int = -1
 
     private val holdPromoteRunnable = Runnable {
         if (leftDown && liveDragStroke == null && !gestureInFlight) {
@@ -250,6 +364,8 @@ class TetherlyInputService : AccessibilityService() {
         pendingWheelScreenH = 0
         touchTracks.clear()
         touchLivePointerId = null
+        navAnchorOffset = null
+        navAnchorWindowId = -1
     }
 
     private fun handleEvents(events: List<RemoteInputCmd>) {
@@ -373,6 +489,8 @@ class TetherlyInputService : AccessibilityService() {
         }
         touchTracks.clear()
         touchLivePointerId = null
+        navAnchorOffset = null
+        navAnchorWindowId = -1
     }
 
     private fun handleButton(mask: Int, down: Boolean) {
@@ -807,21 +925,237 @@ class TetherlyInputService : AccessibilityService() {
 
     private fun handleKey(cmd: RemoteInputCmd.Key) {
         if (!cmd.down) return
+        val ctrlOnly = (cmd.mods and MOD_CTRL) != 0 && (cmd.mods and (MOD_ALT or MOD_WIN)) == 0
+        if (ctrlOnly) {
+            when (cmd.code) {
+                VK_A -> {
+                    performSelectAll()
+                    return
+                }
+                VK_C -> {
+                    performClipboardAction(AccessibilityNodeInfo.ACTION_COPY, android.R.id.copy, requireEditable = false)
+                    return
+                }
+                VK_V -> {
+                    performClipboardAction(AccessibilityNodeInfo.ACTION_PASTE, android.R.id.paste, requireEditable = true)
+                    return
+                }
+                VK_X -> {
+                    performClipboardAction(AccessibilityNodeInfo.ACTION_CUT, android.R.id.cut, requireEditable = true)
+                    return
+                }
+                VK_HOME, VK_END, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN -> {
+                    performNavigationKey(
+                        vkCode = cmd.code,
+                        extendSelection = (cmd.mods and MOD_SHIFT) != 0,
+                        jumpDocument = true,
+                    )
+                    return
+                }
+            }
+        }
         when (cmd.code) {
-            VK_BACK -> deleteAroundCursor(before = 1, after = 0)
-            VK_DELETE -> deleteAroundCursor(before = 0, after = 1)
-            VK_RETURN -> handleReturnKey()
-            VK_ESCAPE -> performGlobalLogged(GLOBAL_ACTION_BACK, "key_escape_back")
-            VK_HOME -> performGlobalLogged(GLOBAL_ACTION_HOME, "key_home")
-            VK_TAB -> handleUnicode('\t'.code)
+            VK_BACK -> {
+                navAnchorOffset = null
+                deleteAroundCursor(before = 1, after = 0)
+            }
+            VK_DELETE -> {
+                navAnchorOffset = null
+                deleteAroundCursor(before = 0, after = 1)
+            }
+            VK_RETURN -> {
+                navAnchorOffset = null
+                handleReturnKey()
+            }
+            VK_ESCAPE -> {
+                navAnchorOffset = null
+                performGlobalLogged(GLOBAL_ACTION_BACK, "key_escape_back")
+            }
+            VK_HOME -> {
+                val handled = performNavigationKey(
+                    vkCode = VK_HOME,
+                    extendSelection = (cmd.mods and MOD_SHIFT) != 0,
+                    jumpDocument = false,
+                )
+                if (!handled && (cmd.mods and (MOD_SHIFT or MOD_CTRL or MOD_ALT or MOD_WIN)) == 0) {
+                    performGlobalLogged(GLOBAL_ACTION_HOME, "key_home")
+                }
+            }
+            VK_END, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN -> {
+                if ((cmd.mods and (MOD_ALT or MOD_WIN)) == 0) {
+                    performNavigationKey(
+                        vkCode = cmd.code,
+                        extendSelection = (cmd.mods and MOD_SHIFT) != 0,
+                        jumpDocument = false,
+                    )
+                }
+            }
+            VK_TAB -> {
+                navAnchorOffset = null
+                handleUnicode('\t'.code)
+            }
             else -> {
                 if ((cmd.mods and (MOD_CTRL or MOD_ALT or MOD_WIN)) == 0) {
                     vkToPrintableChar(cmd.code, (cmd.mods and MOD_SHIFT) != 0)?.let { ch ->
+                        navAnchorOffset = null
                         handleUnicode(ch.code)
                     }
                 }
             }
         }
+    }
+
+    private fun performSelectAll(): Boolean {
+        navAnchorOffset = null
+        val focus = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focus != null) {
+            val plan = TetherlyInputTextPolicy.planSelectAll(
+                existingText = focus.text?.toString(),
+                isShowingHintText = focus.isShowingHintText,
+                isEditable = focus.isEditable,
+            )
+            if (plan != null) {
+                val args = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, plan.selectionStart)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, plan.selectionEnd)
+                }
+                if (focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)) {
+                    return true
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                val ic = inputMethod?.currentInputConnection
+                if (ic != null) {
+                    ic.performContextMenuAction(android.R.id.selectAll)
+                    return true
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return false
+    }
+
+    private fun performClipboardAction(
+        a11yAction: Int,
+        contextMenuId: Int,
+        requireEditable: Boolean,
+    ): Boolean {
+        navAnchorOffset = null
+        val focus = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focus != null && (!requireEditable || focus.isEditable)) {
+            if (focus.performAction(a11yAction)) {
+                return true
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                val ic = inputMethod?.currentInputConnection
+                if (ic != null) {
+                    ic.performContextMenuAction(contextMenuId)
+                    return true
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return false
+    }
+
+    private fun performNavigationKey(
+        vkCode: Int,
+        extendSelection: Boolean,
+        jumpDocument: Boolean,
+    ): Boolean {
+        val focus = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focus != null && focus.isEditable) {
+            val winId = focus.windowId
+            if (navAnchorWindowId != winId) {
+                navAnchorOffset = null
+                navAnchorWindowId = winId
+            }
+            val currentStart = focus.textSelectionStart
+            val currentEnd = focus.textSelectionEnd
+            val baseLen = if (focus.isShowingHintText) 0 else focus.text?.length ?: 0
+            val activeAnchor = if (extendSelection) {
+                navAnchorOffset ?: (if (currentStart >= 0) currentStart else baseLen).coerceIn(0, baseLen).also {
+                    navAnchorOffset = it
+                }
+            } else {
+                navAnchorOffset = null
+                null
+            }
+            val plan = TetherlyInputTextPolicy.planNavigation(
+                existingText = focus.text?.toString(),
+                isShowingHintText = focus.isShowingHintText,
+                isEditable = focus.isEditable,
+                selectionStart = currentStart,
+                selectionEnd = currentEnd,
+                keyCode = vkCode,
+                extendSelection = extendSelection,
+                jumpDocument = jumpDocument,
+                anchorOverride = activeAnchor,
+            )
+            if (plan != null) {
+                val args = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, plan.selectionStart)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, plan.selectionEnd)
+                }
+                if (focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)) {
+                    return true
+                }
+            }
+        } else {
+            navAnchorOffset = null
+        }
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                val ic = inputMethod?.currentInputConnection
+                val androidKey = vkToAndroidNavKeyCode(vkCode)
+                if (ic != null && androidKey != null) {
+                    val now = SystemClock.uptimeMillis()
+                    val meta = if (extendSelection) {
+                        android.view.KeyEvent.META_SHIFT_ON or android.view.KeyEvent.META_SHIFT_LEFT_ON
+                    } else {
+                        0
+                    }
+                    ic.sendKeyEvent(
+                        android.view.KeyEvent(
+                            now,
+                            now,
+                            android.view.KeyEvent.ACTION_DOWN,
+                            androidKey,
+                            0,
+                            meta,
+                        ),
+                    )
+                    ic.sendKeyEvent(
+                        android.view.KeyEvent(
+                            now,
+                            now,
+                            android.view.KeyEvent.ACTION_UP,
+                            androidKey,
+                            0,
+                            meta,
+                        ),
+                    )
+                    return true
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return false
+    }
+
+    private fun vkToAndroidNavKeyCode(vkCode: Int): Int? = when (vkCode) {
+        VK_LEFT -> android.view.KeyEvent.KEYCODE_DPAD_LEFT
+        VK_UP -> android.view.KeyEvent.KEYCODE_DPAD_UP
+        VK_RIGHT -> android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+        VK_DOWN -> android.view.KeyEvent.KEYCODE_DPAD_DOWN
+        VK_HOME -> android.view.KeyEvent.KEYCODE_MOVE_HOME
+        VK_END -> android.view.KeyEvent.KEYCODE_MOVE_END
+        else -> null
     }
 
     private fun deleteAroundCursor(before: Int, after: Int) {
@@ -1082,8 +1416,17 @@ class TetherlyInputService : AccessibilityService() {
         private const val VK_RETURN = 0x0D
         private const val VK_ESCAPE = 0x1B
         private const val VK_SPACE = 0x20
+        private const val VK_END = 0x23
         private const val VK_HOME = 0x24
+        private const val VK_LEFT = 0x25
+        private const val VK_UP = 0x26
+        private const val VK_RIGHT = 0x27
+        private const val VK_DOWN = 0x28
         private const val VK_DELETE = 0x2E
+        private const val VK_A = 0x41
+        private const val VK_C = 0x43
+        private const val VK_V = 0x56
+        private const val VK_X = 0x58
 
         private const val MOD_SHIFT = 1
         private const val MOD_CTRL = 2

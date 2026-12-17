@@ -5,6 +5,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 
@@ -26,6 +27,7 @@ class VideoDecoder(
 ) {
     private val lock = Any()
     private val bufferInfo = MediaCodec.BufferInfo()
+    private val recoveryBackoff = DecoderRecoveryBackoff()
 
     private var codec: MediaCodec? = null
     private var activeCodecName: String = ""
@@ -43,10 +45,18 @@ class VideoDecoder(
         synchronized(lock) {
             if (released) return
             if (codec == null) {
-                configureCodecLocked(
-                    initialWidth.coerceAtLeast(64),
-                    initialHeight.coerceAtLeast(64),
-                )
+                try {
+                    configureCodecLocked(
+                        initialWidth.coerceAtLeast(64),
+                        initialHeight.coerceAtLeast(64),
+                    )
+                    recoveryBackoff.reset()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "decoder start configure failed: ${t.message}")
+                    releaseCodecLocked()
+                    waitingForKeyframe = true
+                    recoveryBackoff.onFailure(SystemClock.uptimeMillis())
+                }
             }
         }
     }
@@ -57,6 +67,7 @@ class VideoDecoder(
         var shouldRequestKeyframe = false
         var frameDropped = false
         var resolutionToNotify: Pair<Int, Int>? = null
+        val nowMs = SystemClock.uptimeMillis()
 
         synchronized(lock) {
             if (released) return
@@ -77,19 +88,22 @@ class VideoDecoder(
 
             if (!packetPlan.shouldDecode) {
                 frameDropped = true
+            } else if (codec == null && !recoveryBackoff.canAttemptConfigure(nowMs)) {
+                waitingForKeyframe = true
+                frameDropped = true
             } else {
                 val targetW = packet.width.coerceAtLeast(64)
                 val targetH = packet.height.coerceAtLeast(64)
-                if (codec == null) {
-                    configureCodecLocked(targetW, targetH)
-                } else if (isIdr && (targetW != configuredW || targetH != configuredH)) {
-                    releaseCodecLocked()
-                    configureCodecLocked(targetW, targetH)
-                }
+                try {
+                    if (codec == null) {
+                        configureCodecLocked(targetW, targetH)
+                    } else if (isIdr && (targetW != configuredW || targetH != configuredH)) {
+                        releaseCodecLocked()
+                        configureCodecLocked(targetW, targetH)
+                    }
 
-                val mc = codec
-                if (mc != null) {
-                    try {
+                    val mc = codec
+                    if (mc != null) {
                         val inIdx = mc.dequeueInputBuffer(INPUT_TIMEOUT_US)
                         if (inIdx < 0) {
                             val failPlan = DecoderKeyframePolicy.planQueueFailure(
@@ -127,21 +141,23 @@ class VideoDecoder(
                                 frameIndex += 1
                                 val flags = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                                 mc.queueInputBuffer(inIdx, 0, packet.annexB.size, ptsUs, flags)
+                                recoveryBackoff.reset()
                             }
                         }
                         resolutionToNotify = drainOutputLocked(mc)
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "decoder feed failed ($activeCodecName): ${t.message}")
-                        if (!forceSoftwareFallback) {
-                            forceSoftwareFallback = true
-                            releaseCodecLocked()
-                            waitingForKeyframe = true
-                        } else {
-                            resetLocked()
-                        }
-                        shouldRequestKeyframe = true
-                        frameDropped = true
                     }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "decoder feed/configure failed ($activeCodecName): ${t.message}")
+                    if (!forceSoftwareFallback) {
+                        forceSoftwareFallback = true
+                    }
+                    releaseCodecLocked()
+                    waitingForKeyframe = true
+                    val failurePlan = recoveryBackoff.onFailure(nowMs)
+                    if (failurePlan.shouldRequestKeyframe) {
+                        shouldRequestKeyframe = true
+                    }
+                    frameDropped = true
                 }
             }
         }

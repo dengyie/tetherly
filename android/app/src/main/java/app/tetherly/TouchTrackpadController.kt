@@ -521,6 +521,10 @@ class TouchTrackpadController(
         fracY = 0.0f
     }
 
+    fun setCursorPosition(x: Int, y: Int) {
+        setCursor(x, y)
+    }
+
     /**
      * Applies relative pointer motion with a smooth velocity-based acceleration
      * curve so small edits remain pixel-precise while fast swipes cross high-DPI
@@ -726,6 +730,8 @@ class TouchTrackpadController(
         const val BTN_LEFT = 1
         const val BTN_RIGHT = 2
         const val BTN_MIDDLE = 4
+        const val BTN_X1 = 8
+        const val BTN_X2 = 16
         private const val BASE_UNITS_PER_PX = 4.5f
         private const val SCROLL_PX_PER_UNIT = 12.0f
         private const val MIN_ZOOM = 1.0f
