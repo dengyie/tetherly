@@ -1082,6 +1082,7 @@ public enum RemoteDesktopSettingsStore {
     public static let naturalScrollKey = "tetherly.rd.natural_scroll"
     public static let audioVolumeKey = "tetherly.rd.audio_volume"
     public static let autoLandscapeKey = "tetherly.rd.auto_landscape"
+    public static let audioEnabledKey = "tetherly.rd.audio_enabled"
 
     public static func load(from defaults: UserDefaults = .standard) -> RemoteDesktopSettings {
         let rawPreset = defaults.string(forKey: presetKey)
@@ -1114,6 +1115,16 @@ public enum RemoteDesktopSettingsStore {
         defaults.set(normalized.naturalScroll, forKey: naturalScrollKey)
         defaults.set(normalized.audioVolume, forKey: audioVolumeKey)
         defaults.set(normalized.autoLandscape, forKey: autoLandscapeKey)
+    }
+
+    public static func loadAudioEnabled(from defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: audioEnabledKey) != nil
+            ? defaults.bool(forKey: audioEnabledKey)
+            : true
+    }
+
+    public static func saveAudioEnabled(_ enabled: Bool, to defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: audioEnabledKey)
     }
 }
 

@@ -5,6 +5,7 @@ import ReplayKit
 import SwiftUI
 import TetherlyIOSCore
 import UIKit
+import UniformTypeIdentifiers
 
 private struct IdentifiableFileURL: Identifiable {
     let id = UUID()
@@ -43,6 +44,12 @@ public struct MainHubView: View {
     @State private var pendingScannedPairUri: String?
     @State private var dismissedTransferKeys: Set<String> = []
     @State private var isLaunchingRemoteDesktop = false
+    @State private var showFileImporter = false
+    @State private var fileSendFeedback: String?
+    @State private var fileSendFeedbackIsError = false
+    @State private var handoffUrlInput = ""
+    @State private var handoffFeedback: String?
+    @State private var handoffFeedbackIsError = false
 
     public init(
         bridge: TetherlyBridge,
@@ -147,6 +154,13 @@ public struct MainHubView: View {
                     request: req
                 )
             }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                handleFileImporterResult(result)
+            }
             .alert("输入 8 位配对 PIN", isPresented: Binding(
                 get: { pinPromptHost != nil },
                 set: { if !$0 { pinPromptHost = nil } }
@@ -210,6 +224,11 @@ public struct MainHubView: View {
             }
             .onChange(of: incomingPairUri) { _ in
                 consumeIncomingPairUriIfPossible()
+            }
+            .onChange(of: handoffUrlInput) { _ in
+                if handoffFeedback != nil {
+                    handoffFeedback = nil
+                }
             }
         }
     }
@@ -425,11 +444,80 @@ public struct MainHubView: View {
             }
             .disabled(bridge.connectionState != .connected)
 
+            Button {
+                fileSendFeedback = nil
+                showFileImporter = true
+            } label: {
+                Label("发送文件到桌面", systemImage: "arrow.up.doc")
+            }
+            .disabled(bridge.connectionState != .connected)
+
+            if let fileSendFeedback, !fileSendFeedback.isEmpty {
+                Text(fileSendFeedback)
+                    .font(.caption)
+                    .foregroundStyle(fileSendFeedbackIsError ? .red : .green)
+            }
+
             if !visibleFileTransfers.isEmpty {
                 ForEach(visibleFileTransfers) { transfer in
                     fileTransferRow(transfer)
                 }
             }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("桌面媒体控制")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    if bridge.connectionState != .connected {
+                        Text("需先连接主机")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                HStack(spacing: 8) {
+                    mediaControlButton(.previous, systemImage: "backward.fill", label: "上一曲")
+                    mediaControlButton(.playPause, systemImage: "playpause.fill", label: "播放/暂停")
+                    mediaControlButton(.next, systemImage: "forward.fill", label: "下一曲")
+                    mediaControlButton(.volumeDown, systemImage: "speaker.wave.1.fill", label: "减小音量")
+                    mediaControlButton(.volumeUp, systemImage: "speaker.wave.3.fill", label: "增大音量")
+                    mediaControlButton(.mute, systemImage: "speaker.slash.fill", label: "静音切换")
+                }
+            }
+            .padding(.vertical, 2)
+            .disabled(bridge.connectionState != .connected)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("发送网页到桌面打开")
+                    .font(.subheadline.weight(.medium))
+                HStack(spacing: 8) {
+                    TextField("https://example.com", text: $handoffUrlInput)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.send)
+                        .onSubmit {
+                            submitHandoffUrl()
+                        }
+
+                    Button("发送") {
+                        submitHandoffUrl()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(
+                        bridge.connectionState != .connected
+                            || handoffUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+                if let handoffFeedback, !handoffFeedback.isEmpty {
+                    Text(handoffFeedback)
+                        .font(.caption)
+                        .foregroundStyle(handoffFeedbackIsError ? .red : .green)
+                }
+            }
+            .padding(.vertical, 2)
 
             if !bridge.receivedFiles.isEmpty {
                 ForEach(bridge.receivedFiles) { file in
@@ -919,16 +1007,20 @@ public struct MainHubView: View {
 
     @ViewBuilder
     private func fileTransferRow(_ transfer: FileTransferStatus) -> some View {
+        let directionColor: Color = transfer.isOutbound ? .indigo : Color.accentColor
         if transfer.isActive {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
-                    Image(systemName: "arrow.down.doc.fill")
-                        .foregroundStyle(Color.accentColor)
+                    Image(systemName: transfer.isOutbound ? "arrow.up.doc.fill" : "arrow.down.doc.fill")
+                        .foregroundStyle(directionColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(transfer.fileName)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            transferDirectionBadge(isOutbound: transfer.isOutbound)
+                            Text(transfer.fileName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                        }
                         Text(activeTransferSummary(transfer))
                             .font(.caption2)
                             .monospacedDigit()
@@ -945,7 +1037,7 @@ public struct MainHubView: View {
                     .accessibilityLabel("取消传输 \(transfer.fileName)")
                 }
                 ProgressView(value: transfer.progressFraction)
-                    .tint(Color.accentColor)
+                    .tint(directionColor)
             }
             .padding(.vertical, 2)
         } else if transfer.isFailed {
@@ -966,7 +1058,27 @@ public struct MainHubView: View {
                 subtitleColor: .secondary,
                 subtitleLineLimit: 1
             )
+        } else if transfer.isCompleted && transfer.isOutbound {
+            terminalFileTransferRow(
+                transfer: transfer,
+                iconName: "checkmark.circle.fill",
+                iconColor: .green,
+                subtitle: completedOutboundSummary(transfer),
+                subtitleColor: .secondary,
+                subtitleLineLimit: 1
+            )
         }
+    }
+
+    private func transferDirectionBadge(isOutbound: Bool) -> some View {
+        let color: Color = isOutbound ? .indigo : Color.accentColor
+        return Text(isOutbound ? "发送" : "接收")
+            .font(.system(size: 10, weight: .bold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.15), in: Capsule())
+            .foregroundStyle(color)
+            .fixedSize()
     }
 
     private func terminalFileTransferRow(
@@ -981,10 +1093,13 @@ public struct MainHubView: View {
             Image(systemName: iconName)
                 .foregroundStyle(iconColor)
             VStack(alignment: .leading, spacing: 2) {
-                Text(transfer.fileName)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    transferDirectionBadge(isOutbound: transfer.isOutbound)
+                    Text(transfer.fileName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
                 Text(subtitle)
                     .font(.caption2)
                     .monospacedDigit()
@@ -1013,29 +1128,121 @@ public struct MainHubView: View {
     }
 
     private func activeTransferSummary(_ transfer: FileTransferStatus) -> String {
-        let received = formattedByteSize(transfer.bytesReceived)
+        let transferred = formattedByteSize(transfer.effectiveTransferredBytes)
         if transfer.totalBytes > 0 {
             let percent = min(100, max(0, Int((transfer.progressFraction * 100.0).rounded())))
             let total = formattedByteSize(transfer.totalBytes)
-            return "\(percent)% · \(received) / \(total)"
+            return "\(percent)% · \(transferred) / \(total)"
         }
-        return "0% · \(received)"
+        return "0% · \(transferred)"
     }
 
     private func failedTransferSummary(_ transfer: FileTransferStatus) -> String {
         let trimmedError = transfer.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let base = trimmedError.isEmpty ? "传输失败" : "传输失败: \(trimmedError)"
         if transfer.totalBytes > 0 {
-            return "\(base) · \(formattedByteSize(transfer.bytesReceived)) / \(formattedByteSize(transfer.totalBytes))"
+            return "\(base) · \(formattedByteSize(transfer.effectiveTransferredBytes)) / \(formattedByteSize(transfer.totalBytes))"
         }
         return base
     }
 
     private func cancelledTransferSummary(_ transfer: FileTransferStatus) -> String {
         if transfer.totalBytes > 0 {
-            return "已取消 · \(formattedByteSize(transfer.bytesReceived)) / \(formattedByteSize(transfer.totalBytes))"
+            return "已取消 · \(formattedByteSize(transfer.effectiveTransferredBytes)) / \(formattedByteSize(transfer.totalBytes))"
         }
         return "已取消"
+    }
+
+    private func completedOutboundSummary(_ transfer: FileTransferStatus) -> String {
+        let bytes = transfer.totalBytes > 0 ? transfer.totalBytes : transfer.effectiveTransferredBytes
+        return "已发送 · \(formattedByteSize(bytes))"
+    }
+
+    private func mediaControlButton(_ command: MediaCommand, systemImage: String, label: String) -> some View {
+        Button {
+            let ok = bridge.sendMediaCommand(command)
+            if ok {
+                showToast("已发送媒体指令: \(label)")
+            } else {
+                actionFeedback = "媒体指令发送失败：未连接到桌面"
+            }
+        } label: {
+            Image(systemName: systemImage)
+                .font(.subheadline)
+                .frame(maxWidth: .infinity, minHeight: 32)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel(label)
+    }
+
+    private func handleFileImporterResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            fileSendFeedbackIsError = true
+            fileSendFeedback = "选择文件失败: \(error.localizedDescription)"
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            var sentCount = 0
+            var lastSuccessName = ""
+            var failures: [(name: String, error: String)] = []
+            for url in urls {
+                let res = bridge.sendFile(url: url)
+                if res.ok {
+                    sentCount += 1
+                    lastSuccessName = url.lastPathComponent
+                } else {
+                    let errText = res.error.trimmingCharacters(in: .whitespacesAndNewlines)
+                    failures.append((
+                        name: url.lastPathComponent,
+                        error: errText.isEmpty ? "未知错误" : errText
+                    ))
+                }
+            }
+            if failures.isEmpty {
+                fileSendFeedbackIsError = false
+                fileSendFeedback = nil
+                if sentCount == 1 {
+                    showToast("已开始发送: \(lastSuccessName)")
+                } else {
+                    showToast("已开始发送 \(sentCount) 个文件")
+                }
+            } else if sentCount == 0 {
+                let first = failures[0]
+                fileSendFeedbackIsError = true
+                if failures.count == 1 {
+                    fileSendFeedback = "发送失败 (\(first.name)): \(first.error)"
+                } else {
+                    fileSendFeedback = "\(failures.count) 个文件发送失败，首个错误 (\(first.name)): \(first.error)"
+                }
+            } else {
+                let first = failures[0]
+                fileSendFeedbackIsError = true
+                fileSendFeedback = "已发送 \(sentCount) 个，\(failures.count) 个失败 (\(first.name)): \(first.error)"
+            }
+        }
+    }
+
+    private func submitHandoffUrl() {
+        guard bridge.connectionState == .connected else {
+            handoffFeedbackIsError = true
+            handoffFeedback = "请先连接到桌面主机"
+            return
+        }
+        switch HandoffUrlValidator.validate(handoffUrlInput) {
+        case .failure(let err):
+            handoffFeedbackIsError = true
+            handoffFeedback = HandoffUrlValidator.errorMessage(for: err)
+        case .success(let sanitized):
+            if bridge.sendHandoff(url: sanitized.url, title: sanitized.title) {
+                handoffUrlInput = ""
+                handoffFeedbackIsError = false
+                handoffFeedback = nil
+                showToast("已发送网页链接到桌面")
+            } else {
+                handoffFeedbackIsError = true
+                handoffFeedback = "发送失败：桌面连接未就绪或链接被拒绝"
+            }
+        }
     }
 
     private func formattedByteSize(_ size: UInt64) -> String {

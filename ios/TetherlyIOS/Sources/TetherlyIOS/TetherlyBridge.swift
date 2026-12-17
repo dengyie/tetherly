@@ -279,8 +279,17 @@ public final class TetherlyBridge: ObservableObject {
     @Published public private(set) var fileTransfers: [FileTransferStatus] = []
 
     @Published public var clipboardSyncEnabled = true
+    @Published public var rdAudioEnabled: Bool {
+        didSet {
+            guard rdAudioEnabled != oldValue else { return }
+            RemoteDesktopSettingsStore.saveAudioEnabled(rdAudioEnabled)
+            tetherly_rd_set_audio_enabled(rdAudioEnabled)
+        }
+    }
 
     private static let sensitiveStateFiles = ["identity.bin", "trusted.json", "hosts.json"]
+    private static let outboundStagingDirName = "tetherly_outbound"
+    private static let outboundStagingMaxAgeSeconds: TimeInterval = 24 * 60 * 60
 
     private var clipboardGate = ClipboardSyncGate()
     private var isAppActive = true
@@ -521,7 +530,9 @@ public final class TetherlyBridge: ObservableObject {
         }
     }
 
-    public init() {}
+    public init() {
+        self.rdAudioEnabled = RemoteDesktopSettingsStore.loadAudioEnabled()
+    }
 
     deinit {
         cleanup.teardown()
@@ -565,6 +576,7 @@ public final class TetherlyBridge: ObservableObject {
             Self.protectSensitiveStateFiles(in: dataDir)
             initialized = true
             initError = nil
+            tetherly_rd_set_audio_enabled(rdAudioEnabled)
             localDeviceId = Self.consumeCString(tetherly_local_device_id())
             reloadHosts()
             reloadInboxFiles()
@@ -882,13 +894,158 @@ public final class TetherlyBridge: ObservableObject {
     }
 
     @discardableResult
+    public func sendFile(url: URL, displayName: String? = nil) -> SendFileResult {
+        let liveConnState = TetherlyConnectionState(rawValue: tetherly_state()) ?? connectionState
+        guard liveConnState == .connected else {
+            return SendFileResult(ok: false, transferId: "", error: "未连接到桌面主机")
+        }
+
+        let fm = FileManager.default
+        let outboundDir = fm.temporaryDirectory.appendingPathComponent(
+            Self.outboundStagingDirName,
+            isDirectory: true
+        )
+        let dirAttrs: [FileAttributeKey: Any] = [
+            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+            .posixPermissions: NSNumber(value: Int16(0o700))
+        ]
+        do {
+            try fm.createDirectory(at: outboundDir, withIntermediateDirectories: true, attributes: dirAttrs)
+            Self.applyStorageProtection(to: outboundDir, isDirectory: true)
+        } catch {
+            return SendFileResult(
+                ok: false,
+                transferId: "",
+                error: "创建临时发送目录失败: \(error.localizedDescription)"
+            )
+        }
+
+        Self.pruneStaleOutboundTempFiles(in: outboundDir)
+
+        let didStartAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let rawName = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? displayName!
+            : url.lastPathComponent
+        let cleanDisplayName = OutboundFileNameSanitizer.sanitizeDisplayName(rawName)
+        let stagingFileName = OutboundFileNameSanitizer.makeStagingFileName(
+            uuidPrefix: UUID().uuidString,
+            displayName: cleanDisplayName
+        )
+        let stagingURL = outboundDir.appendingPathComponent(stagingFileName, isDirectory: false)
+
+        var coordError: NSError?
+        var validationError: String?
+        var copyError: Error?
+        var didCopy = false
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { coordinatedURL in
+            let resourceValues = try? coordinatedURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+            if resourceValues?.isDirectory == true {
+                validationError = "不支持直接发送文件夹，请选择单个文件"
+                return
+            }
+            do {
+                if fm.fileExists(atPath: stagingURL.path) {
+                    try? fm.removeItem(at: stagingURL)
+                }
+                try fm.copyItem(at: coordinatedURL, to: stagingURL)
+                Self.applyStorageProtection(to: stagingURL, isDirectory: false)
+                didCopy = true
+            } catch {
+                copyError = error
+            }
+        }
+
+        if let validationError {
+            return SendFileResult(ok: false, transferId: "", error: validationError)
+        }
+        if let err = copyError ?? coordError {
+            try? fm.removeItem(at: stagingURL)
+            return SendFileResult(
+                ok: false,
+                transferId: "",
+                error: "读取或复制文件失败: \(err.localizedDescription)"
+            )
+        }
+        guard didCopy, fm.fileExists(atPath: stagingURL.path) else {
+            try? fm.removeItem(at: stagingURL)
+            return SendFileResult(ok: false, transferId: "", error: "无法访问选中的文件")
+        }
+
+        let json = stagingURL.path.withCString { pathPtr in
+            cleanDisplayName.withCString { namePtr in
+                Self.consumeCString(tetherly_send_file(pathPtr, namePtr))
+            }
+        }
+        let result = SendFileResultParser.parse(json)
+        if !result.ok {
+            try? fm.removeItem(at: stagingURL)
+        }
+        let refreshedState = TetherlyConnectionState(rawValue: tetherly_state()) ?? connectionState
+        refreshFileTransfers(forState: refreshedState)
+        return result
+    }
+
+    private nonisolated static func pruneStaleOutboundTempFiles(
+        in dir: URL,
+        now: Date = Date()
+    ) {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey]
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: keys,
+            options: []
+        ) else {
+            return
+        }
+        for entry in entries {
+            let values = try? entry.resourceValues(forKeys: Set(keys))
+            let timestamp = values?.contentModificationDate ?? values?.creationDate ?? Date.distantPast
+            if now.timeIntervalSince(timestamp) > outboundStagingMaxAgeSeconds {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
+    @discardableResult
+    public func sendHandoff(url: String, title: String? = nil) -> Bool {
+        guard case .success(let sanitized) = HandoffUrlValidator.validate(url, title: title) else {
+            return false
+        }
+        return sanitized.url.withCString { urlPtr in
+            if let cleanTitle = sanitized.title, !cleanTitle.isEmpty {
+                return cleanTitle.withCString { titlePtr in
+                    tetherly_send_handoff(urlPtr, titlePtr)
+                }
+            } else {
+                return tetherly_send_handoff(urlPtr, nil)
+            }
+        }
+    }
+
+    @discardableResult
+    public func sendMediaCommand(_ command: MediaCommand) -> Bool {
+        command.wireValue.withCString { cmdPtr in
+            tetherly_send_media_command(cmdPtr)
+        }
+    }
+
+    @discardableResult
     public func cancelFileTransfer(_ transferId: String) -> Bool {
         let cleanId = transferId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else { return false }
         let cancelled = cleanId.withCString { ptr in
             tetherly_cancel_file_transfer(ptr)
         }
-        refreshFileTransfers(forState: connectionState)
+        let refreshedState = TetherlyConnectionState(rawValue: tetherly_state()) ?? connectionState
+        refreshFileTransfers(forState: refreshedState)
         return cancelled
     }
 
@@ -976,9 +1133,19 @@ public final class TetherlyBridge: ObservableObject {
 
     // MARK: - Remote Desktop (Phone -> Desktop)
 
+    public func setRdAudioEnabled(_ enabled: Bool) {
+        if rdAudioEnabled != enabled {
+            rdAudioEnabled = enabled
+        } else {
+            RemoteDesktopSettingsStore.saveAudioEnabled(enabled)
+            tetherly_rd_set_audio_enabled(enabled)
+        }
+    }
+
     @discardableResult
     public func startRemoteDesktop(preset: String = "auto") -> String {
         lastDisplaysJson = ""
+        tetherly_rd_set_audio_enabled(rdAudioEnabled)
         let err = preset.withCString { ptr in
             Self.consumeCString(tetherly_rd_start(ptr))
         }
