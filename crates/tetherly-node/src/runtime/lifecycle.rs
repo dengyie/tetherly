@@ -280,6 +280,12 @@ impl Node {
             initial_relay_config = cfg.relay.clone();
         }
         let initial_update_config = crate::store::load_update_config(&cfg.data_dir);
+        let media_executor: Arc<dyn crate::runtime::media::MediaExecutor> =
+            if cfg.memory_clip || cfg.memory_notifier || cfg.loopback_only {
+                Arc::new(crate::runtime::media::NoopMediaExecutor)
+            } else {
+                Arc::new(crate::runtime::media::PlatformMediaExecutor)
+            };
         let shared = Arc::new(Shared {
             identity,
             cfg,
@@ -717,6 +723,7 @@ impl Node {
                 can_seek: true,
                 timestamp_ms: 0,
             }),
+            media_executor: Mutex::new(media_executor),
             peer_media_states: Mutex::new(HashMap::new()),
             media_cmd_seq: AtomicU64::new(0),
             battery_policy: Mutex::new(initial_battery_policy),
@@ -1278,6 +1285,7 @@ impl Node {
 
     pub fn shutdown(&self) {
         self.disarm_input_capture();
+        self.shared.airplay.stop();
         crate::platform::restore_system_cursor_if_hidden();
         let _ = self.shared.shutdown.send(true);
         if let Some(tx) = self

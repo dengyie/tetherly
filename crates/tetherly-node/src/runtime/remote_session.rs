@@ -92,6 +92,29 @@ impl Node {
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Throttled session liveness refresh driven by inbound peer traffic
+    /// (e.g., active video frames on channel 45720) so receive-only sessions
+    /// are not reaped by the idle sweep while media is flowing.
+    pub(crate) fn touch_remote_session_for_peer_throttled(
+        &self,
+        peer_id: &str,
+        last_touch_ms: &mut u64,
+        interval_ms: u64,
+    ) {
+        let now_ms = self.shared.clock.unix_ms();
+        if now_ms.saturating_sub(*last_touch_ms) < interval_ms {
+            return;
+        }
+        *last_touch_ms = now_ms;
+        if let Ok(mut guard) = self.shared.remote_session.lock() {
+            if let Some(session) = guard.as_mut() {
+                if session.state.peer_id == peer_id {
+                    session.state.last_activity_ms = now_ms;
+                }
+            }
+        }
+    }
+
     pub(super) fn reset_embedded_session_flags(&self) {
         self.shared
             .screen_embedded_viewer
@@ -1574,7 +1597,7 @@ impl Node {
     /// own sweep may never reach us (its Close can be lost with the link), so
     /// after `HEARTBEAT_FAIL_LIMIT` failures the controller tears itself down
     /// instead of holding the slot (and the suppressed watcher) forever.
-    fn spawn_session_heartbeat(&self, session_id: &str) {
+    pub(crate) fn spawn_session_heartbeat(&self, session_id: &str) {
         const HEARTBEAT_FAIL_LIMIT: u32 = 3;
         let node = self.clone_handle();
         let session_id = session_id.to_string();
@@ -1642,6 +1665,47 @@ impl Node {
                 }
             }
         });
+    }
+
+    pub(crate) fn handle_airplay_exit(&self, airplay_session_id: &str, exit_err: Option<String>) {
+        let cleared = {
+            let mut guard = self.shared.remote_session.lock().expect("remote_session");
+            if guard.as_ref().is_some_and(|s| {
+                s.state.peer_id == "airplay" && s.state.session_id == airplay_session_id
+            }) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            *self.shared.remote_session_keymap.lock().expect("rs_keymap") = None;
+            self.reset_embedded_session_flags();
+            if let Some(err) = exit_err {
+                self.set_screen_last_error(err.clone());
+                self.emit(UiEvent::Status {
+                    message: format!("AirPlay sidecar exited: {err}"),
+                });
+            }
+        } else {
+            let non_airplay_active = self
+                .shared
+                .remote_session
+                .lock()
+                .expect("remote_session")
+                .as_ref()
+                .is_some_and(|s| s.state.peer_id != "airplay");
+            if !non_airplay_active {
+                self.shared
+                    .screen_embedded_viewer
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.clear_viewer_frame_buffers();
+                if let Some(err) = exit_err {
+                    self.set_screen_last_error(err);
+                }
+            }
+        }
     }
 
     /// Snapshot external GPL-isolated AirPlay 2 receiver sidecar status.
@@ -1784,6 +1848,7 @@ impl Node {
         }
 
         let node = self.clone_handle();
+        let node_exit = self.clone_handle();
         let advertised_name = service_name
             .as_deref()
             .map(str::trim)
@@ -1792,10 +1857,11 @@ impl Node {
             .to_string();
         let announced = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sid_cb = airplay_session_id.clone();
+        let sid_exit = airplay_session_id.clone();
         let start_res = self
             .shared
             .airplay
-            .start_with_callback(
+            .start_with_callbacks(
                 self.data_dir(),
                 service_name,
                 cleaned_bin,
@@ -1805,6 +1871,9 @@ impl Node {
                     }
                     node.handle_airplay_au(&sid_cb, &advertised_name, &announced, au);
                 }),
+                Some(Arc::new(move |exit_err| {
+                    node_exit.handle_airplay_exit(&sid_exit, exit_err);
+                })),
             )
             .await;
         let st = match start_res {
@@ -2764,6 +2833,227 @@ mod tests {
         );
 
         node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn inbound_tunnel_and_video_activity_prevent_idle_kill_and_sweep_clears_reverse_mirror() {
+        let (node, dir, clock) = crate::runtime::clipboard_policy_tests::temp_test_node_tweaked(
+            "idle-activity",
+            1_000,
+            |_| {},
+        );
+        let phone = DeviceId::from_id_pk(&[83u8; 32]);
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_received().unwrap();
+        sm.accepted().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_act_1".into(),
+                peer_id: phone.to_string(),
+                role: CoreRole::SessionTarget,
+                direction: RemoteSessionDirection::PushMirror,
+                allow_control: true,
+                screen_width: 1080,
+                screen_height: 2400,
+                started_at_ms: 1_000,
+                last_activity_ms: 1_000,
+            },
+            machine: sm,
+            embedded: true,
+        });
+        node.authorize_reverse_mirror(phone.clone(), "rs_act_1".into(), true);
+
+        // 1. Advancing past 300s idle limit -> note_inbound_tunnel_activity refreshes remote_session too.
+        clock.set(305_000);
+        node.note_inbound_tunnel_activity(&phone.to_string());
+        assert!(!node.remote_session_idle_check());
+        assert_eq!(
+            node.shared
+                .remote_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .state
+                .last_activity_ms,
+            305_000
+        );
+
+        // 2. Throttled video touch skips within 5s and updates after >=5s.
+        let mut last_touch = 0u64;
+        clock.set(310_000);
+        node.touch_remote_session_for_peer_throttled(&phone.to_string(), &mut last_touch, 5_000);
+        assert_eq!(last_touch, 310_000);
+        assert_eq!(
+            node.shared
+                .remote_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .state
+                .last_activity_ms,
+            310_000
+        );
+
+        clock.set(312_000);
+        node.touch_remote_session_for_peer_throttled(&phone.to_string(), &mut last_touch, 5_000);
+        assert_eq!(last_touch, 310_000);
+        assert_eq!(
+            node.shared
+                .remote_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .state
+                .last_activity_ms,
+            310_000
+        );
+
+        clock.set(315_000);
+        node.touch_remote_session_for_peer_throttled(&phone.to_string(), &mut last_touch, 5_000);
+        assert_eq!(last_touch, 315_000);
+        assert_eq!(
+            node.shared
+                .remote_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .state
+                .last_activity_ms,
+            315_000
+        );
+
+        // 3. Idle sweep after 301s of true silence tears down session and clears pending reverse mirror.
+        clock.set(616_000);
+        assert!(node.remote_session_idle_check());
+        assert!(node.shared.remote_session.lock().unwrap().is_none());
+        assert!(!node.validate_reverse_mirror_attach(&phone, "rs_act_1", false));
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn push_mirror_accept_spawns_heartbeat_that_reaches_peer() {
+        let (node, dir) = crate::runtime::clipboard_policy_tests::temp_test_node("mirror-hb-spawn");
+        {
+            let mut pol = node.shared.input_policy.lock().unwrap();
+            pol.enabled = true;
+            pol.allow_inbound_control = true;
+        }
+        let phone = DeviceId::from_id_pk(&[84u8; 32]);
+        let (phone_tx, mut phone_rx) = tokio::sync::mpsc::channel(16);
+        {
+            let mut sessions = node.shared.sessions.lock().await;
+            sessions.insert(phone.clone(), phone_tx);
+        }
+        {
+            let mut trust = node.shared.trust.lock().unwrap();
+            trust.peers.insert(
+                phone.clone(),
+                tetherly_core::TrustedPeer {
+                    device_id: phone.clone(),
+                    id_pk: [84u8; 32],
+                    n_pk: [84u8; 32],
+                    alias: "phone".into(),
+                    paired_at: 1,
+                    revoked: false,
+                },
+            );
+        }
+
+        let req = RemoteSessionRequestFrame {
+            session_id: "mirror_hb_1".into(),
+            client_device_id: phone.to_string(),
+            reason: RemoteSessionReason::UserInitiated,
+            timestamp_ms: 1_000,
+            direction: Some(RemoteSessionDirection::PushMirror),
+            allow_control: Some(true),
+            screen_width: Some(1080),
+            screen_height: Some(2400),
+            keymap_profile: None,
+        };
+        node.receive_remote_session_request(&phone, req).await;
+
+        let resp_frame = phone_rx.recv().await.expect("accept resp");
+        let resp = tetherly_core::RemoteSessionRespFrame::from_frame(&resp_frame).unwrap();
+        assert!(resp.accepted);
+
+        // Heartbeat task fires at 2s intervals (first tick immediate or <= 2.5s) keeping peer alive.
+        let hb_frame = tokio::time::timeout(std::time::Duration::from_secs(4), phone_rx.recv())
+            .await
+            .expect("PushMirror heartbeat must arrive promptly")
+            .expect("heartbeat frame");
+        let hb = tetherly_core::InputTunnelHeartbeatFrame::from_frame(&hb_frame).unwrap();
+        assert_eq!(hb.session_id, "mirror_hb_1");
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn airplay_exit_hook_clears_synthetic_session_and_resets_viewer_flags() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("airplay-exit-hook");
+
+        // 1. Pre-armed viewer before first AU arrives still clears `screen_embedded_viewer`.
+        node.shared
+            .screen_embedded_viewer
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        node.handle_airplay_exit("rs_airplay_1", Some("uxplay crashed early".into()));
+        assert!(!node
+            .shared
+            .screen_embedded_viewer
+            .load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            node.shared.screen_last_error.lock().unwrap().as_deref(),
+            Some("uxplay crashed early")
+        );
+
+        // 2. Active synthetic "airplay" session + buffered H.264 IDR cleared on sidecar exit.
+        let mut sm = RemoteSessionStateMachine::new();
+        sm.request_sent().unwrap();
+        *node.shared.remote_session.lock().unwrap() = Some(RemoteSessionState {
+            state: ActiveRemoteSessionState {
+                session_id: "rs_airplay_2".into(),
+                peer_id: "airplay".into(),
+                role: CoreRole::SessionController,
+                direction: RemoteSessionDirection::PushMirror,
+                allow_control: false,
+                screen_width: 1179,
+                screen_height: 2556,
+                started_at_ms: 100,
+                last_activity_ms: 100,
+            },
+            machine: sm,
+            embedded: true,
+        });
+        node.shared
+            .screen_embedded_viewer
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        node.push_external_h264_frame(1, 1179, 2556, true, 100, vec![0, 0, 0, 1, 0x65]);
+
+        node.handle_airplay_exit("rs_airplay_2", Some("sidecar exited with 1".into()));
+        assert!(node.shared.remote_session.lock().unwrap().is_none());
+        assert!(!node
+            .shared
+            .screen_embedded_viewer
+            .load(std::sync::atomic::Ordering::Relaxed));
+        assert!(node.shared.screen_last_h264_idr.lock().unwrap().is_none());
+        assert_eq!(
+            node.shared.screen_last_error.lock().unwrap().as_deref(),
+            Some("sidecar exited with 1")
+        );
+
+        let airplay_rx = node.shared.airplay.simulate_running_for_test();
+        assert!(node.shared.airplay.is_running());
+        node.shutdown();
+        assert!(!node.shared.airplay.is_running());
+        assert!(*airplay_rx.borrow());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

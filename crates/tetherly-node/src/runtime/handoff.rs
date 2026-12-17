@@ -488,8 +488,21 @@ impl Node {
 
     /// Explicitly open a pending resource handoff from the inbox using the system opener.
     pub fn handoff_inbox_open(&self, id: &str) -> Result<HandoffEntry, CoreError> {
+        let url = {
+            let inbox = self.shared.handoff_inbox.lock().expect("handoff_inbox");
+            let entry = inbox
+                .find(id)
+                .ok_or_else(|| CoreError::Json(format!("handoff entry '{id}' not found")))?;
+            entry.url.clone()
+        };
+
+        {
+            let opener = self.shared.opener.lock().expect("opener");
+            opener.open(&url)?;
+        }
+
         let now_ms = self.shared.clock.unix_ms();
-        let (entry_to_open, total_count) = {
+        let (opened_entry, total_count, persisted) = {
             let mut inbox = self.shared.handoff_inbox.lock().expect("handoff_inbox");
             let entry = inbox
                 .find_mut(id)
@@ -497,30 +510,33 @@ impl Node {
             entry.status = HandoffStatus::Opened;
             entry.opened_ms = Some(now_ms);
             let cloned = entry.clone();
-            let _ = save_handoff_inbox(&self.shared.cfg.data_dir, &inbox);
-            (cloned, inbox.entries.len())
+            let total = inbox.entries.len();
+            let save_res = save_handoff_inbox(&self.shared.cfg.data_dir, &inbox);
+            if let Err(ref e) = save_res {
+                tracing::warn!(%e, id = %id, "failed to persist handoff inbox open state");
+            }
+            (cloned, total, save_res.is_ok())
         };
 
-        let opener = self.shared.opener.lock().expect("opener");
-        opener.open(&entry_to_open.url)?;
-
-        self.emit(UiEvent::handoff_inbox_updated(
-            "opened",
-            Some(id),
-            total_count,
-            now_ms,
-        ));
+        if persisted {
+            self.emit(UiEvent::handoff_inbox_updated(
+                "opened",
+                Some(id),
+                total_count,
+                now_ms,
+            ));
+        }
 
         self.record_audit(
             AuditCategory::Peer,
             AuditSeverity::Info,
             "handoff_opened",
-            Some(entry_to_open.sender_id.clone()),
-            format!("Opened resource handoff '{}' ({})", entry_to_open.title, id),
+            Some(opened_entry.sender_id.clone()),
+            format!("Opened resource handoff '{}' ({})", opened_entry.title, id),
             true,
         );
 
-        Ok(entry_to_open)
+        Ok(opened_entry)
     }
 
     /// Mark a pending resource handoff entry as dismissed/ignored.
@@ -583,5 +599,110 @@ impl Node {
         );
 
         Ok(cleared)
+    }
+}
+
+#[cfg(test)]
+mod handoff_open_ordering_tests {
+    use super::*;
+    use crate::store::load_handoff_inbox;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    struct ToggleOpener {
+        allow: AtomicBool,
+        opened: Mutex<Vec<String>>,
+    }
+
+    impl tetherly_core::Opener for ToggleOpener {
+        fn open(&self, url: &str) -> Result<(), CoreError> {
+            if !self.allow.load(Ordering::Relaxed) {
+                return Err(CoreError::OpenRefused("opener failed".into()));
+            }
+            self.opened.lock().unwrap().push(url.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn handoff_inbox_open_does_not_mark_opened_when_opener_fails() {
+        let (node, dir) =
+            crate::runtime::clipboard_policy_tests::temp_test_node("handoff-open-order");
+        let opener = Arc::new(ToggleOpener {
+            allow: AtomicBool::new(false),
+            opened: Mutex::new(Vec::new()),
+        });
+        node.set_opener(opener.clone());
+
+        let peer = DeviceId::from_id_pk(&[66u8; 32]);
+        let frame = ResourceHandoffFrame::new(
+            "ho_fail_first",
+            "https://example.test/doc",
+            "Example Doc",
+            false,
+            1_000,
+        )
+        .unwrap();
+        node.receive_resource_handoff(&peer, frame);
+
+        let mut rx = node.shared.events.subscribe();
+
+        // Failing opener must leave entry Pending on memory + disk and emit no HandoffInboxUpdated.
+        let err = node.handoff_inbox_open("ho_fail_first").unwrap_err();
+        assert!(matches!(err, CoreError::OpenRefused(_)));
+        let entry = node
+            .handoff_inbox_list(None)
+            .into_iter()
+            .find(|e| e.id == "ho_fail_first")
+            .unwrap();
+        assert_eq!(entry.status, HandoffStatus::Pending);
+        assert!(entry.opened_ms.is_none());
+        let disk = load_handoff_inbox(&dir);
+        assert_eq!(
+            disk.entries
+                .iter()
+                .find(|e| e.id == "ho_fail_first")
+                .unwrap()
+                .status,
+            HandoffStatus::Pending
+        );
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, UiEvent::HandoffInboxUpdated { .. }),
+                "failed open must not emit HandoffInboxUpdated: {ev:?}"
+            );
+        }
+
+        // Subsequent open succeeds -> marks Opened, persists to disk, and emits HandoffInboxUpdated.
+        opener.allow.store(true, Ordering::Relaxed);
+        let opened = node.handoff_inbox_open("ho_fail_first").unwrap();
+        assert_eq!(opened.status, HandoffStatus::Opened);
+        assert!(opened.opened_ms.is_some());
+        assert_eq!(
+            opener.opened.lock().unwrap().as_slice(),
+            ["https://example.test/doc"]
+        );
+        let disk_after = load_handoff_inbox(&dir);
+        assert_eq!(
+            disk_after
+                .entries
+                .iter()
+                .find(|e| e.id == "ho_fail_first")
+                .unwrap()
+                .status,
+            HandoffStatus::Opened
+        );
+        let mut saw_updated = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let UiEvent::HandoffInboxUpdated { action, id, .. } = ev {
+                assert_eq!(action, "opened");
+                assert_eq!(id.as_deref(), Some("ho_fail_first"));
+                saw_updated = true;
+            }
+        }
+        assert!(saw_updated);
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -513,3 +513,34 @@ pub enum RouteCmd {
         ui_port: u16,
     },
 }
+
+#[derive(Subcommand, Debug)]
+pub enum RelayCmd {
+    /// Query self-hosted blind relay registration status and config.
+    Status {
+        /// Output raw JSON instead of formatted text.
+        #[arg(long)]
+        json: bool,
+        /// UI API port of the running node (loopback only).
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
+    /// Update self-hosted blind relay configuration on the running node.
+    Config {
+        /// Enable or disable blind relay registration (`true` or `false`).
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// Relay endpoint (`relay+tls://host:port` for TLS, plain `host:port`, or empty to clear).
+        #[arg(long)]
+        addr: Option<String>,
+        /// Shared access token (or empty string to clear).
+        #[arg(long)]
+        token: Option<String>,
+        /// Output raw JSON instead of formatted text.
+        #[arg(long)]
+        json: bool,
+        /// UI API port of the running node (loopback only).
+        #[arg(long, default_value_t = 45716)]
+        ui_port: u16,
+    },
+}

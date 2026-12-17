@@ -804,6 +804,15 @@ pub enum UiEvent {
         tier: String,
         timestamp_ms: u64,
     },
+    RelayStatusChanged {
+        enabled: bool,
+        connected: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transport_mode: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure_category: Option<String>,
+        timestamp_ms: u64,
+    },
 }
 
 impl UiEvent {

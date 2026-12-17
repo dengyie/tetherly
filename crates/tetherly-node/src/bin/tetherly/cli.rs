@@ -30,7 +30,8 @@ pub(crate) enum Cmd {
         /// Disable overlay bind/scan (LAN only).
         #[arg(long, default_value_t = false)]
         no_overlay: bool,
-        /// Optional self-hosted blind relay address (host:port). Enables relay registration.
+        /// Optional self-hosted blind relay address (`relay+tls://host:port` for TLS,
+        /// `tls://host:port` is not accepted; or plain `host:port`). Enables relay registration.
         #[arg(long)]
         relay_addr: Option<String>,
         /// Optional shared access token for the blind relay.
@@ -1028,6 +1029,11 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
+    /// Query or configure self-hosted blind relay registration.
+    Relay {
+        #[command(subcommand)]
+        action: RelayCmd,
+    },
     /// §227 (Windows, internal): host the tray popup panel in this process.
     /// Spawned by the daemon's tray thread as the console user, because
     /// WebView2 cannot run under LocalSystem. Not for interactive use; the
@@ -1120,4 +1126,33 @@ pub(crate) enum UpdateCmd {
         #[arg(long, default_value_t = 45716)]
         ui_port: u16,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn run_relay_addr_help_documents_tls_scheme() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let cmd = Cli::command();
+                let run = cmd.find_subcommand("run").expect("run subcommand");
+                let arg = run
+                    .get_arguments()
+                    .find(|a| a.get_id() == "relay_addr")
+                    .expect("--relay-addr arg");
+                let help = arg.get_help().expect("--relay-addr help").to_string();
+                assert!(
+                    help.contains("relay+tls://host:port"),
+                    "unexpected --relay-addr help: {help}"
+                );
+            })
+            .expect("spawn clap thread")
+            .join()
+            .expect("run_relay_addr_help_documents_tls_scheme panicked");
+    }
 }
