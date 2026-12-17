@@ -3,4 +3,17 @@
     <string name="app_name">Tetherly</string>
     <string name="accessibility_service_label">Tetherly 远程控制输入</string>
     <string name="accessibility_service_description">仅在您主动开启手机投屏并允许桌面控制时，用于注入触控手势、文字输入和系统导航操作。</string>
+    <string name="send_file_button">发送文件</string>
+    <string name="url_handoff_button">发送网址</string>
+    <string name="url_handoff_dialog_title">发送网址到电脑</string>
+    <string name="media_controls_label">媒体快捷控制</string>
+    <string name="pending_share_banner_title">待发送分享内容</string>
+    <string name="pending_share_send_now">立即发送</string>
+    <string name="pending_share_discard">丢弃</string>
+    <string name="transfer_direction_outbound">发送</string>
+    <string name="transfer_direction_inbound">接收</string>
+    <string name="rd_audio_cap_title">远程音频流（会话能力）</string>
+    <string name="rd_audio_cap_subtitle">关闭后新建或重连远控会话时不再请求桌面音频</string>
+    <string name="rd_audio_local_mute">静音</string>
+    <string name="rd_audio_local_unmute">声音</string>
 </resources>

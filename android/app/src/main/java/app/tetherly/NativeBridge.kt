@@ -321,6 +321,93 @@ object NativeBridge {
         }
     }
 
+    fun sendFile(path: String, displayName: String = ""): SendFileResult {
+        if (!isLoaded) {
+            return SendFileResult(
+                ok = false,
+                transferId = "",
+                error = "native library not loaded",
+            )
+        }
+        val cleanPath = path.trim()
+        if (cleanPath.isEmpty()) {
+            return SendFileResult(
+                ok = false,
+                transferId = "",
+                error = "path must not be empty",
+            )
+        }
+        return try {
+            parseSendFileResultJson(nativeSendFile(cleanPath, displayName.trim()))
+        } catch (t: Throwable) {
+            SendFileResult(
+                ok = false,
+                transferId = "",
+                error = t.message ?: "sendFile 失败",
+            )
+        }
+    }
+
+    internal fun parseSendFileResultJson(json: String): SendFileResult {
+        val trimmed = json.trim()
+        if (trimmed.isEmpty()) {
+            return SendFileResult(ok = false, transferId = "", error = "empty native response")
+        }
+        return try {
+            val o = JSONObject(trimmed)
+            val ok = o.optBoolean("ok", false)
+            val transferId = if (o.isNull("transfer_id")) "" else o.optString("transfer_id", "").trim()
+            val error = if (o.isNull("error")) "" else o.optString("error", "").trim()
+            if (ok) {
+                SendFileResult(ok = true, transferId = transferId, error = error)
+            } else {
+                SendFileResult(
+                    ok = false,
+                    transferId = transferId,
+                    error = error.ifEmpty { "sendFile failed" },
+                )
+            }
+        } catch (e: JSONException) {
+            SendFileResult(
+                ok = false,
+                transferId = "",
+                error = e.message ?: "invalid JSON response",
+            )
+        }
+    }
+
+    fun sendHandoff(url: String, title: String = ""): Boolean {
+        if (!isLoaded) return false
+        val validUrl = when (val v = ShareIntentPolicy.validateHandoffUrl(url)) {
+            is ShareIntentPolicy.UrlValidationResult.Valid -> v.url
+            is ShareIntentPolicy.UrlValidationResult.Invalid -> return false
+        }
+        val cleanTitle = ShareIntentPolicy.sanitizeHandoffTitle(title)
+        return try {
+            nativeSendHandoff(validUrl, cleanTitle)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun sendMediaCommand(command: String): Boolean {
+        if (!isLoaded) return false
+        val norm = ShareIntentPolicy.normalizeMediaCommand(command) ?: return false
+        return try {
+            nativeSendMediaCommand(norm)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun setRdAudioEnabled(enabled: Boolean) {
+        if (!isLoaded) return
+        try {
+            nativeRdSetAudioEnabled(enabled)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun rdStart(preset: String = "smooth"): String {
         if (!ensureLoaded()) return "libtetherly_android.so 未加载"
         return try {
@@ -682,6 +769,10 @@ object NativeBridge {
     private external fun nativeOnNetworkChanged()
     private external fun nativeFileTransfersJson(): String
     private external fun nativeCancelFileTransfer(transferId: String): Boolean
+    private external fun nativeSendFile(path: String, displayName: String): String
+    private external fun nativeSendHandoff(url: String, title: String): Boolean
+    private external fun nativeSendMediaCommand(command: String): Boolean
+    private external fun nativeRdSetAudioEnabled(enabled: Boolean)
 
     private external fun nativeRdStart(preset: String): String
     private external fun nativeRdStop()
@@ -785,6 +876,12 @@ data class ReceivedFile(
     val isApk: Boolean,
 )
 
+data class SendFileResult(
+    val ok: Boolean,
+    val transferId: String,
+    val error: String,
+)
+
 data class FileTransferStatus(
     val transferId: String,
     val fileName: String,
@@ -792,7 +889,15 @@ data class FileTransferStatus(
     val totalBytes: Long,
     val state: String,
     val error: String? = null,
-)
+    val direction: String = "inbound",
+    val bytesTransferred: Long = bytesReceived,
+) {
+    val isOutbound: Boolean
+        get() = direction.equals("outbound", ignoreCase = true)
+
+    val effectiveTransferredBytes: Long
+        get() = maxOf(bytesTransferred, bytesReceived).coerceAtLeast(0L)
+}
 
 data class DisplayInfo(
     val id: Int,

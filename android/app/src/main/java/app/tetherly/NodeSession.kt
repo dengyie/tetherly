@@ -29,6 +29,7 @@ class NodeSession(ctx: Context) {
             if (resolved.isNotEmpty()) {
                 deviceId = resolved
             }
+            NativeBridge.setRdAudioEnabled(prefs.rdAudioEnabled)
         } catch (_: Throwable) {
         }
     }
@@ -199,6 +200,25 @@ class NodeSession(ctx: Context) {
     fun fileTransfers(): List<FileTransferStatus> = NativeBridge.fileTransfers()
 
     fun cancelFileTransfer(transferId: String): Boolean = NativeBridge.cancelFileTransfer(transferId)
+
+    fun sendFile(path: String, displayName: String = ""): SendFileResult =
+        NativeBridge.sendFile(path, displayName)
+
+    fun sendHandoff(url: String, title: String = ""): Boolean =
+        NativeBridge.sendHandoff(url, title)
+
+    fun sendMediaCommand(command: String): Boolean =
+        NativeBridge.sendMediaCommand(command)
+
+    fun setRdAudioEnabled(enabled: Boolean) {
+        NativeBridge.setRdAudioEnabled(enabled)
+    }
+
+    fun rdStart(preset: String = "smooth", audioEnabled: Boolean = prefs.rdAudioEnabled): String {
+        if (!NativeBridge.ensureLoaded()) return "libtetherly_android.so 未加载"
+        NativeBridge.setRdAudioEnabled(audioEnabled)
+        return NativeBridge.rdStart(preset)
+    }
 
     fun stop() {
         started = false

@@ -61,6 +61,10 @@ class Prefs(ctx: Context) {
         get() = clampVolume(p.getFloat("rd_audio_volume", 1.0f))
         set(v) { p.edit().putFloat("rd_audio_volume", clampVolume(v)).apply() }
 
+    var rdAudioEnabled: Boolean
+        get() = p.getBoolean("rd_audio_enabled", true)
+        set(v) { p.edit().putBoolean("rd_audio_enabled", v).apply() }
+
     var rdShowStatsHud: Boolean
         get() = p.getBoolean("rd_show_stats_hud", false)
         set(v) { p.edit().putBoolean("rd_show_stats_hud", v).apply() }
