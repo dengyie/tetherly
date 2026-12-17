@@ -392,10 +392,11 @@ if [ "$RUN_MAC" -eq 1 ]; then
 else
     DEVICES_RESP=$(remote_v1 "/api/v1/devices" || true)
 fi
-ONLINE_COUNT=$(printf '%s' "$DEVICES_RESP" | jq '[.[] | select(.online == true)] | length' 2>/dev/null || echo 0)
+DEVICES_ARR=$(printf '%s' "$DEVICES_RESP" | jq -c 'if type == "object" and has("value") then .value elif type == "object" and has("online") then [.] else . end' 2>/dev/null || echo '[]')
+ONLINE_COUNT=$(printf '%s' "$DEVICES_ARR" | jq '[.[] | select(.online == true)] | length' 2>/dev/null || echo 0)
 if [[ "${ONLINE_COUNT:-0}" =~ ^[0-9]+$ ]] && [ "${ONLINE_COUNT:-0}" -ge 1 ]; then
-    PEER_NAME=$(printf '%s' "$DEVICES_RESP" | jq -r '[.[] | select(.online == true)][0].name // "unknown"')
-    PEER_ADDR=$(printf '%s' "$DEVICES_RESP" | jq -r '[.[] | select(.online == true)][0].addr // "unknown"')
+    PEER_NAME=$(printf '%s' "$DEVICES_ARR" | jq -r '[.[] | select(.online == true)][0].name // "unknown"')
+    PEER_ADDR=$(printf '%s' "$DEVICES_ARR" | jq -r '[.[] | select(.online == true)][0].addr // "unknown"')
     log_pass "Active Noise peer session established with ${PEER_NAME} (${PEER_ADDR}), online peers=${ONLINE_COUNT}"
 else
     log_fail "No active live peer sessions found in /api/v1/devices: $DEVICES_RESP"

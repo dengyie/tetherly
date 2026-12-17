@@ -125,8 +125,7 @@ pub(super) const WIN_SENDINPUT_RECOVER_US: u64 = 15_000;
 pub(super) const WIN_SENDINPUT_RECOVER_STREAK: u8 = 3;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) const WIN_SENDINPUT_PROBE_BACKOFF_MS: [u64; 5] =
-    [15_000, 30_000, 60_000, 120_000, 300_000];
+pub(super) const WIN_SENDINPUT_PROBE_BACKOFF_MS: [u64; 5] = [5_000, 10_000, 20_000, 30_000, 60_000];
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) const WIN_SENDINPUT_HEALTHY_RESET_MS: u64 = 60_000;
@@ -143,7 +142,7 @@ pub(super) enum WinMoveMethod {
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn drag_uses_set_cursor_pos_from_val(val: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         val.map(str::trim),
         Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
     )
@@ -152,10 +151,10 @@ pub(super) fn drag_uses_set_cursor_pos_from_val(val: Option<&str>) -> bool {
 /// Adaptive move-injection policy for Windows `WinInjectDispatcher`.
 ///
 /// While healthy, `SendInput` handles all moves. When slow third-party
-/// `WH_MOUSE_LL` hooks stall `SendInput`, it switches moves (including drags
-/// unless `TETHERLY_WIN_DRAG_SENDINPUT=1|true`, and always when paired with a
-/// button) to `SetCursorPos` while probing free hover moves with exponential
-/// backoff and a 3-move recovery hysteresis.
+/// `WH_MOUSE_LL` hooks stall `SendInput`, it switches free-cursor moves
+/// (`buttons_down == 0` and not during active drag unless
+/// `TETHERLY_WIN_DRAG_SET_CURSOR_POS=1|true`) to `SetCursorPos` while probing
+/// free hover moves with exponential backoff and a 3-move recovery hysteresis.
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
@@ -173,7 +172,7 @@ pub(super) struct WinMoveInjectionPolicy {
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Default for WinMoveInjectionPolicy {
     fn default() -> Self {
-        Self::with_drag_uses_set_cursor_pos(true)
+        Self::with_drag_uses_set_cursor_pos(false)
     }
 }
 
@@ -181,7 +180,7 @@ impl Default for WinMoveInjectionPolicy {
 #[cfg_attr(not(windows), allow(dead_code))]
 impl WinMoveInjectionPolicy {
     pub(super) fn from_env() -> Self {
-        let val = std::env::var("TETHERLY_WIN_DRAG_SENDINPUT").ok();
+        let val = std::env::var("TETHERLY_WIN_DRAG_SET_CURSOR_POS").ok();
         Self::with_drag_uses_set_cursor_pos(drag_uses_set_cursor_pos_from_val(val.as_deref()))
     }
 
@@ -215,15 +214,15 @@ impl WinMoveInjectionPolicy {
         if !self.degraded {
             return WinMoveMethod::SendInput;
         }
-        if paired_with_button {
-            return WinMoveMethod::SetCursorPos;
-        }
         if buttons_down != 0 {
             return if self.drag_uses_set_cursor_pos {
                 WinMoveMethod::SetCursorPos
             } else {
                 WinMoveMethod::SendInput
             };
+        }
+        if paired_with_button {
+            return WinMoveMethod::SetCursorPos;
         }
         if self.recover_streak > 0 {
             return WinMoveMethod::SendInput;
@@ -891,6 +890,7 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                                         && ly == abs_y
                                         && at.elapsed() < MOVE_DEDUP_WINDOW
                             );
+                            let prev_buttons_down = buttons_down;
                             let btn_opt = if let Some((mask, down)) = paired_btn {
                                 if down {
                                     buttons_down |= mask;
@@ -907,7 +907,7 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                                 None
                             };
                             let method = move_policy.choose(
-                                buttons_down,
+                                prev_buttons_down,
                                 paired_btn.is_some(),
                                 super::now_mono_ms(),
                             );
@@ -944,8 +944,7 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                                 batch_len = inputs.len();
                                 standalone_sendinput_move = !is_dup
                                     && method == WinMoveMethod::SendInput
-                                    && btn_opt.is_none()
-                                    && (buttons_down == 0 || !move_policy.is_degraded());
+                                    && btn_opt.is_none();
                                 is_mouse_sendinput_other = !standalone_sendinput_move;
                                 send_win_inputs(&mut inputs);
                                 if !is_dup && method == WinMoveMethod::SendInput {
@@ -1020,7 +1019,7 @@ fn win_inject_dispatcher() -> &'static WinInjectDispatcher {
                                 tracing::warn!(
                                     elapsed_ms = elapsed_us / 1000,
                                     op = op_name,
-                                    "Windows SendInput degraded; enabling SetCursorPos fast path"
+                                    "Windows SendInput degraded; enabling SetCursorPos fast path for free-cursor moves"
                                 );
                             } else {
                                 tracing::info!(
@@ -1805,7 +1804,7 @@ mod tests {
         assert_eq!(p.record_sendinput_move(5_000, 1_070), None);
         assert_eq!(p.record_sendinput_move(45_000, 1_120), None);
         assert!(!p.is_degraded());
-        // Two consecutive >=40ms stalls enter degraded mode at stage 0 (15s probe interval).
+        // Two consecutive >=40ms stalls enter degraded mode at stage 0 (5s probe interval).
         assert_eq!(p.record_sendinput_move(42_000, 1_170), Some(true));
         assert!(p.is_degraded());
         assert_eq!(p.probe_interval_ms(), WIN_SENDINPUT_PROBE_BACKOFF_MS[0]);
@@ -1821,15 +1820,11 @@ mod tests {
             WinMoveMethod::SendInput
         );
 
-        // Default drag_uses_set_cursor_pos=true: drag moves also bypass SendInput while degraded,
-        // and never trigger a probe even past the probe interval.
+        // Default drag_uses_set_cursor_pos=false: active drags (and paired drag-end [Move, ButtonUp])
+        // stay on SendInput so Chromium/Electron apps receive hardware drag move events cleanly.
         assert_eq!(
-            p.choose(
-                tetherly_core::BTN_LEFT,
-                false,
-                1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]
-            ),
-            WinMoveMethod::SetCursorPos
+            p.choose(tetherly_core::BTN_LEFT, false, 1_200),
+            WinMoveMethod::SendInput
         );
         assert_eq!(
             p.choose(
@@ -1837,13 +1832,7 @@ mod tests {
                 false,
                 1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]
             ),
-            WinMoveMethod::SetCursorPos
-        );
-
-        // Paired [Move, Button] NEVER probes when degraded and always moves with SetCursorPos.
-        assert_eq!(
-            p.choose(0, true, 1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]),
-            WinMoveMethod::SetCursorPos
+            WinMoveMethod::SendInput
         );
         assert_eq!(
             p.choose(
@@ -1851,10 +1840,16 @@ mod tests {
                 true,
                 1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]
             ),
+            WinMoveMethod::SendInput
+        );
+
+        // Hover paired [Move, ButtonDown] NEVER probes when degraded and uses SetCursorPos.
+        assert_eq!(
+            p.choose(0, true, 1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0]),
             WinMoveMethod::SetCursorPos
         );
 
-        // Failed probe (> RECOVER_US) stays degraded and advances backoff stage (15s -> 30s).
+        // Failed probe (> RECOVER_US) stays degraded and advances backoff stage (5s -> 10s).
         let t_probe1 = 1_170 + WIN_SENDINPUT_PROBE_BACKOFF_MS[0];
         assert_eq!(p.record_sendinput_move(50_000, t_probe1), None);
         assert!(p.is_degraded());
@@ -1869,7 +1864,7 @@ mod tests {
         );
 
         // Hysteresis: 1 fast probe passes, immediately allows verification moves,
-        // then 1 slow verification move resets recover_streak=0 and advances backoff (30s -> 60s).
+        // then 1 slow verification move resets recover_streak=0 and advances backoff (10s -> 20s).
         let t_probe2 = t_probe1 + WIN_SENDINPUT_PROBE_BACKOFF_MS[1];
         assert_eq!(p.record_sendinput_move(5_000, t_probe2), None);
         assert!(p.is_degraded());
@@ -1895,7 +1890,7 @@ mod tests {
         assert!(!p.is_degraded());
         assert_eq!(p.choose(0, false, t_probe3 + 30), WinMoveMethod::SendInput);
 
-        // Re-degrading within <60s of recovery advances backoff stage (60s -> 120s).
+        // Re-degrading within <60s of recovery advances backoff stage (20s -> 30s).
         assert_eq!(
             p.record_sendinput_move(WIN_SENDINPUT_DEGRADED_SINGLE_US, t_probe3 + 5_000),
             Some(true)
@@ -1921,24 +1916,24 @@ mod tests {
 
     #[test]
     fn win_move_policy_drag_override_and_record_sendinput_other() {
-        assert!(drag_uses_set_cursor_pos_from_val(None));
-        assert!(drag_uses_set_cursor_pos_from_val(Some("0")));
-        assert!(drag_uses_set_cursor_pos_from_val(Some("false")));
-        assert!(!drag_uses_set_cursor_pos_from_val(Some("1")));
-        assert!(!drag_uses_set_cursor_pos_from_val(Some("true")));
-        assert!(!drag_uses_set_cursor_pos_from_val(Some(" TRUE ")));
+        assert!(!drag_uses_set_cursor_pos_from_val(None));
+        assert!(!drag_uses_set_cursor_pos_from_val(Some("0")));
+        assert!(!drag_uses_set_cursor_pos_from_val(Some("false")));
+        assert!(drag_uses_set_cursor_pos_from_val(Some("1")));
+        assert!(drag_uses_set_cursor_pos_from_val(Some("true")));
+        assert!(drag_uses_set_cursor_pos_from_val(Some(" TRUE ")));
 
-        let mut p = WinMoveInjectionPolicy::with_drag_uses_set_cursor_pos(false);
+        let mut p = WinMoveInjectionPolicy::with_drag_uses_set_cursor_pos(true);
         // An 885ms button_down stall immediately enters degraded mode and updates last_sendinput_ms.
         assert_eq!(p.record_sendinput_other(885_000, 10_000), Some(true));
         assert!(p.is_degraded());
         // Free hover inside probe window uses SetCursorPos.
         assert_eq!(p.choose(0, false, 10_500), WinMoveMethod::SetCursorPos);
-        // With explicit drag SendInput override, non-paired drag moves use SendInput,
-        // while paired [Move, Button] still uses SetCursorPos for Move.
+        // With opt-in TETHERLY_WIN_DRAG_SET_CURSOR_POS=1|true, both non-paired and paired drag
+        // moves use SetCursorPos while degraded.
         assert_eq!(
             p.choose(tetherly_core::BTN_LEFT, false, 10_500),
-            WinMoveMethod::SendInput
+            WinMoveMethod::SetCursorPos
         );
         assert_eq!(
             p.choose(tetherly_core::BTN_LEFT, true, 30_000),
@@ -1979,7 +1974,7 @@ mod tests {
         let t_probe2 = t_next_probe - 1_000 + WIN_SENDINPUT_PROBE_BACKOFF_MS[2];
         assert_eq!(p.choose(0, false, t_probe2), WinMoveMethod::SendInput);
 
-        // Backoff caps at last stage (300_000 ms).
+        // Backoff caps at last stage (60_000 ms).
         for i in 0..10u64 {
             assert_eq!(p.record_sendinput_other(200_000, 100_000 + i * 1_000), None);
         }
